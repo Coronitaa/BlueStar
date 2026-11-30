@@ -1,3 +1,4 @@
+using System.IO;
 using BlueStar.Core.Models;
 using BlueStar.Infrastructure.Platforms;
 
@@ -19,4 +20,5 @@ public sealed record PlatformImportGameItem(
 {
     public bool IsEpicGames => Origin == InstanceOrigin.EpicGames;
     public bool IsMicrosoftStore => Origin == InstanceOrigin.MicrosoftStore;
+    public bool HasLogo => !string.IsNullOrWhiteSpace(LogoPath) && File.Exists(LogoPath);
 }

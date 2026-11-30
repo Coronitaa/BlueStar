@@ -39,8 +39,27 @@
 
     <!-- ── 1. BUTTONS ── -->
 
+    <!-- The app-wide TextBlock style overrides a button's Foreground, so text on a solid accent asks for its colour here. -->
+    <Style x:Key="AccentAwareText" TargetType="TextBlock" BasedOn="{StaticResource {x:Type TextBlock}}">
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding Background, RelativeSource={RelativeSource AncestorType=ButtonBase}}" Value="{StaticResource AccentBrush}">
+                <Setter Property="Foreground" Value="{StaticResource AccentButtonTextBrush}"/>
+            </DataTrigger>
+            <DataTrigger Binding="{Binding Background, RelativeSource={RelativeSource AncestorType=ButtonBase}}" Value="{StaticResource AccentHoverBrush}">
+                <Setter Property="Foreground" Value="{StaticResource AccentButtonTextBrush}"/>
+            </DataTrigger>
+            <DataTrigger Binding="{Binding Background, RelativeSource={RelativeSource AncestorType=ButtonBase}}" Value="{StaticResource AccentPressedBrush}">
+                <Setter Property="Foreground" Value="{StaticResource AccentButtonTextBrush}"/>
+            </DataTrigger>
+        </Style.Triggers>
+    </Style>
+
     <!-- Primary Action Button (BlueStar Electric Blue) -->
     <Style x:Key="PrimaryButton" TargetType="Button">
+        <Style.Resources>
+            <!-- TextBlocks written as the button's content -->
+            <Style TargetType="TextBlock" BasedOn="{StaticResource AccentAwareText}"/>
+        </Style.Resources>
         <Setter Property="Background" Value="{StaticResource AccentBrush}"/>
         <Setter Property="Foreground" Value="{StaticResource InverseTextBrush}"/>
         <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
@@ -61,7 +80,12 @@
                             Padding="{TemplateBinding Padding}"
                             RenderTransformOrigin="0.5,0.5">
                         <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
-                                          VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                                          VerticalAlignment="{TemplateBinding VerticalContentAlignment}">
+                            <ContentPresenter.Resources>
+                                <!-- the TextBlock generated for string content -->
+                                <Style TargetType="TextBlock" BasedOn="{StaticResource AccentAwareText}"/>
+                            </ContentPresenter.Resources>
+                        </ContentPresenter>
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsPressed" Value="True">
@@ -78,11 +102,11 @@
         <Style.Triggers>
             <Trigger Property="IsMouseOver" Value="True">
                 <Setter Property="Background" Value="{StaticResource AccentHoverBrush}"/>
-                <Setter Property="Foreground" Value="{StaticResource WhiteBrush}"/>
+                <Setter Property="Foreground" Value="{StaticResource AccentOnBrush}"/>
             </Trigger>
             <Trigger Property="IsPressed" Value="True">
                 <Setter Property="Background" Value="{StaticResource AccentPressedBrush}"/>
-                <Setter Property="Foreground" Value="{StaticResource WhiteBrush}"/>
+                <Setter Property="Foreground" Value="{StaticResource AccentOnBrush}"/>
             </Trigger>
             <Trigger Property="IsEnabled" Value="False">
                 <Setter Property="Background" Value="{StaticResource SurfaceCardHoverBrush}"/>
@@ -675,7 +699,7 @@
                         <Trigger Property="IsChecked" Value="True">
                             <Setter TargetName="Track" Property="Background" Value="{StaticResource AccentBrush}"/>
                             <Setter TargetName="Track" Property="BorderBrush" Value="{StaticResource AccentBrush}"/>
-                            <Setter TargetName="Thumb" Property="Background" Value="{StaticResource WhiteBrush}"/>
+                            <Setter TargetName="Thumb" Property="Background" Value="{StaticResource AccentOnBrush}"/>
                             <Setter TargetName="Thumb" Property="HorizontalAlignment" Value="Right"/>
                             <Setter TargetName="Thumb" Property="Margin" Value="0,0,2,0"/>
                         </Trigger>
@@ -1546,7 +1570,7 @@
                             </Trigger.Value>
                             <Setter TargetName="border" Property="BorderBrush" Value="{StaticResource AccentBrush}"/>
                             <Setter TargetName="border" Property="BorderThickness" Value="1.5"/>
-                            <Setter TargetName="border" Property="Background" Value="#253B82F6"/>
+                            <Setter TargetName="border" Property="Background" Value="{StaticResource AccentHoverTint25Brush}"/>
                             <Setter TargetName="activeIndicator" Property="Opacity" Value="1"/>
                         </Trigger>
                         <Trigger Property="IsMouseOver" Value="True">

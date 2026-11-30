@@ -194,6 +194,11 @@ public partial class App : Application
         services.AddTransient<ViewModels.DebugConsoleViewModel>();
         Services = services.BuildServiceProvider();
 
+        // Before the first view: styles and views pick the theme brushes up when they are created.
+        new BlueStar.App.Services.AccentService(
+            Services.GetRequiredService<IBluMembership>(),
+            Services.GetRequiredService<AppSettingsService>()).Apply(Resources);
+
         // Games imported before depot keys were collected still have their DepotBox archive on disk; store its keys
         // (including the app-level one that decrypts Workshop content) without slowing down startup.
         var depotKeyImporter = Services.GetService<BlueStar.Infrastructure.DepotBox.DepotBoxKeyImporter>();
@@ -377,6 +382,9 @@ public partial class App : Application
                 }
             });
         }
+
+        // Renew the BLU licence shared with ReFix, if there is one and it is due. Never throws, never logs it.
+        _ = Task.Run(() => Services.GetRequiredService<IBluActivation>().RenewIfDueAsync());
 
         // Trigger background ReFix update check
         _ = Task.Run(async () =>

@@ -1580,4 +1580,39 @@
     <sys:String x:Key="String_PlatformMissingDesc">Este juego ya no está instalado en su plataforma original. ¿Quieres convertirlo en una instancia de BlueStar gestionada con depots de la comunidad?</sys:String>
     <sys:String x:Key="String_ConvertToBlueStarBtn">Convertir a BlueStar (Depots de la comunidad)</sys:String>
     <sys:String x:Key="String_PlatformGameNotInstalled">No disponible</sys:String>
+
+    <!-- BLU membership -->
+    <sys:String x:Key="String_BluTitle">BLU</sys:String>
+    <sys:String x:Key="String_BluDesc">Membresía BLU, compartida con ReFix en este PC.</sys:String>
+    <sys:String x:Key="String_BluStatusNone">BLU no está activado en este PC.</sys:String>
+    <sys:String x:Key="String_BluStatusActive">BLU está activo en este PC.</sys:String>
+    <sys:String x:Key="String_BluStatusExpired">La licencia guardada expiró. Se renueva por internet al abrir BlueStar, si la membresía sigue vigente.</sys:String>
+    <sys:String x:Key="String_BluStatusWrongDevice">La licencia guardada es de otro PC. Activa tu código aquí para moverla.</sys:String>
+    <sys:String x:Key="String_BluStatusInvalid">La licencia guardada no es válida. Activa tu código otra vez.</sys:String>
+    <sys:String x:Key="String_BluStatusClockWrong">La fecha de este PC parece incorrecta. Corrígela para usar BLU.</sys:String>
+    <sys:String x:Key="String_BluMemberUntil">Miembro hasta {0}</sys:String>
+    <sys:String x:Key="String_BluCodeLabel">Código de activación</sys:String>
+    <sys:String x:Key="String_BluActivateBtn">Activar</sys:String>
+    <sys:String x:Key="String_BluActivating">Activando...</sys:String>
+    <sys:String x:Key="String_BluSlotNote">Un código sirve en 2 PC. Activarlo en un tercero desplaza el más antiguo.</sys:String>
+    <sys:String x:Key="String_BluActivated">BLU está activo en este PC. ¡Gracias!</sys:String>
+    <sys:String x:Key="String_BluErrorBadCode">Eso no es un código BLU. Tiene la forma BLU-XXXX-XXXX-XXXX-XXXX.</sys:String>
+    <sys:String x:Key="String_BluErrorUnknown">Este código no existe. Revísalo e inténtalo otra vez.</sys:String>
+    <sys:String x:Key="String_BluErrorSlotLost">Este código se activó en otro PC. Vuelve a introducirlo para conservar BLU en este.</sys:String>
+    <sys:String x:Key="String_BluErrorExpired">La membresía de este código terminó.</sys:String>
+    <sys:String x:Key="String_BluErrorRevoked">Este código fue revocado. Si crees que es un error, contacta con soporte.</sys:String>
+    <sys:String x:Key="String_BluErrorOffline">No se puede contactar con el servidor BLU. Revisa tu conexión.</sys:String>
+    <sys:String x:Key="String_BluErrorServer">La activación falló. Inténtalo más tarde.</sys:String>
+    <sys:String x:Key="String_BluErrorSave">No se pudo guardar la licencia. Cierra los juegos con ReFix abiertos e inténtalo otra vez.</sys:String>
+    <sys:String x:Key="String_BluErrorClock">La fecha de este PC parece incorrecta y la activación no se guardó. Corrígela e inténtalo de nuevo.</sys:String>
+    <sys:String x:Key="String_BluBadge">BLU</sys:String>
+    <sys:String x:Key="String_BluThanks">¡Gracias por ser miembro BLU!</sys:String>
+    <sys:String x:Key="String_BluAccentTitle">Color de acento</sys:String>
+    <sys:String x:Key="String_BluAccentLocked">Los colores de acento son un extra BLU: activa un código abajo para elegir uno.</sys:String>
+    <sys:String x:Key="String_BluAccentRestart">Reinicia BlueStar para aplicar el color de acento.</sys:String>
+    <sys:String x:Key="String_BluAccentBlue">Azul</sys:String>
+    <sys:String x:Key="String_BluAccentViolet">Violeta</sys:String>
+    <sys:String x:Key="String_BluAccentPink">Rosa</sys:String>
+    <sys:String x:Key="String_BluAccentCyan">Cian</sys:String>
+    <sys:String x:Key="String_BluAccentOrange">Naranja</sys:String>
 </ResourceDictionary>

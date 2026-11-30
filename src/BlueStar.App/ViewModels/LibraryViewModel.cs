@@ -1257,8 +1257,13 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
                 }
                 else
                 {
-                    _allDetectedPlatformGames.AddRange(games.Select(g => new PlatformImportGameItem(
-                        InstanceOrigin.EpicGames, g.AppName, g.DisplayName, g.InstallLocation, g.ExecutableFullPath, g.FormattedSize, null, EpicGame: g)));
+                    var items = await Task.Run(() => games.Select(g =>
+                    {
+                        var icon = Helpers.ExeIconExtractor.TryExtractCachedIconPng(g.ExecutableFullPath, g.InstallLocation, g.DisplayName);
+                        return new PlatformImportGameItem(
+                            InstanceOrigin.EpicGames, g.AppName, g.DisplayName, g.InstallLocation, g.ExecutableFullPath, g.FormattedSize, icon, EpicGame: g);
+                    }).ToList()).ConfigureAwait(true);
+                    _allDetectedPlatformGames.AddRange(items);
                     ApplyPlatformFilter();
                 }
             }
@@ -1271,8 +1276,15 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
                 }
                 else
                 {
-                    _allDetectedPlatformGames.AddRange(games.Select(g => new PlatformImportGameItem(
-                        InstanceOrigin.MicrosoftStore, g.PackageId, g.DisplayName, g.InstallLocation, g.ExecutablePath, g.FormattedSize, g.LogoPath, MicrosoftGame: g)));
+                    var items = await Task.Run(() => games.Select(g =>
+                    {
+                        var icon = !string.IsNullOrWhiteSpace(g.LogoPath) && File.Exists(g.LogoPath)
+                            ? g.LogoPath
+                            : Helpers.ExeIconExtractor.TryExtractCachedIconPng(g.ExecutablePath, g.InstallLocation, g.DisplayName);
+                        return new PlatformImportGameItem(
+                            InstanceOrigin.MicrosoftStore, g.PackageId, g.DisplayName, g.InstallLocation, g.ExecutablePath, g.FormattedSize, icon, MicrosoftGame: g);
+                    }).ToList()).ConfigureAwait(true);
+                    _allDetectedPlatformGames.AddRange(items);
                     ApplyPlatformFilter();
                 }
             }
@@ -1333,6 +1345,31 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
             GameInstance created = game.Origin == InstanceOrigin.EpicGames && game.EpicGame != null
                 ? await Importer.ImportEpicGameAsync(game.EpicGame, CancellationToken.None).ConfigureAwait(true)
                 : await Importer.ImportMicrosoftStoreGameAsync(game.MicrosoftGame!, CancellationToken.None).ConfigureAwait(true);
+
+            if (string.IsNullOrWhiteSpace(created.CustomIconPath) && !string.IsNullOrWhiteSpace(game.LogoPath) && File.Exists(game.LogoPath))
+            {
+                created = created with { CustomIconPath = game.LogoPath };
+                await _instanceManager.UpdateAsync(created, CancellationToken.None).ConfigureAwait(true);
+            }
+
+            if (created.AppId > 0)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await InstanceArtworkService.DownloadArtworkForInstanceAsync(
+                            created.Id,
+                            created.AppId,
+                            created.HeaderImageUrl,
+                            created.Metadata?.CapsuleImageUrl,
+                            created.ExecutablePath,
+                            created.Name,
+                            CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch { }
+                });
+            }
 
             Instances.Add(created);
             ApplyFilters();

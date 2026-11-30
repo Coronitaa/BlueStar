@@ -136,7 +136,7 @@
                                                 IsEnabled="{Binding IsCanceling, Converter={StaticResource InverseBoolConverter}}"
                                                 Command="{Binding DataContext.ResumeDownloadCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
                                                 CommandParameter="{Binding Instance.Id}">
-                                            <Path Data="{StaticResource IconPlay}" Fill="White" Width="12" Height="12" Stretch="Uniform" Margin="1,0,0,0"/>
+                                            <Path Data="{StaticResource IconPlay}" Fill="{StaticResource AccentOnBrush}" Width="12" Height="12" Stretch="Uniform" Margin="1,0,0,0"/>
                                         </Button>
 
                                         <!-- Retry (🔄) -->
@@ -145,7 +145,7 @@
                                                 Visibility="{Binding CanRetry, Converter={StaticResource BoolToVisibilityConverter}}"
                                                 Command="{Binding DataContext.RetryDownloadCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
                                                 CommandParameter="{Binding Instance.Id}">
-                                            <Path Data="{StaticResource IconRefresh}" Fill="White" Width="13" Height="13" Stretch="Uniform"/>
+                                            <Path Data="{StaticResource IconRefresh}" Fill="{StaticResource AccentOnBrush}" Width="13" Height="13" Stretch="Uniform"/>
                                         </Button>
 
                                         <!-- Stop / Cancel (⏹) -->
@@ -291,7 +291,7 @@
                                                     Command="{Binding DataContext.PlayHistoryEntryCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
                                                     CommandParameter="{Binding}">
                                                 <StackPanel Orientation="Horizontal">
-                                                    <Path Data="{StaticResource IconPlay}" Fill="White" Width="10" Height="10" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                                    <Path Data="{StaticResource IconPlay}" Fill="{StaticResource AccentOnBrush}" Width="10" Height="10" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,4,0"/>
                                                     <TextBlock Text="{DynamicResource String_Play}" FontSize="11" VerticalAlignment="Center"/>
                                                 </StackPanel>
                                             </Button>

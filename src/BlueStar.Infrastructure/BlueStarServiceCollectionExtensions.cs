@@ -27,7 +27,6 @@ public static class BlueStarServiceCollectionExtensions
         services.AddSingleton<IBackgroundTaskService, BlueStar.Infrastructure.Services.BackgroundTaskService>();
         services.AddSingleton<ITagsService, BlueStar.Infrastructure.Services.TagsService>();
         services.AddSingleton<IEmulatorLifecycleService, BlueStar.Infrastructure.Services.EmulatorLifecycleService>();
-        services.AddSingleton<ILicenseService, BlueStar.Infrastructure.Services.LicenseService>();
         if (OperatingSystem.IsWindows())
             services.AddSingleton<ISecureStorage, SecureStorage>();
         else
@@ -36,6 +35,14 @@ public static class BlueStarServiceCollectionExtensions
         services.AddSingleton<ICacheService, FileCacheService>();
         services.AddSingleton<IInstanceManager, InstanceManager>();
         services.AddSingleton<GameImportService>();
+        services.AddSingleton<IBluMembership, BlueStar.Infrastructure.Services.BluMembershipService>();
+        // BLU activation: no redirects or cookies; a singleton, so its own writes to the licence are serialised.
+        services.AddHttpClient(BlueStar.Infrastructure.Services.BluActivationService.HttpClientName,
+                client => client.DefaultRequestHeaders.UserAgent.ParseAdd("BlueStar"))
+            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
+        services.AddSingleton<IBluActivation>(sp => new BlueStar.Infrastructure.Services.BluActivationService(
+            sp.GetRequiredService<System.Net.Http.IHttpClientFactory>()
+                .CreateClient(BlueStar.Infrastructure.Services.BluActivationService.HttpClientName)));
         services.AddSingleton<DepotBoxLuaParser>();
         services.AddSingleton<BlueStar.Infrastructure.DepotBox.DepotBoxKeyImporter>();
 

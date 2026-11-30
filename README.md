@@ -1,6 +1,6 @@
 # BlueStar Launcher
 
-[![License: CC BY-NC-SA 4.0](https://img.shields.io/badge/License-CC%20BY--NC--SA%204.0-lightgrey.svg)](LICENSE)
+[![License: GPL v3 or later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Platform: Windows](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-brightgreen.svg)]()
 [![.NET 10.0](https://img.shields.io/badge/.NET-10.0%20WPF-purple.svg)]()
 [![Release: v1.6.6](https://img.shields.io/badge/Release-v1.6.6-orange.svg)](https://github.com/Coronitaa/BlueStar/releases/latest)
@@ -115,4 +115,4 @@ Other projects and services:
 
 ## License
 
-[CC BY-NC-SA 4.0](LICENSE). Copyright (C) 2026 Corøna and BlueStar contributors.
+[GPL-3.0-or-later](LICENSE). Copyright (C) 2026 Corøna and BlueStar contributors.

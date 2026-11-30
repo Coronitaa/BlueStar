@@ -33,7 +33,6 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
 {
     private readonly IDepotBoxAuthService _authService;
     private readonly IDepotBoxApiClient _apiClient;
-    private readonly ILicenseService _licenseService;
     private readonly INotificationService _notificationService;
     private readonly AppSettingsService _appSettings;
     private readonly ILocalizationService _localizationService;
@@ -43,6 +42,9 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
     private readonly IInstanceManager? _instanceManager;
     private readonly ICacheService? _cacheService;
     private readonly IUpdateService? _updateService;
+
+    /// <summary>The BLU membership card; null only when the host registers no BLU services.</summary>
+    public BluCardViewModel? Blu { get; }
 
     [ObservableProperty]
     private bool _isCheckingForUpdates;
@@ -428,7 +430,6 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
     public SettingsViewModel(
         IDepotBoxAuthService authService,
         IDepotBoxApiClient apiClient,
-        ILicenseService licenseService,
         INotificationService notificationService,
         AppSettingsService appSettings,
         ILocalizationService localizationService,
@@ -438,11 +439,12 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
         IInstanceManager? instanceManager = null,
         ICacheService? cacheService = null,
         IUpdateService? updateService = null,
-        IModApiKeyService? modApiKeyService = null)
+        IModApiKeyService? modApiKeyService = null,
+        IBluMembership? bluMembership = null,
+        IBluActivation? bluActivation = null)
     {
         _authService = authService ?? throw new ArgumentNullException(nameof(authService));
         _apiClient = apiClient ?? throw new ArgumentNullException(nameof(apiClient));
-        _licenseService = licenseService ?? throw new ArgumentNullException(nameof(licenseService));
         _notificationService = notificationService ?? throw new ArgumentNullException(nameof(notificationService));
         _appSettings = appSettings ?? throw new ArgumentNullException(nameof(appSettings));
         _localizationService = localizationService ?? throw new ArgumentNullException(nameof(localizationService));
@@ -452,6 +454,9 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
         _instanceManager = instanceManager;
         _cacheService = cacheService;
         _updateService = updateService;
+        if (bluMembership != null && bluActivation != null)
+            Blu = new BluCardViewModel(bluMembership, bluActivation, localizationService,
+                new BlueStar.App.Services.AccentService(bluMembership, appSettings));
 
         _selectedLanguageOption = _localizationService.CurrentLanguage == "es" ? "Español (Latinoamérica)" : "English";
         _updateButtonText = _localizationService.CurrentLanguage == "es" ? "Buscar actualizaciones" : "Check for updates";
@@ -488,6 +493,7 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
             App.Current?.Dispatcher?.Invoke(() =>
             {
                 PopulateDefaultExploreOptions();
+                Blu?.Relocalize();
                 _ = ScanRequirementsAsync();
             });
         };

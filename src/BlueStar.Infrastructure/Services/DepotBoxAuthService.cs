@@ -8,25 +8,22 @@ using Microsoft.Extensions.Logging;
 namespace BlueStar.Infrastructure.Services;
 
 /// <summary>
-/// Handles DepotBox API credentials, providing secure obfuscated backend key storage for PRO licenses
+/// Handles DepotBox API credentials, providing secure obfuscated backend key storage
 /// and giving absolute precedence to user-provided custom API keys from Settings.
 /// </summary>
 public sealed class DepotBoxAuthService : IDepotBoxAuthService
 {
     private const string ApiKeyStorageKey = "depotbox_api_key";
     private readonly ISecureStorage _secureStorage;
-    private readonly ILicenseService _licenseService;
     private readonly BlueStar.Infrastructure.Storage.AppSettingsService? _appSettings;
     private readonly ILogger<DepotBoxAuthService> _logger;
 
     public DepotBoxAuthService(
         ISecureStorage secureStorage,
-        ILicenseService licenseService,
         ILogger<DepotBoxAuthService> logger,
         BlueStar.Infrastructure.Storage.AppSettingsService? appSettings = null)
     {
         _secureStorage = secureStorage ?? throw new ArgumentNullException(nameof(secureStorage));
-        _licenseService = licenseService ?? throw new ArgumentNullException(nameof(licenseService));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _appSettings = appSettings;
     }
@@ -61,7 +58,7 @@ public sealed class DepotBoxAuthService : IDepotBoxAuthService
             return DepotBoxAuthSource.CustomOverride;
         }
 
-        if (!string.IsNullOrWhiteSpace(_appSettings?.DefaultApiKey) || _licenseService.IsProLicenseActive)
+        if (!string.IsNullOrWhiteSpace(_appSettings?.DefaultApiKey))
         {
             return DepotBoxAuthSource.DefaultBackend;
         }

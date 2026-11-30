@@ -19,6 +19,16 @@
     <SolidColorBrush x:Key="AccentTranslucentBrush" Color="{StaticResource AccentTranslucentColor}"/>
     <SolidColorBrush x:Key="AccentBgBrush" Color="{StaticResource AccentTranslucentColor}"/>
     <SolidColorBrush x:Key="AccentGlowBrush" Color="{StaticResource AccentGlowColor}"/>
+    <!-- AccentService repaints every Accent* key for BLU members who picked another colour. -->
+    <SolidColorBrush x:Key="AccentTextBrush" Color="#7CC0FF"/>
+    <SolidColorBrush x:Key="AccentOnBrush" Color="#FFFFFF"/>
+    <SolidColorBrush x:Key="AccentButtonTextBrush" Color="#FAFAFA"/>
+    <SolidColorBrush x:Key="AccentTint16Brush" Color="#161B90FF"/>
+    <SolidColorBrush x:Key="AccentTint20Brush" Color="#201B90FF"/>
+    <SolidColorBrush x:Key="AccentTint35Brush" Color="#351B90FF"/>
+    <SolidColorBrush x:Key="AccentTint50Brush" Color="#501B90FF"/>
+    <SolidColorBrush x:Key="AccentHoverTint25Brush" Color="#253B82F6"/>
+    <SolidColorBrush x:Key="AccentHoverTint40Brush" Color="#403B82F6"/>
 
     <!-- ── Play Action Palette (aqua green) ── -->
     <Color x:Key="PlayColor">#14B8A6</Color>

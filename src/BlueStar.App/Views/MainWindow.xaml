@@ -861,7 +861,7 @@
                         <Path Data="{StaticResource IconStar}"
                               Fill="{StaticResource AccentBrush}">
                             <Path.Effect>
-                                <DropShadowEffect Color="#1B90FF" BlurRadius="18" ShadowDepth="0" Opacity="0.9"/>
+                                <DropShadowEffect Color="{StaticResource AccentColor}" BlurRadius="18" ShadowDepth="0" Opacity="0.9"/>
                             </Path.Effect>
                         </Path>
                     </Viewbox>

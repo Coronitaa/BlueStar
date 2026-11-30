@@ -33,7 +33,6 @@ public class BrowseSearchInteractionTests : IDisposable
     private readonly Mock<IUpdateService> _mockUpdate = new();
     private readonly Mock<IBackgroundTaskService> _mockBackgroundTask = new();
     private readonly Mock<IDepotBoxAuthService> _mockAuth = new();
-    private readonly Mock<ILicenseService> _mockLicense = new();
     private readonly Mock<ILocalizationService> _mockLocalization = new();
 
     public BrowseSearchInteractionTests()
@@ -114,7 +113,6 @@ public class BrowseSearchInteractionTests : IDisposable
             var settingsVm = new SettingsViewModel(
                 _mockAuth.Object,
                 _mockApiClient.Object,
-                _mockLicense.Object,
                 _mockNotification.Object,
                 _appSettings,
                 _mockLocalization.Object,
@@ -158,7 +156,6 @@ public class BrowseSearchInteractionTests : IDisposable
             var settingsVm = new SettingsViewModel(
                 _mockAuth.Object,
                 _mockApiClient.Object,
-                _mockLicense.Object,
                 _mockNotification.Object,
                 _appSettings,
                 _mockLocalization.Object,

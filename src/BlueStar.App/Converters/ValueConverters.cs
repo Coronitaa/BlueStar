@@ -697,7 +697,7 @@ public sealed class ResourceKeyConverter : IValueConverter
 /// </summary>
 public sealed class TagTypeToBrushConverter : IValueConverter
 {
-    private static readonly SolidColorBrush Accent = new(Color.FromRgb(27, 144, 255));
+    private static readonly SolidColorBrush Accent = new(Services.AccentService.Map(Color.FromRgb(27, 144, 255)));
     private static readonly SolidColorBrush Green = new(Color.FromRgb(16, 185, 129));
     private static readonly SolidColorBrush Purple = new(Color.FromRgb(167, 139, 250));
     private static readonly SolidColorBrush Amber = new(Color.FromRgb(245, 158, 11));
@@ -732,7 +732,7 @@ public sealed class TagTypeToBrushConverter : IValueConverter
 /// </summary>
 public sealed class TagTypeToBgBrushConverter : IValueConverter
 {
-    private static readonly SolidColorBrush AccentBg = new(Color.FromArgb(0x20, 27, 144, 255));
+    private static readonly SolidColorBrush AccentBg = new(Services.AccentService.Map(Color.FromArgb(0x20, 27, 144, 255)));
     private static readonly SolidColorBrush GreenBg = new(Color.FromArgb(0x20, 16, 185, 129));
     private static readonly SolidColorBrush PurpleBg = new(Color.FromArgb(0x25, 167, 139, 250));
     private static readonly SolidColorBrush AmberBg = new(Color.FromArgb(0x20, 245, 158, 11));
@@ -765,7 +765,7 @@ public sealed class TagTypeToBgBrushConverter : IValueConverter
 /// </summary>
 public sealed class TagTypeToBorderBrushConverter : IValueConverter
 {
-    private static readonly SolidColorBrush AccentBorder = new(Color.FromArgb(0x50, 27, 144, 255));
+    private static readonly SolidColorBrush AccentBorder = new(Services.AccentService.Map(Color.FromArgb(0x50, 27, 144, 255)));
     private static readonly SolidColorBrush GreenBorder = new(Color.FromArgb(0x50, 16, 185, 129));
     private static readonly SolidColorBrush PurpleBorder = new(Color.FromArgb(0x60, 167, 139, 250));
     private static readonly SolidColorBrush AmberBorder = new(Color.FromArgb(0x50, 245, 158, 11));

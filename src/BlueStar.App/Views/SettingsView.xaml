@@ -41,13 +41,13 @@
                                                         <ColumnDefinition Width="Auto"/>
                                                         <ColumnDefinition Width="*"/>
                                                     </Grid.ColumnDefinitions>
-                                                    <Border Grid.Column="0" Background="#161B90FF"
-                                                            BorderBrush="#351B90FF" BorderThickness="1"
+                                                    <Border Grid.Column="0" Background="{StaticResource AccentTint16Brush}"
+                                                            BorderBrush="{StaticResource AccentTint35Brush}" BorderThickness="1"
                                                             Width="40" Height="40" CornerRadius="{StaticResource RadiusSm}"
                                                             VerticalAlignment="Center" Margin="0,0,14,0">
                                                         <Viewbox Width="20" Height="20" HorizontalAlignment="Center" VerticalAlignment="Center">
                                                             <Canvas Width="24" Height="24">
-                                                                <Path Fill="#1B90FF" Data="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8z"/>
+                                                                <Path Fill="{StaticResource AccentBrush}" Data="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8z"/>
                                                                 <Path Fill="#FFFFFF" Data="M12 4.04c.83 1.2 1.48 2.53 1.91 3.96h-3.82c.43-1.43 1.08-2.76 1.91-3.96zM4.26 14A8.2 8.2 0 0 1 4 12c0-.69.1-1.36.26-2h3.38a16.5 16.5 0 0 0 0 4H4.26zm.84 2h2.95c.32 1.25.78 2.45 1.38 3.56A7.99 7.99 0 0 1 5.1 16zm2.95-8H5.1a7.99 7.99 0 0 1 4.33-3.56A15.6 15.6 0 0 0 8.05 8zM12 19.96c-.83-1.2-1.48-2.53-1.91-3.96h3.82c-.43 1.43-1.08 2.76-1.91 3.96zM14.34 14H9.66a14.7 14.7 0 0 1 0-4h4.68a14.7 14.7 0 0 1 0 4zm.25 5.56c.6-1.11 1.06-2.31 1.38-3.56h2.95a8.03 8.03 0 0 1-4.33 3.56zM16.36 14a16.5 16.5 0 0 0 0-4h3.38c.16.64.26 1.31.26 2s-.1 1.36-.26 2h-3.38z"/>
                                                             </Canvas>
                                                         </Viewbox>
@@ -447,13 +447,13 @@
                                                         <ColumnDefinition Width="Auto"/>
                                                         <ColumnDefinition Width="*"/>
                                                     </Grid.ColumnDefinitions>
-                                                    <Border Grid.Column="0" Background="#161B90FF"
-                                                            BorderBrush="#351B90FF" BorderThickness="1"
+                                                    <Border Grid.Column="0" Background="{StaticResource AccentTint16Brush}"
+                                                            BorderBrush="{StaticResource AccentTint35Brush}" BorderThickness="1"
                                                             Width="40" Height="40" CornerRadius="{StaticResource RadiusSm}"
                                                             VerticalAlignment="Center" Margin="0,0,14,0">
                                                         <Viewbox Width="20" Height="20" HorizontalAlignment="Center" VerticalAlignment="Center">
                                                             <Canvas Width="24" Height="24">
-                                                                <Path Fill="#1B90FF" Data="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8z"/>
+                                                                <Path Fill="{StaticResource AccentBrush}" Data="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8z"/>
                                                                 <Path Fill="#FFFFFF" Data="M12 6.5l1.6 3.9 3.9 1.6-3.9 1.6-1.6 3.9-1.6-3.9-3.9-1.6 3.9-1.6 1.6-3.9z"/>
                                                             </Canvas>
                                                         </Viewbox>
@@ -481,12 +481,12 @@
                                                                 <ColumnDefinition Width="*"/>
                                                             </Grid.ColumnDefinitions>
                                                             <Border Grid.Column="0" Width="30" Height="30" CornerRadius="6"
-                                                                    Background="#161B90FF"
-                                                                    BorderBrush="#351B90FF" BorderThickness="1"
+                                                                    Background="{StaticResource AccentTint16Brush}"
+                                                                    BorderBrush="{StaticResource AccentTint35Brush}" BorderThickness="1"
                                                                     VerticalAlignment="Center" Margin="0,0,10,0">
                                                                 <Viewbox Width="15" Height="15" HorizontalAlignment="Center" VerticalAlignment="Center">
                                                                     <Canvas Width="24" Height="24">
-                                                                        <Path Fill="#1B90FF" Data="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8z"/>
+                                                                        <Path Fill="{StaticResource AccentBrush}" Data="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 18c-4.41 0-8-3.59-8-8s3.59-8 8-8 8 3.59 8 8-3.59 8-8 8z"/>
                                                                         <Path Fill="#FFFFFF" Data="M12 6.5l1.6 3.9 3.9 1.6-3.9 1.6-1.6 3.9-1.6-3.9-3.9-1.6 3.9-1.6 1.6-3.9z"/>
                                                                     </Canvas>
                                                                 </Viewbox>
@@ -561,12 +561,12 @@
                                                                 <ColumnDefinition Width="*"/>
                                                             </Grid.ColumnDefinitions>
                                                             <Border Grid.Column="0" Width="30" Height="30" CornerRadius="6"
-                                                                    Background="#161B90FF"
-                                                                    BorderBrush="#351B90FF" BorderThickness="1"
+                                                                    Background="{StaticResource AccentTint16Brush}"
+                                                                    BorderBrush="{StaticResource AccentTint35Brush}" BorderThickness="1"
                                                                     VerticalAlignment="Center" Margin="0,0,10,0">
                                                                 <Viewbox Width="15" Height="15" HorizontalAlignment="Center" VerticalAlignment="Center">
                                                                     <Canvas Width="24" Height="24">
-                                                                        <Path Fill="#1B90FF" Data="M3 6h10v2H3zm0 5h7v2H3zm0 5h4v2H3z"/>
+                                                                        <Path Fill="{StaticResource AccentBrush}" Data="M3 6h10v2H3zm0 5h7v2H3zm0 5h4v2H3z"/>
                                                                         <Path Fill="#FFFFFF" Data="M18 19l4-4h-3V6h-2v9h-3l4 4z"/>
                                                                     </Canvas>
                                                                 </Viewbox>
@@ -944,19 +944,19 @@
 
                         <!-- Check Updates / Install Update Header Button -->
                         <Button Grid.Column="2"
-                                Content="{Binding UpdateButtonText}"
                                 Command="{Binding CheckOrInstallUpdateCommand}"
                                 IsEnabled="{Binding IsCheckingForUpdates, Converter={StaticResource InverseBoolConverter}}"
                                 Padding="14,8"
                                 FontSize="12"
                                 VerticalAlignment="Center"
                                 Margin="16,0,0,0">
+                            <TextBlock Text="{Binding UpdateButtonText}" Style="{StaticResource AccentAwareText}"/>
                             <Button.Style>
                                 <Style TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
                                     <Style.Triggers>
                                         <DataTrigger Binding="{Binding HasUpdateAvailable}" Value="True">
                                             <Setter Property="Background" Value="{StaticResource AccentBrush}"/>
-                                            <Setter Property="Foreground" Value="#FFFFFF"/>
+                                            <Setter Property="Foreground" Value="{StaticResource AccentOnBrush}"/>
                                             <Setter Property="BorderThickness" Value="0"/>
                                         </DataTrigger>
                                     </Style.Triggers>
@@ -1284,6 +1284,128 @@
                     </Border>
                 </StackPanel>
             </Border>
+
+            <!-- ═══ BLU MEMBERSHIP SECTION ═══ -->
+            <Expander x:Name="BluCard" Style="{StaticResource SettingsExpanderCard}" Margin="0,20,0,0"
+                      DataContext="{Binding Blu}" IsExpanded="{Binding IsExpanded, Mode=TwoWay}"
+                      AutomationProperties.Name="{DynamicResource String_BluTitle}">
+                <Expander.Header>
+                    <StackPanel Margin="0,0,12,0">
+                        <TextBlock Text="{DynamicResource String_BluTitle}" Style="{StaticResource H2}" Margin="0,0,0,3"/>
+                        <TextBlock Text="{DynamicResource String_BluDesc}" Style="{StaticResource Caption}" TextWrapping="Wrap"/>
+                    </StackPanel>
+                </Expander.Header>
+                <StackPanel Margin="0,4,0,0">
+                    <DockPanel Margin="0,0,0,10"
+                               Visibility="{Binding IsMember, Converter={StaticResource BoolToVisibilityConverter}}">
+                        <Border Background="{StaticResource AccentBrush}" CornerRadius="{StaticResource RadiusXs}"
+                                Padding="8,2" Margin="0,0,10,0" VerticalAlignment="Center">
+                            <TextBlock Text="{DynamicResource String_BluBadge}" FontSize="11" FontWeight="Bold"
+                                       Foreground="{StaticResource InverseTextBrush}"/>
+                        </Border>
+                        <TextBlock Text="{DynamicResource String_BluThanks}" Style="{StaticResource BodySmall}"
+                                   TextWrapping="Wrap" VerticalAlignment="Center"/>
+                    </DockPanel>
+                    <TextBlock Text="{Binding StatusText}" Style="{StaticResource BodySmall}" TextWrapping="Wrap"/>
+                    <TextBlock Text="{Binding MemberUntilText}" Style="{StaticResource Muted}" Margin="0,4,0,0"
+                               Visibility="{Binding MemberUntilText, Converter={StaticResource NullToVisibilityConverter}}"/>
+
+                    <TextBlock Text="{DynamicResource String_BluAccentTitle}" Style="{StaticResource CaptionBold}" Margin="0,14,0,6"/>
+                    <ItemsControl x:Name="AccentSwatches" ItemsSource="{Binding Swatches}" IsEnabled="{Binding IsMember}"
+                                  Focusable="False" IsTabStop="False">
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <WrapPanel/>
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <RadioButton GroupName="BluAccent" IsChecked="{Binding IsSelected, Mode=TwoWay}"
+                                             AutomationProperties.Name="{Binding Name}" ToolTip="{Binding Name}"
+                                             Foreground="{StaticResource SecondaryTextBrush}" Cursor="Hand"
+                                             Margin="0,0,8,4" FocusVisualStyle="{StaticResource ModernFocusVisualSm}">
+                                    <RadioButton.Template>
+                                        <ControlTemplate TargetType="RadioButton">
+                                            <StackPanel x:Name="Root" Width="64" Background="Transparent">
+                                                <!-- Selected: a ring, a check mark and a bold name, so it does not rely on colour. -->
+                                                <Border x:Name="Ring" Width="38" Height="38" CornerRadius="19" BorderThickness="2"
+                                                        BorderBrush="Transparent" Margin="0,3,0,4">
+                                                    <Grid Margin="3">
+                                                        <Ellipse Fill="{Binding Brush}"/>
+                                                        <Path x:Name="Check" Data="{StaticResource IconCheck}" Visibility="Collapsed"
+                                                              Fill="{StaticResource InverseTextBrush}" Stretch="Uniform" Width="13" Height="13"/>
+                                                    </Grid>
+                                                </Border>
+                                                <TextBlock x:Name="Label" Text="{Binding Name}" FontSize="11" TextAlignment="Center"
+                                                           TextWrapping="Wrap" Foreground="{TemplateBinding Foreground}" Margin="0,0,0,3"/>
+                                            </StackPanel>
+                                            <ControlTemplate.Triggers>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter TargetName="Ring" Property="BorderBrush" Value="{StaticResource StrongBorderBrush}"/>
+                                                </Trigger>
+                                                <Trigger Property="IsChecked" Value="True">
+                                                    <Setter TargetName="Check" Property="Visibility" Value="Visible"/>
+                                                    <Setter TargetName="Ring" Property="BorderBrush" Value="{StaticResource PrimaryTextBrush}"/>
+                                                    <Setter TargetName="Label" Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
+                                                    <Setter TargetName="Label" Property="FontWeight" Value="Bold"/>
+                                                </Trigger>
+                                                <Trigger Property="IsEnabled" Value="False">
+                                                    <Setter TargetName="Root" Property="Opacity" Value="0.45"/>
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </RadioButton.Template>
+                                </RadioButton>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                    <TextBlock Text="{DynamicResource String_BluAccentLocked}" Style="{StaticResource Muted}"
+                               TextWrapping="Wrap" Margin="0,4,0,0"
+                               Visibility="{Binding IsMember, Converter={StaticResource InverseBoolToVisibilityConverter}}"/>
+                    <TextBlock Text="{DynamicResource String_BluAccentRestart}" Style="{StaticResource BodySmall}"
+                               TextWrapping="Wrap" Margin="0,4,0,0" AutomationProperties.LiveSetting="Polite"
+                               Visibility="{Binding RestartNeeded, Converter={StaticResource BoolToVisibilityConverter}}"/>
+
+                    <TextBlock Text="{DynamicResource String_BluCodeLabel}" Style="{StaticResource CaptionBold}" Margin="0,14,0,6"/>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBox Style="{StaticResource DarkTextBox}" MaxLength="64"
+                                 CharacterCasing="Upper" IsReadOnly="{Binding IsBusy}"
+                                 Text="{Binding CodeInput, UpdateSourceTrigger=PropertyChanged}"
+                                 AutomationProperties.Name="{DynamicResource String_BluCodeLabel}">
+                            <TextBox.InputBindings>
+                                <KeyBinding Key="Return" Command="{Binding ActivateCommand}"/>
+                            </TextBox.InputBindings>
+                        </TextBox>
+                        <Button Grid.Column="1" Style="{StaticResource PrimaryButton}" Padding="16,8" Margin="10,0,0,0"
+                                Content="{DynamicResource String_BluActivateBtn}"
+                                Command="{Binding ActivateCommand}"/>
+                    </Grid>
+                    <TextBlock Text="{DynamicResource String_BluSlotNote}" Style="{StaticResource Muted}"
+                               TextWrapping="Wrap" Margin="0,8,0,0"/>
+
+                    <StackPanel Margin="0,12,0,0" Visibility="{Binding IsBusy, Converter={StaticResource BoolToVisibilityConverter}}">
+                        <ProgressBar Height="4" IsIndeterminate="True" Margin="0,0,0,6"/>
+                        <TextBlock Text="{DynamicResource String_BluActivating}" Style="{StaticResource Caption}"/>
+                    </StackPanel>
+                    <TextBlock Text="{Binding Message}" TextWrapping="Wrap" Margin="0,12,0,0"
+                               AutomationProperties.LiveSetting="Polite"
+                               Visibility="{Binding Message, Converter={StaticResource NullToVisibilityConverter}}">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock" BasedOn="{StaticResource BodySmall}">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsError}" Value="True">
+                                        <Setter Property="Foreground" Value="{StaticResource DangerBrush}"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                </StackPanel>
+            </Expander>
 
         </StackPanel>
     </ScrollViewer>

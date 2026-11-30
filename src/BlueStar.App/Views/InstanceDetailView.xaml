@@ -256,7 +256,7 @@
                                         Command="{Binding ResumeDownloadCommand}"
                                         IsEnabled="{Binding ActiveJob.IsCanceling, Converter={StaticResource InverseBoolConverter}}"
                                         Visibility="{Binding ActiveJob.CanResume, Converter={StaticResource BoolToVisibilityConverter}}">
-                                    <Path Data="{StaticResource IconPlay}" Fill="White" Width="10" Height="10" Stretch="Uniform" Margin="1,0,0,0"/>
+                                    <Path Data="{StaticResource IconPlay}" Fill="{StaticResource AccentOnBrush}" Width="10" Height="10" Stretch="Uniform" Margin="1,0,0,0"/>
                                 </Button>
 
                                 <!-- Cancel / Stop Button (⏹) -->
@@ -290,7 +290,7 @@
                                         ToolTip="{DynamicResource String_RetryAction}"
                                         Command="{Binding RetryDownloadCommand}"
                                         Visibility="{Binding ActiveJob.CanRetry, Converter={StaticResource BoolToVisibilityConverter}}">
-                                    <Path Data="{StaticResource IconRefresh}" Fill="White" Width="11" Height="11" Stretch="Uniform"/>
+                                    <Path Data="{StaticResource IconRefresh}" Fill="{StaticResource AccentOnBrush}" Width="11" Height="11" Stretch="Uniform"/>
                                 </Button>
                             </StackPanel>
                         </Grid>
@@ -4222,7 +4222,7 @@
                                 Padding="16,12"
                                 Command="{Binding SubmitFeedbackPositiveCommand}">
                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
-                                <Path Data="{StaticResource IconThumbUp}" Fill="White" Width="16" Height="16" Stretch="Uniform" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                                <Path Data="{StaticResource IconThumbUp}" Fill="{StaticResource AccentOnBrush}" Width="16" Height="16" Stretch="Uniform" Margin="0,0,8,0" VerticalAlignment="Center"/>
                                 <TextBlock Text="{DynamicResource String_FeedbackYesWorked}" VerticalAlignment="Center" FontWeight="SemiBold"/>
                             </StackPanel>
                         </Button>

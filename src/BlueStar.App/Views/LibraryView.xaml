@@ -1868,7 +1868,7 @@
                                                         <ColumnDefinition Width="10"/>
                                                         <ColumnDefinition Width="Auto"/>
                                                     </Grid.ColumnDefinitions>
-                                                    <Border Grid.Column="0" CornerRadius="4" Height="36" Background="{StaticResource SurfaceCardBrush}">
+                                                    <Border Grid.Column="0" CornerRadius="4" Width="36" Height="36" ClipToBounds="True" Background="{StaticResource SurfaceCardBrush}">
                                                         <Grid>
                                                             <Path Data="{StaticResource IconEpicGames}" Fill="#E2E8F0" Stretch="Uniform" Width="18" Height="18"
                                                                   HorizontalAlignment="Center" VerticalAlignment="Center"
@@ -1876,6 +1876,10 @@
                                                             <Path Data="{StaticResource IconMicrosoftStore}" Fill="#00A4EF" Stretch="Uniform" Width="16" Height="16"
                                                                   HorizontalAlignment="Center" VerticalAlignment="Center"
                                                                   Visibility="{Binding IsMicrosoftStore, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                                            <Image Source="{Binding LogoPath, Converter={StaticResource CachedImageConverter}}"
+                                                                   Stretch="UniformToFill"
+                                                                   RenderOptions.BitmapScalingMode="HighQuality"
+                                                                   Visibility="{Binding HasLogo, Converter={StaticResource BoolToVisibilityConverter}}"/>
                                                         </Grid>
                                                     </Border>
                                                     <StackPanel Grid.Column="2" VerticalAlignment="Center">

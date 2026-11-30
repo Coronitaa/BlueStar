@@ -985,7 +985,7 @@
                                                     <!-- OS Platforms Tags -->
                                                     <WrapPanel Grid.Row="3" Orientation="Horizontal" Margin="16,2,16,0">
                                                         <Border CornerRadius="{StaticResource RadiusSm}" Padding="6,2" Margin="0,0,5,4"
-                                                                Background="#201B90FF" BorderBrush="#501B90FF" BorderThickness="1"
+                                                                Background="{StaticResource AccentTint20Brush}" BorderBrush="{StaticResource AccentTint50Brush}" BorderThickness="1"
                                                                 Visibility="{Binding HasWindows, Converter={StaticResource BoolToVisibilityConverter}}">
                                                             <TextBlock Text="⊞ Windows" FontSize="10" FontWeight="Normal" Foreground="{StaticResource AccentBrush}"/>
                                                         </Border>

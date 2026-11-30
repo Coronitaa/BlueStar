@@ -11,7 +11,7 @@
 
 BlueStar Launcher ("BlueStar", "the Application", "we", "our") is a desktop game management and launcher application for Windows. This Privacy Policy explains what information the Application collects, how it is used, and your rights regarding your data.
 
-BlueStar is an open-source project licensed under [CC BY-NC-SA 4.0](https://github.com/Coronitaa/BlueStar/blob/main/LICENSE). You can review the full source code at [github.com/Coronitaa/BlueStar](https://github.com/Coronitaa/BlueStar).
+BlueStar is an open-source project licensed under [GPL-3.0-or-later](https://github.com/Coronitaa/BlueStar/blob/main/LICENSE). You can review the full source code at [github.com/Coronitaa/BlueStar](https://github.com/Coronitaa/BlueStar).
 
 ---
 
@@ -125,7 +125,7 @@ When you use features that connect to third-party services, those services' priv
 BlueStar is open-source software. You can verify all data handling practices by reviewing the source code:
 
 - **Repository:** [github.com/Coronitaa/BlueStar](https://github.com/Coronitaa/BlueStar)
-- **License:** [CC BY-NC-SA 4.0](https://github.com/Coronitaa/BlueStar/blob/main/LICENSE)
+- **License:** [GPL-3.0-or-later](https://github.com/Coronitaa/BlueStar/blob/main/LICENSE)
 
 Every network request, file operation, and data storage mechanism is visible in the source code.
 

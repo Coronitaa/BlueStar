@@ -175,7 +175,7 @@
                             <Trigger Property="IsMouseOver" Value="True">
                                 <Setter TargetName="Chrome" Property="Background" Value="{StaticResource AccentBrush}"/>
                                 <Setter TargetName="Chrome" Property="BorderBrush" Value="{StaticResource AccentBrush}"/>
-                                <Setter TargetName="Label" Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
+                                <Setter TargetName="Label" Property="Foreground" Value="{StaticResource AccentButtonTextBrush}"/>
                             </Trigger>
                         </ControlTemplate.Triggers>
                     </ControlTemplate>
@@ -1103,9 +1103,9 @@
                         <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                             <Border Padding="8,2" CornerRadius="9"
                                     Background="{StaticResource AccentTranslucentBrush}"
-                                    BorderBrush="{StaticResource InfoBorderBrush}" BorderThickness="1"
+                                    BorderBrush="{StaticResource AccentHoverTint40Brush}" BorderThickness="1"
                                     Visibility="{Binding IsShowingRelated, Converter={StaticResource BoolToVisibilityConverter}}">
-                                <TextBlock FontSize="11" Foreground="#7CC0FF">
+                                <TextBlock FontSize="11" Foreground="{StaticResource AccentTextBrush}">
                                     <Run Text="{Binding ExactMatchCount, Mode=OneWay, StringFormat=N0}"/><Run Text=" "/><Run Text="{DynamicResource String_ExactThenRelated}"/>
                                 </TextBlock>
                             </Border>
@@ -1497,7 +1497,7 @@
                         <Path Data="{StaticResource IconStar}"
                               Fill="{StaticResource AccentBrush}">
                             <Path.Effect>
-                                <DropShadowEffect Color="#1B90FF" BlurRadius="18" ShadowDepth="0" Opacity="0.9"/>
+                                <DropShadowEffect Color="{StaticResource AccentColor}" BlurRadius="18" ShadowDepth="0" Opacity="0.9"/>
                             </Path.Effect>
                         </Path>
                     </Viewbox>

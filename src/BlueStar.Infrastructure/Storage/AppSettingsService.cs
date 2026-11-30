@@ -464,6 +464,16 @@ public sealed class AppSettingsService
         await SaveAsync().ConfigureAwait(false);
     }
 
+    /// <summary>Id of the BLU accent colour last chosen; null until one is.</summary>
+    public string? AccentId => _current.AccentId;
+
+    /// <summary>Persists the chosen accent colour. It stays saved when the membership ends.</summary>
+    public async Task SetAccentAsync(string accentId)
+    {
+        _current = _current with { AccentId = accentId };
+        await SaveAsync().ConfigureAwait(false);
+    }
+
     /// <summary>Linux Wine/Proton settings (Settings, "Compatibilidad (Wine/Proton)").</summary>
     public BlueStar.Core.Models.CompatSettings Compat => _current.Compat ?? new BlueStar.Core.Models.CompatSettings();
 
@@ -484,6 +494,7 @@ public sealed class AppSettingsService
     private sealed record AppSettings
     {
         public string? Language { get; init; }
+        public string? AccentId { get; init; }
         public string? LastInstallDirectory { get; init; }
         public string? DefaultDownloadDirectory { get; init; }
         public bool DeleteDepotsAfterInstall { get; init; } = true;
