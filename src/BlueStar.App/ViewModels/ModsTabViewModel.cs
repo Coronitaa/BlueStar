@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using BlueStar.Core.Interfaces;
 using BlueStar.Core.Models;
+using BlueStar.Infrastructure.Mods.Ue4ss;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Microsoft.Extensions.Logging;
@@ -67,9 +68,11 @@ public sealed partial class ModsTabViewModel : ObservableObject
     private readonly IWorkshopModFetcher? _workshopFetcher;
     private readonly IWorkshopService? _workshopService;
     private readonly IBepInExService? _bepInExService;
+    private readonly IUe4ssService? _ue4ssService;
     private readonly IThunderstoreService? _thunderstoreService;
     private readonly ICurseForgeService? _curseForgeService;
     private readonly INexusModsService? _nexusModsService;
+    private readonly IBluMembership? _bluMembership;
     private ModPackage? _pendingPackage;
     private Task? _checkProvidersTask;
 
@@ -83,8 +86,14 @@ public sealed partial class ModsTabViewModel : ObservableObject
         IBepInExService? bepInExService = null,
         IThunderstoreService? thunderstoreService = null,
         ICurseForgeService? curseForgeService = null,
-        INexusModsService? nexusModsService = null)
+        INexusModsService? nexusModsService = null,
+        IBluMembership? bluMembership = null,
+        IUe4ssService? ue4ssService = null)
     {
+        _bluMembership = bluMembership;
+        _ue4ssService = ue4ssService;
+        Ue4ssSettings = new Ue4ssSettingsViewModel(T);
+        RefreshMembership();
         _pipeline = pipeline;
         _legacyRegistry = legacyRegistry;
         _localization = localization;
@@ -151,42 +160,37 @@ public sealed partial class ModsTabViewModel : ObservableObject
     /// <summary>Nexus Mods browser modal of this tab.</summary>
     public NexusBrowserViewModel? Nexus => ModBrowser.Nexus;
 
-    [RelayCommand]
-    public void OpenWorkshop()
-    {
-        if (Instance == null || !HasWorkshopSupport) return;
-        ModBrowser.Open(Instance, HasWorkshopSupport, HasThunderstoreSupport, ThunderstoreCommunity,
-            HasCurseForgeSupport, CurseForgeGameId, HasNexusSupport, NexusGameDomain, preferredProvider: "Workshop");
-    }
+    /// <summary>True when the active BLU membership unlocks the mod manager. Re-read on every <see cref="LoadAsync"/>.</summary>
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsModManagerLocked))]
+    [NotifyPropertyChangedFor(nameof(CanOpenContentBrowser))]
+    private bool _isModManagerUnlocked;
+
+    public bool IsModManagerLocked => !IsModManagerUnlocked;
+
+    // Providers whose terms forbid or leave unclear a paid gate stay free (ModProviderPolicy).
+    private bool IsProviderOpen(bool supported, string provider) =>
+        supported && ModProviderPolicy.IsAvailable(provider, IsModManagerUnlocked);
+
+    /// <summary>True when at least one supported provider is usable with the current membership.</summary>
+    public bool CanOpenContentBrowser =>
+        IsProviderOpen(HasWorkshopSupport, "Workshop") || IsProviderOpen(HasThunderstoreSupport, "Thunderstore")
+        || IsProviderOpen(HasCurseForgeSupport, "CurseForge") || IsProviderOpen(HasNexusSupport, "Nexus");
+
+    /// <summary>Set by the host to navigate to the BLU card in Settings.</summary>
+    public Action? OpenBluAction { get; set; }
 
     [RelayCommand]
-    public void OpenThunderstore()
-    {
-        if (Instance == null || !HasThunderstoreSupport || string.IsNullOrWhiteSpace(ThunderstoreCommunity)) return;
-        ModBrowser.Open(Instance, HasWorkshopSupport, HasThunderstoreSupport, ThunderstoreCommunity,
-            HasCurseForgeSupport, CurseForgeGameId, HasNexusSupport, NexusGameDomain, preferredProvider: "Thunderstore");
-    }
+    private void OpenBlu() => OpenBluAction?.Invoke();
 
-    [RelayCommand]
-    public void OpenCurseForge()
-    {
-        if (Instance == null || !HasCurseForgeSupport || !CurseForgeGameId.HasValue) return;
-        ModBrowser.Open(Instance, HasWorkshopSupport, HasThunderstoreSupport, ThunderstoreCommunity,
-            HasCurseForgeSupport, CurseForgeGameId, HasNexusSupport, NexusGameDomain, preferredProvider: "CurseForge");
-    }
-
-    [RelayCommand]
-    public void OpenNexus()
-    {
-        if (Instance == null || !HasNexusSupport || string.IsNullOrWhiteSpace(NexusGameDomain)) return;
-        ModBrowser.Open(Instance, HasWorkshopSupport, HasThunderstoreSupport, ThunderstoreCommunity,
-            HasCurseForgeSupport, CurseForgeGameId, HasNexusSupport, NexusGameDomain, preferredProvider: "Nexus");
-    }
+    // No membership service (null) fails closed.
+    public bool RefreshMembership() => IsModManagerUnlocked = _bluMembership?.GetCurrent().IsActive == true;
 
     [RelayCommand]
     public async Task OpenContentBrowserAsync()
     {
         if (Instance == null) return;
+        RefreshMembership();
 
         if (_checkProvidersTask != null && !_checkProvidersTask.IsCompleted)
         {
@@ -201,10 +205,12 @@ public sealed partial class ModsTabViewModel : ObservableObject
             await CheckProvidersAsync(Instance).ConfigureAwait(true);
         }
 
-        if (!HasModBrowserSupport) return;
+        if (!CanOpenContentBrowser) return;
 
-        ModBrowser.Open(Instance, HasWorkshopSupport, HasThunderstoreSupport, ThunderstoreCommunity,
-            HasCurseForgeSupport, CurseForgeGameId, HasNexusSupport, NexusGameDomain);
+        ModBrowser.Open(Instance, IsProviderOpen(HasWorkshopSupport, "Workshop"),
+            IsProviderOpen(HasThunderstoreSupport, "Thunderstore"), ThunderstoreCommunity,
+            IsProviderOpen(HasCurseForgeSupport, "CurseForge"), CurseForgeGameId,
+            IsProviderOpen(HasNexusSupport, "Nexus"), NexusGameDomain);
     }
 
     public void OpenContentBrowser() => _ = OpenContentBrowserAsync();
@@ -1580,7 +1586,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     public async Task ImportModpackAsync()
     {
         var instance = Instance;
-        if (instance == null) return;
+        if (instance == null || !RefreshMembership()) return;
 
         string? importPath = null;
         if (PickImportModpackFile != null)
@@ -1855,6 +1861,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasAnyProvider))]
     [NotifyPropertyChangedFor(nameof(HasModBrowserSupport))]
+    [NotifyPropertyChangedFor(nameof(CanOpenContentBrowser))]
     [NotifyPropertyChangedFor(nameof(CanShowWorkshopFilter))]
     [NotifyPropertyChangedFor(nameof(WorkshopCardTitle))]
     [NotifyPropertyChangedFor(nameof(NativeModsBlockTitle))]
@@ -1866,6 +1873,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasAnyProvider))]
     [NotifyPropertyChangedFor(nameof(HasModBrowserSupport))]
+    [NotifyPropertyChangedFor(nameof(CanOpenContentBrowser))]
     [NotifyPropertyChangedFor(nameof(CanShowThunderstoreFilter))]
     private bool _hasThunderstoreSupport;
 
@@ -1875,6 +1883,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasAnyProvider))]
     [NotifyPropertyChangedFor(nameof(HasModBrowserSupport))]
+    [NotifyPropertyChangedFor(nameof(CanOpenContentBrowser))]
     [NotifyPropertyChangedFor(nameof(CanShowCurseForgeFilter))]
     private bool _hasCurseForgeSupport;
 
@@ -1884,6 +1893,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasAnyProvider))]
     [NotifyPropertyChangedFor(nameof(HasModBrowserSupport))]
+    [NotifyPropertyChangedFor(nameof(CanOpenContentBrowser))]
     [NotifyPropertyChangedFor(nameof(CanShowNexusFilter))]
     private bool _hasNexusSupport;
 
@@ -1942,10 +1952,10 @@ public sealed partial class ModsTabViewModel : ObservableObject
             HasNexusSupport = !string.IsNullOrWhiteSpace(NexusGameDomain);
 
             ModBrowser.UpdateProviderInfo(
-                HasWorkshopSupport,
-                HasThunderstoreSupport, ThunderstoreCommunity,
-                HasCurseForgeSupport, CurseForgeGameId,
-                HasNexusSupport, NexusGameDomain);
+                IsProviderOpen(HasWorkshopSupport, "Workshop"),
+                IsProviderOpen(HasThunderstoreSupport, "Thunderstore"), ThunderstoreCommunity,
+                IsProviderOpen(HasCurseForgeSupport, "CurseForge"), CurseForgeGameId,
+                IsProviderOpen(HasNexusSupport, "Nexus"), NexusGameDomain);
 
             OnPropertyChanged(nameof(WorkshopCardTitle));
             OnPropertyChanged(nameof(NativeModsBlockTitle));
@@ -1962,6 +1972,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
             IsCheckingProviders = false;
             OnPropertyChanged(nameof(HasAnyProvider));
             OnPropertyChanged(nameof(HasModBrowserSupport));
+            OnPropertyChanged(nameof(CanOpenContentBrowser));
             OnPropertyChanged(nameof(CanShowWorkshopFilter));
             OnPropertyChanged(nameof(CanShowThunderstoreFilter));
             OnPropertyChanged(nameof(CanShowCurseForgeFilter));
@@ -2037,7 +2048,6 @@ public sealed partial class ModsTabViewModel : ObservableObject
     public bool IsWorkshopCardVisible => IsNativeModsCardVisible;
 
     public bool IsBepInExCardVisible =>
-        Instance?.Engine?.Type != EngineType.UnrealEngine &&
         (IsEngineSupported || IsEngineInstalled || !string.IsNullOrWhiteSpace(BepInExDirectoryPath));
 
     public bool HasAnyModLoaderCard => IsNativeModsCardVisible || IsBepInExCardVisible;
@@ -2138,6 +2148,12 @@ public sealed partial class ModsTabViewModel : ObservableObject
         var instance = Instance;
         if (instance == null || string.IsNullOrWhiteSpace(instance.InstallPath)) return;
 
+        if (IsUnrealInstance(instance))
+        {
+            await CheckAndLoadUe4ssAsync(instance).ConfigureAwait(true);
+            return;
+        }
+
         var isUnity = (instance.Engine?.Supports(EngineCapabilities.BepInExSupported) == true
                        || instance.Engine?.Type == EngineType.Unity)
                       && instance.Engine?.Type != EngineType.UnrealEngine;
@@ -2195,6 +2211,12 @@ public sealed partial class ModsTabViewModel : ObservableObject
     public async Task InstallOrUpdateEngineAsync()
     {
         var instance = Instance;
+        if (instance != null && IsUnrealInstance(instance))
+        {
+            await InstallUe4ssAsync(instance).ConfigureAwait(true);
+            return;
+        }
+
         if (instance == null || string.IsNullOrWhiteSpace(instance.InstallPath) || SelectedEngineRelease == null || _bepInExService == null)
             return;
 
@@ -2252,6 +2274,12 @@ public sealed partial class ModsTabViewModel : ObservableObject
     public async Task UninstallEngineAsync()
     {
         var instance = Instance;
+        if (instance != null && IsUnrealInstance(instance))
+        {
+            await UninstallUe4ssAsync(instance).ConfigureAwait(true);
+            return;
+        }
+
         if (instance == null || string.IsNullOrWhiteSpace(instance.InstallPath) || _bepInExService == null)
             return;
 
@@ -2393,12 +2421,161 @@ public sealed partial class ModsTabViewModel : ObservableObject
         }
     }
 
+    // ── UE4SS (Unreal Engine mod loader) ──
+
+    /// <summary>Config modal for ue4ss\UE4SS-settings.ini.</summary>
+    public Ue4ssSettingsViewModel Ue4ssSettings { get; }
+
+    [ObservableProperty]
+    private bool _isUe4ssPromptOpen;
+
+    public bool IsUe4ssEngine => Instance != null && IsUnrealInstance(Instance);
+
+    public bool CanConfigureUe4ss => IsUe4ssEngine && IsEngineInstalled;
+
+    private static bool IsUnrealInstance(GameInstance instance) => instance.Engine?.Type == EngineType.UnrealEngine;
+
+    private static bool IsUe4ssModPath(string path) =>
+        path.Replace('/', '\\').Contains("ue4ss\\Mods\\", StringComparison.OrdinalIgnoreCase);
+
+    private async Task CheckAndLoadUe4ssAsync(GameInstance instance)
+    {
+        IsEngineSupported = true;
+        EngineName = "UE4SS";
+        OnPropertyChanged(nameof(IsUe4ssEngine));
+        OnPropertyChanged(nameof(IsBepInExCardVisible));
+        OnPropertyChanged(nameof(HasAnyModLoaderCard));
+        OnPropertyChanged(nameof(HasBothModLoaderCards));
+
+        if (_ue4ssService == null)
+        {
+            IsEngineInstalled = false;
+            EngineVersion = null;
+            return;
+        }
+
+        try
+        {
+            IsLoadingEngine = true;
+            IsEngineInstalled = _ue4ssService.IsInstalled(instance.InstallPath);
+            EngineVersion = await _ue4ssService.GetInstalledVersionAsync(instance.InstallPath, CancellationToken.None).ConfigureAwait(true);
+
+            if (AvailableEngineReleases.Count == 0)
+            {
+                var releases = await _ue4ssService.GetAvailableReleasesAsync(CancellationToken.None).ConfigureAwait(true);
+                foreach (var r in releases) AvailableEngineReleases.Add(r);
+            }
+
+            if (SelectedEngineRelease == null && AvailableEngineReleases.Count > 0)
+            {
+                var cleanCurrent = CleanVersion(EngineVersion);
+                SelectedEngineRelease = AvailableEngineReleases.FirstOrDefault(r =>
+                    !string.IsNullOrWhiteSpace(cleanCurrent) &&
+                    string.Equals(CleanVersion(r.Version), cleanCurrent, StringComparison.OrdinalIgnoreCase)) ?? AvailableEngineReleases[0];
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to inspect UE4SS status for {Instance}", instance.Name);
+        }
+        finally
+        {
+            IsLoadingEngine = false;
+            OnPropertyChanged(nameof(CanConfigureUe4ss));
+            OnPropertyChanged(nameof(IsVersionDifferent));
+            OnPropertyChanged(nameof(CanShowEngineActionButton));
+            OnPropertyChanged(nameof(EngineActionButtonText));
+        }
+    }
+
+    private async Task InstallUe4ssAsync(GameInstance instance)
+    {
+        if (!RefreshMembership() || _ue4ssService == null || SelectedEngineRelease == null || string.IsNullOrWhiteSpace(instance.InstallPath))
+            return;
+
+        IsUe4ssPromptOpen = false;
+        IsLoadingEngine = true;
+        ShowStatus(string.Format(T("String_Ue4ssInstalling", "⏳ Installing UE4SS {0}..."), SelectedEngineRelease.Version), isError: false);
+        try
+        {
+            var ok = await _ue4ssService.InstallAsync(instance.InstallPath, SelectedEngineRelease, null, CancellationToken.None).ConfigureAwait(true);
+            ShowStatus(ok
+                ? string.Format(T("String_Ue4ssInstalled", "✅ UE4SS {0} installed."), SelectedEngineRelease.Version)
+                : T("String_Ue4ssInstallFailed", "❌ Could not install UE4SS. The game's Win64/WinGDK shipping executable was not found, or the download failed."), isError: !ok);
+            if (ok)
+            {
+                await CheckAndLoadUe4ssAsync(instance).ConfigureAwait(true);
+                await LoadAsync().ConfigureAwait(true);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to install UE4SS for {Instance}", instance.Name);
+            ShowStatus(string.Format(T("String_Ue4ssInstallFailedEx", "❌ Could not install UE4SS: {0}"), ex.Message), isError: true);
+        }
+        finally
+        {
+            IsLoadingEngine = false;
+        }
+    }
+
+    private async Task UninstallUe4ssAsync(GameInstance instance)
+    {
+        if (!RefreshMembership() || _ue4ssService == null || string.IsNullOrWhiteSpace(instance.InstallPath)) return;
+
+        IsLoadingEngine = true;
+        ShowStatus(T("String_Ue4ssUninstalling", "⏳ Uninstalling UE4SS..."), isError: false);
+        try
+        {
+            var ok = await _ue4ssService.UninstallAsync(instance.InstallPath, CancellationToken.None).ConfigureAwait(true);
+            ShowStatus(ok
+                ? T("String_Ue4ssUninstalled", "✅ UE4SS uninstalled. Your mods were kept.")
+                : T("String_Ue4ssUninstallFailed", "❌ Could not uninstall UE4SS (no install record found)."), isError: !ok);
+            if (ok)
+            {
+                await CheckAndLoadUe4ssAsync(instance).ConfigureAwait(true);
+                await LoadAsync().ConfigureAwait(true);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to uninstall UE4SS for {Instance}", instance.Name);
+            ShowStatus(string.Format(T("String_Ue4ssUninstallFailedEx", "❌ Could not uninstall UE4SS: {0}"), ex.Message), isError: true);
+        }
+        finally
+        {
+            IsLoadingEngine = false;
+        }
+    }
+
+    [RelayCommand]
+    public async Task InstallUe4ssFromPromptAsync()
+    {
+        IsUe4ssPromptOpen = false;
+        if (Instance != null) await InstallUe4ssAsync(Instance).ConfigureAwait(true);
+    }
+
+    [RelayCommand]
+    public void DismissUe4ssPrompt() => IsUe4ssPromptOpen = false;
+
+    [RelayCommand]
+    public void OpenUe4ssSettings()
+    {
+        var instance = Instance;
+        if (instance == null || !RefreshMembership()) return;
+        var target = Ue4ssPaths.ResolveTarget(instance.InstallPath);
+        if (target == null || !Ue4ssPaths.IsInstalled(target.Directory)) return;
+        Ue4ssSettings.Open(target.Directory, Ue4ssPaths.DetectEngineVersion(target.ExePath));
+    }
+
     [RelayCommand]
     public void OpenEngineFolder()
     {
         var instance = Instance;
         if (instance == null || string.IsNullOrWhiteSpace(instance.InstallPath)) return;
         var bepFolder = Path.Combine(instance.InstallPath, "BepInEx");
+        var ueDir = IsUnrealInstance(instance) ? _ue4ssService?.ResolveTargetDirectory(instance.InstallPath) : null;
+        if (ueDir != null) bepFolder = Ue4ssPaths.BaseDirectory(ueDir);
         var target = Directory.Exists(bepFolder) ? bepFolder : instance.InstallPath;
         try
         {
@@ -2489,6 +2666,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
 
     public async Task InstallDroppedFilesAsync(IEnumerable<string> filePaths)
     {
+        if (!RefreshMembership()) return;
         foreach (var path in filePaths)
         {
             await InstallDroppedFileAsync(path).ConfigureAwait(true);
@@ -2625,6 +2803,11 @@ public sealed partial class ModsTabViewModel : ObservableObject
     /// </summary>
     public async Task<bool> InstallNxmUrlAsync(string nxmUrl)
     {
+        if (!ModProviderPolicy.IsAvailable("Nexus", RefreshMembership()))
+        {
+            OpenBlu();
+            return false;
+        }
         var instance = Instance;
         if (string.IsNullOrWhiteSpace(nxmUrl) || _nexusModsService == null || instance == null)
             return false;
@@ -2690,6 +2873,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     [RelayCommand]
     public async Task LoadAsync()
     {
+        RefreshMembership();
         var instance = Instance;
         if (instance == null || string.IsNullOrWhiteSpace(instance.InstallPath)) return;
 
@@ -2726,6 +2910,9 @@ public sealed partial class ModsTabViewModel : ObservableObject
             BepInExDirectoryPath = (isUnity || (instance.Engine?.Type != EngineType.UnrealEngine && Directory.Exists(Path.Combine(instance.InstallPath, "BepInEx"))))
                 ? Path.Combine(instance.InstallPath, "BepInEx", "plugins")
                 : null;
+
+            if (IsUnrealInstance(instance) && Ue4ssPaths.ResolveTarget(instance.InstallPath) is { } ueTarget)
+                BepInExDirectoryPath = Ue4ssPaths.ModsDirectory(ueTarget.Directory);
 
             ModsDirectoryPath = WorkshopDirectoryPath ?? BepInExDirectoryPath ?? legacy?.GetModsDirectory(instance) ?? instance.InstallPath;
 
@@ -2782,7 +2969,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     [RelayCommand(CanExecute = nameof(IsIdle))]
     public async Task InstallFromFileAsync()
     {
-        if (Instance == null) return;
+        if (Instance == null || !RefreshMembership()) return;
 
         var path = PickModFile();
         if (string.IsNullOrWhiteSpace(path)) return;
@@ -2849,6 +3036,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
                     ShowStatus(string.Format(T("String_ModInstalled", "✅ {0} installed ({1} files)."),
                         package.Name, result.Record?.Files.Count ?? 0), isError: false);
                     await LoadAsync().ConfigureAwait(true);
+                    if (result.Plan?.RequiredLoader == "UE4SS" && !IsEngineInstalled) IsUe4ssPromptOpen = true;
                     break;
 
                 case ModInstallStatus.NeedsConfirmation:
@@ -3212,7 +3400,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
             }
         }
 
-        var isBepInEx = record.Files.Any(f => f.RelativePath.StartsWith("BepInEx", StringComparison.OrdinalIgnoreCase));
+        var isBepInEx = record.Files.Any(f => f.RelativePath.StartsWith("BepInEx", StringComparison.OrdinalIgnoreCase) || IsUe4ssModPath(f.RelativePath));
 
         return new()
         {
@@ -3264,7 +3452,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     private ModListItem FromLegacy(ModItem mod)
     {
         var isBepInEx = mod.Category?.Contains("BepInEx", StringComparison.OrdinalIgnoreCase) == true ||
-                        (!string.IsNullOrWhiteSpace(mod.FilePath) && mod.FilePath.IndexOf("BepInEx", StringComparison.OrdinalIgnoreCase) >= 0);
+                        (!string.IsNullOrWhiteSpace(mod.FilePath) && (mod.FilePath.IndexOf("BepInEx", StringComparison.OrdinalIgnoreCase) >= 0 || IsUe4ssModPath(mod.FilePath)));
 
         var isWorkshop = mod.Category?.Contains("Workshop", StringComparison.OrdinalIgnoreCase) == true ||
                          (!string.IsNullOrWhiteSpace(mod.FilePath) && (

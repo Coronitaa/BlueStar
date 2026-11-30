@@ -543,6 +543,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     [NotifyPropertyChangedFor(nameof(ForceInstallAllDlcs))]
     [NotifyPropertyChangedFor(nameof(CanDownloadAndInstallDlcs))]
     [NotifyPropertyChangedFor(nameof(CoverBannerImage))]
+    [NotifyPropertyChangedFor(nameof(HeroBannerImage))]
     [NotifyPropertyChangedFor(nameof(IsInstalled))]
     [NotifyPropertyChangedFor(nameof(CanDeployEmulator))]
     [NotifyPropertyChangedFor(nameof(ShowDownloadButton))]
@@ -605,6 +606,21 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
     [ObservableProperty]
     private ArtworkSlotViewModel? _instanceLogoArtwork;
+
+    /// <summary>Wide hero art (library_hero) for the big banners; falls back to the cover banner.</summary>
+    public System.Windows.Media.ImageSource? HeroBannerImage
+    {
+        get
+        {
+            if (HeroArtwork?.HasImage == true && HeroArtwork.ImageSource != null)
+                return HeroArtwork.ImageSource;
+
+            var url = Instance?.FeaturedImageUrl;
+            return string.IsNullOrWhiteSpace(url)
+                ? CoverBannerImage
+                : ImageCacheService.Instance.GetOrLoadImage(url, Instance?.AppId ?? 0) ?? CoverBannerImage;
+        }
+    }
 
     public System.Windows.Media.ImageSource? CoverBannerImage
     {
@@ -717,6 +733,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     {
         if (value == "Mods")
         {
+            ModsTab.RefreshMembership();
             _ = LoadModsAsync();
             _ = ModsTab.CheckAndLoadEngineAsync();
         }
@@ -874,7 +891,6 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     {
         get
         {
-            if (!_appSettings.EnableExperimentalMods) return false;
             if (!IsInstalled) return false;
             if (Instance == null) return false;
 
@@ -2394,13 +2410,14 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         }
         else if (RecommendedEmulatorOption != null)
         {
-            InstallModalSelectedEmulator = string.Equals(RecommendedEmulatorOption.Id, "refix_goldberg", StringComparison.OrdinalIgnoreCase)
-                ? "refix_goldberg"
-                : "none";
+            // Default to ReFix Mixed (LAN + Online) unless the community recommends LAN-only.
+            InstallModalSelectedEmulator = ReFixEmulator.IsLanOfflineOption(RecommendedEmulatorOption.Id)
+                ? ReFixEmulator.LanOfflineOptionId
+                : "refix_goldberg";
         }
         else
         {
-            InstallModalSelectedEmulator = "none";
+            InstallModalSelectedEmulator = "refix_goldberg";
         }
         NotifyEmulatorSelectionChanged();
 
@@ -2941,6 +2958,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         string? InstalledDateText);
 
     public Action? OnNavigateBack { get; set; }
+    public Action? OnOpenBluRequested { get; set; }
     public Action<string>? OnOpenTagRequested { get; set; }
     public Action<SearchResult>? OnFindSimilarRequested { get; set; }
 
@@ -2981,7 +2999,9 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         IThunderstoreService? thunderstoreService = null,
         ICurseForgeService? curseForgeService = null,
         INexusModsService? nexusModsService = null,
-        IAdminCatalogService? adminCatalog = null)
+        IAdminCatalogService? adminCatalog = null,
+        IBluMembership? bluMembership = null,
+        IUe4ssService? ue4ssService = null)
     {
         _adminCatalog = adminCatalog;
         ModsTab = new ModsTabViewModel(
@@ -2994,7 +3014,10 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             bepInExService,
             thunderstoreService,
             curseForgeService,
-            nexusModsService);
+            nexusModsService,
+            bluMembership,
+            ue4ssService);
+        ModsTab.OpenBluAction = () => OnOpenBluRequested?.Invoke();
         ModsTab.ModsChanged += (_, _) => OnPropertyChanged(nameof(ModsSummaryText));
         ModsTab.InstallEngineAction = async () => await InstallOrUpdateBepInExAsync().ConfigureAwait(true);
 
@@ -3055,7 +3078,6 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             App.Current?.Dispatcher?.Invoke(() =>
             {
                 if (_isDisposed) return;
-                SupportsMods = _appSettings.EnableExperimentalMods;
                 OnPropertyChanged(nameof(IsModsTabVisible));
                 if (!IsModsTabVisible && SelectedTab == "Mods")
                 {
@@ -3270,7 +3292,8 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     /// </summary>
     public void ResetForNewInstance(GameInstance newInstance)
     {
-        if (newInstance == null) return;
+        // A queued load can still arrive after Dispose; _cts is gone by then.
+        if (newInstance == null || _isDisposed) return;
 
         try
         {
@@ -3292,6 +3315,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         InstanceBannerArtwork?.LoadFromFile(null);
         InstanceLogoArtwork?.LoadFromFile(null);
         OnPropertyChanged(nameof(CoverBannerImage));
+        OnPropertyChanged(nameof(HeroBannerImage));
 
         // Synchronously close all modals & reset install modal state
         IsInstallModalOpen = false;
@@ -3356,6 +3380,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     /// </summary>
     public async Task LoadInstanceAsync(GameInstance instance, bool autoCheckDepotUpdates = false)
     {
+        if (_isDisposed) return;
         ResetForNewInstance(instance);
         try
         {
@@ -3493,6 +3518,9 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
             bool has64 = Instance.Depots.Any(d => DepotArchitectureHelper.GetDepotArchitecture(d) == "x64");
             var pref = DepotArchitectureHelper.GetDefaultArchitecturePreference(Instance.Depots);
+            // Base-game depots only: DLC depots are driven by the DLC selection, not preselected here.
+            var preselectedDepotIds = DepotArchitectureHelper
+                .GetBasePreselectedDepotIds(Instance.Depots, Instance.Dlcs).ToHashSet();
 
             var selectableDepots = Instance.Depots
                 .Where(d => d.SizeBytes > 0 || !Instance.Depots.Any(other => other.SizeBytes > 0))
@@ -3503,7 +3531,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                     return new SelectableDepotItem
                     {
                         Depot = d,
-                        IsSelected = IsDepotCompatible(d, pref, has64),
+                        IsSelected = preselectedDepotIds.Contains(d.DepotId),
                         IsKeyAvailable = hasKey,
                         IsCachedLocally = isCached,
                         SourceProviderName = isCached ? "Local Cache" : "Auto",
@@ -3535,16 +3563,13 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             SelectedTab = "Overview";
 
             // Check capabilities
-            SupportsMods = _appSettings.EnableExperimentalMods;
+            SupportsMods = true;
             SupportsEmulation = true;
 
             // Load mods, BepInEx, Workshop, emulators, and prerequisites in background
-            if (_appSettings.EnableExperimentalMods)
-            {
-                _ = LoadModsAsync();
-                if (IsUnityEngine) _ = CheckAndLoadBepInExAsync();
-                _ = CheckWorkshopSupportAsync();
-            }
+            _ = LoadModsAsync();
+            if (IsUnityEngine) _ = CheckAndLoadBepInExAsync();
+            _ = CheckWorkshopSupportAsync();
             _ = LoadEmulatorsAsync();
             if (IsPrerequisitesTabVisible)
             {
@@ -3813,6 +3838,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                 if (token.IsCancellationRequested || _isDisposed || Instance == null || Instance.Id != targetId) return;
 
                 bool anyChange = false;
+                var enrichDlcDepotIds = GetDlcDepotIds();
 
                 for (int i = 0; i < Depots.Count; i++)
                 {
@@ -3860,7 +3886,8 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                     item.NotifyPlatformChanged();
 
                     // Auto-select recommended depots that were not yet selected
-                    if (isRecommended && !item.IsSelected)
+                    // Late enrichment must not preselect DLC depots (shared/optional flags are unreliable for them).
+                    if (isRecommended && !item.IsSelected && !enrichDlcDepotIds.Contains(item.Depot.DepotId))
                         item.IsSelected = true;
 
                     item.NotifyEnrichmentChanged();
@@ -10203,6 +10230,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             if (e.PropertyName is nameof(ArtworkSlotViewModel.ImageSource) or nameof(ArtworkSlotViewModel.HasImage))
             {
                 OnPropertyChanged(nameof(CoverBannerImage));
+                OnPropertyChanged(nameof(HeroBannerImage));
             }
         };
 
@@ -10211,6 +10239,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             if (e.PropertyName is nameof(ArtworkSlotViewModel.ImageSource) or nameof(ArtworkSlotViewModel.HasImage))
             {
                 OnPropertyChanged(nameof(CoverBannerImage));
+                OnPropertyChanged(nameof(HeroBannerImage));
             }
         };
     }
@@ -10368,6 +10397,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                 InstanceBannerArtwork?.LoadFromFile(instanceBannerPath);
                 InstanceLogoArtwork?.LoadFromFile(instanceLogoPath);
                 OnPropertyChanged(nameof(CoverBannerImage));
+                OnPropertyChanged(nameof(HeroBannerImage));
             };
 
             if (App.Current?.Dispatcher != null)
@@ -10395,6 +10425,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             {
                 slot.LoadFromFile(path);
                 OnPropertyChanged(nameof(CoverBannerImage));
+                OnPropertyChanged(nameof(HeroBannerImage));
             }
         }
     }
@@ -10665,6 +10696,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                 slot?.LoadFromBytes(data, savedPath);
                 OnPropertyChanged(nameof(Instance));
                 OnPropertyChanged(nameof(CoverBannerImage));
+                OnPropertyChanged(nameof(HeroBannerImage));
                 ArtworkStatusMessage = $"✅ {GetArtworkSlotName(type)} guardado y sincronizado.";
             };
 
@@ -10747,6 +10779,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
                 OnPropertyChanged(nameof(Instance));
                 OnPropertyChanged(nameof(CoverBannerImage));
+                OnPropertyChanged(nameof(HeroBannerImage));
             };
 
             if (App.Current?.Dispatcher != null)

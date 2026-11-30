@@ -8,9 +8,9 @@
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              mc:Ignorable="d"
-             Background="{StaticResource BaseBackgroundBrush}"
+             Background="Transparent"
              Foreground="{StaticResource PrimaryTextBrush}"
-             FontFamily="{StaticResource MainFontFamily}">
+             FontFamily="{DynamicResource MainFontFamily}">
 
 
 
@@ -44,9 +44,7 @@
             </Grid>
 
             <!-- ═══ EMPTY STATE (No active downloads) ═══ -->
-            <Border Background="{StaticResource SurfaceCardBrush}"
-                    BorderBrush="{StaticResource SubtleBorderBrush}"
-                    BorderThickness="1"
+            <Border Style="{StaticResource SkinnedCard}"
                     CornerRadius="{StaticResource RadiusLg}"
                     Padding="48,36" Margin="0,0,0,24"
                     Visibility="{Binding DownloadQueue.Count, Converter={StaticResource ZeroToVisibilityConverter}}">
@@ -226,9 +224,7 @@
             </ItemsControl>
 
             <!-- ═══ HISTORY LOG SECTION ═══ -->
-            <Border Background="{StaticResource SurfaceCardBrush}"
-                    BorderBrush="{StaticResource SubtleBorderBrush}"
-                    BorderThickness="1"
+            <Border Style="{StaticResource SkinnedCard}"
                     CornerRadius="{StaticResource RadiusLg}"
                     Padding="20" Margin="0,8,0,0"
                     Visibility="{Binding HistoryLog.Count, Converter={StaticResource NullToVisibilityConverter}}">

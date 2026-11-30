@@ -37,6 +37,7 @@
     <conv:TagTypeToBorderBrushConverter x:Key="TagTypeToBorderBrushConverter"/>
     <conv:BackgroundTaskStatusToBrushConverter x:Key="BackgroundTaskStatusToBrushConverter"/>
     <conv:CachedImageConverter x:Key="CachedImageConverter"/>
+    <conv:HeroImageConverter x:Key="HeroImageConverter"/>
     <conv:LogSeverityToBrushConverter x:Key="LogSeverityToBrushConverter"/>
     <conv:LogSeverityToBgBrushConverter x:Key="LogSeverityToBgBrushConverter"/>
     <conv:ReviewScoreToBrushConverter x:Key="ReviewScoreToBrushConverter"/>

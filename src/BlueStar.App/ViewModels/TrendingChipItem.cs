@@ -23,15 +23,15 @@ public record TrendingChipItem
     public Brush TextBrush => GetFrozenBrush(TextHex);
     public Brush RankBadgeBackgroundBrush => GetFrozenBrush(RankBadgeBackgroundHex);
     // Ranks 1-3 have an accent badge, so outside blue their number takes the accent's text colour.
-    public Brush RankBadgeTextBrush => Rank <= 3 && AccentService.Applied != AccentService.Default
-        ? GetFrozenBrush(AccentService.Applied.OnAccent.ToString())
+    public Brush RankBadgeTextBrush => Rank <= 3 && AppearanceService.Applied.Primary != AppearanceService.Free.Primary
+        ? GetFrozenBrush(AppearanceService.OnColor(AppearanceService.Applied.Primary.Base).ToString())
         : GetFrozenBrush(RankBadgeTextHex);
 
     private static Brush GetFrozenBrush(string hex)
     {
         try
         {
-            var color = AccentService.Map((Color)ColorConverter.ConvertFromString(hex));
+            var color = AppearanceService.Map((Color)ColorConverter.ConvertFromString(hex));
             var brush = new SolidColorBrush(color);
             brush.Freeze();
             return brush;

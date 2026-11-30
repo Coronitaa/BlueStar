@@ -116,11 +116,20 @@ public sealed class ModsTabViewModelTests : IDisposable
 
 
 
+    private static readonly IBluMembership ActiveMembership = CreateActiveMembership();
+
+    private static IBluMembership CreateActiveMembership()
+    {
+        var m = new Mock<IBluMembership>();
+        m.Setup(x => x.GetCurrent()).Returns(new BluMembershipInfo(BluMembershipState.Active, null));
+        return m.Object;
+    }
+
     private ModsTabViewModel CreateTab(string? pickedFile = null)
 
     {
 
-        var tab = new ModsTabViewModel(_pipeline, _registry.Object, null, NullLogger.Instance)
+        var tab = new ModsTabViewModel(_pipeline, _registry.Object, null, NullLogger.Instance, bluMembership: ActiveMembership)
 
         {
 
@@ -2116,7 +2125,8 @@ public sealed class ModsTabViewModelTests : IDisposable
 
 
 
-        tab.IsEngineSupported.Should().BeFalse();
+        tab.IsEngineSupported.Should().BeTrue(); // Unreal exposes UE4SS, never BepInEx
+        tab.EngineName.Should().Be("UE4SS");
 
         tab.BepInExDirectoryPath.Should().BeNull();
 

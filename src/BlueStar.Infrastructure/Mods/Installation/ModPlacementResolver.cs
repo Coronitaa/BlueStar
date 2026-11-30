@@ -52,6 +52,12 @@ public sealed class ModPlacementResolver : IModPlacementResolver
 
     private static ModInstallPlan ResolveFiles(GameInstance instance, string stagingDirectory, InstallTree tree, ModPlacementHints hints)
     {
+        if (hints.Layout == ModPackageLayout.Unknown &&
+            BlueStar.Infrastructure.Mods.Unreal.UnrealModPlanner.TryPlan(instance, stagingDirectory, hints) is { } unrealPlan)
+        {
+            return unrealPlan;
+        }
+
         var payloadRoot = UnwrapSingleFolder(stagingDirectory, tree, hints.Layout);
         var files = EnumeratePayload(payloadRoot, hints.Layout);
         if (files.Count == 0)
@@ -227,6 +233,14 @@ public sealed class ModPlacementResolver : IModPlacementResolver
         {
             return Plan("UnrealPaks", PlacementConfidence.High, payload,
                 rel => Path.Combine(paks, "~mods", Path.GetFileName(rel)), "Unreal Engine pak mods load from Paks/~mods.");
+        }
+
+        var shipping = BlueStar.Infrastructure.Mods.Ue4ss.Ue4ssPaths.ResolveTarget(instance.InstallPath);
+        if (shipping != null)
+        {
+            var relPaks = Path.GetRelativePath(instance.InstallPath, shipping.PaksDirectory);
+            return Plan("UnrealPaks", PlacementConfidence.High, payload,
+                rel => Path.Combine(relPaks, "~mods", Path.GetFileName(rel)), "Unreal Engine pak mods load from Paks/~mods.");
         }
 
         if (instance.Engine?.Type == EngineType.UnrealEngine)

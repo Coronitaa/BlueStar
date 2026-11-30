@@ -1,3 +1,4 @@
+using BlueStar.App.Services;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
@@ -50,11 +51,28 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     [ObservableProperty]
     private int _responsiveColumnCount = 5;
 
-    public int EffectiveColumnCount => ColumnCount == -1 ? ResponsiveColumnCount : (ColumnCount > 0 ? ColumnCount : 1);
+    [ObservableProperty]
+    private int _largeColumnCount = 3;
+
+    // Three modes: 3 = large cards, -1 = compact grid, 0 = list. Older files may hold 4 or 5 (large cards).
+    public int EffectiveColumnCount => ColumnCount switch { -1 => ResponsiveColumnCount, 0 => 1, _ => LargeColumnCount };
+
+    private static int NormalizeMode(int saved) => saved is -1 or 0 ? saved : 3;
+
+    private static int ModeOf(string? variant) => variant switch { "compact" => -1, "list" => 0, "large" => 3, _ => int.MinValue };
+
+    private void OnPageLayoutChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(PageLayoutState.Library)) return;
+        var mode = ModeOf(PageLayoutState.Current.Library);
+        if (mode == int.MinValue || mode == ColumnCount) return;
+        _uiContext.Post(_ => { ColumnCount = mode; _ = _appSettingsService?.SetInstancesColumnCountAsync(mode); }, null);
+    }
 
     partial void OnColumnCountChanged(int value)
     {
         OnPropertyChanged(nameof(EffectiveColumnCount));
+        OnPropertyChanged(nameof(IsCompactGrid));
     }
 
     [ObservableProperty]
@@ -392,8 +410,9 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
 
         if (_appSettingsService != null)
         {
-            ColumnCount = _appSettingsService.InstancesColumnCount;
+            ColumnCount = NormalizeMode(_appSettingsService.InstancesColumnCount);
         }
+        PageLayoutState.Current.PropertyChanged += OnPageLayoutChanged;
 
         if (_localizationService != null)
         {
@@ -2142,13 +2161,11 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     [RelayCommand]
     private async Task CycleColumnCountAsync()
     {
-        // Cycles: 3 -> 4 -> 5 -> 0 (list view) -> -1 (poster capsule view) -> 3
+        // Cycles: large cards (3) -> compact grid (-1) -> list (0) -> large cards
         ColumnCount = ColumnCount switch
         {
-            3 => 4,
-            4 => 5,
-            5 => 0,
-            0 => -1,
+            3 => -1,
+            -1 => 0,
             _ => 3
         };
 
@@ -2162,17 +2179,20 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     /// </summary>
     public void UpdateResponsiveColumns(double availableWidth)
     {
-        if (availableWidth <= 0) return;
-        int cols = Math.Clamp((int)(availableWidth / 220), 2, 12);
-        if (cols != ResponsiveColumnCount)
-        {
-            ResponsiveColumnCount = cols;
-            if (ColumnCount == -1)
-            {
-                OnPropertyChanged(nameof(EffectiveColumnCount));
-            }
-        }
+        var width = availableWidth - ContentMargin;
+        if (width <= 0) return;
+        // Cards stretch to fill the row, so the count only has to keep them between these widths.
+        var compact = AdaptiveColumns.Compute(width, 170, 240, 2, 12);
+        var large = AdaptiveColumns.Compute(width, 340, 460, 1, 6);
+        if (compact != ResponsiveColumnCount) ResponsiveColumnCount = compact;
+        if (large != LargeColumnCount) LargeColumnCount = large;
+        OnPropertyChanged(nameof(EffectiveColumnCount));
     }
+
+    private const double ContentMargin = 48;
+
+    /// <summary>True in the compact grid mode (cover-only tiles).</summary>
+    public bool IsCompactGrid => ColumnCount == -1;
 
     /// <summary>
     /// Releases all event subscriptions and cancels active operations.
@@ -2181,6 +2201,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     {
         if (_isDisposed) return;
         _isDisposed = true;
+        PageLayoutState.Current.PropertyChanged -= OnPageLayoutChanged;
 
         try
         {

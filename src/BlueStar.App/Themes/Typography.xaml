@@ -11,7 +11,7 @@
 
     <!-- Default TextBlock Style -->
     <Style TargetType="{x:Type TextBlock}">
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
         <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
@@ -19,7 +19,7 @@
 
     <!-- Page Title / Hero (H1) -->
     <Style x:Key="H1" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="26"/>
         <Setter Property="FontWeight" Value="Bold"/>
         <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
@@ -28,7 +28,7 @@
 
     <!-- Section Title (H2) -->
     <Style x:Key="H2" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="19"/>
         <Setter Property="FontWeight" Value="SemiBold"/>
         <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
@@ -37,7 +37,7 @@
 
     <!-- Card / Group Header (H3) -->
     <Style x:Key="H3" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="15"/>
         <Setter Property="FontWeight" Value="SemiBold"/>
         <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
@@ -46,7 +46,7 @@
 
     <!-- Subtitle -->
     <Style x:Key="Subtitle" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="14"/>
         <Setter Property="FontWeight" Value="Normal"/>
         <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}"/>
@@ -55,7 +55,7 @@
 
     <!-- Standard Body Text -->
     <Style x:Key="Body" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
         <Setter Property="TextWrapping" Value="Wrap"/>
@@ -63,7 +63,7 @@
 
     <!-- Body Medium -->
     <Style x:Key="BodyMedium" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="FontWeight" Value="Medium"/>
         <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
@@ -72,7 +72,7 @@
 
     <!-- Body Small -->
     <Style x:Key="BodySmall" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="12"/>
         <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}"/>
         <Setter Property="TextWrapping" Value="Wrap"/>
@@ -80,7 +80,7 @@
 
     <!-- Secondary / Caption Text -->
     <Style x:Key="Caption" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="12"/>
         <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}"/>
         <Setter Property="TextWrapping" Value="Wrap"/>
@@ -88,7 +88,7 @@
 
     <!-- Caption SemiBold -->
     <Style x:Key="CaptionBold" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="12"/>
         <Setter Property="FontWeight" Value="SemiBold"/>
         <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}"/>
@@ -97,7 +97,7 @@
 
     <!-- Muted / Hints -->
     <Style x:Key="Muted" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="12"/>
         <Setter Property="Foreground" Value="{StaticResource MutedTextBrush}"/>
         <Setter Property="TextWrapping" Value="Wrap"/>
@@ -105,7 +105,7 @@
 
     <!-- Badge / Tag Text -->
     <Style x:Key="BadgeText" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="11"/>
         <Setter Property="FontWeight" Value="Bold"/>
         <Setter Property="Foreground" Value="{StaticResource AccentBrush}"/>

@@ -22,6 +22,18 @@ public class AppSettingsExploreListingTests : IDisposable
     }
 
     [Fact]
+    public async Task Save_WritesAtomically_LeavesNoTempFile()
+    {
+        var service = new AppSettingsService(NullLogger<AppSettingsService>.Instance, _tempFile);
+
+        await service.SetShowNsfwContentAsync(true);
+
+        Assert.True(File.Exists(_tempFile));
+        Assert.False(File.Exists(_tempFile + ".tmp"));
+        Assert.Contains("ShowNsfwContent", File.ReadAllText(_tempFile), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public void DefaultExploreListing_HasExpectedDefaultValues()
     {
         var service = new AppSettingsService(NullLogger<AppSettingsService>.Instance, _tempFile);

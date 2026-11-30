@@ -21,6 +21,7 @@ public sealed class AppSettingsService
     };
 
     private AppSettings _current = new();
+    private readonly object _updateGate = new(); // _lock is held across the async save, so the read-modify-write gets its own gate
     private readonly Lazy<BundledSecrets?> _bundledSecrets;
 
     public AppSettingsService(ILogger<AppSettingsService> logger, string? settingsPath = null, BundledSecrets? bundledSecrets = null)
@@ -154,35 +155,35 @@ public sealed class AppSettingsService
     /// <summary>Persists a new last install directory.</summary>
     public async Task SetLastInstallDirectoryAsync(string path)
     {
-        _current = _current with { LastInstallDirectory = path };
+        lock (_updateGate) _current = _current with { LastInstallDirectory = path };
         await SaveAsync().ConfigureAwait(false);
     }
 
     /// <summary>Persists the default download and installation directory.</summary>
     public async Task SetDefaultDownloadDirectoryAsync(string path)
     {
-        _current = _current with { DefaultDownloadDirectory = path, LastInstallDirectory = path };
+        lock (_updateGate) _current = _current with { DefaultDownloadDirectory = path, LastInstallDirectory = path };
         await SaveAsync().ConfigureAwait(false);
     }
 
     /// <summary>Persists the delete depots setting.</summary>
     public async Task SetDeleteDepotsAfterInstallAsync(bool delete)
     {
-        _current = _current with { DeleteDepotsAfterInstall = delete };
+        lock (_updateGate) _current = _current with { DeleteDepotsAfterInstall = delete };
         await SaveAsync().ConfigureAwait(false);
     }
 
     /// <summary>Persists the show NSFW content setting.</summary>
     public async Task SetShowNsfwContentAsync(bool show)
     {
-        _current = _current with { ShowNsfwContent = show };
+        lock (_updateGate) _current = _current with { ShowNsfwContent = show };
         await SaveAsync().ConfigureAwait(false);
     }
 
     /// <summary>Persists the show DRM content setting.</summary>
     public async Task SetShowDrmContentAsync(bool show)
     {
-        _current = _current with { ShowDrmContent = show };
+        lock (_updateGate) _current = _current with { ShowDrmContent = show };
         await SaveAsync().ConfigureAwait(false);
     }
 
@@ -191,7 +192,7 @@ public sealed class AppSettingsService
     {
         if (_current.ExploreGridView == grid) return;
 
-        _current = _current with { ExploreGridView = grid };
+        lock (_updateGate) _current = _current with { ExploreGridView = grid };
         await SaveAsync().ConfigureAwait(false);
     }
 
@@ -207,31 +208,21 @@ public sealed class AppSettingsService
     /// <summary>Persists the default Explore sort criterion.</summary>
     public async Task SetDefaultExploreSortAsync(string sort)
     {
-        _current = _current with { DefaultExploreSort = sort };
+        lock (_updateGate) _current = _current with { DefaultExploreSort = sort };
         await SaveAsync().ConfigureAwait(false);
     }
 
     /// <summary>Persists the default Explore sort direction.</summary>
     public async Task SetDefaultExploreSortDescendingAsync(bool descending)
     {
-        _current = _current with { DefaultExploreSortDescending = descending };
+        lock (_updateGate) _current = _current with { DefaultExploreSortDescending = descending };
         await SaveAsync().ConfigureAwait(false);
     }
 
     /// <summary>Persists the default Explore store section / list.</summary>
     public async Task SetDefaultExploreStoreListAsync(string storeList)
     {
-        _current = _current with { DefaultExploreStoreList = storeList };
-        await SaveAsync().ConfigureAwait(false);
-    }
-
-    /// <summary>Whether experimental mod management and the Mods tab are enabled (default false).</summary>
-    public bool EnableExperimentalMods => _current.EnableExperimentalMods;
-
-    /// <summary>Persists the experimental mod management setting.</summary>
-    public async Task SetEnableExperimentalModsAsync(bool enable)
-    {
-        _current = _current with { EnableExperimentalMods = enable };
+        lock (_updateGate) _current = _current with { DefaultExploreStoreList = storeList };
         await SaveAsync().ConfigureAwait(false);
     }
 
@@ -239,7 +230,7 @@ public sealed class AppSettingsService
 
     public async Task SetDefaultApiUrlAsync(string url)
     {
-        _current = _current with { DefaultApiUrl = string.IsNullOrWhiteSpace(url) ? "https://depotbox.lol" : url.Trim().TrimEnd('/') };
+        lock (_updateGate) _current = _current with { DefaultApiUrl = string.IsNullOrWhiteSpace(url) ? "https://depotbox.lol" : url.Trim().TrimEnd('/') };
         await SaveAsync().ConfigureAwait(false);
     }
 
@@ -249,14 +240,14 @@ public sealed class AppSettingsService
     /// <summary>Persists the check system requirements on startup setting.</summary>
     public async Task SetCheckSystemRequirementsOnStartupAsync(bool check)
     {
-        _current = _current with { CheckSystemRequirementsOnStartup = check };
+        lock (_updateGate) _current = _current with { CheckSystemRequirementsOnStartup = check };
         await SaveAsync().ConfigureAwait(false);
     }
 
     /// <summary>Persists the default backend API key.</summary>
     public async Task SetDefaultApiKeyAsync(string? key)
     {
-        _current = _current with { DefaultApiKey = string.IsNullOrWhiteSpace(key) ? null : key.Trim() };
+        lock (_updateGate) _current = _current with { DefaultApiKey = string.IsNullOrWhiteSpace(key) ? null : key.Trim() };
         await SaveAsync().ConfigureAwait(false);
     }
 
@@ -372,12 +363,17 @@ public sealed class AppSettingsService
 
     private async Task SaveAsync()
     {
+        var saved = false;
         await _lock.WaitAsync().ConfigureAwait(false);
         try
         {
-            var json = JsonSerializer.Serialize(_current, JsonOptions);
-            await File.WriteAllTextAsync(_settingsPath, json).ConfigureAwait(false);
-            SettingsChanged?.Invoke(this, EventArgs.Empty);
+            AppSettings snapshot;
+            lock (_updateGate) snapshot = _current;
+            var json = JsonSerializer.Serialize(snapshot, JsonOptions);
+            var tmp = _settingsPath + ".tmp";
+            await File.WriteAllTextAsync(tmp, json).ConfigureAwait(false);
+            File.Move(tmp, _settingsPath, overwrite: true);
+            saved = true;
         }
         catch (Exception ex)
         {
@@ -387,6 +383,9 @@ public sealed class AppSettingsService
         {
             _lock.Release();
         }
+
+        // Raised after releasing _lock so a handler may save again without deadlocking.
+        if (saved) SettingsChanged?.Invoke(this, EventArgs.Empty);
     }
 
     /// <summary>Application language code ("en" or "es").</summary>
@@ -398,7 +397,7 @@ public sealed class AppSettingsService
     /// <summary>Persists the language setting.</summary>
     public async Task SetLanguageAsync(string language)
     {
-        _current = _current with { Language = language };
+        lock (_updateGate) _current = _current with { Language = language };
         await SaveAsync().ConfigureAwait(false);
     }
 
@@ -408,7 +407,7 @@ public sealed class AppSettingsService
     /// <summary>Sets and persists whether advanced build/manifest options are enabled.</summary>
     public async Task SetEnableAdvancedBuildOptionsAsync(bool enabled)
     {
-        _current = _current with { EnableAdvancedBuildOptions = enabled };
+        lock (_updateGate) _current = _current with { EnableAdvancedBuildOptions = enabled };
         await SaveAsync().ConfigureAwait(false);
     }
 
@@ -418,7 +417,7 @@ public sealed class AppSettingsService
     /// <summary>Sets and persists whether the debug system is enabled.</summary>
     public async Task SetEnableDebugSystemAsync(bool enabled)
     {
-        _current = _current with { EnableDebugSystem = enabled };
+        lock (_updateGate) _current = _current with { EnableDebugSystem = enabled };
         await SaveAsync().ConfigureAwait(false);
     }
 
@@ -428,7 +427,7 @@ public sealed class AppSettingsService
     /// <summary>Sets and persists the catalog manifest URL.</summary>
     public async Task SetCatalogManifestUrlAsync(string? url)
     {
-        _current = _current with { CatalogManifestUrl = url };
+        lock (_updateGate) _current = _current with { CatalogManifestUrl = url };
         await SaveAsync().ConfigureAwait(false);
     }
 
@@ -438,7 +437,7 @@ public sealed class AppSettingsService
     /// <summary>Persists the Hide Force DLC Warning setting.</summary>
     public async Task SetHideForceDlcWarningAsync(bool hide)
     {
-        _current = _current with { HideForceDlcWarning = hide };
+        lock (_updateGate) _current = _current with { HideForceDlcWarning = hide };
         await SaveAsync().ConfigureAwait(false);
     }
 
@@ -448,7 +447,7 @@ public sealed class AppSettingsService
     /// <summary>Persists the instances column count setting.</summary>
     public async Task SetInstancesColumnCountAsync(int count)
     {
-        _current = _current with { InstancesColumnCount = count };
+        lock (_updateGate) _current = _current with { InstancesColumnCount = count };
         await SaveAsync().ConfigureAwait(false);
     }
 
@@ -460,7 +459,7 @@ public sealed class AppSettingsService
     /// <summary>Persists the Steam download server Cell ID setting.</summary>
     public async Task SetDownloadServerCellIdAsync(int cellId)
     {
-        _current = _current with { DownloadServerCellId = cellId };
+        lock (_updateGate) _current = _current with { DownloadServerCellId = cellId };
         await SaveAsync().ConfigureAwait(false);
     }
 
@@ -468,9 +467,121 @@ public sealed class AppSettingsService
     public string? AccentId => _current.AccentId;
 
     /// <summary>Persists the chosen accent colour. It stays saved when the membership ends.</summary>
-    public async Task SetAccentAsync(string accentId)
+    public async Task SetAccentAsync(string? accentId)
     {
-        _current = _current with { AccentId = accentId };
+        lock (_updateGate) _current = _current with { AccentId = accentId };
+        await SaveAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>Id of the BLU secondary colour (Play buttons) last chosen; null until one is.</summary>
+    public string? SecondaryColorId => _current.SecondaryColorId;
+
+    public async Task SetSecondaryColorAsync(string? id)
+    {
+        lock (_updateGate) _current = _current with { SecondaryColorId = id };
+        await SaveAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>Id of the BLU style last chosen; null until one is.</summary>
+    public string? StyleId => _current.StyleId;
+
+    public async Task SetStyleAsync(string id)
+    {
+        lock (_updateGate) _current = _current with { StyleId = id };
+        await SaveAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>Id of the BLU layout last chosen; null until one is.</summary>
+    public string? LayoutId => _current.LayoutId;
+
+    public async Task SetLayoutAsync(string id)
+    {
+        lock (_updateGate) _current = _current with { LayoutId = id };
+        await SaveAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>Chosen page variant per section ("home", "explore", "library", "instance"); a missing section means automatic (follow the shell layout).</summary>
+    public IReadOnlyDictionary<string, string> PageLayouts =>
+        _current.PageLayouts ?? new Dictionary<string, string>();
+
+    /// <summary>Saves one section's variant; null, empty or "auto" removes it. Unknown ids are kept (older or newer files).</summary>
+    public async Task SetPageLayoutAsync(string section, string? variantId)
+    {
+        lock (_updateGate)
+        {
+            var map = new Dictionary<string, string>(_current.PageLayouts ?? []);
+            if (string.IsNullOrWhiteSpace(variantId) || variantId == "auto") map.Remove(section);
+            else map[section] = variantId;
+            _current = _current with { PageLayouts = map };
+        }
+        await SaveAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>Moves old plain "section" keys to "distribution/section" for the given distribution (one-off upgrade; saved only when something moved).</summary>
+    public Task MigratePageLayoutsAsync(string distributionId)
+    {
+        lock (_updateGate)
+        {
+            var old = _current.PageLayouts;
+            if (old is null || !old.Keys.Any(k => !k.Contains('/'))) return Task.CompletedTask;
+            var map = new Dictionary<string, string>();
+            foreach (var (k, v) in old)
+            {
+                var key = k.Contains('/') ? k : distributionId + "/" + k;
+                if (!map.ContainsKey(key) || k.Contains('/')) map[key] = v;
+            }
+            _current = _current with { PageLayouts = map };
+        }
+        return SaveAsync();
+    }
+
+    /// <summary>Per-style colour overrides by style id. Saved even when the membership ends.</summary>
+    public IReadOnlyDictionary<string, StyleColourOverride> StyleColours =>
+        _current.StyleColours ?? new Dictionary<string, StyleColourOverride>();
+
+    /// <summary>Saves the overrides of one style; null or an empty value removes them (reset).</summary>
+    public async Task SetStyleColoursAsync(string styleId, StyleColourOverride? value)
+    {
+        lock (_updateGate) _current = _current with { StyleColours = WithStyle(styleId, value) };
+        await SaveAsync().ConfigureAwait(false);
+    }
+
+    private Dictionary<string, StyleColourOverride> WithStyle(string styleId, StyleColourOverride? value)
+    {
+        var map = new Dictionary<string, StyleColourOverride>(_current.StyleColours ?? []);
+        if (value is null || value.IsEmpty) map.Remove(styleId);
+        else map[styleId] = value;
+        return map;
+    }
+
+    /// <summary>
+    /// One-off: the old single accent/secondary ids become overrides of the saved style (when they are not the free default
+    /// and that colour has no override yet), then the old ids are cleared. Returns whether anything changed.
+    /// </summary>
+    public bool MigrateLegacyColours(Func<string?, string?> primaryHex, Func<string?, string?> secondaryHex)
+    {
+        lock (_updateGate)
+        {
+            if (_current.AccentId is null && _current.SecondaryColorId is null) return false;
+            var style = _current.StyleId ?? "classic";
+            var old = (_current.StyleColours ?? []).GetValueOrDefault(style) ?? new StyleColourOverride();
+            var merged = old with
+            {
+                Primary = old.Primary ?? primaryHex(_current.AccentId),
+                Secondary = old.Secondary ?? secondaryHex(_current.SecondaryColorId)
+            };
+            _current = _current with { AccentId = null, SecondaryColorId = null, StyleColours = WithStyle(style, merged) };
+        }
+        _ = SaveAsync();
+        return true;
+    }
+
+    /// <summary>Whether BLU backdrops and other decorative motion run. Default on; accessibility, so free for everyone.</summary>
+    public bool AnimationsEnabled => _current.AnimationsEnabled;
+
+    public async Task SetAnimationsEnabledAsync(bool enabled)
+    {
+        lock (_updateGate) _current = _current with { AnimationsEnabled = enabled };
         await SaveAsync().ConfigureAwait(false);
     }
 
@@ -479,7 +590,7 @@ public sealed class AppSettingsService
 
     public async Task SetCompatAsync(BlueStar.Core.Models.CompatSettings compat)
     {
-        _current = _current with { Compat = compat };
+        lock (_updateGate) _current = _current with { Compat = compat };
         await SaveAsync().ConfigureAwait(false);
     }
 
@@ -487,7 +598,7 @@ public sealed class AppSettingsService
 
     public async Task SetLastCommunitySyncUtcAsync(DateTimeOffset timestamp)
     {
-        _current = _current with { LastCommunitySyncUtc = timestamp };
+        lock (_updateGate) _current = _current with { LastCommunitySyncUtc = timestamp };
         await SaveAsync().ConfigureAwait(false);
     }
 
@@ -495,13 +606,18 @@ public sealed class AppSettingsService
     {
         public string? Language { get; init; }
         public string? AccentId { get; init; }
+        public string? SecondaryColorId { get; init; }
+        public string? StyleId { get; init; }
+        public string? LayoutId { get; init; }
+        public Dictionary<string, StyleColourOverride>? StyleColours { get; init; }
+        public Dictionary<string, string>? PageLayouts { get; init; }
+        public bool AnimationsEnabled { get; init; } = true;
         public string? LastInstallDirectory { get; init; }
         public string? DefaultDownloadDirectory { get; init; }
         public bool DeleteDepotsAfterInstall { get; init; } = true;
         public bool ShowNsfwContent { get; init; } = false;
         public bool ShowDrmContent { get; init; } = true;
         public bool ExploreGridView { get; init; } = true;
-        public bool EnableExperimentalMods { get; init; } = false;
         public bool CheckSystemRequirementsOnStartup { get; init; } = true;
         public bool EnableAdvancedBuildOptions { get; init; } = false;
         public bool EnableDebugSystem { get; init; } = false;

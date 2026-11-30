@@ -54,6 +54,7 @@ public partial class BrowseView : UserControl
         ResultsScroller.ScrollChanged += OnResultsScrollChanged;
 
         Attach(DataContext as BrowseViewModel);
+        if (StorePageView.CoreWebView2 != null) HookStorePageEvents(); // re-attach after OnUnloaded
 
         UpdateLoadingOverlay(_viewModel?.IsFirstLoad ?? false, immediate: false);
 
@@ -83,6 +84,7 @@ public partial class BrowseView : UserControl
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
         ResultsScroller.ScrollChanged -= OnResultsScrollChanged;
+        UnhookStorePageEvents();
 
         if (_viewModel != null)
         {
@@ -204,6 +206,7 @@ public partial class BrowseView : UserControl
             }
 
             await EnsureWebViewAsync().ConfigureAwait(true);
+            HookStorePageEvents();
             WebViewFallbackOverlay.Visibility = Visibility.Collapsed;
             StorePageView.Visibility = Visibility.Visible;
 
@@ -280,13 +283,31 @@ public partial class BrowseView : UserControl
                 }
             };
 
-            StorePageView.CoreWebView2.SourceChanged += OnStorePageNavigated;
-            StorePageView.NavigationCompleted += OnStorePageNavigationCompleted;
-
             _ = BlueStar.App.Services.SteamWebSessionHelper.TrySyncSteamCookiesAsync(StorePageView.CoreWebView2);
         }
 
         _webViewReady = true;
+    }
+
+    // Called on every visit: the page is reused, so handlers are detached in OnUnloaded and
+    // re-attached here. Detach-then-attach keeps repeated calls from double-subscribing.
+    private void HookStorePageEvents()
+    {
+        StorePageView.NavigationCompleted -= OnStorePageNavigationCompleted;
+        StorePageView.NavigationCompleted += OnStorePageNavigationCompleted;
+
+        if (StorePageView.CoreWebView2 is { } core)
+        {
+            core.SourceChanged -= OnStorePageNavigated;
+            core.SourceChanged += OnStorePageNavigated;
+        }
+    }
+
+    private void UnhookStorePageEvents()
+    {
+        StorePageView.NavigationCompleted -= OnStorePageNavigationCompleted;
+        if (StorePageView.CoreWebView2 is { } core)
+            core.SourceChanged -= OnStorePageNavigated;
     }
 
     private void OnStorePageNavigated(object? sender, CoreWebView2SourceChangedEventArgs e)

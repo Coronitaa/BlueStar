@@ -43,6 +43,7 @@ public class ModalOverlay : ContentControl
     public ModalOverlay()
     {
         SetResourceReference(StyleProperty, typeof(ModalOverlay));
+        SkinDecor.SetSuppress(this, true);
         Loaded += OnLoaded;
         Unloaded += OnUnloaded;
     }

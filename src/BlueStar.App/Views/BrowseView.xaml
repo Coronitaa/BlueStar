@@ -9,9 +9,9 @@
              xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
              d:DataContext="{d:DesignInstance vm:BrowseViewModel}"
              mc:Ignorable="d"
-             Background="{StaticResource BaseBackgroundBrush}"
+             Background="Transparent"
              Foreground="{StaticResource PrimaryTextBrush}"
-             FontFamily="{StaticResource MainFontFamily}">
+             FontFamily="{DynamicResource MainFontFamily}">
 
     <UserControl.Resources>
 
@@ -185,9 +185,7 @@
 
         <!-- ═══ ONE FILTER GROUP ═══ -->
         <DataTemplate x:Key="FilterGroupTemplate" DataType="{x:Type vm:FilterGroupViewModel}">
-            <Border Background="{StaticResource SurfaceCardBrush}"
-                    BorderBrush="{StaticResource SubtleBorderBrush}"
-                    BorderThickness="1"
+            <Border Style="{StaticResource SkinnedCard}"
                     CornerRadius="{StaticResource RadiusMd}"
                     Margin="0,0,0,8"
                     Visibility="{Binding IsVisible, Converter={StaticResource BoolToVisibilityConverter}}">
@@ -1497,7 +1495,7 @@
                         <Path Data="{StaticResource IconStar}"
                               Fill="{StaticResource AccentBrush}">
                             <Path.Effect>
-                                <DropShadowEffect Color="{StaticResource AccentColor}" BlurRadius="18" ShadowDepth="0" Opacity="0.9"/>
+                                <DropShadowEffect Color="{DynamicResource AccentColor}" BlurRadius="18" ShadowDepth="0" Opacity="0.9"/>
                             </Path.Effect>
                         </Path>
                     </Viewbox>
@@ -1508,7 +1506,7 @@
                     <TextBlock Text="BlueStar"
                                FontSize="26" FontWeight="Bold"
                                Foreground="{StaticResource PrimaryTextBrush}"
-                               FontFamily="{StaticResource MainFontFamily}"
+                               FontFamily="{DynamicResource MainFontFamily}"
                                VerticalAlignment="Center"/>
                     <Border Background="{StaticResource AccentTranslucentBrush}"
                             CornerRadius="{StaticResource RadiusXs}"

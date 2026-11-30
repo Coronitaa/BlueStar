@@ -225,7 +225,9 @@ public sealed class DownloadStatusToBrushConverter : IValueConverter
     private static readonly SolidColorBrush Green = new(Color.FromRgb(0x10, 0xB9, 0x81));
     private static readonly SolidColorBrush Red = new(Color.FromRgb(0xEF, 0x44, 0x44));
     private static readonly SolidColorBrush Amber = new(Color.FromRgb(0xF5, 0x9E, 0x0B));
-    private static readonly SolidColorBrush Blue = new(Color.FromRgb(0x1B, 0x90, 0xFF));
+    private static SolidColorBrush? _blue;
+    private static int _blueGen;
+    private static SolidColorBrush Blue => LazyBrush.Mapped(ref _blue, ref _blueGen, Color.FromRgb(0x1B, 0x90, 0xFF));
     private static readonly SolidColorBrush Purple = new(Color.FromRgb(0xA8, 0x55, 0xF7));
     private static readonly SolidColorBrush Gray = new(Color.FromRgb(0xA1, 0xA1, 0xAA));
 
@@ -255,7 +257,9 @@ public sealed class DownloadStatusToBgBrushConverter : IValueConverter
     private static readonly SolidColorBrush GreenBg = new(Color.FromArgb(0x20, 0x10, 0xB9, 0x81));
     private static readonly SolidColorBrush RedBg = new(Color.FromArgb(0x25, 0xEF, 0x44, 0x44));
     private static readonly SolidColorBrush AmberBg = new(Color.FromArgb(0x20, 0xF5, 0x9E, 0x0B));
-    private static readonly SolidColorBrush BlueBg = new(Color.FromArgb(0x20, 0x1B, 0x90, 0xFF));
+    private static SolidColorBrush? _blueBg;
+    private static int _blueBgGen;
+    private static SolidColorBrush BlueBg => LazyBrush.Mapped(ref _blueBg, ref _blueBgGen, Color.FromArgb(0x20, 0x1B, 0x90, 0xFF));
     private static readonly SolidColorBrush PurpleBg = new(Color.FromArgb(0x20, 0xA8, 0x55, 0xF7));
 
     public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
@@ -283,7 +287,9 @@ public sealed class InstanceStatusToBrushConverter : IValueConverter
 {
     private static readonly SolidColorBrush Green = new(Color.FromRgb(0x10, 0xB9, 0x81));
     private static readonly SolidColorBrush Cyan = new(Color.FromRgb(0x06, 0xB6, 0xD4));
-    private static readonly SolidColorBrush Blue = new(Color.FromRgb(0x1B, 0x90, 0xFF));
+    private static SolidColorBrush? _blue;
+    private static int _blueGen;
+    private static SolidColorBrush Blue => LazyBrush.Mapped(ref _blue, ref _blueGen, Color.FromRgb(0x1B, 0x90, 0xFF));
     private static readonly SolidColorBrush Purple = new(Color.FromRgb(0xA8, 0x55, 0xF7));
     private static readonly SolidColorBrush Red = new(Color.FromRgb(0xEF, 0x44, 0x44));
     private static readonly SolidColorBrush Gray = new(Color.FromRgb(0xA1, 0xA1, 0xAA));
@@ -313,7 +319,9 @@ public sealed class InstanceStatusToBgBrushConverter : IValueConverter
 {
     private static readonly SolidColorBrush GreenBg = new(Color.FromArgb(0x22, 0x10, 0xB9, 0x81));
     private static readonly SolidColorBrush CyanBg = new(Color.FromArgb(0x25, 0x06, 0xB6, 0xD4));
-    private static readonly SolidColorBrush BlueBg = new(Color.FromArgb(0x22, 0x1B, 0x90, 0xFF));
+    private static SolidColorBrush? _blueBg;
+    private static int _blueBgGen;
+    private static SolidColorBrush BlueBg => LazyBrush.Mapped(ref _blueBg, ref _blueBgGen, Color.FromArgb(0x22, 0x1B, 0x90, 0xFF));
     private static readonly SolidColorBrush PurpleBg = new(Color.FromArgb(0x22, 0xA8, 0x55, 0xF7));
     private static readonly SolidColorBrush RedBg = new(Color.FromArgb(0x22, 0xEF, 0x44, 0x44));
     private static readonly SolidColorBrush GrayBg = new(Color.FromArgb(0x18, 0xA1, 0xA1, 0xA1));
@@ -341,7 +349,9 @@ public sealed class InstanceStatusToBgBrushConverter : IValueConverter
 /// </summary>
 public sealed class EngineTypeToBrushConverter : IValueConverter
 {
-    private static readonly SolidColorBrush Blue = new(Color.FromRgb(0x1B, 0x90, 0xFF));
+    private static SolidColorBrush? _blue;
+    private static int _blueGen;
+    private static SolidColorBrush Blue => LazyBrush.Mapped(ref _blue, ref _blueGen, Color.FromRgb(0x1B, 0x90, 0xFF));
     private static readonly SolidColorBrush Purple = new(Color.FromRgb(0xA8, 0x55, 0xF7));
     private static readonly SolidColorBrush Cyan = new(Color.FromRgb(0x06, 0xB6, 0xD4));
     private static readonly SolidColorBrush Amber = new(Color.FromRgb(0xF5, 0x9E, 0x0B));
@@ -692,12 +702,24 @@ public sealed class ResourceKeyConverter : IValueConverter
         => throw new NotSupportedException();
 }
 
+/// <summary>Resolves a string resource key (e.g. "String_PageVariantAuto") to its localized text; the key itself when missing.</summary>
+public sealed class LocalizedKeyConverter : IValueConverter
+{
+    public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
+        => value is string key && Application.Current.TryFindResource(key) is string text ? text : value?.ToString() ?? string.Empty;
+
+    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture)
+        => throw new NotSupportedException();
+}
+
 /// <summary>
 /// Converts TagType to foreground text brush.
 /// </summary>
 public sealed class TagTypeToBrushConverter : IValueConverter
 {
-    private static readonly SolidColorBrush Accent = new(Services.AccentService.Map(Color.FromRgb(27, 144, 255)));
+    private static SolidColorBrush? _accent;
+    private static int _accentGen;
+    private static SolidColorBrush Accent => LazyBrush.Mapped(ref _accent, ref _accentGen, Color.FromRgb(27, 144, 255));
     private static readonly SolidColorBrush Green = new(Color.FromRgb(16, 185, 129));
     private static readonly SolidColorBrush Purple = new(Color.FromRgb(167, 139, 250));
     private static readonly SolidColorBrush Amber = new(Color.FromRgb(245, 158, 11));
@@ -732,7 +754,9 @@ public sealed class TagTypeToBrushConverter : IValueConverter
 /// </summary>
 public sealed class TagTypeToBgBrushConverter : IValueConverter
 {
-    private static readonly SolidColorBrush AccentBg = new(Services.AccentService.Map(Color.FromArgb(0x20, 27, 144, 255)));
+    private static SolidColorBrush? _accentBg;
+    private static int _accentBgGen;
+    private static SolidColorBrush AccentBg => LazyBrush.Mapped(ref _accentBg, ref _accentBgGen, Color.FromArgb(0x20, 27, 144, 255));
     private static readonly SolidColorBrush GreenBg = new(Color.FromArgb(0x20, 16, 185, 129));
     private static readonly SolidColorBrush PurpleBg = new(Color.FromArgb(0x25, 167, 139, 250));
     private static readonly SolidColorBrush AmberBg = new(Color.FromArgb(0x20, 245, 158, 11));
@@ -765,7 +789,9 @@ public sealed class TagTypeToBgBrushConverter : IValueConverter
 /// </summary>
 public sealed class TagTypeToBorderBrushConverter : IValueConverter
 {
-    private static readonly SolidColorBrush AccentBorder = new(Services.AccentService.Map(Color.FromArgb(0x50, 27, 144, 255)));
+    private static SolidColorBrush? _accentBorder;
+    private static int _accentBorderGen;
+    private static SolidColorBrush AccentBorder => LazyBrush.Mapped(ref _accentBorder, ref _accentBorderGen, Color.FromArgb(0x50, 27, 144, 255));
     private static readonly SolidColorBrush GreenBorder = new(Color.FromArgb(0x50, 16, 185, 129));
     private static readonly SolidColorBrush PurpleBorder = new(Color.FromArgb(0x60, 167, 139, 250));
     private static readonly SolidColorBrush AmberBorder = new(Color.FromArgb(0x50, 245, 158, 11));
@@ -837,6 +863,16 @@ public sealed class CachedImageConverter : IValueConverter
 
         return BlueStar.App.Services.ImageCacheService.Instance.GetOrLoadImage(url, appId);
     }
+
+    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture)
+        => throw new NotSupportedException();
+}
+
+/// <summary>Like <see cref="CachedImageConverter"/> but decoded at banner resolution (no 300px downscale).</summary>
+public sealed class HeroImageConverter : IValueConverter
+{
+    public object? Convert(object? value, Type targetType, object? parameter, CultureInfo culture)
+        => BlueStar.App.Services.ImageCacheService.Instance.GetOrLoadHeroImage(value?.ToString());
 
     public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture)
         => throw new NotSupportedException();
@@ -1050,3 +1086,21 @@ public sealed class InstancePlayStatsConverter : IValueConverter
         => throw new NotSupportedException();
 }
 
+/// <summary>Brushes built from the BLU-mapped colours must not exist before AppearanceService.Apply has run.</summary>
+internal static class LazyBrush
+{
+    /// <summary>A frozen brush of <paramref name="source"/> as the applied theme shows it; rebuilt when the live theme changed.</summary>
+    public static SolidColorBrush Mapped(ref SolidColorBrush? cache, ref int generation, Color source)
+    {
+        if (cache is not null && generation == Services.AppearanceService.Generation) return cache;
+        generation = Services.AppearanceService.Generation;
+        return cache = Frozen(Services.AppearanceService.Map(source));
+    }
+
+    public static SolidColorBrush Frozen(Color color)
+    {
+        var brush = new SolidColorBrush(color);
+        brush.Freeze();
+        return brush;
+    }
+}

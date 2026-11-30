@@ -5,17 +5,21 @@
              xmlns:sys="clr-namespace:System;assembly=mscorlib"
              xmlns:vm="clr-namespace:BlueStar.App.ViewModels"
              xmlns:controls="clr-namespace:BlueStar.App.Controls"
+             xmlns:svc="clr-namespace:BlueStar.App.Services"
+             xmlns:conv="clr-namespace:BlueStar.App.Converters"
              xmlns:local="clr-namespace:BlueStar.App.Views"
              xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
              d:DataContext="{d:DesignInstance vm:InstanceDetailViewModel}"
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              mc:Ignorable="d"
-             Background="{StaticResource BaseBackgroundBrush}"
+             Background="Transparent"
              Foreground="{StaticResource PrimaryTextBrush}"
-             FontFamily="{StaticResource MainFontFamily}">
+             FontFamily="{DynamicResource MainFontFamily}">
 
     <UserControl.Resources>
+        <conv:VariantVisibilityConverter x:Key="VariantVisibility"/>
+        <conv:VariantNumberConverter x:Key="VariantNumber"/>
         <sys:String x:Key="String_InstallModalDiskWarning">⚠️ Warning: Free space on the selected drive is less than required ({0}).</sys:String>
         <sys:String x:Key="String_InstallModalSpecificFixInfo">Applies custom fix: {0}</sys:String>
     </UserControl.Resources>
@@ -43,13 +47,43 @@
                             Command="{Binding GoBackCommand}"/>
                 </Grid>
 
+                <!-- Hero art + header share one cell: in the "Inmersivo" variant the header overlays the bottom of the art -->
+                <Grid Margin="0,0,0,20">
+                <!-- ═══ "Inmersivo" variant: hero banner (library_hero), clipped to the rounded corners ═══ -->
+                <Border Height="270" VerticalAlignment="Top" CornerRadius="{StaticResource RadiusLg}"
+                        Visibility="{Binding Instance, Source={x:Static svc:PageLayoutState.Current}, Converter={StaticResource VariantVisibility}, ConverterParameter=immersive}">
+                    <Border.Background>
+                        <ImageBrush ImageSource="{Binding HeroBannerImage}" Stretch="UniformToFill" AlignmentY="Center"
+                                    RenderOptions.BitmapScalingMode="HighQuality"/>
+                    </Border.Background>
+                    <Border CornerRadius="{StaticResource RadiusLg}">
+                        <Border.Background>
+                            <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                <GradientStop Color="#00000000" Offset="0.25"/>
+                                <GradientStop Color="#F0000000" Offset="1"/>
+                            </LinearGradientBrush>
+                        </Border.Background>
+                    </Border>
+                </Border>
+
                 <!-- ═══ HERO BANNER HEADER ═══ -->
-                <Border Background="{StaticResource SurfaceCardBrush}"
-                        BorderBrush="{StaticResource SubtleBorderBrush}"
-                        BorderThickness="1"
-                        CornerRadius="{StaticResource RadiusLg}"
-                        Padding="24"
-                        Margin="0,0,0,20">
+                <Border CornerRadius="{StaticResource RadiusLg}" VerticalAlignment="Bottom">
+                    <Border.Style>
+                        <Style TargetType="Border">
+                            <Setter Property="Background" Value="{StaticResource SurfaceCardBrush}"/>
+                            <Setter Property="BorderBrush" Value="{StaticResource SubtleBorderBrush}"/>
+                            <Setter Property="BorderThickness" Value="1"/>
+                            <Setter Property="Padding" Value="24"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding Instance, Source={x:Static svc:PageLayoutState.Current}}" Value="immersive">
+                                    <Setter Property="Background" Value="Transparent"/>
+                                    <Setter Property="BorderBrush" Value="Transparent"/>
+                                    <Setter Property="Padding" Value="24,0,24,20"/>
+                                    <Setter Property="Margin" Value="0,140,0,0"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Border.Style>
                     <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
@@ -126,6 +160,11 @@
                         </StackPanel>
 
                         <StackPanel Grid.Column="3" VerticalAlignment="Center" Orientation="Horizontal">
+                            <!-- Bigger Play button in the immersive variant -->
+                            <StackPanel.LayoutTransform>
+                                <ScaleTransform ScaleX="{Binding Instance, Source={x:Static svc:PageLayoutState.Current}, Converter={StaticResource VariantNumber}, ConverterParameter=immersive:1.25}"
+                                                ScaleY="{Binding Instance, Source={x:Static svc:PageLayoutState.Current}, Converter={StaticResource VariantNumber}, ConverterParameter=immersive:1.25}"/>
+                            </StackPanel.LayoutTransform>
 
                             <Button Style="{StaticResource IconButton}" Margin="0,0,8,0"
                                     ToolTip="{DynamicResource String_OpenGameDirTooltip}" Command="{Binding OpenFolderCommand}">
@@ -148,6 +187,7 @@
                                             <DataTrigger Binding="{Binding Instance.Status}" Value="NotInstalled">
                                                 <Setter Property="Content" Value="{DynamicResource String_InstallGame}"/>
                                                 <Setter Property="Background" Value="{StaticResource AccentBrush}"/>
+                                                <Setter Property="Foreground" Value="{StaticResource AccentButtonTextBrush}"/>
                                             </DataTrigger>
                                             <MultiDataTrigger>
                                                 <MultiDataTrigger.Conditions>
@@ -156,6 +196,7 @@
                                                 </MultiDataTrigger.Conditions>
                                                 <Setter Property="Content" Value="{DynamicResource String_PlatformGameNotInstalled}"/>
                                                 <Setter Property="Background" Value="{StaticResource SurfaceCardBrush}"/>
+                                                <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
                                             </MultiDataTrigger>
                                             <DataTrigger Binding="{Binding HasActiveJob}" Value="True">
                                                 <Setter Property="Content" Value="{Binding InstanceDownloadLabel, StringFormat='📥 Downloading {0}'}"/>
@@ -173,6 +214,7 @@
                         </StackPanel>
                     </Grid>
                 </Border>
+                </Grid>
 
                 <!-- ═══ STATUS FEEDBACK MESSAGE / PROGRESS ═══ -->
                 <Border Background="{StaticResource SurfaceCardBrush}"
@@ -332,8 +374,13 @@
                 <ColumnDefinition Width="Auto"/>
                 <ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
 
-            <!-- Navigation Rail with ScrollViewer slider when height is constrained -->
+            <!-- Navigation Rail with ScrollViewer slider when height is constrained.
+                 "Superior" variant: the same buttons as a horizontal bar above the content. -->
             <Border Grid.Column="0"
                     Background="{StaticResource SurfaceCardBrush}"
                     BorderBrush="{StaticResource SubtleBorderBrush}"
@@ -342,10 +389,52 @@
                     Padding="4,6"
                     VerticalAlignment="Top"
                     MaxHeight="{Binding ActualHeight, ElementName=DetailBodyGrid}">
-                <ScrollViewer VerticalScrollBarVisibility="Auto"
-                              HorizontalScrollBarVisibility="Disabled"
-                              Focusable="False">
+                <Border.Style>
+                    <Style TargetType="Border">
+                        <!-- Set here, not locally: a local value would beat the trigger setters below -->
+                        <Setter Property="Grid.RowSpan" Value="2"/>
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding Instance, Source={x:Static svc:PageLayoutState.Current}}" Value="top">
+                                <Setter Property="Grid.ColumnSpan" Value="2"/>
+                                <Setter Property="Grid.RowSpan" Value="1"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding Instance, Source={x:Static svc:PageLayoutState.Current}}" Value="immersive">
+                                <Setter Property="Grid.ColumnSpan" Value="2"/>
+                                <Setter Property="Grid.RowSpan" Value="1"/>
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </Border.Style>
+                <ScrollViewer Focusable="False">
+                    <ScrollViewer.Style>
+                        <Style TargetType="ScrollViewer">
+                            <Setter Property="VerticalScrollBarVisibility" Value="Auto"/>
+                            <Setter Property="HorizontalScrollBarVisibility" Value="Disabled"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding Instance, Source={x:Static svc:PageLayoutState.Current}}" Value="top">
+                                    <Setter Property="VerticalScrollBarVisibility" Value="Disabled"/>
+                                    <Setter Property="HorizontalScrollBarVisibility" Value="Auto"/>
+                                </DataTrigger>
+                                <DataTrigger Binding="{Binding Instance, Source={x:Static svc:PageLayoutState.Current}}" Value="immersive">
+                                    <Setter Property="VerticalScrollBarVisibility" Value="Disabled"/>
+                                    <Setter Property="HorizontalScrollBarVisibility" Value="Auto"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </ScrollViewer.Style>
                     <StackPanel>
+                        <StackPanel.Style>
+                            <Style TargetType="StackPanel">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Instance, Source={x:Static svc:PageLayoutState.Current}}" Value="top">
+                                        <Setter Property="Orientation" Value="Horizontal"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding Instance, Source={x:Static svc:PageLayoutState.Current}}" Value="immersive">
+                                        <Setter Property="Orientation" Value="Horizontal"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </StackPanel.Style>
                     <RadioButton Style="{StaticResource RailNavButton}"
                                  ToolTip="{DynamicResource String_TabOverview}"
                                  IsChecked="{Binding SelectedTab, Converter={StaticResource StringMatchConverter}, ConverterParameter=Overview}"
@@ -459,7 +548,28 @@
                 </ScrollViewer>
             </Border>
 
-            <Grid Grid.Column="1" Margin="16,0,0,0">
+            <Grid Grid.Column="1" Grid.RowSpan="2">
+                <Grid.Style>
+                    <Style TargetType="Grid">
+                        <Setter Property="Margin" Value="16,0,0,0"/>
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding Instance, Source={x:Static svc:PageLayoutState.Current}}" Value="top">
+                                <Setter Property="Grid.Column" Value="0"/>
+                                <Setter Property="Grid.Row" Value="1"/>
+                                <Setter Property="Grid.RowSpan" Value="1"/>
+                                <Setter Property="Grid.ColumnSpan" Value="2"/>
+                                <Setter Property="Margin" Value="0,12,0,0"/>
+                            </DataTrigger>
+                            <DataTrigger Binding="{Binding Instance, Source={x:Static svc:PageLayoutState.Current}}" Value="immersive">
+                                <Setter Property="Grid.Column" Value="0"/>
+                                <Setter Property="Grid.Row" Value="1"/>
+                                <Setter Property="Grid.RowSpan" Value="1"/>
+                                <Setter Property="Grid.ColumnSpan" Value="2"/>
+                                <Setter Property="Margin" Value="0,12,0,0"/>
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </Grid.Style>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="*"/>
@@ -1850,6 +1960,27 @@
                                 DragOver="OnModsTabDragOver"
                                 Drop="OnModsTabDrop">
 
+                    <!-- BLU notice: browsing/installing new mods is part of the membership; managing installed mods stays free -->
+                    <Border Background="{StaticResource AccentBgBrush}" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1"
+                            CornerRadius="{StaticResource RadiusMd}" Padding="14,10" Margin="0,0,0,12"
+                            Visibility="{Binding IsModManagerLocked, Converter={StaticResource BoolToVisibilityConverter}}">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel VerticalAlignment="Center" Margin="0,0,16,0">
+                                <TextBlock Text="{DynamicResource String_ModManagerLockedTitle}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource PrimaryTextBrush}"/>
+                                <TextBlock Text="{DynamicResource String_ModManagerLockedDesc}" Style="{StaticResource Caption}" TextWrapping="Wrap" Foreground="{StaticResource SecondaryTextBrush}" Margin="0,2,0,0"/>
+                            </StackPanel>
+                            <Button Grid.Column="1" Style="{StaticResource PrimaryButton}" VerticalAlignment="Center" Command="{Binding OpenBluCommand}">
+                                <TextBlock Text="{DynamicResource String_ModManagerLockedBtn}" FontWeight="SemiBold"/>
+                            </Button>
+                        </Grid>
+                    </Border>
+
+                    <StackPanel>
+
                     <!-- ═══ MOD LOADER & WORKSHOP HEADER BLOCKS (DINÁMICOS) ═══ -->
                 <Grid Margin="0,0,0,16" Visibility="{Binding HasAnyModLoaderCard, Converter={StaticResource BoolToVisibilityConverter}}">
                     <Grid.ColumnDefinitions>
@@ -1955,7 +2086,7 @@
                             <!-- Title, Controls, Directory and Stats -->
                             <StackPanel Grid.Column="1" VerticalAlignment="Center">
                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                    <TextBlock Text="BepInEx" Style="{StaticResource H2}" FontSize="15" VerticalAlignment="Center"/>
+                                    <TextBlock Text="{Binding ModEngineTitle, FallbackValue=BepInEx}" Style="{StaticResource H2}" FontSize="15" VerticalAlignment="Center"/>
 
                                     <!-- Unified Controls: Status Chip, Version Picker, Install, Uninstall -->
                                     <Grid Margin="10,0,0,0" VerticalAlignment="Center">
@@ -1978,7 +2109,7 @@
                                             </Border>
 
                                             <!-- Version Selector Dropdown (uninstalled) -->
-                                            <ComboBox Width="95" Height="26" Margin="0,0,6,0" Style="{StaticResource DarkComboBox}"
+                                            <ComboBox Width="120" Height="26" Margin="0,0,6,0" Style="{StaticResource DarkComboBox}"
                                                       ItemsSource="{Binding AvailableEngineReleases}"
                                                       SelectedItem="{Binding SelectedEngineRelease}"
                                                       IsEnabled="{Binding IsLoadingEngine, Converter={StaticResource InverseBoolConverter}}"
@@ -2013,6 +2144,17 @@
                                                     VerticalAlignment="Center">
                                                 <Path Data="{StaticResource IconTrash}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
                                                       Width="11" Height="11" Stretch="Uniform" VerticalAlignment="Center" HorizontalAlignment="Center"/>
+                                            </Button>
+
+                                            <!-- UE4SS settings (Unreal only, installed) -->
+                                            <Button Style="{StaticResource GhostButton}" Width="26" Height="26" Padding="0" Margin="0,0,4,0"
+                                                    Command="{Binding OpenUe4ssSettingsCommand}"
+                                                    ToolTip="{DynamicResource String_Ue4ssSettingsOpen}"
+                                                    IsEnabled="{Binding IsModManagerUnlocked}"
+                                                    Visibility="{Binding CanConfigureUe4ss, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                    VerticalAlignment="Center">
+                                                <Path Data="{StaticResource IconSettings}" Fill="{StaticResource SecondaryTextBrush}"
+                                                      Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" HorizontalAlignment="Center"/>
                                             </Button>
 
                                             <!-- Loading spinner -->
@@ -2659,6 +2801,7 @@
                                     <!-- 1. Install Mod File Button (Icon-only) -->
                                     <Button Style="{StaticResource SecondaryButton}" Width="36" Height="34" Padding="0" Margin="0,0,8,0"
                                             Command="{Binding InstallFromFileCommand}"
+                                            IsEnabled="{Binding IsModManagerUnlocked}"
                                             ToolTip="{DynamicResource String_InstallModFileBtn}">
                                         <Path Data="{StaticResource IconPlus}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
                                               Width="14" Height="14" Stretch="Uniform" VerticalAlignment="Center" HorizontalAlignment="Center"/>
@@ -2674,6 +2817,7 @@
                                     <!-- 3. Explorar Mods Button (At the far right of the other two) -->
                                     <Button Style="{StaticResource PrimaryButton}" Height="34" Padding="14,0"
                                             Command="{Binding OpenContentBrowserCommand}"
+                                            IsEnabled="{Binding CanOpenContentBrowser}"
                                             Visibility="{Binding HasModBrowserSupport, Converter={StaticResource BoolToVisibilityConverter}}"
                                             ToolTip="{DynamicResource String_ModBrowseContentBtn}">
                                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -2781,6 +2925,7 @@
                                         <!-- Explorar Mods button (visible when any provider is supported) -->
                                         <Button Style="{StaticResource PrimaryButton}" Margin="0,0,10,0"
                                                 Command="{Binding OpenContentBrowserCommand}"
+                                                IsEnabled="{Binding CanOpenContentBrowser}"
                                                 Visibility="{Binding HasModBrowserSupport, Converter={StaticResource BoolToVisibilityConverter}}">
                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                 <Path Data="{StaticResource IconSearch}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
@@ -2790,7 +2935,8 @@
                                         </Button>
 
                                         <!-- Install file button -->
-                                        <Button Style="{StaticResource SecondaryButton}" Command="{Binding InstallFromFileCommand}">
+                                        <Button Style="{StaticResource SecondaryButton}" Command="{Binding InstallFromFileCommand}"
+                                                IsEnabled="{Binding IsModManagerUnlocked}">
                                             <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                                 <Path Data="{StaticResource IconPlus}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
                                                       Width="12" Height="12" Stretch="Uniform" Margin="0,0,6,0" VerticalAlignment="Center"/>
@@ -2963,6 +3109,7 @@
                             </ItemsControl>
                         </StackPanel>
                     </Border>
+                    </StackPanel>
                     </StackPanel>
                 </StackPanel>
 
@@ -6804,6 +6951,110 @@
                                 Padding="18,8"
                                 Command="{Binding ModsTab.ConfirmUninstallEngineCommand}"/>
                     </StackPanel>
+                </StackPanel>
+            </Border>
+        </controls:ModalOverlay>
+
+        <!-- ═══ UE4SS: INSTALL PROMPT (mod needs the loader) ═══ -->
+        <controls:ModalOverlay IsOpen="{Binding ModsTab.IsUe4ssPromptOpen}"
+                               CloseCommand="{Binding ModsTab.DismissUe4ssPromptCommand}"
+                               Panel.ZIndex="1480">
+            <Border Width="450"
+                    Background="{StaticResource SurfaceCardElevatedBrush}"
+                    BorderBrush="{StaticResource StrongBorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="{StaticResource RadiusLg}"
+                    Padding="24"
+                    SnapsToDevicePixels="True"
+                    UseLayoutRounding="True">
+                <StackPanel>
+                    <TextBlock Text="{DynamicResource String_Ue4ssPromptTitle}" Style="{StaticResource H2}"/>
+                    <TextBlock Text="{DynamicResource String_Ue4ssPromptBody}" Style="{StaticResource BodySmall}"
+                               Foreground="{StaticResource SecondaryTextBrush}" TextWrapping="Wrap" Margin="0,8,0,20"/>
+                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                        <Button Content="{DynamicResource String_Ue4ssPromptLater}" Style="{StaticResource SecondaryButton}"
+                                Margin="0,0,10,0" Padding="16,8"
+                                Command="{Binding ModsTab.DismissUe4ssPromptCommand}"/>
+                        <Button Content="{DynamicResource String_Ue4ssPromptInstall}" Style="{StaticResource PrimaryButton}"
+                                Padding="18,8"
+                                Command="{Binding ModsTab.InstallUe4ssFromPromptCommand}"/>
+                    </StackPanel>
+                </StackPanel>
+            </Border>
+        </controls:ModalOverlay>
+
+        <!-- ═══ UE4SS: UE4SS-settings.ini EDITOR ═══ -->
+        <controls:ModalOverlay IsOpen="{Binding ModsTab.Ue4ssSettings.IsOpen}"
+                               CloseCommand="{Binding ModsTab.Ue4ssSettings.CloseCommand}"
+                               Panel.ZIndex="1480">
+            <Border Width="560"
+                    DataContext="{Binding ModsTab.Ue4ssSettings}"
+                    Background="{StaticResource SurfaceCardElevatedBrush}"
+                    BorderBrush="{StaticResource StrongBorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="{StaticResource RadiusLg}"
+                    Padding="24"
+                    SnapsToDevicePixels="True"
+                    UseLayoutRounding="True">
+                <StackPanel>
+                    <TextBlock Text="{DynamicResource String_Ue4ssSettingsTitle}" Style="{StaticResource H2}"/>
+                    <TextBlock Text="{Binding SettingsPath}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}"
+                               TextTrimming="CharacterEllipsis" ToolTip="{Binding SettingsPath}" Margin="0,2,0,14"/>
+
+                    <!-- Typed controls -->
+                    <StackPanel Visibility="{Binding IsAdvanced, Converter={StaticResource InverseBoolToVisibilityConverter}}">
+                        <TextBlock Text="{DynamicResource String_Ue4ssEngineVersion}" Style="{StaticResource CaptionBold}"/>
+                        <TextBlock Text="{Binding EngineVersionHint}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}"
+                                   TextWrapping="Wrap" Margin="0,2,0,6"/>
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                            <TextBox Width="70" Style="{StaticResource DarkTextBox}" Text="{Binding MajorVersion, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,8,0"/>
+                            <TextBox Width="70" Style="{StaticResource DarkTextBox}" Text="{Binding MinorVersion, UpdateSourceTrigger=PropertyChanged}"/>
+                        </StackPanel>
+
+                        <CheckBox Style="{StaticResource DarkCheckBox}" Content="{DynamicResource String_Ue4ssUseObjectArrayCache}"
+                                  IsChecked="{Binding UseUObjectArrayCache}" Margin="0,0,0,8"/>
+                        <CheckBox Style="{StaticResource DarkCheckBox}" Content="{DynamicResource String_Ue4ssConsoleEnabled}"
+                                  IsChecked="{Binding ConsoleEnabled}" Margin="0,0,0,8"/>
+                        <CheckBox Style="{StaticResource DarkCheckBox}" Content="{DynamicResource String_Ue4ssGuiConsoleEnabled}"
+                                  IsChecked="{Binding GuiConsoleEnabled}" Margin="0,0,0,8"/>
+                        <CheckBox Style="{StaticResource DarkCheckBox}" Content="{DynamicResource String_Ue4ssGuiConsoleVisible}"
+                                  IsChecked="{Binding GuiConsoleVisible}" Margin="0,0,0,12"/>
+
+                        <TextBlock Text="{DynamicResource String_Ue4ssGraphicsApi}" Style="{StaticResource CaptionBold}" Margin="0,0,0,6"/>
+                        <ComboBox Width="140" HorizontalAlignment="Left" Style="{StaticResource DarkComboBox}" Margin="0,0,0,12"
+                                  ItemsSource="{Binding GraphicsApiOptions}" SelectedItem="{Binding GraphicsApi}"/>
+
+                        <ItemsControl ItemsSource="{Binding Hotkeys}" MaxHeight="120">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                        <TextBlock Text="{Binding Key}" Width="200" Style="{StaticResource Caption}" VerticalAlignment="Center"/>
+                                        <TextBox Width="150" Style="{StaticResource DarkTextBox}" Text="{Binding Value, UpdateSourceTrigger=PropertyChanged}"/>
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </StackPanel>
+
+                    <!-- Advanced raw editor -->
+                    <TextBox Style="{StaticResource DarkTextBox}" Text="{Binding RawText, UpdateSourceTrigger=PropertyChanged}"
+                             AcceptsReturn="True" AcceptsTab="True" FontFamily="Consolas" FontSize="12" Height="320"
+                             VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto" TextWrapping="NoWrap"
+                             Visibility="{Binding IsAdvanced, Converter={StaticResource BoolToVisibilityConverter}}"/>
+
+                    <TextBlock Text="{Binding StatusMessage}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" TextWrapping="Wrap" Margin="0,10,0,0"
+                               Visibility="{Binding StatusMessage, Converter={StaticResource NullToVisibilityConverter}}"/>
+
+                    <Grid Margin="0,18,0,0">
+                        <Button Content="{DynamicResource String_Ue4ssAdvanced}" Style="{StaticResource GhostButton}" Padding="12,8"
+                                HorizontalAlignment="Left" Command="{Binding ToggleAdvancedCommand}"/>
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                            <Button Content="{DynamicResource String_Close}" Style="{StaticResource SecondaryButton}"
+                                    Margin="0,0,10,0" Padding="16,8" Command="{Binding CloseCommand}"/>
+                            <Button Content="{DynamicResource String_Save}" Style="{StaticResource PrimaryButton}"
+                                    Padding="18,8" Command="{Binding SaveCommand}"/>
+                        </StackPanel>
+                    </Grid>
                 </StackPanel>
             </Border>
         </controls:ModalOverlay>

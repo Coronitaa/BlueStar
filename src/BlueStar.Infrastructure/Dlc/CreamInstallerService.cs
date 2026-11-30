@@ -48,6 +48,18 @@ public class CreamInstallerService : IDlcInstaller
     private readonly string _smokeCacheDir;
     private readonly string _creamCacheDir;
 
+    // Shared across downloads so sockets are pooled instead of one HttpClient per call.
+    // Timeout is the longer of the two former per-call values (3 min); the CreamAPI DLL
+    // download previously had 2 min.
+    private static readonly HttpClient SharedHttp = CreateSharedHttpClient();
+
+    private static HttpClient CreateSharedHttpClient()
+    {
+        var client = new HttpClient { Timeout = TimeSpan.FromMinutes(3) };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("BlueStar-Launcher/1.0");
+        return client;
+    }
+
     public CreamInstallerService(ILogger<CreamInstallerService> logger)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -413,11 +425,7 @@ public class CreamInstallerService : IDlcInstaller
         Report(progress, $"⬇ Downloading CreamAPI {archLabel} DLL (FroggMaster/CreamInstaller)...");
         _logger.LogInformation("[CreamInstaller] Downloading CreamAPI {Arch} from {Url}", archLabel, downloadUrl);
 
-        using var http = new HttpClient();
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("BlueStar-Launcher/1.0");
-        http.Timeout = TimeSpan.FromMinutes(2);
-
-        var bytes = await http.GetByteArrayAsync(downloadUrl, ct).ConfigureAwait(false);
+        var bytes = await SharedHttp.GetByteArrayAsync(downloadUrl, ct).ConfigureAwait(false);
         await File.WriteAllBytesAsync(cachedPath, bytes, ct).ConfigureAwait(false);
 
         _logger.LogInformation("[CreamInstaller] Cached CreamAPI {Arch} DLL at {Path} ({Kb:F0} KB)",
@@ -443,11 +451,7 @@ public class CreamInstallerService : IDlcInstaller
 
         // Resolve the download URL from the GitHub API
         Report(progress, "🌐 Resolving SmokeAPI download URL...");
-        using var http = new HttpClient();
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("BlueStar-Launcher/1.0");
-        http.Timeout = TimeSpan.FromMinutes(3);
-
-        var apiJson = await http.GetStringAsync(SmokeApiApiUrl, ct).ConfigureAwait(false);
+        var apiJson = await SharedHttp.GetStringAsync(SmokeApiApiUrl, ct).ConfigureAwait(false);
 
         // Parse the browser_download_url for the .zip asset
         using var doc = JsonDocument.Parse(apiJson);
@@ -477,7 +481,7 @@ public class CreamInstallerService : IDlcInstaller
         Report(progress, $"⬇ Downloading SmokeAPI {tagName ?? "latest"} from GitHub...");
         _logger.LogInformation("[CreamInstaller] Downloading SmokeAPI from {Url}", downloadUrl);
 
-        var bytes    = await http.GetByteArrayAsync(downloadUrl, ct).ConfigureAwait(false);
+        var bytes    = await SharedHttp.GetByteArrayAsync(downloadUrl, ct).ConfigureAwait(false);
         var zipName  = Path.GetFileName(downloadUrl);
         var zipPath  = Path.Combine(_smokeCacheDir, zipName);
         await File.WriteAllBytesAsync(zipPath, bytes, ct).ConfigureAwait(false);

@@ -7,11 +7,262 @@
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              mc:Ignorable="d"
-             Background="{StaticResource BaseBackgroundBrush}"
+             Background="Transparent"
              Foreground="{StaticResource PrimaryTextBrush}"
-             FontFamily="{StaticResource MainFontFamily}">
+             FontFamily="{DynamicResource MainFontFamily}">
 
 
+
+    <UserControl.Resources>
+        <Geometry x:Key="BluIconPencil">M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04c.39-.39.39-1.02 0-1.41l-2.34-2.34c-.39-.39-1.02-.39-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z</Geometry>
+        <!-- Declared first: templates below reference it, and a static lookup only sees keys defined above. -->
+        <Style x:Key="BluEditButton" TargetType="Button">
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource ModernFocusVisualSm}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bg" Width="24" Height="24" CornerRadius="4" Background="{StaticResource SurfaceCardElevatedBrush}"
+                                BorderBrush="{StaticResource StrongBorderBrush}" BorderThickness="1">
+                            <Path x:Name="Ico" Data="{StaticResource BluIconPencil}" Fill="{StaticResource SecondaryTextBrush}" Stretch="Uniform" Width="12" Height="12"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bg" Property="BorderBrush" Value="{StaticResource AccentBrush}"/>
+                                <Setter TargetName="Ico" Property="Fill" Value="{StaticResource PrimaryTextBrush}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
+        <ItemsPanelTemplate x:Key="BluModalPanel"><WrapPanel/></ItemsPanelTemplate>
+                    <!-- Layout tile: title bar + sidebar (left / right / wide) or top bar + content, drawn with theme surfaces. -->
+                    <DataTemplate x:Key="BluLayoutArt">
+                            <Grid>
+                                <Grid.RowDefinitions>
+                                    <RowDefinition Height="9"/>
+                                    <RowDefinition Height="*"/>
+                                </Grid.RowDefinitions>
+                                <Border Background="{StaticResource SurfaceCardElevatedBrush}" CornerRadius="3" Margin="0,0,0,3"/>
+                                <Grid Grid.Row="1">
+                                    <Border CornerRadius="3" Background="{StaticResource SurfaceCardBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1">
+                                        <Border.Style>
+                                            <Style TargetType="Border">
+                                                <Setter Property="Margin" Value="17,0,0,0"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding Id}" Value="right"><Setter Property="Margin" Value="0,0,17,0"/></DataTrigger>
+                                                    <DataTrigger Binding="{Binding Id}" Value="wide"><Setter Property="Margin" Value="31,0,0,0"/></DataTrigger>
+                                                    <DataTrigger Binding="{Binding Id}" Value="top"><Setter Property="Margin" Value="0,12,0,0"/></DataTrigger>
+                                                    <DataTrigger Binding="{Binding Id}" Value="bottom"><Setter Property="Margin" Value="0"/></DataTrigger>
+                                                    <DataTrigger Binding="{Binding Id}" Value="bigpicture"><Setter Property="Margin" Value="0,16,0,0"/></DataTrigger>
+                                                    <DataTrigger Binding="{Binding Id}" Value="floating"><Setter Property="Margin" Value="19,0,0,0"/></DataTrigger>
+                                                    <DataTrigger Binding="{Binding Id}" Value="compact"><Setter Property="Margin" Value="11,0,0,0"/></DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Border.Style>
+                                        <Border Width="22" Height="3" CornerRadius="1.5" Margin="5" HorizontalAlignment="Left"
+                                                VerticalAlignment="Top" Background="{StaticResource AccentBrush}"/>
+                                    </Border>
+                                    <Border CornerRadius="3" Background="{StaticResource SurfaceCardElevatedBrush}">
+                                        <Border.Style>
+                                            <Style TargetType="Border">
+                                                <Setter Property="HorizontalAlignment" Value="Left"/>
+                                                <Setter Property="VerticalAlignment" Value="Stretch"/>
+                                                <Setter Property="Width" Value="14"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding Id}" Value="right"><Setter Property="HorizontalAlignment" Value="Right"/></DataTrigger>
+                                                    <DataTrigger Binding="{Binding Id}" Value="wide"><Setter Property="Width" Value="28"/></DataTrigger>
+                                                    <DataTrigger Binding="{Binding Id}" Value="top">
+                                                        <Setter Property="HorizontalAlignment" Value="Stretch"/>
+                                                        <Setter Property="VerticalAlignment" Value="Top"/>
+                                                        <Setter Property="Width" Value="NaN"/>
+                                                        <Setter Property="Height" Value="9"/>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding Id}" Value="bottom">
+                                                        <Setter Property="HorizontalAlignment" Value="Center"/>
+                                                        <Setter Property="VerticalAlignment" Value="Bottom"/>
+                                                        <Setter Property="Width" Value="30"/>
+                                                        <Setter Property="Height" Value="6"/>
+                                                        <Setter Property="Margin" Value="0,0,0,3"/>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding Id}" Value="bigpicture">
+                                                        <Setter Property="HorizontalAlignment" Value="Center"/>
+                                                        <Setter Property="VerticalAlignment" Value="Top"/>
+                                                        <Setter Property="Width" Value="38"/>
+                                                        <Setter Property="Height" Value="12"/>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding Id}" Value="floating">
+                                                        <Setter Property="Width" Value="12"/>
+                                                        <Setter Property="Margin" Value="3,3,0,3"/>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding Id}" Value="compact"><Setter Property="Width" Value="8"/></DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Border.Style>
+                                    </Border>
+                                </Grid>
+                            </Grid>
+                    </DataTemplate>
+                    <DataTemplate x:Key="BluLayoutOption">
+                        <Grid x:Name="Host">
+                        <RadioButton Style="{StaticResource AppearanceTileButton}" IsChecked="{Binding IsSelected, Mode=OneWay}" Command="{Binding ChooseCommand}"
+                                     ToolTip="{Binding Name}">
+                            <ContentPresenter ContentTemplate="{StaticResource BluLayoutArt}" Content="{Binding}"/>
+                        </RadioButton>
+                            <!-- Sections of this distribution: members only; shown on hover, keyboard focus and on the selected tile. -->
+                            <Button x:Name="EditBtn" Style="{StaticResource BluEditButton}" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="6,6,0,0"
+                                    Opacity="0" ToolTip="{DynamicResource String_BluEditSections}" AutomationProperties.Name="{DynamicResource String_BluEditSections}"
+                                    Command="{Binding DataContext.OpenSectionsCommand, RelativeSource={RelativeSource AncestorType=Expander}}"
+                                    CommandParameter="{Binding}"
+                                    Visibility="{Binding DataContext.IsMember, RelativeSource={RelativeSource AncestorType=Expander}, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                        </Grid>
+                        <DataTemplate.Triggers>
+                            <Trigger SourceName="Host" Property="IsMouseOver" Value="True"><Setter TargetName="EditBtn" Property="Opacity" Value="1"/></Trigger>
+                            <Trigger SourceName="EditBtn" Property="IsKeyboardFocused" Value="True"><Setter TargetName="EditBtn" Property="Opacity" Value="1"/></Trigger>
+                            <DataTrigger Binding="{Binding IsSelected}" Value="True"><Setter TargetName="EditBtn" Property="Opacity" Value="1"/></DataTrigger>
+                        </DataTemplate.Triggers>
+                    </DataTemplate>
+        <ItemsPanelTemplate x:Key="PagePillsPanel"><WrapPanel HorizontalAlignment="Left"/></ItemsPanelTemplate>
+                            <DataTemplate x:Key="PageSectionRow">
+                                <StackPanel Margin="0,0,0,10">
+                                    <StackPanel.Style>
+                                        <Style TargetType="StackPanel">
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding DataContext.IsMember, RelativeSource={RelativeSource AncestorType=ItemsControl}}" Value="False">
+                                                    <Setter Property="Opacity" Value="0.5"/>
+                                                    <Setter Property="IsEnabled" Value="False"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </StackPanel.Style>
+                                    <Grid>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto"/>
+                                            <RowDefinition Height="Auto"/>
+                                        </Grid.RowDefinitions>
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center" MinWidth="120">
+                                            <TextBlock Text="{Binding NameKey, Converter={StaticResource LocalizedKeyConverter}}" Style="{StaticResource BodySmall}"/>
+                                            <Path Data="{StaticResource IconLock}" Fill="{StaticResource SecondaryTextBrush}" Stretch="Uniform"
+                                                  Width="10" Height="10" Margin="6,0,0,0" VerticalAlignment="Center"
+                                                  Visibility="{Binding DataContext.IsMember, RelativeSource={RelativeSource AncestorType=ItemsControl}, Converter={StaticResource InverseBoolToVisibilityConverter}}"/>
+                                        </StackPanel>
+                                        <ListBox Grid.Row="1" Margin="-6,4,0,0" ItemsSource="{Binding Options}" SelectedValuePath="Id"
+                                                 SelectedValue="{Binding Selected, Mode=TwoWay}"
+                                                 ItemContainerStyle="{StaticResource BluPagePill}" ItemsPanel="{StaticResource PagePillsPanel}"
+                                                 Background="Transparent" BorderThickness="0" Padding="0" HorizontalAlignment="Left"
+                                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                                                 AutomationProperties.Name="{Binding NameKey, Converter={StaticResource LocalizedKeyConverter}}"/>
+                                    </Grid>
+                                    <StackPanel Orientation="Horizontal" Margin="0,3,0,0"
+                                                Visibility="{Binding Selected, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=auto}">
+                                        <TextBlock Text="{DynamicResource String_PageAutoCaption}" Style="{StaticResource Muted}"/>
+                                        <TextBlock Text="{Binding EffectiveNameKey, Converter={StaticResource LocalizedKeyConverter}}" Style="{StaticResource Muted}" Margin="4,0,0,0"/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </DataTemplate>
+
+
+            <!-- Colour slot: swatch opens a popup picker, hex box, reset icon while overridden. -->
+            <Style x:Key="BluSwatchToggle" TargetType="ToggleButton">
+                <Setter Property="Cursor" Value="Hand"/>
+                <Setter Property="FocusVisualStyle" Value="{StaticResource ModernFocusVisualSm}"/>
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="ToggleButton">
+                            <Border x:Name="Ring" Width="34" Height="34" CornerRadius="{StaticResource RadiusSm}" BorderThickness="2"
+                                    BorderBrush="{StaticResource StrongBorderBrush}" Padding="2" Background="Transparent">
+                                <Border CornerRadius="3"><Border.Background><SolidColorBrush Color="{Binding Color}"/></Border.Background></Border>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="{StaticResource PrimaryTextBrush}"/></Trigger>
+                                <Trigger Property="IsChecked" Value="True"><Setter TargetName="Ring" Property="BorderBrush" Value="{StaticResource AccentBrush}"/></Trigger>
+                                <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Ring" Property="Opacity" Value="0.5"/></Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <Style x:Key="BluMiniIconButton" TargetType="Button">
+                <Setter Property="Cursor" Value="Hand"/>
+                <Setter Property="FocusVisualStyle" Value="{StaticResource ModernFocusVisualSm}"/>
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="Bg" Width="22" Height="22" CornerRadius="4" Background="Transparent">
+                                <Path x:Name="Ico" Data="{StaticResource IconRefresh}" Fill="{StaticResource SecondaryTextBrush}" Stretch="Uniform" Width="12" Height="12"/>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter TargetName="Bg" Property="Background" Value="{StaticResource SurfaceCardElevatedBrush}"/>
+                                    <Setter TargetName="Ico" Property="Fill" Value="{StaticResource PrimaryTextBrush}"/>
+                                </Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <DataTemplate x:Key="BluColourSlot">
+                <Border Width="206" Margin="0,0,10,10" Padding="10" CornerRadius="{StaticResource RadiusMd}"
+                        Style="{StaticResource SkinnedCard}">
+                    <StackPanel>
+                        <DockPanel>
+                            <Button DockPanel.Dock="Right" Style="{StaticResource BluMiniIconButton}" Command="{Binding ResetCommand}"
+                                    ToolTip="{DynamicResource String_BluResetColour}" AutomationProperties.Name="{DynamicResource String_BluResetColour}"
+                                    Visibility="{Binding IsOverridden, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                            <TextBlock Text="{Binding Name}" Style="{StaticResource CaptionBold}" VerticalAlignment="Center"/>
+                        </DockPanel>
+                        <Grid Margin="0,8,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <ToggleButton x:Name="Swatch" Style="{StaticResource BluSwatchToggle}" ToolTip="{DynamicResource String_BluPickColour}"
+                                          IsHitTestVisible="{Binding IsOpen, ElementName=PickerPopup, Converter={StaticResource InverseBoolConverter}}"
+                                          AutomationProperties.Name="{Binding Name}"/>
+                            <Popup x:Name="PickerPopup" IsOpen="{Binding IsChecked, ElementName=Swatch, Mode=TwoWay}" StaysOpen="False" Opened="OnColourPickerOpened"
+                                   PlacementTarget="{Binding ElementName=Swatch}" Placement="Bottom" VerticalOffset="6" AllowsTransparency="True">
+                                <Border Padding="12" CornerRadius="{StaticResource RadiusLg}" Margin="0,0,12,12"
+                                        Background="{StaticResource SurfaceCardElevatedBrush}" BorderBrush="{StaticResource StrongBorderBrush}" BorderThickness="1">
+                                    <Border.Effect><DropShadowEffect BlurRadius="14" ShadowDepth="3" Opacity="0.5"/></Border.Effect>
+                                    <ctrl:ColorPicker SelectedColor="{Binding Color, Mode=TwoWay}"/>
+                                </Border>
+                            </Popup>
+                            <TextBox Grid.Column="1" Style="{StaticResource DarkTextBox}" Margin="8,0,0,0" MaxLength="7" FontFamily="Consolas"
+                                     Text="{Binding Hex, UpdateSourceTrigger=LostFocus}" AutomationProperties.Name="{Binding Name}"/>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+            </DataTemplate>
+
+            <DataTemplate x:Key="BluPresetChip">
+                <Button Command="{Binding ApplyCommand}" ToolTip="{Binding Name}" AutomationProperties.Name="{Binding Name}"
+                        Margin="0,0,8,8" Cursor="Hand" FocusVisualStyle="{StaticResource ModernFocusVisualSm}">
+                    <Button.Template>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="Pill" CornerRadius="4" Padding="8,6,10,6" BorderThickness="1"
+                                    Background="{StaticResource SurfaceCardBrush}" BorderBrush="{StaticResource SubtleBorderBrush}">
+                                <StackPanel Orientation="Horizontal">
+                                    <Grid Width="16" Height="16" Margin="0,0,8,0" VerticalAlignment="Center">
+                                        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition/></Grid.ColumnDefinitions>
+                                        <Border Background="{Binding PrimaryBrush}"/>
+                                        <Border Grid.Column="1" Background="{Binding SecondaryBrush}"/>
+                                    </Grid>
+                                    <TextBlock Text="{Binding Name}" FontSize="11" Foreground="{StaticResource SecondaryTextBrush}" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Border>
+                            <ControlTemplate.Triggers>
+                                <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Pill" Property="BorderBrush" Value="{StaticResource StrongBorderBrush}"/></Trigger>
+                                <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Pill" Property="Opacity" Value="0.5"/></Trigger>
+                            </ControlTemplate.Triggers>
+                        </ControlTemplate>
+                    </Button.Template>
+                </Button>
+            </DataTemplate>
+    </UserControl.Resources>
 
     <Grid>
         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
@@ -20,6 +271,167 @@
                 <TextBlock Text="{DynamicResource String_SettingsTitle}" Style="{StaticResource H1}" Margin="0,0,0,6"/>
                 <TextBlock Text="{DynamicResource String_SettingsSubtitle}"
                            Style="{StaticResource Subtitle}" TextWrapping="Wrap" Margin="0,0,0,24"/>
+
+            <!-- ═══ BLU MEMBERSHIP SECTION ═══ -->
+            <Expander x:Name="BluCard" Style="{StaticResource SettingsExpanderCard}" Margin="0,0,0,24" BorderBrush="{StaticResource BluBrandBrush}"
+                      DataContext="{Binding Blu}" IsExpanded="{Binding IsExpanded, Mode=TwoWay}"
+                      AutomationProperties.Name="{DynamicResource String_BluTitle}">
+                <Expander.Resources>
+                    <ItemsPanelTemplate x:Key="BluOptionsPanel"><WrapPanel/></ItemsPanelTemplate>
+
+                    <DataTemplate x:Key="BluSwatchOption">
+                        <RadioButton Style="{StaticResource AppearanceSwatchButton}" IsChecked="{Binding IsSelected, Mode=OneWay}" Command="{Binding ChooseCommand}"/>
+                    </DataTemplate>
+
+                    <!-- Style card: mini window in the style's own background/surface, with the suggested primary and secondary dots. -->
+                    <DataTemplate x:Key="BluStyleOption">
+                        <Grid x:Name="Host">
+                            <RadioButton Style="{StaticResource AppearanceTileButton}" IsChecked="{Binding IsSelected, Mode=OneWay}" Command="{Binding ChooseCommand}"
+                                         ToolTip="{Binding Name}">
+                                <Border Background="{Binding PreviewBackground}" CornerRadius="5" Padding="9">
+                                    <Border Background="{Binding PreviewCardFill}" BorderBrush="{Binding PreviewCardBorder}"
+                                            BorderThickness="{Binding PreviewCardThickness}" CornerRadius="{Binding PreviewCardCorner}" Padding="1">
+                                      <Border BorderBrush="{Binding PreviewInnerBorder}" BorderThickness="1" Padding="7,6"
+                                              CornerRadius="{Binding PreviewCardCorner}" Background="{Binding PreviewTexture}">
+                                      <Grid>
+                                        <Border Height="2" VerticalAlignment="Top" Margin="-7,-6,-7,0" Background="{Binding PreviewAccent}" Visibility="{Binding PreviewTopBar}"/>
+                                        <Border Width="2" HorizontalAlignment="Left" Margin="-7,-6,0,-6" Background="{Binding PreviewAccent}" Visibility="{Binding PreviewLeftBar}"/>
+                                        <Border Height="2" VerticalAlignment="Bottom" Margin="-7,0,-7,-6" Background="{Binding PreviewAccent}" Visibility="{Binding PreviewUnderline}"/>
+                                        <StackPanel VerticalAlignment="Center">
+                                            <Border Width="42" Height="4" CornerRadius="1" HorizontalAlignment="Left"
+                                                    Background="{Binding PreviewSecondary}" Opacity="0.45"/>
+                                            <Border Width="28" Height="4" CornerRadius="1" HorizontalAlignment="Left" Margin="0,4,0,0"
+                                                    Background="{Binding PreviewSecondary}" Opacity="0.25"/>
+                                            <Grid Width="34" Height="12" Margin="0,8,0,0" HorizontalAlignment="Left">
+                                                <Grid.ColumnDefinitions><ColumnDefinition Width="2*"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                                                <Border Background="{Binding Brush}"/>
+                                                <Border Grid.Column="1" Background="{Binding PreviewSecondary}"/>
+                                            </Grid>
+                                        </StackPanel>
+                                      </Grid>
+                                      </Border>
+                                    </Border>
+                                </Border>
+                            </RadioButton>
+                            <!-- Edit colours: members only; shown on hover, keyboard focus and on the selected card. -->
+                            <Button x:Name="EditBtn" Style="{StaticResource BluEditButton}" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="9,9,0,0"
+                                    Opacity="0" ToolTip="{DynamicResource String_BluEditColours}" AutomationProperties.Name="{DynamicResource String_BluEditColours}"
+                                    Command="{Binding DataContext.OpenColoursCommand, RelativeSource={RelativeSource AncestorType=Expander}}"
+                                    CommandParameter="{Binding}"
+                                    Visibility="{Binding DataContext.IsMember, RelativeSource={RelativeSource AncestorType=Expander}, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                        </Grid>
+                        <DataTemplate.Triggers>
+                            <Trigger SourceName="Host" Property="IsMouseOver" Value="True"><Setter TargetName="EditBtn" Property="Opacity" Value="1"/></Trigger>
+                            <Trigger SourceName="EditBtn" Property="IsKeyboardFocused" Value="True"><Setter TargetName="EditBtn" Property="Opacity" Value="1"/></Trigger>
+                            <DataTrigger Binding="{Binding IsSelected}" Value="True"><Setter TargetName="EditBtn" Property="Opacity" Value="1"/></DataTrigger>
+                        </DataTemplate.Triggers>
+                    </DataTemplate>
+
+                </Expander.Resources>
+                <Expander.Header>
+                    <Grid Margin="0,2,12,2">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+                        <Border Style="{StaticResource BluBadgePill}" Padding="14,6" Margin="0,0,16,0" VerticalAlignment="Top">
+                            <TextBlock Text="{DynamicResource String_BluBadge}" FontSize="22" FontWeight="Black" Foreground="White"/>
+                        </Border>
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                            <TextBlock Text="{DynamicResource String_BluDesc}" Style="{StaticResource Caption}" TextWrapping="Wrap"/>
+                            <TextBlock Text="{Binding MemberUntilText}" Style="{StaticResource BodySmall}" FontWeight="SemiBold" Margin="0,4,0,0"
+                                       Visibility="{Binding MemberUntilText, Converter={StaticResource NullToVisibilityConverter}}"/>
+                            <StackPanel Visibility="{Binding IsMember, Converter={StaticResource InverseBoolToVisibilityConverter}}">
+                                <TextBlock Text="{DynamicResource String_BluHeroPitch}" Style="{StaticResource BodySmall}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                <ItemsControl Margin="0,8,0,0" Focusable="False" IsTabStop="False">
+                                    <ItemsControl.ItemsPanel><ItemsPanelTemplate><WrapPanel/></ItemsPanelTemplate></ItemsControl.ItemsPanel>
+                                    <ItemsControl.Resources>
+                                        <Style TargetType="Border" x:Key="BluPerk">
+                                            <Setter Property="BorderBrush" Value="{StaticResource BluBrandBrush}"/>
+                                            <Setter Property="BorderThickness" Value="1"/>
+                                            <Setter Property="CornerRadius" Value="2"/>
+                                            <Setter Property="Padding" Value="8,3"/>
+                                            <Setter Property="Margin" Value="0,0,6,6"/>
+                                        </Style>
+                                    </ItemsControl.Resources>
+                                    <Border Style="{StaticResource BluPerk}"><TextBlock Text="{DynamicResource String_BluHeroDistros}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource PrimaryTextBrush}"/></Border>
+                                    <Border Style="{StaticResource BluPerk}"><TextBlock Text="{DynamicResource String_BluHeroStyles}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource PrimaryTextBrush}"/></Border>
+                                    <Border Style="{StaticResource BluPerk}"><TextBlock Text="{DynamicResource String_BluHeroColours}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource PrimaryTextBrush}"/></Border>
+                                    <Border Style="{StaticResource BluPerk}"><TextBlock Text="{DynamicResource String_BluHeroMods}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource PrimaryTextBrush}"/></Border>
+                                </ItemsControl>
+                            </StackPanel>
+                        </StackPanel>
+                    </Grid>
+                </Expander.Header>
+                <StackPanel Margin="0,4,0,0">
+                    <TextBlock Text="{Binding StatusText}" Style="{StaticResource BodySmall}" TextWrapping="Wrap"/>
+
+                    <TextBlock Text="{DynamicResource String_BluCodeLabel}" Style="{StaticResource CaptionBold}" Margin="0,14,0,6"/>
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <TextBox Style="{StaticResource DarkTextBox}" MaxLength="64"
+                                 CharacterCasing="Upper" IsReadOnly="{Binding IsBusy}"
+                                 Text="{Binding CodeInput, UpdateSourceTrigger=PropertyChanged}"
+                                 AutomationProperties.Name="{DynamicResource String_BluCodeLabel}">
+                            <TextBox.InputBindings>
+                                <KeyBinding Key="Return" Command="{Binding ActivateCommand}"/>
+                            </TextBox.InputBindings>
+                        </TextBox>
+                        <Button Grid.Column="1" Style="{StaticResource PrimaryButton}" Padding="16,8" Margin="10,0,0,0"
+                                Content="{DynamicResource String_BluActivateBtn}"
+                                Command="{Binding ActivateCommand}"/>
+                    </Grid>
+                    <TextBlock Text="{DynamicResource String_BluSlotNote}" Style="{StaticResource Muted}"
+                               TextWrapping="Wrap" Margin="0,8,0,0"/>
+
+
+                    <!-- Appearance: layout, style and the two colours. Locked (non member) options are dimmed with a lock. -->
+                    <TextBlock Text="{DynamicResource String_BluSectionLayout}" Style="{StaticResource CaptionBold}" Margin="0,14,0,8"/>
+                    <ItemsControl ItemsSource="{Binding Layouts}" ItemTemplate="{StaticResource BluLayoutOption}"
+                                  ItemsPanel="{StaticResource BluOptionsPanel}" Focusable="False" IsTabStop="False"/>
+
+                    <TextBlock Text="{DynamicResource String_BluSectionStyle}" Style="{StaticResource CaptionBold}" Margin="0,6,0,8"/>
+                    <ItemsControl ItemsSource="{Binding Styles}" ItemTemplate="{StaticResource BluStyleOption}"
+                                  ItemsPanel="{StaticResource BluOptionsPanel}" Focusable="False" IsTabStop="False"/>
+
+                    <DockPanel Margin="0,16,0,0">
+                        <CheckBox DockPanel.Dock="Right" Style="{StaticResource ToggleSwitch}" IsChecked="{Binding AnimationsEnabled}"
+                                  AutomationProperties.Name="{DynamicResource String_BluAnimations}"/>
+                        <StackPanel Margin="0,0,16,0">
+                            <TextBlock Text="{DynamicResource String_BluAnimations}" Style="{StaticResource CaptionBold}"/>
+                            <TextBlock Text="{DynamicResource String_BluAnimationsDesc}" Style="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,2,0,0"/>
+                        </StackPanel>
+                    </DockPanel>
+
+                    <TextBlock Text="{DynamicResource String_BluAppearanceLocked}" Style="{StaticResource Muted}"
+                               TextWrapping="Wrap" Margin="0,4,0,0"
+                               Visibility="{Binding IsMember, Converter={StaticResource InverseBoolToVisibilityConverter}}"/>
+                    <TextBlock Text="{DynamicResource String_BluAppearanceRestart}" Style="{StaticResource BodySmall}"
+                               TextWrapping="Wrap" Margin="0,4,0,0" AutomationProperties.LiveSetting="Polite"
+                               Visibility="{Binding RestartNeeded, Converter={StaticResource BoolToVisibilityConverter}}"/>
+
+                    <StackPanel Margin="0,12,0,0" Visibility="{Binding IsBusy, Converter={StaticResource BoolToVisibilityConverter}}">
+                        <ProgressBar Height="4" IsIndeterminate="True" Margin="0,0,0,6"/>
+                        <TextBlock Text="{DynamicResource String_BluActivating}" Style="{StaticResource Caption}"/>
+                    </StackPanel>
+                    <TextBlock Text="{Binding Message}" TextWrapping="Wrap" Margin="0,12,0,0"
+                               AutomationProperties.LiveSetting="Polite"
+                               Visibility="{Binding Message, Converter={StaticResource NullToVisibilityConverter}}">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock" BasedOn="{StaticResource BodySmall}">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsError}" Value="True">
+                                        <Setter Property="Foreground" Value="{StaticResource DangerBrush}"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                </StackPanel>
+            </Expander>
 
                 <!-- ══════════════════════════════════════════════════════════════
                      MODULAR BLOCKS GRID (2-COLUMN BALANCED EXPANDABLE TILES)
@@ -596,13 +1008,18 @@
                                                         <ColumnDefinition Width="Auto"/>
                                                         <ColumnDefinition Width="*"/>
                                                     </Grid.ColumnDefinitions>
-                                                    <Border Grid.Column="0" Background="#160D9488"
-                                                            BorderBrush="#350D9488" BorderThickness="1"
+                                                    <Border Grid.Column="0" BorderThickness="1"
                                                             Width="40" Height="40" CornerRadius="{StaticResource RadiusSm}"
                                                             VerticalAlignment="Center" Margin="0,0,14,0">
+                                                        <Border.Background>
+                                                            <SolidColorBrush Color="{DynamicResource PlayPressedColor}" Opacity="0.09"/>
+                                                        </Border.Background>
+                                                        <Border.BorderBrush>
+                                                            <SolidColorBrush Color="{DynamicResource PlayPressedColor}" Opacity="0.21"/>
+                                                        </Border.BorderBrush>
                                                         <Viewbox Width="20" Height="20" HorizontalAlignment="Center" VerticalAlignment="Center">
                                                             <Canvas Width="24" Height="24">
-                                                                <Path Fill="#0D9488" Data="M21 3H3a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h7v2H8v2h8v-2h-2v-2h7a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2zm0 13H3V5h18v11z"/>
+                                                                <Path Fill="{StaticResource PlayPressedBrush}" Data="M21 3H3a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h7v2H8v2h8v-2h-2v-2h7a2 2 0 0 0 2-2V5a2 2 0 0 0-2-2zm0 13H3V5h18v11z"/>
                                                                 <Path Fill="#FFFFFF" Data="M5 7h14v7H5V7zm3 4l2 2 4-4-1.2-1.2L10 10.6l-1-1L8 11z"/>
                                                             </Canvas>
                                                         </Viewbox>
@@ -744,25 +1161,6 @@
                                                 </Grid>
                                             </Expander.Header>
                                         <StackPanel Margin="0,4,0,0">
-                                            <!-- Experimental Modding Tab Toggle -->
-                                            <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}" Padding="12,10" Margin="0,0,0,10">
-                                                <Grid>
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="*"/>
-                                                        <ColumnDefinition Width="Auto"/>
-                                                    </Grid.ColumnDefinitions>
-                                                    <StackPanel Grid.Column="0" Margin="0,0,12,0" VerticalAlignment="Center">
-                                                        <TextBlock Text="{DynamicResource String_ExperimentalModdingLabel}" FontWeight="SemiBold" FontSize="13" Foreground="{StaticResource PrimaryTextBrush}" Margin="0,0,0,2"/>
-                                                        <TextBlock Text="{DynamicResource String_ExperimentalModdingDesc}"
-                                                                   Style="{StaticResource Muted}" TextWrapping="Wrap"/>
-                                                    </StackPanel>
-                                                    <CheckBox Grid.Column="1"
-                                                              IsChecked="{Binding EnableExperimentalMods, Mode=TwoWay}"
-                                                              Style="{StaticResource DarkCheckBox}"
-                                                              VerticalAlignment="Center"/>
-                                                </Grid>
-                                            </Border>
-
                                             <!-- Debug & Diagnostics System -->
                                             <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}" Padding="14,12" Margin="0,0,0,10">
                                                 <StackPanel>
@@ -801,9 +1199,7 @@
                                                     </WrapPanel>
 
                                                     <!-- Diagnostic Result / Status Banner -->
-                                                    <Border Background="{StaticResource SurfaceCardBrush}"
-                                                            BorderBrush="{StaticResource SubtleBorderBrush}"
-                                                            BorderThickness="1"
+                                                    <Border Style="{StaticResource SkinnedCard}"
                                                             CornerRadius="{StaticResource RadiusSm}"
                                                             Padding="10,8" Margin="0,6,0,0"
                                                             Visibility="{Binding DiagnosticStatusMessage, Converter={StaticResource NullToVisibilityConverter}}">
@@ -883,9 +1279,7 @@
                                 </Border>
 
                                 <!-- Status Result Banner -->
-                                <Border Background="{StaticResource SurfaceCardBrush}"
-                                        BorderBrush="{StaticResource SubtleBorderBrush}"
-                                        BorderThickness="1"
+                                <Border Style="{StaticResource SkinnedCard}"
                                         CornerRadius="{StaticResource RadiusSm}"
                                         Padding="10,8" Margin="0,8,0,0"
                                         Visibility="{Binding ClearCacheResult, Converter={StaticResource NullToVisibilityConverter}}">
@@ -896,9 +1290,7 @@
                     </StackPanel>
                 </Grid>
             <!-- ═══ ABOUT & ECOSYSTEM CREDITS SECTION (Permanently Expanded) ═══ -->
-            <Border Background="{StaticResource SurfaceCardBrush}"
-                    BorderBrush="{StaticResource SubtleBorderBrush}"
-                    BorderThickness="1"
+            <Border Style="{StaticResource SkinnedCard}"
                     CornerRadius="{StaticResource RadiusLg}"
                     Padding="24,20"
                     Margin="0,0,0,20">
@@ -1285,127 +1677,6 @@
                 </StackPanel>
             </Border>
 
-            <!-- ═══ BLU MEMBERSHIP SECTION ═══ -->
-            <Expander x:Name="BluCard" Style="{StaticResource SettingsExpanderCard}" Margin="0,20,0,0"
-                      DataContext="{Binding Blu}" IsExpanded="{Binding IsExpanded, Mode=TwoWay}"
-                      AutomationProperties.Name="{DynamicResource String_BluTitle}">
-                <Expander.Header>
-                    <StackPanel Margin="0,0,12,0">
-                        <TextBlock Text="{DynamicResource String_BluTitle}" Style="{StaticResource H2}" Margin="0,0,0,3"/>
-                        <TextBlock Text="{DynamicResource String_BluDesc}" Style="{StaticResource Caption}" TextWrapping="Wrap"/>
-                    </StackPanel>
-                </Expander.Header>
-                <StackPanel Margin="0,4,0,0">
-                    <DockPanel Margin="0,0,0,10"
-                               Visibility="{Binding IsMember, Converter={StaticResource BoolToVisibilityConverter}}">
-                        <Border Background="{StaticResource AccentBrush}" CornerRadius="{StaticResource RadiusXs}"
-                                Padding="8,2" Margin="0,0,10,0" VerticalAlignment="Center">
-                            <TextBlock Text="{DynamicResource String_BluBadge}" FontSize="11" FontWeight="Bold"
-                                       Foreground="{StaticResource InverseTextBrush}"/>
-                        </Border>
-                        <TextBlock Text="{DynamicResource String_BluThanks}" Style="{StaticResource BodySmall}"
-                                   TextWrapping="Wrap" VerticalAlignment="Center"/>
-                    </DockPanel>
-                    <TextBlock Text="{Binding StatusText}" Style="{StaticResource BodySmall}" TextWrapping="Wrap"/>
-                    <TextBlock Text="{Binding MemberUntilText}" Style="{StaticResource Muted}" Margin="0,4,0,0"
-                               Visibility="{Binding MemberUntilText, Converter={StaticResource NullToVisibilityConverter}}"/>
-
-                    <TextBlock Text="{DynamicResource String_BluAccentTitle}" Style="{StaticResource CaptionBold}" Margin="0,14,0,6"/>
-                    <ItemsControl x:Name="AccentSwatches" ItemsSource="{Binding Swatches}" IsEnabled="{Binding IsMember}"
-                                  Focusable="False" IsTabStop="False">
-                        <ItemsControl.ItemsPanel>
-                            <ItemsPanelTemplate>
-                                <WrapPanel/>
-                            </ItemsPanelTemplate>
-                        </ItemsControl.ItemsPanel>
-                        <ItemsControl.ItemTemplate>
-                            <DataTemplate>
-                                <RadioButton GroupName="BluAccent" IsChecked="{Binding IsSelected, Mode=TwoWay}"
-                                             AutomationProperties.Name="{Binding Name}" ToolTip="{Binding Name}"
-                                             Foreground="{StaticResource SecondaryTextBrush}" Cursor="Hand"
-                                             Margin="0,0,8,4" FocusVisualStyle="{StaticResource ModernFocusVisualSm}">
-                                    <RadioButton.Template>
-                                        <ControlTemplate TargetType="RadioButton">
-                                            <StackPanel x:Name="Root" Width="64" Background="Transparent">
-                                                <!-- Selected: a ring, a check mark and a bold name, so it does not rely on colour. -->
-                                                <Border x:Name="Ring" Width="38" Height="38" CornerRadius="19" BorderThickness="2"
-                                                        BorderBrush="Transparent" Margin="0,3,0,4">
-                                                    <Grid Margin="3">
-                                                        <Ellipse Fill="{Binding Brush}"/>
-                                                        <Path x:Name="Check" Data="{StaticResource IconCheck}" Visibility="Collapsed"
-                                                              Fill="{StaticResource InverseTextBrush}" Stretch="Uniform" Width="13" Height="13"/>
-                                                    </Grid>
-                                                </Border>
-                                                <TextBlock x:Name="Label" Text="{Binding Name}" FontSize="11" TextAlignment="Center"
-                                                           TextWrapping="Wrap" Foreground="{TemplateBinding Foreground}" Margin="0,0,0,3"/>
-                                            </StackPanel>
-                                            <ControlTemplate.Triggers>
-                                                <Trigger Property="IsMouseOver" Value="True">
-                                                    <Setter TargetName="Ring" Property="BorderBrush" Value="{StaticResource StrongBorderBrush}"/>
-                                                </Trigger>
-                                                <Trigger Property="IsChecked" Value="True">
-                                                    <Setter TargetName="Check" Property="Visibility" Value="Visible"/>
-                                                    <Setter TargetName="Ring" Property="BorderBrush" Value="{StaticResource PrimaryTextBrush}"/>
-                                                    <Setter TargetName="Label" Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
-                                                    <Setter TargetName="Label" Property="FontWeight" Value="Bold"/>
-                                                </Trigger>
-                                                <Trigger Property="IsEnabled" Value="False">
-                                                    <Setter TargetName="Root" Property="Opacity" Value="0.45"/>
-                                                </Trigger>
-                                            </ControlTemplate.Triggers>
-                                        </ControlTemplate>
-                                    </RadioButton.Template>
-                                </RadioButton>
-                            </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                    </ItemsControl>
-                    <TextBlock Text="{DynamicResource String_BluAccentLocked}" Style="{StaticResource Muted}"
-                               TextWrapping="Wrap" Margin="0,4,0,0"
-                               Visibility="{Binding IsMember, Converter={StaticResource InverseBoolToVisibilityConverter}}"/>
-                    <TextBlock Text="{DynamicResource String_BluAccentRestart}" Style="{StaticResource BodySmall}"
-                               TextWrapping="Wrap" Margin="0,4,0,0" AutomationProperties.LiveSetting="Polite"
-                               Visibility="{Binding RestartNeeded, Converter={StaticResource BoolToVisibilityConverter}}"/>
-
-                    <TextBlock Text="{DynamicResource String_BluCodeLabel}" Style="{StaticResource CaptionBold}" Margin="0,14,0,6"/>
-                    <Grid>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBox Style="{StaticResource DarkTextBox}" MaxLength="64"
-                                 CharacterCasing="Upper" IsReadOnly="{Binding IsBusy}"
-                                 Text="{Binding CodeInput, UpdateSourceTrigger=PropertyChanged}"
-                                 AutomationProperties.Name="{DynamicResource String_BluCodeLabel}">
-                            <TextBox.InputBindings>
-                                <KeyBinding Key="Return" Command="{Binding ActivateCommand}"/>
-                            </TextBox.InputBindings>
-                        </TextBox>
-                        <Button Grid.Column="1" Style="{StaticResource PrimaryButton}" Padding="16,8" Margin="10,0,0,0"
-                                Content="{DynamicResource String_BluActivateBtn}"
-                                Command="{Binding ActivateCommand}"/>
-                    </Grid>
-                    <TextBlock Text="{DynamicResource String_BluSlotNote}" Style="{StaticResource Muted}"
-                               TextWrapping="Wrap" Margin="0,8,0,0"/>
-
-                    <StackPanel Margin="0,12,0,0" Visibility="{Binding IsBusy, Converter={StaticResource BoolToVisibilityConverter}}">
-                        <ProgressBar Height="4" IsIndeterminate="True" Margin="0,0,0,6"/>
-                        <TextBlock Text="{DynamicResource String_BluActivating}" Style="{StaticResource Caption}"/>
-                    </StackPanel>
-                    <TextBlock Text="{Binding Message}" TextWrapping="Wrap" Margin="0,12,0,0"
-                               AutomationProperties.LiveSetting="Polite"
-                               Visibility="{Binding Message, Converter={StaticResource NullToVisibilityConverter}}">
-                        <TextBlock.Style>
-                            <Style TargetType="TextBlock" BasedOn="{StaticResource BodySmall}">
-                                <Style.Triggers>
-                                    <DataTrigger Binding="{Binding IsError}" Value="True">
-                                        <Setter Property="Foreground" Value="{StaticResource DangerBrush}"/>
-                                    </DataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </TextBlock.Style>
-                    </TextBlock>
-                </StackPanel>
-            </Expander>
 
         </StackPanel>
     </ScrollViewer>
@@ -1554,6 +1825,117 @@
                             Style="{StaticResource PrimaryButton}"
                             Padding="16,10"
                             Command="{Binding RestartAppCommand}"/>
+                </Grid>
+            </StackPanel>
+        </Border>
+    </ctrl:ModalOverlay>
+
+    <!-- ═══ BLU COLOUR EDITOR MODAL (changes apply live; Esc or a click outside closes it) ═══ -->
+    <ctrl:ModalOverlay DataContext="{Binding Blu}" IsOpen="{Binding IsColourEditorOpen, Mode=TwoWay}"
+                       CloseCommand="{Binding CloseColoursCommand}" CloseOnEscape="True" Panel.ZIndex="1000">
+        <Border Background="{StaticResource SurfaceCardElevatedBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
+                CornerRadius="{StaticResource RadiusLg}" Padding="24" Width="500" HorizontalAlignment="Center" VerticalAlignment="Center">
+            <StackPanel>
+                <Grid Margin="0,0,0,14">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="{DynamicResource String_BluColoursOf}" Style="{StaticResource H2}"/>
+                        <TextBlock Text="{Binding EditingStyle.Name}" Style="{StaticResource H2}" Margin="6,0,0,0" Foreground="{StaticResource AccentBrush}"/>
+                    </StackPanel>
+                    <Button Grid.Column="1" Content="✕" Style="{StaticResource GhostButton}" Width="24" Height="24" Padding="0"
+                            Command="{Binding CloseColoursCommand}" AutomationProperties.Name="{DynamicResource String_BluDone}"/>
+                </Grid>
+
+                <!-- Live preview: a mini window in the four colours being edited. -->
+                <TextBlock Text="{DynamicResource String_BluPreview}" Style="{StaticResource Muted}" Margin="0,0,0,6"/>
+                <Border CornerRadius="{StaticResource RadiusMd}" Padding="12" Margin="0,0,0,16" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1">
+                    <Border.Background><SolidColorBrush Color="{Binding EditableColours[2].Color}"/></Border.Background>
+                    <Border CornerRadius="{StaticResource RadiusSm}" Padding="14,12">
+                        <Border.Background><SolidColorBrush Color="{Binding EditableColours[3].Color}"/></Border.Background>
+                        <StackPanel>
+                            <TextBlock Text="{Binding EditingStyle.Name}" FontWeight="SemiBold" FontSize="14" Foreground="{StaticResource PrimaryTextBrush}"/>
+                            <TextBlock Text="Aa · The quick brown fox" FontSize="11" Margin="0,2,0,10" Foreground="{StaticResource SecondaryTextBrush}"/>
+                            <StackPanel Orientation="Horizontal">
+                                <Border CornerRadius="{StaticResource RadiusSm}" Padding="14,6" Margin="0,0,8,0">
+                                    <Border.Background><SolidColorBrush Color="{Binding EditableColours[0].Color}"/></Border.Background>
+                                    <TextBlock Text="{Binding EditableColours[0].Name}" FontSize="11" FontWeight="SemiBold">
+                                        <TextBlock.Foreground><SolidColorBrush Color="{Binding PrimaryOnColor}"/></TextBlock.Foreground>
+                                    </TextBlock>
+                                </Border>
+                                <Border CornerRadius="{StaticResource RadiusSm}" Padding="14,6">
+                                    <Border.Background><SolidColorBrush Color="{Binding EditableColours[1].Color}"/></Border.Background>
+                                    <TextBlock Text="{Binding EditableColours[1].Name}" FontSize="11" FontWeight="SemiBold">
+                                        <TextBlock.Foreground><SolidColorBrush Color="{Binding SecondaryOnColor}"/></TextBlock.Foreground>
+                                    </TextBlock>
+                                </Border>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+                </Border>
+
+                <ItemsControl ItemsSource="{Binding EditableColours}" ItemTemplate="{StaticResource BluColourSlot}"
+                              ItemsPanel="{StaticResource BluModalPanel}" Focusable="False" IsTabStop="False"/>
+                <TextBlock Text="{DynamicResource String_BluPresets}" Style="{StaticResource Muted}" Margin="0,2,0,6"/>
+                <ItemsControl ItemsSource="{Binding Presets}" ItemTemplate="{StaticResource BluPresetChip}"
+                              ItemsPanel="{StaticResource BluModalPanel}" Focusable="False" IsTabStop="False"/>
+
+                <Grid Margin="0,10,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <Button Style="{StaticResource SecondaryButton}" Padding="14,8" Content="{DynamicResource String_BluResetColours}"
+                            Command="{Binding ResetStyleColoursCommand}"/>
+                    <Button Grid.Column="2" Style="{StaticResource PrimaryButton}" Padding="22,8" Content="{DynamicResource String_BluDone}"
+                            Command="{Binding CloseColoursCommand}" IsDefault="True"/>
+                </Grid>
+            </StackPanel>
+        </Border>
+    </ctrl:ModalOverlay>
+    <!-- ═══ BLU SECTIONS MODAL: per-section variants of one distribution (changes apply live; Esc or a click outside closes it) ═══ -->
+    <ctrl:ModalOverlay DataContext="{Binding PageLayouts}" IsOpen="{Binding IsOpen, Mode=TwoWay}"
+                       CloseCommand="{Binding CloseCommand}" CloseOnEscape="True" Panel.ZIndex="1000">
+        <Border Background="{StaticResource SurfaceCardElevatedBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
+                CornerRadius="{StaticResource RadiusLg}" Padding="24" Width="560" HorizontalAlignment="Center" VerticalAlignment="Center">
+            <StackPanel>
+                <Grid Margin="0,0,0,14">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock Text="{DynamicResource String_BluSectionsOf}" Style="{StaticResource H2}"/>
+                        <TextBlock Text="{Binding EditingLayout.Name}" Style="{StaticResource H2}" Margin="6,0,0,0" Foreground="{StaticResource AccentBrush}"/>
+                    </StackPanel>
+                    <Button Grid.Column="1" Content="✕" Style="{StaticResource GhostButton}" Width="24" Height="24" Padding="0"
+                            Command="{Binding CloseCommand}" AutomationProperties.Name="{DynamicResource String_BluDone}"/>
+                </Grid>
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <!-- Schematic of the distribution (not interactive). -->
+                    <Border Width="124" Height="78" Padding="6" Margin="0,0,18,0" VerticalAlignment="Top" CornerRadius="{StaticResource RadiusMd}"
+                            Style="{StaticResource SkinnedCard}">
+                        <ContentControl Content="{Binding EditingLayout}" ContentTemplate="{StaticResource BluLayoutArt}" IsTabStop="False" Focusable="False"/>
+                    </Border>
+                    <ItemsControl Grid.Column="1" ItemsSource="{Binding Sections}" ItemTemplate="{StaticResource PageSectionRow}" Focusable="False" IsTabStop="False"/>
+                </Grid>
+                <Grid Margin="0,10,0,0">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <Button Style="{StaticResource SecondaryButton}" Padding="14,8" Content="{DynamicResource String_BluResetSections}"
+                            Command="{Binding ResetCommand}"/>
+                    <Button Grid.Column="2" Style="{StaticResource PrimaryButton}" Padding="22,8" Content="{DynamicResource String_BluDone}"
+                            Command="{Binding CloseCommand}" IsDefault="True"/>
                 </Grid>
             </StackPanel>
         </Border>

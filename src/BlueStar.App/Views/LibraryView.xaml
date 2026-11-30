@@ -8,9 +8,9 @@
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              mc:Ignorable="d"
-             Background="{StaticResource BaseBackgroundBrush}"
+             Background="Transparent"
              Foreground="{StaticResource PrimaryTextBrush}"
-             FontFamily="{StaticResource MainFontFamily}">
+             FontFamily="{DynamicResource MainFontFamily}">
 
 
 
@@ -173,12 +173,6 @@
                                     <Style TargetType="Path">
                                         <Setter Property="Data" Value="{StaticResource IconGridView3x3}"/>
                                         <Style.Triggers>
-                                            <DataTrigger Binding="{Binding ColumnCount}" Value="4">
-                                                <Setter Property="Data" Value="{StaticResource IconGridView4x4}"/>
-                                            </DataTrigger>
-                                            <DataTrigger Binding="{Binding ColumnCount}" Value="5">
-                                                <Setter Property="Data" Value="{StaticResource IconGridView5x5}"/>
-                                            </DataTrigger>
                                             <DataTrigger Binding="{Binding ColumnCount}" Value="0">
                                                 <Setter Property="Data" Value="{StaticResource IconListView}"/>
                                             </DataTrigger>
@@ -577,9 +571,7 @@
                 <!-- ── LOADED STATE CONTAINER (Hidden while loading) ── -->
                 <StackPanel Visibility="{Binding IsLoading, Converter={StaticResource InverseBoolToVisibilityConverter}}">
                     <!-- ── EMPTY STATE ── -->
-                    <Border Background="{StaticResource SurfaceCardBrush}"
-                            BorderBrush="{StaticResource SubtleBorderBrush}"
-                            BorderThickness="1"
+                    <Border Style="{StaticResource SkinnedCard}"
                             CornerRadius="{StaticResource RadiusLg}"
                             Padding="48,36"
                             Visibility="{Binding FilteredInstances.Count, Converter={StaticResource ZeroToVisibilityConverter}}">
@@ -746,6 +738,7 @@
                                                         <DataTrigger Binding="{Binding IsNotInstalled}" Value="True">
                                                             <Setter Property="Content" Value="📥 Install"/>
                                                             <Setter Property="Background" Value="{StaticResource AccentHoverBrush}"/>
+                                                            <Setter Property="Foreground" Value="{StaticResource AccentHoverOnBrush}"/>
                                                         </DataTrigger>
                                                     </Style.Triggers>
                                                 </Style>
@@ -1018,6 +1011,7 @@
                                                         <DataTrigger Binding="{Binding IsNotInstalled}" Value="True">
                                                             <Setter Property="Content" Value="📥 Install"/>
                                                             <Setter Property="Background" Value="{StaticResource AccentHoverBrush}"/>
+                                                            <Setter Property="Foreground" Value="{StaticResource AccentHoverOnBrush}"/>
                                                         </DataTrigger>
                                                     </Style.Triggers>
                                                 </Style>
@@ -1261,6 +1255,7 @@
                                                                     <DataTrigger Binding="{Binding IsNotInstalled}" Value="True">
                                                                         <Setter Property="Content" Value="📥 Install"/>
                                                                         <Setter Property="Background" Value="{StaticResource AccentHoverBrush}"/>
+                                                                        <Setter Property="Foreground" Value="{StaticResource AccentHoverOnBrush}"/>
                                                                     </DataTrigger>
                                                                 </Style.Triggers>
                                                             </Style>
@@ -2230,9 +2225,7 @@
                                     </Border>
 
                                     <!-- Artwork & Engine Row -->
-                                    <Border Background="{StaticResource SurfaceCardBrush}"
-                                            BorderBrush="{StaticResource SubtleBorderBrush}"
-                                            BorderThickness="1"
+                                    <Border Style="{StaticResource SkinnedCard}"
                                             CornerRadius="{StaticResource RadiusMd}"
                                             Padding="12"
                                             Margin="0,0,0,12">
@@ -2602,9 +2595,7 @@
                                CloseCommand="{Binding CloseBulkDeleteModalCommand}"
                                CloseOnEscape="True"
                                Panel.ZIndex="1000">
-            <Border Background="{StaticResource SurfaceCardBrush}"
-                    BorderBrush="{StaticResource SubtleBorderBrush}"
-                    BorderThickness="1"
+            <Border Style="{StaticResource SkinnedCard}"
                     CornerRadius="{StaticResource RadiusLg}"
                     Padding="28"
                     MaxWidth="540"

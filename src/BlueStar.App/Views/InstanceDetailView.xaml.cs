@@ -398,17 +398,17 @@ public partial class InstanceDetailView : UserControl
 
     private void OnModsTabDragEnter(object sender, DragEventArgs e)
     {
-        if (e.Data.GetDataPresent(DataFormats.FileDrop))
+        var tab = ResolveModsTabVm(sender, DataContext);
+        if (e.Data.GetDataPresent(DataFormats.FileDrop) && tab is { IsModManagerUnlocked: true })
         {
             e.Effects = DragDropEffects.Copy;
-            var tab = ResolveModsTabVm(sender, DataContext);
-            if (tab != null) tab.IsDraggingFilesOver = true;
-            e.Handled = true;
+            tab.IsDraggingFilesOver = true;
         }
         else
         {
             e.Effects = DragDropEffects.None;
         }
+        e.Handled = true;
     }
 
     private void OnModsTabDragLeave(object sender, DragEventArgs e)
@@ -420,17 +420,17 @@ public partial class InstanceDetailView : UserControl
 
     private void OnModsTabDragOver(object sender, DragEventArgs e)
     {
-        if (e.Data.GetDataPresent(DataFormats.FileDrop))
+        var tab = ResolveModsTabVm(sender, DataContext);
+        if (e.Data.GetDataPresent(DataFormats.FileDrop) && tab is { IsModManagerUnlocked: true })
         {
             e.Effects = DragDropEffects.Copy;
-            var tab = ResolveModsTabVm(sender, DataContext);
-            if (tab != null) tab.IsDraggingFilesOver = true;
-            e.Handled = true;
+            tab.IsDraggingFilesOver = true;
         }
         else
         {
             e.Effects = DragDropEffects.None;
         }
+        e.Handled = true;
     }
 
     private async void OnModsTabDrop(object sender, DragEventArgs e)

@@ -29,6 +29,8 @@ public partial class HomeView : UserControl
             _viewModel = vm;
             _viewModel.PropertyChanged += OnViewModelPropertyChanged;
         }
+
+        if (StorePageView.CoreWebView2 != null) HookStorePageEvents(); // re-attach after OnUnloaded
     }
 
     // ── Embedded store page (the same panel Explore opens) ───────────────
@@ -46,6 +48,11 @@ public partial class HomeView : UserControl
     {
         if (_viewModel != null) _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
         _viewModel = null;
+
+        _scrollTimer?.Stop();
+        _scrollTimer = null;
+
+        UnhookStorePageEvents();
 
         if (StorePageView?.CoreWebView2 != null)
         {
@@ -92,6 +99,7 @@ public partial class HomeView : UserControl
             }
 
             await EnsureWebViewAsync().ConfigureAwait(true);
+            HookStorePageEvents();
             WebViewFallbackOverlay.Visibility = Visibility.Collapsed;
             StorePageView.Visibility = Visibility.Visible;
 
@@ -168,13 +176,31 @@ public partial class HomeView : UserControl
                 }
             };
 
-            StorePageView.CoreWebView2.SourceChanged += OnStorePageNavigated;
-            StorePageView.NavigationCompleted += OnStorePageNavigationCompleted;
-
             _ = BlueStar.App.Services.SteamWebSessionHelper.TrySyncSteamCookiesAsync(StorePageView.CoreWebView2);
         }
 
         _webViewReady = true;
+    }
+
+    // Called on every visit: the view is reused, so handlers are detached in OnUnloaded and
+    // re-attached here. Detach-then-attach keeps repeated calls from double-subscribing.
+    private void HookStorePageEvents()
+    {
+        StorePageView.NavigationCompleted -= OnStorePageNavigationCompleted;
+        StorePageView.NavigationCompleted += OnStorePageNavigationCompleted;
+
+        if (StorePageView.CoreWebView2 is { } core)
+        {
+            core.SourceChanged -= OnStorePageNavigated;
+            core.SourceChanged += OnStorePageNavigated;
+        }
+    }
+
+    private void UnhookStorePageEvents()
+    {
+        StorePageView.NavigationCompleted -= OnStorePageNavigationCompleted;
+        if (StorePageView.CoreWebView2 is { } core)
+            core.SourceChanged -= OnStorePageNavigated;
     }
 
     private void OnStorePageNavigated(object? sender, CoreWebView2SourceChangedEventArgs e)
@@ -231,6 +257,7 @@ public partial class HomeView : UserControl
     private void SmoothScrollTo(ScrollViewer scrollViewer, double targetOffset)
     {
         _scrollTimer?.Stop();
+        _scrollTimer = null;
 
         _scrollStart = scrollViewer.HorizontalOffset;
         _scrollTarget = Math.Max(0, Math.Min(scrollViewer.ScrollableWidth, targetOffset));

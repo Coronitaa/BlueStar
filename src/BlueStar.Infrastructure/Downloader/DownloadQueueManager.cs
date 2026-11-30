@@ -1197,6 +1197,7 @@ public class DownloadQueueManager
                 try
                 {
                     // 1. Commit staged manifests from DepotWork/{id} to instances/{id}/manifests
+                    IReadOnlyDictionary<uint, ulong> committedManifests = new Dictionary<uint, ulong>();
                     try
                     {
                         var workingDir = Path.Combine(
@@ -1205,16 +1206,8 @@ public class DownloadQueueManager
                         var instanceManifestDir = Path.Combine(
                             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                             "BlueStar", "instances", instance.Id.ToString(), "manifests");
-                        Directory.CreateDirectory(instanceManifestDir);
-
-                        if (Directory.Exists(workingDir))
-                        {
-                            foreach (var mf in Directory.GetFiles(workingDir, "*.manifest"))
-                            {
-                                var dest = Path.Combine(instanceManifestDir, Path.GetFileName(mf));
-                                File.Copy(mf, dest, overwrite: true);
-                            }
-                        }
+                        // Per-file commit: one failing file must not drop the other depots' manifests.
+                        committedManifests = ManifestCommitHelper.CommitStagedManifests(workingDir, instanceManifestDir, _logger);
                     }
                     catch (Exception ex)
                     {
@@ -1233,7 +1226,8 @@ public class DownloadQueueManager
                             {
                                 return d with
                                 {
-                                    ManifestId = targetDepot.ManifestId > 0 ? targetDepot.ManifestId : d.ManifestId,
+                                    ManifestId = targetDepot.ManifestId > 0 ? targetDepot.ManifestId
+                                        : committedManifests.TryGetValue(d.DepotId, out var diskMid) ? diskMid : d.ManifestId,
                                     DepotKey = !string.IsNullOrWhiteSpace(targetDepot.DepotKey) ? targetDepot.DepotKey : d.DepotKey,
                                     IsDownloaded = true
                                 };
@@ -1257,14 +1251,10 @@ public class DownloadQueueManager
 
                     bool anyDepotNotDownloaded = updatedDepots.Any(d => !d.IsDownloaded);
 
-                    var updatedManifestMap = new Dictionary<uint, ulong>(existing.InstalledManifestMap);
-                    foreach (var d in instance.Depots)
-                    {
-                        if (d.ManifestId > 0)
-                        {
-                            updatedManifestMap[d.DepotId] = d.ManifestId;
-                        }
-                    }
+                    var updatedManifestMap = ManifestCommitHelper.MergeManifestMap(
+                        existing.InstalledManifestMap,
+                        instance.Depots.Select(d => (d.DepotId, d.ManifestId)),
+                        committedManifests);
 
                     var installedManifestDate = BlueStar.Infrastructure.Services.GameUpdateDetectionHelper.GetInstalledManifestDate(existing);
                     var versionDate = installedManifestDate ?? existing.InstalledVersionDate ?? DateTimeOffset.UtcNow;

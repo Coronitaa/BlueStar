@@ -1,5 +1,6 @@
-<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+﻿<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:svc="clr-namespace:BlueStar.App.Services">
 
     <!-- ══════════════════════════════════════════════════════════════════════
          BLUESTAR DESIGN SYSTEM — COLOR TOKENS
@@ -13,31 +14,37 @@
     <Color x:Key="AccentTranslucentColor">#221B90FF</Color>
     <Color x:Key="AccentGlowColor">#401B90FF</Color>
 
-    <SolidColorBrush x:Key="AccentBrush" Color="{StaticResource AccentColor}"/>
-    <SolidColorBrush x:Key="AccentHoverBrush" Color="{StaticResource AccentHoverColor}"/>
-    <SolidColorBrush x:Key="AccentPressedBrush" Color="{StaticResource AccentPressedColor}"/>
-    <SolidColorBrush x:Key="AccentTranslucentBrush" Color="{StaticResource AccentTranslucentColor}"/>
-    <SolidColorBrush x:Key="AccentBgBrush" Color="{StaticResource AccentTranslucentColor}"/>
-    <SolidColorBrush x:Key="AccentGlowBrush" Color="{StaticResource AccentGlowColor}"/>
-    <!-- AccentService repaints every Accent* key for BLU members who picked another colour. -->
-    <SolidColorBrush x:Key="AccentTextBrush" Color="#7CC0FF"/>
-    <SolidColorBrush x:Key="AccentOnBrush" Color="#FFFFFF"/>
-    <SolidColorBrush x:Key="AccentButtonTextBrush" Color="#FAFAFA"/>
-    <SolidColorBrush x:Key="AccentTint16Brush" Color="#161B90FF"/>
-    <SolidColorBrush x:Key="AccentTint20Brush" Color="#201B90FF"/>
-    <SolidColorBrush x:Key="AccentTint35Brush" Color="#351B90FF"/>
-    <SolidColorBrush x:Key="AccentTint50Brush" Color="#501B90FF"/>
-    <SolidColorBrush x:Key="AccentHoverTint25Brush" Color="#253B82F6"/>
-    <SolidColorBrush x:Key="AccentHoverTint40Brush" Color="#403B82F6"/>
+    <SolidColorBrush x:Key="AccentBrush" Color="{Binding [AccentBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue={StaticResource AccentColor}}"/>
+    <SolidColorBrush x:Key="AccentHoverBrush" Color="{Binding [AccentHoverBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue={StaticResource AccentHoverColor}}"/>
+    <SolidColorBrush x:Key="AccentPressedBrush" Color="{Binding [AccentPressedBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue={StaticResource AccentPressedColor}}"/>
+    <SolidColorBrush x:Key="AccentTranslucentBrush" Color="{Binding [AccentTranslucentBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue={StaticResource AccentTranslucentColor}}"/>
+    <SolidColorBrush x:Key="AccentBgBrush" Color="{Binding [AccentBgBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue={StaticResource AccentTranslucentColor}}"/>
+    <SolidColorBrush x:Key="AccentGlowBrush" Color="{Binding [AccentGlowBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue={StaticResource AccentGlowColor}}"/>
+    <!-- AppearanceService repaints every Accent* key for BLU members who picked another colour. -->
+    <SolidColorBrush x:Key="AccentTextBrush" Color="{Binding [AccentTextBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#7CC0FF}"/>
+    <SolidColorBrush x:Key="AccentOnBrush" Color="{Binding [AccentOnBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#FFFFFF}"/>
+    <SolidColorBrush x:Key="AccentButtonTextBrush" Color="{Binding [AccentButtonTextBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#FAFAFA}"/>
+    <SolidColorBrush x:Key="AccentHoverOnBrush" Color="{Binding [AccentHoverOnBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#FAFAFA}"/>
+    <SolidColorBrush x:Key="AccentPressedOnBrush" Color="{Binding [AccentPressedOnBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#FAFAFA}"/>
+    <SolidColorBrush x:Key="AccentTint16Brush" Color="{Binding [AccentTint16Brush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#161B90FF}"/>
+    <SolidColorBrush x:Key="AccentTint20Brush" Color="{Binding [AccentTint20Brush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#201B90FF}"/>
+    <SolidColorBrush x:Key="AccentTint35Brush" Color="{Binding [AccentTint35Brush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#351B90FF}"/>
+    <SolidColorBrush x:Key="AccentTint50Brush" Color="{Binding [AccentTint50Brush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#501B90FF}"/>
+    <SolidColorBrush x:Key="AccentHoverTint25Brush" Color="{Binding [AccentHoverTint25Brush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#253B82F6}"/>
+    <SolidColorBrush x:Key="AccentHoverTint40Brush" Color="{Binding [AccentHoverTint40Brush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#403B82F6}"/>
 
     <!-- ── Play Action Palette (aqua green) ── -->
     <Color x:Key="PlayColor">#14B8A6</Color>
     <Color x:Key="PlayHoverColor">#2DD4BF</Color>
     <Color x:Key="PlayPressedColor">#0D9488</Color>
 
-    <SolidColorBrush x:Key="PlayBrush" Color="{StaticResource PlayColor}"/>
-    <SolidColorBrush x:Key="PlayHoverBrush" Color="{StaticResource PlayHoverColor}"/>
-    <SolidColorBrush x:Key="PlayPressedBrush" Color="{StaticResource PlayPressedColor}"/>
+    <SolidColorBrush x:Key="PlayBrush" Color="{Binding [PlayBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue={StaticResource PlayColor}}"/>
+    <SolidColorBrush x:Key="PlayHoverBrush" Color="{Binding [PlayHoverBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue={StaticResource PlayHoverColor}}"/>
+    <SolidColorBrush x:Key="PlayPressedBrush" Color="{Binding [PlayPressedBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue={StaticResource PlayPressedColor}}"/>
+    <!-- Text on a Play button; AppearanceService repaints it for a BLU secondary colour. -->
+    <SolidColorBrush x:Key="PlayOnBrush" Color="{Binding [PlayOnBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#FAFAFA}"/>
+    <SolidColorBrush x:Key="PlayHoverOnBrush" Color="{Binding [PlayHoverOnBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#FAFAFA}"/>
+    <SolidColorBrush x:Key="PlayPressedOnBrush" Color="{Binding [PlayPressedOnBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#FAFAFA}"/>
 
     <!-- ── Update Action Palette (amber) ── -->
     <Color x:Key="UpdateColor">#F59E0B</Color>
@@ -49,27 +56,32 @@
     <SolidColorBrush x:Key="UpdatePressedBrush" Color="{StaticResource UpdatePressedColor}"/>
 
     <!-- Backwards compatibility aliases -->
-    <SolidColorBrush x:Key="AccentGreenBrush" Color="{StaticResource AccentColor}"/>
-    <SolidColorBrush x:Key="AccentBlueBrush" Color="{StaticResource AccentColor}"/>
-    <SolidColorBrush x:Key="AccentGreenHoverBrush" Color="{StaticResource AccentHoverColor}"/>
-    <SolidColorBrush x:Key="AccentGreenPressedBrush" Color="{StaticResource AccentPressedColor}"/>
-    <SolidColorBrush x:Key="AccentGreenTranslucentBrush" Color="{StaticResource AccentTranslucentColor}"/>
-    <SolidColorBrush x:Key="CardHoverBackgroundBrush" Color="#202028"/>
+    <SolidColorBrush x:Key="AccentGreenBrush" Color="{Binding [AccentGreenBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue={StaticResource AccentColor}}"/>
+    <SolidColorBrush x:Key="AccentBlueBrush" Color="{Binding [AccentBlueBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue={StaticResource AccentColor}}"/>
+    <SolidColorBrush x:Key="AccentGreenHoverBrush" Color="{Binding [AccentGreenHoverBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue={StaticResource AccentHoverColor}}"/>
+    <SolidColorBrush x:Key="AccentGreenPressedBrush" Color="{Binding [AccentGreenPressedBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue={StaticResource AccentPressedColor}}"/>
+    <SolidColorBrush x:Key="AccentGreenTranslucentBrush" Color="{Binding [AccentGreenTranslucentBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue={StaticResource AccentTranslucentColor}}"/>
+    <SolidColorBrush x:Key="CardHoverBackgroundBrush" Color="{Binding [CardHoverBackgroundBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#202028}"/>
 
     <!-- ── Surface & Background Tokens ── -->
-    <SolidColorBrush x:Key="BaseBackgroundBrush" Color="#0B0B0E"/>
-    <SolidColorBrush x:Key="SidebarBackgroundBrush" Color="#101014"/>
-    <SolidColorBrush x:Key="TopBarBackgroundBrush" Color="#0E0E12"/>
-    <SolidColorBrush x:Key="SurfaceCardBrush" Color="#16161B"/>
-    <SolidColorBrush x:Key="SurfaceCardHoverBrush" Color="#202028"/>
-    <SolidColorBrush x:Key="SurfaceCardElevatedBrush" Color="#24242E"/>
-    <SolidColorBrush x:Key="SurfaceInputBrush" Color="#1B1B22"/>
-    <SolidColorBrush x:Key="SurfaceInputFocusedBrush" Color="#1F1F2A"/>
+    <SolidColorBrush x:Key="BaseBackgroundBrush" Color="{Binding [BaseBackgroundBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#0B0B0E}"/>
+    <SolidColorBrush x:Key="SidebarBackgroundBrush" Color="{Binding [SidebarBackgroundBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#101014}"/>
+    <SolidColorBrush x:Key="TopBarBackgroundBrush" Color="{Binding [TopBarBackgroundBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#0E0E12}"/>
+    <SolidColorBrush x:Key="SurfaceCardBrush" Color="{Binding [SurfaceCardBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#16161B}"/>
+    <SolidColorBrush x:Key="SurfaceCardHoverBrush" Color="{Binding [SurfaceCardHoverBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#202028}"/>
+    <SolidColorBrush x:Key="SurfaceCardElevatedBrush" Color="{Binding [SurfaceCardElevatedBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#24242E}"/>
+    <SolidColorBrush x:Key="SurfaceInputBrush" Color="{Binding [SurfaceInputBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#1B1B22}"/>
+    <SolidColorBrush x:Key="SurfaceInputFocusedBrush" Color="{Binding [SurfaceInputFocusedBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#1F1F2A}"/>
+
+    <!-- ── Card skin (see SkinSpec): classic values until AppearanceService paints another style's skin. ── -->
+    <SolidColorBrush x:Key="SkinCardFill" Color="{Binding [SurfaceCardBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#16161B}"/>
+    <SolidColorBrush x:Key="SkinCardBorder" Color="{Binding [SubtleBorderBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#262630}"/>
+    <Thickness x:Key="SkinCardBorderThickness">1</Thickness>
 
     <!-- ── Borders & Dividers ── -->
-    <SolidColorBrush x:Key="SubtleBorderBrush" Color="#262630"/>
-    <SolidColorBrush x:Key="StrongBorderBrush" Color="#383848"/>
-    <SolidColorBrush x:Key="ActiveBorderBrush" Color="{StaticResource AccentColor}"/>
+    <SolidColorBrush x:Key="SubtleBorderBrush" Color="{Binding [SubtleBorderBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#262630}"/>
+    <SolidColorBrush x:Key="StrongBorderBrush" Color="{Binding [StrongBorderBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue=#383848}"/>
+    <SolidColorBrush x:Key="ActiveBorderBrush" Color="{Binding [ActiveBorderBrush], Source={x:Static svc:AppearanceService.Palette}, FallbackValue={StaticResource AccentColor}}"/>
     <SolidColorBrush x:Key="ModalOverlayBrush" Color="#B3000000"/>
 
     <!-- ── Typography Brushes ── -->

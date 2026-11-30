@@ -46,6 +46,9 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
     /// <summary>The BLU membership card; null only when the host registers no BLU services.</summary>
     public BluCardViewModel? Blu { get; }
 
+    /// <summary>Per-section page variants shown in the BLU card (null in tests that don't wire it).</summary>
+    public PageLayoutsViewModel? PageLayouts { get; }
+
     [ObservableProperty]
     private bool _isCheckingForUpdates;
 
@@ -297,14 +300,6 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
     }
 
     [ObservableProperty]
-    private bool _enableExperimentalMods;
-
-    partial void OnEnableExperimentalModsChanged(bool value)
-    {
-        _ = _appSettings.SetEnableExperimentalModsAsync(value);
-    }
-
-    [ObservableProperty]
     private bool _checkSystemRequirementsOnStartup = true;
 
     partial void OnCheckSystemRequirementsOnStartupChanged(bool value)
@@ -441,8 +436,11 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
         IUpdateService? updateService = null,
         IModApiKeyService? modApiKeyService = null,
         IBluMembership? bluMembership = null,
-        IBluActivation? bluActivation = null)
+        IBluActivation? bluActivation = null,
+        BlueStar.App.Services.AppearanceService? appearance = null,
+        PageLayoutsViewModel? pageLayouts = null)
     {
+        PageLayouts = pageLayouts;
         _authService = authService ?? throw new ArgumentNullException(nameof(authService));
         _apiClient = apiClient ?? throw new ArgumentNullException(nameof(apiClient));
         _notificationService = notificationService ?? throw new ArgumentNullException(nameof(notificationService));
@@ -456,7 +454,8 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
         _updateService = updateService;
         if (bluMembership != null && bluActivation != null)
             Blu = new BluCardViewModel(bluMembership, bluActivation, localizationService,
-                new BlueStar.App.Services.AccentService(bluMembership, appSettings));
+                appearance ?? new BlueStar.App.Services.AppearanceService(bluMembership, appSettings));
+        if (Blu is not null && pageLayouts is not null) Blu.SectionsRequested += pageLayouts.Open;
 
         _selectedLanguageOption = _localizationService.CurrentLanguage == "es" ? "Español (Latinoamérica)" : "English";
         _updateButtonText = _localizationService.CurrentLanguage == "es" ? "Buscar actualizaciones" : "Check for updates";
@@ -465,7 +464,6 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
         InitializeDownloadServerOptions();
         ShowNsfwContent = _appSettings.ShowNsfwContent;
         ShowDrmContent = _appSettings.ShowDrmContent;
-        EnableExperimentalMods = _appSettings.EnableExperimentalMods;
         EnableDebugSystem = _appSettings.EnableDebugSystem;
         CheckSystemRequirementsOnStartup = _appSettings.CheckSystemRequirementsOnStartup;
 

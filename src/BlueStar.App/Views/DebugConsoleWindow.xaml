@@ -14,7 +14,7 @@
         WindowStartupLocation="CenterScreen"
         Background="#0E1015"
         Foreground="{StaticResource PrimaryTextBrush}"
-        FontFamily="{StaticResource MainFontFamily}">
+        FontFamily="{DynamicResource MainFontFamily}">
 
     <Grid>
         <Grid.RowDefinitions>

@@ -1,7 +1,10 @@
-<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+﻿<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                     xmlns:ctrl="clr-namespace:BlueStar.App.Controls"
                     xmlns:sys="clr-namespace:System;assembly=mscorlib">
+    <!-- Declared here, not in DarkTheme.xaml: styles below use it and DarkTheme merges after this file. -->
+    <conv:LocalizedKeyConverter xmlns:conv="clr-namespace:BlueStar.App.Converters" x:Key="LocalizedKeyConverter"/>
+
 
     <!-- ══════════════════════════════════════════════════════════════════════
          BLUESTAR DESIGN SYSTEM — CONTROLS & COMPONENTS
@@ -39,19 +42,10 @@
 
     <!-- ── 1. BUTTONS ── -->
 
-    <!-- The app-wide TextBlock style overrides a button's Foreground, so text on a solid accent asks for its colour here. -->
+    <!-- The app-wide TextBlock style overrides a button's Foreground, so text written inside a solid button follows the
+         button's own Foreground, which each button style sets per state (base, hover, pressed) to a readable on-colour. -->
     <Style x:Key="AccentAwareText" TargetType="TextBlock" BasedOn="{StaticResource {x:Type TextBlock}}">
-        <Style.Triggers>
-            <DataTrigger Binding="{Binding Background, RelativeSource={RelativeSource AncestorType=ButtonBase}}" Value="{StaticResource AccentBrush}">
-                <Setter Property="Foreground" Value="{StaticResource AccentButtonTextBrush}"/>
-            </DataTrigger>
-            <DataTrigger Binding="{Binding Background, RelativeSource={RelativeSource AncestorType=ButtonBase}}" Value="{StaticResource AccentHoverBrush}">
-                <Setter Property="Foreground" Value="{StaticResource AccentButtonTextBrush}"/>
-            </DataTrigger>
-            <DataTrigger Binding="{Binding Background, RelativeSource={RelativeSource AncestorType=ButtonBase}}" Value="{StaticResource AccentPressedBrush}">
-                <Setter Property="Foreground" Value="{StaticResource AccentButtonTextBrush}"/>
-            </DataTrigger>
-        </Style.Triggers>
+        <Setter Property="Foreground" Value="{Binding Foreground, RelativeSource={RelativeSource AncestorType=ButtonBase}}"/>
     </Style>
 
     <!-- Primary Action Button (BlueStar Electric Blue) -->
@@ -61,8 +55,8 @@
             <Style TargetType="TextBlock" BasedOn="{StaticResource AccentAwareText}"/>
         </Style.Resources>
         <Setter Property="Background" Value="{StaticResource AccentBrush}"/>
-        <Setter Property="Foreground" Value="{StaticResource InverseTextBrush}"/>
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="Foreground" Value="{StaticResource AccentButtonTextBrush}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontWeight" Value="SemiBold"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="Padding" Value="16,9"/>
@@ -102,11 +96,11 @@
         <Style.Triggers>
             <Trigger Property="IsMouseOver" Value="True">
                 <Setter Property="Background" Value="{StaticResource AccentHoverBrush}"/>
-                <Setter Property="Foreground" Value="{StaticResource AccentOnBrush}"/>
+                <Setter Property="Foreground" Value="{StaticResource AccentHoverOnBrush}"/>
             </Trigger>
             <Trigger Property="IsPressed" Value="True">
                 <Setter Property="Background" Value="{StaticResource AccentPressedBrush}"/>
-                <Setter Property="Foreground" Value="{StaticResource AccentOnBrush}"/>
+                <Setter Property="Foreground" Value="{StaticResource AccentPressedOnBrush}"/>
             </Trigger>
             <Trigger Property="IsEnabled" Value="False">
                 <Setter Property="Background" Value="{StaticResource SurfaceCardHoverBrush}"/>
@@ -120,15 +114,15 @@
     <!-- Play Button (aqua green) — reserved for "launch the game" actions -->
     <Style x:Key="PlayButton" TargetType="Button" BasedOn="{StaticResource PrimaryButton}">
         <Setter Property="Background" Value="{StaticResource PlayBrush}"/>
-        <Setter Property="Foreground" Value="{StaticResource InverseTextBrush}"/>
+        <Setter Property="Foreground" Value="{StaticResource PlayOnBrush}"/>
         <Style.Triggers>
             <Trigger Property="IsMouseOver" Value="True">
                 <Setter Property="Background" Value="{StaticResource PlayHoverBrush}"/>
-                <Setter Property="Foreground" Value="{StaticResource InverseTextBrush}"/>
+                <Setter Property="Foreground" Value="{StaticResource PlayHoverOnBrush}"/>
             </Trigger>
             <Trigger Property="IsPressed" Value="True">
                 <Setter Property="Background" Value="{StaticResource PlayPressedBrush}"/>
-                <Setter Property="Foreground" Value="{StaticResource WhiteBrush}"/>
+                <Setter Property="Foreground" Value="{StaticResource PlayPressedOnBrush}"/>
             </Trigger>
             <Trigger Property="IsEnabled" Value="False">
                 <Setter Property="Background" Value="{StaticResource SurfaceCardHoverBrush}"/>
@@ -172,7 +166,7 @@
     <Style x:Key="SecondaryButton" TargetType="Button">
         <Setter Property="Background" Value="{StaticResource SurfaceCardBrush}"/>
         <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontWeight" Value="Medium"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="Padding" Value="14,8"/>
@@ -228,7 +222,7 @@
     <Style x:Key="SecondaryToggleButton" TargetType="ToggleButton">
         <Setter Property="Background" Value="{StaticResource SurfaceCardBrush}"/>
         <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontWeight" Value="Medium"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="Padding" Value="14,8"/>
@@ -307,7 +301,7 @@
     <Style x:Key="GhostButton" TargetType="Button">
         <Setter Property="Background" Value="Transparent"/>
         <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}"/>
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontWeight" Value="Medium"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="Padding" Value="10,6"/>
@@ -359,7 +353,7 @@
     <Style x:Key="ModalCloseButton" TargetType="Button">
         <Setter Property="Background" Value="Transparent"/>
         <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}"/>
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontWeight" Value="SemiBold"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="Width" Value="32"/>
@@ -413,7 +407,7 @@
     <Style x:Key="GhostToggleButton" TargetType="ToggleButton">
         <Setter Property="Background" Value="Transparent"/>
         <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}"/>
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontWeight" Value="Medium"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="Padding" Value="10,6"/>
@@ -547,7 +541,7 @@
         <Setter Property="Background" Value="{StaticResource SurfaceInputBrush}"/>
         <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
         <Setter Property="CaretBrush" Value="{StaticResource PrimaryTextBrush}"/>
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="Padding" Value="12,8"/>
         <Setter Property="BorderThickness" Value="1"/>
@@ -583,7 +577,7 @@
         <Setter Property="Background" Value="{StaticResource SurfaceInputBrush}"/>
         <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
         <Setter Property="CaretBrush" Value="{StaticResource PrimaryTextBrush}"/>
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="Padding" Value="12,8"/>
         <Setter Property="BorderThickness" Value="1"/>
@@ -617,7 +611,7 @@
     <!-- Checkbox with SVG Path Mark -->
     <Style x:Key="DarkCheckBox" TargetType="CheckBox">
         <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="VerticalContentAlignment" Value="Center"/>
         <Setter Property="Cursor" Value="Hand"/>
@@ -1017,7 +1011,7 @@
         <Setter Property="SnapsToDevicePixels" Value="True"/>
         <Setter Property="Padding" Value="12,8"/>
         <Setter Property="Margin" Value="2,1"/>
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
         <Setter Property="Background" Value="Transparent"/>
@@ -1061,7 +1055,7 @@
         <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
         <Setter Property="BorderBrush" Value="{StaticResource SubtleBorderBrush}"/>
         <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="Padding" Value="12,7"/>
         <Setter Property="MinHeight" Value="36"/>
@@ -1166,11 +1160,19 @@
 
     <!-- Base Surface Card -->
     <Style x:Key="Card" TargetType="Border">
-        <Setter Property="Background" Value="{StaticResource SurfaceCardBrush}"/>
-        <Setter Property="BorderBrush" Value="{StaticResource SubtleBorderBrush}"/>
-        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="Background" Value="{DynamicResource SkinCardFill}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource SkinCardBorder}"/>
+        <Setter Property="BorderThickness" Value="{DynamicResource SkinCardBorderThickness}"/>
         <Setter Property="CornerRadius" Value="{StaticResource RadiusLg}"/>
         <Setter Property="Padding" Value="16"/>
+    </Style>
+
+    <!-- Big panel with the style's skin: fill/border like Card (no padding of its own) plus the adorner ornaments. -->
+    <Style x:Key="SkinnedCard" TargetType="Border">
+        <Setter Property="Background" Value="{DynamicResource SkinCardFill}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource SkinCardBorder}"/>
+        <Setter Property="BorderThickness" Value="{DynamicResource SkinCardBorderThickness}"/>
+        <Setter Property="ctrl:SkinDecor.Enabled" Value="True"/>
     </Style>
 
     <!-- Elevated Surface Card -->
@@ -1338,7 +1340,7 @@
     <Style x:Key="SidebarNavButton" TargetType="RadioButton">
         <Setter Property="Background" Value="Transparent"/>
         <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}"/>
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="FontWeight" Value="Medium"/>
         <Setter Property="Height" Value="42"/>
@@ -1439,6 +1441,146 @@
         </Style.Triggers>
     </Style>
 
+    <!-- Shell navigation: icon + label templates used by the "wide" (200px sidebar) and "top" (horizontal bar) layouts.
+         CompactSidebarNavButton / SidebarShortcutButton swap to them with a DataTrigger on MainViewModel.ShellLayout
+         (a Style cannot switch to another Style, but it can switch its Template). -->
+    <ControlTemplate x:Key="ShellWideNavTemplate" TargetType="RadioButton">
+        <Grid Background="Transparent">
+            <Border x:Name="activeIndicator"
+                    HorizontalAlignment="Left" VerticalAlignment="Center"
+                    Width="3.5" Height="22" CornerRadius="0,2,2,0"
+                    Background="{StaticResource AccentBrush}" Opacity="0"/>
+            <Border x:Name="bg" Margin="8,0" CornerRadius="{StaticResource RadiusMd}"
+                    Background="{TemplateBinding Background}" SnapsToDevicePixels="True">
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="12,0,14,0">
+                    <Path x:Name="navIcon" Data="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}"
+                          Fill="{StaticResource SecondaryTextBrush}" Stretch="Uniform"
+                          Width="18" Height="18" Margin="0,0,12,0" VerticalAlignment="Center"/>
+                    <TextBlock x:Name="label" Text="{Binding ToolTip, RelativeSource={RelativeSource TemplatedParent}}"
+                               FontSize="13" FontWeight="Medium" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                               Foreground="{StaticResource SecondaryTextBrush}"/>
+                </StackPanel>
+            </Border>
+        </Grid>
+        <ControlTemplate.Triggers>
+            <DataTrigger Binding="{Binding DataContext.ShellLayout, RelativeSource={RelativeSource AncestorType=Window}}" Value="top">
+                <Setter TargetName="activeIndicator" Property="HorizontalAlignment" Value="Stretch"/>
+                <Setter TargetName="activeIndicator" Property="VerticalAlignment" Value="Bottom"/>
+                <Setter TargetName="activeIndicator" Property="Width" Value="NaN"/>
+                <Setter TargetName="activeIndicator" Property="Height" Value="2"/>
+                <Setter TargetName="activeIndicator" Property="CornerRadius" Value="2,2,0,0"/>
+                <Setter TargetName="activeIndicator" Property="Margin" Value="12,0"/>
+                <Setter TargetName="bg" Property="Margin" Value="2,5"/>
+            </DataTrigger>
+            <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bg" Property="Background" Value="{StaticResource SurfaceCardHoverBrush}"/>
+                <Setter TargetName="navIcon" Property="Fill" Value="{StaticResource PrimaryTextBrush}"/>
+                <Setter TargetName="label" Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
+            </Trigger>
+            <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="activeIndicator" Property="Opacity" Value="1"/>
+                <Setter TargetName="bg" Property="Background" Value="{StaticResource AccentTranslucentBrush}"/>
+                <Setter TargetName="navIcon" Property="Fill" Value="{StaticResource AccentBrush}"/>
+                <Setter TargetName="label" Property="Foreground" Value="{StaticResource AccentBrush}"/>
+                <Setter TargetName="label" Property="FontWeight" Value="SemiBold"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="bg" Property="Opacity" Value="0.8"/>
+            </Trigger>
+        </ControlTemplate.Triggers>
+    </ControlTemplate>
+
+    <!-- Big-picture nav: large icon over a label, for the 64px top bar. -->
+    <ControlTemplate x:Key="ShellBigNavTemplate" TargetType="RadioButton">
+        <Grid Background="Transparent">
+            <Border x:Name="bg" Margin="2,6" Padding="18,0" CornerRadius="{StaticResource RadiusLg}"
+                    Background="{TemplateBinding Background}" SnapsToDevicePixels="True">
+                <StackPanel VerticalAlignment="Center">
+                    <Path x:Name="navIcon" Data="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}"
+                          Fill="{StaticResource SecondaryTextBrush}" Stretch="Uniform"
+                          Width="24" Height="24" HorizontalAlignment="Center"/>
+                    <TextBlock x:Name="label" Text="{Binding ToolTip, RelativeSource={RelativeSource TemplatedParent}}"
+                               FontSize="11" FontWeight="Medium" HorizontalAlignment="Center" Margin="0,3,0,0"
+                               Foreground="{StaticResource SecondaryTextBrush}"/>
+                </StackPanel>
+            </Border>
+            <Border x:Name="activeIndicator" HorizontalAlignment="Center" VerticalAlignment="Bottom"
+                    Width="28" Height="3" CornerRadius="2" Margin="0,0,0,2"
+                    Background="{StaticResource AccentBrush}" Opacity="0"/>
+        </Grid>
+        <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bg" Property="Background" Value="{StaticResource SurfaceCardHoverBrush}"/>
+                <Setter TargetName="navIcon" Property="Fill" Value="{StaticResource PrimaryTextBrush}"/>
+                <Setter TargetName="label" Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
+            </Trigger>
+            <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="activeIndicator" Property="Opacity" Value="1"/>
+                <Setter TargetName="bg" Property="Background" Value="{StaticResource AccentTranslucentBrush}"/>
+                <Setter TargetName="navIcon" Property="Fill" Value="{StaticResource AccentBrush}"/>
+                <Setter TargetName="label" Property="Foreground" Value="{StaticResource AccentBrush}"/>
+                <Setter TargetName="label" Property="FontWeight" Value="SemiBold"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="bg" Property="Opacity" Value="0.8"/>
+            </Trigger>
+        </ControlTemplate.Triggers>
+    </ControlTemplate>
+
+    <ControlTemplate x:Key="ShellWideShortcutTemplate" TargetType="Button">
+        <Grid Background="Transparent">
+            <Border x:Name="activeIndicator"
+                    HorizontalAlignment="Left" VerticalAlignment="Center"
+                    Width="3.5" Height="22" CornerRadius="0,2,2,0"
+                    Background="{StaticResource AccentBrush}" Opacity="0"/>
+            <Border x:Name="bg" Margin="8,0" Padding="8,0,12,0" CornerRadius="{StaticResource RadiusMd}"
+                    Background="Transparent" SnapsToDevicePixels="True">
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Left" VerticalAlignment="Center">
+                    <Border x:Name="border" Width="44" Height="40"
+                            BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
+                            CornerRadius="{StaticResource RadiusMd}" Background="Transparent"
+                            SnapsToDevicePixels="True" UseLayoutRounding="True">
+                        <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <TextBlock x:Name="label" Text="{Binding Name}" FontSize="13" FontWeight="Medium"
+                               Margin="10,0,0,0" MaxWidth="110" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                               Foreground="{StaticResource SecondaryTextBrush}"/>
+                </StackPanel>
+            </Border>
+        </Grid>
+        <ControlTemplate.Triggers>
+            <DataTrigger Binding="{Binding DataContext.ShellLayout, RelativeSource={RelativeSource AncestorType=Window}}" Value="top">
+                <Setter TargetName="label" Property="Visibility" Value="Collapsed"/>
+                <Setter TargetName="bg" Property="Padding" Value="0"/>
+                <Setter TargetName="bg" Property="Margin" Value="2,0"/>
+                <Setter TargetName="activeIndicator" Property="HorizontalAlignment" Value="Stretch"/>
+                <Setter TargetName="activeIndicator" Property="VerticalAlignment" Value="Bottom"/>
+                <Setter TargetName="activeIndicator" Property="Width" Value="NaN"/>
+                <Setter TargetName="activeIndicator" Property="Height" Value="2"/>
+                <Setter TargetName="activeIndicator" Property="CornerRadius" Value="2,2,0,0"/>
+                <Setter TargetName="activeIndicator" Property="Margin" Value="8,0"/>
+            </DataTrigger>
+            <Trigger Property="Tag">
+                <Trigger.Value>
+                    <sys:Boolean>True</sys:Boolean>
+                </Trigger.Value>
+                <Setter TargetName="border" Property="BorderBrush" Value="{StaticResource AccentBrush}"/>
+                <Setter TargetName="border" Property="BorderThickness" Value="1.5"/>
+                <Setter TargetName="border" Property="Background" Value="{StaticResource AccentHoverTint25Brush}"/>
+                <Setter TargetName="activeIndicator" Property="Opacity" Value="1"/>
+                <Setter TargetName="label" Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
+            </Trigger>
+            <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="border" Property="BorderBrush" Value="{StaticResource AccentBrush}"/>
+                <Setter TargetName="bg" Property="Background" Value="{StaticResource SurfaceCardHoverBrush}"/>
+                <Setter TargetName="label" Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+                <Setter Property="Opacity" Value="0.75"/>
+            </Trigger>
+        </ControlTemplate.Triggers>
+    </ControlTemplate>
+
     <!-- Compact Icon-Only Sidebar Nav Button (68px Nav) -->
     <Style x:Key="CompactSidebarNavButton" TargetType="RadioButton">
         <Setter Property="Background" Value="Transparent"/>
@@ -1483,6 +1625,16 @@
                         </Border>
                     </Grid>
                     <ControlTemplate.Triggers>
+                        <!-- Dock: no left rail pill. Compact rail: smaller icon tile. -->
+                        <DataTrigger Binding="{Binding DataContext.ShellLayout, RelativeSource={RelativeSource AncestorType=Window}}" Value="bottom">
+                            <Setter TargetName="activeIndicator" Property="Visibility" Value="Collapsed"/>
+                        </DataTrigger>
+                        <DataTrigger Binding="{Binding DataContext.ShellLayout, RelativeSource={RelativeSource AncestorType=Window}}" Value="compact">
+                            <Setter TargetName="iconContainer" Property="Width" Value="38"/>
+                            <Setter TargetName="iconContainer" Property="Height" Value="34"/>
+                            <Setter TargetName="navIcon" Property="Width" Value="15"/>
+                            <Setter TargetName="navIcon" Property="Height" Value="15"/>
+                        </DataTrigger>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="iconContainer" Property="Background" Value="{StaticResource SurfaceCardHoverBrush}"/>
                             <Setter TargetName="navIcon" Property="Fill" Value="{StaticResource PrimaryTextBrush}"/>
@@ -1522,6 +1674,38 @@
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
+        <Style.Triggers>
+        <DataTrigger Binding="{Binding DataContext.ShellLayout, RelativeSource={RelativeSource AncestorType=Window}}" Value="wide">
+            <Setter Property="Template" Value="{StaticResource ShellWideNavTemplate}"/>
+            <Setter Property="Width" Value="NaN"/>
+            <Setter Property="HorizontalAlignment" Value="Stretch"/>
+            <Setter Property="Height" Value="40"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding DataContext.ShellLayout, RelativeSource={RelativeSource AncestorType=Window}}" Value="top">
+            <Setter Property="Template" Value="{StaticResource ShellWideNavTemplate}"/>
+            <Setter Property="Width" Value="NaN"/>
+            <Setter Property="Height" Value="40"/>
+            <Setter Property="Margin" Value="2,0"/>
+            <Setter Property="HorizontalAlignment" Value="Left"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding DataContext.ShellLayout, RelativeSource={RelativeSource AncestorType=Window}}" Value="bigpicture">
+            <Setter Property="Template" Value="{StaticResource ShellBigNavTemplate}"/>
+            <Setter Property="Width" Value="NaN"/>
+            <Setter Property="Height" Value="56"/>
+            <Setter Property="Margin" Value="2,0"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding DataContext.ShellLayout, RelativeSource={RelativeSource AncestorType=Window}}" Value="bottom">
+            <Setter Property="Width" Value="52"/>
+            <Setter Property="Margin" Value="2,0"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding DataContext.ShellLayout, RelativeSource={RelativeSource AncestorType=Window}}" Value="compact">
+            <Setter Property="Width" Value="52"/>
+            <Setter Property="Height" Value="40"/>
+        </DataTrigger>
+        </Style.Triggers>
     </Style>
 
     <!-- Compact Recent Shortcut Avatar Button -->
@@ -1585,6 +1769,187 @@
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
+        <Style.Triggers>
+        <DataTrigger Binding="{Binding DataContext.ShellLayout, RelativeSource={RelativeSource AncestorType=Window}}" Value="wide">
+            <Setter Property="Template" Value="{StaticResource ShellWideShortcutTemplate}"/>
+            <Setter Property="Width" Value="NaN"/>
+            <Setter Property="HorizontalAlignment" Value="Stretch"/>
+            <Setter Property="Height" Value="44"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding DataContext.ShellLayout, RelativeSource={RelativeSource AncestorType=Window}}" Value="top">
+            <Setter Property="Template" Value="{StaticResource ShellWideShortcutTemplate}"/>
+            <Setter Property="Width" Value="NaN"/>
+            <Setter Property="Height" Value="44"/>
+            <Setter Property="Margin" Value="2,0"/>
+            <Setter Property="HorizontalAlignment" Value="Left"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding DataContext.ShellLayout, RelativeSource={RelativeSource AncestorType=Window}}" Value="bottom">
+            <Setter Property="Width" Value="52"/>
+            <Setter Property="Margin" Value="2,0"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding DataContext.ShellLayout, RelativeSource={RelativeSource AncestorType=Window}}" Value="bigpicture">
+            <Setter Property="Width" Value="56"/>
+            <Setter Property="Margin" Value="2,0"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding DataContext.ShellLayout, RelativeSource={RelativeSource AncestorType=Window}}" Value="compact">
+            <Setter Property="Width" Value="52"/>
+        </DataTrigger>
+        </Style.Triggers>
+    </Style>
+
+    <!-- BLU appearance picker: a selectable tile (layout / style previews). The preview is the button content;
+         the name, the selected check and the lock glyph come from the AppearanceOption data context. -->
+    <Style x:Key="AppearanceTileButton" TargetType="RadioButton">
+        <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Margin" Value="0,0,10,10"/>
+        <Setter Property="ToolTipService.ShowOnDisabled" Value="True"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource ModernFocusVisual}"/>
+        <Setter Property="AutomationProperties.Name" Value="{Binding Name}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="RadioButton">
+                    <StackPanel x:Name="Root" Width="124" Background="Transparent">
+                        <Border x:Name="Frame" Height="78" Padding="6" CornerRadius="{StaticResource RadiusMd}"
+                                BorderThickness="1.5" BorderBrush="{StaticResource SubtleBorderBrush}"
+                                Background="{StaticResource BaseBackgroundBrush}" SnapsToDevicePixels="True">
+                            <Grid>
+                                <ContentPresenter/>
+                                <Border x:Name="Badge" Visibility="Collapsed" Width="18" Height="18" CornerRadius="9"
+                                        HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-2,-2,0"
+                                        Background="{StaticResource SurfaceCardElevatedBrush}">
+                                    <Path x:Name="BadgeIcon" Data="{StaticResource IconLock}" Fill="{StaticResource SecondaryTextBrush}"
+                                          Stretch="Uniform" Width="10" Height="10"/>
+                                </Border>
+                            </Grid>
+                        </Border>
+                        <TextBlock x:Name="Label" Text="{Binding Name}" FontSize="11" Margin="2,6,0,0"
+                                   TextTrimming="CharacterEllipsis" Foreground="{TemplateBinding Foreground}"/>
+                    </StackPanel>
+                    <ControlTemplate.Triggers>
+                        <DataTrigger Binding="{Binding IsLocked}" Value="True">
+                            <Setter TargetName="Badge" Property="Visibility" Value="Visible"/>
+                        </DataTrigger>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Frame" Property="BorderBrush" Value="{StaticResource StrongBorderBrush}"/>
+                        </Trigger>
+                        <!-- Selected: accent border, a check badge and a bold name, so it never relies on colour alone. -->
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="Frame" Property="BorderBrush" Value="{StaticResource AccentBrush}"/>
+                            <Setter TargetName="Badge" Property="Visibility" Value="Visible"/>
+                            <Setter TargetName="Badge" Property="Background" Value="{StaticResource AccentBrush}"/>
+                            <Setter TargetName="BadgeIcon" Property="Data" Value="{StaticResource IconCheck}"/>
+                            <Setter TargetName="BadgeIcon" Property="Fill" Value="{StaticResource AccentOnBrush}"/>
+                            <Setter TargetName="Label" Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
+                            <Setter TargetName="Label" Property="FontWeight" Value="SemiBold"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="Root" Property="Opacity" Value="0.5"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding IsLocked}" Value="True">
+                <Setter Property="IsEnabled" Value="False"/>
+            </DataTrigger>
+        </Style.Triggers>
+    </Style>
+
+    <!-- BLU brand: fixed, independent of the theme. Same as the website tag: flat #B3126F ("blu" token,
+         Coronitaa.github.io/style.css:26), 2px radius, bold white text (contrast 6.9:1). -->
+    <SolidColorBrush x:Key="BluBrandBrush" Color="#B3126F"/>
+    <Style x:Key="BluBadgePill" TargetType="Border">
+        <Setter Property="Background" Value="{StaticResource BluBrandBrush}"/>
+        <Setter Property="CornerRadius" Value="2"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+
+    <!-- BLU per-section variant picker: compact pill; selected = accent border + tint + semibold. Used as ListBox.ItemContainerStyle. -->
+    <Style x:Key="BluPagePill" TargetType="ListBoxItem">
+        <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Margin" Value="6,0,0,0"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource ModernFocusVisual}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ListBoxItem">
+                    <Border x:Name="Frame" Padding="11,4" CornerRadius="{StaticResource RadiusMd}" BorderThickness="1.5"
+                            BorderBrush="{StaticResource SubtleBorderBrush}" Background="Transparent" SnapsToDevicePixels="True">
+                        <TextBlock x:Name="Label" Text="{Binding NameKey, Converter={StaticResource LocalizedKeyConverter}}"
+                                   FontSize="12" Foreground="{TemplateBinding Foreground}"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Frame" Property="BorderBrush" Value="{StaticResource StrongBorderBrush}"/>
+                        </Trigger>
+                        <Trigger Property="IsSelected" Value="True">
+                            <Setter TargetName="Frame" Property="BorderBrush" Value="{StaticResource AccentBrush}"/>
+                            <Setter TargetName="Frame" Property="Background" Value="{StaticResource SurfaceCardElevatedBrush}"/>
+                            <Setter TargetName="Label" Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
+                            <Setter TargetName="Label" Property="FontWeight" Value="SemiBold"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- BLU appearance picker: round colour swatch (primary / secondary colour). -->
+    <Style x:Key="AppearanceSwatchButton" TargetType="RadioButton">
+        <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Margin" Value="0,0,8,4"/>
+        <Setter Property="ToolTipService.ShowOnDisabled" Value="True"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource ModernFocusVisualSm}"/>
+        <Setter Property="AutomationProperties.Name" Value="{Binding Name}"/>
+        <Setter Property="ToolTip" Value="{Binding Name}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="RadioButton">
+                    <StackPanel x:Name="Root" Width="64" Background="Transparent">
+                        <Border x:Name="Ring" Width="38" Height="38" CornerRadius="19" BorderThickness="2"
+                                BorderBrush="Transparent" Margin="0,3,0,4">
+                            <Grid Margin="3">
+                                <Ellipse Fill="{Binding Brush}"/>
+                                <Path x:Name="Check" Data="{StaticResource IconCheck}" Visibility="Collapsed"
+                                      Fill="{StaticResource InverseTextBrush}" Stretch="Uniform" Width="13" Height="13"/>
+                                <Path x:Name="Lock" Data="{StaticResource IconLock}" Visibility="Collapsed"
+                                      Fill="{StaticResource InverseTextBrush}" Stretch="Uniform" Width="12" Height="12"/>
+                            </Grid>
+                        </Border>
+                        <TextBlock x:Name="Label" Text="{Binding Name}" FontSize="11" TextAlignment="Center"
+                                   TextWrapping="Wrap" Foreground="{TemplateBinding Foreground}" Margin="0,0,0,3"/>
+                    </StackPanel>
+                    <ControlTemplate.Triggers>
+                        <DataTrigger Binding="{Binding IsLocked}" Value="True">
+                            <Setter TargetName="Lock" Property="Visibility" Value="Visible"/>
+                        </DataTrigger>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Ring" Property="BorderBrush" Value="{StaticResource StrongBorderBrush}"/>
+                        </Trigger>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="Check" Property="Visibility" Value="Visible"/>
+                            <Setter TargetName="Ring" Property="BorderBrush" Value="{StaticResource PrimaryTextBrush}"/>
+                            <Setter TargetName="Label" Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
+                            <Setter TargetName="Label" Property="FontWeight" Value="Bold"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter TargetName="Root" Property="Opacity" Value="0.45"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding IsLocked}" Value="True">
+                <Setter Property="IsEnabled" Value="False"/>
+            </DataTrigger>
+        </Style.Triggers>
     </Style>
 
     <!-- Modern Tab Radio Button (Instance Dashboard Tabs) -->
@@ -1592,7 +1957,7 @@
         <Setter Property="Background" Value="Transparent"/>
         <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}"/>
         <Setter Property="BorderBrush" Value="Transparent"/>
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="13"/>
         <Setter Property="FontWeight" Value="Medium"/>
         <Setter Property="Padding" Value="16,10"/>
@@ -1630,7 +1995,7 @@
     <Style x:Key="RailNavButton" TargetType="RadioButton">
         <Setter Property="Background" Value="Transparent"/>
         <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}"/>
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="9"/>
         <Setter Property="FontWeight" Value="Medium"/>
         <Setter Property="Width" Value="62"/>
@@ -1706,7 +2071,7 @@
         <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}"/>
         <Setter Property="BorderBrush" Value="{StaticResource SubtleBorderBrush}"/>
         <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="12"/>
         <Setter Property="Padding" Value="13,11"/>
         <Setter Property="Margin" Value="0,0,8,0"/>
@@ -1756,7 +2121,7 @@
     </Style>
 
     <Style x:Key="StoreTagChipText" TargetType="TextBlock">
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="11"/>
         <Setter Property="FontWeight" Value="Medium"/>
         <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}"/>
@@ -1769,7 +2134,7 @@
         <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
         <Setter Property="BorderBrush" Value="#2A3447"/>
         <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="12"/>
         <Setter Property="FontWeight" Value="Medium"/>
         <Setter Property="Padding" Value="10,5"/>
@@ -2313,7 +2678,7 @@
         <Setter Property="BorderBrush" Value="{StaticResource SubtleBorderBrush}"/>
         <Setter Property="BorderThickness" Value="1"/>
         <Setter Property="Padding" Value="10,6"/>
-        <Setter Property="FontFamily" Value="{StaticResource MainFontFamily}"/>
+        <Setter Property="FontFamily" Value="{DynamicResource MainFontFamily}"/>
         <Setter Property="FontSize" Value="11.5"/>
         <Setter Property="MaxWidth" Value="380"/>
         <Setter Property="HasDropShadow" Value="False"/>
@@ -2472,6 +2837,79 @@
                                           HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
                                           VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
                     </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <!-- BLU colour picker (Controls/ColorPicker.cs): S/V square over the hue colour, rainbow hue slider, hex box, old/new preview. -->
+    <Style TargetType="ctrl:ColorPicker">
+        <Setter Property="Focusable" Value="False"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ctrl:ColorPicker">
+                    <StackPanel Width="220">
+                        <Border Height="140" CornerRadius="{StaticResource RadiusSm}" ClipToBounds="True" BorderThickness="1"
+                                BorderBrush="{StaticResource SubtleBorderBrush}">
+                            <Grid x:Name="PART_Square" Cursor="Cross" Background="Transparent"
+                                  FocusVisualStyle="{StaticResource ModernFocusVisualSm}">
+                                <Rectangle>
+                                    <Rectangle.Fill><SolidColorBrush Color="{Binding HueColor, RelativeSource={RelativeSource TemplatedParent}}"/></Rectangle.Fill>
+                                </Rectangle>
+                                <Rectangle>
+                                    <Rectangle.Fill>
+                                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                            <GradientStop Color="#FFFFFFFF" Offset="0"/>
+                                            <GradientStop Color="#00FFFFFF" Offset="1"/>
+                                        </LinearGradientBrush>
+                                    </Rectangle.Fill>
+                                </Rectangle>
+                                <Rectangle>
+                                    <Rectangle.Fill>
+                                        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                            <GradientStop Color="#00000000" Offset="0"/>
+                                            <GradientStop Color="#FF000000" Offset="1"/>
+                                        </LinearGradientBrush>
+                                    </Rectangle.Fill>
+                                </Rectangle>
+                                <Canvas IsHitTestVisible="False">
+                                    <Ellipse x:Name="PART_SquareThumb" Width="14" Height="14" Stroke="White" StrokeThickness="2"
+                                             ><Ellipse.Fill><SolidColorBrush Color="{Binding SelectedColor, RelativeSource={RelativeSource TemplatedParent}}"/></Ellipse.Fill></Ellipse>
+                                </Canvas>
+                            </Grid>
+                        </Border>
+                        <Border Height="14" Margin="0,10,0,0" CornerRadius="7">
+                            <Border.Background>
+                                <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                    <GradientStop Color="#FF0000" Offset="0"/>
+                                    <GradientStop Color="#FFFF00" Offset="0.1667"/>
+                                    <GradientStop Color="#00FF00" Offset="0.3333"/>
+                                    <GradientStop Color="#00FFFF" Offset="0.5"/>
+                                    <GradientStop Color="#0000FF" Offset="0.6667"/>
+                                    <GradientStop Color="#FF00FF" Offset="0.8333"/>
+                                    <GradientStop Color="#FF0000" Offset="1"/>
+                                </LinearGradientBrush>
+                            </Border.Background>
+                            <Grid x:Name="PART_Hue" Cursor="Hand" Background="Transparent" FocusVisualStyle="{StaticResource ModernFocusVisualSm}">
+                                <Canvas IsHitTestVisible="False">
+                                    <Ellipse x:Name="PART_HueThumb" Width="16" Height="16" Stroke="White" StrokeThickness="2"
+                                             ><Ellipse.Fill><SolidColorBrush Color="{Binding HueColor, RelativeSource={RelativeSource TemplatedParent}}"/></Ellipse.Fill></Ellipse>
+                                </Canvas>
+                            </Grid>
+                        </Border>
+                        <Grid Margin="0,10,0,0">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Border Width="26" Height="26" CornerRadius="6,0,0,6" ><Border.Background><SolidColorBrush Color="{Binding OriginalColor, RelativeSource={RelativeSource TemplatedParent}}"/></Border.Background></Border>
+                                <Border Width="26" Height="26" CornerRadius="0,6,6,0" ><Border.Background><SolidColorBrush Color="{Binding SelectedColor, RelativeSource={RelativeSource TemplatedParent}}"/></Border.Background></Border>
+                            </StackPanel>
+                            <TextBox x:Name="PART_Hex" Grid.Column="1" Style="{StaticResource DarkTextBox}" Margin="10,0,0,0" MaxLength="7"
+                                     FontFamily="Consolas" AutomationProperties.Name="Hex"/>
+                        </Grid>
+                    </StackPanel>
                 </ControlTemplate>
             </Setter.Value>
         </Setter>

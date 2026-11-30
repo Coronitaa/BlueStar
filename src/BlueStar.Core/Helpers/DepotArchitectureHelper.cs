@@ -352,6 +352,30 @@ public static partial class DepotArchitectureHelper
     }
 
     /// <summary>
+    /// Depot ids to preselect for an install: base-game depots (and shared/common ones) that match the
+    /// current OS and architecture. Depots that belong to a DLC are never preselected here; they are
+    /// driven by the DLC selection. The result is ordered by depot id so it is deterministic.
+    /// </summary>
+    public static IReadOnlyList<uint> GetBasePreselectedDepotIds(
+        IEnumerable<DepotInfo> depots,
+        IEnumerable<DlcInfo>? dlcs,
+        string? archPreference = null,
+        Architecture? targetHostArch = null)
+    {
+        var all = depots.ToList();
+        var dlcDepotIds = (dlcs ?? []).SelectMany(d => d.Depots ?? []).Select(d => d.DepotId).ToHashSet();
+        bool has64 = all.Any(d => GetDepotArchitecture(d) == X64);
+        var pref = archPreference ?? GetDefaultArchitecturePreference(all, null, targetHostArch);
+
+        return all
+            .Where(d => !dlcDepotIds.Contains(d.DepotId) && IsDepotCompatible(d, pref, has64, null, targetHostArch))
+            .Select(d => d.DepotId)
+            .Distinct()
+            .OrderBy(id => id)
+            .ToList();
+    }
+
+    /// <summary>
     /// Returns true if a DLC is compatible with the specified architecture preference.
     /// </summary>
     public static bool IsDlcCompatible(

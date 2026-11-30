@@ -127,6 +127,7 @@ public static class BlueStarServiceCollectionExtensions
         // Engine & Modding & Emulator services
         services.AddSingleton<IEngineDetector, BlueStar.Infrastructure.Engine.EngineDetector>();
         services.AddHttpClient<IBepInExService, BlueStar.Infrastructure.Mods.BepInExService>();
+        services.AddHttpClient<IUe4ssService, BlueStar.Infrastructure.Mods.Ue4ss.Ue4ssService>();
         services.AddHttpClient<BlueStar.Infrastructure.Workshop.SteamCmdWorkshopClient>();
         services.AddHttpClient<IWorkshopService, BlueStar.Infrastructure.Workshop.WorkshopService>();
         services.AddSingleton<IModLedgerStore, BlueStar.Infrastructure.Mods.Installation.JsonModLedgerStore>();

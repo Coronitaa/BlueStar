@@ -50,6 +50,9 @@ public sealed record ModInstallPlan
 
     /// <summary>Human-readable reason, shown when the user is asked to confirm.</summary>
     public string? Reason { get; init; }
+
+    /// <summary>Mod loader the files need but the game lacks (e.g. "UE4SS"); the UI offers to install it.</summary>
+    public string? RequiredLoader { get; init; }
 }
 
 /// <summary>Extra knowledge passed to the resolver.</summary>

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -33,7 +33,12 @@ public sealed class BluCardViewModelTests : IDisposable
         _settings = new AppSettingsService(NullLogger<AppSettingsService>.Instance, _path);
     }
 
-    public void Dispose() => File.Delete(_path);
+    public void Dispose()
+    {
+        // The card does not await its saves, so one may still hold the file.
+        try { File.Delete(_path); }
+        catch (IOException) { Thread.Sleep(200); File.Delete(_path); }
+    }
 
     private void Current(BluMembershipState state, DateTimeOffset? until = null, bool slotLost = false)
         => _membership.Setup(m => m.GetCurrent()).Returns(new BluMembershipInfo(state, until) { SlotLost = slotLost });
@@ -42,12 +47,19 @@ public sealed class BluCardViewModelTests : IDisposable
         => _activation.Setup(a => a.ActivateAsync(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(result);
 
     private BluCardViewModel Card() => new(_membership.Object, _activation.Object, _localization.Object,
-        new AccentService(_membership.Object, _settings));
+        Appearance());
 
-    private static AccentSwatch Swatch(BluCardViewModel card, string id) => card.Swatches.Single(s => s.Preset.Id == id);
+    private AppearanceService Appearance() => new(_membership.Object, _settings);
+
+    private static ColourSlot Slot(BluCardViewModel card, string key) => card.EditableColours.Single(s => s.Key == key);
+
+    private BluCardViewModel Instant() => new(_membership.Object, _activation.Object, _localization.Object, Appearance(), TimeSpan.Zero);
+
+    private static string[] Selected(System.Collections.Generic.IEnumerable<AppearanceOption> options) =>
+        options.Where(o => o.IsSelected).Select(o => o.Id).ToArray();
 
     [Fact]
-    public void NonMember_SeesEverySwatchLockedOnBlue()
+    public void NonMember_SeesEverythingLockedExceptTheFreeChoices()
     {
         var card = Card();
 
@@ -55,61 +67,192 @@ public sealed class BluCardViewModelTests : IDisposable
 
         card.IsMember.Should().BeFalse();
         card.RestartNeeded.Should().BeFalse();
-        card.Swatches.Select(s => s.Preset).Should().Equal(AccentService.Presets);
-        card.Swatches.Select(s => s.Name).Should().OnlyHaveUniqueItems().And.OnlyContain(n => n.StartsWith("String_BluAccent"));
-        card.Swatches.Where(s => s.IsSelected).Select(s => s.Preset.Id).Should().Equal("blue");
+        card.Styles.Select(s => s.Id).Should().Equal(AppearanceService.Styles.Select(c => c.Id));
+        card.Layouts.Select(s => s.Id).Should().Equal(AppearanceService.Layouts.Select(c => c.Id));
+        card.Styles.Where(s => !s.IsLocked).Select(s => s.Id).Should().Equal("classic");
+        card.Layouts.Where(s => !s.IsLocked).Select(s => s.Id).Should().Equal("classic");
+        card.SelectedStyle!.Id.Should().Be("classic");
+        card.EditableColours.Select(s => s.Key).Should().Equal("primary", "secondary", "background", "surface");
+        card.EditableColours.Select(s => s.Name).Should().OnlyHaveUniqueItems();
+        card.Presets.Should().HaveCountGreaterThanOrEqualTo(16);
+        card.AnimationsEnabled.Should().BeTrue();
     }
 
     [Fact]
-    public void NonMember_CannotChoose()
+    public void NonMember_CannotChooseOrEdit()
     {
-        var card = Card();
+        var card = Instant();
         card.IsExpanded = true;
 
-        Swatch(card, "violet").IsSelected = true;
+        card.Styles.Single(s => s.Id == "neon").ChooseCommand.Execute(null);
+        Slot(card, "primary").Hex = "#FF0000";
+        card.Presets[0].ApplyCommand.Execute(null);
 
-        _settings.AccentId.Should().BeNull();
-        card.Swatches.Where(s => s.IsSelected).Select(s => s.Preset.Id).Should().Equal("blue");
+        _settings.StyleId.Should().BeNull();
+        _settings.StyleColours.Should().BeEmpty();
+        Selected(card.Styles).Should().Equal("classic");
+        Slot(card, "primary").Hex.Should().Be("#1B90FF"); // shown back
     }
 
     [Fact]
-    public void Member_ChoosingSavesAndAsksForARestart()
+    public void Member_ChoosingAStyleSavesAndAsksForARestart()
     {
         Current(BluMembershipState.Active);
         var card = Card();
         card.IsExpanded = true;
         card.IsMember.Should().BeTrue();
 
-        Swatch(card, "violet").IsSelected = true;
+        card.Styles.Single(s => s.Id == "neon").ChooseCommand.Execute(null);
 
-        _settings.AccentId.Should().Be("violet");
-        card.Swatches.Where(s => s.IsSelected).Select(s => s.Preset.Id).Should().Equal("violet");
+        _settings.StyleId.Should().Be("neon");
+        Selected(card.Styles).Should().Equal("neon");
+        card.SelectedStyle!.Id.Should().Be("neon");
+        Slot(card, "primary").Hex.Should().Be("#FF28D2");
         card.RestartNeeded.Should().BeTrue();
 
-        Swatch(card, "blue").IsSelected = true;
+        card.Styles.Single(s => s.Id == "classic").ChooseCommand.Execute(null);
 
-        _settings.AccentId.Should().Be("blue");
         card.RestartNeeded.Should().BeFalse(); // already what is on screen
     }
 
     [Fact]
-    public async Task Expired_ShowsBlueAndKeepsTheChoice()
+    public void Member_EditsSaveDebounced_ClampDark_AndReset()
     {
-        await _settings.SetAccentAsync("violet");
+        Current(BluMembershipState.Active);
+        var card = Instant();
+        card.IsExpanded = true;
+
+        Slot(card, "primary").Hex = "#ff0000";
+        Slot(card, "background").Color = System.Windows.Media.Colors.White;
+
+        _settings.StyleColours["classic"].Primary.Should().Be("#FF0000");
+        Slot(card, "primary").IsOverridden.Should().BeTrue();
+        Slot(card, "background").Color.Should().NotBe(System.Windows.Media.Colors.White); // clamped when shown back
+        ColourMath.Luminance(Slot(card, "background").Color).Should().BeLessThanOrEqualTo(ColourMath.MaxDarkLuminance);
+        card.RestartNeeded.Should().BeFalse();
+
+        Slot(card, "primary").Hex = "not a colour";
+        Slot(card, "primary").Hex.Should().Be("#FF0000");
+
+        Slot(card, "primary").ResetCommand.Execute(null);
+        _settings.StyleColours["classic"].Primary.Should().BeNull();
+        Slot(card, "primary").IsOverridden.Should().BeFalse();
+
+        card.ResetStyleColoursCommand.Execute(null);
+        _settings.StyleColours.Should().BeEmpty();
+        card.RestartNeeded.Should().BeFalse();
+    }
+
+    [Fact]
+    public void Member_PendingEdit_IsSavedOnDispose()
+    {
+        Current(BluMembershipState.Active);
+        var card = new BluCardViewModel(_membership.Object, _activation.Object, _localization.Object, Appearance(), TimeSpan.FromMinutes(5));
+        card.IsExpanded = true;
+        Slot(card, "primary").Hex = "#00ff00";
+        _settings.StyleColours.Should().BeEmpty();
+
+        card.Dispose();
+
+        _settings.StyleColours["classic"].Primary.Should().Be("#00FF00");
+    }
+
+    [Fact]
+    public async Task Member_PendingEdit_IsCancelledByReset()
+    {
+        Current(BluMembershipState.Active);
+        var card = new BluCardViewModel(_membership.Object, _activation.Object, _localization.Object, Appearance(), TimeSpan.FromMilliseconds(150));
+        card.IsExpanded = true;
+        Slot(card, "primary").Hex = "#00ff00";
+
+        card.ResetStyleColoursCommand.Execute(null);
+        await Task.Delay(500);
+
+        _settings.StyleColours.Should().BeEmpty();
+        card.Dispose();
+    }
+
+    [Fact]
+    public void Member_PresetSetsPrimaryAndSecondaryOfTheSelectedStyle()
+    {
+        Current(BluMembershipState.Active);
+        var card = Card();
+        card.IsExpanded = true;
+        card.Styles.Single(s => s.Id == "oled").ChooseCommand.Execute(null);
+        var preset = card.Presets.Single(p => p.Id == "sunset");
+
+        preset.ApplyCommand.Execute(null);
+
+        _settings.StyleColours["oled"].Primary.Should().Be("#FF8A28");
+        _settings.StyleColours["oled"].Secondary.Should().Be("#FF4696");
+        card.Styles.Single(s => s.Id == "oled").PreviewSecondary.Should().NotBeNull();
+    }
+
+    [Fact]
+    public void Member_ChoosesStyleAndLayout_LayoutAppliesLive()
+    {
+        Current(BluMembershipState.Active);
+        var appearance = Appearance();
+        var layouts = 0;
+        appearance.LayoutChanged += (_, _) => layouts++;
+        var card = new BluCardViewModel(_membership.Object, _activation.Object, _localization.Object, appearance);
+        card.IsExpanded = true;
+
+        card.Styles.Single(s => s.Id == "oled").ChooseCommand.Execute(null);
+        card.Layouts.Single(s => s.Id == "bottom").ChooseCommand.Execute(null);
+
+        _settings.StyleId.Should().Be("oled");
+        _settings.LayoutId.Should().Be("bottom");
+        Selected(card.Styles).Should().Equal("oled");
+        card.RestartNeeded.Should().BeFalse();
+        appearance.LayoutId.Should().Be("bottom");
+        layouts.Should().Be(1);
+    }
+
+    [Fact]
+    public void Card_TellsTheTitleBarWhenTheMembershipChanges()
+    {
+        var appearance = Appearance();
+        var seen = new System.Collections.Generic.List<bool>();
+        appearance.MembershipChanged += seen.Add;
+        var card = new BluCardViewModel(_membership.Object, _activation.Object, _localization.Object, appearance);
+
+        card.IsExpanded = true;
+        Current(BluMembershipState.Active);
+        card.Refresh();
+
+        seen.Should().Equal(true);
+    }
+
+    [Fact]
+    public async Task AnimationsToggle_IsSavedForEveryone()
+    {
+        var card = Card();
+
+        card.AnimationsEnabled = false;
+        await Task.Delay(100);
+
+        _settings.AnimationsEnabled.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task Expired_ShowsFreeAndKeepsTheChoice()
+    {
+        await _settings.SetStyleAsync("oled");
         Current(BluMembershipState.Expired);
         var card = Card();
 
         card.IsExpanded = true;
 
         card.IsMember.Should().BeFalse();
-        card.Swatches.Where(s => s.IsSelected).Select(s => s.Preset.Id).Should().Equal("blue");
-        _settings.AccentId.Should().Be("violet");
+        Selected(card.Styles).Should().Equal("classic");
+        _settings.StyleId.Should().Be("oled");
     }
 
     [Fact]
     public async Task Activate_Success_UnlocksAndAsksForARestartForTheSavedChoice()
     {
-        await _settings.SetAccentAsync("violet");
+        await _settings.SetStyleAsync("oled");
         Answer(BluActivationResult.Success);
         var card = Card();
         card.IsExpanded = true;
@@ -119,8 +262,8 @@ public sealed class BluCardViewModelTests : IDisposable
         await card.ActivateCommand.ExecuteAsync(null);
 
         card.IsMember.Should().BeTrue();
-        card.RestartNeeded.Should().BeTrue();
-        card.Swatches.Where(s => s.IsSelected).Select(s => s.Preset.Id).Should().Equal("violet");
+        card.RestartNeeded.Should().BeFalse();
+        Selected(card.Styles).Should().Equal("oled");
     }
 
     [Fact]
@@ -267,8 +410,14 @@ public sealed class BluCardViewModelTests : IDisposable
                 "String_BluCodeLabel", "String_BluActivateBtn", "String_BluActivating", "String_BluSlotNote", "String_BluActivated",
                 "String_BluErrorBadCode", "String_BluErrorUnknown", "String_BluErrorSlotLost", "String_BluErrorExpired",
                 "String_BluErrorRevoked", "String_BluErrorOffline", "String_BluErrorServer", "String_BluErrorSave", "String_BluErrorClock",
-                "String_BluBadge", "String_BluThanks", "String_BluAccentTitle", "String_BluAccentLocked", "String_BluAccentRestart",
-                .. AccentService.Presets.Select(p => p.NameKey)
+                "String_BluBadge", "String_BluThanks", "String_BluHeroPitch", "String_BluHeroDistros", "String_BluHeroStyles", "String_BluHeroColours", "String_BluHeroMods",
+                "String_BluSectionLayout", "String_BluSectionStyle", "String_BluPrimaryColour", "String_BluSecondaryColour",
+                "String_BluAppearanceLocked", "String_BluAppearanceRestart",
+                "String_BluSlotPrimary", "String_BluSlotSecondary", "String_BluSlotBackground", "String_BluSlotSurface",
+                .. AppearanceService.Colours.Select(c => c.NameKey),
+                .. AppearanceService.Presets.Select(c => c.NameKey),
+                .. AppearanceService.Styles.Select(c => c.NameKey),
+                .. AppearanceService.Layouts.Select(c => c.NameKey)
             ];
             keys.Where(k => !strings.Contains(k)).Should().BeEmpty();
 
@@ -276,7 +425,32 @@ public sealed class BluCardViewModelTests : IDisposable
             var card = (Expander)view.FindName("BluCard");
             card.IsExpanded.Should().BeFalse();
             var panel = (Panel)card.Parent;
-            panel.Children[^1].Should().BeSameAs(card);
+            panel.Children[2].Should().BeSameAs(card, "BLU is the first section, right after the page title");
         });
+    }
+    [Fact]
+    public void Member_OpensTheColourEditorForAStyle_AndClosesIt()
+    {
+        Current(BluMembershipState.Active);
+        var card = Card();
+        card.IsExpanded = true;
+
+        card.OpenColoursCommand.Execute(card.Styles.Single(s => s.Id == "neon"));
+
+        card.IsColourEditorOpen.Should().BeTrue();
+        card.EditingStyle!.Id.Should().Be("neon");
+        Slot(card, "primary").Hex.Should().Be("#FF28D2");
+
+        card.CloseColoursCommand.Execute(null);
+        card.IsColourEditorOpen.Should().BeFalse();
+    }
+
+    [Fact]
+    public void NonMember_CannotOpenTheColourEditor()
+    {
+        var card = Card();
+        card.IsExpanded = true;
+        card.OpenColoursCommand.Execute(card.Styles.Single(s => s.Id == "neon"));
+        card.IsColourEditorOpen.Should().BeFalse();
     }
 }

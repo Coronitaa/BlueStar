@@ -1,3 +1,4 @@
+using BlueStar.App.Services;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
@@ -341,6 +342,8 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         // Restore the grid-or-list choice before anything can observe it, so switching to
         // Explore does not flash the grid on the way to the list.
         _isGridView = settingsService?.ExploreGridView ?? true;
+        PageLayoutState.Current.PropertyChanged += OnExploreVariantChanged;
+        ApplyExploreVariant(initial: true);
 
         // Both toolbar lists start with an empty entry, because "no particular order" and
         // "the whole catalog" have to be expressible. They are otherwise independent: Steam
@@ -3189,6 +3192,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     {
         if (_isDisposed) return;
         _isDisposed = true;
+        PageLayoutState.Current.PropertyChanged -= OnExploreVariantChanged;
 
         try
         {
@@ -3200,6 +3204,22 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         if (_settingsService != null && _settingsChangedHandler != null)
         {
             _settingsService.SettingsChanged -= _settingsChangedHandler;
+        }
+    }
+
+    private void OnExploreVariantChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(PageLayoutState.Explore)) return;
+        if (System.Windows.Application.Current?.Dispatcher is { } d && !d.CheckAccess()) d.BeginInvoke(() => ApplyExploreVariant(false));
+        else ApplyExploreVariant(false);
+    }
+
+    private void ApplyExploreVariant(bool initial)
+    {
+        switch (PageLayoutState.Current.Explore)
+        {
+            case "grid" when !initial: IsGridView = true; break;
+            case "compact": IsGridView = false; break; // dense rows
         }
     }
 }

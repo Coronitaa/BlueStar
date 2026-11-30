@@ -675,6 +675,48 @@ public sealed class ImageCacheService
         });
     }
 
+    private const int HeroDecodeWidth = 1920;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, ImageSource> _heroCache = new();
+    private const int MaxHeroImages = 4;
+
+    /// <summary>
+    /// Full-width banner art. The shared cache decodes (and re-encodes to disk) at 300px, which
+    /// looks blurry when stretched across a hero; this path decodes at <see cref="HeroDecodeWidth"/>.
+    /// Call on the UI thread (BitmapImage download is async and updates the bound brush itself).
+    /// </summary>
+    public ImageSource? GetOrLoadHeroImage(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return null;
+        if (_heroCache.TryGetValue(url, out var cached)) return cached;
+
+        try
+        {
+            var path = url.StartsWith("file:", StringComparison.OrdinalIgnoreCase) && Uri.TryCreate(url, UriKind.Absolute, out var fileUri)
+                ? fileUri.LocalPath : url;
+            var bmp = new BitmapImage();
+            bmp.BeginInit();
+            bmp.CacheOption = BitmapCacheOption.OnLoad;
+            bmp.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
+            bmp.DecodePixelWidth = HeroDecodeWidth;
+            if (File.Exists(path))
+                bmp.UriSource = new Uri(path, UriKind.Absolute);
+            else if (Uri.TryCreate(url, UriKind.Absolute, out var remote) && (remote.Scheme == Uri.UriSchemeHttp || remote.Scheme == Uri.UriSchemeHttps))
+                bmp.UriSource = remote;
+            else
+                return null;
+            bmp.EndInit();
+            if (!bmp.IsDownloading && bmp.CanFreeze) bmp.Freeze();
+            // shortcut: wholesale clear at the cap instead of LRU; ~5 MB per 1920 px hero, only a few are on screen at once.
+            if (_heroCache.Count >= MaxHeroImages) _heroCache.Clear();
+            _heroCache[url] = bmp;
+            return bmp;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private static BitmapSource? CreateFrozenBitmap(byte[] bytes, int decodePixelWidth = 300)
     {
         if (bytes == null || bytes.Length < 100) return null;

@@ -476,7 +476,7 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
         await Task.Yield();
 
         // 1. Initialize category shells with IsLoading=true for immediate skeleton rendering
-        var catTrending = new CatalogCategory("bluestar_trending_7d", "Trending on BlueStar", "Most added to instances in the last 7 days", "IconFlame", "#3B82F6", "LAST WEEK");
+        var catTrending = new CatalogCategory("bluestar_trending_7d", "Trending on BlueStar", "Most added to instances in the last 7 days", "IconFlame", BlueStar.App.Services.ColourMath.ToHex(BlueStar.App.Services.AppearanceService.Map(System.Windows.Media.Color.FromRgb(0x3B, 0x82, 0xF6))), "LAST WEEK");
         var catMostPlayed = new CatalogCategory("bluestar_most_played_alltime", "Most Added in BlueStar", "Titles with the most instances created of all time", "IconTrophy", "#8B5CF6", "ALL TIME");
         var catSteamDbMostPlayed = new CatalogCategory("steamdb_most_played", "Most Played", "Top concurrent players in real time", "IconUsers", "#10B981", "STEAM");
         var catSteamDbTrending = new CatalogCategory("steamdb_trending", "Trending Games", "Titles with highest recent activity growth", "IconTrending", "#F59E0B", "STEAM");

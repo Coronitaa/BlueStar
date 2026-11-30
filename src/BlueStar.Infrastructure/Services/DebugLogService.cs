@@ -252,7 +252,6 @@ public sealed class DebugLogService : IDebugLogService
             sb.AppendLine($"- Delete Depots After Install: {_appSettings.DeleteDepotsAfterInstall}");
             sb.AppendLine($"- Show NSFW Content: {_appSettings.ShowNsfwContent}");
             sb.AppendLine($"- Show DRM Content: {_appSettings.ShowDrmContent}");
-            sb.AppendLine($"- Enable Experimental Mods: {_appSettings.EnableExperimentalMods}");
             sb.AppendLine($"- Enable Advanced Builds: {_appSettings.EnableAdvancedBuildOptions}");
             sb.AppendLine($"- Enable Debug System: {_appSettings.EnableDebugSystem}");
             sb.AppendLine($"- Custom API Key: {(string.IsNullOrWhiteSpace(_appSettings.DefaultApiKey) || _appSettings.DefaultApiKey == "YOUR-API-KEY" ? "Not set" : "[CONFIGURED - REDACTED]")}");

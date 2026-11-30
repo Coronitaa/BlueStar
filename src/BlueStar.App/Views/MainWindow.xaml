@@ -11,10 +11,272 @@
         MinWidth="860" MinHeight="630"
         Background="{StaticResource BaseBackgroundBrush}"
         Foreground="{StaticResource PrimaryTextBrush}"
-        FontFamily="{StaticResource MainFontFamily}"
+        FontFamily="{DynamicResource MainFontFamily}"
         WindowStartupLocation="CenterScreen"
         WindowStyle="None"
         AllowsTransparency="False">
+
+    <Window.Resources>
+        <!-- Shell layouts (MainViewModel.ShellLayout: classic | right | wide | top). One nav tree; these styles move and resize it. -->
+        <Style x:Key="ShellNavHost" TargetType="Border">
+            <Setter Property="Grid.Row" Value="1"/>
+            <Setter Property="Grid.Column" Value="0"/>
+            <Setter Property="Width" Value="68"/>
+            <Setter Property="Background" Value="{StaticResource SidebarBackgroundBrush}"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="right">
+                    <Setter Property="Grid.Column" Value="4"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="wide">
+                    <Setter Property="Width" Value="200"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="top">
+                    <Setter Property="Grid.Row" Value="0"/>
+                    <Setter Property="Grid.ColumnSpan" Value="5"/>
+                    <Setter Property="Width" Value="NaN"/>
+                    <Setter Property="Height" Value="48"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="bigpicture">
+                    <Setter Property="Grid.Row" Value="0"/>
+                    <Setter Property="Grid.ColumnSpan" Value="5"/>
+                    <Setter Property="Width" Value="NaN"/>
+                    <Setter Property="Height" Value="64"/>
+                </DataTrigger>
+                <!-- Floating dock: centered over the bottom of the content row, above the status bar. -->
+                <DataTrigger Binding="{Binding ShellLayout}" Value="bottom">
+                    <Setter Property="Grid.ColumnSpan" Value="5"/>
+                    <Setter Property="Panel.ZIndex" Value="5"/>
+                    <Setter Property="Width" Value="NaN"/>
+                    <Setter Property="Height" Value="56"/>
+                    <Setter Property="HorizontalAlignment" Value="Center"/>
+                    <Setter Property="VerticalAlignment" Value="Bottom"/>
+                    <Setter Property="Margin" Value="0,0,0,14"/>
+                    <Setter Property="Padding" Value="10,0"/>
+                    <Setter Property="CornerRadius" Value="28"/>
+                    <Setter Property="Background" Value="{StaticResource SurfaceCardElevatedBrush}"/>
+                    <Setter Property="BorderBrush" Value="{StaticResource SubtleBorderBrush}"/>
+                    <Setter Property="BorderThickness" Value="1"/>
+                    <Setter Property="Effect">
+                        <Setter.Value>
+                            <DropShadowEffect Color="#000000" BlurRadius="22" ShadowDepth="4" Direction="270" Opacity="0.5"/>
+                        </Setter.Value>
+                    </Setter>
+                </DataTrigger>
+                <!-- Island sidebar: 10px from the edges, rounded, soft shadow. -->
+                <DataTrigger Binding="{Binding ShellLayout}" Value="floating">
+                    <Setter Property="Panel.ZIndex" Value="5"/>
+                    <Setter Property="Margin" Value="10,10,0,10"/>
+                    <Setter Property="CornerRadius" Value="16"/>
+                    <Setter Property="Effect">
+                        <Setter.Value>
+                            <DropShadowEffect Color="#000000" BlurRadius="18" ShadowDepth="2" Opacity="0.4"/>
+                        </Setter.Value>
+                    </Setter>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="compact">
+                    <Setter Property="Width" Value="52"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="ShellNavSeparator" TargetType="Border">
+            <Setter Property="Grid.Row" Value="1"/>
+            <Setter Property="Grid.Column" Value="1"/>
+            <Setter Property="Width" Value="1"/>
+            <Setter Property="Background" Value="{StaticResource SubtleBorderBrush}"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="right">
+                    <Setter Property="Grid.Column" Value="3"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding IsShellHorizontal}" Value="True">
+                    <Setter Property="Grid.Row" Value="0"/>
+                    <Setter Property="Grid.Column" Value="0"/>
+                    <Setter Property="Grid.ColumnSpan" Value="5"/>
+                    <Setter Property="Width" Value="NaN"/>
+                    <Setter Property="Height" Value="1"/>
+                    <Setter Property="VerticalAlignment" Value="Bottom"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="bottom">
+                    <Setter Property="Visibility" Value="Collapsed"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="floating">
+                    <Setter Property="Visibility" Value="Collapsed"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="compact">
+                    <Setter Property="Visibility" Value="Collapsed"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- Title-bar brand: as wide as the sidebar below it; with no left sidebar it simply hugs the left edge. -->
+        <Style x:Key="ShellBrandHost" TargetType="StackPanel">
+            <Setter Property="Width" Value="68"/>
+            <Setter Property="HorizontalAlignment" Value="Left"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding HasLeftNav}" Value="False">
+                    <Setter Property="Width" Value="NaN"/>
+                    <Setter Property="Margin" Value="14,0,0,0"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="wide">
+                    <Setter Property="Width" Value="200"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="floating">
+                    <Setter Property="Width" Value="88"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="compact">
+                    <Setter Property="Width" Value="52"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="ShellBrandLogo" TargetType="Image">
+            <Setter Property="HorizontalAlignment" Value="Center"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding HasLeftNav}" Value="False">
+                    <Setter Property="HorizontalAlignment" Value="Left"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="wide">
+                    <Setter Property="HorizontalAlignment" Value="Left"/>
+                    <Setter Property="Margin" Value="21,0,0,0"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="ShellNavScroll" TargetType="ScrollViewer">
+            <Setter Property="VerticalScrollBarVisibility" Value="Auto"/>
+            <Setter Property="HorizontalScrollBarVisibility" Value="Disabled"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsShellHorizontal}" Value="True">
+                    <Setter Property="VerticalScrollBarVisibility" Value="Disabled"/>
+                    <Setter Property="HorizontalScrollBarVisibility" Value="Auto"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="ShellNavItems" TargetType="StackPanel">
+            <Setter Property="Margin" Value="0,8,0,0"/>
+            <Setter Property="HorizontalAlignment" Value="Center"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="wide">
+                    <Setter Property="HorizontalAlignment" Value="Stretch"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding IsShellHorizontal}" Value="True">
+                    <Setter Property="Orientation" Value="Horizontal"/>
+                    <Setter Property="HorizontalAlignment" Value="Left"/>
+                    <Setter Property="VerticalAlignment" Value="Center"/>
+                    <Setter Property="Margin" Value="8,0,0,0"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="bottom">
+                    <Setter Property="HorizontalAlignment" Value="Center"/>
+                    <Setter Property="Margin" Value="0"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="bigpicture">
+                    <Setter Property="HorizontalAlignment" Value="Center"/>
+                    <Setter Property="Margin" Value="0"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="ShellNavSettings" TargetType="Border">
+            <Setter Property="DockPanel.Dock" Value="Bottom"/>
+            <Setter Property="Padding" Value="0,8"/>
+            <Setter Property="Margin" Value="0,0,0,4"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsShellHorizontal}" Value="True">
+                    <Setter Property="DockPanel.Dock" Value="Right"/>
+                    <Setter Property="Padding" Value="8,0"/>
+                    <Setter Property="Margin" Value="0"/>
+                    <Setter Property="VerticalAlignment" Value="Center"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="ShellNavDivider" TargetType="Border">
+            <Setter Property="Height" Value="1"/>
+            <Setter Property="Width" Value="36"/>
+            <Setter Property="Margin" Value="0,6"/>
+            <Setter Property="Background" Value="{StaticResource SubtleBorderBrush}"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="wide">
+                    <Setter Property="Width" Value="NaN"/>
+                    <Setter Property="Margin" Value="16,6"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding IsShellHorizontal}" Value="True">
+                    <Setter Property="Width" Value="1"/>
+                    <Setter Property="Height" Value="22"/>
+                    <Setter Property="Margin" Value="8,0"/>
+                    <Setter Property="VerticalAlignment" Value="Center"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="compact">
+                    <Setter Property="Visibility" Value="Collapsed"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="ShellRecentList" TargetType="ItemsControl">
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsShellHorizontal}" Value="True">
+                    <Setter Property="ItemsPanel">
+                        <Setter.Value>
+                            <ItemsPanelTemplate>
+                                <StackPanel Orientation="Horizontal"/>
+                            </ItemsPanelTemplate>
+                        </Setter.Value>
+                    </Setter>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="ShellAddHost" TargetType="Grid">
+            <Setter Property="Margin" Value="0,2"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="wide">
+                    <Setter Property="Margin" Value="9,2,0,2"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding IsShellHorizontal}" Value="True">
+                    <Setter Property="Margin" Value="2,0"/>
+                    <Setter Property="VerticalAlignment" Value="Center"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <Style x:Key="ShellAddPopup" TargetType="Popup">
+            <Setter Property="Placement" Value="Right"/>
+            <Setter Property="HorizontalOffset" Value="12"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding IsShellHorizontal}" Value="True">
+                    <Setter Property="Placement" Value="Bottom"/>
+                    <Setter Property="HorizontalOffset" Value="0"/>
+                    <Setter Property="VerticalOffset" Value="8"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="bottom">
+                    <Setter Property="Placement" Value="Top"/>
+                    <Setter Property="VerticalOffset" Value="-8"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- Content area: extra room per layout (bottom dock, big-picture scale, floating island gaps). -->
+        <Style x:Key="ShellContent" TargetType="ctrl:TransitioningContentControl" BasedOn="{StaticResource {x:Type ctrl:TransitioningContentControl}}">
+            <Setter Property="Margin" Value="0"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="bottom">
+                    <Setter Property="Margin" Value="0,0,0,84"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="floating">
+                    <Setter Property="Margin" Value="10"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding ShellLayout}" Value="bigpicture">
+                    <Setter Property="Margin" Value="24,16"/>
+                    <Setter Property="LayoutTransform">
+                        <Setter.Value>
+                            <ScaleTransform ScaleX="1.12" ScaleY="1.12"/>
+                        </Setter.Value>
+                    </Setter>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+    </Window.Resources>
 
     <WindowChrome.WindowChrome>
         <WindowChrome CaptionHeight="42"
@@ -34,14 +296,14 @@
         <Border Grid.Row="0" Background="{StaticResource TopBarBackgroundBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="0,0,0,1">
             <Grid>
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="68"/>   <!-- Compact Sidebar Header width -->
+                    <ColumnDefinition Width="Auto"/> <!-- Brand: as wide as the sidebar (see ShellBrandHost) -->
                     <ColumnDefinition Width="*"/>    <!-- Center Title / Drag Area -->
                     <ColumnDefinition Width="Auto"/> <!-- Right Window Controls -->
                 </Grid.ColumnDefinitions>
 
                 <!-- App Brand Logo (Centered in 68px column) -->
-                <StackPanel Grid.Column="0" HorizontalAlignment="Center" VerticalAlignment="Center">
-                    <Image Source="pack://application:,,,/BlueStar;component/Assets/bluestar.png"
+                <StackPanel Grid.Column="0" Style="{StaticResource ShellBrandHost}">
+                    <Image Style="{StaticResource ShellBrandLogo}" Source="pack://application:,,,/BlueStar;component/Assets/bluestar.png"
                            Width="24" Height="24"
                            RenderOptions.BitmapScalingMode="HighQuality"/>
                 </StackPanel>
@@ -49,6 +311,13 @@
                 <!-- Center Title / Breadcrumb -->
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="14,0">
                     <TextBlock Text="BlueStar" FontSize="13" FontWeight="Bold" Foreground="{StaticResource PrimaryTextBrush}" Margin="0,0,8,0"/>
+                    <!-- BLU membership pill -->
+                    <Border Style="{StaticResource BluBadgePill}"
+                            Padding="8,1,8,2" Margin="0,0,8,0"
+                            Visibility="{Binding IsBluMember, Converter={StaticResource BoolToVisibilityConverter}}">
+                        <TextBlock Text="{DynamicResource String_BluBadge}" FontSize="10" FontWeight="Bold"
+                                   Foreground="White"/>
+                    </Border>
                     <TextBlock Text="•" Foreground="{StaticResource MutedTextBrush}" Margin="0,0,8,0"/>
                     <TextBlock Text="{Binding CurrentInstanceTitle}" Style="{StaticResource Caption}"
                                MaxWidth="450" TextTrimming="CharacterEllipsis" ToolTip="{Binding CurrentInstanceTitle}"
@@ -176,16 +445,37 @@
 
         <!-- ═══ MAIN SHELL LAYOUT ═══ -->
         <Grid Grid.Row="1">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>   <!-- Top nav bar ("top" layout only) -->
+                <RowDefinition Height="*"/>
+            </Grid.RowDefinitions>
             <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="68"/>   <!-- Left Compact Sidebar (68px) -->
-                <ColumnDefinition Width="1"/>    <!-- Border Separator -->
+                <ColumnDefinition Width="Auto"/> <!-- Left sidebar (classic / wide) -->
+                <ColumnDefinition Width="Auto"/> <!-- Left separator -->
                 <ColumnDefinition Width="*"/>    <!-- Dynamic View Content -->
+                <ColumnDefinition Width="Auto"/> <!-- Right separator -->
+                <ColumnDefinition Width="Auto"/> <!-- Right sidebar -->
             </Grid.ColumnDefinitions>
 
-            <!-- ── LEFT NAVIGATION SIDEBAR ── -->
-            <Border Grid.Column="0" Background="{StaticResource SidebarBackgroundBrush}">
+            <!-- BackdropHost: lowest layer behind nav and content. The orchestrator places ThemeBackdrop here.
+                 It carries the base background so a backdrop shows between cards (views paint their own BaseBackgroundBrush roots: see report). -->
+            <Grid x:Name="BackdropHost" Grid.Row="0" Grid.RowSpan="2" Grid.ColumnSpan="5"
+                  Panel.ZIndex="-10" IsHitTestVisible="False"
+                  Background="{StaticResource BaseBackgroundBrush}">
+                <ctrl:ThemeBackdrop Effect="{Binding Backdrop.Effect, Mode=OneWay}"
+                                    Primary="{Binding Backdrop.Primary.Base, Mode=OneWay}"
+                                    Secondary="{Binding Backdrop.Secondary.Base, Mode=OneWay}"
+                                    Background="{Binding Backdrop.Background, Mode=OneWay}"
+                                    IsAnimated="{Binding BackdropAnimated}"/>
+            </Grid>
+
+            <!-- Skin texture: one tiled, hit-test-free layer over the app; empty for styles without a texture. -->
+            <ctrl:SkinTextureOverlay Grid.Row="0" Grid.RowSpan="2" Grid.ColumnSpan="5" Panel.ZIndex="100"/>
+
+            <!-- ── NAVIGATION (single tree; ShellNavHost moves it: left / right / wide / top bar) ── -->
+            <Border Style="{StaticResource ShellNavHost}">
                 <DockPanel>
-                    <Border DockPanel.Dock="Bottom" Padding="0,8" Margin="0,0,0,4">
+                    <Border Style="{StaticResource ShellNavSettings}">
                         <RadioButton Style="{StaticResource CompactSidebarNavButton}"
                                      Tag="{StaticResource IconSettings}" ToolTip="{DynamicResource String_NavSettings}"
                                      IsChecked="{Binding SelectedNavigation, Converter={StaticResource StringMatchConverter}, ConverterParameter=Settings}"
@@ -194,8 +484,8 @@
                     </Border>
 
                     <!-- Dynamic Navigation Items & Shortcuts Stack -->
-                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                        <StackPanel Margin="0,8,0,0" HorizontalAlignment="Center">
+                    <ScrollViewer Style="{StaticResource ShellNavScroll}">
+                        <StackPanel Style="{StaticResource ShellNavItems}">
                             <!-- 1. Home Dashboard -->
                             <RadioButton Style="{StaticResource CompactSidebarNavButton}"
                                          Tag="{StaticResource IconHome}" ToolTip="{DynamicResource String_NavDashboard}"
@@ -221,10 +511,10 @@
 
 
                             <!-- Divider Line -->
-                            <Border Height="1" Background="{StaticResource SubtleBorderBrush}" Width="36" Margin="0,6"/>
+                            <Border Style="{StaticResource ShellNavDivider}"/>
 
                             <!-- 4. Recent Instances Shortcuts (up to 5) -->
-                            <ItemsControl ItemsSource="{Binding RecentShortcuts}">
+                            <ItemsControl ItemsSource="{Binding RecentShortcuts}" Style="{StaticResource ShellRecentList}">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate>
                                         <Button Style="{StaticResource SidebarShortcutButton}"
@@ -237,7 +527,7 @@
                                                     <Binding Path="DataContext.SelectedRecentInstanceId" RelativeSource="{RelativeSource AncestorType=Window}"/>
                                                 </MultiBinding>
                                             </Button.Tag>
-                                            <Border Width="40" Height="36" CornerRadius="8" Background="#161822" ClipToBounds="True">
+                                            <Border Width="40" Height="36" CornerRadius="8" Background="{StaticResource SurfaceCardBrush}" ClipToBounds="True">
                                                 <Grid>
                                                     <!-- Centered Fallback Initial Letter (behind image) -->
                                                     <TextBlock Text="{Binding Name[0]}"
@@ -259,10 +549,10 @@
                             </ItemsControl>
 
                             <!-- Divider Line -->
-                            <Border Height="1" Background="{StaticResource SubtleBorderBrush}" Width="36" Margin="0,6"/>
+                            <Border Style="{StaticResource ShellNavDivider}"/>
 
                             <!-- 5. "+" Add Instance Button with Right Flyout Popup -->
-                            <Grid Margin="0,2">
+                            <Grid Style="{StaticResource ShellAddHost}">
                                 <Button x:Name="SidebarImportToggle"
                                         Width="40" Height="40"
                                         Style="{StaticResource GhostButton}"
@@ -312,12 +602,10 @@
                                     </Border>
                                 </Button>
                                 <!-- Right-Opening Popup Flyout -->
-                                <Popup x:Name="SidebarImportPopup"
+                                <Popup x:Name="SidebarImportPopup" Style="{StaticResource ShellAddPopup}"
                                        IsOpen="{Binding IsSidebarImportMenuOpen, Mode=TwoWay}"
                                        PlacementTarget="{Binding ElementName=SidebarImportToggle}"
                                        StaysOpen="False"
-                                       Placement="Right"
-                                       HorizontalOffset="12"
                                        AllowsTransparency="True"
                                        PopupAnimation="Fade">
                                     <Border Background="{StaticResource SurfaceCardElevatedBrush}"
@@ -404,13 +692,13 @@
                 </DockPanel>
             </Border>
 
-            <!-- Sidebar Separator Line -->
-            <Border Grid.Column="1" Background="{StaticResource SubtleBorderBrush}"/>
+            <!-- Separator between navigation and content -->
+            <Border Style="{StaticResource ShellNavSeparator}"/>
 
             <!-- ── DYNAMIC MAIN CONTENT VIEW ── -->
-            <ctrl:TransitioningContentControl Grid.Column="2"
-                                             Content="{Binding CurrentView}"
-                                             Margin="0"/>
+            <ctrl:TransitioningContentControl Grid.Row="1" Grid.Column="2"
+                                             Style="{StaticResource ShellContent}"
+                                             Content="{Binding CurrentView}"/>
         </Grid>
 
         <!-- ═══ BOTTOM STATUS BAR (With Left Downloads Button) ═══ -->
@@ -441,14 +729,14 @@
                             <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}"/>
                             <Style.Triggers>
                                 <DataTrigger Binding="{Binding HasActiveDownloads}" Value="True">
-                                    <Setter Property="Background" Value="#1a10B981"/>
-                                    <Setter Property="BorderBrush" Value="#10B981"/>
-                                    <Setter Property="Foreground" Value="#10B981"/>
+                                    <Setter Property="Background" Value="{StaticResource SuccessBgBrush}"/>
+                                    <Setter Property="BorderBrush" Value="{StaticResource SuccessBrush}"/>
+                                    <Setter Property="Foreground" Value="{StaticResource SuccessBrush}"/>
                                 </DataTrigger>
                                 <DataTrigger Binding="{Binding HasPausedDownloads}" Value="True">
-                                    <Setter Property="Background" Value="#1aF59E0B"/>
-                                    <Setter Property="BorderBrush" Value="#F59E0B"/>
-                                    <Setter Property="Foreground" Value="#F59E0B"/>
+                                    <Setter Property="Background" Value="{StaticResource WarningBgBrush}"/>
+                                    <Setter Property="BorderBrush" Value="{StaticResource WarningBrush}"/>
+                                    <Setter Property="Foreground" Value="{StaticResource WarningBrush}"/>
                                 </DataTrigger>
                                 <Trigger Property="IsMouseOver" Value="True">
                                     <Setter Property="Background" Value="{StaticResource SurfaceCardHoverBrush}"/>
@@ -468,10 +756,10 @@
                                         <Setter Property="Fill" Value="{StaticResource SecondaryTextBrush}"/>
                                         <Style.Triggers>
                                             <DataTrigger Binding="{Binding HasActiveDownloads}" Value="True">
-                                                <Setter Property="Fill" Value="#10B981"/>
+                                                <Setter Property="Fill" Value="{StaticResource SuccessBrush}"/>
                                             </DataTrigger>
                                             <DataTrigger Binding="{Binding HasPausedDownloads}" Value="True">
-                                                <Setter Property="Fill" Value="#F59E0B"/>
+                                                <Setter Property="Fill" Value="{StaticResource WarningBrush}"/>
                                             </DataTrigger>
                                         </Style.Triggers>
                                     </Style>
@@ -491,17 +779,17 @@
                                 Visibility="{Binding HasPendingOrActiveDownloads, Converter={StaticResource BoolToVisibilityConverter}}">
                             <Border.Style>
                                 <Style TargetType="Border">
-                                    <Setter Property="Background" Value="#10B981"/>
+                                    <Setter Property="Background" Value="{StaticResource SuccessBrush}"/>
                                     <Style.Triggers>
                                         <DataTrigger Binding="{Binding HasActiveDownloads}" Value="False">
-                                            <Setter Property="Background" Value="#F59E0B"/>
+                                            <Setter Property="Background" Value="{StaticResource WarningBrush}"/>
                                         </DataTrigger>
                                     </Style.Triggers>
                                 </Style>
                             </Border.Style>
                             <TextBlock Text="{Binding TotalPendingDownloadsCount}"
                                        FontSize="10" FontWeight="Bold"
-                                       Foreground="#042F2E"/>
+                                       Foreground="{StaticResource InverseTextBrush}"/>
                         </Border>
                     </StackPanel>
                 </Button>
@@ -861,7 +1149,7 @@
                         <Path Data="{StaticResource IconStar}"
                               Fill="{StaticResource AccentBrush}">
                             <Path.Effect>
-                                <DropShadowEffect Color="{StaticResource AccentColor}" BlurRadius="18" ShadowDepth="0" Opacity="0.9"/>
+                                <DropShadowEffect Color="{DynamicResource AccentColor}" BlurRadius="18" ShadowDepth="0" Opacity="0.9"/>
                             </Path.Effect>
                         </Path>
                     </Viewbox>
@@ -872,7 +1160,7 @@
                     <TextBlock Text="BlueStar"
                                FontSize="26" FontWeight="Bold"
                                Foreground="{StaticResource PrimaryTextBrush}"
-                               FontFamily="{StaticResource MainFontFamily}"
+                               FontFamily="{DynamicResource MainFontFamily}"
                                VerticalAlignment="Center"/>
                     <Border Background="{StaticResource AccentTranslucentBrush}"
                             CornerRadius="{StaticResource RadiusXs}"
@@ -899,8 +1187,8 @@
                            CloseOnEscape="True"
                            Panel.ZIndex="1005">
 
-            <Border Background="#161822"
-                    BorderBrush="#2E3748"
+            <Border Background="{StaticResource SurfaceCardBrush}"
+                    BorderBrush="{StaticResource StrongBorderBrush}"
                     BorderThickness="1"
                     CornerRadius="14"
                     Padding="24"
@@ -944,12 +1232,12 @@
                     <Border Grid.Row="2" CornerRadius="{StaticResource RadiusMd}" Padding="14,10" BorderThickness="1">
                         <Border.Style>
                             <Style TargetType="Border">
-                                <Setter Property="Background" Value="#1a10B981"/>
-                                <Setter Property="BorderBrush" Value="#3010B981"/>
+                                <Setter Property="Background" Value="{StaticResource SuccessBgBrush}"/>
+                                <Setter Property="BorderBrush" Value="{StaticResource SuccessBorderBrush}"/>
                                 <Style.Triggers>
                                     <DataTrigger Binding="{Binding HasMissingRequirements}" Value="True">
-                                        <Setter Property="Background" Value="#1aF59E0B"/>
-                                        <Setter Property="BorderBrush" Value="#40F59E0B"/>
+                                        <Setter Property="Background" Value="{StaticResource WarningBgBrush}"/>
+                                        <Setter Property="BorderBrush" Value="{StaticResource WarningBorderBrush}"/>
                                     </DataTrigger>
                                 </Style.Triggers>
                             </Style>
