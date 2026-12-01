@@ -35,7 +35,7 @@ cd "$ROOT_DIR"
 
 RID="${RID:-linux-x64}"
 ARCH="${ARCH:-x86_64}"
-VERSION="${VERSION:-1.6.6}"
+VERSION="${VERSION:-1.7.0}"
 
 chmod +x dist/linux/BlueStar.AppDir/usr/lib/bluestar/BlueStar || true
 find dist/linux/BlueStar.AppDir/usr/lib/bluestar/tools -name '*.sh' -exec chmod +x {} + 2>/dev/null || true
