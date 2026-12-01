@@ -3592,14 +3592,14 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
             if (_isDisposed || token.IsCancellationRequested || Instance?.Id != targetId) return;
 
-            // Engine detection if missing or generic
+            // Engine detection if missing, generic, or previously misdetected (e.g. legacy Unreal false-positives on Source/Unity games)
             var engine = instance.Engine;
-            if ((engine == null || engine.Type == EngineType.Generic) && 
-                !string.IsNullOrWhiteSpace(installPath) && 
+            if ((engine == null || engine.Type == EngineType.Generic || engine.Type == EngineType.UnrealEngine) &&
+                !string.IsNullOrWhiteSpace(installPath) &&
                 await Task.Run(() => Directory.Exists(installPath) && Directory.EnumerateFileSystemEntries(installPath).Any(), token).ConfigureAwait(true))
             {
                 var detected = await _engineDetector.DetectEngineAsync(installPath, token).ConfigureAwait(true);
-                if (detected != null && (engine == null || detected.Type != EngineType.Generic))
+                if (detected != null && detected.Type != EngineType.Generic && (engine == null || engine.Type != detected.Type))
                 {
                     engine = detected;
                 }
@@ -3626,7 +3626,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                 HasGameUpdateAvailable = true;
             }
 
-            if (status != instance.Status)
+            if (status != instance.Status || !Equals(engine, instance.Engine))
             {
                 _ = _instanceManager.UpdateAsync(Instance, CancellationToken.None);
             }

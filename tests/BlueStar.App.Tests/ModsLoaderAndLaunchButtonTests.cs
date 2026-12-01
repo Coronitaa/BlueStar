@@ -227,4 +227,61 @@ public sealed class ModsLoaderAndLaunchButtonTests : IDisposable
 
         vm.CanLaunchAdditionalInstance.Should().Be(expectedVisible);
     }
+
+    [Fact]
+    public Task NestedDepotUnity_ClassifiesNestedBepInExMod_AndDisablesNativeModsFolder() => StaTestHelper.RunAsync(async () =>
+    {
+        var installRoot = Directory.CreateDirectory(Path.Combine(_root, "HowToFishOuter")).FullName;
+        var nestedRoot = Directory.CreateDirectory(Path.Combine(installRoot, "How to Fish")).FullName;
+        var bepPlugins = Directory.CreateDirectory(Path.Combine(nestedRoot, "BepInEx", "plugins")).FullName;
+        Directory.CreateDirectory(Path.Combine(installRoot, ".DepotDownloader"));
+        Directory.CreateDirectory(Path.Combine(nestedRoot, "How to Fish_Data"));
+        File.WriteAllBytes(Path.Combine(nestedRoot, "How to Fish.exe"), [1]);
+        File.WriteAllBytes(Path.Combine(nestedRoot, "UnityPlayer.dll"), [1]);
+        var modDll = Path.Combine(bepPlugins, "NestedPlugin.dll");
+        File.WriteAllBytes(modDll, [1, 2, 3]);
+
+        var instanceId = Guid.NewGuid();
+        var record = new InstalledModRecord
+        {
+            Id = "thunderstore-mod-1",
+            Name = "Nested Plugin",
+            Source = new ModSourceRef
+            {
+                Provider = "thunderstore",
+                RemoteId = "NestedPlugin",
+                Version = "1.0.0"
+            },
+            Strategy = "copy",
+            IsEnabled = true,
+            Files = [new InstalledModFile("How to Fish/BepInEx/plugins/NestedPlugin.dll", 3, "abc")]
+        };
+
+        var mockPipeline = new Mock<IModInstallPipeline>();
+        mockPipeline.Setup(p => p.GetLedgerAsync(It.IsAny<GameInstance>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ModLedger { Mods = [record] });
+
+        var mockRegistry = new Mock<IModManagerRegistry>();
+        var tab = new ModsTabViewModel(mockPipeline.Object, mockRegistry.Object, null, NullLogger<ModsTabViewModel>.Instance);
+
+        var inst = new GameInstance
+        {
+            Id = instanceId,
+            Name = "How to Fish",
+            AppId = 4001890,
+            InstallPath = installRoot,
+            Engine = new EngineInfo { Id = "unity", Name = "Unity", Type = EngineType.Unity, Capabilities = EngineCapabilities.BepInExSupported }
+        };
+
+        tab.SetInstance(inst);
+        await tab.LoadAsync();
+
+        tab.Items.Should().ContainSingle();
+        tab.BepInExModsCount.Should().Be(1);
+        tab.NativeModsCount.Should().Be(0);
+        tab.CanOpenNativeModsFolder.Should().BeFalse();
+        tab.ExistingNativeModsFolderPath.Should().BeNullOrEmpty();
+        tab.ExistingEngineFolderPath.Should().Be(bepPlugins);
+        tab.CanOpenEngineFolder.Should().BeTrue();
+    });
 }

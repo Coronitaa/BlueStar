@@ -48,12 +48,12 @@ public sealed class EngineDetector : IEngineDetector
     {
         try
         {
-            // ── 1. UNREAL ENGINE ──
-            var unrealInfo = CheckUnrealEngine(installPath);
-            if (unrealInfo != null)
+            // ── 1. SOURCE & SOURCE 2 ENGINE (unambiguous Valve markers: gameinfo, tier0, engine2) ──
+            var sourceInfo = CheckSourceEngine(installPath);
+            if (sourceInfo != null)
             {
-                _logger.LogInformation("Detected Unreal Engine ({Version}) at {Path}", unrealInfo.Version ?? "Unknown", installPath);
-                return unrealInfo;
+                _logger.LogInformation("Detected {Engine} at {Path}", sourceInfo.Name, installPath);
+                return sourceInfo;
             }
 
             // ── 2. UNITY ENGINE ──
@@ -72,12 +72,12 @@ public sealed class EngineDetector : IEngineDetector
                 return godotInfo;
             }
 
-            // ── 4. SOURCE & SOURCE 2 ENGINE ──
-            var sourceInfo = CheckSourceEngine(installPath);
-            if (sourceInfo != null)
+            // ── 4. UNREAL ENGINE ──
+            var unrealInfo = CheckUnrealEngine(installPath);
+            if (unrealInfo != null)
             {
-                _logger.LogInformation("Detected {Engine} at {Path}", sourceInfo.Name, installPath);
-                return sourceInfo;
+                _logger.LogInformation("Detected Unreal Engine ({Version}) at {Path}", unrealInfo.Version ?? "Unknown", installPath);
+                return unrealInfo;
             }
 
             // ── 5. KLEI ENGINE (DST, Don't Starve, Oxygen Not Included) ──
@@ -273,17 +273,29 @@ public sealed class EngineDetector : IEngineDetector
     {
         try
         {
-            var hasEngineDir = Directory.Exists(Path.Combine(path, "Engine")) ||
-                               Directory.GetDirectories(path, "Engine", SafeEnumOptions).Length > 0;
+            // A bare folder named "Engine" is too common across thirdparty SDKs/engines; require Unreal subfolders inside it.
+            var engineDirs = Directory.GetDirectories(path, "Engine", SafeEnumOptions);
+            var hasUnrealEngineLayout = engineDirs.Any(ed =>
+                Directory.Exists(Path.Combine(ed, "Binaries")) ||
+                Directory.Exists(Path.Combine(ed, "Content")) ||
+                Directory.Exists(Path.Combine(ed, "Config")) ||
+                Directory.Exists(Path.Combine(ed, "Shaders")) ||
+                File.Exists(Path.Combine(ed, "Build", "Build.version")));
+
             var hasUProject = Directory.GetFiles(path, "*.uproject", SafeEnumOptions).Length > 0;
-            var hasShippingExe = Directory.GetFiles(path, "*Shipping.exe", SafeEnumOptions).Length > 0;
+            var hasUnrealShippingExe = Directory.GetFiles(path, "*-Win64-Shipping.exe", SafeEnumOptions).Length > 0 ||
+                                       Directory.GetFiles(path, "*-WinGDK-Shipping.exe", SafeEnumOptions).Length > 0 ||
+                                       Directory.GetFiles(path, "*-Win32-Shipping.exe", SafeEnumOptions).Length > 0;
             var hasPaks = Directory.GetDirectories(path, "Paks", SafeEnumOptions).Length > 0 ||
                           Directory.GetFiles(path, "*.pak", SafeEnumOptions).Length > 0 ||
                           Directory.GetFiles(path, "*.ucas", SafeEnumOptions).Length > 0;
             var hasBinariesWin64 = Directory.Exists(Path.Combine(path, "Binaries", "Win64")) ||
-                                   Directory.GetDirectories(path, "Binaries", SafeEnumOptions).Any(d => d.EndsWith("Win64", StringComparison.OrdinalIgnoreCase));
+                                   Directory.GetDirectories(path, "Binaries", SafeEnumOptions).Any(d =>
+                                       Directory.Exists(Path.Combine(d, "Win64")) ||
+                                       Directory.Exists(Path.Combine(d, "WinGDK")) ||
+                                       d.EndsWith("Win64", StringComparison.OrdinalIgnoreCase));
 
-            if (hasEngineDir || hasUProject || hasShippingExe || (hasBinariesWin64 && hasPaks))
+            if (hasUnrealEngineLayout || hasUProject || hasUnrealShippingExe || (hasBinariesWin64 && hasPaks))
             {
                 var version = DetectUnrealVersion(path);
                 var arch = TargetArchitecture.X64;
@@ -602,6 +614,21 @@ public sealed class EngineDetector : IEngineDetector
             var hasVpk = Directory.GetFiles(path, "*.vpk", SafeEnumOptions).Length > 0;
             var hasMaterials = Directory.Exists(Path.Combine(path, "materials")) ||
                                Directory.GetDirectories(path, "materials", SafeEnumOptions).Length > 0;
+            var hasSourceSubdir = Directory.Exists(Path.Combine(path, "csgo")) ||
+                                  Directory.Exists(Path.Combine(path, "cstrike")) ||
+                                  Directory.Exists(Path.Combine(path, "tf")) ||
+                                  Directory.Exists(Path.Combine(path, "left4dead2")) ||
+                                  Directory.Exists(Path.Combine(path, "portal2")) ||
+                                  Directory.Exists(Path.Combine(path, "garrysmod")) ||
+                                  Directory.Exists(Path.Combine(path, "hl2"));
+
+            var arch = TargetArchitecture.X64;
+            var sampleExe = Directory.GetFiles(path, "*.exe", SafeEnumOptions).FirstOrDefault();
+            if (sampleExe != null)
+            {
+                var detectedArch = DetectPeArchitecture(sampleExe);
+                if (detectedArch != TargetArchitecture.Unknown) arch = detectedArch;
+            }
 
             if (hasGameInfoGi || hasEngine2Dll)
             {
@@ -610,24 +637,28 @@ public sealed class EngineDetector : IEngineDetector
                     Id = "source2",
                     Name = "Source 2",
                     Type = EngineType.Source2,
+                    Architecture = arch,
                     Capabilities = EngineCapabilities.Mods |
                                    EngineCapabilities.Emulation |
                                    EngineCapabilities.SteamIntegration |
+                                   EngineCapabilities.CustomFiles |
                                    EngineCapabilities.LaunchArguments |
                                    EngineCapabilities.WorkshopSupported
                 };
             }
 
-            if (hasTier0 || hasGameInfoTxt || hasEngineDll || hasVstdlib || (hasVpk && hasMaterials))
+            if (hasTier0 || hasGameInfoTxt || hasEngineDll || hasVstdlib || (hasVpk && (hasMaterials || hasSourceSubdir)))
             {
                 return new EngineInfo
                 {
                     Id = "source",
                     Name = "Source Engine",
                     Type = EngineType.Source,
+                    Architecture = arch,
                     Capabilities = EngineCapabilities.Mods |
                                    EngineCapabilities.Emulation |
                                    EngineCapabilities.SteamIntegration |
+                                   EngineCapabilities.CustomFiles |
                                    EngineCapabilities.LaunchArguments |
                                    EngineCapabilities.WorkshopSupported
                 };

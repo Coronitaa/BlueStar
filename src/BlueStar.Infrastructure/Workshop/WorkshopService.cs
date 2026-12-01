@@ -43,6 +43,15 @@ public sealed class WorkshopService : IWorkshopService
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<uint, bool> WorkshopSupportCache = new();
 
+    /// <summary>
+    /// Legacy or split-off Steam AppIDs that no longer expose direct Steam Workshop browsing
+    /// (for example standalone CS:GO 4465480 after CS2 took 730). Local/native mods still work.
+    /// </summary>
+    private static readonly HashSet<uint> KnownUnsupportedWorkshopAppIds = new()
+    {
+        4465480, // Counter-Strike: Global Offensive (Legacy post-CS2 standalone AppID without Workshop)
+    };
+
     private static readonly HashSet<uint> KnownWorkshopAppIds = new()
     {
         214950, // Don't Starve
@@ -99,6 +108,12 @@ public sealed class WorkshopService : IWorkshopService
 
         if (WorkshopSupportCache.TryGetValue(appId, out var cached))
             return cached;
+
+        if (KnownUnsupportedWorkshopAppIds.Contains(appId))
+        {
+            WorkshopSupportCache[appId] = false;
+            return false;
+        }
 
         if (KnownWorkshopAppIds.Contains(appId))
         {

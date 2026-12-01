@@ -2219,9 +2219,10 @@
                                 </StackPanel>
                             </StackPanel>
 
-                            <!-- Action: Open Native Mods Folder Button -->
+                            <!-- Action: Open Native Mods Folder Button (enabled only when dedicated folder exists) -->
                             <Button Grid.Column="2" Style="{StaticResource GhostButton}" Width="32" Height="32" Padding="0"
                                     Command="{Binding OpenWorkshopFolderCommand}" ToolTip="{DynamicResource String_OpenNativeModsFolder}"
+                                    IsEnabled="{Binding CanOpenNativeModsFolder}"
                                     VerticalAlignment="Center">
                                 <Path Data="{StaticResource IconFolder}" Fill="{StaticResource SecondaryTextBrush}" Width="14" Height="14" Stretch="Uniform" VerticalAlignment="Center" HorizontalAlignment="Center"/>
                             </Button>

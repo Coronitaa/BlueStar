@@ -2017,6 +2017,8 @@ public sealed partial class ModsTabViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsWorkshopCardVisible))]
     [NotifyPropertyChangedFor(nameof(HasAnyModLoaderCard))]
     [NotifyPropertyChangedFor(nameof(HasBothModLoaderCards))]
+    [NotifyPropertyChangedFor(nameof(ExistingNativeModsFolderPath))]
+    [NotifyPropertyChangedFor(nameof(CanOpenNativeModsFolder))]
     private string? _workshopDirectoryPath;
 
     private string? _fallbackNativeModsDir;
@@ -2195,6 +2197,8 @@ public sealed partial class ModsTabViewModel : ObservableObject
         OnPropertyChanged(nameof(IsBepInExCardVisible));
         OnPropertyChanged(nameof(HasAnyModLoaderCard));
         OnPropertyChanged(nameof(HasBothModLoaderCards));
+        OnPropertyChanged(nameof(ExistingNativeModsFolderPath));
+        OnPropertyChanged(nameof(CanOpenNativeModsFolder));
         NotifyEngineFolderState();
 
         if (!isUnity || _bepInExService == null)
@@ -2520,6 +2524,14 @@ public sealed partial class ModsTabViewModel : ObservableObject
     private static bool IsUe4ssModPath(string path) =>
         path.Replace('/', '\\').Contains("ue4ss\\Mods\\", StringComparison.OrdinalIgnoreCase);
 
+    private static bool IsBepInExModPath(string path)
+    {
+        var norm = path.Replace('/', '\\').TrimStart('\\');
+        return norm.StartsWith("BepInEx\\", StringComparison.OrdinalIgnoreCase)
+               || norm.Equals("BepInEx", StringComparison.OrdinalIgnoreCase)
+               || norm.Contains("\\BepInEx\\", StringComparison.OrdinalIgnoreCase);
+    }
+
     private async Task CheckAndLoadUe4ssAsync(GameInstance instance)
     {
         var targetId = instance.Id;
@@ -2530,6 +2542,8 @@ public sealed partial class ModsTabViewModel : ObservableObject
         OnPropertyChanged(nameof(IsBepInExCardVisible));
         OnPropertyChanged(nameof(HasAnyModLoaderCard));
         OnPropertyChanged(nameof(HasBothModLoaderCards));
+        OnPropertyChanged(nameof(ExistingNativeModsFolderPath));
+        OnPropertyChanged(nameof(CanOpenNativeModsFolder));
         NotifyEngineFolderState();
 
         if (_ue4ssService == null)
@@ -3028,6 +3042,8 @@ public sealed partial class ModsTabViewModel : ObservableObject
         OnPropertyChanged(nameof(IsBepInExCardVisible));
         OnPropertyChanged(nameof(HasAnyModLoaderCard));
         OnPropertyChanged(nameof(HasBothModLoaderCards));
+        OnPropertyChanged(nameof(ExistingNativeModsFolderPath));
+        OnPropertyChanged(nameof(CanOpenNativeModsFolder));
         NotifyEngineFolderState();
 
         if (instance != null)
@@ -3103,6 +3119,8 @@ public sealed partial class ModsTabViewModel : ObservableObject
             BepInExDirectoryPath = bepInExDir;
             ModsDirectoryPath = modsDir;
             NotifyEngineFolderState();
+            OnPropertyChanged(nameof(ExistingNativeModsFolderPath));
+            OnPropertyChanged(nameof(CanOpenNativeModsFolder));
 
             var ledger = _pipeline != null
                 ? await _pipeline.GetLedgerAsync(instance, CancellationToken.None).ConfigureAwait(true)
@@ -3458,19 +3476,62 @@ public sealed partial class ModsTabViewModel : ObservableObject
         }
     }
 
+    /// <summary>
+    /// Existing dedicated native/workshop mod directory on disk (never the base game folder or game root),
+    /// or <c>null</c> when no such folder exists.
+    /// </summary>
+    public string? ExistingNativeModsFolderPath
+    {
+        get
+        {
+            var inst = Instance;
+            if (inst == null || string.IsNullOrWhiteSpace(inst.InstallPath)) return null;
+
+            string? installFull = null;
+            string? rootFull = null;
+            try
+            {
+                installFull = Path.GetFullPath(inst.InstallPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                var resolvedRoot = BlueStar.Infrastructure.Mods.GameModPathResolver.FindGameRoot(inst.InstallPath, inst.ExecutablePath);
+                rootFull = string.IsNullOrWhiteSpace(resolvedRoot)
+                    ? installFull
+                    : Path.GetFullPath(resolvedRoot).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            }
+            catch
+            {
+                return null;
+            }
+
+            foreach (var candidate in new[] { WorkshopDirectoryPath, _fallbackNativeModsDir })
+            {
+                if (string.IsNullOrWhiteSpace(candidate)) continue;
+                try
+                {
+                    var norm = Path.GetFullPath(candidate).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    if (string.Equals(norm, installFull, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(norm, rootFull, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    if (Directory.Exists(norm))
+                        return norm;
+                }
+                catch { }
+            }
+
+            return null;
+        }
+    }
+
+    public bool CanOpenNativeModsFolder => !string.IsNullOrWhiteSpace(ExistingNativeModsFolderPath);
+
     [RelayCommand]
     public void OpenWorkshopFolder()
     {
-        var target = !string.IsNullOrWhiteSpace(WorkshopDirectoryPath) ? WorkshopDirectoryPath : Instance?.InstallPath;
-        if (string.IsNullOrWhiteSpace(target)) return;
+        var target = ExistingNativeModsFolderPath;
+        if (string.IsNullOrWhiteSpace(target) || !Directory.Exists(target)) return;
 
         try
         {
-            if (!Directory.Exists(target))
-            {
-                if (!IsNativeModsCardVisible) return;
-                Directory.CreateDirectory(target);
-            }
             Process.Start(new ProcessStartInfo { FileName = target, UseShellExecute = true });
         }
         catch (Exception ex)
@@ -3588,7 +3649,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
         }
 
         var isUe4ssMod = record.Files.Any(f => IsUe4ssModPath(f.RelativePath));
-        var isBepInExMod = record.Files.Any(f => f.RelativePath.StartsWith("BepInEx", StringComparison.OrdinalIgnoreCase));
+        var isBepInExMod = record.Files.Any(f => IsBepInExModPath(f.RelativePath));
         var isBepInEx = isBepInExMod || isUe4ssMod;
         var loaderKind = isUe4ssMod ? "UE4SS" : (isBepInExMod ? "BepInEx" : null);
 
