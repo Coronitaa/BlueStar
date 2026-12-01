@@ -104,7 +104,7 @@ internal static class ScenesTech
             return g;
         }
         // three depths (one shared frame rate, so the layers repaint together): small slow dim, medium, large fast bright
-        (double Size, double Secs, double Alpha, int Fps, double Density)[] depths = [(11, 52, 0.38, 6, 0.55), (15, 30, 0.65, 6, 0.5), (21, 16, 0.95, 6, 0.32)];
+        (double Size, double Secs, double Alpha, int Fps, double Density)[] depths = [(11, 52, 0.38, 4, 0.55), (15, 30, 0.65, 4, 0.5), (21, 16, 0.95, 4, 0.32)];
         for (var d = 0; d < depths.Length; d++)
         {
             var (size, secs, alpha, fps, density) = depths[d];

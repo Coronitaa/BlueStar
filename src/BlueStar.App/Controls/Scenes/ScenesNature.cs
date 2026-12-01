@@ -438,8 +438,8 @@ internal static class ScenesNature
                 dc.DrawGeometry(null, Pn(Colors.White, 1.6, 0.95, PenLineCap.Round), gg);
             }
         }, 0, 0, null, null, 1);
-        b.Flash(flashSky, 11, 3, 8);
-        b.Flash(bolt, 11, 3, 8);
+        b.Flash(flashSky, 11, 3, 5);
+        b.Flash(bolt, 11, 3, 5);
         // clouds: two slow bands in front of the sky
         for (var d = 0; d < 2; d++)
         {
@@ -452,7 +452,7 @@ internal static class ScenesNature
                     var (cx, cy, rx, ry) = (q.NextDouble() * tw, th * (0.3 + 0.4 * q.NextDouble()), tw * (0.10 + 0.12 * q.NextDouble()), th * (0.14 + 0.14 * q.NextDouble()));
                     Wrap(tw, 1, (ox, _) => GlowE(dc, cx + ox, cy, rx, ry, Mix(Dim(b.Bg, 0.5), b.P, 0.12 + 0.08 * depth), 0.55 - 0.1 * depth));
                 }
-            }, 900, h * (0.34 - 0.08 * d), -1, 0, 130 - 50 * d, 0.5, 4, 1, h * (0.34 - 0.08 * d), h * 0.1 * d);
+            }, 900, h * (0.34 - 0.08 * d), -1, 0, 130 - 50 * d, 0.5, 5, 1, h * (0.34 - 0.08 * d), h * 0.1 * d);
         }
         // rain, two depths
         for (var d = 0; d < 2; d++)
@@ -468,7 +468,7 @@ internal static class ScenesNature
                     var pen = Pn(Lit(b.P, 0.55), 1 + 0.3 * depth, 0.06 + 0.10 * depth + 0.10 * q.NextDouble());
                     Wrap(tw, th, (ox, oy) => dc.DrawLine(pen, new Point(p.X + ox, p.Y + oy), new Point(p.X + ox - len * 0.23, p.Y + oy + len)));
                 }
-            }, 120, 512, -1, 1, 1.4 - 0.3 * d, 1, 8);
+            }, 120, 512, -1, 1, 1.4 - 0.3 * d, 1, 5);
         }
         b.Still(dc => Vignette(dc, w, h, 0.5));
     }
