@@ -1765,4 +1765,27 @@
     <sys:String x:Key="String_Ue4ssSettingsSaved">Settings saved. A backup (.bak) of the previous file was kept.</sys:String>
     <sys:String x:Key="String_Ue4ssSettingsSaveFailed">Could not save the settings: {0}</sys:String>
     <sys:String x:Key="String_Ue4ssVersionInvalid">Major and minor version must be whole numbers (-1 for automatic).</sys:String>
+    <sys:String x:Key="String_CustomGroup">Custom group</sys:String>
+    <sys:String x:Key="String_PlayShort">▶ Play</sys:String>
+    <sys:String x:Key="String_InstallShort">📥 Install</sys:String>
+    <sys:String x:Key="String_ImportHeadingSteam">Import from Steam</sys:String>
+    <sys:String x:Key="String_ImportHeadingPlatform">Import Platform Game</sys:String>
+    <sys:String x:Key="String_ImportHeadingZip">Import Depot ZIP Archive</sys:String>
+    <sys:String x:Key="String_ImportHeadingFolder">Import Game Folder</sys:String>
+    <sys:String x:Key="String_AddToGroup">+ Add</sys:String>
+    <sys:String x:Key="String_AddedToGroup">✓ Added</sys:String>
+    <sys:String x:Key="String_CatTrendingTitle">Trending on BlueStar</sys:String>
+    <sys:String x:Key="String_CatTrendingSub">Most added to instances in the last 7 days</sys:String>
+    <sys:String x:Key="String_CatTrendingBadge">LAST WEEK</sys:String>
+    <sys:String x:Key="String_CatMostAddedTitle">Most Added in BlueStar</sys:String>
+    <sys:String x:Key="String_CatMostAddedSub">Titles with the most instances created of all time</sys:String>
+    <sys:String x:Key="String_CatMostAddedBadge">ALL TIME</sys:String>
+    <sys:String x:Key="String_CatMostPlayedTitle">Most Played</sys:String>
+    <sys:String x:Key="String_CatMostPlayedSub">Top concurrent players in real time</sys:String>
+    <sys:String x:Key="String_CatTrendingGamesTitle">Trending Games</sys:String>
+    <sys:String x:Key="String_CatTrendingGamesSub">Titles with highest recent activity growth</sys:String>
+    <sys:String x:Key="String_CatTopSellersTitle">Top Sellers &amp; Popular</sys:String>
+    <sys:String x:Key="String_CatTopSellersSub">Top selling releases and deals worldwide</sys:String>
+    <sys:String x:Key="String_CatTopRatedTitle">Top Rated &amp; Anticipated</sys:String>
+    <sys:String x:Key="String_CatTopRatedSub">Top rated by community and critics</sys:String>
 </ResourceDictionary>

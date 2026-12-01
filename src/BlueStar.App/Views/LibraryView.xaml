@@ -27,7 +27,7 @@
                                 CornerRadius="{StaticResource RadiusSm}"
                                 Padding="8,3"
                                 VerticalAlignment="Center">
-                            <TextBlock Text="{Binding FilteredInstances.Count, StringFormat='{}{0} games'}"
+                            <TextBlock Text="{Binding GamesCountText}"
                                        Style="{StaticResource Caption}" FontWeight="Medium" Foreground="{StaticResource AccentBrush}"/>
                         </Border>
                     </StackPanel>
@@ -736,7 +736,7 @@
                                                     </Setter>
                                                     <Style.Triggers>
                                                         <DataTrigger Binding="{Binding IsNotInstalled}" Value="True">
-                                                            <Setter Property="Content" Value="📥 Install"/>
+                                                            <Setter Property="Content" Value="{DynamicResource String_InstallShort}"/>
                                                             <Setter Property="Background" Value="{StaticResource AccentHoverBrush}"/>
                                                             <Setter Property="Foreground" Value="{StaticResource AccentHoverOnBrush}"/>
                                                         </DataTrigger>
@@ -1006,10 +1006,10 @@
                                                 ToolTip="{DynamicResource String_PlayTooltip}">
                                             <Button.Style>
                                                 <Style TargetType="Button" BasedOn="{StaticResource PlayButton}">
-                                                    <Setter Property="Content" Value="▶ Play"/>
+                                                    <Setter Property="Content" Value="{DynamicResource String_PlayShort}"/>
                                                     <Style.Triggers>
                                                         <DataTrigger Binding="{Binding IsNotInstalled}" Value="True">
-                                                            <Setter Property="Content" Value="📥 Install"/>
+                                                            <Setter Property="Content" Value="{DynamicResource String_InstallShort}"/>
                                                             <Setter Property="Background" Value="{StaticResource AccentHoverBrush}"/>
                                                             <Setter Property="Foreground" Value="{StaticResource AccentHoverOnBrush}"/>
                                                         </DataTrigger>
@@ -1249,11 +1249,11 @@
                                                             ToolTip="{DynamicResource String_PlayTooltip}">
                                                         <Button.Style>
                                                             <Style TargetType="Button" BasedOn="{StaticResource PlayButton}">
-                                                                <Setter Property="Content" Value="▶ Play"/>
+                                                                <Setter Property="Content" Value="{DynamicResource String_PlayShort}"/>
                                                                 <Setter Property="FontSize" Value="11"/>
                                                                 <Style.Triggers>
                                                                     <DataTrigger Binding="{Binding IsNotInstalled}" Value="True">
-                                                                        <Setter Property="Content" Value="📥 Install"/>
+                                                                        <Setter Property="Content" Value="{DynamicResource String_InstallShort}"/>
                                                                         <Setter Property="Background" Value="{StaticResource AccentHoverBrush}"/>
                                                                         <Setter Property="Foreground" Value="{StaticResource AccentHoverOnBrush}"/>
                                                                     </DataTrigger>
@@ -1390,16 +1390,16 @@
                                     <Style TargetType="TextBlock" BasedOn="{StaticResource H2}">
                                         <Style.Triggers>
                                             <DataTrigger Binding="{Binding AddModalStep}" Value="Steam">
-                                                <Setter Property="Text" Value="Import from Steam"/>
+                                                <Setter Property="Text" Value="{DynamicResource String_ImportHeadingSteam}"/>
                                             </DataTrigger>
                                             <DataTrigger Binding="{Binding AddModalStep}" Value="Platform">
-                                                <Setter Property="Text" Value="Import Platform Game"/>
+                                                <Setter Property="Text" Value="{DynamicResource String_ImportHeadingPlatform}"/>
                                             </DataTrigger>
                                             <DataTrigger Binding="{Binding AddModalStep}" Value="Zip">
-                                                <Setter Property="Text" Value="Import Depot ZIP Archive"/>
+                                                <Setter Property="Text" Value="{DynamicResource String_ImportHeadingZip}"/>
                                             </DataTrigger>
                                             <DataTrigger Binding="{Binding AddModalStep}" Value="Folder">
-                                                <Setter Property="Text" Value="Import Game Folder"/>
+                                                <Setter Property="Text" Value="{DynamicResource String_ImportHeadingFolder}"/>
                                             </DataTrigger>
                                         </Style.Triggers>
                                     </Style>
@@ -2486,11 +2486,11 @@
                                                         CommandParameter="{Binding}">
                                                     <Button.Style>
                                                         <Style TargetType="Button" BasedOn="{StaticResource GhostButton}">
-                                                            <Setter Property="Content" Value="+ Add"/>
+                                                            <Setter Property="Content" Value="{DynamicResource String_AddToGroup}"/>
                                                             <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}"/>
                                                             <Style.Triggers>
                                                                 <DataTrigger Binding="{Binding IsSelected}" Value="True">
-                                                                    <Setter Property="Content" Value="✓ Added"/>
+                                                                    <Setter Property="Content" Value="{DynamicResource String_AddedToGroup}"/>
                                                                     <Setter Property="Foreground" Value="#10B981"/>
                                                                     <Setter Property="Background" Value="#2610B981"/>
                                                                     <Setter Property="BorderBrush" Value="#10B981"/>

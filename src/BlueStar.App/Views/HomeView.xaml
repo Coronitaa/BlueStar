@@ -587,7 +587,7 @@
                                                                 </Setter>
                                                                 <Style.Triggers>
                                                                     <DataTrigger Binding="{Binding IsNotInstalled}" Value="True">
-                                                                        <Setter Property="Content" Value="📥 Install"/>
+                                                                        <Setter Property="Content" Value="{DynamicResource String_InstallShort}"/>
                                                                         <Setter Property="Background" Value="{StaticResource AccentHoverBrush}"/>
                                                                         <Setter Property="Foreground" Value="{StaticResource AccentHoverOnBrush}"/>
                                                                     </DataTrigger>

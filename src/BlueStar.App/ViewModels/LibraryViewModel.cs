@@ -111,18 +111,25 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
 
     public string SelectedSortDisplayName => SelectedSort switch
     {
-        "Alphabetical" => "Name",
-        "Recent" => "Last played",
-        "PlayTime" => "Hours played",
-        "Oldest" => "Date created",
-        "AlphabeticalDesc" => "Date modified",
-        "Loader" => "Loader",
-        "GameVersion" => "Game version",
-        _ => "Name"
+        "Alphabetical" => Res("SortName", "Name"),
+        "Recent" => Res("SortLastPlayed", "Last played"),
+        "PlayTime" => Res("SortHoursPlayed", "Hours played"),
+        "Oldest" => Res("SortDateCreated", "Date created"),
+        "AlphabeticalDesc" => Res("SortDateModified", "Date modified"),
+        "Loader" => Res("SortLoader", "Loader"),
+        "GameVersion" => Res("SortGameVersion", "Game version"),
+        _ => Res("SortName", "Name")
     };
 
+    private static string Res(string key, string fallback) =>
+        Application.Current?.TryFindResource("String_" + key) is string { Length: > 0 } text ? text : fallback;
+
+    partial void OnFilteredInstancesChanged(ObservableCollection<InstanceCardItem> value) => OnPropertyChanged(nameof(GamesCountText));
+
+    public string GamesCountText => string.Format(Res("GamesCount", "{0} games"), FilteredInstances.Count);
+
     public string SelectedGroupDisplayName => string.IsNullOrWhiteSpace(SelectedGroupFilter) || SelectedGroupFilter == "All"
-        ? "Custom group"
+        ? Res("CustomGroup", "Custom group")
         : SelectedGroupFilter;
 
     public bool HasActiveFilter => SelectedEngineFilter != "All" || SelectedStatusFilter != "All";
@@ -488,6 +495,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
             if (_isDisposed) return;
             OnPropertyChanged(nameof(SelectedSortDisplayName));
             OnPropertyChanged(nameof(SelectedGroupDisplayName));
+            OnPropertyChanged(nameof(GamesCountText));
             OnPropertyChanged(nameof(SelectedInstancesCountText));
             OnPropertyChanged(nameof(BulkDeleteModalSubtitle));
         };

@@ -476,12 +476,12 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
         await Task.Yield();
 
         // 1. Initialize category shells with IsLoading=true for immediate skeleton rendering
-        var catTrending = new CatalogCategory("bluestar_trending_7d", "Trending on BlueStar", "Most added to instances in the last 7 days", "IconFlame", BlueStar.App.Services.ColourMath.ToHex(BlueStar.App.Services.AppearanceService.Map(System.Windows.Media.Color.FromRgb(0x3B, 0x82, 0xF6))), "LAST WEEK");
-        var catMostPlayed = new CatalogCategory("bluestar_most_played_alltime", "Most Added in BlueStar", "Titles with the most instances created of all time", "IconTrophy", "#8B5CF6", "ALL TIME");
-        var catSteamDbMostPlayed = new CatalogCategory("steamdb_most_played", "Most Played", "Top concurrent players in real time", "IconUsers", "#10B981", "STEAM");
-        var catSteamDbTrending = new CatalogCategory("steamdb_trending", "Trending Games", "Titles with highest recent activity growth", "IconTrending", "#F59E0B", "STEAM");
-        var catSteamDbTopSellers = new CatalogCategory("steamdb_top_sellers", "Top Sellers & Popular", "Top selling releases and deals worldwide", "IconTag", "#EC4899", "STEAM");
-        var catSteamDbTopRated = new CatalogCategory("steamdb_top_rated", "Top Rated & Anticipated", "Top rated by community and critics", "IconStar", "#6366F1", "STEAM");
+        var catTrending = new CatalogCategory("bluestar_trending_7d", Localize("CatTrendingTitle", "Trending on BlueStar"), Localize("CatTrendingSub", "Most added to instances in the last 7 days"), "IconFlame", BlueStar.App.Services.ColourMath.ToHex(BlueStar.App.Services.AppearanceService.Map(System.Windows.Media.Color.FromRgb(0x3B, 0x82, 0xF6))), Localize("CatTrendingBadge", "LAST WEEK"));
+        var catMostPlayed = new CatalogCategory("bluestar_most_played_alltime", Localize("CatMostAddedTitle", "Most Added in BlueStar"), Localize("CatMostAddedSub", "Titles with the most instances created of all time"), "IconTrophy", "#8B5CF6", Localize("CatMostAddedBadge", "ALL TIME"));
+        var catSteamDbMostPlayed = new CatalogCategory("steamdb_most_played", Localize("CatMostPlayedTitle", "Most Played"), Localize("CatMostPlayedSub", "Top concurrent players in real time"), "IconUsers", "#10B981", "STEAM");
+        var catSteamDbTrending = new CatalogCategory("steamdb_trending", Localize("CatTrendingGamesTitle", "Trending Games"), Localize("CatTrendingGamesSub", "Titles with highest recent activity growth"), "IconTrending", "#F59E0B", "STEAM");
+        var catSteamDbTopSellers = new CatalogCategory("steamdb_top_sellers", Localize("CatTopSellersTitle", "Top Sellers & Popular"), Localize("CatTopSellersSub", "Top selling releases and deals worldwide"), "IconTag", "#EC4899", "STEAM");
+        var catSteamDbTopRated = new CatalogCategory("steamdb_top_rated", Localize("CatTopRatedTitle", "Top Rated & Anticipated"), Localize("CatTopRatedSub", "Top rated by community and critics"), "IconStar", "#6366F1", "STEAM");
         Categories = new ObservableCollection<CatalogCategory>
         {
             catTrending,

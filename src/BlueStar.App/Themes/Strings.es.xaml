@@ -1764,4 +1764,27 @@
     <sys:String x:Key="String_Ue4ssSettingsSaved">Ajustes guardados. Se conservó una copia (.bak) del archivo anterior.</sys:String>
     <sys:String x:Key="String_Ue4ssSettingsSaveFailed">No se pudieron guardar los ajustes: {0}</sys:String>
     <sys:String x:Key="String_Ue4ssVersionInvalid">La versión mayor y menor deben ser números enteros (-1 para automático).</sys:String>
+    <sys:String x:Key="String_CustomGroup">Grupo personalizado</sys:String>
+    <sys:String x:Key="String_PlayShort">▶ Jugar</sys:String>
+    <sys:String x:Key="String_InstallShort">📥 Instalar</sys:String>
+    <sys:String x:Key="String_ImportHeadingSteam">Importar desde Steam</sys:String>
+    <sys:String x:Key="String_ImportHeadingPlatform">Importar juego de plataforma</sys:String>
+    <sys:String x:Key="String_ImportHeadingZip">Importar archivo ZIP de depot</sys:String>
+    <sys:String x:Key="String_ImportHeadingFolder">Importar carpeta de juego</sys:String>
+    <sys:String x:Key="String_AddToGroup">+ Añadir</sys:String>
+    <sys:String x:Key="String_AddedToGroup">✓ Añadido</sys:String>
+    <sys:String x:Key="String_CatTrendingTitle">Tendencias en BlueStar</sys:String>
+    <sys:String x:Key="String_CatTrendingSub">Lo más añadido a instancias en los últimos 7 días</sys:String>
+    <sys:String x:Key="String_CatTrendingBadge">ÚLTIMA SEMANA</sys:String>
+    <sys:String x:Key="String_CatMostAddedTitle">Lo más añadido en BlueStar</sys:String>
+    <sys:String x:Key="String_CatMostAddedSub">Títulos con más instancias creadas de todos los tiempos</sys:String>
+    <sys:String x:Key="String_CatMostAddedBadge">HISTÓRICO</sys:String>
+    <sys:String x:Key="String_CatMostPlayedTitle">Más jugados</sys:String>
+    <sys:String x:Key="String_CatMostPlayedSub">Jugadores simultáneos en tiempo real</sys:String>
+    <sys:String x:Key="String_CatTrendingGamesTitle">Juegos en tendencia</sys:String>
+    <sys:String x:Key="String_CatTrendingGamesSub">Títulos con mayor crecimiento de actividad reciente</sys:String>
+    <sys:String x:Key="String_CatTopSellersTitle">Más vendidos y populares</sys:String>
+    <sys:String x:Key="String_CatTopSellersSub">Lanzamientos y ofertas más vendidos del mundo</sys:String>
+    <sys:String x:Key="String_CatTopRatedTitle">Mejor valorados y esperados</sys:String>
+    <sys:String x:Key="String_CatTopRatedSub">Mejor valorados por la comunidad y la crítica</sys:String>
 </ResourceDictionary>
