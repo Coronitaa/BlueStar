@@ -17,8 +17,8 @@ public class TransitioningContentControlTests
         RunOnStaThread(() =>
         {
             var control = new TransitioningContentControl();
-            Assert.Equal(TimeSpan.FromMilliseconds(200), control.TransitionDuration);
-            Assert.Equal(8.0, control.TransitionOffset);
+            Assert.Equal(TimeSpan.FromMilliseconds(170), control.TransitionDuration);
+            Assert.Equal(6.0, control.TransitionOffset);
             Assert.False(control.IsTabStop);
         });
     }

@@ -604,7 +604,7 @@
                      ══════════════════════════════════════════════════════════════ -->
 
                 <!-- ── 1. OVERVIEW TAB ── -->
-                <StackPanel Visibility="{Binding SelectedTab, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=Overview}">
+                <StackPanel controls:Reveal.OnShow="True" Visibility="{Binding SelectedTab, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=Overview}">
                     <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="2*" MinWidth="380"/>
@@ -1142,7 +1142,7 @@
                     </Grid>
                 </StackPanel>
                 <!-- ── 2. VERSION TAB (four intent-based download modes) ── -->
-                <StackPanel Visibility="{Binding SelectedTab, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=Files}">
+                <StackPanel controls:Reveal.OnShow="True" Visibility="{Binding SelectedTab, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=Files}">
 
                     <TextBlock Text="{DynamicResource String_VersionPaneTitle}" Style="{StaticResource H2}"/>
                     <TextBlock Text="{DynamicResource String_VersionPaneDesc}" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,5,0,14"/>
@@ -1783,7 +1783,7 @@
 
                 </StackPanel>
                 <!-- ── 3. DLCS & UNLOCKER TAB ── -->
-                <StackPanel Visibility="{Binding SelectedTab, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=Dlcs}">
+                <StackPanel controls:Reveal.OnShow="True" Visibility="{Binding SelectedTab, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=Dlcs}">
                     <Border Style="{StaticResource Card}">
                         <StackPanel>
                             <!-- DLC Header & Selection Controls -->
@@ -1953,7 +1953,7 @@
                 </StackPanel>
 
                 <!-- ── 4. MODS TAB (MODRINTH STYLE) ── -->
-                <StackPanel Visibility="{Binding SelectedTab, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=Mods}">
+                <StackPanel controls:Reveal.OnShow="True" Visibility="{Binding SelectedTab, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=Mods}">
                     <StackPanel DataContext="{Binding ModsTab}"
                                 Background="Transparent"
                                 AllowDrop="True"
@@ -3114,7 +3114,7 @@
                 </StackPanel>
 
                  <!-- ── 5. EMULATOR TAB ── -->
-                 <StackPanel Visibility="{Binding SelectedTab, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=Emulator}">
+                 <StackPanel controls:Reveal.OnShow="True" Visibility="{Binding SelectedTab, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=Emulator}">
                      
                      <!-- ═══ GAME NOT INSTALLED WARNING BANNER ═══ -->
                      <Border Margin="0,0,0,18" CornerRadius="{StaticResource RadiusMd}"
@@ -3735,7 +3735,7 @@
                 </StackPanel>
 
                 <!-- ── 6. SETTINGS TAB ── -->
-                <StackPanel Visibility="{Binding SelectedTab, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=Settings}">
+                <StackPanel controls:Reveal.OnShow="True" Visibility="{Binding SelectedTab, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=Settings}">
                     <Border Style="{StaticResource Card}">
                         <StackPanel>
                             <TextBlock Text="{DynamicResource String_InstanceConfigTitle}" Style="{StaticResource H2}" Margin="0,0,0,16"/>
@@ -3985,7 +3985,7 @@
                 </StackPanel>
 
                 <!-- ── 6. PREREQUISITES TAB ── -->
-                <StackPanel Visibility="{Binding SelectedTab, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=Prerequisites}">
+                <StackPanel controls:Reveal.OnShow="True" Visibility="{Binding SelectedTab, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=Prerequisites}">
                     <!-- Top Action / Info Banner -->
                     <Border Style="{StaticResource Card}" Margin="0,0,0,16">
                         <Grid>
@@ -4074,7 +4074,7 @@
                 </StackPanel>
 
                 <!-- ── 7. LOGS TAB ── -->
-                <StackPanel Visibility="{Binding SelectedTab, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=Logs}">
+                <StackPanel controls:Reveal.OnShow="True" Visibility="{Binding SelectedTab, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=Logs}">
                     <Border Style="{StaticResource Card}">
                         <StackPanel>
                             <Grid Margin="0,0,0,12">

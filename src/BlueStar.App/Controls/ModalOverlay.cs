@@ -344,8 +344,9 @@ public class ModalOverlay : ContentControl
 
         _animationToken++;
         int currentToken = _animationToken;
+        useTransitions &= BlueStar.App.Helpers.MotionPolicy.IsEnabled;
 
-        var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var easeOut = BlueStar.App.Helpers.MotionPolicy.EaseOut;
 
         if (IsOpen)
         {
@@ -361,7 +362,7 @@ public class ModalOverlay : ContentControl
             // Keep HwndHosts (e.g. WebView2) hidden during entrance transition so it doesn't punch through
             SetHwndHostsVisibility(Visibility.Hidden);
 
-            var duration = TimeSpan.FromMilliseconds(220); // DurationNormal
+            var duration = BlueStar.App.Helpers.MotionPolicy.Normal;
 
             var backdropAnim = new DoubleAnimation(1.0, duration) { EasingFunction = easeOut };
             var contentOpacityAnim = new DoubleAnimation(1.0, duration) { EasingFunction = easeOut };
@@ -410,7 +411,7 @@ public class ModalOverlay : ContentControl
                 return;
             }
 
-            var duration = TimeSpan.FromMilliseconds(150); // DurationFast
+            var duration = BlueStar.App.Helpers.MotionPolicy.Fast;
 
             var backdropAnim = new DoubleAnimation(0.0, duration) { EasingFunction = easeOut };
             var contentOpacityAnim = new DoubleAnimation(0.0, duration) { EasingFunction = easeOut };

@@ -17,6 +17,8 @@
     <Duration x:Key="DurationNormal">0:0:0.22</Duration>
     <!-- Medium (300ms: modal open/close, toasts, drawers) -->
     <Duration x:Key="DurationMedium">0:0:0.30</Duration>
+    <!-- Stagger (24ms between items of one entrance burst; see Controls/Reveal.cs) -->
+    <Duration x:Key="DurationStagger">0:0:0.024</Duration>
     <!-- Shimmer (1200ms: skeleton loading pulse cycle) -->
     <Duration x:Key="DurationShimmer">0:0:1.20</Duration>
 

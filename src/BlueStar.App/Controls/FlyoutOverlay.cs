@@ -225,8 +225,9 @@ public class FlyoutOverlay : ContentControl
 
         _animationToken++;
         int currentToken = _animationToken;
+        useTransitions &= BlueStar.App.Helpers.MotionPolicy.IsEnabled;
 
-        var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
+        var easeOut = BlueStar.App.Helpers.MotionPolicy.EaseOut;
 
         if (IsOpen)
         {
@@ -247,7 +248,7 @@ public class FlyoutOverlay : ContentControl
                 return;
             }
 
-            var duration = TimeSpan.FromMilliseconds(200);
+            var duration = BlueStar.App.Helpers.MotionPolicy.Normal;
 
             var backdropAnim = new DoubleAnimation(1.0, duration) { EasingFunction = easeOut };
             var contentOpacityAnim = new DoubleAnimation(1.0, duration) { EasingFunction = easeOut };
@@ -271,7 +272,7 @@ public class FlyoutOverlay : ContentControl
                 return;
             }
 
-            var duration = TimeSpan.FromMilliseconds(150);
+            var duration = BlueStar.App.Helpers.MotionPolicy.Fast;
 
             var backdropAnim = new DoubleAnimation(0.0, duration) { EasingFunction = easeOut };
             var contentOpacityAnim = new DoubleAnimation(0.0, duration) { EasingFunction = easeOut };
