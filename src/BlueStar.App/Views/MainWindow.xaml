@@ -699,6 +699,27 @@
             <ctrl:TransitioningContentControl Grid.Row="1" Grid.Column="2"
                                              Style="{StaticResource ShellContent}"
                                              Content="{Binding CurrentView}"/>
+
+            <!-- Bottom dock: the page ends above the dock, so its last rows fade out instead of being cut off. -->
+            <Rectangle Grid.Row="1" Grid.Column="2" Height="40" VerticalAlignment="Bottom" Margin="0,0,0,84"
+                       IsHitTestVisible="False" Panel.ZIndex="4" Fill="{StaticResource BaseBackgroundBrush}">
+                <Rectangle.OpacityMask>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                        <GradientStop Color="#00000000" Offset="0"/>
+                        <GradientStop Color="#E6000000" Offset="1"/>
+                    </LinearGradientBrush>
+                </Rectangle.OpacityMask>
+                <Rectangle.Style>
+                    <Style TargetType="Rectangle">
+                        <Setter Property="Visibility" Value="Collapsed"/>
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding ShellLayout}" Value="bottom">
+                                <Setter Property="Visibility" Value="Visible"/>
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </Rectangle.Style>
+            </Rectangle>
         </Grid>
 
         <!-- ═══ BOTTOM STATUS BAR (With Left Downloads Button) ═══ -->

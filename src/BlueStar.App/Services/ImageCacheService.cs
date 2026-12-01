@@ -200,7 +200,7 @@ public sealed class ImageCacheService
 
         if (targetAppId > 0)
         {
-            var localSteamBitmap = TryLoadFromLocalSteamCache(targetAppId, key, diskPath);
+            var localSteamBitmap = TryLoadFromLocalSteamCache(targetAppId, key, diskPath, IsPosterUrl(url));
             if (localSteamBitmap != null)
             {
                 return localSteamBitmap;
@@ -449,7 +449,7 @@ public sealed class ImageCacheService
 
             if (targetAppId > 0)
             {
-                var localSteamBitmap = TryLoadFromLocalSteamCache(targetAppId, key, diskPath);
+                var localSteamBitmap = TryLoadFromLocalSteamCache(targetAppId, key, diskPath, IsPosterUrl(url));
                 if (localSteamBitmap != null)
                 {
                     return localSteamBitmap;
@@ -580,7 +580,7 @@ public sealed class ImageCacheService
         return null;
     }
 
-    private BitmapSource? TryLoadFromLocalSteamCache(uint appId, string key, string diskPath)
+    private BitmapSource? TryLoadFromLocalSteamCache(uint appId, string key, string diskPath, bool poster)
     {
         if (appId == 0) return null;
 
@@ -595,6 +595,7 @@ public sealed class ImageCacheService
             var appIdStr = appId.ToString();
 
             string[] candidates = [
+                .. poster ? new[] { Path.Combine(libraryCache, appIdStr, "library_600x900.jpg"), Path.Combine(libraryCache, $"{appIdStr}_library_600x900.jpg") } : [],
                 Path.Combine(libraryCache, appIdStr, "header.jpg"),
                 Path.Combine(libraryCache, $"{appIdStr}_header.jpg"),
                 Path.Combine(libraryCache, appIdStr, "library_hero.jpg"),
@@ -751,8 +752,10 @@ public sealed class ImageCacheService
             if (IsCanonicalArtworkUrl(trimmed))
             {
                 var match = SteamAppIdRegex.Match(trimmed);
-                if (match.Success) return $"steam_app_{match.Groups["appid"].Value}";
-                if (appId > 0) return $"steam_app_{appId}";
+                // The vertical poster is its own entry: sharing the app's key would hand it the landscape header.
+                var kind = IsPosterUrl(trimmed) ? "_poster" : "";
+                if (match.Success) return $"steam_app_{match.Groups["appid"].Value}{kind}";
+                if (appId > 0) return $"steam_app_{appId}{kind}";
             }
 
             return trimmed;
@@ -799,6 +802,8 @@ public sealed class ImageCacheService
             catch { }
         }
     }
+
+    private static bool IsPosterUrl(string? url) => url?.Contains("library_600x900", StringComparison.OrdinalIgnoreCase) == true;
 
     private static bool IsCanonicalArtworkUrl(string url)
     {
