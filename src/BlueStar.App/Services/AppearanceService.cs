@@ -200,7 +200,7 @@ public sealed class AppearanceService
     }
 
     private Brush? _skinFill0, _skinBorder0;
-    private (SkinSpec Skin, Color Accent, Color Surface)? _skinKey;
+    private (SkinSpec Skin, Color Accent, Color Secondary, Color Surface)? _skinKey;
     private ResourceDictionary? _theme;
     private ResourceDictionary? _fontHost;
     private FontFamily? _originalFont;
@@ -247,7 +247,7 @@ public sealed class AppearanceService
     {
         if (_skinFill0 is null || _skinBorder0 is null) return;
         var skin = now.Style.Skin;
-        var key = (skin, now.Primary.Base, now.Surface);
+        var key = (skin, now.Primary.Base, now.Secondary.Base, now.Surface);
         if (_skinKey == key) return;
         _skinKey = key;
         var accent = now.Primary.Base;
@@ -261,7 +261,7 @@ public sealed class AppearanceService
             _ => theme["StrongBorderBrush"]
         };
         theme["SkinCardBorderThickness"] = new Thickness(skin.Border switch { CardBorder.None => 0, CardBorder.Thick => 2, _ => 1 });
-        SkinState.Current.Set(skin, accent, now.Surface);
+        SkinState.Current.Set(skin, accent, now.Surface, now.Secondary.Base);
     }
 
     private static Brush Frozen(Color c)

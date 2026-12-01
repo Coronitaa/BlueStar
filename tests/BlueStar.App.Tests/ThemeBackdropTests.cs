@@ -6,6 +6,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using BlueStar.App.Controls;
+using BlueStar.App.Services;
 using FluentAssertions;
 using Xunit;
 
@@ -13,13 +14,13 @@ namespace BlueStar.App.Tests;
 
 public sealed class ThemeBackdropTests
 {
-    private const string PngDir = @"C:\Users\Valen\AppData\Local\Temp\claude\dd62bcbb9788acee\f225b3b1-2e95-46ab-84e0-edeeac8af6a9\scratchpad\backdrops";
-
-    public static TheoryData<string> Effects => new(ThemeBackdrop.EffectIds);
+    public static TheoryData<string> Effects => new(ThemeBackdrop.AllEffectIds);
 
     private static RenderTargetBitmap Render(string effect)
     {
         var c = new ThemeBackdrop { Effect = effect };
+        if (StyleCatalog.Styles.FirstOrDefault(s => s.Id == effect) is { } style)
+            (c.Primary, c.Secondary, c.Background) = (style.Primary, style.Secondary, style.Background);
         c.Measure(new Size(800, 600));
         c.Arrange(new Rect(0, 0, 800, 600));
         var rtb = new RenderTargetBitmap(800, 600, 96, 96, PixelFormats.Pbgra32);
@@ -38,6 +39,17 @@ public sealed class ThemeBackdropTests
         if (effect == "none") distinct.Should().Be(1);
         else distinct.Should().BeGreaterThan(1);
     });
+
+    [Fact]
+    public void Every_style_but_the_free_ones_has_its_own_scene_and_motif()
+    {
+        foreach (var s in StyleCatalog.Styles.Where(s => s.Id is not ("classic" or "oled")))
+        {
+            s.Effect.Should().Be(s.Id, "each style draws its own scene");
+            ThemeBackdrop.AllEffectIds.Should().Contain(s.Id);
+            s.Skin.Motif.Should().Be(s.Id, "each style has its own card art");
+        }
+    }
 
     [Fact]
     public void Animations_run_only_when_animated_loaded_visible_and_active() => StaTestHelper.Run(() =>
@@ -67,9 +79,10 @@ public sealed class ThemeBackdropTests
     public void Saves_pngs_when_env_var_set() => StaTestHelper.Run(() =>
     {
         if (Environment.GetEnvironmentVariable("BLUESTAR_BACKDROP_PNG") is not { Length: > 0 } v) return;
-        var dir = Path.IsPathRooted(v) ? v : PngDir;
+        var dir = v;
         Directory.CreateDirectory(dir);
-        foreach (var e in ThemeBackdrop.EffectIds)
+        var only = Environment.GetEnvironmentVariable("BLUESTAR_BACKDROP_EFFECTS")?.Split(',');
+        foreach (var e in only ?? ThemeBackdrop.AllEffectIds.ToArray())
         {
             var enc = new PngBitmapEncoder();
             enc.Frames.Add(BitmapFrame.Create(Render(e)));

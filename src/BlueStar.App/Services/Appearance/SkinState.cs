@@ -1,4 +1,4 @@
-using System.ComponentModel;
+﻿using System.ComponentModel;
 using System.Windows;
 using System.Windows.Media;
 
@@ -18,6 +18,7 @@ public sealed class SkinState : INotifyPropertyChanged
     public SkinSpec Skin { get; private set; } = SkinSpec.Plain;
     public Color Accent { get; private set; } = Color.FromRgb(0x1B, 0x90, 0xFF);
     public Color Surface { get; private set; } = Color.FromRgb(0x16, 0x16, 0x1B);
+    public Color Secondary { get; private set; } = Color.FromRgb(0x14, 0xB8, 0xA6);
 
     /// <summary>Pens and brushes of <see cref="Skin"/>; null while the skin has no ornaments.</summary>
     public SkinKit? Kit { get; private set; }
@@ -29,14 +30,16 @@ public sealed class SkinState : INotifyPropertyChanged
     public int Generation { get; private set; }
 
     /// <summary>Returns true when the state changed.</summary>
-    public bool Set(SkinSpec skin, Color accent, Color surface)
+    public bool Set(SkinSpec skin, Color accent, Color surface, Color? secondary = null)
     {
-        if (skin == Skin && accent == Accent && surface == Surface) return false;
+        var second = secondary ?? Secondary;
+        if (skin == Skin && accent == Accent && surface == Surface && second == Secondary) return false;
         var textureChanged = skin.Texture != Skin.Texture || accent != Accent;
         Skin = skin;
         Accent = accent;
         Surface = surface;
-        Kit = skin.HasOrnaments ? SkinKit.Build(skin, accent) : null;
+        Secondary = second;
+        Kit = skin.HasOrnaments ? SkinKit.Build(skin, accent, second, surface) : null;
         if (textureChanged) TextureBrush = SkinTextures.Create(skin.Texture, accent);
         Generation++;
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(string.Empty));
@@ -56,7 +59,11 @@ public sealed class SkinKit
     public required Brush Bar { get; init; }
     public required Brush Hard { get; init; }
 
-    internal static SkinKit Build(SkinSpec skin, Color accent)
+    /// <summary>The illustrated art of the skin's motif and the colours it paints with; null without a motif.</summary>
+    internal MotifDraw? Motif { get; private init; }
+    internal MotifPalette Palette { get; private init; } = new(Colors.White, Colors.White, Colors.Black);
+
+    internal static SkinKit Build(SkinSpec skin, Color accent, Color secondary, Color surface)
     {
         static Pen P(Color c, double w, DashStyle? dash = null)
         {
@@ -83,7 +90,9 @@ public sealed class SkinKit
             Dash = P(A(accent, 0xA0), 1, new DashStyle([3, 3], 0)),
             Tick = P(accent, 2),
             Bar = B(accent),
-            Hard = B(hard)
+            Hard = B(hard),
+            Motif = SkinMotifs.Get(skin.Motif),
+            Palette = new MotifPalette(accent, secondary, surface)
         };
     }
 }
@@ -100,25 +109,57 @@ internal static class SkinTextures
             CardTexture.Scanlines => new Size(4, 3),
             CardTexture.Grid => new Size(28, 28),
             CardTexture.Grain => new Size(64, 64),
+            CardTexture.Weave => new Size(8, 8),
+            CardTexture.Hex => new Size(30, 17.32),
+            CardTexture.Dots => new Size(12, 12),
+            CardTexture.Paper => new Size(96, 96),
+            CardTexture.Hatch => new Size(8, 8),
+            CardTexture.Brick => new Size(48, 24),
             _ => new Size(8, 8)
         };
-        var ink = new SolidColorBrush(texture == CardTexture.Grid
-            ? Color.FromArgb(0x12, accent.R, accent.G, accent.B)
-            : texture == CardTexture.Scanlines ? Color.FromArgb(0x20, 0, 0, 0) : Color.FromArgb(0x10, 255, 255, 255));
+        var tinted = texture is CardTexture.Grid or CardTexture.Hex or CardTexture.Dots or CardTexture.Brick;
+        var ink = new SolidColorBrush(tinted
+            ? Color.FromArgb(texture == CardTexture.Grid ? (byte)0x12 : (byte)0x14, accent.R, accent.G, accent.B)
+            : texture == CardTexture.Scanlines ? Color.FromArgb(0x20, 0, 0, 0)
+            : texture == CardTexture.Weave ? Color.FromArgb(0x16, 0, 0, 0) : Color.FromArgb(0x10, 255, 255, 255));
         ink.Freeze();
         void Dot(double x, double y, double w, double h) => group.Children.Add(new GeometryDrawing(ink, null, new RectangleGeometry(new Rect(x, y, w, h))));
+        void Seg(double x0, double y0, double x1, double y1)
+        {
+            var pen = new Pen(ink, 1);
+            pen.Freeze();
+            group.Children.Add(new GeometryDrawing(null, pen, new LineGeometry(new Point(x0, y0), new Point(x1, y1))));
+        }
         group.Children.Add(new GeometryDrawing(Brushes.Transparent, null, new RectangleGeometry(new Rect(tile))));
         switch (texture)
         {
             case CardTexture.Scanlines: Dot(0, 0, tile.Width, 1); break;
             case CardTexture.Grid: Dot(0, 0, tile.Width, 1); Dot(0, 0, 1, tile.Height); break;
             case CardTexture.Halftone: Dot(0, 0, 2, 2); Dot(4, 4, 2, 2); break; // diagonal lattice of tiny squares
-            default: // grain: fixed pseudo-random specks
-                var seed = 12345u;
-                for (var i = 0; i < 48; i++)
+            case CardTexture.Weave: Dot(0, 0, 4, 4); Dot(4, 4, 4, 4); break; // carbon-fibre checks
+            case CardTexture.Dots: Dot(5, 5, 2, 2); break;
+            case CardTexture.Hatch: Seg(0, 8, 8, 0); break;
+            case CardTexture.Hex: // honeycomb: three strokes per cell
+                Seg(0, 8.66, 7.5, 0); Seg(7.5, 0, 22.5, 0); Seg(22.5, 0, 30, 8.66); Seg(30, 8.66, 22.5, 17.32); Seg(0, 8.66, 7.5, 17.32); break;
+            case CardTexture.Brick:
+                Dot(0, 0, tile.Width, 1); Dot(0, 12, tile.Width, 1); Dot(0, 0, 1, 12); Dot(24, 12, 1, 12); break;
+            case CardTexture.Paper: // fibres: fixed pseudo-random hairlines
+            {
+                var seed = 777u;
+                for (var i = 0; i < 40; i++)
                 {
                     seed = seed * 1664525u + 1013904223u;
-                    Dot(seed >> 8 & 63, seed >> 16 & 63, 1, 1);
+                    double x = seed >> 8 & 95, y = seed >> 16 & 95;
+                    Seg(x, y, x + (seed >> 4 & 7) + 3, y + (seed >> 12 & 3) - 1);
+                }
+                break;
+            }
+            default: // grain: fixed pseudo-random specks
+                var s2 = 12345u;
+                for (var i = 0; i < 48; i++)
+                {
+                    s2 = s2 * 1664525u + 1013904223u;
+                    Dot(s2 >> 8 & 63, s2 >> 16 & 63, 1, 1);
                 }
                 break;
         }

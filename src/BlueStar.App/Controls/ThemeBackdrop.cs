@@ -10,6 +10,7 @@ using System.Windows.Media.Animation;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using BlueStar.App.Controls.Scenes;
 
 namespace BlueStar.App.Controls;
 
@@ -21,8 +22,12 @@ namespace BlueStar.App.Controls;
 /// </summary>
 public sealed class ThemeBackdrop : FrameworkElement
 {
+    /// <summary>The generic effects (kept for unknown ids) plus one illustrated scene per style.</summary>
     public static readonly string[] EffectIds =
         { "none", "glow", "stars", "scanlines", "grid", "rain", "embers", "snow", "bubbles", "aurora", "noise" };
+
+    /// <summary>Every effect id the control draws: the generic ones and the style scenes.</summary>
+    public static IEnumerable<string> AllEffectIds => EffectIds.Concat(SceneCatalog.Ids).Distinct();
 
     public static readonly DependencyProperty EffectProperty = Reg("Effect", typeof(string), "none");
     public static readonly DependencyProperty PrimaryProperty = Reg("Primary", typeof(Color), Color.FromRgb(0xA7, 0x8B, 0xFA));
@@ -89,6 +94,8 @@ public sealed class ThemeBackdrop : FrameworkElement
         {
             // Live resize: stretch the full-size layers now, rebuild (and restart the clocks) once it settles.
             foreach (var r in _fill) { r.Width = finalSize.Width; r.Height = finalSize.Height; }
+            if (_sceneActive && _built.Width > 0 && _built.Height > 0)
+                _root.RenderTransform = new ScaleTransform(finalSize.Width / _built.Width, finalSize.Height / _built.Height);
             _resizeTimer.Stop();
             _resizeTimer.Start();
         }
@@ -169,19 +176,53 @@ public sealed class ThemeBackdrop : FrameworkElement
             target.BeginAnimation(prop, should ? anim : null);
     }
 
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        MarkDirty(); // the scenes' bitmaps are rasterised at the screen's pixel density
+    }
+
     private void Rebuild(Size s)
+    {
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        RebuildCore(s);
+        // A scene takes tens of milliseconds to draw: while a colour is being dragged, rebuild at most every ~4 build times.
+        var ms = System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        _throttle.Interval = TimeSpan.FromMilliseconds(Math.Clamp(ms * 4, 200, 1500));
+    }
+
+    private void RebuildCore(Size s)
     {
         foreach (var (target, prop, _) in _anims) target.BeginAnimation(prop, null);
         _anims.Clear();
         IsRunning = false;
         _root.Children.Clear();
+        _root.RenderTransform = null;
+        _sceneActive = false;
         _fill.Clear();
         if (s.Width < 1 || s.Height < 1) return;
 
         AddFill(new Rectangle { Fill = Solid(Background), Width = s.Width, Height = s.Height });
-        BuildEffect(Effect?.ToLowerInvariant() ?? "none", s.Width, s.Height, Primary, Secondary);
+        var id = Effect?.ToLowerInvariant() ?? "none";
+        if (SceneCatalog.TryGet(id, out var scene)) BuildScene(scene, s);
+        else BuildEffect(id, s.Width, s.Height, Primary, Secondary);
         UpdateRunning();
     }
+
+    // ---- illustrated scenes ----
+
+    private void BuildScene(Action<SceneBuilder> scene, Size s)
+    {
+        _root.RenderTransform = null;
+        var b = new SceneBuilder(s.Width, s.Height, Background, Primary, Secondary, VisualTreeHelper.GetDpi(this).DpiScaleX);
+        scene(b);
+        b.Finish();
+        foreach (var layer in b.Layers) _root.Children.Add(layer);
+        _anims.AddRange(b.Anims);
+        _sceneActive = true;
+    }
+
+    private bool _sceneActive;
 
     // ---- effects ----
 

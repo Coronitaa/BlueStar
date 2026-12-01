@@ -6,6 +6,7 @@ using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
+using BlueStar.App.Controls;
 using BlueStar.App.Services;
 using BlueStar.App.ViewModels;
 using BlueStar.Core.Interfaces;
@@ -120,7 +121,7 @@ public sealed class AppearanceServiceTests : IDisposable
         string[] required = ["classic", "oled", "abyss", "coffee", "slate", "aurora", "crimson", "neon", "cyberpunk", "retrowave",
             "terminal", "matrix", "steampunk", "space", "blackglass", "inferno", "blueprint", "goldluxury", "vaporwave", "frost",
             "sakura", "brutalist", "holographic", "lavalamp", "tactical", "storm"];
-        string[] effects = ["none", "glow", "stars", "scanlines", "grid", "rain", "embers", "snow", "bubbles", "aurora", "noise"];
+        var effects = ThemeBackdrop.AllEffectIds.ToList();
 
         AppearanceService.Styles.Select(s => s.Id).Should().Equal(required);
         AppearanceService.Styles.Should().OnlyContain(s => effects.Contains(s.Effect) && s.Radius >= 0 && s.Radius <= 1.6
@@ -174,7 +175,7 @@ public sealed class AppearanceServiceTests : IDisposable
         var oled = AppearanceService.Styles.Single(s => s.Id == "oled");
         Service().ResolveColours(oled).Primary.Should().Be(oled.Primary);
         Service().Current().Primary.Base.Should().Be(Colors.Red);
-        Service().Current().Effect.Should().Be("glow");
+        Service().Current().Effect.Should().Be("neon");
 
         await Service().SetColourAsync("neon", "primary", null);
         Service().OverrideOf("neon")!.Primary.Should().BeNull();
@@ -356,7 +357,7 @@ public sealed class AppearanceServiceTests : IDisposable
             var theme = Theme();
             Service().Apply(theme);
             ((CornerRadius)theme["RadiusMd"]).Should().Be(new CornerRadius(12.8));
-            AppearanceService.Applied.Effect.Should().Be("snow");
+            AppearanceService.Applied.Effect.Should().Be("sakura");
         });
     }
 

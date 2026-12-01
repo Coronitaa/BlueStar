@@ -1,4 +1,4 @@
-using System.ComponentModel;
+﻿using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Windows;
 using System.Windows.Controls;
@@ -168,6 +168,7 @@ public static class SkinDecor
             }
             DrawHeader(dc, skin.Header, k, w, h, r);
             if (skin.Corner == CardCorner.Ticks) DrawTicks(dc, k.Tick, w, h);
+            k.Motif?.Invoke(dc, w, h, r, k.Palette);
         }
 
         private static Rect Inflate(Rect rect, double by) => new(rect.X - by, rect.Y - by, rect.Width + 2 * by, rect.Height + 2 * by);
