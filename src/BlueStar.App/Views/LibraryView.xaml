@@ -1309,10 +1309,10 @@
                                     <Style TargetType="ContentControl">
                                         <Setter Property="ContentTemplate" Value="{DynamicResource InstanceCardTemplate}"/>
                                         <Style.Triggers>
-                                            <DataTrigger Binding="{Binding DataContext.ColumnCount, RelativeSource={RelativeSource AncestorType=ItemsControl}}" Value="0">
+                                            <DataTrigger Binding="{Binding LayoutMode}" Value="0">
                                                 <Setter Property="ContentTemplate" Value="{DynamicResource InstanceListRowTemplate}"/>
                                             </DataTrigger>
-                                            <DataTrigger Binding="{Binding DataContext.ColumnCount, RelativeSource={RelativeSource AncestorType=ItemsControl}}" Value="-1">
+                                            <DataTrigger Binding="{Binding LayoutMode}" Value="-1">
                                                 <Setter Property="ContentTemplate" Value="{DynamicResource InstancePosterCardTemplate}"/>
                                             </DataTrigger>
                                         </Style.Triggers>

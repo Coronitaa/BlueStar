@@ -71,6 +71,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
 
     partial void OnColumnCountChanged(int value)
     {
+        foreach (var card in FilteredInstances) card.LayoutMode = value;
         OnPropertyChanged(nameof(EffectiveColumnCount));
         OnPropertyChanged(nameof(IsCompactGrid));
     }
@@ -645,7 +646,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
                 ? _tagsService.GetInstanceTags(inst, inst.HasUpdateAvailable)
                 : [];
             bool isSelected = _selectedInstanceIds.Contains(inst.Id);
-            return new InstanceCardItem(inst, tags, isSelected);
+            return new InstanceCardItem(inst, tags, isSelected) { LayoutMode = ColumnCount };
         }).ToList();
 
         FilteredInstances = new ObservableCollection<InstanceCardItem>(cardItems);

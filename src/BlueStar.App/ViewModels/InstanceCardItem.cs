@@ -35,6 +35,10 @@ public partial class InstanceCardItem : ObservableObject
     [ObservableProperty]
     private bool _isSelected;
 
+    /// <summary>The library's view mode (3 large cards, -1 compact grid, 0 list). Carried by the item so its template is right the moment it is built.</summary>
+    [ObservableProperty]
+    private int _layoutMode = 3;
+
     public InstanceCardItem(GameInstance instance, IReadOnlyList<GameTag> tags, bool isSelected = false)
     {
         Instance = instance ?? throw new ArgumentNullException(nameof(instance));
