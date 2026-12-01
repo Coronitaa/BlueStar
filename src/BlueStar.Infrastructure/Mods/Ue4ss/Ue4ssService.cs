@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -10,6 +10,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using BlueStar.Core.Interfaces;
+using BlueStar.Core.Models;
 using Microsoft.Extensions.Logging;
 
 namespace BlueStar.Infrastructure.Mods.Ue4ss;
@@ -111,7 +112,7 @@ public sealed class Ue4ssService : IUe4ssService
         }
 
         // WindowsApps / Xbox Content folders reject writes; say why instead of failing inside the copy.
-        if (GameInstallAccess.Diagnose(dir) is { } blocked) throw new InvalidOperationException(blocked);
+        if (GameInstallAccess.Diagnose(dir) is { } blocked) throw new LocalizedModException(blocked);
 
         var tempZip = Path.Combine(Path.GetTempPath(), $"ue4ss_{Guid.NewGuid():N}.zip");
         try

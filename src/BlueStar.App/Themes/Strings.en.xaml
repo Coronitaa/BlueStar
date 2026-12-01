@@ -1,4 +1,4 @@
-<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+﻿<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                     xmlns:sys="clr-namespace:System;assembly=mscorlib">
 
@@ -626,6 +626,16 @@
     <sys:String x:Key="String_EngineInstalling">⏳ Installing BepInEx {0}...</sys:String>
     <sys:String x:Key="String_EngineInstalledSuccess">✅ BepInEx {0} installed successfully!</sys:String>
     <sys:String x:Key="String_EngineInstallFailed">❌ Failed to install BepInEx.</sys:String>
+    <sys:String x:Key="String_ModAccessXboxAdvice">In the Xbox app open Settings &gt; General and turn on "Allow advanced management features", then install (or move) the game to a normal drive folder such as XboxGames\&lt;Game&gt;\Content. Games from Steam or Epic have no such limit.</sys:String>
+    <sys:String x:Key="String_ModAccessWindowsApps">This game is installed in WindowsApps ({0}), which Windows protects: files there are read-only and encrypted, so mods cannot be installed. {1}</sys:String>
+    <sys:String x:Key="String_ModAccessUnwritableXbox">BlueStar cannot write to '{0}'. This looks like an Xbox install. {1}</sys:String>
+    <sys:String x:Key="String_ModAccessUnwritable">BlueStar cannot write to '{0}'. Check that the folder is not read-only and that BlueStar may write to it.</sys:String>
+    <sys:String x:Key="String_BepInExFolderMissing">The game folder does not exist: '{0}'.</sys:String>
+    <sys:String x:Key="String_BepInExDownloadFailed">Could not download BepInEx {0} ({1}). Check your connection and try again.</sys:String>
+    <sys:String x:Key="String_BepInExNoWritePermission">BlueStar has no permission to write to '{0}'. Check that the folder is not read-only. For Xbox / Microsoft Store installs: {1}</sys:String>
+    <sys:String x:Key="String_BepInExFileInUse">A BepInEx file in '{0}' is in use. Close the game and try again. ({1})</sys:String>
+    <sys:String x:Key="String_BepInExInstallFailedReason">BepInEx {0} could not be installed: {1}</sys:String>
+    <sys:String x:Key="String_WorkshopItemFallback">Workshop item {0}</sys:String>
     <sys:String x:Key="String_EngineUninstalling">⏳ Uninstalling BepInEx...</sys:String>
     <sys:String x:Key="String_EngineUninstallSuccess">✅ BepInEx uninstalled (plugins folder preserved).</sys:String>
     <sys:String x:Key="String_EngineUninstallFailed">❌ Failed to uninstall BepInEx.</sys:String>

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
@@ -2243,7 +2243,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
         {
             _logger.LogError(ex, "Failed to install BepInEx for {Instance}", instance.Name);
             // The localized text has no placeholder, so the reason is appended instead of formatted in.
-            ShowStatus($"{T("String_EngineInstallFailed", "❌ Failed to install BepInEx.")} {ex.Message}", isError: true);
+            ShowStatus($"{T("String_EngineInstallFailed", "❌ Failed to install BepInEx.")} {Describe(ex)}", isError: true);
         }
         finally
         {
@@ -2312,6 +2312,24 @@ public sealed partial class ModsTabViewModel : ObservableObject
             IsLoadingEngine = false;
         }
     }
+
+    /// <summary>Titles and previews for subscribed items; a slow or failing Steam API only costs the titles, never the list.</summary>
+    private async Task<IReadOnlyDictionary<ulong, WorkshopItemSummary>> WorkshopSummariesAsync(IReadOnlyCollection<ulong> ids)
+    {
+        if (_workshopService == null || ids.Count == 0) return new Dictionary<ulong, WorkshopItemSummary>();
+        try
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+            return await _workshopService.GetItemSummariesAsync(ids, timeout.Token).ConfigureAwait(true);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or System.Net.Http.HttpRequestException)
+        {
+            return new Dictionary<ulong, WorkshopItemSummary>();
+        }
+    }
+
+    /// <summary>The reason of a failed install in the user's language when the cause is known, else the plain message.</summary>
+    private string Describe(Exception ex) => ex is LocalizedModException localized ? localized.Text.Format(T) : ex.Message;
 
     /// <summary>Folder that holds the Unity exe (and so BepInEx), which depots often nest below the install path.</summary>
     private static string UnityGameRoot(GameInstance instance) => BlueStar.Infrastructure.Mods.BepInExService.ResolveGameRoot(instance.InstallPath);
@@ -2520,7 +2538,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to install UE4SS for {Instance}", instance.Name);
-            ShowStatus(string.Format(T("String_Ue4ssInstallFailedEx", "❌ Could not install UE4SS: {0}"), ex.Message), isError: true);
+            ShowStatus(string.Format(T("String_Ue4ssInstallFailedEx", "❌ Could not install UE4SS: {0}"), Describe(ex)), isError: true);
         }
         finally
         {
@@ -2936,9 +2954,11 @@ public sealed partial class ModsTabViewModel : ObservableObject
 
             // Items Steam itself subscribed to live in <library>/steamapps/workshop/content/<appid>/<id>, in any library.
             var known = unmanaged.Select(m => m.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            unmanaged.AddRange(SteamWorkshopContent.FindItems(instance.AppId)
-                .Where(item => !known.Contains(item.Folder))
-                .Select(SteamWorkshopContent.ToModItem));
+            var subscribed = SteamWorkshopContent.FindItems(instance.AppId).Where(item => !known.Contains(item.Folder)).ToList();
+            var summaries = await WorkshopSummariesAsync(subscribed.Select(i => i.ItemId).ToList()).ConfigureAwait(true);
+            var fallbackName = T("String_WorkshopItemFallback", "Workshop item {0}");
+            unmanaged.AddRange(subscribed.Select(item =>
+                SteamWorkshopContent.ToModItem(item, summaries.GetValueOrDefault(item.ItemId), fallbackName)));
 
             if (Instance == null || Instance.Id != instance.Id) return;
 
@@ -3069,7 +3089,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
 
                 default:
                     ShowStatus(string.Format(T("String_ModInstallFailed", "❌ Could not install {0}: {1}"),
-                        package.Name, result.Error), isError: true);
+                        package.Name, result.ErrorText?.Format(T) ?? result.Error), isError: true);
                     break;
             }
 
@@ -3561,7 +3581,8 @@ public sealed partial class ModsTabViewModel : ObservableObject
 
     private static string? ResolveLegacyModIcon(ModItem mod)
     {
-        if (!string.IsNullOrWhiteSpace(mod.IconPath) && File.Exists(mod.IconPath))
+        if (!string.IsNullOrWhiteSpace(mod.IconPath) &&
+            (File.Exists(mod.IconPath) || mod.IconPath.StartsWith("http", StringComparison.OrdinalIgnoreCase)))
         {
             return mod.IconPath;
         }

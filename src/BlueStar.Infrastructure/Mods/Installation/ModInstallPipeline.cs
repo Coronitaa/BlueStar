@@ -73,7 +73,8 @@ public sealed class ModInstallPipeline : IModInstallPipeline
                 return new ModInstallResult { Status = ModInstallStatus.NeedsConfirmation, Plan = plan };
             }
 
-            if (WriteBlocker(instance, plan) is { } blocked) return Failed(plan, blocked);
+            if (WriteBlocker(instance, plan) is { } blocked)
+                return new ModInstallResult { Status = ModInstallStatus.Failed, Plan = plan, Error = blocked.ToString(), ErrorText = blocked };
 
             var ledger = await _ledgerStore.LoadAsync(instance.Id, ct).ConfigureAwait(false);
             var modId = package.Source.LedgerId;
@@ -386,7 +387,7 @@ public sealed class ModInstallPipeline : IModInstallPipeline
     /// Explains up front when a destination cannot be written (WindowsApps, Xbox "Content" without advanced management, read-only
     /// folders) instead of failing half way through the copy. Probes the nearest existing folder of each destination.
     /// </summary>
-    private static string? WriteBlocker(GameInstance instance, ModInstallPlan plan)
+    private static LocalizedText? WriteBlocker(GameInstance instance, ModInstallPlan plan)
     {
         var folders = plan.Operations
             .Select(op => Path.GetDirectoryName(Path.GetFullPath(Path.Combine(instance.InstallPath, op.RelativeDestination))))

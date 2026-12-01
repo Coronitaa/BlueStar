@@ -236,6 +236,7 @@ public sealed class GameRootAndWorkshopTests : IDisposable
 
         result.Status.Should().Be(ModInstallStatus.Failed);
         result.Error.Should().Contain("WindowsApps").And.Contain("advanced management features").And.Contain("XboxGames");
+        result.ErrorText!.Key.Should().Be("String_ModAccessWindowsApps");
         Directory.EnumerateFiles(Path.Combine(install, "Pal", "Content", "Paks"), "*", SearchOption.AllDirectories).Should().BeEmpty();
     }
 
@@ -266,6 +267,36 @@ public sealed class GameRootAndWorkshopTests : IDisposable
     public void IsWindowsAppsPath_MatchesWholeSegmentsOnly(string path, bool expected)
     {
         GameInstallAccess.IsWindowsAppsPath(path).Should().Be(expected);
+    }
+
+    [Fact]
+    public void LocalizedText_FormatsNestedTexts_ThroughTheStringTable()
+    {
+        var text = GameInstallAccess.Diagnose(P("WindowsApps/Game"))!;
+
+        var spanish = text.Format((key, english) => key switch
+        {
+            "String_ModAccessWindowsApps" => "WA {0} | {1}",
+            "String_ModAccessXboxAdvice" => "consejo",
+            _ => english
+        });
+
+        spanish.Should().EndWith("| consejo").And.Contain("WindowsApps");
+        text.ToString().Should().Contain("Allow advanced management features");
+    }
+
+    [Fact]
+    public void ToModItem_UsesTitleAndPreview_OrTheLocalizedFallbackName()
+    {
+        var item = new SteamWorkshopItem(123, "x");
+
+        var titled = SteamWorkshopContent.ToModItem(item, new WorkshopItemSummary("Cool Map", "https://img/1.jpg"));
+        var plain = SteamWorkshopContent.ToModItem(item, null, "Elemento {0}");
+
+        titled.Name.Should().Be("Cool Map");
+        titled.IconPath.Should().Be("https://img/1.jpg");
+        plain.Name.Should().Be("Elemento 123");
+        plain.IconPath.Should().BeNull();
     }
 
     [Fact]

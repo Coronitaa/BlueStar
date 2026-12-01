@@ -1,4 +1,6 @@
-﻿namespace BlueStar.Infrastructure.Mods;
+﻿using BlueStar.Core.Models;
+
+namespace BlueStar.Infrastructure.Mods;
 
 /// <summary>
 /// Tells the user why a game folder cannot take mods. Microsoft Store / Xbox (GDK) installs live in
@@ -7,27 +9,30 @@
 /// </summary>
 public static class GameInstallAccess
 {
-    public const string XboxAdvice =
+    public static readonly LocalizedText XboxAdvice = new("String_ModAccessXboxAdvice",
         "In the Xbox app open Settings > General and turn on \"Allow advanced management features\", " +
         "then install (or move) the game to a normal drive folder such as XboxGames\\<Game>\\Content. " +
-        "Games from Steam or Epic have no such limit.";
+        "Games from Steam or Epic have no such limit.");
 
     /// <summary>User-facing reason when mods cannot be written to <paramref name="gameFolder"/>, or null when they can.</summary>
-    public static string? Diagnose(string? gameFolder)
+    public static LocalizedText? Diagnose(string? gameFolder)
     {
         if (string.IsNullOrWhiteSpace(gameFolder)) return null;
 
         var full = Path.GetFullPath(gameFolder);
         if (IsWindowsAppsPath(full))
         {
-            return $"This game is installed in WindowsApps ({full}), which Windows protects: files there are read-only and encrypted, so mods cannot be installed. {XboxAdvice}";
+            return new LocalizedText("String_ModAccessWindowsApps",
+                "This game is installed in WindowsApps ({0}), which Windows protects: files there are read-only and encrypted, so mods cannot be installed. {1}",
+                full, XboxAdvice);
         }
 
         var probeDir = NearestExistingDirectory(full);
         if (probeDir == null || CanWrite(probeDir)) return null;
 
-        var xbox = IsXboxGamesPath(full) ? $" This looks like an Xbox install. {XboxAdvice}" : " Check that the folder is not read-only and that BlueStar may write to it.";
-        return $"BlueStar cannot write to '{probeDir}'.{xbox}";
+        return IsXboxGamesPath(full)
+            ? new LocalizedText("String_ModAccessUnwritableXbox", "BlueStar cannot write to '{0}'. This looks like an Xbox install. {1}", probeDir, XboxAdvice)
+            : new LocalizedText("String_ModAccessUnwritable", "BlueStar cannot write to '{0}'. Check that the folder is not read-only and that BlueStar may write to it.", probeDir);
     }
 
     public static bool IsWindowsAppsPath(string path) => ContainsSegment(path, "WindowsApps");

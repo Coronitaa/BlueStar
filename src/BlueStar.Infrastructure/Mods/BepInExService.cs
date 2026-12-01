@@ -242,11 +242,11 @@ public sealed class BepInExService : IBepInExService
     public async Task<bool> InstallAsync(string gameInstallPath, BepInExRelease release, IProgress<double>? progress = null, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(gameInstallPath) || !Directory.Exists(gameInstallPath))
-            throw new InvalidOperationException($"The game folder does not exist: '{gameInstallPath}'.");
+            throw new LocalizedModException(new LocalizedText("String_BepInExFolderMissing", "The game folder does not exist: '{0}'.", gameInstallPath));
 
         var gameRoot = ResolveGameRoot(gameInstallPath);
         if (GameInstallAccess.Diagnose(gameRoot) is { } blocked)
-            throw new InvalidOperationException(blocked);
+            throw new LocalizedModException(blocked);
 
         var tempZip = Path.Combine(Path.GetTempPath(), $"bepinex_{Guid.NewGuid():N}.zip");
         try
@@ -266,7 +266,7 @@ public sealed class BepInExService : IBepInExService
         catch (Exception ex) when (ex is not (OperationCanceledException or InvalidOperationException))
         {
             _logger.LogError(ex, "Failed to install BepInEx {Version} to {Path}", release.Version, gameRoot);
-            throw new InvalidOperationException(DescribeFailure(ex, release, gameRoot), ex);
+            throw new LocalizedModException(DescribeFailure(ex, release, gameRoot), ex);
         }
         finally
         {
@@ -336,14 +336,16 @@ public sealed class BepInExService : IBepInExService
         return !isLoaderFolder && files.All(e => e.FullName.Replace('\\', '/').StartsWith(top, StringComparison.OrdinalIgnoreCase)) ? top : "";
     }
 
-    private static string DescribeFailure(Exception ex, BepInExRelease release, string gameRoot) => ex switch
+    private static LocalizedText DescribeFailure(Exception ex, BepInExRelease release, string gameRoot) => ex switch
     {
-        HttpRequestException http => $"Could not download BepInEx {release.Version} ({http.StatusCode?.ToString() ?? http.Message}). Check your connection and try again.",
-        UnauthorizedAccessException => $"BlueStar has no permission to write to '{gameRoot}'. Check that the folder is not read-only. For Xbox / Microsoft Store installs: " + GameInstallAccess.XboxAdvice,
-        IOException => $"A BepInEx file in '{gameRoot}' is in use. Close the game and try again. ({ex.Message})",
-        _ => $"BepInEx {release.Version} could not be installed: {ex.Message}"
+        HttpRequestException http => new("String_BepInExDownloadFailed",
+            "Could not download BepInEx {0} ({1}). Check your connection and try again.", release.Version, http.StatusCode?.ToString() ?? http.Message),
+        UnauthorizedAccessException => new("String_BepInExNoWritePermission",
+            "BlueStar has no permission to write to '{0}'. Check that the folder is not read-only. For Xbox / Microsoft Store installs: {1}", gameRoot, GameInstallAccess.XboxAdvice),
+        IOException => new("String_BepInExFileInUse",
+            "A BepInEx file in '{0}' is in use. Close the game and try again. ({1})", gameRoot, ex.Message),
+        _ => new("String_BepInExInstallFailedReason", "BepInEx {0} could not be installed: {1}", release.Version, ex.Message)
     };
-
     /// <inheritdoc />
     public Task<bool> UninstallAsync(string gameInstallPath, bool keepPluginsFolder = true, CancellationToken ct = default)
     {

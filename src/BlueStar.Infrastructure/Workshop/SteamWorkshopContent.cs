@@ -1,4 +1,4 @@
-using BlueStar.Core.Interfaces;
+﻿using BlueStar.Core.Interfaces;
 using BlueStar.Core.Models;
 using BlueStar.Infrastructure.Mods;
 using BlueStar.Infrastructure.Steam;
@@ -60,11 +60,15 @@ public static class SteamWorkshopContent
         return folder != null && Directory.Exists(folder) ? folder : null;
     }
 
-    /// <summary>List row for a subscribed item; the title lives in Steam's web API, so the id identifies it.</summary>
-    public static ModItem ToModItem(SteamWorkshopItem item) => new()
+    /// <summary>
+    /// List row for a subscribed item. The title and preview come from Steam's web API (<see cref="IWorkshopService.GetItemSummariesAsync"/>);
+    /// without them the row is named from <paramref name="fallbackNameFormat"/> ("Workshop item {0}", localized by the caller).
+    /// </summary>
+    public static ModItem ToModItem(SteamWorkshopItem item, WorkshopItemSummary? summary = null, string fallbackNameFormat = "Workshop item {0}") => new()
     {
         Id = $"steam-workshop:{item.ItemId}",
-        Name = $"Workshop item {item.ItemId}",
+        Name = summary?.Title ?? string.Format(fallbackNameFormat, item.ItemId),
+        IconPath = summary?.PreviewUrl,
         Category = "Steam Workshop",
         FilePath = item.Folder,
         SizeBytes = SafeSize(item.Folder)

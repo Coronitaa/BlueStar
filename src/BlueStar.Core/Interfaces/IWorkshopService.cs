@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -19,6 +19,9 @@ public record WorkshopItemInfo(
     string? FileUrl = null,
     string? FileName = null
 );
+
+/// <summary>Title and preview image of a Workshop item, as shown in lists.</summary>
+public record WorkshopItemSummary(string Title, string? PreviewUrl);
 
 /// <summary>
 /// Outcome of downloading a Workshop item's content.
@@ -46,6 +49,12 @@ public interface IWorkshopService
     /// Fetches details and metadata for a Steam Workshop item.
     /// </summary>
     Task<WorkshopItemInfo?> GetItemDetailsAsync(ulong publishedFileId, CancellationToken ct = default);
+
+    /// <summary>
+    /// Titles and previews for many items in as few requests as possible (batched, cached). Items that cannot be
+    /// resolved are simply missing from the result; this never throws for network problems.
+    /// </summary>
+    Task<IReadOnlyDictionary<ulong, WorkshopItemSummary>> GetItemSummariesAsync(IReadOnlyCollection<ulong> publishedFileIds, CancellationToken ct = default);
 
     /// <summary>
     /// Downloads and installs a Steam Workshop item into the specified target mod directory.

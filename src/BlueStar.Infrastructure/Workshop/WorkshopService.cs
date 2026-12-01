@@ -1,7 +1,8 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
@@ -182,6 +183,44 @@ public sealed class WorkshopService : IWorkshopService
             return genId;
 
         return null;
+    }
+
+    private const int SummaryBatchSize = 100; // GetPublishedFileDetails accepts up to 100 ids per call
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, WorkshopItemSummary> SummaryCache = new();
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyDictionary<ulong, WorkshopItemSummary>> GetItemSummariesAsync(IReadOnlyCollection<ulong> publishedFileIds, CancellationToken ct = default)
+    {
+        var missing = publishedFileIds.Where(id => id != 0 && !SummaryCache.ContainsKey(id)).Distinct().ToList();
+        foreach (var batch in missing.Chunk(SummaryBatchSize))
+        {
+            try
+            {
+                var form = new FormUrlEncodedContent(batch
+                    .Select((id, i) => new KeyValuePair<string, string>($"publishedfileids[{i}]", id.ToString()))
+                    .Prepend(new KeyValuePair<string, string>("itemcount", batch.Length.ToString())));
+                using var resp = await _http.PostAsync("https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/", form, ct).ConfigureAwait(false);
+                resp.EnsureSuccessStatusCode();
+                using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false), cancellationToken: ct).ConfigureAwait(false);
+
+                if (!doc.RootElement.TryGetProperty("response", out var response) ||
+                    !response.TryGetProperty("publishedfiledetails", out var details)) continue;
+
+                foreach (var item in details.EnumerateArray())
+                {
+                    var title = item.TryGetProperty("title", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
+                    if (string.IsNullOrWhiteSpace(title) || !ulong.TryParse(item.TryGetProperty("publishedfileid", out var idProp) ? idProp.GetString() : null, out var id)) continue;
+                    var preview = item.TryGetProperty("preview_url", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+                    SummaryCache[id] = new WorkshopItemSummary(title, string.IsNullOrWhiteSpace(preview) ? null : preview);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Could not read Workshop item titles; the list falls back to item ids");
+            }
+        }
+
+        return publishedFileIds.Where(SummaryCache.ContainsKey).Distinct().ToDictionary(id => id, id => SummaryCache[id]);
     }
 
     /// <inheritdoc />

@@ -1,4 +1,4 @@
-<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+﻿<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                     xmlns:sys="clr-namespace:System;assembly=mscorlib">
 
@@ -626,6 +626,16 @@
     <sys:String x:Key="String_EngineInstalling">⏳ Instalando BepInEx {0}...</sys:String>
     <sys:String x:Key="String_EngineInstalledSuccess">✅ ¡BepInEx {0} instalado correctamente!</sys:String>
     <sys:String x:Key="String_EngineInstallFailed">❌ No se pudo instalar BepInEx.</sys:String>
+    <sys:String x:Key="String_ModAccessXboxAdvice">En la app de Xbox abre Configuración &gt; General y activa "Permitir funciones de administración avanzadas"; luego instala (o mueve) el juego a una carpeta normal de una unidad, como XboxGames\&lt;Juego&gt;\Content. Los juegos de Steam o Epic no tienen este límite.</sys:String>
+    <sys:String x:Key="String_ModAccessWindowsApps">Este juego está instalado en WindowsApps ({0}), una carpeta que Windows protege: sus archivos son de solo lectura y están cifrados, así que no se pueden instalar mods. {1}</sys:String>
+    <sys:String x:Key="String_ModAccessUnwritableXbox">BlueStar no puede escribir en '{0}'. Parece una instalación de Xbox. {1}</sys:String>
+    <sys:String x:Key="String_ModAccessUnwritable">BlueStar no puede escribir en '{0}'. Comprueba que la carpeta no sea de solo lectura y que BlueStar tenga permiso para escribir en ella.</sys:String>
+    <sys:String x:Key="String_BepInExFolderMissing">La carpeta del juego no existe: '{0}'.</sys:String>
+    <sys:String x:Key="String_BepInExDownloadFailed">No se pudo descargar BepInEx {0} ({1}). Revisa tu conexión e inténtalo de nuevo.</sys:String>
+    <sys:String x:Key="String_BepInExNoWritePermission">BlueStar no tiene permiso para escribir en '{0}'. Comprueba que la carpeta no sea de solo lectura. En instalaciones de Xbox / Microsoft Store: {1}</sys:String>
+    <sys:String x:Key="String_BepInExFileInUse">Un archivo de BepInEx en '{0}' está en uso. Cierra el juego e inténtalo de nuevo. ({1})</sys:String>
+    <sys:String x:Key="String_BepInExInstallFailedReason">No se pudo instalar BepInEx {0}: {1}</sys:String>
+    <sys:String x:Key="String_WorkshopItemFallback">Elemento del Workshop {0}</sys:String>
     <sys:String x:Key="String_EngineUninstalling">⏳ Desinstalando BepInEx...</sys:String>
     <sys:String x:Key="String_EngineUninstallSuccess">✅ BepInEx desinstalado (se preservó la carpeta plugins).</sys:String>
     <sys:String x:Key="String_EngineUninstallFailed">❌ No se pudo desinstalar BepInEx.</sys:String>
