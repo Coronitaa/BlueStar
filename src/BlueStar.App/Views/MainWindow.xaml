@@ -538,7 +538,7 @@
                                                     <!-- Centered Image (strictly clipped to rounded border) -->
                                                     <Border CornerRadius="8">
                                                         <Border.Background>
-                                                            <ImageBrush ImageSource="{Binding NavLogoUrl, Converter={StaticResource CachedImageConverter}}" Stretch="UniformToFill"/>
+                                                            <ImageBrush ctrl:AsyncImage.Url="{Binding NavLogoUrl}" Stretch="UniformToFill"/>
                                                         </Border.Background>
                                                     </Border>
                                                 </Grid>

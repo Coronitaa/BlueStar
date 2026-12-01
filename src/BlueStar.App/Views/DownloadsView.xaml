@@ -89,7 +89,7 @@
                                             Command="{Binding DataContext.OpenInstanceCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
                                             CommandParameter="{Binding Instance}" ToolTip="{DynamicResource String_ViewGameDetails}">
                                         <Border CornerRadius="6" Height="36" ClipToBounds="True" Background="{StaticResource SurfaceInputBrush}">
-                                            <Image Source="{Binding Instance.HeaderImageUrl, Converter={StaticResource CachedImageConverter}}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                            <Image controls:AsyncImage.Url="{Binding Instance.HeaderImageUrl}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
                                         </Border>
                                     </Button>
 

@@ -47,6 +47,26 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
             typeof(VirtualizingWrapPanel),
             new FrameworkPropertyMetadata(true, OnIsGridViewChanged));
 
+    /// <summary>
+    /// When above 0 the panel lays out that many equal columns that fill the available width (what a UniformGrid does),
+    /// each row as tall as its tallest card, instead of fixed-size cells. Still virtualized.
+    /// </summary>
+    public static readonly DependencyProperty ColumnsProperty =
+        DependencyProperty.Register(
+            nameof(Columns),
+            typeof(int),
+            typeof(VirtualizingWrapPanel),
+            new FrameworkPropertyMetadata(0, FrameworkPropertyMetadataOptions.AffectsMeasure, (d, _) => ((VirtualizingWrapPanel)d)._rowHeight = 0));
+
+    public int Columns
+    {
+        get => (int)GetValue(ColumnsProperty);
+        set => SetValue(ColumnsProperty, value);
+    }
+
+    private double _rowHeight; // stretch mode: tallest realized card so far
+    private double _rowWidth;  // cell width _rowHeight was measured at
+
     public double ItemWidth
     {
         get => (double)GetValue(ItemWidthProperty);
@@ -215,6 +235,12 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
 
     private void OnObservedDataContextPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (e.PropertyName is "ColumnCount" or "EffectiveColumnCount")
+        {
+            _rowHeight = 0;
+            InvalidateMeasure();
+        }
+
         if (e.PropertyName == "IsGridView" && sender != null)
         {
             var prop = sender.GetType().GetProperty("IsGridView");
@@ -358,9 +384,15 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
 
             if (availableWidth <= 0) availableWidth = 1200;
 
-            int columns = ItemWidth > 0 ? Math.Max(1, (int)(availableWidth / ItemWidth)) : 1;
-            double itemWidth = columns == 1 && ItemWidth <= 0 ? availableWidth : (ItemWidth > 0 ? ItemWidth : 300);
-            double itemHeight = ItemHeight > 0 ? ItemHeight : 350;
+            bool stretch = Columns > 0;
+            int columns = stretch ? Columns : (ItemWidth > 0 ? Math.Max(1, (int)(availableWidth / ItemWidth)) : 1);
+            double itemWidth = stretch ? availableWidth / columns : (columns == 1 && ItemWidth <= 0 ? availableWidth : (ItemWidth > 0 ? ItemWidth : 300));
+            if (stretch && Math.Abs(itemWidth - _rowWidth) > 1.0)
+            {
+                _rowWidth = itemWidth;
+                _rowHeight = 0; // text may wrap differently at the new width
+            }
+            double itemHeight = stretch && _rowHeight > 0 ? _rowHeight : (ItemHeight > 0 ? ItemHeight : 350);
 
             int rows = (int)Math.Ceiling((double)itemCount / columns);
 
@@ -391,97 +423,20 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
 
             if (viewHeight <= 0) viewHeight = 800;
 
-            int firstRow = Math.Max(0, (int)(relativeScrollY / itemHeight) - BufferRows);
-            int lastRow = Math.Min(rows - 1, (int)((relativeScrollY + viewHeight) / itemHeight) + BufferRows);
+            var (firstItemIndex, lastItemIndex) = VisibleItems(relativeScrollY, viewHeight, itemHeight, columns, rows, itemCount);
 
-            int firstItemIndex = firstRow * columns;
-            int lastItemIndex = Math.Min(itemCount - 1, (lastRow + 1) * columns - 1);
+            RealizeRange(firstItemIndex, lastItemIndex, itemWidth, itemHeight, stretch);
 
-            var generator = ItemContainerGenerator;
-            var realGen = generator as ItemContainerGenerator;
-            var recyclingGen = generator as IRecyclingItemContainerGenerator;
-
-            if (generator != null && firstItemIndex <= lastItemIndex)
+            // Stretch mode: the row height is whatever the tallest realized card wants (what UniformGrid did),
+            // so once it is known, lay the window out again with the real height.
+            if (stretch && MaxRealizedHeight() is var tallest && tallest > _rowHeight + 0.5)
             {
-                var startPos = generator.GeneratorPositionFromIndex(firstItemIndex);
-                int childIndex = (startPos.Offset == 0) ? startPos.Index : startPos.Index + 1;
-                if (childIndex < 0) childIndex = 0;
-
-                using (generator.StartAt(startPos, GeneratorDirection.Forward, true))
-                {
-                    for (int i = firstItemIndex; i <= lastItemIndex; i++)
-                    {
-                        var child = generator.GenerateNext(out bool isNewlyRealized) as UIElement;
-                        if (child == null) continue;
-
-                        if (isNewlyRealized)
-                        {
-                            if (childIndex >= InternalChildren.Count)
-                            {
-                                AddInternalChild(child);
-                            }
-                            else
-                            {
-                                InsertInternalChild(childIndex, child);
-                            }
-                            generator.PrepareItemContainer(child);
-                        }
-                        else
-                        {
-                            // Container is already realized and in InternalChildren
-                            if (childIndex >= InternalChildren.Count || !ReferenceEquals(InternalChildren[childIndex], child))
-                            {
-                                int existingIndex = InternalChildren.IndexOf(child);
-                                if (existingIndex >= 0)
-                                {
-                                    RemoveInternalChildRange(existingIndex, 1);
-                                }
-                                if (childIndex >= InternalChildren.Count)
-                                {
-                                    AddInternalChild(child);
-                                }
-                                else
-                                {
-                                    InsertInternalChild(childIndex, child);
-                                }
-                            }
-                        }
-
-                        // Measure child only if newly realized or measure invalid or size changed
-                        if (isNewlyRealized || !child.IsMeasureValid || Math.Abs(child.DesiredSize.Width - itemWidth) > 1.0)
-                        {
-                            child.Measure(new Size(itemWidth, itemHeight));
-                        }
-
-                        childIndex++;
-                    }
-                }
-
-                // Clean up containers that have scrolled out of view (above or below)
-                for (int i = InternalChildren.Count - 1; i >= 0; i--)
-                {
-                    var child = InternalChildren[i];
-                    int itemIndex = realGen != null ? realGen.IndexFromContainer(child) : -1;
-                    if (itemIndex < 0 || itemIndex < firstItemIndex || itemIndex > lastItemIndex)
-                    {
-                        if (itemIndex >= 0)
-                        {
-                            var genPos = generator.GeneratorPositionFromIndex(itemIndex);
-                            if (genPos.Index >= 0)
-                            {
-                                if (recyclingGen != null)
-                                {
-                                    recyclingGen.Recycle(genPos, 1);
-                                }
-                                else
-                                {
-                                    generator.Remove(genPos, 1);
-                                }
-                            }
-                        }
-                        RemoveInternalChildRange(i, 1);
-                    }
-                }
+                _rowHeight = tallest;
+                itemHeight = tallest;
+                extentHeight = rows * itemHeight;
+                (firstItemIndex, lastItemIndex) = VisibleItems(relativeScrollY, viewHeight, itemHeight, columns, rows, itemCount);
+                RealizeRange(firstItemIndex, lastItemIndex, itemWidth, itemHeight, stretch);
+                UpdateScrollDimensions(extentWidth, extentHeight, availableWidth, double.IsInfinity(availableSize.Height) ? extentHeight : availableSize.Height);
             }
 
             double resultWidth = double.IsInfinity(availableSize.Width) ? extentWidth : availableSize.Width;
@@ -496,13 +451,122 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
         }
     }
 
+    private (int First, int Last) VisibleItems(double scrollY, double viewHeight, double itemHeight, int columns, int rows, int itemCount)
+    {
+        int firstRow = Math.Max(0, (int)(scrollY / itemHeight) - BufferRows);
+        int lastRow = Math.Min(rows - 1, (int)((scrollY + viewHeight) / itemHeight) + BufferRows);
+        return (firstRow * columns, Math.Min(itemCount - 1, (lastRow + 1) * columns - 1));
+    }
+
+    private double MaxRealizedHeight()
+    {
+        double tallest = 0;
+        foreach (UIElement child in InternalChildren)
+        {
+            if (child != null) tallest = Math.Max(tallest, child.DesiredSize.Height);
+        }
+        return tallest;
+    }
+
+    /// <summary>Realizes the containers of items first..last (measuring them) and drops those outside that window.</summary>
+    private void RealizeRange(int firstItemIndex, int lastItemIndex, double itemWidth, double itemHeight, bool stretch)
+    {
+        var generator = ItemContainerGenerator;
+        var realGen = generator as ItemContainerGenerator;
+        var recyclingGen = generator as IRecyclingItemContainerGenerator;
+
+        if (generator != null && firstItemIndex <= lastItemIndex)
+        {
+            var startPos = generator.GeneratorPositionFromIndex(firstItemIndex);
+            int childIndex = (startPos.Offset == 0) ? startPos.Index : startPos.Index + 1;
+            if (childIndex < 0) childIndex = 0;
+
+            using (generator.StartAt(startPos, GeneratorDirection.Forward, true))
+            {
+                for (int i = firstItemIndex; i <= lastItemIndex; i++)
+                {
+                    var child = generator.GenerateNext(out bool isNewlyRealized) as UIElement;
+                    if (child == null) continue;
+
+                    if (isNewlyRealized)
+                    {
+                        if (childIndex >= InternalChildren.Count)
+                        {
+                            AddInternalChild(child);
+                        }
+                        else
+                        {
+                            InsertInternalChild(childIndex, child);
+                        }
+                        generator.PrepareItemContainer(child);
+                    }
+                    else
+                    {
+                        // Container is already realized and in InternalChildren
+                        if (childIndex >= InternalChildren.Count || !ReferenceEquals(InternalChildren[childIndex], child))
+                        {
+                            int existingIndex = InternalChildren.IndexOf(child);
+                            if (existingIndex >= 0)
+                            {
+                                RemoveInternalChildRange(existingIndex, 1);
+                            }
+                            if (childIndex >= InternalChildren.Count)
+                            {
+                                AddInternalChild(child);
+                            }
+                            else
+                            {
+                                InsertInternalChild(childIndex, child);
+                            }
+                        }
+                    }
+
+                    // Measure child only if newly realized or measure invalid or size changed
+                    if (stretch || isNewlyRealized || !child.IsMeasureValid || Math.Abs(child.DesiredSize.Width - itemWidth) > 1.0)
+                    {
+                        child.Measure(new Size(itemWidth, stretch ? double.PositiveInfinity : itemHeight));
+                    }
+
+                    childIndex++;
+                }
+            }
+
+            // Clean up containers that have scrolled out of view (above or below)
+            for (int i = InternalChildren.Count - 1; i >= 0; i--)
+            {
+                var child = InternalChildren[i];
+                int itemIndex = realGen != null ? realGen.IndexFromContainer(child) : -1;
+                if (itemIndex < 0 || itemIndex < firstItemIndex || itemIndex > lastItemIndex)
+                {
+                    if (itemIndex >= 0)
+                    {
+                        var genPos = generator.GeneratorPositionFromIndex(itemIndex);
+                        if (genPos.Index >= 0)
+                        {
+                            if (recyclingGen != null)
+                            {
+                                recyclingGen.Recycle(genPos, 1);
+                            }
+                            else
+                            {
+                                generator.Remove(genPos, 1);
+                            }
+                        }
+                    }
+                    RemoveInternalChildRange(i, 1);
+                }
+            }
+        }
+    }
+
     protected override Size ArrangeOverride(Size finalSize)
     {
         try
         {
-            int columns = ItemWidth > 0 ? Math.Max(1, (int)(finalSize.Width / ItemWidth)) : 1;
-            double itemWidth = columns == 1 && ItemWidth <= 0 ? finalSize.Width : (ItemWidth > 0 ? ItemWidth : 300);
-            double itemHeight = ItemHeight > 0 ? ItemHeight : 350;
+            bool stretch = Columns > 0;
+            int columns = stretch ? Columns : (ItemWidth > 0 ? Math.Max(1, (int)(finalSize.Width / ItemWidth)) : 1);
+            double itemWidth = stretch ? finalSize.Width / columns : (columns == 1 && ItemWidth <= 0 ? finalSize.Width : (ItemWidth > 0 ? ItemWidth : 300));
+            double itemHeight = stretch && _rowHeight > 0 ? _rowHeight : (ItemHeight > 0 ? ItemHeight : 350);
 
             var realGen = ItemContainerGenerator as ItemContainerGenerator;
 

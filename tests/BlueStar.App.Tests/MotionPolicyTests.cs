@@ -1,3 +1,5 @@
+using System.Windows;
+using System.Windows.Markup;
 using BlueStar.App.Helpers;
 using Xunit;
 
@@ -19,5 +21,25 @@ public class MotionPolicyTests
     public void EaseOut_IsAlwaysAvailable()
     {
         Assert.NotNull(MotionPolicy.EaseOut);
+    }
+
+    [Fact]
+    public void MotionDuration_InAResourceDictionary_ResolvesToADurationThatFollowsThePolicy()
+    {
+        StaTestHelper.Run(() =>
+        {
+            const string xaml = """
+                <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                                    xmlns:motion="clr-namespace:BlueStar.App.Helpers;assembly=BlueStar">
+                    <motion:MotionDuration x:Key="Token" Ms="150"/>
+                </ResourceDictionary>
+                """;
+
+            var dictionary = (ResourceDictionary)XamlReader.Parse(xaml);
+
+            var duration = Assert.IsType<Duration>(dictionary["Token"]);
+            Assert.Equal(TimeSpan.FromMilliseconds(MotionPolicy.IsEnabled ? 150 : 0), duration.TimeSpan);
+        });
     }
 }

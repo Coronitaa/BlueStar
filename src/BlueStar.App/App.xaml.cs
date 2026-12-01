@@ -200,6 +200,10 @@ public partial class App : Application
 
         // Before the first view: styles and views pick the theme brushes up when they are created.
         Services.GetRequiredService<BlueStar.App.Services.AppearanceService>().Apply(Resources);
+        // Code-driven motion follows the animations setting live.
+        var appearance = Services.GetRequiredService<BlueStar.App.Services.AppearanceService>();
+        BlueStar.App.Helpers.MotionPolicy.SetAppSetting(appearance.AnimationsEnabled);
+        appearance.AnimationsChanged += (_, _) => BlueStar.App.Helpers.MotionPolicy.SetAppSetting(appearance.AnimationsEnabled);
         // Pages read the live variants from PageLayoutState; the service keeps it current.
         Services.GetRequiredService<BlueStar.App.Services.PageLayoutService>();
 

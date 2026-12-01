@@ -637,7 +637,7 @@
                                     
                                     <Border Grid.Column="0" CornerRadius="8,0,0,8" ClipToBounds="True">
                                         <Border.Background>
-                                            <ImageBrush ImageSource="{Binding HeaderImageUrl, Converter={StaticResource CachedImageConverter}}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                            <ImageBrush controls:AsyncImage.Url="{Binding HeaderImageUrl}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
                                         </Border.Background>
                                     </Border>
 
@@ -903,7 +903,7 @@
                                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                             <Border CornerRadius="11,11,0,0">
                                                 <Border.Background>
-                                                    <ImageBrush ImageSource="{Binding HeaderImageUrl, Converter={StaticResource CachedImageConverter}}"
+                                                    <ImageBrush controls:AsyncImage.Url="{Binding HeaderImageUrl}"
                                                                 Stretch="UniformToFill"
                                                                 RenderOptions.BitmapScalingMode="HighQuality"/>
                                                 </Border.Background>
@@ -1122,7 +1122,7 @@
                                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                             <Border CornerRadius="{StaticResource RadiusMd}">
                                                 <Border.Background>
-                                                    <ImageBrush ImageSource="{Binding CapsuleImageUrl, Converter={StaticResource CachedImageConverter}}"
+                                                    <ImageBrush controls:AsyncImage.Url="{Binding CapsuleImageUrl}"
                                                                 Stretch="UniformToFill"
                                                                 RenderOptions.BitmapScalingMode="HighQuality"/>
                                                 </Border.Background>
@@ -1295,28 +1295,12 @@
                             </Viewbox>
                         </DataTemplate>
                     </ItemsControl.Resources>
-                    <ItemsControl.Style>
-                        <Style TargetType="ItemsControl">
-                            <Setter Property="ItemsPanel">
-                                <Setter.Value>
-                                    <ItemsPanelTemplate>
-                                        <UniformGrid Columns="{Binding EffectiveColumnCount}" HorizontalAlignment="Stretch" VerticalAlignment="Top"/>
-                                    </ItemsPanelTemplate>
-                                </Setter.Value>
-                            </Setter>
-                            <Style.Triggers>
-                                <DataTrigger Binding="{Binding ColumnCount}" Value="0">
-                                    <Setter Property="ItemsPanel">
-                                        <Setter.Value>
-                                            <ItemsPanelTemplate>
-                                                <VirtualizingStackPanel Orientation="Vertical"/>
-                                            </ItemsPanelTemplate>
-                                        </Setter.Value>
-                                    </Setter>
-                                </DataTrigger>
-                            </Style.Triggers>
-                        </Style>
-                    </ItemsControl.Style>
+                    <!-- Windowed: only the rows in view exist. Columns fill the width like the UniformGrid did; list mode is one column. -->
+                    <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <controls:VirtualizingWrapPanel Columns="{Binding EffectiveColumnCount}"/>
+                        </ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
 
                     <ItemsControl.ItemTemplate>
                         <DataTemplate>
@@ -1737,7 +1721,7 @@
                                                     <Border Grid.Column="0" Width="80" Height="36" CornerRadius="4" Background="#161822" ClipToBounds="True">
                                                         <Grid>
                                                             <TextBlock Text="🎮" FontSize="12" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                                            <Image Source="{Binding HeaderImageUrlFormatted, Converter={StaticResource CachedImageConverter}}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                            <Image controls:AsyncImage.Url="{Binding HeaderImageUrlFormatted}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
                                                         </Grid>
                                                     </Border>
 
@@ -1871,7 +1855,7 @@
                                                             <Path Data="{StaticResource IconMicrosoftStore}" Fill="#00A4EF" Stretch="Uniform" Width="16" Height="16"
                                                                   HorizontalAlignment="Center" VerticalAlignment="Center"
                                                                   Visibility="{Binding IsMicrosoftStore, Converter={StaticResource BoolToVisibilityConverter}}"/>
-                                                            <Image Source="{Binding LogoPath, Converter={StaticResource CachedImageConverter}}"
+                                                            <Image controls:AsyncImage.Url="{Binding LogoPath}"
                                                                    Stretch="UniformToFill"
                                                                    RenderOptions.BitmapScalingMode="HighQuality"
                                                                    Visibility="{Binding HasLogo, Converter={StaticResource BoolToVisibilityConverter}}"/>
@@ -1978,7 +1962,7 @@
                                 <Grid>
                                     <Path Data="{StaticResource IconGamepad}" Fill="{StaticResource MutedTextBrush}"
                                           Stretch="Uniform" Width="36" Height="36" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    <Image Source="{Binding PreviewHeaderImageUrl, Converter={StaticResource CachedImageConverter}}" Stretch="UniformToFill" VerticalAlignment="Center"
+                                    <Image controls:AsyncImage.Url="{Binding PreviewHeaderImageUrl}" Stretch="UniformToFill" VerticalAlignment="Center"
                                            RenderOptions.BitmapScalingMode="HighQuality"/>
                                 </Grid>
                             </Border>
@@ -2239,7 +2223,7 @@
                                             <Border Grid.Column="0" CornerRadius="6" ClipToBounds="True" Height="48" Background="{StaticResource SurfaceInputBrush}">
                                                 <Grid>
                                                     <TextBlock Text="🎮" FontSize="12" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                                    <Image Source="{Binding FolderHeaderImageUrl, Converter={StaticResource CachedImageConverter}}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                    <Image controls:AsyncImage.Url="{Binding FolderHeaderImageUrl}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
                                                 </Grid>
                                             </Border>
 
@@ -2409,7 +2393,7 @@
                                                         <ColumnDefinition Width="Auto"/>
                                                     </Grid.ColumnDefinitions>
                                                     <Border Grid.Column="0" Height="28" CornerRadius="3" ClipToBounds="True" Background="#121218">
-                                                        <Image Source="{Binding FormattedThumbnail, Converter={StaticResource CachedImageConverter}}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                        <Image controls:AsyncImage.Url="{Binding FormattedThumbnail}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
                                                     </Border>
                                                     <StackPanel Grid.Column="2" VerticalAlignment="Center">
                                                         <TextBlock Text="{Binding Name}" Style="{StaticResource BodySmall}" FontWeight="Bold" TextTrimming="CharacterEllipsis"/>
@@ -2491,7 +2475,7 @@
                                                 <Border Grid.Column="0" Width="44" Height="26" CornerRadius="4" Background="#161822" ClipToBounds="True">
                                                     <Grid>
                                                         <TextBlock Text="🎮" FontSize="10" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                                        <Image Source="{Binding Instance.HeaderImageUrl, Converter={StaticResource CachedImageConverter}}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                        <Image controls:AsyncImage.Url="{Binding Instance.HeaderImageUrl}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
                                                     </Grid>
                                                 </Border>
 

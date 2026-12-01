@@ -213,7 +213,7 @@ public sealed class ImageCacheService
             return null;
         }
 
-        // 6. Asynchronous WPF Native Image Downloader for ValueConverters (CachedImageConverter)
+        // 6. Asynchronous WPF Native Image Downloader (callers that need a synchronous ImageSource; XAML uses AsyncImage)
         try
         {
             if (Uri.TryCreate(primaryUrl, UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))

@@ -723,7 +723,7 @@
                                             Background="{StaticResource SurfaceInputBrush}"
                                             BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
                                             MaxHeight="360" Margin="0,0,0,10">
-                                        <Image Source="{Binding LeadScreenshot, Converter={StaticResource CachedImageConverter}}"
+                                        <Image controls:AsyncImage.Url="{Binding LeadScreenshot}"
                                                Stretch="Uniform" StretchDirection="DownOnly"
                                                RenderOptions.BitmapScalingMode="HighQuality"/>
                                     </Border>
@@ -744,7 +744,7 @@
                                                         <Border Width="150" Height="84" CornerRadius="{StaticResource RadiusSm}"
                                                                 ClipToBounds="True" Background="{StaticResource SurfaceInputBrush}"
                                                                 BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1">
-                                                            <Image Source="{Binding Converter={StaticResource CachedImageConverter}}"
+                                                            <Image controls:AsyncImage.Url="{Binding}"
                                                                    Stretch="UniformToFill"
                                                                    RenderOptions.BitmapScalingMode="HighQuality"/>
                                                         </Border>
@@ -1879,7 +1879,7 @@
 
                                                 <!-- DLC Thumbnail (Standard 460:215 aspect ratio: 77x36) -->
                                                 <Border Grid.Column="1" CornerRadius="4" ClipToBounds="True" Width="77" Height="36" Background="{StaticResource SurfaceCardBrush}">
-                                                    <Image Source="{Binding HeaderImageUrl, Converter={StaticResource CachedImageConverter}}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                    <Image controls:AsyncImage.Url="{Binding HeaderImageUrl}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
                                                 </Border>
 
                                                 <StackPanel Grid.Column="3" VerticalAlignment="Center">
@@ -2376,7 +2376,7 @@
                                                                                 BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
                                                                                 Visibility="{Binding IconPath, Converter={StaticResource NullToVisibilityConverter}}">
                                                                             <Border.Background>
-                                                                                <ImageBrush ImageSource="{Binding IconPath, Converter={StaticResource CachedImageConverter}}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                                                <ImageBrush controls:AsyncImage.Url="{Binding IconPath}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
                                                                             </Border.Background>
                                                                         </Border>
                                                                     </Grid>
@@ -2541,7 +2541,7 @@
                                                                         BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
                                                                         Visibility="{Binding IconPath, Converter={StaticResource NullToVisibilityConverter}}">
                                                                     <Border.Background>
-                                                                        <ImageBrush ImageSource="{Binding IconPath, Converter={StaticResource CachedImageConverter}}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                                        <ImageBrush controls:AsyncImage.Url="{Binding IconPath}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
                                                                     </Border.Background>
                                                                 </Border>
                                                             </Grid>
@@ -2992,7 +2992,7 @@
                                                         <Path Data="{Binding IconGeometryKey, Converter={StaticResource ResourceKeyConverter}}"
                                                               Fill="{StaticResource AccentBrush}" Width="16" Height="16" Stretch="Uniform"
                                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                                        <Image Source="{Binding IconUrl, Converter={StaticResource CachedImageConverter}}"
+                                                        <Image controls:AsyncImage.Url="{Binding IconUrl}"
                                                                Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
                                                     </Grid>
                                                 </Border>
@@ -5097,7 +5097,7 @@
                                     ClipToBounds="True"
                                     Visibility="{Binding InstallModalHeaderImage, Converter={StaticResource NullToVisibilityConverter}}">
                                 <Border.Background>
-                                    <ImageBrush ImageSource="{Binding InstallModalHeaderImage, Converter={StaticResource CachedImageConverter}}"
+                                    <ImageBrush controls:AsyncImage.Url="{Binding InstallModalHeaderImage}"
                                                 Stretch="UniformToFill"/>
                                 </Border.Background>
                                 <Border Background="#D8111622" CornerRadius="11,11,0,0"/>
@@ -6329,7 +6329,7 @@
                                             <Border CornerRadius="{StaticResource RadiusMd}"
                                                     Visibility="{Binding ModsTab.NewModpackIconPath, Converter={StaticResource NullToVisibilityConverter}}">
                                                 <Border.Background>
-                                                    <ImageBrush ImageSource="{Binding ModsTab.NewModpackIconPath, Converter={StaticResource CachedImageConverter}}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                    <ImageBrush controls:AsyncImage.Url="{Binding ModsTab.NewModpackIconPath}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
                                                 </Border.Background>
                                             </Border>
                                         </Grid>
@@ -6463,7 +6463,7 @@
                                                                 BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
                                                                 Visibility="{Binding IconUrl, Converter={StaticResource NullToVisibilityConverter}}">
                                                             <Border.Background>
-                                                                <ImageBrush ImageSource="{Binding IconUrl, Converter={StaticResource CachedImageConverter}}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                                <ImageBrush controls:AsyncImage.Url="{Binding IconUrl}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
                                                             </Border.Background>
                                                         </Border>
                                                     </Grid>
@@ -6571,7 +6571,7 @@
                                             <Border CornerRadius="{StaticResource RadiusMd}"
                                                     Visibility="{Binding ModsTab.EditModpackIconPath, Converter={StaticResource NullToVisibilityConverter}}">
                                                 <Border.Background>
-                                                    <ImageBrush ImageSource="{Binding ModsTab.EditModpackIconPath, Converter={StaticResource CachedImageConverter}}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                    <ImageBrush controls:AsyncImage.Url="{Binding ModsTab.EditModpackIconPath}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
                                                 </Border.Background>
                                             </Border>
                                         </Grid>
@@ -6689,7 +6689,7 @@
                                                             BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
                                                             Visibility="{Binding IconUrl, Converter={StaticResource NullToVisibilityConverter}}">
                                                         <Border.Background>
-                                                            <ImageBrush ImageSource="{Binding IconUrl, Converter={StaticResource CachedImageConverter}}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                            <ImageBrush controls:AsyncImage.Url="{Binding IconUrl}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
                                                         </Border.Background>
                                                     </Border>
                                                 </Grid>
