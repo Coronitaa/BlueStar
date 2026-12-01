@@ -1,10 +1,12 @@
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using BlueStar.App.ViewModels;
 using BlueStar.Core.Interfaces;
 using BlueStar.Core.Models;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
 using Xunit;
 
 namespace BlueStar.App.Tests;
@@ -125,5 +127,49 @@ public sealed class ModsTabMembershipTests
     public void CanOpenContentBrowser_False_WhenOnlyWorkshopAndLocked()
     {
         CreateTab(new FakeMembership(BluMembershipState.None)).CanOpenContentBrowser.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task EngineAndModpacks_AreGatedBehindBlu_WhenLocked()
+    {
+        var bep = new Mock<IBepInExService>();
+        var tab = new ModsTabViewModel(null, null, null, NullLogger.Instance, bepInExService: bep.Object, bluMembership: new FakeMembership(BluMembershipState.None));
+        var inst = new GameInstance
+        {
+            Id = Guid.NewGuid(),
+            Name = "UnityGame",
+            InstallPath = "C:\\nonexistent",
+            Engine = new EngineInfo { Id = "unity", Name = "Unity", Type = EngineType.Unity, Capabilities = EngineCapabilities.BepInExSupported }
+        };
+        tab.SetInstance(inst);
+        tab.SelectedEngineRelease = new BepInExRelease("5.4.23.2", "5.4.23.2", "http://example.invalid/bep.zip", "x64", 1000, DateTimeOffset.UtcNow);
+
+        tab.CanInteractWithEngine.Should().BeFalse();
+        tab.RequestUninstallEngine();
+        tab.IsUninstallEngineConfirmOpen.Should().BeFalse();
+
+        await tab.InstallOrUpdateEngineAsync();
+        await tab.UninstallEngineAsync();
+        bep.Verify(b => b.InstallAsync(It.IsAny<string>(), It.IsAny<BepInExRelease>(), It.IsAny<IProgress<double>?>(), It.IsAny<CancellationToken>()), Times.Never);
+        bep.Verify(b => b.UninstallAsync(It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()), Times.Never);
+
+        tab.OpenCreateModpack();
+        tab.IsCreateModpackOpen.Should().BeFalse();
+
+        var pack = new Modpack { Name = "Pack" };
+        tab.RequestDeleteModpack(pack);
+        tab.IsDeleteModpackConfirmOpen.Should().BeFalse();
+        tab.OpenModpackDetails(pack);
+        tab.IsModpackDetailsOpen.Should().BeFalse();
+        await tab.ApplyModpackAsync(pack);
+        tab.SelectedModpack.Should().BeNull();
+    }
+
+    [Fact]
+    public void CanInteractWithEngine_True_WhenUnlockedAndNotLoading()
+    {
+        var tab = CreateTab(new FakeMembership(BluMembershipState.Active));
+        tab.RefreshMembership();
+        tab.CanInteractWithEngine.Should().BeTrue();
     }
 }

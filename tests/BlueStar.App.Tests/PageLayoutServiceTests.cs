@@ -48,7 +48,7 @@ public sealed class PageLayoutServiceTests : IDisposable
         _appearance.ShowLayout("bigpicture");
         s.Effective("home").Should().Be("featured");
         s.Effective("explore").Should().Be("grid");
-        s.Effective("library").Should().Be("large");
+        s.Effective("library").Should().Be("compact");
         s.Effective("instance").Should().Be("immersive");
         _appearance.ShowLayout("compact");
         s.Effective("home").Should().Be("compact");

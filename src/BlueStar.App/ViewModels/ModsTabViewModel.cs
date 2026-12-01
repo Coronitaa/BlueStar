@@ -166,9 +166,12 @@ public sealed partial class ModsTabViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsModManagerLocked))]
     [NotifyPropertyChangedFor(nameof(CanOpenContentBrowser))]
+    [NotifyPropertyChangedFor(nameof(CanInteractWithEngine))]
     private bool _isModManagerUnlocked;
 
     public bool IsModManagerLocked => !IsModManagerUnlocked;
+
+    public bool CanInteractWithEngine => IsModManagerUnlocked && !IsLoadingEngine;
 
     // Providers whose terms forbid or leave unclear a paid gate stay free (ModProviderPolicy).
     private bool IsProviderOpen(bool supported, string provider) =>
@@ -653,7 +656,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     [RelayCommand]
     public void RequestDeleteModpack(Modpack? pack)
     {
-        if (pack == null) return;
+        if (pack == null || !RefreshMembership()) return;
         ModpackPendingDelete = pack;
         IsDeleteModpackConfirmOpen = true;
     }
@@ -731,6 +734,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     [RelayCommand]
     public void ImportModpackIntoCreator()
     {
+        if (!RefreshMembership()) return;
         string? selectedFilePath = null;
         if (PickImportModpackFile != null)
         {
@@ -819,7 +823,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     [RelayCommand]
     public void OpenModpackDetails(Modpack? pack)
     {
-        if (pack == null) return;
+        if (pack == null || !RefreshMembership()) return;
         OnUiThread(() =>
         {
             ActiveModpackForDetails = pack;
@@ -895,6 +899,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     [RelayCommand]
     public async Task SaveEditModpackAsync()
     {
+        if (!RefreshMembership()) return;
         var pack = ActiveModpackForDetails;
         if (pack == null) return;
 
@@ -1097,6 +1102,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     [RelayCommand]
     public async Task SelectDefaultModpackAsync()
     {
+        if (!RefreshMembership()) return;
         if (IsDefaultModpackActive && SelectedModpack == null) return;
 
         var instance = Instance;
@@ -1138,6 +1144,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     [RelayCommand]
     public void OpenCreateModpack()
     {
+        if (!RefreshMembership()) return;
         IsModpackDropdownOpen = false;
         NewModpackName = $"Modpack {Modpacks.Count + 1}";
         NewModpackIconPath = null;
@@ -1164,6 +1171,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     [RelayCommand]
     public async Task ConfirmCreateModpackAsync()
     {
+        if (!RefreshMembership()) return;
         var name = NewModpackName?.Trim();
         if (string.IsNullOrWhiteSpace(name))
         {
@@ -1279,6 +1287,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
 
     public async Task ApplyModpackCoreAsync(Modpack pack)
     {
+        if (!RefreshMembership()) return;
         var instance = Instance;
         if (instance == null) return;
 
@@ -1325,7 +1334,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     [RelayCommand]
     public async Task ApplyModpackAsync(Modpack? pack)
     {
-        if (pack == null) return;
+        if (pack == null || !RefreshMembership()) return;
 
         // Requirement 3: If already selected/active, clicking it again opens details modal
         if (pack.IsActive || (SelectedModpack != null && (SelectedModpack == pack || pack.Name.Equals(SelectedModpack.Name, StringComparison.OrdinalIgnoreCase))))
@@ -1387,7 +1396,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     [RelayCommand]
     public async Task ExportModpackAsync(Modpack? pack)
     {
-        if (pack == null || Instance == null) return;
+        if (!RefreshMembership() || pack == null || Instance == null) return;
 
         string? destinationPath = null;
         if (PickExportModpackFile != null)
@@ -2109,6 +2118,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
         : (IsEngineSupported ? "BepInEx" : "Mods Nativos");
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanInteractWithEngine))]
     [NotifyCanExecuteChangedFor(nameof(InstallOrUpdateEngineCommand))]
     [NotifyCanExecuteChangedFor(nameof(UninstallEngineCommand))]
     private bool _isLoadingEngine;
@@ -2217,6 +2227,8 @@ public sealed partial class ModsTabViewModel : ObservableObject
     [RelayCommand]
     public async Task InstallOrUpdateEngineAsync()
     {
+        if (!RefreshMembership()) return;
+
         var instance = Instance;
         if (instance != null && IsUnrealInstance(instance))
         {
@@ -2262,6 +2274,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     [RelayCommand]
     public void RequestUninstallEngine()
     {
+        if (!RefreshMembership() || IsLoadingEngine) return;
         IsUninstallEngineConfirmOpen = true;
     }
 
@@ -2275,12 +2288,15 @@ public sealed partial class ModsTabViewModel : ObservableObject
     public async Task ConfirmUninstallEngineAsync()
     {
         IsUninstallEngineConfirmOpen = false;
+        if (!RefreshMembership()) return;
         await UninstallEngineAsync().ConfigureAwait(true);
     }
 
     [RelayCommand]
     public async Task UninstallEngineAsync()
     {
+        if (!RefreshMembership()) return;
+
         var instance = Instance;
         if (instance != null && IsUnrealInstance(instance))
         {

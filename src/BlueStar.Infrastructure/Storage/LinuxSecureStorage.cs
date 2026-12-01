@@ -76,16 +76,20 @@ public sealed class LinuxSecureStorage : ISecureStorage
 
         Directory.CreateDirectory(_storagePath);
         var file = FilePath(hash);
-        await using (var stream = new FileStream(file, new FileStreamOptions
+        var streamOptions = new FileStreamOptions
         {
             Mode = FileMode.Create,
             Access = FileAccess.Write,
-            UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite,
-        }))
+        };
+        if (!OperatingSystem.IsWindows())
+            streamOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+
+        await using (var stream = new FileStream(file, streamOptions))
         {
             await stream.WriteAsync(Encoding.UTF8.GetBytes(value), ct).ConfigureAwait(false);
         }
-        File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite); // also when the file already existed
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(file, UnixFileMode.UserRead | UnixFileMode.UserWrite); // also when the file already existed
     }
 
     public async Task<bool> DeleteAsync(string key, CancellationToken ct)

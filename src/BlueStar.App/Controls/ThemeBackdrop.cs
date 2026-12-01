@@ -29,7 +29,7 @@ public sealed class ThemeBackdrop : FrameworkElement
     /// <summary>Every effect id the control draws: the generic ones and the style scenes.</summary>
     public static IEnumerable<string> AllEffectIds => EffectIds.Concat(SceneCatalog.Ids).Distinct();
 
-    public static readonly DependencyProperty EffectProperty = Reg("Effect", typeof(string), "none");
+    public static new readonly DependencyProperty EffectProperty = Reg("Effect", typeof(string), "none");
     public static readonly DependencyProperty PrimaryProperty = Reg("Primary", typeof(Color), Color.FromRgb(0xA7, 0x8B, 0xFA));
     public static readonly DependencyProperty SecondaryProperty = Reg("Secondary", typeof(Color), Color.FromRgb(0x22, 0xD3, 0xEE));
     /// <summary>Base fill colour under the effect.</summary>

@@ -2109,7 +2109,7 @@
                                 Drop="OnModsTabDrop">
 
                     <!-- BLU notice: browsing/installing new mods is part of the membership; managing installed mods stays free -->
-                    <Border Background="{StaticResource AccentBgBrush}" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1"
+                    <Border Background="#24B3126F" BorderBrush="{StaticResource BluBrandBrush}" BorderThickness="1"
                             CornerRadius="{StaticResource RadiusMd}" Padding="14,10" Margin="0,0,0,12"
                             Visibility="{Binding IsModManagerLocked, Converter={StaticResource BoolToVisibilityConverter}}">
                         <Grid>
@@ -2121,8 +2121,24 @@
                                 <TextBlock Text="{DynamicResource String_ModManagerLockedTitle}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource PrimaryTextBrush}"/>
                                 <TextBlock Text="{DynamicResource String_ModManagerLockedDesc}" Style="{StaticResource Caption}" TextWrapping="Wrap" Foreground="{StaticResource SecondaryTextBrush}" Margin="0,2,0,0"/>
                             </StackPanel>
-                            <Button Grid.Column="1" Style="{StaticResource PrimaryButton}" VerticalAlignment="Center" Command="{Binding OpenBluCommand}">
-                                <TextBlock Text="{DynamicResource String_ModManagerLockedBtn}" FontWeight="SemiBold"/>
+                            <Button Grid.Column="1" VerticalAlignment="Center" Command="{Binding OpenBluCommand}">
+                                <Button.Style>
+                                    <Style TargetType="Button" BasedOn="{StaticResource PrimaryButton}">
+                                        <Setter Property="Background" Value="{StaticResource BluBrandBrush}"/>
+                                        <Setter Property="Foreground" Value="#FFFFFF"/>
+                                        <Style.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter Property="Background" Value="#D41986"/>
+                                                <Setter Property="Foreground" Value="#FFFFFF"/>
+                                            </Trigger>
+                                            <Trigger Property="IsPressed" Value="True">
+                                                <Setter Property="Background" Value="#8F0C57"/>
+                                                <Setter Property="Foreground" Value="#FFFFFF"/>
+                                            </Trigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Button.Style>
+                                <TextBlock Text="{DynamicResource String_ModManagerLockedBtn}" FontWeight="SemiBold" Foreground="#FFFFFF"/>
                             </Button>
                         </Grid>
                     </Border>
@@ -2260,7 +2276,7 @@
                                             <ComboBox Width="120" Height="26" Margin="0,0,6,0" Style="{StaticResource DarkComboBox}"
                                                       ItemsSource="{Binding AvailableEngineReleases}"
                                                       SelectedItem="{Binding SelectedEngineRelease}"
-                                                      IsEnabled="{Binding IsLoadingEngine, Converter={StaticResource InverseBoolConverter}}"
+                                                      IsEnabled="{Binding CanInteractWithEngine}"
                                                       Visibility="{Binding IsEngineInstalled, Converter={StaticResource InverseBoolToVisibilityConverter}}"
                                                       VerticalAlignment="Center">
                                                 <ComboBox.ItemTemplate>
@@ -2273,7 +2289,7 @@
                                             <!-- Install Button (uninstalled) -->
                                             <Button Style="{StaticResource PrimaryButton}" Height="26" Padding="10,0" Margin="0,0,4,0"
                                                     Command="{Binding InstallOrUpdateEngineCommand}"
-                                                    IsEnabled="{Binding IsLoadingEngine, Converter={StaticResource InverseBoolConverter}}"
+                                                    IsEnabled="{Binding CanInteractWithEngine}"
                                                     Visibility="{Binding IsEngineInstalled, Converter={StaticResource InverseBoolToVisibilityConverter}}"
                                                     VerticalAlignment="Center">
                                                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
@@ -2287,7 +2303,7 @@
                                             <Button Style="{StaticResource DangerButton}" Width="26" Height="26" Padding="0" Margin="0,0,4,0"
                                                     Command="{Binding RequestUninstallEngineCommand}"
                                                     ToolTip="{DynamicResource String_EngineUninstallBtn}"
-                                                    IsEnabled="{Binding IsLoadingEngine, Converter={StaticResource InverseBoolConverter}}"
+                                                    IsEnabled="{Binding CanInteractWithEngine}"
                                                     Visibility="{Binding IsEngineInstalled, Converter={StaticResource BoolToVisibilityConverter}}"
                                                     VerticalAlignment="Center">
                                                 <Path Data="{StaticResource IconTrash}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
@@ -2298,7 +2314,7 @@
                                             <Button Style="{StaticResource GhostButton}" Width="26" Height="26" Padding="0" Margin="0,0,4,0"
                                                     Command="{Binding OpenUe4ssSettingsCommand}"
                                                     ToolTip="{DynamicResource String_Ue4ssSettingsOpen}"
-                                                    IsEnabled="{Binding IsModManagerUnlocked}"
+                                                    IsEnabled="{Binding CanInteractWithEngine}"
                                                     Visibility="{Binding CanConfigureUe4ss, Converter={StaticResource BoolToVisibilityConverter}}"
                                                     VerticalAlignment="Center">
                                                 <Path Data="{StaticResource IconSettings}" Fill="{StaticResource SecondaryTextBrush}"
@@ -2358,9 +2374,18 @@
                     </Border>
 
                     <!-- ═══ MODPACK PROFILES (BLOCKS / LIST VIEW) ═══ -->
-                    <Border Style="{StaticResource Card}"
-                            Margin="0,0,0,12"
-                            Padding="14,12">
+                    <Border Margin="0,0,0,12"
+                            Padding="14,12"
+                            IsEnabled="{Binding IsModManagerUnlocked}">
+                        <Border.Style>
+                            <Style TargetType="Border" BasedOn="{StaticResource Card}">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding IsModManagerLocked}" Value="True">
+                                        <Setter Property="Opacity" Value="0.55"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </Border.Style>
                         <StackPanel>
                             <!-- Header: Title + Switch View Button + (Conditional) New Modpack Button -->
                             <Grid Margin="0,0,0,12">

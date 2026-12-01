@@ -19,7 +19,7 @@ public static class PageLayoutCatalog
     [
         new(Home, "String_PageSectionHome", [V(Home, "panel"), V(Home, "featured"), V(Home, "compact")]),
         new(Explore, "String_PageSectionExplore", [V(Explore, "grid"), V(Explore, "compact")]),
-        new(Library, "String_PageSectionLibrary", [V(Library, "large"), V(Library, "compact"), V(Library, "list")]),
+        new(Library, "String_PageSectionLibrary", [V(Library, "compact"), V(Library, "large"), V(Library, "list")]),
         new(Instance, "String_PageSectionInstance", [V(Instance, "side"), V(Instance, "top"), V(Instance, "immersive")]),
     ];
 
@@ -31,7 +31,7 @@ public static class PageLayoutCatalog
     public static string DefaultFor(string section, string shellLayout) => (shellLayout, section) switch
     {
         ("bigpicture", Home) => "featured",
-        ("bigpicture", Library) => "large",
+        ("bigpicture", Library) => "compact",
         ("bigpicture", Instance) => "immersive",
         ("compact", Home) => "compact",
         ("compact", Explore) => "compact",

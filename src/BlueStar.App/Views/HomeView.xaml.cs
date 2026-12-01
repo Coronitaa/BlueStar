@@ -4,6 +4,10 @@ using System.ComponentModel;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Media;
+using BlueStar.Core.Models;
 using Microsoft.Web.WebView2.Core;
 
 namespace BlueStar.App.Views;
@@ -312,5 +316,122 @@ public partial class HomeView : UserControl
             var target = RecentInstancesScrollViewer.HorizontalOffset + 330;
             SmoothScrollTo(RecentInstancesScrollViewer, target);
         }
+    }
+
+    private bool _isDraggingRecentPressed;
+    private bool _isDraggingRecent;
+    private Point _recentDragStartPoint;
+    private double _recentDragStartOffset;
+    private GameInstance? _recentPressedInstance;
+
+    private void OnRecentInstancesPreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (RecentInstancesScrollViewer == null || IsInsideButton(e.OriginalSource as DependencyObject))
+            return;
+
+        _scrollTimer?.Stop();
+        _scrollTimer = null;
+
+        _isDraggingRecentPressed = true;
+        _isDraggingRecent = false;
+        _recentDragStartPoint = e.GetPosition(RecentInstancesScrollViewer);
+        _recentDragStartOffset = RecentInstancesScrollViewer.HorizontalOffset;
+        _recentPressedInstance = FindDataContextGameInstance(e.OriginalSource as DependencyObject);
+    }
+
+    private void OnRecentInstancesPreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (!_isDraggingRecentPressed || RecentInstancesScrollViewer == null)
+            return;
+
+        if (e.LeftButton != MouseButtonState.Pressed)
+        {
+            ResetRecentDrag();
+            return;
+        }
+
+        var pos = e.GetPosition(RecentInstancesScrollViewer);
+        var dx = pos.X - _recentDragStartPoint.X;
+        var threshold = Math.Max(6.0, SystemParameters.MinimumHorizontalDragDistance);
+
+        if (!_isDraggingRecent && Math.Abs(dx) >= threshold)
+        {
+            _isDraggingRecent = true;
+            RecentInstancesScrollViewer.CaptureMouse();
+            RecentInstancesScrollViewer.Cursor = Cursors.SizeWE;
+        }
+
+        if (_isDraggingRecent)
+        {
+            var target = Math.Clamp(_recentDragStartOffset - dx, 0, RecentInstancesScrollViewer.ScrollableWidth);
+            RecentInstancesScrollViewer.ScrollToHorizontalOffset(target);
+            e.Handled = true;
+        }
+    }
+
+    private void OnRecentInstancesPreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_isDraggingRecentPressed)
+            return;
+
+        var wasDragging = _isDraggingRecent;
+        var pressedInstance = _recentPressedInstance;
+        ResetRecentDrag();
+
+        if (wasDragging)
+        {
+            e.Handled = true;
+            return;
+        }
+
+        if (pressedInstance != null && !IsInsideButton(e.OriginalSource as DependencyObject))
+        {
+            _viewModel?.ManageInstanceCommand.Execute(pressedInstance);
+            e.Handled = true;
+        }
+    }
+
+    private void OnRecentInstancesLostMouseCapture(object sender, MouseEventArgs e) => ResetRecentDrag();
+
+    private void ResetRecentDrag()
+    {
+        _isDraggingRecentPressed = false;
+        _isDraggingRecent = false;
+        _recentPressedInstance = null;
+        if (RecentInstancesScrollViewer != null)
+        {
+            if (RecentInstancesScrollViewer.IsMouseCaptured)
+                RecentInstancesScrollViewer.ReleaseMouseCapture();
+            RecentInstancesScrollViewer.ClearValue(CursorProperty);
+        }
+    }
+
+    private static DependencyObject? GetParentElement(DependencyObject? node)
+    {
+        if (node == null) return null;
+        return node is Visual or System.Windows.Media.Media3D.Visual3D
+            ? VisualTreeHelper.GetParent(node)
+            : LogicalTreeHelper.GetParent(node);
+    }
+
+    private static bool IsInsideButton(DependencyObject? node)
+    {
+        while (node != null)
+        {
+            if (node is ButtonBase) return true;
+            node = GetParentElement(node);
+        }
+        return false;
+    }
+
+    private static GameInstance? FindDataContextGameInstance(DependencyObject? node)
+    {
+        while (node != null)
+        {
+            if (node is FrameworkElement fe && fe.DataContext is GameInstance inst)
+                return inst;
+            node = GetParentElement(node);
+        }
+        return null;
     }
 }

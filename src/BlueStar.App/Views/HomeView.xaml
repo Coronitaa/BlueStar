@@ -440,7 +440,11 @@
                     <ScrollViewer x:Name="RecentInstancesScrollViewer"
                                   HorizontalScrollBarVisibility="Hidden"
                                   VerticalScrollBarVisibility="Disabled"
-                                  Padding="0,0,0,4">
+                                  Padding="0,0,0,4"
+                                  PreviewMouseLeftButtonDown="OnRecentInstancesPreviewMouseLeftButtonDown"
+                                  PreviewMouseMove="OnRecentInstancesPreviewMouseMove"
+                                  PreviewMouseLeftButtonUp="OnRecentInstancesPreviewMouseLeftButtonUp"
+                                  LostMouseCapture="OnRecentInstancesLostMouseCapture">
                         <ItemsControl ItemsSource="{Binding RecentInstances}">
                             <ItemsControl.ItemsPanel>
                                 <ItemsPanelTemplate>
@@ -451,11 +455,6 @@
                                 <DataTemplate>
                                     <Border Style="{StaticResource InteractiveCard}" Width="340" Margin="0,0,14,0"
                                             Padding="0" ClipToBounds="True">
-                                        <Border.InputBindings>
-                                            <MouseBinding MouseAction="LeftClick"
-                                                          Command="{Binding DataContext.ManageInstanceCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                                          CommandParameter="{Binding}"/>
-                                        </Border.InputBindings>
                                         <Grid>
                                             <Grid.RowDefinitions>
                                                 <RowDefinition Height="145"/>
@@ -563,8 +562,12 @@
 
                                                 <!-- Remaining Action Buttons to the right of the name -->
                                                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                                    <!-- Update Available Button — only shown when update is available -->
+                                                    <!-- Update Available Button — only shown when update is available; sized to match Play height -->
                                                     <Button Style="{StaticResource UpdateActionButton}"
+                                                            Width="30"
+                                                            Height="30"
+                                                            Padding="6"
+                                                            VerticalAlignment="Center"
                                                             ToolTip="{DynamicResource String_UpdateAvailableDownloadTooltip}"
                                                             Visibility="{Binding HasUpdateAvailable, Converter={StaticResource BoolToVisibilityConverter}}"
                                                             Command="{Binding DataContext.CheckDepotBoxUpdatesCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
@@ -576,7 +579,9 @@
                                                     </Button>
 
                                                     <!-- Play / Install Button in aqua green -->
-                                                    <Button Padding="14,6"
+                                                    <Button Height="30"
+                                                            Padding="14,0"
+                                                            VerticalAlignment="Center"
                                                             FontSize="12"
                                                             Command="{Binding DataContext.PlayInstanceCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
                                                             CommandParameter="{Binding}"

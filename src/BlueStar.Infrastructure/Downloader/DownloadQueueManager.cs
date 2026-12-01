@@ -1509,7 +1509,10 @@ public class DownloadQueueManager
                                         PendingCreateSteamShortcut = false,
                                         ExecutablePath = targetExe
                                     };
-                                    await _instanceManager.UpdateAsync(updatedInstance, CancellationToken.None).ConfigureAwait(false);
+                                    if (_instanceManager != null)
+                                    {
+                                        await _instanceManager.UpdateAsync(updatedInstance, CancellationToken.None).ConfigureAwait(false);
+                                    }
                                     finalInstance = updatedInstance;
                                     job.Instance = updatedInstance;
                                 }

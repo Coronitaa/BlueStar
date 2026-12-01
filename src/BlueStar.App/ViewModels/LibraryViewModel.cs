@@ -45,7 +45,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     private bool _isDisposed;
 
     [ObservableProperty]
-    private int _columnCount = 3;
+    private int _columnCount = -1;
 
     [ObservableProperty]
     private int _responsiveColumnCount = 5;
@@ -2148,9 +2148,9 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     {
         var width = availableWidth - ContentMargin;
         if (width <= 0) return;
-        // Cards stretch to fill the row, so the count only has to keep them between these widths.
-        var compact = AdaptiveColumns.Compute(width, 170, 240, 2, 12);
-        var large = AdaptiveColumns.Compute(width, 340, 460, 1, 6);
+        // Cards stretch to fill the row, so the count only has to keep them between these widths (~20% larger cards).
+        var compact = AdaptiveColumns.Compute(width, 204, 288, 2, 12);
+        var large = AdaptiveColumns.Compute(width, 408, 552, 1, 6);
         if (compact != ResponsiveColumnCount) ResponsiveColumnCount = compact;
         if (large != LargeColumnCount) LargeColumnCount = large;
         OnPropertyChanged(nameof(EffectiveColumnCount));

@@ -632,7 +632,7 @@ public sealed class AppSettingsService
     public string? DefaultApiUrl { get; init; } = "https://depotbox.lol";
     public string? DefaultApiKey { get; init; } = "YOUR-API-KEY";
     public bool HideForceDlcWarning { get; init; } = false;
-    public int InstancesColumnCount { get; init; } = 3;
+    public int InstancesColumnCount { get; init; } = -1;
         public int DownloadServerCellId { get; init; } = 0;
     public ModApiKeys? ModApiKeys { get; init; }
 }

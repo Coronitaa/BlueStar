@@ -32,6 +32,14 @@ public class LibraryPosterGridViewModelTests
     }
 
     [Fact]
+    public void DefaultColumnCount_IsVerticalPosterGrid()
+    {
+        var vm = CreateViewModel();
+        Assert.Equal(-1, vm.ColumnCount);
+        Assert.True(vm.IsCompactGrid);
+    }
+
+    [Fact]
     public async Task CycleColumnCount_CyclesThreeModes()
     {
         var vm = CreateViewModel();
@@ -55,12 +63,12 @@ public class LibraryPosterGridViewModelTests
         vm.UpdateResponsiveColumns(400);
         Assert.Equal(2, vm.EffectiveColumnCount);
         vm.UpdateResponsiveColumns(1100);
-        Assert.Equal(6, vm.EffectiveColumnCount);
+        Assert.Equal(5, vm.EffectiveColumnCount);
         vm.UpdateResponsiveColumns(1540);
-        Assert.Equal(8, vm.EffectiveColumnCount);
+        Assert.Equal(7, vm.EffectiveColumnCount);
 
         vm.ColumnCount = 3; // large cards adapt too
-        Assert.Equal(4, vm.EffectiveColumnCount);
+        Assert.Equal(3, vm.EffectiveColumnCount);
     }
 
     [Fact]

@@ -757,7 +757,9 @@ public sealed class ModsTabViewModelTests : IDisposable
 
             null,
 
-            mockBepInEx.Object);
+            mockBepInEx.Object,
+
+            bluMembership: ActiveMembership);
 
 
 

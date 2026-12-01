@@ -417,8 +417,9 @@ public sealed class WorkshopService : IWorkshopService
                             bool isHtml = false;
                             try
                             {
-                                var headBytes = new byte[Math.Min(256, (int)new FileInfo(tempFile).Length)];
-                                using (var fs = File.OpenRead(tempFile)) { fs.Read(headBytes, 0, headBytes.Length); }
+                                using var fs = File.OpenRead(tempFile);
+                                var headBytes = new byte[Math.Min(256, (int)fs.Length)];
+                                fs.ReadExactly(headBytes);
                                 var headStr = Encoding.UTF8.GetString(headBytes).TrimStart();
                                 if (headStr.StartsWith("<!DOCTYPE", StringComparison.OrdinalIgnoreCase) ||
                                     headStr.StartsWith("<html", StringComparison.OrdinalIgnoreCase))
@@ -533,8 +534,9 @@ public sealed class WorkshopService : IWorkshopService
                                 bool isHtml = false;
                                 try
                                 {
-                                    var headBytes = new byte[Math.Min(512, (int)new FileInfo(tempZip).Length)];
-                                    using (var fsCheck = File.OpenRead(tempZip)) { fsCheck.Read(headBytes, 0, headBytes.Length); }
+                                    using var fsCheck = File.OpenRead(tempZip);
+                                    var headBytes = new byte[Math.Min(512, (int)fsCheck.Length)];
+                                    fsCheck.ReadExactly(headBytes);
                                     var headStr = Encoding.UTF8.GetString(headBytes).TrimStart();
                                     if (headStr.StartsWith("<!DOCTYPE", StringComparison.OrdinalIgnoreCase) ||
                                         headStr.StartsWith("<html", StringComparison.OrdinalIgnoreCase) ||
@@ -603,8 +605,12 @@ public sealed class WorkshopService : IWorkshopService
                     var fi = new FileInfo(file);
                     if (fi.Length < 10) continue; // Too small to be meaningful
 
-                    var headBytes = new byte[Math.Min(512, (int)fi.Length)];
-                    using (var fs = File.OpenRead(file)) { fs.Read(headBytes, 0, headBytes.Length); }
+                    byte[] headBytes;
+                    using (var fs = File.OpenRead(file))
+                    {
+                        headBytes = new byte[Math.Min(512, (int)fs.Length)];
+                        fs.ReadExactly(headBytes);
+                    }
                     var headStr = Encoding.UTF8.GetString(headBytes).TrimStart();
 
                     // Reject HTML error pages

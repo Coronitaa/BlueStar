@@ -1900,9 +1900,13 @@ public static class GameModPathResolver
 
                         // Check if it is an HTML error page
 
-                        var headBytes = new byte[Math.Min(512, (int)fi.Length)];
+                        byte[] headBytes;
 
-                        using (var fs = File.OpenRead(file)) { fs.Read(headBytes, 0, headBytes.Length); }
+                        using (var fs = File.OpenRead(file))
+                        {
+                            headBytes = new byte[Math.Min(512, (int)fs.Length)];
+                            fs.ReadExactly(headBytes);
+                        }
 
                         var headStr = System.Text.Encoding.UTF8.GetString(headBytes).TrimStart();
 
