@@ -145,11 +145,12 @@ internal static class ScenesWorlds
                         Bolt(dc, bx, by, 4.5, brass);
                 }
             // pipes: a horizontal run with flanges, a vertical drop and an elbow
-            Pipe(dc, 0, h * 0.20, w * 0.62, h * 0.045, true, copper);
-            Pipe(dc, w * 0.60, h * 0.20, h * 0.045, h * 0.5, false, copper);
+            // kept to the top edge and the right gutter, clear of the page's content band
+            Pipe(dc, 0, h * 0.005, w, h * 0.03, true, copper);
+            Pipe(dc, w - h * 0.05, h * 0.005, h * 0.03, h * 0.5, false, copper);
             Pipe(dc, w * 0.12, h * 0.82, w * 0.88, h * 0.035, true, brass);
             for (var i = 0; i < 4; i++)
-                dc.DrawRectangle(Br(Dim(brass, 0.45)), Pn(Dim(b.Bg, 0.7), 1.5), new Rect(w * (0.1 + 0.15 * i), h * 0.20 - 5, 12, h * 0.045 + 10));
+                dc.DrawRectangle(Br(Dim(brass, 0.45)), Pn(Dim(b.Bg, 0.7), 1.5), new Rect(w * (0.1 + 0.15 * i), h * 0.005 - 3, 12, h * 0.03 + 6));
             // pressure gauge: half dial with ticks and a needle (not a full ring)
             var gc = new Point(w * 0.82, h * 0.42);
             var gr = h * 0.13;

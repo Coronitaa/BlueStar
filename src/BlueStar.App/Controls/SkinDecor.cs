@@ -175,7 +175,7 @@ public static class SkinDecor
 
         private static void DrawHeader(DrawingContext dc, CardHeader header, SkinKit k, double w, double h, double r)
         {
-            var inset = Math.Min(r, 12);
+            var inset = r; // the bar spans the straight part of the edge, never the rounded corner
             switch (header)
             {
                 case CardHeader.TopBar: dc.DrawRectangle(k.Bar, null, new Rect(inset, 0, w - 2 * inset, 2)); break;

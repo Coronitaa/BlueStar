@@ -105,7 +105,7 @@ internal static partial class SkinMotifs
             var c = Mix(p.Accent, p.Secondary, i / 11.0);
             brushes[i] = V((0, A(c, 0.7)), (1, A(c, 0)));
         }
-        var x0 = Math.Min(r, 12);
+        var x0 = r; // start where the straight edge starts, so the rays never leave the rounded corner
         for (var x = x0; x < w - x0; x += 4)
         {
             var u = x / w;
@@ -277,15 +277,18 @@ internal static partial class SkinMotifs
     private static void Sakura(DrawingContext dc, double w, double h, double r, MotifPalette p)
     {
         var wood = Mix(Colors.Black, p.Accent, 0.28);
-        dc.DrawGeometry(null, Pn(wood, 2.2, 0.9, PenLineCap.Round), Curve([P(w + 2, 4), P(w - 22, 8), P(w - 44, 22)]));
-        dc.DrawGeometry(null, Pn(wood, 1.4, 0.9, PenLineCap.Round), Curve([P(w - 22, 8), P(w - 30, 2)]));
-        foreach (var (x, y, s, rot) in new[] { (w - 24.0, 8.0, 7.0, 0.2), (w - 44.0, 22.0, 6.0, 1.1), (w - 32.0, 3.0, 5.0, 2.0) })
+        // petals and twig stay inside the card, clear of the border line
+        dc.PushClip(new RectangleGeometry(new Rect(3, 3, Math.Max(0, w - 6), Math.Max(0, h - 6)), Math.Max(0, r - 3), Math.Max(0, r - 3)));
+        dc.DrawGeometry(null, Pn(wood, 2.2, 0.9, PenLineCap.Round), Curve([P(w - 4, 10), P(w - 22, 14), P(w - 44, 26)]));
+        dc.DrawGeometry(null, Pn(wood, 1.4, 0.9, PenLineCap.Round), Curve([P(w - 22, 14), P(w - 30, 9)]));
+        foreach (var (x, y, s, rot) in new[] { (w - 24.0, 15.0, 7.0, 0.2), (w - 44.0, 26.0, 6.0, 1.1), (w - 32.0, 10.0, 5.0, 2.0) })
         {
             for (var i = 0; i < 5; i++)
                 dc.DrawGeometry(Br(Lit(p.Accent, 0.2), 0.9), null, Petal(P(x, y), s, s * 0.62, rot + i * 1.2566, 0.28));
         }
         for (var i = 0; i < 3; i++)
-            dc.DrawGeometry(Br(p.Accent, 0.45), null, Petal(P(8 + i * 11, h - 8 - (i % 2) * 6), 7, 3.6, 0.6 + i));
+            dc.DrawGeometry(Br(p.Accent, 0.45), null, Petal(P(14 + i * 11, h - 14 - (i % 2) * 6), 7, 3.6, 0.6 + i));
+        dc.Pop();
     }
 
     private static void Brutal(DrawingContext dc, double w, double h, double r, MotifPalette p)

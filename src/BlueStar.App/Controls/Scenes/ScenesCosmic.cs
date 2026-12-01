@@ -268,7 +268,7 @@ internal static class ScenesCosmic
             Vignette(dc, w, h, 0.35);
         });
         // blobs of wax, each a different size and shape, spread so no two are alike side by side
-        (double X, double Y, double S, double Secs, int Tint)[] wax = [(0.18, 0.72, 0.36, 41, 0), (0.80, 0.30, 0.26, 33, 1), (0.52, 0.18, 0.17, 27, 2), (0.62, 0.84, 0.29, 49, 1), (0.34, 0.30, 0.11, 23, 0), (0.92, 0.80, 0.14, 37, 2)];
+        (double X, double Y, double S, double Secs, int Tint)[] wax = [(0.10, 0.72, 0.46, 41, 0), (0.32, 0.22, 0.07, 23, 2), (0.55, 0.86, 0.18, 49, 1), (0.80, 0.28, 0.30, 33, 1), (0.95, 0.78, 0.10, 37, 0)];
         foreach (var (x, y, s, secs, tint) in wax)
         {
             var size = Math.Max(w, h) * s;
@@ -278,18 +278,21 @@ internal static class ScenesCosmic
             {
                 var q = b.Seed(seed);
                 var pts = new List<Point>();
-                var n = 9;
+                var n = 8;
+                var asp = 0.8 + 0.45 * q.NextDouble();
+                var phase = q.NextDouble() * 6.28;
                 for (var i = 0; i < n; i++)
                 {
+                    // lumpy, never a symmetric oval: a different aspect, a big bulge and uneven lobes per blob
                     var a = i * Math.PI * 2 / n;
-                    var rad = size * 0.5 * (0.72 + 0.28 * q.NextDouble());
-                    pts.Add(new Point(size * 0.5 + Math.Cos(a) * rad * 0.9, size * 0.7 + Math.Sin(a) * rad * 1.25));
+                    var rad = size * 0.5 * (0.5 + 0.5 * q.NextDouble()) * (1 + 0.3 * Math.Sin(a + phase));
+                    pts.Add(new Point(size * 0.7 + Math.Cos(a) * rad * asp, size * 0.8 + Math.Sin(a) * rad * 1.1 / asp));
                 }
                 var path = Curve(pts, true, true);
                 dc.DrawGeometry(Lin(new Point(0.2, 0), new Point(0.8, 1), (0, A(Lit(c, 0.35), 0.65)), (0.6, A(c, 0.45)), (1, A(Dim(c, 0.3), 0.30))), Pn(Lit(c, 0.5), 2, 0.25), path);
-                dc.DrawGeometry(Br(Colors.White, 0.12), null, Curve([new(size * 0.3, size * 0.28), new(size * 0.45, size * 0.2), new(size * 0.62, size * 0.28)]));
-                Glow(dc, size * 0.4, size * 0.3, size * 0.4, Lit(c, 0.5), 0.15);
-            }, w * x - size / 2, h * y - size * 0.7, size, size * 1.4, 0.5);
+                dc.DrawGeometry(Br(Colors.White, 0.12), null, Curve([new(size * 0.5, size * 0.38), new(size * 0.65, size * 0.3), new(size * 0.82, size * 0.38)]));
+                Glow(dc, size * 0.6, size * 0.4, size * 0.4, Lit(c, 0.5), 0.15);
+            }, w * x - size * 0.7, h * y - size * 0.8, size * 1.4, size * 1.6, 0.5);
             b.Sway(blob, size * 0.12, h * 0.18, secs);
             b.Breathe(blob, 0.9, 1.1, secs * 0.4);
             b.Rock(blob, 12, secs * 0.5);

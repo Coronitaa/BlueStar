@@ -214,15 +214,15 @@ internal sealed class SceneBuilder
     }
 
     /// <summary>Opacity keyframes: (percent of the period, opacity) pairs.</summary>
-    public void Keys(UIElement e, double secs, params (double At, double Opacity)[] keys) => KeysAt(e, secs, Rnd.NextDouble() * secs, keys);
+    public void Keys(UIElement e, double secs, params (double At, double Opacity)[] keys) => KeysAt(e, secs, Rnd.NextDouble() * secs, 24, keys);
 
     /// <summary>As <see cref="Keys"/> with an explicit phase (seconds into the period), so several layers can flash together.</summary>
-    public void KeysAt(UIElement e, double secs, double phase, params (double At, double Opacity)[] keys)
+    public void KeysAt(UIElement e, double secs, double phase, int fps, params (double At, double Opacity)[] keys)
     {
         var anim = new DoubleAnimationUsingKeyFrames { Duration = Secs(secs), RepeatBehavior = RepeatBehavior.Forever, BeginTime = TimeSpan.FromSeconds(-phase) };
         foreach (var (at, o) in keys) anim.KeyFrames.Add(new LinearDoubleKeyFrame(o, KeyTime.FromPercent(at)));
         e.Opacity = keys[0].Opacity;
-        Anim(e, UIElement.OpacityProperty, anim, 24);
+        Anim(e, UIElement.OpacityProperty, anim, fps);
     }
 
     /// <summary>A neon tube that stutters now and then.</summary>
@@ -230,10 +230,10 @@ internal sealed class SceneBuilder
         Keys(e, secs, (0, 1), (0.60, 1), (0.62, 0.35), (0.64, 1), (0.66, 0.5), (0.68, 1), (0.9, 1), (0.92, 0.7), (0.94, 1), (1, 1));
 
     /// <summary>Mostly dark; a burst of flashes once per period (lightning).</summary>
-    public void Flash(UIElement e, double secs, double phase = -1)
+    public void Flash(UIElement e, double secs, double phase = -1, int fps = 24)
     {
         e.Opacity = 0; // the still frame (animations off, minimised) never shows a bolt
-        KeysAt(e, secs, phase < 0 ? Rnd.NextDouble() * secs : phase, (0, 0), (0.70, 0), (0.705, 1), (0.72, 0.15), (0.735, 0.85), (0.77, 0), (1, 0));
+        KeysAt(e, secs, phase < 0 ? Rnd.NextDouble() * secs : phase, fps, (0, 0), (0.70, 0), (0.705, 1), (0.72, 0.15), (0.735, 0.85), (0.77, 0), (1, 0));
     }
 
     /// <summary>The element starts invisible and is shown on a repeating pulse (shooting stars).</summary>
