@@ -228,9 +228,12 @@ public sealed class HubcapApiClientTests : IDisposable
     {
         // Arrange
         var zipBytes = BuildZip(("401_1234567890123456789.manifest", [9, 9, 9]));
-        var handler = new StubHandler(req => req.RequestUri!.AbsolutePath.EndsWith("/contents", StringComparison.Ordinal)
-            ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(ContentsJson) }
-            : new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(zipBytes) });
+        var handler = new StubHandler(req => req.RequestUri!.AbsolutePath switch
+        {
+            var p when p.EndsWith("/contents", StringComparison.Ordinal) => new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(ContentsJson) },
+            var p when p.StartsWith("/api/v1/lua/", StringComparison.Ordinal) => new HttpResponseMessage(HttpStatusCode.NotFound),
+            _ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(zipBytes) }
+        });
 
         var stored = Path.Combine(_tempDir, "cache.manifest");
         Directory.CreateDirectory(_tempDir);
@@ -256,7 +259,88 @@ public sealed class HubcapApiClientTests : IDisposable
         File.ReadAllBytes(path).Should().Equal(9, 9, 9);
         Path.GetFileName(path).Should().Be("401_1234567890123456789.manifest");
         handler.Requests.Select(r => r.RequestUri!.AbsolutePath)
-            .Should().Equal("/api/v1/manifest/400/contents", "/api/v1/manifest/400");
+            .Should().Equal("/api/v1/manifest/400/contents", "/api/v1/manifest/400", "/api/v1/lua/400");
+    }
+
+    [Fact]
+    public async Task DownloadArchiveAsync_AddsLua_WhenTheZipHasOnlyManifests()
+    {
+        // Arrange
+        var zipBytes = BuildZip(("401_1234567890123456789.manifest", [1]));
+        var handler = new StubHandler(req => req.RequestUri!.AbsolutePath.StartsWith("/api/v1/lua/", StringComparison.Ordinal)
+            ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("addappid(400)") }
+            : new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(zipBytes) });
+
+        // Act
+        var path = await CreateClient(handler).DownloadArchiveAsync(400, _tempDir);
+
+        // Assert
+        using var zip = ZipFile.OpenRead(path);
+        zip.Entries.Select(e => e.Name).Should().BeEquivalentTo("401_1234567890123456789.manifest", "400.lua");
+        handler.Requests.Select(r => r.RequestUri!.AbsolutePath).Should().Equal("/api/v1/manifest/400", "/api/v1/lua/400");
+    }
+
+    [Fact]
+    public async Task DownloadArchiveAsync_KeepsZip_WhenItAlreadyHasLua()
+    {
+        var zipBytes = BuildZip(("400.lua", [1]), ("401_1.manifest", [2]));
+        var handler = new StubHandler(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(zipBytes) });
+
+        await CreateClient(handler).DownloadArchiveAsync(400, _tempDir);
+
+        handler.Requests.Should().ContainSingle();
+    }
+
+    // ── DepotBox archive download falls back to Hubcap ──
+
+    private static DepotBoxApiClient CreateDepotBox(HttpStatusCode status, IHubcapApiClient? hubcap)
+    {
+        var auth = new Mock<IDepotBoxAuthService>();
+        auth.Setup(a => a.GetEffectiveApiKeyAsync(It.IsAny<CancellationToken>())).ReturnsAsync("depotbox-test-key");
+        var http = new HttpClient(new StubHandler(status, "{}")) { BaseAddress = new Uri("https://depotbox.lol") };
+        return new DepotBoxApiClient(http, auth.Object, NullLogger<DepotBoxApiClient>.Instance, hubcap: hubcap);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.NotFound)]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    public async Task DepotBoxDownloadArchive_UsesHubcap_WhenDepotBoxHasNoneAndKeyIsSet(HttpStatusCode depotBoxStatus)
+    {
+        // Arrange
+        var hubcap = new Mock<IHubcapApiClient>();
+        hubcap.Setup(h => h.GetKeyAsync(It.IsAny<CancellationToken>())).ReturnsAsync(TestKey);
+        hubcap.Setup(h => h.DownloadArchiveAsync(400, _tempDir, It.IsAny<CancellationToken>())).ReturnsAsync("hubcap.zip");
+
+        // Act
+        var path = await CreateDepotBox(depotBoxStatus, hubcap.Object).DownloadArchiveAsync(400, _tempDir, null, CancellationToken.None);
+
+        // Assert
+        path.Should().Be("hubcap.zip");
+    }
+
+    [Fact]
+    public async Task DepotBoxDownloadArchive_KeepsDepotBoxError_WhenNoHubcapKey()
+    {
+        var hubcap = new Mock<IHubcapApiClient>();
+        hubcap.Setup(h => h.GetKeyAsync(It.IsAny<CancellationToken>())).ReturnsAsync((string?)null);
+
+        var act = () => CreateDepotBox(HttpStatusCode.NotFound, hubcap.Object).DownloadArchiveAsync(400, _tempDir, null, CancellationToken.None);
+
+        (await act.Should().ThrowAsync<HttpRequestException>()).Which.StatusCode.Should().Be(HttpStatusCode.NotFound);
+        hubcap.Verify(h => h.DownloadArchiveAsync(It.IsAny<uint>(), It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Fact]
+    public async Task DepotBoxDownloadArchive_KeepsDepotBoxError_WhenHubcapHasNothingEither()
+    {
+        var hubcap = new Mock<IHubcapApiClient>();
+        hubcap.Setup(h => h.GetKeyAsync(It.IsAny<CancellationToken>())).ReturnsAsync(TestKey);
+        hubcap.Setup(h => h.DownloadArchiveAsync(It.IsAny<uint>(), It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new HttpRequestException("not found", null, HttpStatusCode.NotFound));
+
+        var act = () => CreateDepotBox(HttpStatusCode.NotFound, hubcap.Object).DownloadArchiveAsync(400, _tempDir, null, CancellationToken.None);
+
+        (await act.Should().ThrowAsync<HttpRequestException>()).WithMessage("*DepotBox*");
     }
 
     private static byte[] BuildZip(params (string Name, byte[] Data)[] entries)

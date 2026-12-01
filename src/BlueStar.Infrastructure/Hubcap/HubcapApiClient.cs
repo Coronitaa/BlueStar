@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text.Json;
@@ -53,7 +54,7 @@ public sealed class HubcapApiClient : IHubcapApiClient
     /// <inheritdoc />
     public async Task<bool> CheckAvailabilityAsync(uint appId, CancellationToken ct = default)
     {
-        var json = await GetJsonOrNullAsync($"/api/v1/status/{appId}", appId, ct).ConfigureAwait(false);
+        var json = await GetTextOrNullAsync($"/api/v1/status/{appId}", appId, ct).ConfigureAwait(false);
         if (json is null) return false;
 
         using var doc = JsonDocument.Parse(json);
@@ -65,7 +66,7 @@ public sealed class HubcapApiClient : IHubcapApiClient
     /// <inheritdoc />
     public async Task<IReadOnlyList<ManifestInfo>> GetManifestsAsync(uint appId, CancellationToken ct = default)
     {
-        var json = await GetJsonOrNullAsync($"/api/v1/manifest/{appId}/contents", appId, ct).ConfigureAwait(false);
+        var json = await GetTextOrNullAsync($"/api/v1/manifest/{appId}/contents", appId, ct).ConfigureAwait(false);
         return json is null ? [] : DepotBoxApiClient.ParseManifests(json);
     }
 
@@ -93,7 +94,43 @@ public sealed class HubcapApiClient : IHubcapApiClient
             throw;
         }
 
+        await EnsureLuaAsync(filePath, appId, ct).ConfigureAwait(false);
         return filePath;
+    }
+
+    /// <summary>
+    /// The archive parser needs a .lua (app and depot keys) in the zip. When Hubcap's zip holds only manifests,
+    /// fetches the app's lua and adds it, so the zip can go through the same parse/import path as DepotBox's.
+    /// </summary>
+    private async Task EnsureLuaAsync(string zipPath, uint appId, CancellationToken ct)
+    {
+        try
+        {
+            using var zip = ZipFile.OpenRead(zipPath);
+            if (zip.Entries.Any(e => e.Name.EndsWith(".lua", StringComparison.OrdinalIgnoreCase))) return;
+        }
+        catch (InvalidDataException ex)
+        {
+            _logger.LogWarning(ex, "Hubcap archive for AppId {AppId} is not a valid zip", appId);
+            return;
+        }
+
+        string? lua;
+        try
+        {
+            lua = await GetTextOrNullAsync($"/api/v1/lua/{appId}", appId, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is HttpRequestException or UnauthorizedAccessException)
+        {
+            _logger.LogDebug(ex, "Hubcap lua for AppId {AppId} could not be fetched", appId);
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(lua)) return;
+
+        using var update = ZipFile.Open(zipPath, ZipArchiveMode.Update);
+        await using var writer = new StreamWriter(update.CreateEntry($"{appId}.lua").Open());
+        await writer.WriteAsync(lua.AsMemory(), ct).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -105,8 +142,8 @@ public sealed class HubcapApiClient : IHubcapApiClient
         EnsureSuccess(response);
     }
 
-    /// <summary>GETs a JSON endpoint. Null when there is no key (nothing is sent) or Hubcap answers 404.</summary>
-    private async Task<string?> GetJsonOrNullAsync(string endpoint, uint appId, CancellationToken ct)
+    /// <summary>GETs an endpoint as text. Null when there is no key (nothing is sent) or Hubcap answers 404.</summary>
+    private async Task<string?> GetTextOrNullAsync(string endpoint, uint appId, CancellationToken ct)
     {
         if (appId == 0) return null;
 
