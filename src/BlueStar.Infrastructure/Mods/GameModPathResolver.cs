@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 
 using System.Collections.Generic;
 
@@ -2488,7 +2488,7 @@ public static class GameModPathResolver
 
 
 
-    private static string? GetSteamWorkshopContentPath(string installPath, uint appId)
+    internal static string? GetSteamWorkshopContentPath(string installPath, uint appId)
 
     {
 

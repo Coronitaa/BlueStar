@@ -6,9 +6,11 @@ using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using BlueStar.Core.Helpers;
 using BlueStar.Core.Interfaces;
 using BlueStar.Core.Models;
 using BlueStar.Infrastructure.Mods.Ue4ss;
+using BlueStar.Infrastructure.Workshop;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Microsoft.Extensions.Logging;
@@ -1498,7 +1500,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
             }
 
             // Include BepInEx config folder if present
-            var bepConfigDir = Path.Combine(instance.InstallPath, "BepInEx", "config");
+            var bepConfigDir = Path.Combine(UnityGameRoot(instance), "BepInEx", "config");
             if (Directory.Exists(bepConfigDir))
             {
                 var configFiles = Directory.GetFiles(bepConfigDir, "*.*", SearchOption.AllDirectories);
@@ -2176,14 +2178,14 @@ public sealed partial class ModsTabViewModel : ObservableObject
             IsEngineInstalled = _bepInExService.IsInstalled(instance.InstallPath);
             EngineVersion = await _bepInExService.GetInstalledVersionAsync(instance.InstallPath, CancellationToken.None).ConfigureAwait(true);
 
-            if (AvailableEngineReleases.Count == 0)
+            // Only builds that can work for this game: Mono vs IL2CPP and x64 vs x86 decide which BepInEx loads at all.
+            var all = await _bepInExService.GetAvailableReleasesAsync(true, CancellationToken.None).ConfigureAwait(true);
+            var compatible = BepInExReleaseSelector.ForEngine(all, instance.Engine);
+            if (!compatible.SequenceEqual(AvailableEngineReleases))
             {
-                var releases = await _bepInExService.GetAvailableReleasesAsync(false, CancellationToken.None).ConfigureAwait(true);
                 AvailableEngineReleases.Clear();
-                foreach (var r in releases)
-                {
-                    AvailableEngineReleases.Add(r);
-                }
+                foreach (var r in compatible) AvailableEngineReleases.Add(r);
+                SelectedEngineRelease = null;
             }
 
             if (SelectedEngineRelease == null && AvailableEngineReleases.Count > 0)
@@ -2240,7 +2242,8 @@ public sealed partial class ModsTabViewModel : ObservableObject
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to install BepInEx for {Instance}", instance.Name);
-            ShowStatus(string.Format(T("String_EngineInstallFailed", "❌ Failed to install BepInEx: {0}"), ex.Message), isError: true);
+            // The localized text has no placeholder, so the reason is appended instead of formatted in.
+            ShowStatus($"{T("String_EngineInstallFailed", "❌ Failed to install BepInEx.")} {ex.Message}", isError: true);
         }
         finally
         {
@@ -2310,19 +2313,25 @@ public sealed partial class ModsTabViewModel : ObservableObject
         }
     }
 
+    /// <summary>Folder that holds the Unity exe (and so BepInEx), which depots often nest below the install path.</summary>
+    private static string UnityGameRoot(GameInstance instance) => BlueStar.Infrastructure.Mods.BepInExService.ResolveGameRoot(instance.InstallPath);
+
     public async Task MigrateActiveModsToLoaderFolderAsync(GameInstance instance)
     {
         if (instance == null || string.IsNullOrWhiteSpace(instance.InstallPath)) return;
 
         try
         {
-            var loaderPluginsDir = Path.Combine(instance.InstallPath, "BepInEx", "plugins");
+            var gameRoot = UnityGameRoot(instance);
+            var rootPrefix = Path.GetRelativePath(instance.InstallPath, gameRoot);
+            if (rootPrefix == ".") rootPrefix = string.Empty;
+            var loaderPluginsDir = Path.Combine(gameRoot, "BepInEx", "plugins");
             Directory.CreateDirectory(loaderPluginsDir);
 
             var candidateDirs = new[]
             {
-                Path.Combine(instance.InstallPath, "mods"),
-                Path.Combine(instance.InstallPath, "Mods")
+                Path.Combine(gameRoot, "mods"),
+                Path.Combine(gameRoot, "Mods")
             };
 
             foreach (var legacyDir in candidateDirs)
@@ -2388,11 +2397,11 @@ public sealed partial class ModsTabViewModel : ObservableObject
 
                     foreach (var f in mod.Files)
                     {
-                        if (f.RelativePath.StartsWith("mods" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase) ||
-                            f.RelativePath.StartsWith("Mods" + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                        var legacyPrefix = Path.Combine(rootPrefix, "mods") + Path.DirectorySeparatorChar;
+                        if (f.RelativePath.StartsWith(legacyPrefix, StringComparison.OrdinalIgnoreCase))
                         {
-                            var rest = f.RelativePath.Substring(5);
-                            var newRel = Path.Combine("BepInEx", "plugins", rest);
+                            var rest = f.RelativePath.Substring(legacyPrefix.Length);
+                            var newRel = Path.Combine(rootPrefix, "BepInEx", "plugins", rest);
                             updatedFiles.Add(new InstalledModFile(newRel, f.SizeBytes, f.Sha256) { ReplacedExisting = f.ReplacedExisting });
                             modModified = true;
                             modified = true;
@@ -2573,7 +2582,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     {
         var instance = Instance;
         if (instance == null || string.IsNullOrWhiteSpace(instance.InstallPath)) return;
-        var bepFolder = Path.Combine(instance.InstallPath, "BepInEx");
+        var bepFolder = Path.Combine(UnityGameRoot(instance), "BepInEx");
         var ueDir = IsUnrealInstance(instance) ? _ue4ssService?.ResolveTargetDirectory(instance.InstallPath) : null;
         if (ueDir != null) bepFolder = Ue4ssPaths.BaseDirectory(ueDir);
         var target = Directory.Exists(bepFolder) ? bepFolder : instance.InstallPath;
@@ -2907,8 +2916,9 @@ public sealed partial class ModsTabViewModel : ObservableObject
             var isUnity = (instance.Engine?.Supports(EngineCapabilities.BepInExSupported) == true
                            || instance.Engine?.Type == EngineType.Unity)
                           && instance.Engine?.Type != EngineType.UnrealEngine;
-            BepInExDirectoryPath = (isUnity || (instance.Engine?.Type != EngineType.UnrealEngine && Directory.Exists(Path.Combine(instance.InstallPath, "BepInEx"))))
-                ? Path.Combine(instance.InstallPath, "BepInEx", "plugins")
+            var unityRoot = UnityGameRoot(instance);
+            BepInExDirectoryPath = (isUnity || (instance.Engine?.Type != EngineType.UnrealEngine && Directory.Exists(Path.Combine(unityRoot, "BepInEx"))))
+                ? Path.Combine(unityRoot, "BepInEx", "plugins")
                 : null;
 
             if (IsUnrealInstance(instance) && Ue4ssPaths.ResolveTarget(instance.InstallPath) is { } ueTarget)
@@ -2920,9 +2930,15 @@ public sealed partial class ModsTabViewModel : ObservableObject
                 ? await _pipeline.GetLedgerAsync(instance, CancellationToken.None).ConfigureAwait(true)
                 : ModLedger.Empty;
 
-            var unmanaged = legacy != null
+            var unmanaged = (legacy != null
                 ? await legacy.GetInstalledModsAsync(instance, CancellationToken.None).ConfigureAwait(true)
-                : [];
+                : []).ToList();
+
+            // Items Steam itself subscribed to live in <library>/steamapps/workshop/content/<appid>/<id>, in any library.
+            var known = unmanaged.Select(m => m.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            unmanaged.AddRange(SteamWorkshopContent.FindItems(instance.AppId)
+                .Where(item => !known.Contains(item.Folder))
+                .Select(SteamWorkshopContent.ToModItem));
 
             if (Instance == null || Instance.Id != instance.Id) return;
 
@@ -3284,7 +3300,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     {
         var target = !string.IsNullOrWhiteSpace(BepInExDirectoryPath)
             ? BepInExDirectoryPath
-            : Path.Combine(Instance?.InstallPath ?? "", "BepInEx", "plugins");
+            : Path.Combine(Instance == null ? "" : UnityGameRoot(Instance), "BepInEx", "plugins");
         if (string.IsNullOrWhiteSpace(target)) return;
 
         try

@@ -6,19 +6,42 @@ using System.IO.Compression;
 using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Text.RegularExpressions;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using BlueStar.Core.Interfaces;
+using BlueStar.Core.Models;
 using Microsoft.Extensions.Logging;
 
 namespace BlueStar.Infrastructure.Mods;
 
 /// <summary>
-/// Service that synchronizes with BepInEx GitHub releases, installs and uninstalls BepInEx on Unity games.
+/// Service that synchronizes with BepInEx releases on GitHub, installs and uninstalls BepInEx on Unity games.
 /// </summary>
 public sealed class BepInExService : IBepInExService
 {
+    private const string ReleasesUrl = "https://api.github.com/repos/BepInEx/BepInEx/releases?per_page=30";
+    private const string DownloadBase = "https://github.com/BepInEx/BepInEx/releases/download/";
+
+    private static readonly string[] NonUnityAssetMarkers =
+        ["linux", "macos", "osx", "unix", "nixos", "darwin", "freebsd", "net.framework", "net.coreclr", "netlauncher", "patcher"];
+    private static readonly Regex BitnessPattern = new("(?<![a-z0-9])(x64|x86)(?![a-z0-9])", RegexOptions.Compiled);
+
+    private static readonly DateTimeOffset Release5Date = new(2025, 4, 22, 0, 0, 0, TimeSpan.Zero);
+    private static readonly DateTimeOffset Release6Date = new(2024, 8, 27, 0, 0, 0, TimeSpan.Zero);
+
+    /// <summary>Known-good Windows assets, used when the GitHub API is unreachable or rate limited (names verified against the release pages).</summary>
+    private static readonly IReadOnlyList<BepInExRelease> KnownReleases =
+    [
+        new("v5.4.23.3", "5.4.23.3", DownloadBase + "v5.4.23.3/BepInEx_win_x64_5.4.23.3.zip", "x64", 0, Release5Date),
+        new("v5.4.23.3", "5.4.23.3", DownloadBase + "v5.4.23.3/BepInEx_win_x86_5.4.23.3.zip", "x86", 0, Release5Date),
+        new("v6.0.0-pre.2", "6.0.0-pre.2", DownloadBase + "v6.0.0-pre.2/BepInEx-Unity.IL2CPP-win-x64-6.0.0-pre.2.zip", "x64", 0, Release6Date, UnityFlavor.IL2CPP),
+        new("v6.0.0-pre.2", "6.0.0-pre.2", DownloadBase + "v6.0.0-pre.2/BepInEx-Unity.IL2CPP-win-x86-6.0.0-pre.2.zip", "x86", 0, Release6Date, UnityFlavor.IL2CPP),
+        new("v6.0.0-pre.2", "6.0.0-pre.2", DownloadBase + "v6.0.0-pre.2/BepInEx-Unity.Mono-win-x64-6.0.0-pre.2.zip", "x64", 0, Release6Date),
+        new("v6.0.0-pre.2", "6.0.0-pre.2", DownloadBase + "v6.0.0-pre.2/BepInEx-Unity.Mono-win-x86-6.0.0-pre.2.zip", "x86", 0, Release6Date),
+    ];
+
     private readonly HttpClient _http;
     private readonly ILogger<BepInExService> _logger;
     private static readonly TimeSpan CacheDuration = TimeSpan.FromHours(1);
@@ -37,151 +60,95 @@ public sealed class BepInExService : IBepInExService
     }
 
     /// <summary>
-    /// Resolves the actual game executable directory where UnityPlayer.dll or *_Data exists.
+    /// Resolves the real game folder (UnityPlayer.dll or *_Data) below the install path, however deep the depot nested it.
+    /// Falls back to the install path itself.
     /// </summary>
-    public static string ResolveGameRoot(string installPath)
-    {
-        if (string.IsNullOrWhiteSpace(installPath) || !Directory.Exists(installPath))
-            return installPath;
-
-        if (File.Exists(Path.Combine(installPath, "UnityPlayer.dll")) ||
-            Directory.EnumerateDirectories(installPath, "*_Data").Any())
-        {
-            return installPath;
-        }
-
-        try
-        {
-            foreach (var subDir in Directory.EnumerateDirectories(installPath))
-            {
-                if (File.Exists(Path.Combine(subDir, "UnityPlayer.dll")) ||
-                    Directory.EnumerateDirectories(subDir, "*_Data").Any())
-                {
-                    return subDir;
-                }
-            }
-        }
-        catch
-        {
-            // Ignore access errors and return installPath
-        }
-
-        return installPath;
-    }
+    public static string ResolveGameRoot(string installPath) => GameRootResolver.FindUnityRoot(installPath) ?? installPath;
 
     /// <inheritdoc />
     public async Task<IReadOnlyList<BepInExRelease>> GetAvailableReleasesAsync(bool includePreReleases = false, CancellationToken ct = default)
     {
-        if (_cachedReleases != null && DateTimeOffset.UtcNow < _cacheExpiry)
+        if (_cachedReleases == null || DateTimeOffset.UtcNow >= _cacheExpiry)
         {
-            return includePreReleases
-                ? _cachedReleases
-                : _cachedReleases.Where(r => !r.TagName.Contains("pre", StringComparison.OrdinalIgnoreCase) &&
-                                             !r.TagName.Contains("be", StringComparison.OrdinalIgnoreCase)).ToList();
-        }
-
-        try
-        {
-            var url = "https://api.github.com/repos/BepInEx/BepInEx/releases?per_page=30";
-            using var req = new HttpRequestMessage(HttpMethod.Get, url);
-            req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github.v3+json"));
-
-            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
-            resp.EnsureSuccessStatusCode();
-
-            using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
-
-            var releases = new List<BepInExRelease>();
-
-            foreach (var releaseElement in doc.RootElement.EnumerateArray())
+            try
             {
-                var tagName = releaseElement.GetProperty("tag_name").GetString() ?? "";
-                var isDraft = releaseElement.TryGetProperty("draft", out var draft) && draft.GetBoolean();
-                if (isDraft) continue;
+                using var req = new HttpRequestMessage(HttpMethod.Get, ReleasesUrl);
+                req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/vnd.github.v3+json"));
 
-                var publishedAt = releaseElement.TryGetProperty("published_at", out var pub) && pub.TryGetDateTimeOffset(out var dto)
-                    ? dto
-                    : DateTimeOffset.UtcNow;
+                using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+                resp.EnsureSuccessStatusCode();
 
-                if (!releaseElement.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array)
-                    continue;
+                using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+                using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
 
-                var architecturesAdded = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var parsed = ParseReleases(doc.RootElement);
+                if (parsed.Count == 0) throw new InvalidDataException("No Windows BepInEx asset found in the GitHub releases.");
 
-                foreach (var asset in assets.EnumerateArray())
-                {
-                    var name = asset.GetProperty("name").GetString() ?? "";
-                    var downloadUrl = asset.GetProperty("browser_download_url").GetString() ?? "";
-                    var size = asset.TryGetProperty("size", out var s) ? s.GetInt64() : 0;
-
-                    if (!name.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
-                        continue;
-
-                    var nameLower = name.ToLowerInvariant();
-
-                    // Discard Linux, macOS, Unix and non-Windows assets
-                    if (nameLower.Contains("linux") ||
-                        nameLower.Contains("macos") ||
-                        nameLower.Contains("osx") ||
-                        nameLower.Contains("unix") ||
-                        nameLower.Contains("nixos") ||
-                        nameLower.Contains("darwin") ||
-                        nameLower.Contains("freebsd"))
-                    {
-                        continue;
-                    }
-
-                    var isX64 = nameLower.Contains("x64");
-                    var isX86 = nameLower.Contains("x86");
-                    if (!isX64 && !isX86) continue;
-
-                    var arch = isX64 ? "x64" : "x86";
-                    // Only add the first asset per architecture for each release
-                    if (!architecturesAdded.Add(arch))
-                        continue;
-
-                    var cleanVer = CleanVersionString(tagName) ?? tagName.TrimStart('v', 'V');
-                    releases.Add(new BepInExRelease(
-                        TagName: tagName,
-                        Version: cleanVer,
-                        DownloadUrl: downloadUrl,
-                        Architecture: arch,
-                        SizeBytes: size,
-                        PublishedAt: publishedAt
-                    ));
-                }
+                _cachedReleases = parsed;
+                _cacheExpiry = DateTimeOffset.UtcNow.Add(CacheDuration);
             }
-
-            // Prefer x64 releases and sort by date descending
-            _cachedReleases = releases
-                .Where(r => r.Architecture == "x64")
-                .OrderByDescending(r => r.PublishedAt)
-                .ToList();
-
-            if (_cachedReleases.Count == 0 && releases.Count > 0)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _cachedReleases = releases.OrderByDescending(r => r.PublishedAt).ToList();
+                // GitHub's anonymous API allows 60 requests an hour; the known-good list keeps installs working when it is exhausted.
+                _logger.LogWarning(ex, "Could not read the BepInEx releases from GitHub; using the built-in list");
+                return Filter(KnownReleases, includePreReleases);
             }
-
-            _cacheExpiry = DateTimeOffset.UtcNow.Add(CacheDuration);
-
-            return includePreReleases
-                ? _cachedReleases
-                : _cachedReleases.Where(r => !r.TagName.Contains("pre", StringComparison.OrdinalIgnoreCase) &&
-                                             !r.TagName.Contains("be", StringComparison.OrdinalIgnoreCase)).ToList();
         }
-        catch (Exception ex)
+
+        return Filter(_cachedReleases, includePreReleases);
+    }
+
+    private static IReadOnlyList<BepInExRelease> Filter(IEnumerable<BepInExRelease> releases, bool includePreReleases) =>
+        releases.Where(r => includePreReleases || !r.IsPreRelease).ToList();
+
+    /// <summary>
+    /// Turns the GitHub releases JSON into one entry per Windows Unity build (version x backend x bitness).
+    /// Asset names seen in the wild: <c>BepInEx_win_x64_5.4.23.6.zip</c>, <c>BepInEx_x86_5.4.22.0.zip</c>,
+    /// <c>BepInEx-Unity.IL2CPP-win-x64-6.0.0-pre.2.zip</c>, <c>BepInEx_UnityMono_x64_6.0.0-pre.1.zip</c>.
+    /// .NET (NET.Framework / NET.CoreCLR / NetLauncher), Linux, macOS and Patcher assets are not for Unity games and are skipped.
+    /// </summary>
+    internal static IReadOnlyList<BepInExRelease> ParseReleases(JsonElement root)
+    {
+        var releases = new List<BepInExRelease>();
+        if (root.ValueKind != JsonValueKind.Array) return releases;
+
+        foreach (var release in root.EnumerateArray())
         {
-            _logger.LogError(ex, "Failed to fetch BepInEx releases from GitHub API");
+            if (release.TryGetProperty("draft", out var draft) && draft.GetBoolean()) continue;
+            if (!release.TryGetProperty("assets", out var assets) || assets.ValueKind != JsonValueKind.Array) continue;
 
-            return
-            [
-                new BepInExRelease("v5.4.23.2", "5.4.23.2", "https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.2/BepInEx_win_x64_5.4.23.2.zip", "x64", 6400000, DateTimeOffset.UtcNow),
-                new BepInExRelease("v5.4.22", "5.4.22", "https://github.com/BepInEx/BepInEx/releases/download/v5.4.22/BepInEx_x64_5.4.22.0.zip", "x64", 6200000, DateTimeOffset.UtcNow),
-                new BepInExRelease("v6.0.0-pre.2", "6.0.0-pre.2", "https://github.com/BepInEx/BepInEx/releases/download/v6.0.0-pre.2/BepInEx_UnityMono_x64_6.0.0-pre.2.zip", "x64", 8500000, DateTimeOffset.UtcNow)
-            ];
+            var tag = release.GetProperty("tag_name").GetString() ?? "";
+            var published = release.TryGetProperty("published_at", out var pub) && pub.TryGetDateTimeOffset(out var dto) ? dto : DateTimeOffset.UtcNow;
+            var version = CleanVersionString(tag) ?? tag;
+            var seen = new HashSet<(UnityFlavor, string)>();
+
+            foreach (var asset in assets.EnumerateArray())
+            {
+                var name = asset.GetProperty("name").GetString() ?? "";
+                var url = asset.GetProperty("browser_download_url").GetString() ?? "";
+                if (!TryClassifyAsset(name, out var backend, out var arch) || !seen.Add((backend, arch))) continue;
+
+                var size = asset.TryGetProperty("size", out var s) ? s.GetInt64() : 0;
+                releases.Add(new BepInExRelease(tag, version, url, arch, size, published, backend));
+            }
         }
+
+        return releases.OrderByDescending(r => r.PublishedAt).ToList();
+    }
+
+    private static bool TryClassifyAsset(string assetName, out UnityFlavor backend, out string arch)
+    {
+        backend = UnityFlavor.Mono;
+        arch = "";
+        var n = assetName.ToLowerInvariant();
+        if (!n.EndsWith(".zip") || NonUnityAssetMarkers.Any(n.Contains)) return false;
+
+        var bits = BitnessPattern.Match(n);
+        if (!bits.Success) return false;
+
+        arch = bits.Value;
+        backend = n.Contains("il2cpp") ? UnityFlavor.IL2CPP : UnityFlavor.Mono;
+        return true;
     }
 
     /// <inheritdoc />
@@ -275,109 +242,107 @@ public sealed class BepInExService : IBepInExService
     public async Task<bool> InstallAsync(string gameInstallPath, BepInExRelease release, IProgress<double>? progress = null, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(gameInstallPath) || !Directory.Exists(gameInstallPath))
-        {
-            _logger.LogError("Cannot install BepInEx: Target path does not exist {Path}", gameInstallPath);
-            return false;
-        }
+            throw new InvalidOperationException($"The game folder does not exist: '{gameInstallPath}'.");
 
         var gameRoot = ResolveGameRoot(gameInstallPath);
+        if (GameInstallAccess.Diagnose(gameRoot) is { } blocked)
+            throw new InvalidOperationException(blocked);
+
         var tempZip = Path.Combine(Path.GetTempPath(), $"bepinex_{Guid.NewGuid():N}.zip");
         try
         {
-            _logger.LogInformation("Downloading BepInEx {Version} from {Url}", release.Version, release.DownloadUrl);
+            _logger.LogInformation("Downloading BepInEx {Version} ({Backend} {Arch}) from {Url}", release.Version, release.Backend, release.Architecture, release.DownloadUrl);
             progress?.Report(10.0);
-
-            using (var resp = await _http.GetAsync(release.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
-            {
-                resp.EnsureSuccessStatusCode();
-                var totalBytes = resp.Content.Headers.ContentLength ?? 1;
-
-                using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-                using var fs = new FileStream(tempZip, FileMode.Create, FileAccess.Write, FileShare.None);
-
-                var buffer = new byte[81920];
-                long totalRead = 0;
-                int read;
-
-                while ((read = await stream.ReadAsync(buffer, 0, buffer.Length, ct).ConfigureAwait(false)) > 0)
-                {
-                    await fs.WriteAsync(buffer, 0, read, ct).ConfigureAwait(false);
-                    totalRead += read;
-                    if (totalBytes > 0)
-                    {
-                        var pct = 10.0 + (totalRead / (double)totalBytes * 60.0);
-                        progress?.Report(Math.Min(70.0, pct));
-                    }
-                }
-            }
+            await DownloadAsync(release.DownloadUrl, tempZip, progress, ct).ConfigureAwait(false);
 
             progress?.Report(75.0);
             _logger.LogInformation("Extracting BepInEx to {Target}", gameRoot);
-
-            using (var zip = ZipFile.OpenRead(tempZip))
-            {
-                // Detect if the archive has a single root wrapper directory
-                string? commonPrefix = null;
-                var firstEntry = zip.Entries.FirstOrDefault(e => !string.IsNullOrEmpty(e.Name));
-                if (firstEntry != null)
-                {
-                    var slashIdx = firstEntry.FullName.IndexOfAny(['/', '\\']);
-                    if (slashIdx > 0)
-                    {
-                        var potentialRoot = firstEntry.FullName.Substring(0, slashIdx + 1);
-                        if (!potentialRoot.StartsWith("BepInEx", StringComparison.OrdinalIgnoreCase) &&
-                            zip.Entries.All(e => e.FullName.StartsWith(potentialRoot, StringComparison.OrdinalIgnoreCase)))
-                        {
-                            commonPrefix = potentialRoot;
-                        }
-                    }
-                }
-
-                foreach (var entry in zip.Entries)
-                {
-                    var relPath = entry.FullName;
-                    if (!string.IsNullOrEmpty(commonPrefix) && relPath.StartsWith(commonPrefix, StringComparison.OrdinalIgnoreCase))
-                    {
-                        relPath = relPath.Substring(commonPrefix.Length);
-                    }
-
-                    if (string.IsNullOrWhiteSpace(relPath)) continue;
-
-                    if (string.IsNullOrEmpty(entry.Name))
-                    {
-                        // Directory entry
-                        var dirPath = Path.Combine(gameRoot, relPath);
-                        Directory.CreateDirectory(dirPath);
-                        continue;
-                    }
-
-                    var destPath = Path.Combine(gameRoot, relPath);
-                    var parentDir = Path.GetDirectoryName(destPath);
-                    if (!string.IsNullOrEmpty(parentDir))
-                        Directory.CreateDirectory(parentDir);
-
-                    entry.ExtractToFile(destPath, overwrite: true);
-                }
-            }
-
-            // Ensure BepInEx/plugins and BepInEx/config exist
-            Directory.CreateDirectory(Path.Combine(gameRoot, "BepInEx", "plugins"));
-            Directory.CreateDirectory(Path.Combine(gameRoot, "BepInEx", "config"));
+            ExtractTo(tempZip, gameRoot);
 
             progress?.Report(100.0);
             _logger.LogInformation("BepInEx {Version} installed successfully", release.Version);
             return true;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not (OperationCanceledException or InvalidOperationException))
         {
-            _logger.LogError(ex, "Failed to install BepInEx to {Path}", gameRoot);
-            return false;
+            _logger.LogError(ex, "Failed to install BepInEx {Version} to {Path}", release.Version, gameRoot);
+            throw new InvalidOperationException(DescribeFailure(ex, release, gameRoot), ex);
         }
         finally
         {
             try { if (File.Exists(tempZip)) File.Delete(tempZip); } catch { }
         }
     }
+
+    private async Task DownloadAsync(string url, string destination, IProgress<double>? progress, CancellationToken ct)
+    {
+        using var resp = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        resp.EnsureSuccessStatusCode();
+        var total = resp.Content.Headers.ContentLength ?? 0;
+
+        using var stream = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var fs = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None);
+        var buffer = new byte[81920];
+        long read = 0;
+        int n;
+        while ((n = await stream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+        {
+            await fs.WriteAsync(buffer.AsMemory(0, n), ct).ConfigureAwait(false);
+            read += n;
+            if (total > 0) progress?.Report(Math.Min(70.0, 10.0 + read / (double)total * 60.0));
+        }
+    }
+
+    /// <summary>
+    /// Extracts a BepInEx zip into the game folder. The archive root already mirrors the game folder
+    /// (winhttp.dll, doorstop_config.ini, BepInEx/); a single wrapper folder is stripped. The loader's own
+    /// doorstop_config.ini is kept as shipped, because BepInEx 6 IL2CPP needs a different target than BepInEx 5.
+    /// </summary>
+    internal static void ExtractTo(string zipPath, string gameRoot)
+    {
+        var root = Path.GetFullPath(gameRoot);
+        using var zip = ZipFile.OpenRead(zipPath);
+
+        var files = zip.Entries.Where(e => !string.IsNullOrEmpty(e.Name)).ToList();
+        var wrapper = CommonWrapper(files);
+
+        foreach (var entry in files)
+        {
+            var relative = entry.FullName.Replace('\\', '/')[wrapper.Length..];
+            var dest = Path.GetFullPath(Path.Combine(root, relative));
+            if (!dest.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"Unsafe path in the BepInEx archive: {entry.FullName}");
+
+            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+            entry.ExtractToFile(dest, overwrite: true);
+        }
+
+        if (!Directory.Exists(Path.Combine(root, "BepInEx", "core")))
+            throw new InvalidDataException("The downloaded archive is not a BepInEx build for Unity games (no BepInEx/core folder).");
+
+        Directory.CreateDirectory(Path.Combine(root, "BepInEx", "plugins"));
+        Directory.CreateDirectory(Path.Combine(root, "BepInEx", "config"));
+    }
+
+    /// <summary>"Wrapper/" when every file sits in one top folder that is not BepInEx itself, else "".</summary>
+    private static string CommonWrapper(IReadOnlyList<ZipArchiveEntry> files)
+    {
+        var first = files.FirstOrDefault()?.FullName.Replace('\\', '/');
+        var slash = first?.IndexOf('/') ?? -1;
+        if (slash <= 0) return "";
+
+        var top = first![..(slash + 1)];
+        var isLoaderFolder = top.Equals("BepInEx/", StringComparison.OrdinalIgnoreCase) || top.Equals("dotnet/", StringComparison.OrdinalIgnoreCase);
+        return !isLoaderFolder && files.All(e => e.FullName.Replace('\\', '/').StartsWith(top, StringComparison.OrdinalIgnoreCase)) ? top : "";
+    }
+
+    private static string DescribeFailure(Exception ex, BepInExRelease release, string gameRoot) => ex switch
+    {
+        HttpRequestException http => $"Could not download BepInEx {release.Version} ({http.StatusCode?.ToString() ?? http.Message}). Check your connection and try again.",
+        UnauthorizedAccessException => $"BlueStar has no permission to write to '{gameRoot}'. Check that the folder is not read-only. For Xbox / Microsoft Store installs: " + GameInstallAccess.XboxAdvice,
+        IOException => $"A BepInEx file in '{gameRoot}' is in use. Close the game and try again. ({ex.Message})",
+        _ => $"BepInEx {release.Version} could not be installed: {ex.Message}"
+    };
 
     /// <inheritdoc />
     public Task<bool> UninstallAsync(string gameInstallPath, bool keepPluginsFolder = true, CancellationToken ct = default)

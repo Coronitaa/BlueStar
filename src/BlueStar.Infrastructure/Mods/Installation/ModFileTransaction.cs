@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -14,6 +14,7 @@ namespace BlueStar.Infrastructure.Mods.Installation;
 internal sealed class ModFileTransaction : IDisposable
 {
     private readonly string _root;
+    private readonly string[] _extraRoots;
     private readonly string _backupDirectory;
     private readonly string _journalDirectory;
     private readonly Dictionary<string, string?> _preImages = new(StringComparer.OrdinalIgnoreCase);
@@ -24,9 +25,11 @@ internal sealed class ModFileTransaction : IDisposable
     /// <param name="root">Game install folder.</param>
     /// <param name="backupDirectory">Persistent backups of game files this mod replaces.</param>
     /// <param name="journalDirectory">Scratch folder for pre-images, deleted when the transaction ends.</param>
-    public ModFileTransaction(string root, string backupDirectory, string journalDirectory)
+    /// <param name="extraRoots">Folders outside the game folder that mods may also write to (the Steam Workshop content folder).</param>
+    public ModFileTransaction(string root, string backupDirectory, string journalDirectory, IEnumerable<string>? extraRoots = null)
     {
         _root = Path.GetFullPath(root);
+        _extraRoots = (extraRoots ?? []).Select(Path.GetFullPath).ToArray();
         _backupDirectory = backupDirectory;
         _journalDirectory = journalDirectory;
     }
@@ -34,14 +37,14 @@ internal sealed class ModFileTransaction : IDisposable
     /// <summary>Folders created by this transaction, relative to the root, parents first.</summary>
     public IReadOnlyList<string> CreatedDirectories => _createdDirectories;
 
-    /// <summary>Resolves a relative destination and rejects anything that escapes the game folder.</summary>
+    /// <summary>Resolves a relative destination and rejects anything that escapes the game folder (and the allowed extra roots).</summary>
     public string FullPath(string relativePath)
     {
         if (Path.IsPathRooted(relativePath))
             throw new InvalidOperationException($"Mod destination must be relative: '{relativePath}'.");
 
         var full = Path.GetFullPath(Path.Combine(_root, relativePath));
-        if (!full.StartsWith(_root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+        if (!new[] { _root }.Concat(_extraRoots).Any(r => full.StartsWith(r + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException($"Mod destination escapes the game folder: '{relativePath}'.");
 
         return full;

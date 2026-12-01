@@ -697,7 +697,7 @@ public sealed class ModsTabViewModelTests : IDisposable
 
         };
 
-        mockBepInEx.Setup(b => b.GetAvailableReleasesAsync(false, It.IsAny<CancellationToken>()))
+        mockBepInEx.Setup(b => b.GetAvailableReleasesAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
 
             .ReturnsAsync(releases);
 

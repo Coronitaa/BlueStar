@@ -110,6 +110,9 @@ public sealed class Ue4ssService : IUe4ssService
             return false;
         }
 
+        // WindowsApps / Xbox Content folders reject writes; say why instead of failing inside the copy.
+        if (GameInstallAccess.Diagnose(dir) is { } blocked) throw new InvalidOperationException(blocked);
+
         var tempZip = Path.Combine(Path.GetTempPath(), $"ue4ss_{Guid.NewGuid():N}.zip");
         try
         {
