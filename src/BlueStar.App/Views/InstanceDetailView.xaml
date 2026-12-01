@@ -32,10 +32,30 @@
             </Grid.RowDefinitions>
 
         <!-- ═══ FIXED HEADER: breadcrumb, hero banner and active download ═══ -->
-        <StackPanel Grid.Row="0" Margin="32,20,32,0" MaxWidth="1180" HorizontalAlignment="Stretch">
+        <StackPanel Grid.Row="0" MaxWidth="1180" HorizontalAlignment="Stretch">
+            <StackPanel.Style>
+                <Style TargetType="StackPanel">
+                    <Setter Property="Margin" Value="32,20,32,0"/>
+                    <Style.Triggers>
+                        <DataTrigger Binding="{Binding Instance, Source={x:Static svc:PageLayoutState.Current}}" Value="immersive">
+                            <Setter Property="Margin" Value="32,0,32,0"/>
+                        </DataTrigger>
+                    </Style.Triggers>
+                </Style>
+            </StackPanel.Style>
 
                 <!-- ═══ TOP BREADCRUMB & BACK BUTTON ═══ -->
-                <Grid Margin="0,0,0,16">
+                <Grid>
+                    <Grid.Style>
+                        <Style TargetType="Grid">
+                            <Setter Property="Margin" Value="0,0,0,16"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding Instance, Source={x:Static svc:PageLayoutState.Current}}" Value="immersive">
+                                    <Setter Property="Margin" Value="0,0,0,6"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Grid.Style>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="*"/>
@@ -48,7 +68,17 @@
                 </Grid>
 
                 <!-- Hero art + header share one cell: in the "Inmersivo" variant the header overlays the bottom of the art -->
-                <Grid Margin="0,0,0,20">
+                <Grid>
+                    <Grid.Style>
+                        <Style TargetType="Grid">
+                            <Setter Property="Margin" Value="0,0,0,20"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding Instance, Source={x:Static svc:PageLayoutState.Current}}" Value="immersive">
+                                    <Setter Property="Margin" Value="0,0,0,8"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Grid.Style>
                 <!-- ═══ "Inmersivo" variant: hero banner (library_hero), clipped to the rounded corners ═══ -->
                 <Border Height="270" VerticalAlignment="Top" CornerRadius="{StaticResource RadiusLg}"
                         Visibility="{Binding Instance, Source={x:Static svc:PageLayoutState.Current}, Converter={StaticResource VariantVisibility}, ConverterParameter=immersive}">
@@ -575,13 +605,22 @@
                     <RowDefinition Height="*"/>
                 </Grid.RowDefinitions>
 
-                <!-- Section breadcrumb: names the short rail label in full -->
+                <!-- Section breadcrumb: names the short rail label in full (hidden in immersive Big Picture where tabs are already horizontal and the title bar shows the game) -->
                 <Border Grid.Row="0"
                         Background="{StaticResource SurfaceCardBrush}"
                         BorderBrush="{StaticResource SubtleBorderBrush}"
                         BorderThickness="1"
                         CornerRadius="{StaticResource RadiusMd}"
                         Padding="14,8">
+                    <Border.Style>
+                        <Style TargetType="Border">
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding Instance, Source={x:Static svc:PageLayoutState.Current}}" Value="immersive">
+                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Border.Style>
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                         <TextBlock Text="{Binding Instance.Name}" Style="{StaticResource Caption}" VerticalAlignment="Center" Margin="0,4,0,0"/>
                         <TextBlock Text=" › " Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center" Margin="0,4,0,0"/>
@@ -595,8 +634,17 @@
                               VerticalScrollBarVisibility="Auto"
                               HorizontalScrollBarVisibility="Disabled"
                               CanContentScroll="False"
-                              Margin="0,14,0,0"
                               Padding="0,0,10,24">
+                    <ScrollViewer.Style>
+                        <Style TargetType="ScrollViewer">
+                            <Setter Property="Margin" Value="0,14,0,0"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding Instance, Source={x:Static svc:PageLayoutState.Current}}" Value="immersive">
+                                    <Setter Property="Margin" Value="0,4,0,0"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </ScrollViewer.Style>
                     <StackPanel>
 
                 <!-- ══════════════════════════════════════════════════════════════
