@@ -882,6 +882,16 @@
     <sys:String x:Key="String_SavePersonalKeyBtn">Save Personal Key</sys:String>
     <sys:String x:Key="String_TestConnectionBtn">Test Connection</sys:String>
     <sys:String x:Key="String_ClearPersonalOverrideBtn">Clear Personal Override</sys:String>
+    <sys:String x:Key="String_HubcapHeader">Hubcap Manifest</sys:String>
+    <sys:String x:Key="String_HubcapDesc">Optional extra manifest source (hubcapmanifest.com), tried after DepotBox. Needs your own API key.</sys:String>
+    <sys:String x:Key="String_HubcapStatusNone">⚠ No key: Hubcap is skipped.</sys:String>
+    <sys:String x:Key="String_HubcapStatusActive">🔑 Using your Hubcap key (after DepotBox).</sys:String>
+    <sys:String x:Key="String_HubcapKeySaved">✅ Hubcap key saved.</sys:String>
+    <sys:String x:Key="String_HubcapKeyCleared">ℹ Hubcap key removed. Hubcap is skipped.</sys:String>
+    <sys:String x:Key="String_HubcapKeyValid">✅ Key is valid.</sys:String>
+    <sys:String x:Key="String_HubcapKeyInvalid">❌ Invalid or revoked key.</sys:String>
+    <sys:String x:Key="String_HubcapKeyMissing">⚠ There is no key to test.</sys:String>
+    <sys:String x:Key="String_HubcapNetworkError">❌ Could not complete the request: {0}</sys:String>
     <sys:String x:Key="String_ModApiKeysHeader">Mod provider API keys</sys:String>
     <sys:String x:Key="String_ModApiKeysDesc">CurseForge, Nexus Mods, mod.io and Thunderstore. If the built-in key gets saturated, save your own here.</sys:String>
     <sys:String x:Key="String_ModApiKeyGetLink">Get a free key ↗</sys:String>

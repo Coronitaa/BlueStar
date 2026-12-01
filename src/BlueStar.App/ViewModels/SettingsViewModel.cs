@@ -163,6 +163,9 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
     /// <summary>CurseForge, Nexus Mods and mod.io keys, each with its own personal override.</summary>
     public ObservableCollection<ModApiKeyItemViewModel> ModApiKeys { get; } = [];
 
+    /// <summary>The Hubcap Manifest key card; null when the client is not available.</summary>
+    public HubcapKeyItemViewModel? Hubcap { get; }
+
     [ObservableProperty]
     private string _instanceRoot = string.Empty;
 
@@ -438,9 +441,12 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
         IBluMembership? bluMembership = null,
         IBluActivation? bluActivation = null,
         BlueStar.App.Services.AppearanceService? appearance = null,
-        PageLayoutsViewModel? pageLayouts = null)
+        PageLayoutsViewModel? pageLayouts = null,
+        IHubcapApiClient? hubcapApiClient = null)
     {
         PageLayouts = pageLayouts;
+        if (hubcapApiClient != null)
+            Hubcap = new HubcapKeyItemViewModel(hubcapApiClient, localizationService, logger);
         _authService = authService ?? throw new ArgumentNullException(nameof(authService));
         _apiClient = apiClient ?? throw new ArgumentNullException(nameof(apiClient));
         _notificationService = notificationService ?? throw new ArgumentNullException(nameof(notificationService));
@@ -570,6 +576,8 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
             {
                 await item.LoadAsync().ConfigureAwait(true);
             }
+
+            if (Hubcap != null) await Hubcap.LoadAsync().ConfigureAwait(true);
         }
         catch (Exception ex)
         {

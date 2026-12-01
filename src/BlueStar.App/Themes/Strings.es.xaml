@@ -882,6 +882,16 @@
     <sys:String x:Key="String_SavePersonalKeyBtn">Guardar Clave Personal</sys:String>
     <sys:String x:Key="String_TestConnectionBtn">Probar Conexión</sys:String>
     <sys:String x:Key="String_ClearPersonalOverrideBtn">Restablecer Clave</sys:String>
+    <sys:String x:Key="String_HubcapHeader">Hubcap Manifest</sys:String>
+    <sys:String x:Key="String_HubcapDesc">Fuente de manifests opcional (hubcapmanifest.com), se prueba después de DepotBox. Requiere tu propia API key.</sys:String>
+    <sys:String x:Key="String_HubcapStatusNone">⚠ Sin clave: se omite Hubcap.</sys:String>
+    <sys:String x:Key="String_HubcapStatusActive">🔑 Usando tu clave de Hubcap (después de DepotBox).</sys:String>
+    <sys:String x:Key="String_HubcapKeySaved">✅ Clave de Hubcap guardada.</sys:String>
+    <sys:String x:Key="String_HubcapKeyCleared">ℹ Clave de Hubcap eliminada. Se omite Hubcap.</sys:String>
+    <sys:String x:Key="String_HubcapKeyValid">✅ La clave es válida.</sys:String>
+    <sys:String x:Key="String_HubcapKeyInvalid">❌ Clave inválida o revocada.</sys:String>
+    <sys:String x:Key="String_HubcapKeyMissing">⚠ No hay ninguna clave que probar.</sys:String>
+    <sys:String x:Key="String_HubcapNetworkError">❌ No se pudo completar la solicitud: {0}</sys:String>
     <sys:String x:Key="String_ModApiKeysHeader">Claves API de proveedores de mods</sys:String>
     <sys:String x:Key="String_ModApiKeysDesc">CurseForge, Nexus Mods, mod.io y Thunderstore. Si la clave integrada se satura, guarda aquí la tuya.</sys:String>
     <sys:String x:Key="String_ModApiKeyGetLink">Obtener clave gratis ↗</sys:String>

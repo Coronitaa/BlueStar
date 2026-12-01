@@ -70,6 +70,13 @@ public static class BlueStarServiceCollectionExtensions
             client.DefaultRequestHeaders.UserAgent.ParseAdd("BlueStar/1.2.3");
         });
 
+        services.AddHttpClient<IHubcapApiClient, BlueStar.Infrastructure.Hubcap.HubcapApiClient>(client =>
+        {
+            client.BaseAddress = new Uri(BlueStar.Infrastructure.Hubcap.HubcapApiClient.DefaultBaseUrl);
+            client.Timeout = TimeSpan.FromMinutes(5);
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("BlueStar/1.7");
+        });
+
         services.AddHttpClient<SteamStoreApiClient>(client =>
         {
             client.BaseAddress = new Uri("https://store.steampowered.com");
@@ -171,6 +178,7 @@ public static class BlueStarServiceCollectionExtensions
         services.AddSingleton<BlueStar.Infrastructure.Providers.Manifest.LocalCacheManifestProvider>();
         services.AddSingleton<BlueStar.Infrastructure.Providers.Manifest.DepotBoxManifestProvider>();
         services.AddSingleton<BlueStar.Infrastructure.Providers.Manifest.ManifestHubProvider>();
+        services.AddSingleton<BlueStar.Infrastructure.Providers.Manifest.HubcapManifestProvider>();
 
         // Multi-Provider Manifest Registry
         services.AddSingleton<IManifestRegistry>(sp =>
@@ -183,7 +191,8 @@ public static class BlueStarServiceCollectionExtensions
             {
                 sp.GetRequiredService<BlueStar.Infrastructure.Providers.Manifest.LocalCacheManifestProvider>(),
                 sp.GetRequiredService<BlueStar.Infrastructure.Providers.Manifest.DepotBoxManifestProvider>(),
-                sp.GetRequiredService<BlueStar.Infrastructure.Providers.Manifest.ManifestHubProvider>()
+                sp.GetRequiredService<BlueStar.Infrastructure.Providers.Manifest.ManifestHubProvider>(),
+                sp.GetRequiredService<BlueStar.Infrastructure.Providers.Manifest.HubcapManifestProvider>()
             };
             return new BlueStar.Infrastructure.Services.ManifestRegistry(providers, cache, logger, coordinator, metrics);
         });
