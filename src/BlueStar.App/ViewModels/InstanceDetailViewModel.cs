@@ -567,6 +567,8 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     [NotifyPropertyChangedFor(nameof(IsDepotBoxTabsVisible))]
     [NotifyPropertyChangedFor(nameof(IsPrerequisitesTabVisible))]
     [NotifyPropertyChangedFor(nameof(IsDetectedVersionVisible))]
+    [NotifyPropertyChangedFor(nameof(IsRefixLanOrMixedEmulator))]
+    [NotifyPropertyChangedFor(nameof(CanLaunchAdditionalInstance))]
     private GameInstance _instance = null!;
 
     public IReadOnlyList<GameTag> HeroTags => _tagsService?.GetInstanceDetailHeroTags(Instance, HasGameUpdateAvailable) ?? [];
@@ -878,7 +880,29 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
     // ── Launching & Process State ──
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanLaunchAdditionalInstance))]
     private bool _isGameRunning;
+
+    public bool IsRefixLanOrMixedEmulator
+    {
+        get
+        {
+            if (Instance == null) return false;
+            var id = Instance.EmulatorId;
+            if (string.Equals(id, "refix_goldberg", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(id, "refix_goldberg_offline", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (!string.IsNullOrWhiteSpace(id)) return false;
+
+            return IsEmulatorInstalled
+                && !string.IsNullOrWhiteSpace(InstalledEmulatorMode)
+                && (InstalledEmulatorMode.Contains("LAN", StringComparison.OrdinalIgnoreCase)
+                    || InstalledEmulatorMode.Contains("Mixed", StringComparison.OrdinalIgnoreCase));
+        }
+    }
+
+    public bool CanLaunchAdditionalInstance => IsGameRunning && IsRefixLanOrMixedEmulator;
 
     // ── Mods Management State ──
     /// <summary>Mods tab: list, install, enable/disable and uninstall through the mod install pipeline.</summary>
@@ -992,9 +1016,12 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     private EmulatorOptionInfo? _recommendedEmulatorOption;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanLaunchAdditionalInstance))]
     private bool _isEmulatorInstalled;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsRefixLanOrMixedEmulator))]
+    [NotifyPropertyChangedFor(nameof(CanLaunchAdditionalInstance))]
     private string? _installedEmulatorMode;
 
     [ObservableProperty]
@@ -3019,6 +3046,16 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             ue4ssService);
         ModsTab.OpenBluAction = () => OnOpenBluRequested?.Invoke();
         ModsTab.ModsChanged += (_, _) => OnPropertyChanged(nameof(ModsSummaryText));
+        ModsTab.PropertyChanged += (_, e) =>
+        {
+            if (e.PropertyName is nameof(ModsTabViewModel.IsEngineInstalled)
+                or nameof(ModsTabViewModel.EngineName)
+                or nameof(ModsTabViewModel.EngineVersion)
+                or nameof(ModsTabViewModel.IsUe4ssEngine))
+            {
+                OnPropertyChanged(nameof(ModsSummaryText));
+            }
+        };
         ModsTab.InstallEngineAction = async () => await InstallOrUpdateBepInExAsync().ConfigureAwait(true);
 
         _instanceManager = instanceManager;
@@ -3139,17 +3176,26 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             if (_isDisposed || Instance is null || Instance.Id != targetId || refreshed == null) return;
 
             HasGameUpdateAvailable = refreshed.HasUpdateAvailable;
-            if (refreshed.Status != Instance.Status || refreshed.Depots.Any(d => d.IsDownloaded != Instance.Depots.FirstOrDefault(x => x.DepotId == d.DepotId)?.IsDownloaded))
+            var depotsChanged = refreshed.Depots.Any(d => d.IsDownloaded != Instance.Depots.FirstOrDefault(x => x.DepotId == d.DepotId)?.IsDownloaded);
+            var installPathChanged = !string.Equals(refreshed.InstallPath, Instance.InstallPath, StringComparison.OrdinalIgnoreCase);
+            var nonRuntimeStatusChanged = refreshed.Status != Instance.Status
+                && !(Instance.Status is InstanceStatus.Ready or InstanceStatus.Running
+                     && refreshed.Status is InstanceStatus.Ready or InstanceStatus.Running);
+
+            if (depotsChanged || installPathChanged || nonRuntimeStatusChanged)
             {
                 await LoadInstanceAsync(refreshed).ConfigureAwait(true);
             }
             else
             {
                 Instance = refreshed;
+                IsGameRunning = _gameLauncher.IsRunning(targetId) || refreshed.Status == InstanceStatus.Running;
+                NotifyOverviewProps();
             }
             ActiveJob = _downloadQueueManager.Queue.FirstOrDefault(j => j.Instance.Id == Instance.Id);
             NotifyDownloadProps();
             OnPropertyChanged(nameof(HeroTags));
+            OnPropertyChanged(nameof(CanLaunchAdditionalInstance));
         };
 
         if (App.Current?.Dispatcher != null && !App.Current.Dispatcher.CheckAccess())
@@ -3385,11 +3431,18 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         InstanceAlias = newInstance.Name ?? string.Empty;
         CustomLaunchArgs = newInstance.LaunchArguments ?? string.Empty;
         IsUnityEngine = newInstance.Engine?.Type == EngineType.Unity;
+        IsBepInExInstalled = false;
+        InstalledBepInExVersion = null;
+        AvailableBepInExVersions = [];
+        SelectedBepInExVersion = null;
+        ModsTab.SetInstance(newInstance);
         DisableUpdateChecks = newInstance.DisableUpdateChecks;
         IsGameRunning = _gameLauncher.IsRunning(newInstance.Id);
         ActiveJob = _downloadQueueManager.Queue.FirstOrDefault(j => j.Instance.Id == newInstance.Id);
         NotifyDownloadProps();
         NotifyOverviewProps();
+        OnPropertyChanged(nameof(ModsSummaryText));
+        OnPropertyChanged(nameof(CanLaunchAdditionalInstance));
         OnPropertyChanged(nameof(InstallModalGameTitle));
         OnPropertyChanged(nameof(InstallModalSubtitle));
         OnPropertyChanged(nameof(InstallModalShortDescription));
@@ -5057,20 +5110,53 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         }
     }
 
-    /// <summary>Gets a one-line summary of the mod state.</summary>
+    /// <summary>Gets a one-line summary of the mod state across loaders and native mods.</summary>
     public string ModsSummaryText
     {
         get
         {
             if (Instance == null) return "—";
+
+            var isUnreal = Instance.Engine?.Type == EngineType.UnrealEngine || ModsTab.IsUe4ssEngine;
+            var hasEngineLoader = ModsTab.IsEngineInstalled
+                || (!isUnreal && IsBepInExInstalled);
+
+            var loaderName = ModsTab.IsEngineInstalled && !string.IsNullOrWhiteSpace(ModsTab.EngineName)
+                ? ModsTab.EngineName!
+                : (isUnreal ? "UE4SS" : "BepInEx");
+
+            var rawVersion = ModsTab.IsEngineInstalled
+                ? ModsTab.EngineVersion
+                : (!isUnreal ? InstalledBepInExVersion : null);
+            var cleanVer = ModsTabViewModel.CleanVersion(rawVersion);
+
             var installed = ModsTab.Items.Count;
-            if (installed == 0 && !IsBepInExInstalled)
+            if (installed == 0 && !hasEngineLoader)
                 return GetString("String_OverviewNoMods", "None installed");
 
-            var loader = IsBepInExInstalled && !string.IsNullOrWhiteSpace(InstalledBepInExVersion)
-                ? $"BepInEx {InstalledBepInExVersion} · "
+            var loader = hasEngineLoader
+                ? (string.IsNullOrWhiteSpace(cleanVer) ? $"{loaderName} · " : $"{loaderName} {cleanVer} · ")
                 : string.Empty;
-            return string.Format(GetString("String_OverviewModsFormat", "{0}{1} mod(s)"), loader, installed);
+
+            var baseCountText = string.Format(GetString("String_OverviewModsFormat", "{0}{1} mod(s)"), loader, installed);
+
+            var nativeCount = ModsTab.NativeModsCount;
+            var bepCount = ModsTab.BepInExOnlyModsCount;
+            var ue4ssCount = ModsTab.Ue4ssOnlyModsCount;
+            var activeGroups = (nativeCount > 0 ? 1 : 0) + (bepCount > 0 ? 1 : 0) + (ue4ssCount > 0 ? 1 : 0);
+
+            if (activeGroups <= 1)
+                return baseCountText;
+
+            var parts = new List<string>(3);
+            if (nativeCount > 0)
+                parts.Add($"{nativeCount} {GetString("String_OverviewNativeGroup", "native")}");
+            if (ue4ssCount > 0)
+                parts.Add($"{ue4ssCount} UE4SS");
+            if (bepCount > 0)
+                parts.Add($"{bepCount} BepInEx");
+
+            return $"{baseCountText} ({string.Join(" · ", parts)})";
         }
     }
 
@@ -6313,6 +6399,30 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         else
         {
             StatusMessage = "🎮 Game is running.";
+        }
+    }
+
+    [RelayCommand]
+    public async Task LaunchAdditionalInstanceAsync()
+    {
+        if (Instance == null || !CanLaunchAdditionalInstance) return;
+
+        StatusMessage = "🚀 Launching additional instance...";
+        ConsoleLogs.Add($"[{DateTime.Now:HH:mm:ss}] Launching additional instance of {Instance.Name}...");
+
+        var result = await _gameLauncher.LaunchAsync(Instance, allowMultipleInstances: true, log =>
+        {
+            _uiContext.Post(_ => ConsoleLogs.Add($"[{DateTime.Now:HH:mm:ss}] {log}"), null);
+        }, CancellationToken.None).ConfigureAwait(true);
+
+        if (!result.Success)
+        {
+            StatusMessage = $"❌ {result.Message}";
+            ConsoleLogs.Add($"[{DateTime.Now:HH:mm:ss}] Additional launch error: {result.Message}");
+        }
+        else
+        {
+            StatusMessage = "🎮 Additional instance launched.";
         }
     }
 

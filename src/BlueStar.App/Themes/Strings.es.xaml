@@ -1511,6 +1511,9 @@
     <!-- Mods Tab & Modpacks Localization Additions -->
     <sys:String x:Key="String_OpenNativeModsFolder">Abrir carpeta de mods nativos</sys:String>
     <sys:String x:Key="String_OpenBepInExFolder">Abrir carpeta BepInEx</sys:String>
+    <sys:String x:Key="String_OpenUe4ssFolder">Abrir carpeta UE4SS</sys:String>
+    <sys:String x:Key="String_OverviewNativeGroup">nativos</sys:String>
+    <sys:String x:Key="String_LaunchAdditionalInstanceTooltip">Iniciar otra instancia a la vez (ReFix LAN / Mixed)</sys:String>
     <sys:String x:Key="String_NativeModsTitle">Mods Nativos</sys:String>
     <sys:String x:Key="String_ModInstalledSingular">1 mod instalado</sys:String>
     <sys:String x:Key="String_ModsInstalledPlural">{0} mods instalados</sys:String>

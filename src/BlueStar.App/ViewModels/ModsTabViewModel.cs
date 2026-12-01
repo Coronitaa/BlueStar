@@ -2042,6 +2042,14 @@ public sealed partial class ModsTabViewModel : ObservableObject
 
     public int BepInExModsCount => Items.Count(i => i.IsBepInEx);
 
+    public int BepInExOnlyModsCount => Items.Count(i =>
+        string.Equals(i.LoaderKind, "BepInEx", StringComparison.OrdinalIgnoreCase) ||
+        (i.LoaderKind == null && i.IsBepInEx && !IsUe4ssEngine));
+
+    public int Ue4ssOnlyModsCount => Items.Count(i =>
+        string.Equals(i.LoaderKind, "UE4SS", StringComparison.OrdinalIgnoreCase) ||
+        (i.LoaderKind == null && i.IsBepInEx && IsUe4ssEngine));
+
     public string WorkshopModsStatsSummary => WorkshopModsCount == 1
         ? T("String_ModInstalledSingular", "1 mod instalado")
         : string.Format(T("String_ModsInstalledPlural", "{0} mods instalados"), WorkshopModsCount);
@@ -2104,6 +2112,9 @@ public sealed partial class ModsTabViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(IsBepInExCardVisible))]
     [NotifyPropertyChangedFor(nameof(HasAnyModLoaderCard))]
     [NotifyPropertyChangedFor(nameof(HasBothModLoaderCards))]
+    [NotifyPropertyChangedFor(nameof(CanConfigureUe4ss))]
+    [NotifyPropertyChangedFor(nameof(ExistingEngineFolderPath))]
+    [NotifyPropertyChangedFor(nameof(CanOpenEngineFolder))]
     private bool _isEngineInstalled;
 
     [ObservableProperty]
@@ -2116,6 +2127,8 @@ public sealed partial class ModsTabViewModel : ObservableObject
     public string ModEngineTitle => !string.IsNullOrWhiteSpace(EngineName)
         ? EngineName
         : (IsEngineSupported ? "BepInEx" : "Mods Nativos");
+
+    private string? _engineReleasesLoader;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanInteractWithEngine))]
@@ -2164,6 +2177,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     {
         var instance = Instance;
         if (instance == null || string.IsNullOrWhiteSpace(instance.InstallPath)) return;
+        var targetId = instance.Id;
 
         if (IsUnrealInstance(instance))
         {
@@ -2176,31 +2190,47 @@ public sealed partial class ModsTabViewModel : ObservableObject
                       && instance.Engine?.Type != EngineType.UnrealEngine;
         IsEngineSupported = isUnity;
         EngineName = isUnity ? "BepInEx" : null;
+        OnPropertyChanged(nameof(IsUe4ssEngine));
+        OnPropertyChanged(nameof(CanConfigureUe4ss));
         OnPropertyChanged(nameof(IsBepInExCardVisible));
         OnPropertyChanged(nameof(HasAnyModLoaderCard));
         OnPropertyChanged(nameof(HasBothModLoaderCards));
+        NotifyEngineFolderState();
 
         if (!isUnity || _bepInExService == null)
         {
             IsEngineInstalled = false;
             EngineVersion = null;
+            if (!isUnity)
+            {
+                _engineReleasesLoader = null;
+                AvailableEngineReleases.Clear();
+                SelectedEngineRelease = null;
+            }
             return;
         }
 
         try
         {
             IsLoadingEngine = true;
-            IsEngineInstalled = _bepInExService.IsInstalled(instance.InstallPath);
-            EngineVersion = await _bepInExService.GetInstalledVersionAsync(instance.InstallPath, CancellationToken.None).ConfigureAwait(true);
+            var installed = _bepInExService.IsInstalled(instance.InstallPath);
+            var version = await _bepInExService.GetInstalledVersionAsync(instance.InstallPath, CancellationToken.None).ConfigureAwait(true);
+            if (Instance?.Id != targetId) return;
+
+            IsEngineInstalled = installed;
+            EngineVersion = version;
 
             // Only builds that can work for this game: Mono vs IL2CPP and x64 vs x86 decide which BepInEx loads at all.
             var all = await _bepInExService.GetAvailableReleasesAsync(true, CancellationToken.None).ConfigureAwait(true);
+            if (Instance?.Id != targetId) return;
+
             var compatible = BepInExReleaseSelector.ForEngine(all, instance.Engine);
-            if (!compatible.SequenceEqual(AvailableEngineReleases))
+            if (_engineReleasesLoader != "BepInEx" || !compatible.SequenceEqual(AvailableEngineReleases))
             {
                 AvailableEngineReleases.Clear();
                 foreach (var r in compatible) AvailableEngineReleases.Add(r);
                 SelectedEngineRelease = null;
+                _engineReleasesLoader = "BepInEx";
             }
 
             if (SelectedEngineRelease == null && AvailableEngineReleases.Count > 0)
@@ -2217,10 +2247,14 @@ public sealed partial class ModsTabViewModel : ObservableObject
         }
         finally
         {
-            IsLoadingEngine = false;
-            OnPropertyChanged(nameof(IsVersionDifferent));
-            OnPropertyChanged(nameof(CanShowEngineActionButton));
-            OnPropertyChanged(nameof(EngineActionButtonText));
+            if (Instance?.Id == targetId)
+            {
+                IsLoadingEngine = false;
+                OnPropertyChanged(nameof(IsVersionDifferent));
+                OnPropertyChanged(nameof(CanShowEngineActionButton));
+                OnPropertyChanged(nameof(EngineActionButtonText));
+                NotifyEngineFolderState();
+            }
         }
     }
 
@@ -2488,30 +2522,45 @@ public sealed partial class ModsTabViewModel : ObservableObject
 
     private async Task CheckAndLoadUe4ssAsync(GameInstance instance)
     {
+        var targetId = instance.Id;
         IsEngineSupported = true;
         EngineName = "UE4SS";
         OnPropertyChanged(nameof(IsUe4ssEngine));
+        OnPropertyChanged(nameof(CanConfigureUe4ss));
         OnPropertyChanged(nameof(IsBepInExCardVisible));
         OnPropertyChanged(nameof(HasAnyModLoaderCard));
         OnPropertyChanged(nameof(HasBothModLoaderCards));
+        NotifyEngineFolderState();
 
         if (_ue4ssService == null)
         {
             IsEngineInstalled = false;
             EngineVersion = null;
+            _engineReleasesLoader = "UE4SS";
+            AvailableEngineReleases.Clear();
+            SelectedEngineRelease = null;
             return;
         }
 
         try
         {
             IsLoadingEngine = true;
-            IsEngineInstalled = _ue4ssService.IsInstalled(instance.InstallPath);
-            EngineVersion = await _ue4ssService.GetInstalledVersionAsync(instance.InstallPath, CancellationToken.None).ConfigureAwait(true);
+            var installed = _ue4ssService.IsInstalled(instance.InstallPath);
+            var version = await _ue4ssService.GetInstalledVersionAsync(instance.InstallPath, CancellationToken.None).ConfigureAwait(true);
+            if (Instance?.Id != targetId) return;
 
-            if (AvailableEngineReleases.Count == 0)
+            IsEngineInstalled = installed;
+            EngineVersion = version;
+
+            if (_engineReleasesLoader != "UE4SS" || AvailableEngineReleases.Count == 0)
             {
                 var releases = await _ue4ssService.GetAvailableReleasesAsync(CancellationToken.None).ConfigureAwait(true);
+                if (Instance?.Id != targetId) return;
+
+                AvailableEngineReleases.Clear();
                 foreach (var r in releases) AvailableEngineReleases.Add(r);
+                SelectedEngineRelease = null;
+                _engineReleasesLoader = "UE4SS";
             }
 
             if (SelectedEngineRelease == null && AvailableEngineReleases.Count > 0)
@@ -2528,11 +2577,15 @@ public sealed partial class ModsTabViewModel : ObservableObject
         }
         finally
         {
-            IsLoadingEngine = false;
-            OnPropertyChanged(nameof(CanConfigureUe4ss));
-            OnPropertyChanged(nameof(IsVersionDifferent));
-            OnPropertyChanged(nameof(CanShowEngineActionButton));
-            OnPropertyChanged(nameof(EngineActionButtonText));
+            if (Instance?.Id == targetId)
+            {
+                IsLoadingEngine = false;
+                OnPropertyChanged(nameof(CanConfigureUe4ss));
+                OnPropertyChanged(nameof(IsVersionDifferent));
+                OnPropertyChanged(nameof(CanShowEngineActionButton));
+                OnPropertyChanged(nameof(EngineActionButtonText));
+                NotifyEngineFolderState();
+            }
         }
     }
 
@@ -2616,22 +2669,69 @@ public sealed partial class ModsTabViewModel : ObservableObject
         Ue4ssSettings.Open(target.Directory, Ue4ssPaths.DetectEngineVersion(target.ExePath));
     }
 
+    /// <summary>
+    /// Existing mod loader directory on disk matching the instance's engine
+    /// (<c>ue4ss\Mods</c>/<c>ue4ss</c> for Unreal Engine; <c>BepInEx\plugins</c>/<c>BepInEx</c> for Unity/compatible),
+    /// or <c>null</c> if that directory does not exist yet. Never creates folders or returns BepInEx for Unreal.
+    /// </summary>
+    public string? ExistingEngineFolderPath
+    {
+        get
+        {
+            var inst = Instance;
+            if (inst == null || string.IsNullOrWhiteSpace(inst.InstallPath) || !Directory.Exists(inst.InstallPath))
+                return null;
+
+            if (IsUnrealInstance(inst))
+            {
+                var ueDir = _ue4ssService?.ResolveTargetDirectory(inst.InstallPath)
+                            ?? Ue4ssPaths.ResolveTarget(inst.InstallPath)?.Directory;
+                if (string.IsNullOrWhiteSpace(ueDir)) return null;
+
+                var modsDir = Ue4ssPaths.ModsDirectory(ueDir);
+                if (Directory.Exists(modsDir)) return modsDir;
+
+                var baseDir = Ue4ssPaths.BaseDirectory(ueDir);
+                return Directory.Exists(baseDir) ? baseDir : null;
+            }
+
+            var isUnity = inst.Engine?.Supports(EngineCapabilities.BepInExSupported) == true
+                          || inst.Engine?.Type == EngineType.Unity;
+            var root = UnityGameRoot(inst);
+            var bepPlugins = Path.Combine(root, "BepInEx", "plugins");
+            var bepBase = Path.Combine(root, "BepInEx");
+
+            if (!isUnity && !Directory.Exists(bepBase)) return null;
+            if (Directory.Exists(bepPlugins)) return bepPlugins;
+            return Directory.Exists(bepBase) ? bepBase : null;
+        }
+    }
+
+    public bool CanOpenEngineFolder => !string.IsNullOrWhiteSpace(ExistingEngineFolderPath);
+
+    public string OpenEngineFolderTooltip => IsUe4ssEngine
+        ? T("String_OpenUe4ssFolder", "Open UE4SS folder")
+        : T("String_OpenBepInExFolder", "Open BepInEx folder");
+
+    private void NotifyEngineFolderState()
+    {
+        OnPropertyChanged(nameof(ExistingEngineFolderPath));
+        OnPropertyChanged(nameof(CanOpenEngineFolder));
+        OnPropertyChanged(nameof(OpenEngineFolderTooltip));
+    }
+
     [RelayCommand]
     public void OpenEngineFolder()
     {
-        var instance = Instance;
-        if (instance == null || string.IsNullOrWhiteSpace(instance.InstallPath)) return;
-        var bepFolder = Path.Combine(UnityGameRoot(instance), "BepInEx");
-        var ueDir = IsUnrealInstance(instance) ? _ue4ssService?.ResolveTargetDirectory(instance.InstallPath) : null;
-        if (ueDir != null) bepFolder = Ue4ssPaths.BaseDirectory(ueDir);
-        var target = Directory.Exists(bepFolder) ? bepFolder : instance.InstallPath;
+        var target = ExistingEngineFolderPath;
+        if (string.IsNullOrWhiteSpace(target) || !Directory.Exists(target)) return;
         try
         {
             Process.Start(new ProcessStartInfo { FileName = target, UseShellExecute = true });
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Failed to open BepInEx folder {Path}", target);
+            _logger.LogWarning(ex, "Failed to open mod loader folder {Path}", target);
         }
     }
 
@@ -2902,12 +3002,33 @@ public sealed partial class ModsTabViewModel : ObservableObject
         {
             Items.Clear();
             FilteredItems.Clear();
+            AvailableEngineReleases.Clear();
             SearchText = string.Empty;
             SelectedFilter = "All";
         });
+        _engineReleasesLoader = null;
+        SelectedEngineRelease = null;
+        EngineName = null;
+        EngineVersion = null;
+        IsEngineInstalled = false;
+        IsEngineSupported = false;
+        IsLoadingEngine = false;
+        WorkshopDirectoryPath = null;
+        _fallbackNativeModsDir = null;
+        BepInExDirectoryPath = null;
+        ModsDirectoryPath = string.Empty;
         StatusMessage = null;
         IsStatusError = false;
         CancelPendingPlan();
+
+        OnPropertyChanged(nameof(IsUe4ssEngine));
+        OnPropertyChanged(nameof(CanConfigureUe4ss));
+        OnPropertyChanged(nameof(IsNativeModsCardVisible));
+        OnPropertyChanged(nameof(IsWorkshopCardVisible));
+        OnPropertyChanged(nameof(IsBepInExCardVisible));
+        OnPropertyChanged(nameof(HasAnyModLoaderCard));
+        OnPropertyChanged(nameof(HasBothModLoaderCards));
+        NotifyEngineFolderState();
 
         if (instance != null)
         {
@@ -2981,6 +3102,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
             _fallbackNativeModsDir = fallbackNativeModsDir;
             BepInExDirectoryPath = bepInExDir;
             ModsDirectoryPath = modsDir;
+            NotifyEngineFolderState();
 
             var ledger = _pipeline != null
                 ? await _pipeline.GetLedgerAsync(instance, CancellationToken.None).ConfigureAwait(true)
@@ -3361,23 +3483,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
     public void OpenNativeModsFolder() => OpenWorkshopFolder();
 
     [RelayCommand]
-    public void OpenBepInExFolder()
-    {
-        var target = !string.IsNullOrWhiteSpace(BepInExDirectoryPath)
-            ? BepInExDirectoryPath
-            : Path.Combine(Instance == null ? "" : UnityGameRoot(Instance), "BepInEx", "plugins");
-        if (string.IsNullOrWhiteSpace(target)) return;
-
-        try
-        {
-            Directory.CreateDirectory(target);
-            Process.Start(new ProcessStartInfo { FileName = target, UseShellExecute = true });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to open BepInEx folder {Path}", target);
-        }
-    }
+    public void OpenBepInExFolder() => OpenEngineFolder();
 
     [RelayCommand]
     public void OpenModsFolder()
@@ -3481,7 +3587,10 @@ public sealed partial class ModsTabViewModel : ObservableObject
             }
         }
 
-        var isBepInEx = record.Files.Any(f => f.RelativePath.StartsWith("BepInEx", StringComparison.OrdinalIgnoreCase) || IsUe4ssModPath(f.RelativePath));
+        var isUe4ssMod = record.Files.Any(f => IsUe4ssModPath(f.RelativePath));
+        var isBepInExMod = record.Files.Any(f => f.RelativePath.StartsWith("BepInEx", StringComparison.OrdinalIgnoreCase));
+        var isBepInEx = isBepInExMod || isUe4ssMod;
+        var loaderKind = isUe4ssMod ? "UE4SS" : (isBepInExMod ? "BepInEx" : null);
 
         return new()
         {
@@ -3502,6 +3611,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
             IsEnabled = isEnabled,
             IsManaged = true,
             IsBepInEx = isBepInEx,
+            LoaderKind = loaderKind,
             PageUrl = ResolveModPageUrl(record),
             IconUrl = ResolveModIconUrl(record)
         };
@@ -3532,8 +3642,12 @@ public sealed partial class ModsTabViewModel : ObservableObject
 
     private ModListItem FromLegacy(ModItem mod)
     {
-        var isBepInEx = mod.Category?.Contains("BepInEx", StringComparison.OrdinalIgnoreCase) == true ||
-                        (!string.IsNullOrWhiteSpace(mod.FilePath) && (mod.FilePath.IndexOf("BepInEx", StringComparison.OrdinalIgnoreCase) >= 0 || IsUe4ssModPath(mod.FilePath)));
+        var isUe4ssMod = mod.Category?.Contains("UE4SS", StringComparison.OrdinalIgnoreCase) == true ||
+                         (!string.IsNullOrWhiteSpace(mod.FilePath) && IsUe4ssModPath(mod.FilePath));
+        var isBepInExMod = mod.Category?.Contains("BepInEx", StringComparison.OrdinalIgnoreCase) == true ||
+                           (!string.IsNullOrWhiteSpace(mod.FilePath) && mod.FilePath.IndexOf("BepInEx", StringComparison.OrdinalIgnoreCase) >= 0);
+        var isBepInEx = isBepInExMod || isUe4ssMod;
+        var loaderKind = isUe4ssMod ? "UE4SS" : (isBepInExMod ? "BepInEx" : null);
 
         var isWorkshop = mod.Category?.Contains("Workshop", StringComparison.OrdinalIgnoreCase) == true ||
                          (!string.IsNullOrWhiteSpace(mod.FilePath) && (
@@ -3551,12 +3665,15 @@ public sealed partial class ModsTabViewModel : ObservableObject
             }
         }
 
-        var sourceLabel = isWorkshop ? "Steam Workshop" : (isBepInEx ? "BepInEx" : T("String_ModSourceDetected", "Found on disk"));
+        var sourceLabel = isWorkshop
+            ? "Steam Workshop"
+            : (loaderKind ?? T("String_ModSourceDetected", "Found on disk"));
 
         return new()
         {
             Id = mod.Id,
             IsBepInEx = isBepInEx,
+            LoaderKind = loaderKind,
             Name = mod.Name,
             Version = mod.Version,
             SourceLabel = sourceLabel,

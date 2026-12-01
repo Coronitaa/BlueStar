@@ -31,6 +31,13 @@ public interface IGameLauncher
     Task<GameLaunchResult> LaunchAsync(GameInstance instance, Action<string>? onLog = null, CancellationToken ct = default);
 
     /// <summary>
+    /// Launches a game instance asynchronously, optionally allowing a concurrent additional process
+    /// (for LAN / Mixed multi-window sessions). Playtime is still counted once while at least one process lives.
+    /// </summary>
+    Task<GameLaunchResult> LaunchAsync(GameInstance instance, bool allowMultipleInstances, Action<string>? onLog = null, CancellationToken ct = default)
+        => LaunchAsync(instance, onLog, ct);
+
+    /// <summary>
     /// Terminates a running game instance.
     /// </summary>
     Task<bool> KillAsync(Guid instanceId);

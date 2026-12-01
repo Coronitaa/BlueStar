@@ -678,6 +678,10 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
                         _ = _instanceManager.UpdateAsync(i with { Status = InstanceStatus.Ready }, CancellationToken.None);
                     }
                 }
+                else if (_gameLauncher.IsRunning(i.Id))
+                {
+                    status = InstanceStatus.Running;
+                }
 
                 return i with
                 {

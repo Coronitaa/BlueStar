@@ -255,6 +255,18 @@
                                     </Style>
                                 </Button.Style>
                             </Button>
+
+                            <!-- Small button next to Stop to launch an extra concurrent window (only for ReFix LAN / Mixed) -->
+                            <Button Style="{StaticResource SecondaryButton}"
+                                    Margin="8,0,0,0"
+                                    Width="40" Height="42" Padding="0"
+                                    VerticalAlignment="Center"
+                                    Visibility="{Binding CanLaunchAdditionalInstance, Converter={StaticResource BoolToVisibilityConverter}}"
+                                    ToolTip="{DynamicResource String_LaunchAdditionalInstanceTooltip}"
+                                    Command="{Binding LaunchAdditionalInstanceCommand}">
+                                <Path Data="{StaticResource IconPlus}" Fill="{StaticResource PlayBrush}"
+                                      Stretch="Uniform" Width="15" Height="15" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                            </Button>
                         </StackPanel>
                     </Grid>
                 </Border>
@@ -2335,9 +2347,11 @@
                                 </StackPanel>
                             </StackPanel>
 
-                            <!-- Action: Open BepInEx Folder Button -->
+                            <!-- Action: Open Mod Loader Folder Button (enabled only when matching engine directory exists) -->
                             <Button Grid.Column="2" Style="{StaticResource GhostButton}" Width="32" Height="32" Padding="0"
-                                    Command="{Binding OpenBepInExFolderCommand}" ToolTip="{DynamicResource String_OpenBepInExFolder}"
+                                    Command="{Binding OpenEngineFolderCommand}"
+                                    ToolTip="{Binding OpenEngineFolderTooltip}"
+                                    IsEnabled="{Binding CanOpenEngineFolder}"
                                     VerticalAlignment="Center">
                                 <Path Data="{StaticResource IconFolder}" Fill="{StaticResource SecondaryTextBrush}" Width="14" Height="14" Stretch="Uniform" VerticalAlignment="Center" HorizontalAlignment="Center"/>
                             </Button>
