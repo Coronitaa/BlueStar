@@ -199,6 +199,8 @@
     <sys:String x:Key="String_UiImportDepotBox">Importar archivo de DepotBox</sys:String>
     <sys:String x:Key="String_UiImportFolder">Importar una carpeta de juego</sys:String>
     <sys:String x:Key="String_UiImportSteamGame">Importar un juego instalado de Steam</sys:String>
+    <sys:String x:Key="String_UiImportEpicGame">Importar juego de Epic Games</sys:String>
+    <sys:String x:Key="String_UiImportMicrosoftGame">Importar juego de Microsoft Store</sys:String>
     <sys:String x:Key="String_UiImportFrom">Importar instancia desde</sys:String>
     <sys:String x:Key="String_UiInspectingFolder">Analizando la carpeta, el motor y el AppID de Steam...</sys:String>
     <sys:String x:Key="String_UiInstallWebView2">Instalar WebView2</sys:String>

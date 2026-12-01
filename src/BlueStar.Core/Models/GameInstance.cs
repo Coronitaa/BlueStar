@@ -191,9 +191,9 @@ public record GameInstance
     public bool DlcUnlockerInstalled { get; init; } = false;
 
     /// <summary>
-    /// Gets or sets the DLC unlocker method to use for this instance ("CreamAPI" or "SmokeAPI"). Default is "CreamAPI".
+    /// Gets or sets the DLC unlocker method to use for this instance ("SmokeAPI" or "CreamAPI"). Default is "SmokeAPI".
     /// </summary>
-    public string DlcUnlockerMethod { get; init; } = "CreamAPI";
+    public string DlcUnlockerMethod { get; init; } = "SmokeAPI";
 
     /// <summary>
     /// Gets or sets whether to create a Desktop shortcut upon completion of the game download.

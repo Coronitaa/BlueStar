@@ -1428,6 +1428,20 @@ public partial class MainViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
+    public async Task SidebarImportEpicAsync()
+    {
+        IsSidebarImportMenuOpen = false;
+        await HomeViewModel.OpenEpicImportModalAsync();
+    }
+
+    [RelayCommand]
+    public async Task SidebarImportMicrosoftAsync()
+    {
+        IsSidebarImportMenuOpen = false;
+        await HomeViewModel.OpenMicrosoftImportModalAsync();
+    }
+
+    [RelayCommand]
     public void SidebarImportZip()
     {
         IsSidebarImportMenuOpen = false;

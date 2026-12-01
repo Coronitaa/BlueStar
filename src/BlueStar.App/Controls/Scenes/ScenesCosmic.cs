@@ -135,14 +135,8 @@ internal static class ScenesCosmic
                         dc.DrawGeometry(Lin(new Point(0, 0), new Point(1, 1), (0, A(Colors.White, 0.02 + 0.10 * lit * facing)), (1, A(edge, 0.01 + 0.03 * lit))), Pn(Colors.White, 0.8, 0.05 + 0.12 * lit * lit), Poly(tri));
                     }
                 }
-            for (var i = 0; i < 5; i++)
-            {
-                var sx = r.NextDouble() * w;
-                dc.DrawLine(Pn(Colors.White, 1, 0.12 + 0.12 * r.NextDouble()), new Point(sx + h * 0.2, 0), new Point(sx - h * 0.1, h * (0.4 + 0.5 * r.NextDouble())));
-            }
-            // glossy floor: a mirrored band that fades
+            // glossy floor: subtle dark reflection gradient without a hard horizontal seam
             dc.DrawRectangle(V((0, A(edge, 0.0)), (0.2, A(edge, 0.08)), (1, A(Colors.Black, 0.4))), null, new Rect(0, h * 0.72, w, h * 0.28));
-            dc.DrawRectangle(Br(Colors.White, 0.22), null, new Rect(0, h * 0.72, w, 1));
             Glow(dc, w * 0.15, 0, w * 0.5, edge, 0.16);
             Vignette(dc, w, h, 0.5);
         });

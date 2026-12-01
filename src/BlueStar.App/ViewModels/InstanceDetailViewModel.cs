@@ -1921,7 +1921,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
     public string InstanceDlcUnlockerMethod
     {
-        get => Instance?.DlcUnlockerMethod ?? "CreamAPI";
+        get => Instance?.DlcUnlockerMethod ?? "SmokeAPI";
         set
         {
             if (Instance != null && Instance.DlcUnlockerMethod != value)
@@ -2056,7 +2056,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             {
                 InstallModalDlcMethod = !string.IsNullOrWhiteSpace(Instance?.DlcUnlockerMethod)
                     ? Instance!.DlcUnlockerMethod
-                    : "CreamAPI";
+                    : "SmokeAPI";
             }
             finally
             {
@@ -2318,7 +2318,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         try
         {
             InstallModalDlcMethod = InstallModalDlcs.Any(d => d.IsSelected)
-                ? (!string.IsNullOrWhiteSpace(Instance.DlcUnlockerMethod) ? Instance.DlcUnlockerMethod : "CreamAPI")
+                ? (!string.IsNullOrWhiteSpace(Instance.DlcUnlockerMethod) ? Instance.DlcUnlockerMethod : "SmokeAPI")
                 : string.Empty;
         }
         finally
@@ -3359,6 +3359,20 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         HasGameUpdateAvailable = false;
         StatusMessage = null;
         NewsItems.Clear();
+        GenreTags = new ObservableCollection<string>();
+        FeatureTags = new ObservableCollection<string>();
+        CommunityTags = new ObservableCollection<string>();
+        OnPropertyChanged(nameof(HasScreenshots));
+        OnPropertyChanged(nameof(HasThumbScreenshots));
+        OnPropertyChanged(nameof(HasNewsItems));
+        OnPropertyChanged(nameof(HasGenreTags));
+        OnPropertyChanged(nameof(HasFeatureTags));
+        OnPropertyChanged(nameof(HasCommunityTags));
+        OnPropertyChanged(nameof(HasAnyTags));
+
+        IsLoadingInstance = true;
+        IsLoadingCover = true;
+        IsLoadingSteamShowcase = newInstance.AppId > 0 && _metadataProvider is BlueStar.Infrastructure.Metadata.SteamStoreApiClient;
 
         ConfiguredExecutablePath = newInstance.ExecutablePath ?? string.Empty;
         InstanceAlias = newInstance.Name ?? string.Empty;
@@ -3382,6 +3396,8 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     {
         if (_isDisposed) return;
         ResetForNewInstance(instance);
+        var targetId = instance.Id;
+        var token = _instanceLoadCts?.Token ?? _cts.Token;
         try
         {
             var cleanGameName = CleanName(instance.Name) ?? instance.Name;
@@ -3424,57 +3440,65 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                 };
             }).ToList().AsReadOnly();
 
-            var installPath = instance.InstallPath;
-            if (!string.IsNullOrWhiteSpace(installPath) && !Directory.Exists(installPath))
+            var (installPath, exe, status) = await Task.Run(() =>
             {
-                var candidate = PathHelper.EnsureGameSubfolder(installPath, cleanGameName);
-                if (Directory.Exists(candidate))
+                var resolvedPath = instance.InstallPath;
+                if (!string.IsNullOrWhiteSpace(resolvedPath) && !Directory.Exists(resolvedPath))
                 {
-                    installPath = candidate;
+                    var candidate = PathHelper.EnsureGameSubfolder(resolvedPath, cleanGameName);
+                    if (Directory.Exists(candidate))
+                    {
+                        resolvedPath = candidate;
+                    }
                 }
-            }
+
+                var resolvedExe = instance.ExecutablePath;
+                if (string.IsNullOrWhiteSpace(resolvedExe) && !string.IsNullOrWhiteSpace(resolvedPath))
+                {
+                    resolvedExe = _engineDetector.FindPrimaryExecutable(resolvedPath, cleanGameName);
+                }
+
+                var resolvedStatus = instance.Status;
+                if (resolvedStatus == InstanceStatus.NotInstalled && !string.IsNullOrWhiteSpace(resolvedPath) && Directory.Exists(resolvedPath))
+                {
+                    var exes = ShortcutHelper.FindGameExecutables(resolvedPath, cleanGameName);
+                    bool hasDownloadedDepots = depotList.Count > 0 && depotList.All(d => d.IsDownloaded);
+
+                    if (instance.Origin == InstanceOrigin.DepotBox)
+                    {
+                        if (hasDownloadedDepots)
+                        {
+                            resolvedStatus = InstanceStatus.Ready;
+                        }
+                    }
+                    else
+                    {
+                        if (exes.Count > 0 || hasDownloadedDepots || (!string.IsNullOrWhiteSpace(resolvedExe) && File.Exists(resolvedExe)))
+                        {
+                            resolvedStatus = InstanceStatus.Ready;
+                        }
+                    }
+                }
+
+                return (resolvedPath, resolvedExe, resolvedStatus);
+            }, token).ConfigureAwait(true);
+
+            if (_isDisposed || token.IsCancellationRequested || Instance?.Id != targetId) return;
 
             // Engine detection if missing or generic
             var engine = instance.Engine;
             if ((engine == null || engine.Type == EngineType.Generic) && 
                 !string.IsNullOrWhiteSpace(installPath) && 
-                Directory.Exists(installPath) && 
-                Directory.EnumerateFileSystemEntries(installPath).Any())
+                await Task.Run(() => Directory.Exists(installPath) && Directory.EnumerateFileSystemEntries(installPath).Any(), token).ConfigureAwait(true))
             {
-                var detected = await _engineDetector.DetectEngineAsync(installPath, CancellationToken.None).ConfigureAwait(true);
+                var detected = await _engineDetector.DetectEngineAsync(installPath, token).ConfigureAwait(true);
                 if (detected != null && (engine == null || detected.Type != EngineType.Generic))
                 {
                     engine = detected;
                 }
             }
 
-            var exe = instance.ExecutablePath;
-            if (string.IsNullOrWhiteSpace(exe) && !string.IsNullOrWhiteSpace(installPath))
-            {
-                exe = _engineDetector.FindPrimaryExecutable(installPath, cleanGameName);
-            }
-
-            var status = instance.Status;
-            if (status == InstanceStatus.NotInstalled && !string.IsNullOrWhiteSpace(installPath) && Directory.Exists(installPath))
-            {
-                var exes = ShortcutHelper.FindGameExecutables(installPath, cleanGameName);
-                bool hasDownloadedDepots = depotList.Count > 0 && depotList.All(d => d.IsDownloaded);
-                
-                if (instance.Origin == InstanceOrigin.DepotBox)
-                {
-                    if (hasDownloadedDepots)
-                    {
-                        status = InstanceStatus.Ready;
-                    }
-                }
-                else
-                {
-                    if (exes.Count > 0 || hasDownloadedDepots || (!string.IsNullOrWhiteSpace(exe) && File.Exists(exe)))
-                    {
-                        status = InstanceStatus.Ready;
-                    }
-                }
-            }
+            if (_isDisposed || token.IsCancellationRequested || Instance?.Id != targetId) return;
 
             Instance = instance with
             {
@@ -3736,10 +3760,18 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             ActiveJob = _downloadQueueManager.Queue.FirstOrDefault(j => j.Instance.Id == Instance.Id);
             NotifyDownloadProps();
         }
+        catch (OperationCanceledException) { }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to load instance details for {Name}", instance.Name);
             _notificationService?.ShowError("Failed to Load Game", ex.Message);
+        }
+        finally
+        {
+            if (!_isDisposed && Instance?.Id == targetId)
+            {
+                IsLoadingInstance = false;
+            }
         }
     }
 
@@ -4848,7 +4880,32 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     public bool HasNewsItems => NewsItems.Count > 0;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowAboutSkeleton))]
+    [NotifyPropertyChangedFor(nameof(ShowMediaSkeleton))]
+    [NotifyPropertyChangedFor(nameof(ShowHeroTagsSkeleton))]
+    [NotifyPropertyChangedFor(nameof(ShowTagsSkeleton))]
     private bool _isLoadingSteamShowcase;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowAboutSkeleton))]
+    [NotifyPropertyChangedFor(nameof(ShowHeroTagsSkeleton))]
+    [NotifyPropertyChangedFor(nameof(ShowStatusRowSkeleton))]
+    private bool _isLoadingInstance;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowCoverSkeleton))]
+    [NotifyPropertyChangedFor(nameof(ShowHeroSkeleton))]
+    private bool _isLoadingCover;
+
+    public bool ShowCoverSkeleton => IsLoadingCover && CoverBannerImage == null;
+    public bool ShowHeroSkeleton => IsLoadingCover && HeroBannerImage == null;
+    public bool ShowHeroTagsSkeleton => (IsLoadingInstance || IsLoadingSteamShowcase) && HeroTags.Count == 0;
+    public bool ShowAboutSkeleton => (IsLoadingInstance || IsLoadingSteamShowcase)
+        && string.IsNullOrWhiteSpace(Instance?.Metadata?.AboutTheGame)
+        && string.IsNullOrWhiteSpace(Instance?.Metadata?.Description);
+    public bool ShowMediaSkeleton => IsLoadingSteamShowcase && !HasScreenshots;
+    public bool ShowTagsSkeleton => IsLoadingSteamShowcase && !HasAnyTags;
+    public bool ShowStatusRowSkeleton => IsLoadingInstance && string.IsNullOrEmpty(InstalledVersionText);
 
     /// <summary>Gets the long store copy, falling back to the one-line summary.</summary>
     public string AboutGameText =>
@@ -5092,6 +5149,11 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         OnPropertyChanged(nameof(HasFeatureTags));
         OnPropertyChanged(nameof(HasCommunityTags));
         OnPropertyChanged(nameof(HasAnyTags));
+        OnPropertyChanged(nameof(ShowAboutSkeleton));
+        OnPropertyChanged(nameof(ShowMediaSkeleton));
+        OnPropertyChanged(nameof(ShowTagsSkeleton));
+        OnPropertyChanged(nameof(ShowStatusRowSkeleton));
+        OnPropertyChanged(nameof(ShowHeroTagsSkeleton));
     }
 
     /// <summary>Measures the install folder so the Overview can show what it occupies on disk.</summary>
@@ -10231,6 +10293,8 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             {
                 OnPropertyChanged(nameof(CoverBannerImage));
                 OnPropertyChanged(nameof(HeroBannerImage));
+                OnPropertyChanged(nameof(ShowCoverSkeleton));
+                OnPropertyChanged(nameof(ShowHeroSkeleton));
             }
         };
 
@@ -10240,6 +10304,8 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             {
                 OnPropertyChanged(nameof(CoverBannerImage));
                 OnPropertyChanged(nameof(HeroBannerImage));
+                OnPropertyChanged(nameof(ShowCoverSkeleton));
+                OnPropertyChanged(nameof(ShowHeroSkeleton));
             }
         };
     }
@@ -10324,6 +10390,19 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                             CancellationToken.None).ConfigureAwait(false);
                     }
                     catch { }
+                    finally
+                    {
+                        if (!_isDisposed && Instance?.Id == id)
+                        {
+                            App.Current?.Dispatcher?.Invoke(() =>
+                            {
+                                if (!_isDisposed && Instance?.Id == id)
+                                {
+                                    IsLoadingCover = false;
+                                }
+                            });
+                        }
+                    }
                 });
             }
 
@@ -10396,8 +10475,14 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                 IconArtwork?.LoadFromFile(iconPath);
                 InstanceBannerArtwork?.LoadFromFile(instanceBannerPath);
                 InstanceLogoArtwork?.LoadFromFile(instanceLogoPath);
+                if (hasAny || Instance.AppId == 0)
+                {
+                    IsLoadingCover = false;
+                }
                 OnPropertyChanged(nameof(CoverBannerImage));
                 OnPropertyChanged(nameof(HeroBannerImage));
+                OnPropertyChanged(nameof(ShowCoverSkeleton));
+                OnPropertyChanged(nameof(ShowHeroSkeleton));
             };
 
             if (App.Current?.Dispatcher != null)
@@ -10426,6 +10511,8 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                 slot.LoadFromFile(path);
                 OnPropertyChanged(nameof(CoverBannerImage));
                 OnPropertyChanged(nameof(HeroBannerImage));
+                OnPropertyChanged(nameof(ShowCoverSkeleton));
+                OnPropertyChanged(nameof(ShowHeroSkeleton));
             }
         }
     }

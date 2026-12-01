@@ -199,6 +199,8 @@
     <sys:String x:Key="String_UiImportDepotBox">Import DepotBox archive</sys:String>
     <sys:String x:Key="String_UiImportFolder">Import existing game folder</sys:String>
     <sys:String x:Key="String_UiImportSteamGame">Import installed Steam game</sys:String>
+    <sys:String x:Key="String_UiImportEpicGame">Import installed Epic game</sys:String>
+    <sys:String x:Key="String_UiImportMicrosoftGame">Import Microsoft Store game</sys:String>
     <sys:String x:Key="String_UiImportFrom">Import instance from</sys:String>
     <sys:String x:Key="String_UiInspectingFolder">Inspecting game folder, engine and Steam AppID...</sys:String>
     <sys:String x:Key="String_UiInstallWebView2">Install WebView2</sys:String>

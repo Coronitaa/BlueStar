@@ -103,7 +103,7 @@ public partial class AboutViewModel : ObservableObject, ISharedViewModel
                 Description = "Universal Steamworks API emulator designed for automated DLC entitlement verification and unlocking.",
                 Author = "acidicoala",
                 License = "GPL-3.0",
-                GitHubUrl = "https://github.com/acidicoala/SmokeAPI",
+                GitHubUrl = "https://github.com/acidicoala/smoke",
                 CategoryBadge = "DLC Unlocker",
                 IsCore = true
             },

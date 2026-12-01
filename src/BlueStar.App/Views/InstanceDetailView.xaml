@@ -86,14 +86,18 @@
                         <ImageBrush ImageSource="{Binding HeroBannerImage}" Stretch="UniformToFill" AlignmentY="Center"
                                     RenderOptions.BitmapScalingMode="HighQuality"/>
                     </Border.Background>
-                    <Border CornerRadius="{StaticResource RadiusLg}">
-                        <Border.Background>
-                            <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-                                <GradientStop Color="#00000000" Offset="0.25"/>
-                                <GradientStop Color="#F0000000" Offset="1"/>
-                            </LinearGradientBrush>
-                        </Border.Background>
-                    </Border>
+                    <Grid>
+                        <Border Style="{StaticResource SkeletonBlock}" CornerRadius="{StaticResource RadiusLg}"
+                                Visibility="{Binding ShowHeroSkeleton, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                        <Border CornerRadius="{StaticResource RadiusLg}">
+                            <Border.Background>
+                                <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                                    <GradientStop Color="#00000000" Offset="0.25"/>
+                                    <GradientStop Color="#F0000000" Offset="1"/>
+                                </LinearGradientBrush>
+                            </Border.Background>
+                        </Border>
+                    </Grid>
                 </Border>
 
                 <!-- ═══ HERO BANNER HEADER ═══ -->
@@ -130,6 +134,8 @@
                                 <Path Data="{StaticResource IconGamepad}" Fill="{StaticResource MutedTextBrush}"
                                       Stretch="Uniform" Width="32" Height="32"
                                       HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                <Border Style="{StaticResource SkeletonBlock}" CornerRadius="8"
+                                        Visibility="{Binding ShowCoverSkeleton, Converter={StaticResource BoolToVisibilityConverter}}"/>
                                 <Image Source="{Binding CoverBannerImage}"
                                        Height="110"
                                        Stretch="Uniform"
@@ -147,6 +153,14 @@
                                            Style="{StaticResource Caption}" Margin="0,0,14,0"/>
                                 <TextBlock Text="{Binding Instance.TotalPlayTime, Converter={StaticResource PlayTimeToFormattedConverter}, StringFormat='Playtime: {0}'}"
                                            Style="{StaticResource Caption}"/>
+                            </StackPanel>
+
+                            <!-- Skeleton placeholder for Hero Tags while loading uncached instance -->
+                            <StackPanel Orientation="Horizontal" Margin="0,4,0,4"
+                                        Visibility="{Binding ShowHeroTagsSkeleton, Converter={StaticResource BoolToVisibilityConverter}}">
+                                <Border Style="{StaticResource SkeletonBlock}" Height="20" Width="78" Margin="0,0,6,0" CornerRadius="{StaticResource RadiusSm}"/>
+                                <Border Style="{StaticResource SkeletonBlock}" Height="20" Width="62" Margin="0,0,6,0" CornerRadius="{StaticResource RadiusSm}"/>
+                                <Border Style="{StaticResource SkeletonBlock}" Height="20" Width="70" CornerRadius="{StaticResource RadiusSm}"/>
                             </StackPanel>
 
                             <!-- Badges: Dynamic Tags from ITagsService -->
@@ -673,9 +687,12 @@
                                         </Grid.ColumnDefinitions>
                                         <StackPanel Grid.Column="0" VerticalAlignment="Center">
                                             <TextBlock Text="{DynamicResource String_AboutGame}" Style="{StaticResource H2}"/>
+                                            <Border Style="{StaticResource SkeletonBlock}" Height="12" Width="180" HorizontalAlignment="Left" Margin="0,6,12,0"
+                                                    Visibility="{Binding ShowAboutSkeleton, Converter={StaticResource BoolToVisibilityConverter}}"/>
                                             <TextBlock Text="{Binding GenresText}" Style="{StaticResource Caption}"
                                                        Foreground="{StaticResource MutedTextBrush}"
-                                                       TextTrimming="CharacterEllipsis" Margin="0,5,12,0"/>
+                                                       TextTrimming="CharacterEllipsis" Margin="0,5,12,0"
+                                                       Visibility="{Binding ShowAboutSkeleton, Converter={StaticResource InverseBoolToVisibilityConverter}}"/>
                                         </StackPanel>
                                         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                                             <Border Background="{StaticResource SuccessBgBrush}" BorderBrush="{StaticResource SuccessBorderBrush}"
@@ -706,8 +723,17 @@
                                         </StackPanel>
                                     </Grid>
 
+                                    <!-- Skeleton description lines while Steam showcase metadata loads -->
+                                    <StackPanel Margin="0,0,0,18"
+                                                Visibility="{Binding ShowAboutSkeleton, Converter={StaticResource BoolToVisibilityConverter}}">
+                                        <Border Style="{StaticResource SkeletonBlock}" Height="13" Margin="0,0,24,8"/>
+                                        <Border Style="{StaticResource SkeletonBlock}" Height="13" Margin="0,0,60,8"/>
+                                        <Border Style="{StaticResource SkeletonBlock}" Height="13" Width="260" HorizontalAlignment="Left"/>
+                                    </StackPanel>
+
                                     <ScrollViewer MaxHeight="230" VerticalScrollBarVisibility="Auto"
-                                                  HorizontalScrollBarVisibility="Disabled" Margin="0,0,0,18">
+                                                  HorizontalScrollBarVisibility="Disabled" Margin="0,0,0,18"
+                                                  Visibility="{Binding ShowAboutSkeleton, Converter={StaticResource InverseBoolToVisibilityConverter}}">
                                         <TextBlock Text="{Binding AboutGameText}" Style="{StaticResource Body}" TextWrapping="Wrap"
                                                    LineHeight="23" MaxWidth="640" HorizontalAlignment="Left" Margin="0,0,10,0"/>
                                     </ScrollViewer>
@@ -756,6 +782,21 @@
                                             </Grid>
                                         </StackPanel>
                                     </Border>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Screenshots loading skeleton while Steam showcase metadata loads -->
+                            <Border Style="{StaticResource Card}" Margin="0,0,0,18"
+                                    Visibility="{Binding ShowMediaSkeleton, Converter={StaticResource BoolToVisibilityConverter}}">
+                                <StackPanel>
+                                    <Border Style="{StaticResource SkeletonBlock}" Height="16" Width="130" HorizontalAlignment="Left" Margin="0,0,0,8"/>
+                                    <Border Style="{StaticResource SkeletonBlock}" Height="12" Width="240" HorizontalAlignment="Left" Margin="0,0,0,14"/>
+                                    <Border Style="{StaticResource SkeletonBlock}" Height="240" CornerRadius="{StaticResource RadiusMd}" Margin="0,0,0,10"/>
+                                    <StackPanel Orientation="Horizontal">
+                                        <Border Style="{StaticResource SkeletonBlock}" Width="150" Height="84" Margin="0,0,8,0"/>
+                                        <Border Style="{StaticResource SkeletonBlock}" Width="150" Height="84" Margin="0,0,8,0"/>
+                                        <Border Style="{StaticResource SkeletonBlock}" Width="150" Height="84"/>
+                                    </StackPanel>
                                 </StackPanel>
                             </Border>
 
@@ -5835,29 +5876,29 @@
                                 <RadioButton Grid.Column="0"
                                              GroupName="InstallModalDlcGroup"
                                              controls:ToggleableRadio.AllowUncheck="True"
-                                             IsChecked="{Binding IsModalCreamApiSelected}"
+                                             IsChecked="{Binding IsModalSmokeApiSelected}"
                                              Style="{StaticResource VersionModeCard}"
                                              Margin="0,0,6,0">
                                     <StackPanel>
                                         <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
-                                            <TextBlock Text="CreamAPI" FontWeight="Bold" FontSize="12" Foreground="{StaticResource PrimaryTextBrush}"/>
+                                            <TextBlock Text="SmokeAPI" FontWeight="Bold" FontSize="12" Foreground="{StaticResource PrimaryTextBrush}"/>
                                             <Border Background="{StaticResource AccentTranslucentBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="5,1" Margin="6,0,0,0">
                                                 <TextBlock Text="{DynamicResource String_UiDefault}" FontSize="9" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}"/>
                                             </Border>
                                         </StackPanel>
-                                        <TextBlock Text="{DynamicResource String_InstallModalCreamApiDesc}"
+                                        <TextBlock Text="{DynamicResource String_InstallModalSmokeApiDesc}"
                                                    FontSize="10" Foreground="{StaticResource SecondaryTextBrush}" TextWrapping="Wrap"/>
                                     </StackPanel>
                                 </RadioButton>
                                 <RadioButton Grid.Column="1"
                                              GroupName="InstallModalDlcGroup"
                                              controls:ToggleableRadio.AllowUncheck="True"
-                                             IsChecked="{Binding IsModalSmokeApiSelected}"
+                                             IsChecked="{Binding IsModalCreamApiSelected}"
                                              Style="{StaticResource VersionModeCard}"
                                              Margin="6,0,0,0">
                                     <StackPanel>
-                                        <TextBlock Text="SmokeAPI" FontWeight="Bold" FontSize="12" Foreground="{StaticResource PrimaryTextBrush}" Margin="0,0,0,2"/>
-                                        <TextBlock Text="{DynamicResource String_InstallModalSmokeApiDesc}"
+                                        <TextBlock Text="CreamAPI" FontWeight="Bold" FontSize="12" Foreground="{StaticResource PrimaryTextBrush}" Margin="0,0,0,2"/>
+                                        <TextBlock Text="{DynamicResource String_InstallModalCreamApiDesc}"
                                                    FontSize="10" Foreground="{StaticResource SecondaryTextBrush}" TextWrapping="Wrap"/>
                                     </StackPanel>
                                 </RadioButton>

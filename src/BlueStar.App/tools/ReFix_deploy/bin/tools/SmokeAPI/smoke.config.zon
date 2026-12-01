@@ -1,0 +1,52 @@
+.{
+    // smoke configuration. Drop this file next to the renamed proxy (e.g. `steam_api64.dll`
+    // or `libsteam_api.so`); smoke reads `smoke.config.zon` from its own directory. Every
+    // field is optional — omit one to take the default shown here. With no config file at
+    // all, smoke uses these defaults (which unlock everything). Restart the game to apply
+    // changes. The format is ZON (Zig Object Notation); `//` line comments are allowed.
+
+    // Config schema version. Leave as-is unless a migration note says otherwise.
+    .version = 4,
+
+    // Write a `smoke.log.jsonl` next to the proxy. Off by default.
+    .logging = false,
+
+    // Ownership status reported for any app/DLC without a specific override below:
+    //   .unlocked — report everything as owned/installed (the usual unlocker behavior)
+    //   .locked   — report everything as not owned
+    //   .original — defer to Steam's real answer
+    .default_app_status = .unlocked,
+
+    // Inject the game's full item-definition set (fetched from Steam once it has loaded them) into
+    // ISteamInventory results. On by default.
+    .auto_inject_inventory = true,
+
+    // Per-app status overrides; these beat `default_app_status`. `id` is the Steam AppID.
+    //   .override_app_status = .{
+    //       .{ .id = 1234, .status = .unlocked },
+    //       .{ .id = 5678, .status = .original },
+    //   },
+    .override_app_status = .{},
+
+    // Per-DLC status overrides; these beat the app-wide override above. `id` is the DLC's
+    // own AppID.
+    //   .override_dlc_status = .{
+    //       .{ .id = 247295, .status = .locked },
+    //   },
+    .override_dlc_status = .{},
+
+    // Extra DLCs to advertise for an app, beyond what Steam and the public list report,
+    // grouped by the owning AppID. Useful for titles whose DLC list smoke cannot discover
+    // automatically.
+    //   .extra_dlcs = .{
+    //       .{ .app_id = 1234, .dlcs = .{
+    //           .{ .id = 1235, .name = "Soundtrack" },
+    //           .{ .id = 1236, .name = "Season Pass" },
+    //       } },
+    //   },
+    .extra_dlcs = .{},
+
+    // Extra ISteamInventory item-definition IDs to inject, in addition to the auto set above.
+    //   .extra_inventory_items = .{ 101, 102, 103 },
+    .extra_inventory_items = .{},
+}

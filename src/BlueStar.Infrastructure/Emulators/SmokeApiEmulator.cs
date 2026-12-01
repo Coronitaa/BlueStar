@@ -53,7 +53,7 @@ public sealed class SmokeApiEmulator : IEmulator
             IsConfigured = isInstalled,
             IsActive = isInstalled,
             StatusMessage = isInstalled ? "Active ● DLCs Unlocked" : "Inactive",
-            BackendInfo = "SmokeAPI v4.x + cream_api.ini hook",
+            BackendInfo = "Smoke v5.x + cream_api.ini hook",
             NetworkInfo = "Steam Offline Emulation Mode",
             ConfigValues = new Dictionary<string, string>
             {

@@ -612,7 +612,7 @@
                                             BorderThickness="1"
                                             CornerRadius="{StaticResource RadiusMd}"
                                             Padding="6"
-                                            Width="220"
+                                            Width="248"
                                             SnapsToDevicePixels="True"
                                             UseLayoutRounding="True">
                                         <Border.Effect>
@@ -644,7 +644,47 @@
                                                 </Grid>
                                             </Button>
 
-                                            <!-- Option 2: Depot ZIP -->
+                                            <!-- Option 2: Epic Games -->
+                                            <Button Style="{StaticResource GhostButton}"
+                                                    HorizontalContentAlignment="Left"
+                                                    Padding="8,8"
+                                                    Margin="0,0,0,2"
+                                                    Command="{Binding SidebarImportEpicCommand}">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="22"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <Path Grid.Column="0" Data="{StaticResource IconEpicGames}" Fill="#E2E8F0"
+                                                          Stretch="Uniform" Width="16" Height="16" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                    <StackPanel Grid.Column="1" Margin="8,0,0,0">
+                                                        <TextBlock Text="Epic Games" FontWeight="SemiBold" FontSize="13"/>
+                                                        <TextBlock Text="{DynamicResource String_UiImportEpicGame}" FontSize="10" Foreground="{StaticResource SecondaryTextBrush}"/>
+                                                    </StackPanel>
+                                                </Grid>
+                                            </Button>
+
+                                            <!-- Option 3: Microsoft Store -->
+                                            <Button Style="{StaticResource GhostButton}"
+                                                    HorizontalContentAlignment="Left"
+                                                    Padding="8,8"
+                                                    Margin="0,0,0,2"
+                                                    Command="{Binding SidebarImportMicrosoftCommand}">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="22"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <Path Grid.Column="0" Data="{StaticResource IconMicrosoftStore}" Fill="#00A4EF"
+                                                          Stretch="Uniform" Width="15" Height="15" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                    <StackPanel Grid.Column="1" Margin="8,0,0,0">
+                                                        <TextBlock Text="Microsoft Store" FontWeight="SemiBold" FontSize="13"/>
+                                                        <TextBlock Text="{DynamicResource String_UiImportMicrosoftGame}" FontSize="10" Foreground="{StaticResource SecondaryTextBrush}"/>
+                                                    </StackPanel>
+                                                </Grid>
+                                            </Button>
+
+                                            <!-- Option 4: Depot ZIP -->
                                             <Button Style="{StaticResource GhostButton}"
                                                     HorizontalContentAlignment="Left"
                                                     Padding="8,8"

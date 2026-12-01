@@ -1,12 +1,11 @@
-Project page: https://github.com/acidicoala/SmokeAPI#readme
+Project page: https://github.com/acidicoala/smoke#readme
 Forum topic: https://cs.rin.ru/forum/viewtopic.php?p=2597932#p2597932
 DLC Database: https://steamdb.info/
 
 *** NOTE ***
 
-Do NOT use the SmokeAPI.config.json file unless you have a good reason.
-The default config file enables logging, which might have a negative impact on performance in games.
-So, unless you really need to see logs for debugging issues, it is advised to either:
-  disable logging in the config file by setting the "logging" field to false
-or
-  not use the SmokeAPI.config.json file at all.
+The smoke.config.zon file is OPTIONAL. With no config file at all, smoke unlocks
+everything by default, so most users do not need it.
+Edit smoke.config.zon only to customize behavior, then place it next to the
+installed library. Logging is off by default; enable it (.logging = true) only
+for debugging, as it can affect performance in games.

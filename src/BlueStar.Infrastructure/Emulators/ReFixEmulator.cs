@@ -1095,7 +1095,7 @@ public sealed partial class ReFixEmulator : IEmulator
             "steam_appid.txt", "local_save.txt", "steam_interfaces.txt",
             "add_steam_shortcut.ps1", "add_steam_shortcut.py", "Install_ReFix_Steam_Shortcut.bat",
             "Configure_LAN_Firewall.bat", "Configurar_Firewall_LAN.bat",
-            "cream_api.ini", "SmokeAPI.config.json", "SmokeAPI.json", "SmokeAPI.log", "SmokeAPI.cache.json"
+            "cream_api.ini", "smoke.config.zon", "smoke.log.jsonl", "SmokeAPI.config.json", "SmokeAPI.json", "SmokeAPI.log", "SmokeAPI.cache.json"
         };
 
         foreach (var pattern in artifactPatterns)
