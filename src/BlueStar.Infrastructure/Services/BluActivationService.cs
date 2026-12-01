@@ -74,22 +74,38 @@ public sealed class BluActivationService : IBluActivation
         }
     }
 
-    public async Task RenewIfDueAsync(CancellationToken cancellationToken = default)
+    public Task RenewIfDueAsync(CancellationToken cancellationToken = default)
+        => RefreshSavedAsync(forceServerCheck: false, cancellationToken);
+
+    public Task<BluActivationResult?> VerifyWithServerAsync(CancellationToken cancellationToken = default)
+        => RefreshSavedAsync(forceServerCheck: true, cancellationToken);
+
+    private async Task<BluActivationResult?> RefreshSavedAsync(bool forceServerCheck, CancellationToken cancellationToken)
     {
         try
         {
-            if (Read() is not { } saved) return;
+            if (Read() is not { } saved) return null;
 
             var device = BluMembershipService.DeviceTag(_machineId(), saved.Code);
             var now = Now();
             var state = BluMembershipService.Verify(saved.Token, device, _publicKey, now, saved.LastSeen, out var issued).State;
-            // Like ReFix, only a genuine licence of this PC is renewed.
-            var due = state == BluMembershipState.Expired
+            if (state is not (BluMembershipState.Active or BluMembershipState.Expired)) return null;
+
+            // Like ReFix, only a genuine licence of this PC is renewed/checked.
+            var due = forceServerCheck
+                || state == BluMembershipState.Expired
                 || (state == BluMembershipState.Active && now - issued >= RenewAfter);
-            if (!due) return;
+            if (!due) return null;
 
             var reply = await RequestAsync(saved.Code, device, refresh: true, cancellationToken).ConfigureAwait(false);
-            if (reply.Result is not (BluActivationResult.Success or BluActivationResult.SlotLost)) return;
+            if (reply.Result == BluActivationResult.Revoked)
+            {
+                DeleteIfMatching(saved.Code, saved.Token);
+                return BluActivationResult.Revoked;
+            }
+
+            if (reply.Result is not (BluActivationResult.Success or BluActivationResult.SlotLost))
+                return reply.Result;
 
             Replace(() =>
             {
@@ -99,10 +115,41 @@ public sealed class BluActivationService : IBluActivation
                     ? Licence(current.Code, reply.Token, Now(), reply.Slots, slotLost: false)
                     : Licence(current.Code, current.Token, current.LastSeen, current.Slots, slotLost: true);
             });
+            return reply.Result;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return null;
         }
         catch (Exception)
         {
             // Offline or unreadable: nothing changes, and the next start tries again.
+            return BluActivationResult.Offline;
+        }
+    }
+
+    private void DeleteIfMatching(string code, string token)
+    {
+        if (_path is null) return;
+        lock (_writeGate)
+        {
+            for (var attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    if (Read() is not { } current || current.Code != code || current.Token != token) return;
+                    File.Delete(_path);
+                    return;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException && attempt < WriteAttempts)
+                {
+                    Thread.Sleep(WriteRetryDelay);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    return;
+                }
+            }
         }
     }
 

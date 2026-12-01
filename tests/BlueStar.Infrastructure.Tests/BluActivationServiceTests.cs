@@ -326,9 +326,35 @@ public sealed class BluActivationServiceTests : IDisposable
         Current().Should().Match<BluMembershipInfo>(i => i.SlotLost && i.IsActive);
     }
 
+    [Fact]
+    public async Task Renew_Revoked_DeletesLicence()
+    {
+        Save(Licence(Code, Token(Now - 2 * Day)));
+        _server.Reply = () => "{\"error\":\"revoked\"}";
+
+        await Service().RenewIfDueAsync();
+
+        _server.Requests.Should().HaveCount(1);
+        File.Exists(_path).Should().BeFalse();
+        Current().IsActive.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task VerifyWithServer_FreshTokenRevoked_DeletesLicenceBefore24Hours()
+    {
+        Save(Licence(Code, Token(Now - 60))); // activated 1 minute ago
+        _server.Reply = () => "{\"error\":\"revoked\"}";
+
+        var result = await Service().VerifyWithServerAsync();
+
+        result.Should().Be(BluActivationResult.Revoked);
+        _server.Requests.Should().HaveCount(1);
+        File.Exists(_path).Should().BeFalse();
+        Current().IsActive.Should().BeFalse();
+    }
+
     [Theory]
     [InlineData("{\"error\":\"unknown\"}")]
-    [InlineData("{\"error\":\"revoked\"}")]
     [InlineData("{\"error\":\"expired\"}")]
     [InlineData("{\"token\":\"BLU2.abc.def\"}")]
     [InlineData("not json")]

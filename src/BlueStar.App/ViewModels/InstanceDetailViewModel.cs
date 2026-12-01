@@ -3301,7 +3301,14 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             _instanceLoadCts?.Dispose();
         }
         catch { }
-        _instanceLoadCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+        try
+        {
+            _instanceLoadCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+        }
+        catch (ObjectDisposedException)
+        {
+            return;
+        }
 
         // Immediate synchronous assignment so all dependent properties read the new instance immediately
         Instance = newInstance;
@@ -3390,16 +3397,63 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     }
 
     /// <summary>
+    /// Resets the view model synchronously so the skeleton frame renders immediately on navigation,
+    /// then defers the heavier <see cref="LoadInstanceAsync"/> work until after WPF paints that frame.
+    /// </summary>
+    public void BeginLoadInstance(GameInstance instance, bool autoCheckDepotUpdates = false, string? initialTab = null)
+    {
+        if (instance == null || _isDisposed) return;
+
+        ResetForNewInstance(instance);
+        if (!string.IsNullOrWhiteSpace(initialTab))
+        {
+            SelectedTab = initialTab;
+        }
+
+        var dispatcher = App.Current?.Dispatcher;
+        if (dispatcher != null && !dispatcher.HasShutdownStarted)
+        {
+            dispatcher.BeginInvoke(
+                System.Windows.Threading.DispatcherPriority.Loaded,
+                new Action(() =>
+                {
+                    if (_isDisposed || Instance?.Id != instance.Id) return;
+                    _ = LoadInstanceAsync(instance, autoCheckDepotUpdates, alreadyReset: true);
+                }));
+        }
+        else
+        {
+            _ = LoadInstanceAsync(instance, autoCheckDepotUpdates, alreadyReset: true);
+        }
+    }
+
+    /// <summary>
     /// Loads details for the target game instance.
     /// </summary>
-    public async Task LoadInstanceAsync(GameInstance instance, bool autoCheckDepotUpdates = false)
+    public Task LoadInstanceAsync(GameInstance instance, bool autoCheckDepotUpdates = false)
+        => LoadInstanceAsync(instance, autoCheckDepotUpdates, alreadyReset: false);
+
+    private async Task LoadInstanceAsync(GameInstance instance, bool autoCheckDepotUpdates, bool alreadyReset)
     {
         if (_isDisposed) return;
-        ResetForNewInstance(instance);
+        if (!alreadyReset || Instance?.Id != instance.Id)
+        {
+            ResetForNewInstance(instance);
+        }
+        if (_isDisposed) return;
         var targetId = instance.Id;
-        var token = _instanceLoadCts?.Token ?? _cts.Token;
         try
         {
+            CancellationToken token;
+            try
+            {
+                token = _instanceLoadCts?.Token ?? _cts.Token;
+            }
+            catch (ObjectDisposedException)
+            {
+                return;
+            }
+            if (token.IsCancellationRequested) return;
             var cleanGameName = CleanName(instance.Name) ?? instance.Name;
 
             bool isInstanceInstalled = instance.Status == InstanceStatus.Ready || instance.Status == InstanceStatus.Running;
@@ -3760,6 +3814,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             ActiveJob = _downloadQueueManager.Queue.FirstOrDefault(j => j.Instance.Id == Instance.Id);
             NotifyDownloadProps();
         }
+        catch (ObjectDisposedException) { }
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
@@ -6777,32 +6832,38 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             }
             else
             {
-                IsEmulatorInstalled = ReFixEmulator.IsEmulatorInstalled(Instance.InstallPath);
-                if (IsEmulatorInstalled)
+                var installPath = Instance.InstallPath;
+                var emulatorId = Instance.EmulatorId;
+                var (emuInstalled, emuMode, globalReFixVersion) = await Task.Run(() =>
                 {
-                    InstalledEmulatorMode = ReFixEmulator.DescribeInstalledMode(ReFixEmulator.GetInstalledMode(Instance.InstallPath), Instance.EmulatorId);
+                    var installed = ReFixEmulator.IsEmulatorInstalled(installPath);
+                    var mode = installed
+                        ? ReFixEmulator.DescribeInstalledMode(ReFixEmulator.GetInstalledMode(installPath), emulatorId)
+                        : null;
+                    var ver = _refixUpdateService != null ? _refixUpdateService.GetCurrentInstalledVersion() : null;
+                    return (installed, mode, ver);
+                }).ConfigureAwait(true);
+
+                if (_isDisposed || Instance == null) return;
+                IsEmulatorInstalled = emuInstalled;
+                InstalledEmulatorMode = emuMode;
+
+                if (_refixUpdateService != null && onlineLayer == null && Instance.EmulatorId != "gamefix_online" && (Instance.EmulatorId == null || Instance.EmulatorId.StartsWith("refix", StringComparison.OrdinalIgnoreCase)))
+                {
+                    CurrentGlobalReFixVersion = globalReFixVersion ?? string.Empty;
+                    if (Instance.InstalledEmulatorVersion == "1.0" || Instance.InstalledEmulatorVersion == "v1.0")
+                    {
+                        var updatedInst = Instance with { InstalledEmulatorVersion = CurrentGlobalReFixVersion };
+                        if (_instanceManager != null) _ = _instanceManager.UpdateAsync(updatedInst, CancellationToken.None);
+                        Instance = updatedInst;
+                    }
+                    InstanceReFixVersion = Instance.InstalledEmulatorVersion ?? CurrentGlobalReFixVersion ?? string.Empty;
+                    IsReFixUpdateAvailableForInstance = _refixUpdateService.IsInstanceReFixOutdated(Instance);
                 }
                 else
                 {
-                    InstalledEmulatorMode = null;
+                    IsReFixUpdateAvailableForInstance = false;
                 }
-            }
-
-            if (_refixUpdateService != null && onlineLayer == null && Instance.EmulatorId != "gamefix_online" && (Instance.EmulatorId == null || Instance.EmulatorId.StartsWith("refix", StringComparison.OrdinalIgnoreCase)))
-            {
-                CurrentGlobalReFixVersion = _refixUpdateService.GetCurrentInstalledVersion();
-                if (Instance.InstalledEmulatorVersion == "1.0" || Instance.InstalledEmulatorVersion == "v1.0")
-                {
-                    var updatedInst = Instance with { InstalledEmulatorVersion = CurrentGlobalReFixVersion };
-                    if (_instanceManager != null) _ = _instanceManager.UpdateAsync(updatedInst, CancellationToken.None);
-                    Instance = updatedInst;
-                }
-                InstanceReFixVersion = Instance.InstalledEmulatorVersion ?? CurrentGlobalReFixVersion;
-                IsReFixUpdateAvailableForInstance = _refixUpdateService.IsInstanceReFixOutdated(Instance);
-            }
-            else
-            {
-                IsReFixUpdateAvailableForInstance = false;
             }
 
             // Session Cache check: if emulators for this instance were already loaded during this app session, reuse without hitting API

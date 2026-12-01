@@ -580,73 +580,72 @@
                                                         <TextBlock Text="{Binding ConnectionTestResult}" Style="{StaticResource Body}" TextWrapping="Wrap"/>
                                                     </Border>
                                                 </StackPanel>
-                                            </StackPanel>
-                                        </Expander>
 
-                        <!-- ═══ HUBCAP MANIFEST API SECTION ═══ -->
-                                        <Expander Style="{StaticResource SettingsExpanderCard}"
-                                                  DataContext="{Binding Hubcap}"
-                                                  Visibility="{Binding Converter={StaticResource NullToVisibilityConverter}}">
-                                            <Expander.Header>
-                                                <Grid Margin="0,0,12,0">
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="Auto"/>
-                                                        <ColumnDefinition Width="*"/>
-                                                    </Grid.ColumnDefinitions>
-                                                    <Border Grid.Column="0" Background="#1638BDF8"
-                                                            BorderBrush="#3538BDF8" BorderThickness="1"
-                                                            Width="40" Height="40" CornerRadius="{StaticResource RadiusSm}"
-                                                            VerticalAlignment="Center" Margin="0,0,14,0">
-                                                        <Viewbox Width="20" Height="20" HorizontalAlignment="Center" VerticalAlignment="Center">
-                                                            <Canvas Width="24" Height="24">
-                                                                <Path Fill="#38BDF8" Data="M4 6h16v3H4zM4 11h16v3H4zM4 16h10v3H4z"/>
-                                                            </Canvas>
-                                                        </Viewbox>
-                                                    </Border>
-                                                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                                        <TextBlock Text="{DynamicResource String_HubcapHeader}" Style="{StaticResource H2}" Margin="0,0,0,3"/>
-                                                        <TextBlock Text="{DynamicResource String_HubcapDesc}"
-                                                                   Style="{StaticResource Caption}" TextWrapping="Wrap"/>
+                                                <!-- ═══ HUBCAP MANIFEST PROVIDER (below DepotBox inside Community API Configuration) ═══ -->
+                                                <StackPanel DataContext="{Binding Hubcap}"
+                                                            Visibility="{Binding Converter={StaticResource NullToVisibilityConverter}}"
+                                                            Margin="0,18,0,0">
+                                                    <Border Height="1" Background="{StaticResource SubtleBorderBrush}" Margin="0,0,0,18"/>
+
+                                                    <Grid Margin="0,0,0,12">
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="Auto"/>
+                                                            <ColumnDefinition Width="*"/>
+                                                        </Grid.ColumnDefinitions>
+                                                        <Border Grid.Column="0" Background="#1638BDF8"
+                                                                BorderBrush="#3538BDF8" BorderThickness="1"
+                                                                Width="36" Height="36" CornerRadius="{StaticResource RadiusSm}"
+                                                                VerticalAlignment="Center" Margin="0,0,12,0">
+                                                            <Viewbox Width="18" Height="18" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                                                <Canvas Width="24" Height="24">
+                                                                    <Path Fill="#38BDF8" Data="M4 6h16v3H4zM4 11h16v3H4zM4 16h10v3H4z"/>
+                                                                </Canvas>
+                                                            </Viewbox>
+                                                        </Border>
+                                                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                                            <TextBlock Text="{DynamicResource String_HubcapHeader}" Style="{StaticResource H3}" Margin="0,0,0,2"/>
+                                                            <TextBlock Text="{DynamicResource String_HubcapDesc}"
+                                                                       Style="{StaticResource Caption}" TextWrapping="Wrap"/>
+                                                        </StackPanel>
+                                                    </Grid>
+
+                                                    <Grid Margin="0,0,0,4">
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="*"/>
+                                                            <ColumnDefinition Width="Auto"/>
+                                                        </Grid.ColumnDefinitions>
+                                                        <TextBlock Grid.Column="0" Text="{DynamicResource String_ApiKeyLabel}" Style="{StaticResource CaptionBold}" VerticalAlignment="Center"/>
+                                                        <Button Grid.Column="1" Content="{DynamicResource String_GetApiKey}"
+                                                                Style="{StaticResource GhostButton}"
+                                                                Command="{Binding OpenPortalCommand}"/>
+                                                    </Grid>
+                                                    <TextBlock Text="{Binding StatusMessage}" Style="{StaticResource BodySmall}" TextWrapping="Wrap" Margin="0,0,0,8"/>
+                                                    <Grid Margin="0,0,0,14">
+                                                        <TextBox Style="{StaticResource DarkTextBox}"
+                                                                 Text="{Binding KeyText, UpdateSourceTrigger=PropertyChanged}"/>
+                                                        <TextBlock Text="{DynamicResource String_ApiKeyPlaceholder}" Foreground="{StaticResource MutedTextBrush}" FontSize="13"
+                                                                   VerticalAlignment="Center" Margin="13,0,0,0" IsHitTestVisible="False"
+                                                                   Visibility="{Binding KeyText, Converter={StaticResource InverseNullToVisibilityConverter}}"/>
+                                                    </Grid>
+
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <Button Content="{DynamicResource String_SavePersonalKeyBtn}"
+                                                                Style="{StaticResource PrimaryButton}"
+                                                                Command="{Binding SaveCommand}"
+                                                                Margin="0,0,10,0"/>
+                                                        <Button Content="{DynamicResource String_TestConnectionBtn}"
+                                                                Style="{StaticResource SecondaryButton}"
+                                                                Command="{Binding TestCommand}"
+                                                                Margin="0,0,10,0"/>
+                                                        <Button Content="{DynamicResource String_ClearPersonalOverrideBtn}"
+                                                                Style="{StaticResource GhostButton}"
+                                                                Command="{Binding ClearCommand}"
+                                                                Visibility="{Binding HasKey, Converter={StaticResource BoolToVisibilityConverter}}"/>
                                                     </StackPanel>
-                                                </Grid>
-                                            </Expander.Header>
-                                            <StackPanel Margin="0,4,0,0">
-                                                <Grid Margin="0,0,0,4">
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="*"/>
-                                                        <ColumnDefinition Width="Auto"/>
-                                                    </Grid.ColumnDefinitions>
-                                                    <TextBlock Grid.Column="0" Text="{DynamicResource String_ApiKeyLabel}" Style="{StaticResource CaptionBold}" VerticalAlignment="Center"/>
-                                                    <Button Grid.Column="1" Content="{DynamicResource String_GetApiKey}"
-                                                            Style="{StaticResource GhostButton}"
-                                                            Command="{Binding OpenPortalCommand}"/>
-                                                </Grid>
-                                                <TextBlock Text="{Binding StatusMessage}" Style="{StaticResource BodySmall}" TextWrapping="Wrap" Margin="0,0,0,8"/>
-                                                <Grid Margin="0,0,0,14">
-                                                    <TextBox Style="{StaticResource DarkTextBox}"
-                                                             Text="{Binding KeyText, UpdateSourceTrigger=PropertyChanged}"/>
-                                                    <TextBlock Text="{DynamicResource String_ApiKeyPlaceholder}" Foreground="{StaticResource MutedTextBrush}" FontSize="13"
-                                                               VerticalAlignment="Center" Margin="13,0,0,0" IsHitTestVisible="False"
-                                                               Visibility="{Binding KeyText, Converter={StaticResource InverseNullToVisibilityConverter}}"/>
-                                                </Grid>
 
-                                                <StackPanel Orientation="Horizontal">
-                                                    <Button Content="{DynamicResource String_SavePersonalKeyBtn}"
-                                                            Style="{StaticResource PrimaryButton}"
-                                                            Command="{Binding SaveCommand}"
-                                                            Margin="0,0,10,0"/>
-                                                    <Button Content="{DynamicResource String_TestConnectionBtn}"
-                                                            Style="{StaticResource SecondaryButton}"
-                                                            Command="{Binding TestCommand}"
-                                                            Margin="0,0,10,0"/>
-                                                    <Button Content="{DynamicResource String_ClearPersonalOverrideBtn}"
-                                                            Style="{StaticResource GhostButton}"
-                                                            Command="{Binding ClearCommand}"
-                                                            Visibility="{Binding HasKey, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                                    <TextBlock Text="{Binding TestResult}" Style="{StaticResource Body}" TextWrapping="Wrap" Margin="0,10,0,0"
+                                                               Visibility="{Binding TestResult, Converter={StaticResource NullToVisibilityConverter}}"/>
                                                 </StackPanel>
-
-                                                <TextBlock Text="{Binding TestResult}" Style="{StaticResource Body}" TextWrapping="Wrap" Margin="0,10,0,0"
-                                                           Visibility="{Binding TestResult, Converter={StaticResource NullToVisibilityConverter}}"/>
                                             </StackPanel>
                                         </Expander>
 

@@ -151,10 +151,32 @@ public partial class BluCardViewModel : ObservableObject, IDisposable
 
     private string L(string key) => _localization.GetString(key, key);
 
-    // Read on every opening: ReFix may have changed the file since.
+    // Read on every opening and check server status in case the licence was revoked or renewed.
     partial void OnIsExpandedChanged(bool value)
     {
-        if (value) Refresh();
+        if (value)
+        {
+            Refresh();
+            _ = VerifyWithServerAsync();
+        }
+    }
+
+    private async Task VerifyWithServerAsync()
+    {
+        try
+        {
+            var result = await Task.Run(() => _activation.VerifyWithServerAsync()).ConfigureAwait(true);
+            if (result == BluActivationResult.Revoked)
+            {
+                SetResult(BluActivationResult.Revoked);
+                Refresh();
+            }
+            else if (result is BluActivationResult.Success or BluActivationResult.SlotLost)
+            {
+                Refresh();
+            }
+        }
+        catch { }
     }
 
     public void Refresh()

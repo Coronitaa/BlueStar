@@ -1006,13 +1006,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 CurrentInstanceTitle = inst.Name;
                 _currentlyLoadedPage = "InstanceDetail";
                 var (view, vm) = GetInstanceDetailView();
-                vm.ResetForNewInstance(inst);
-                _ = vm.LoadInstanceAsync(inst, autoCheckDepotUpdates: false);
+                CurrentView = view;
                 if (!string.IsNullOrWhiteSpace(entry.Tab))
                 {
-                    vm.SelectedTab = entry.Tab;
+                    vm.BeginLoadInstance(inst, autoCheckDepotUpdates: false, initialTab: entry.Tab);
                 }
-                CurrentView = view;
+                else
+                {
+                    vm.BeginLoadInstance(inst, autoCheckDepotUpdates: false);
+                }
             }
         }
         else if (entry.Page == "ExploreCategory" && !string.IsNullOrWhiteSpace(entry.CategoryId))
@@ -1302,9 +1304,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         SelectedNavigation = null;
         _currentlyLoadedPage = "InstanceDetail";
         var (view, vm) = GetInstanceDetailView();
-        vm.ResetForNewInstance(instance);
-        _ = vm.LoadInstanceAsync(instance, autoCheckDepotUpdates: autoCheckUpdates);
         CurrentView = view;
+        vm.BeginLoadInstance(instance, autoCheckDepotUpdates: autoCheckUpdates);
     }
 
     public void SearchInExplore(string query)

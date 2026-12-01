@@ -400,8 +400,23 @@ public partial class App : Application
             });
         }
 
-        // Renew the BLU licence shared with ReFix, if there is one and it is due. Never throws, never logs it.
-        _ = Task.Run(() => Services.GetRequiredService<IBluActivation>().RenewIfDueAsync());
+        // Verify/renew the BLU licence shared with ReFix at startup (without taking another PC slot).
+        _ = Task.Run(async () =>
+        {
+            var activation = Services.GetRequiredService<IBluActivation>();
+            var result = await activation.VerifyWithServerAsync().ConfigureAwait(false);
+            if (result is not null)
+            {
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    var info = Services.GetRequiredService<IBluMembership>().GetCurrent();
+                    var appearance = Services.GetRequiredService<BlueStar.App.Services.AppearanceService>();
+                    appearance.NotifyMembership(info.IsActive);
+                    appearance.ApplyLive(info.IsActive);
+                    appearance.ShowLayout(appearance.Effective(info).Layout.Id);
+                });
+            }
+        });
 
         // Trigger background ReFix update check
         _ = Task.Run(async () =>

@@ -820,28 +820,33 @@ public sealed partial class ModsTabViewModel : ObservableObject
     public void OpenModpackDetails(Modpack? pack)
     {
         if (pack == null) return;
-        ActiveModpackForDetails = pack;
-        EditModpackName = pack.Name;
-        EditModpackIconPath = pack.IconPath;
-
-        EditModpackSelectableMods.Clear();
-        foreach (var mod in Items)
+        OnUiThread(() =>
         {
-            var isIncluded = pack.Mods.Any(m => IsModMatch(mod, m) && m.IsEnabled);
+            ActiveModpackForDetails = pack;
+            EditModpackName = pack.Name;
+            EditModpackIconPath = pack.IconPath;
 
-            EditModpackSelectableMods.Add(new ModpackModSelectionItem
+            var snapshot = Items.ToList();
+            var packMods = pack.Mods.ToList();
+            EditModpackSelectableMods.Clear();
+            foreach (var mod in snapshot)
             {
-                Id = mod.Id,
-                Name = mod.Name,
-                Version = mod.Version,
-                Source = mod.SourceLabel,
-                IconUrl = mod.IconUrl,
-                IconGeometryKey = mod.IconGeometryKey,
-                IsSelected = isIncluded
-            });
-        }
+                var isIncluded = packMods.Any(m => IsModMatch(mod, m) && m.IsEnabled);
 
-        IsModpackDetailsOpen = true;
+                EditModpackSelectableMods.Add(new ModpackModSelectionItem
+                {
+                    Id = mod.Id,
+                    Name = mod.Name,
+                    Version = mod.Version,
+                    Source = mod.SourceLabel,
+                    IconUrl = mod.IconUrl,
+                    IconGeometryKey = mod.IconGeometryKey,
+                    IsSelected = isIncluded
+                });
+            }
+
+            IsModpackDetailsOpen = true;
+        });
     }
 
     [RelayCommand]
@@ -2907,42 +2912,59 @@ public sealed partial class ModsTabViewModel : ObservableObject
         try
         {
             var legacy = _legacyRegistry?.GetManagerForInstance(instance);
-            var resolution = BlueStar.Infrastructure.Mods.GameModPathResolver.ResolveModPaths(instance);
+            var hasWorkshopSupport = HasWorkshopSupport;
 
-            string? resolvedNativeDir = null;
-            if (!string.IsNullOrWhiteSpace(resolution.WorkshopDirectory))
+            (string? nativeDir, string? fallbackDir, string? engineDir, string modsDir) ResolvePaths()
             {
-                resolvedNativeDir = resolution.WorkshopDirectory;
+                var resolution = BlueStar.Infrastructure.Mods.GameModPathResolver.ResolveModPaths(instance);
+
+                string? nativeDir = null;
+                if (!string.IsNullOrWhiteSpace(resolution.WorkshopDirectory))
+                {
+                    nativeDir = resolution.WorkshopDirectory;
+                }
+                else if (!string.IsNullOrWhiteSpace(resolution.PrimaryDirectory) && resolution.GameCategory is not ("Generic" or "Default" or "Unity" or "UnityBepInEx"))
+                {
+                    nativeDir = resolution.PrimaryDirectory;
+                }
+                else if (hasWorkshopSupport)
+                {
+                    nativeDir = legacy?.GetModsDirectory(instance);
+                }
+                else if (!string.IsNullOrWhiteSpace(resolution.PrimaryDirectory) && Directory.Exists(resolution.PrimaryDirectory) && instance.Engine?.Type != EngineType.Unity)
+                {
+                    nativeDir = resolution.PrimaryDirectory;
+                }
+
+                var fallbackDir = legacy?.GetModsDirectory(instance);
+
+                var isUnity = (instance.Engine?.Supports(EngineCapabilities.BepInExSupported) == true
+                               || instance.Engine?.Type == EngineType.Unity)
+                              && instance.Engine?.Type != EngineType.UnrealEngine;
+                var unityRoot = UnityGameRoot(instance);
+                var engineDir = (isUnity || (instance.Engine?.Type != EngineType.UnrealEngine && Directory.Exists(Path.Combine(unityRoot, "BepInEx"))))
+                    ? Path.Combine(unityRoot, "BepInEx", "plugins")
+                    : null;
+
+                if (IsUnrealInstance(instance) && Ue4ssPaths.ResolveTarget(instance.InstallPath) is { } ueTarget)
+                    engineDir = Ue4ssPaths.ModsDirectory(ueTarget.Directory);
+
+                var resolvedModsDir = nativeDir ?? engineDir ?? fallbackDir ?? instance.InstallPath;
+                return (nativeDir, fallbackDir, engineDir, resolvedModsDir);
             }
-            else if (!string.IsNullOrWhiteSpace(resolution.PrimaryDirectory) && resolution.GameCategory is not ("Generic" or "Default" or "Unity" or "UnityBepInEx"))
-            {
-                resolvedNativeDir = resolution.PrimaryDirectory;
-            }
-            else if (HasWorkshopSupport)
-            {
-                resolvedNativeDir = legacy?.GetModsDirectory(instance);
-            }
-            else if (!string.IsNullOrWhiteSpace(resolution.PrimaryDirectory) && Directory.Exists(resolution.PrimaryDirectory) && instance.Engine?.Type != EngineType.Unity)
-            {
-                resolvedNativeDir = resolution.PrimaryDirectory;
-            }
+
+            // Offload filesystem probing when invoked on the live WPF UI dispatcher; stay inline in headless unit tests.
+            var onLiveUiThread = App.Current?.Dispatcher?.CheckAccess() == true;
+            var (resolvedNativeDir, fallbackNativeModsDir, bepInExDir, modsDir) = onLiveUiThread
+                ? await Task.Run(ResolvePaths).ConfigureAwait(true)
+                : ResolvePaths();
+
+            if (Instance == null || Instance.Id != instance.Id) return;
 
             WorkshopDirectoryPath = resolvedNativeDir;
-
-            _fallbackNativeModsDir = legacy?.GetModsDirectory(instance);
-
-            var isUnity = (instance.Engine?.Supports(EngineCapabilities.BepInExSupported) == true
-                           || instance.Engine?.Type == EngineType.Unity)
-                          && instance.Engine?.Type != EngineType.UnrealEngine;
-            var unityRoot = UnityGameRoot(instance);
-            BepInExDirectoryPath = (isUnity || (instance.Engine?.Type != EngineType.UnrealEngine && Directory.Exists(Path.Combine(unityRoot, "BepInEx"))))
-                ? Path.Combine(unityRoot, "BepInEx", "plugins")
-                : null;
-
-            if (IsUnrealInstance(instance) && Ue4ssPaths.ResolveTarget(instance.InstallPath) is { } ueTarget)
-                BepInExDirectoryPath = Ue4ssPaths.ModsDirectory(ueTarget.Directory);
-
-            ModsDirectoryPath = WorkshopDirectoryPath ?? BepInExDirectoryPath ?? legacy?.GetModsDirectory(instance) ?? instance.InstallPath;
+            _fallbackNativeModsDir = fallbackNativeModsDir;
+            BepInExDirectoryPath = bepInExDir;
+            ModsDirectoryPath = modsDir;
 
             var ledger = _pipeline != null
                 ? await _pipeline.GetLedgerAsync(instance, CancellationToken.None).ConfigureAwait(true)
@@ -2953,8 +2975,15 @@ public sealed partial class ModsTabViewModel : ObservableObject
                 : []).ToList();
 
             // Items Steam itself subscribed to live in <library>/steamapps/workshop/content/<appid>/<id>, in any library.
-            var known = unmanaged.Select(m => m.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var subscribed = SteamWorkshopContent.FindItems(instance.AppId).Where(item => !known.Contains(item.Folder)).ToList();
+            List<SteamWorkshopItem> FindSubscribed()
+            {
+                var known = unmanaged.Select(m => m.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                return SteamWorkshopContent.FindItems(instance.AppId).Where(item => !known.Contains(item.Folder)).ToList();
+            }
+
+            var subscribed = onLiveUiThread
+                ? await Task.Run(FindSubscribed).ConfigureAwait(true)
+                : FindSubscribed();
             var summaries = await WorkshopSummariesAsync(subscribed.Select(i => i.ItemId).ToList()).ConfigureAwait(true);
             var fallbackName = T("String_WorkshopItemFallback", "Workshop item {0}");
             unmanaged.AddRange(subscribed.Select(item =>

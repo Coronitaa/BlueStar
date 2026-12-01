@@ -11,4 +11,10 @@ public interface IBluActivation
 
     /// <summary>Renews the saved licence if its token is expired or older than a day. Never takes another PC's slot and never throws.</summary>
     Task RenewIfDueAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Verifies the saved licence with the server even if the token is younger than a day, refreshing or invalidating
+    /// revoked licences without taking another slot. Returns null when there is no usable local licence.
+    /// </summary>
+    Task<BluActivationResult?> VerifyWithServerAsync(CancellationToken cancellationToken = default);
 }

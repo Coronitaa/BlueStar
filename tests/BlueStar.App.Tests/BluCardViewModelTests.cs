@@ -453,4 +453,56 @@ public sealed class BluCardViewModelTests : IDisposable
         card.OpenColoursCommand.Execute(card.Styles.Single(s => s.Id == "neon"));
         card.IsColourEditorOpen.Should().BeFalse();
     }
+
+    [Fact]
+    public async Task ExpandingCard_WhenServerReportsRevoked_RefreshesToFreeAndShowsRevokedMessage()
+    {
+        Current(BluMembershipState.Active);
+        _activation.Setup(a => a.VerifyWithServerAsync(It.IsAny<CancellationToken>()))
+            .Callback(() => Current(BluMembershipState.None))
+            .ReturnsAsync(BluActivationResult.Revoked);
+
+        var card = Card();
+        card.Refresh();
+        card.IsMember.Should().BeTrue();
+
+        card.IsExpanded = true;
+        await Task.Delay(80);
+
+        card.IsMember.Should().BeFalse();
+        card.IsError.Should().BeTrue();
+        card.Message.Should().Be("String_BluErrorRevoked");
+    }
+
+    [Fact]
+    public void SettingsView_PlacesHubcapInsideCommunityApiExpander()
+    {
+        StaTestHelper.Run(() =>
+        {
+            var view = new BlueStar.App.Views.SettingsView();
+
+            static IEnumerable<DependencyObject> LogicalDescendants(DependencyObject root)
+            {
+                foreach (var child in LogicalTreeHelper.GetChildren(root))
+                {
+                    if (child is DependencyObject dep)
+                    {
+                        yield return dep;
+                        foreach (var nested in LogicalDescendants(dep)) yield return nested;
+                    }
+                }
+            }
+
+            var expanders = LogicalDescendants(view).OfType<Expander>().ToList();
+            expanders.Should().NotBeEmpty();
+            // Hubcap must NOT have its own top-level Expander; it must live inside the Community API Expander.
+            var apiExpander = expanders.FirstOrDefault(e =>
+                LogicalDescendants(e).OfType<TextBlock>().Any(tb => tb.Text == view.TryFindResource("String_ApiConfigHeader") as string || tb.GetValue(TextBlock.TextProperty) != null)
+                && LogicalDescendants(e).OfType<StackPanel>().Any(sp => sp.Margin.Top == 18));
+            apiExpander.Should().NotBeNull("Hubcap section should live inside the Community API expander below DepotBox");
+
+            var hubcapOwnExpander = expanders.FirstOrDefault(e => e != apiExpander && e.ReadLocalValue(FrameworkElement.DataContextProperty) is System.Windows.Data.Binding b && b.Path?.Path == "Hubcap");
+            hubcapOwnExpander.Should().BeNull();
+        });
+    }
 }

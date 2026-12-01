@@ -667,7 +667,66 @@
 
                 <!-- ── 1. OVERVIEW TAB ── -->
                 <StackPanel controls:Reveal.OnShow="True" Visibility="{Binding SelectedTab, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=Overview}">
-                    <Grid>
+                    <!-- Full-tab loading skeleton shown immediately on instance switch so WPF renders in <1 frame -->
+                    <Grid Visibility="{Binding IsLoadingInstance, Converter={StaticResource BoolToVisibilityConverter}}">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="2*" MinWidth="380"/>
+                            <ColumnDefinition Width="22"/>
+                            <ColumnDefinition Width="*" MinWidth="260"/>
+                        </Grid.ColumnDefinitions>
+
+                        <StackPanel Grid.Column="0">
+                            <Border Style="{StaticResource Card}" Margin="0,0,0,18">
+                                <StackPanel>
+                                    <Border Style="{StaticResource SkeletonBlock}" Height="20" Width="150" HorizontalAlignment="Left" Margin="0,0,0,8"/>
+                                    <Border Style="{StaticResource SkeletonBlock}" Height="12" Width="210" HorizontalAlignment="Left" Margin="0,0,0,18"/>
+                                    <Border Style="{StaticResource SkeletonBlock}" Height="13" Margin="0,0,20,8"/>
+                                    <Border Style="{StaticResource SkeletonBlock}" Height="13" Margin="0,0,50,8"/>
+                                    <Border Style="{StaticResource SkeletonBlock}" Height="13" Width="240" HorizontalAlignment="Left" Margin="0,0,0,18"/>
+                                    <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusMd}" Padding="14,12">
+                                        <StackPanel>
+                                            <Border Style="{StaticResource SkeletonBlock}" Height="12" Width="220" HorizontalAlignment="Left" Margin="0,0,0,12"/>
+                                            <Border Style="{StaticResource SkeletonBlock}" Height="12" Width="190" HorizontalAlignment="Left" Margin="0,0,0,12"/>
+                                            <Border Style="{StaticResource SkeletonBlock}" Height="12" Width="160" HorizontalAlignment="Left"/>
+                                        </StackPanel>
+                                    </Border>
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource Card}" Margin="0,0,0,18">
+                                <StackPanel>
+                                    <Border Style="{StaticResource SkeletonBlock}" Height="18" Width="140" HorizontalAlignment="Left" Margin="0,0,0,14"/>
+                                    <Border Style="{StaticResource SkeletonBlock}" Height="220" CornerRadius="{StaticResource RadiusMd}" Margin="0,0,0,10"/>
+                                    <StackPanel Orientation="Horizontal">
+                                        <Border Style="{StaticResource SkeletonBlock}" Width="150" Height="84" Margin="0,0,8,0"/>
+                                        <Border Style="{StaticResource SkeletonBlock}" Width="150" Height="84" Margin="0,0,8,0"/>
+                                        <Border Style="{StaticResource SkeletonBlock}" Width="150" Height="84"/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+
+                        <StackPanel Grid.Column="2">
+                            <Border Style="{StaticResource Card}" Margin="0,0,0,18">
+                                <StackPanel>
+                                    <Border Style="{StaticResource SkeletonBlock}" Height="18" Width="130" HorizontalAlignment="Left" Margin="0,0,0,8"/>
+                                    <Border Style="{StaticResource SkeletonBlock}" Height="12" Width="200" HorizontalAlignment="Left" Margin="0,0,0,16"/>
+                                    <Border Style="{StaticResource SkeletonBlock}" Height="14" Width="170" HorizontalAlignment="Left" Margin="0,0,0,12"/>
+                                    <Border Style="{StaticResource SkeletonBlock}" Height="14" Width="150" HorizontalAlignment="Left" Margin="0,0,0,12"/>
+                                    <Border Style="{StaticResource SkeletonBlock}" Height="14" Width="160" HorizontalAlignment="Left"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource Card}" Margin="0,0,0,18">
+                                <StackPanel>
+                                    <Border Style="{StaticResource SkeletonBlock}" Height="18" Width="100" HorizontalAlignment="Left" Margin="0,0,0,14"/>
+                                    <Border Style="{StaticResource SkeletonBlock}" Height="10" Margin="0,0,0,14"/>
+                                    <Border Style="{StaticResource SkeletonBlock}" Height="32" CornerRadius="{StaticResource RadiusSm}" Margin="0,0,0,10"/>
+                                    <Border Style="{StaticResource SkeletonBlock}" Height="32" CornerRadius="{StaticResource RadiusSm}"/>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </Grid>
+
+                    <Grid Visibility="{Binding IsLoadingInstance, Converter={StaticResource InverseBoolToVisibilityConverter}}">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="2*" MinWidth="380"/>
                             <ColumnDefinition Width="22"/>
