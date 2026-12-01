@@ -70,4 +70,45 @@ public class VirtualizingWrapPanelStretchTests
             Assert.Equal(Math.Round(panel.ActualWidth / 3), widths[0]);
         });
     }
+
+    [Fact]
+    public void StretchColumns_RowsFollowTheirNaturalHeight_WhenTheModeShrinksTheCards()
+    {
+        StaTestHelper.Run(() =>
+        {
+            var panel = new FrameworkElementFactory(typeof(VirtualizingWrapPanel));
+            panel.SetValue(VirtualizingWrapPanel.ColumnsProperty, 3);
+            var items = new ItemsControl
+            {
+                ItemsSource = Enumerable.Range(0, 20).ToList(),
+                ItemsPanel = new ItemsPanelTemplate { VisualTree = panel },
+            };
+            var scroller = new ScrollViewer { Content = items, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            DataTemplate Sized(double height)
+            {
+                var b = new FrameworkElementFactory(typeof(Border));
+                b.SetValue(FrameworkElement.HeightProperty, height);
+                return new DataTemplate { VisualTree = b };
+            }
+            void Relayout()
+            {
+                scroller.Measure(new Size(900, 600));
+                scroller.Arrange(new Rect(0, 0, 900, 600));
+                scroller.UpdateLayout();
+            }
+            items.ItemTemplate = Sized(600); // large cards
+            Relayout();
+
+            // Library list mode: one column; a pass can still see the old tall cards before the rows replace them.
+            PanelOf(items).Columns = 1;
+            Relayout();
+            items.ItemTemplate = Sized(80);
+            Relayout();
+
+            var rows = PanelOf(items).Children.Cast<FrameworkElement>().ToList();
+            Assert.NotEmpty(rows);
+            Assert.All(rows, r => Assert.Equal(80, r.ActualHeight, 1));
+            Assert.Equal(20 * 80, PanelOf(items).DesiredSize.Height, 1);
+        });
+    }
 }

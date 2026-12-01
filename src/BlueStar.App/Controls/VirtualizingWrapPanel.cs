@@ -428,8 +428,9 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
             RealizeRange(firstItemIndex, lastItemIndex, itemWidth, itemHeight, stretch);
 
             // Stretch mode: the row height is whatever the tallest realized card wants (what UniformGrid did),
-            // so once it is known, lay the window out again with the real height.
-            if (stretch && MaxRealizedHeight() is var tallest && tallest > _rowHeight + 0.5)
+            // so once it is known, lay the window out again with the real height. It follows the cards both ways:
+            // a pass that saw the previous mode's tall cards must not leave list rows stuck at that height.
+            if (stretch && MaxRealizedHeight() is var tallest && tallest > 0 && Math.Abs(tallest - _rowHeight) > 0.5)
             {
                 _rowHeight = tallest;
                 itemHeight = tallest;
