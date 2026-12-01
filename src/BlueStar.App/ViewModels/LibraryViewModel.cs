@@ -6,7 +6,6 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -1665,7 +1664,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
             var exe = _engineDetector.FindPrimaryExecutable(folder, folderName);
             FolderExecutablePath = exe ?? string.Empty;
 
-            var detectedAppId = await DetectAppIdFromFolderAsync(folder).ConfigureAwait(true);
+            var detectedAppId = await PathHelper.DetectSteamAppIdFromFolderAsync(folder).ConfigureAwait(true);
             if (detectedAppId == 0 || detectedAppId == 480)
             {
                 // Auto-search Steam by folder name
@@ -1780,55 +1779,6 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
         {
             FolderHeaderImageUrl = null;
         }
-    }
-
-    private static async Task<uint> DetectAppIdFromFolderAsync(string folderPath)
-    {
-        return await Task.Run<uint>(() =>
-        {
-            try
-            {
-                // 1. steam_appid.txt
-                foreach (var f in Directory.EnumerateFiles(folderPath, "steam_appid.txt", SearchOption.AllDirectories))
-                {
-                    try
-                    {
-                        var text = File.ReadAllText(f).Trim();
-                        if (uint.TryParse(text, out var id) && id > 0 && id != 480)
-                            return id;
-                    }
-                    catch { }
-                }
-
-                // 2. ReFix.ini, steam_emu.ini, etc.
-                foreach (var f in Directory.EnumerateFiles(folderPath, "*.ini", SearchOption.AllDirectories))
-                {
-                    try
-                    {
-                        var text = File.ReadAllText(f);
-                        var match = Regex.Match(text, @"(?i)^\s*(?:AppId|SteamAppId|MaskAppId)\s*=\s*(\d+)", RegexOptions.Multiline);
-                        if (match.Success && uint.TryParse(match.Groups[1].Value, out var id) && id > 0 && id != 480)
-                            return id;
-                    }
-                    catch { }
-                }
-
-                // 3. SmokeAPI.config.json, SmokeAPI.json
-                foreach (var f in Directory.EnumerateFiles(folderPath, "*SmokeAPI*.json", SearchOption.AllDirectories))
-                {
-                    try
-                    {
-                        var text = File.ReadAllText(f);
-                        var match = Regex.Match(text, @"(?i)""(?:appid|app_id|SteamAppId)""\s*:\s*(\d+)");
-                        if (match.Success && uint.TryParse(match.Groups[1].Value, out var id) && id > 0 && id != 480)
-                            return id;
-                    }
-                    catch { }
-                }
-            }
-            catch { }
-            return 0u;
-        }).ConfigureAwait(false);
     }
 
     [RelayCommand]

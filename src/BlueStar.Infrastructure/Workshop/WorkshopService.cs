@@ -186,6 +186,7 @@ public sealed class WorkshopService : IWorkshopService
     }
 
     private const int SummaryBatchSize = 100; // GetPublishedFileDetails accepts up to 100 ids per call
+    private const int MaxSummaryCacheSize = 2000;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, WorkshopItemSummary> SummaryCache = new();
 
     /// <inheritdoc />
@@ -211,6 +212,14 @@ public sealed class WorkshopService : IWorkshopService
                     var title = item.TryGetProperty("title", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
                     if (string.IsNullOrWhiteSpace(title) || !ulong.TryParse(item.TryGetProperty("publishedfileid", out var idProp) ? idProp.GetString() : null, out var id)) continue;
                     var preview = item.TryGetProperty("preview_url", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+                    if (SummaryCache.Count >= MaxSummaryCacheSize)
+                    {
+                        foreach (var oldKey in SummaryCache.Keys)
+                        {
+                            SummaryCache.TryRemove(oldKey, out _);
+                            if (SummaryCache.Count < MaxSummaryCacheSize / 2) break;
+                        }
+                    }
                     SummaryCache[id] = new WorkshopItemSummary(title, string.IsNullOrWhiteSpace(preview) ? null : preview);
                 }
             }

@@ -156,7 +156,7 @@ public partial class DepotDownloaderProvider : IDownloadProvider
             // Step 4: Create engine and download via direct library call
             using var engine = new DepotDownloadEngine(
                 _logger as ILogger<DepotDownloadEngine>
-                ?? LoggerFactory.Create(b => { }).CreateLogger<DepotDownloadEngine>());
+                ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<DepotDownloadEngine>.Instance);
 
             // Map DownloadProgressInfo → DownloadProgress for BlueStar UI with 100ms throttling
             long lastProgressReportTicks = 0;

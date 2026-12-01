@@ -17,11 +17,13 @@ namespace BlueStar.Infrastructure.Steam;
 /// </summary>
 public sealed class SteamStatusService : ISteamStatusService
 {
+    private static readonly long FallbackProcessScanIntervalTicks = 30 * Stopwatch.Frequency;
     private readonly ILogger<SteamStatusService> _logger;
     private readonly Timer _timer;
     private SteamStatus _currentStatus;
     private bool _disposed;
     private int _evaluating;
+    private long _lastFallbackScanTicks;
 
     // loginusers.vdf is parsed again only when it changes or the active account does
     private (string Path, DateTime WriteTimeUtc, ulong? SteamId64, string? Persona, string? Account)? _loginUsersCache;
@@ -55,7 +57,8 @@ public sealed class SteamStatusService : ISteamStatusService
 
         try
         {
-            var isRunning = IsSteamRunning();
+            ulong? activeProcessSteamId = null;
+            var isRunning = IsSteamRunning(out activeProcessSteamId);
 
             if (!isRunning)
             {
@@ -66,21 +69,12 @@ public sealed class SteamStatusService : ISteamStatusService
             // Steam is running, read active user details
             string? accountName = null;
             string? personaName = null;
-            ulong? steamId64 = null;
+            ulong? steamId64 = activeProcessSteamId;
 
             if (OperatingSystem.IsWindows())
             {
                 try
                 {
-                    // 1. Check ActiveProcess
-                    using var activeKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam\ActiveProcess");
-                    var activeUserObj = activeKey?.GetValue("ActiveUser");
-                    if (activeUserObj is int activeUser32 && activeUser32 > 0)
-                    {
-                        steamId64 = 76561197960265728UL + (ulong)(uint)activeUser32;
-                    }
-
-                    // 2. Check main Steam registry key
                     using var steamKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam");
                     if (steamKey != null)
                     {
@@ -133,8 +127,10 @@ public sealed class SteamStatusService : ISteamStatusService
     /// Steam writes its own PID to HKCU\Software\Valve\Steam\ActiveProcess. Checking that one process is far
     /// cheaper than snapshotting every process on the machine, which this did every 2.5 seconds.
     /// </summary>
-    private static bool IsSteamRunning()
+    private bool IsSteamRunning(out ulong? activeSteamId64)
     {
+        activeSteamId64 = null;
+
         if (OperatingSystem.IsLinux() && LinuxSteamRegistry.Read(LinuxSteamRegistry.DefaultPath)?.Pid is int linuxPid)
             return IsSteamPid(linuxPid);
 
@@ -143,11 +139,30 @@ public sealed class SteamStatusService : ISteamStatusService
             try
             {
                 using var activeKey = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam\ActiveProcess");
-                if (activeKey?.GetValue("pid") is int pid)
-                    return IsSteamPid(pid);
+                if (activeKey != null)
+                {
+                    if (activeKey.GetValue("pid") is int pid && IsSteamPid(pid))
+                    {
+                        if (activeKey.GetValue("ActiveUser") is int activeUser32 && activeUser32 > 0)
+                        {
+                            activeSteamId64 = 76561197960265728UL + (ulong)(uint)activeUser32;
+                        }
+                        return true;
+                    }
+                    // ActiveProcess key exists on Windows whenever Steam is installed; missing/zero pid means Steam is closed.
+                    return false;
+                }
             }
             catch { }
         }
+
+        // Throttle full process enumeration when registry info is unavailable (every 30s instead of 2.5s)
+        var now = Stopwatch.GetTimestamp();
+        if (_lastFallbackScanTicks != 0 && (now - _lastFallbackScanTicks) < FallbackProcessScanIntervalTicks)
+        {
+            return _currentStatus.IsRunning;
+        }
+        _lastFallbackScanTicks = now;
 
         try
         {

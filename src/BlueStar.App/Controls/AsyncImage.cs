@@ -108,7 +108,13 @@ public static class AsyncImage
     {
         if (!MotionPolicy.IsEnabled) return;
 
-        var fade = new DoubleAnimation { From = 0, Duration = MotionPolicy.Fast, EasingFunction = MotionPolicy.EaseOut };
+        var fade = new DoubleAnimation
+        {
+            From = 0,
+            Duration = MotionPolicy.Fast,
+            EasingFunction = MotionPolicy.EaseOut,
+            FillBehavior = FillBehavior.Stop
+        };
         switch (target)
         {
             case Brush { IsFrozen: false } brush:

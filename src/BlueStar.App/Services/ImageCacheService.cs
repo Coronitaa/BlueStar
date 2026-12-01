@@ -119,9 +119,28 @@ public sealed class ImageCacheService
         return false;
     }
 
+    private const int MaxNegativeCacheSize = 512;
+
     private void MarkNegativeCache(string key)
     {
-        _negativeCache[key] = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + NegativeCacheTtlSeconds;
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (_negativeCache.Count >= MaxNegativeCacheSize)
+        {
+            foreach (var kv in _negativeCache)
+            {
+                if (now >= kv.Value)
+                    _negativeCache.TryRemove(kv.Key, out _);
+            }
+            if (_negativeCache.Count >= MaxNegativeCacheSize)
+            {
+                foreach (var kv in _negativeCache)
+                {
+                    _negativeCache.TryRemove(kv.Key, out _);
+                    if (_negativeCache.Count < MaxNegativeCacheSize / 2) break;
+                }
+            }
+        }
+        _negativeCache[key] = now + NegativeCacheTtlSeconds;
     }
 
     /// <summary>
@@ -376,7 +395,7 @@ public sealed class ImageCacheService
 
         try
         {
-            var task = _inFlightTasks.GetOrAdd(key, k => LoadImageCoreAsync(k, url, appId));
+            var task = _inFlightTasks.GetOrAdd(key, k => Task.Run(() => LoadImageCoreAsync(k, url, appId)));
             return await task.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
