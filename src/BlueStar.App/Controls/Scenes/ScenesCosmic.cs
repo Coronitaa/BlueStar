@@ -17,15 +17,17 @@ internal static class ScenesCosmic
         {
             Fill(dc, w, h, V((0, Dim(b.Bg, 0.5)), (1, b.Bg)));
         });
+        // Overscan nebula beyond all edges so Sway never exposes a cut seam along the left or bottom border.
+        double padX = w * 0.03, padY = h * 0.025;
         var nebula = b.Layer(dc =>
         {
             for (var i = 0; i < 9; i++)
             {
                 var c = i % 3 == 0 ? b.P : i % 3 == 1 ? b.Q : b.Mid;
                 var rad = Math.Max(w, h) * (0.22 + 0.2 * r.NextDouble());
-                GlowE(dc, r.NextDouble() * w, r.NextDouble() * h, rad, rad * (0.5 + 0.4 * r.NextDouble()), c, 0.16);
+                GlowE(dc, padX + r.NextDouble() * w, padY + r.NextDouble() * h, rad, rad * (0.5 + 0.4 * r.NextDouble()), c, 0.16);
             }
-        }, 0, 0, null, null, 0.35);
+        }, -padX, -padY, w + 2 * padX, h + 2 * padY, 0.35);
         b.Sway(nebula, w * 0.015, h * 0.01, 40);
         b.Still(dc =>
         {
@@ -150,7 +152,7 @@ internal static class ScenesCosmic
         var s2 = b.Layer(dc => dc.DrawGeometry(Hz((0, A(edge, 0)), (0.5, A(edge, 0.09)), (1, A(edge, 0))), null,
             Poly([new(120, 0), new(190, 0), new(70, h), new(0, h)])), -190, 0, 190, h, 0.4);
         b.Sweep(s2, w + 190, 0, 11, 3);
-        b.Loop((dc, tw, th) => Wrap(tw, th, (ox, oy) => { var q = b.Seed(5); Specks(dc, q, R(ox, oy, tw, th), 24, 1, 2, Colors.White, 0.1, 0.45); }), 600, 640, 1, -1, 90, 1, 10);
+        b.Loop((dc, tw, th) => Wrap(tw, th, (ox, oy) => { var q = b.Seed(5); Specks(dc, q, R(ox, oy, tw, th), 24, 1, 2, Colors.White, 0.1, 0.45); }), 600, 640, 1, -1, 90, 1, 15);
     }
 
     // ---- Inferno --------------------------------------------------------------------------------------------

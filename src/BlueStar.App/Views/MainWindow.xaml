@@ -467,10 +467,9 @@
                                     Secondary="{Binding Backdrop.Secondary.Base, Mode=OneWay}"
                                     Background="{Binding Backdrop.Background, Mode=OneWay}"
                                     IsAnimated="{Binding BackdropAnimated}"/>
+                <!-- Skin texture: tiled over the background only (behind cards and text), empty for styles without a texture. -->
+                <ctrl:SkinTextureOverlay/>
             </Grid>
-
-            <!-- Skin texture: one tiled, hit-test-free layer over the app; empty for styles without a texture. -->
-            <ctrl:SkinTextureOverlay Grid.Row="0" Grid.RowSpan="2" Grid.ColumnSpan="5" Panel.ZIndex="100"/>
 
             <!-- ── NAVIGATION (single tree; ShellNavHost moves it: left / right / wide / top bar) ── -->
             <Border Style="{StaticResource ShellNavHost}">

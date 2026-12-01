@@ -113,18 +113,19 @@ internal static class ScenesNature
             Fill(dc, w, h, V((0, Mix(b.Bg, b.P, 0.30)), (0.35, Mix(b.Bg, b.P, 0.10)), (1, Dim(b.Bg, 0.6))));
             Glow(dc, w * 0.55, -h * 0.1, w * 0.7, Lit(b.P, 0.3), 0.30);
         });
+        var raysPad = w * 0.03;
         var rays = b.Layer(dc =>
         {
             for (var i = 0; i < 7; i++)
             {
-                var x = w * (0.05 + 0.15 * i) + r.NextDouble() * w * 0.05;
+                var x = raysPad + w * (0.05 + 0.15 * i) + r.NextDouble() * w * 0.05;
                 var top = w * (0.02 + 0.03 * r.NextDouble());
                 var bot = w * (0.10 + 0.08 * r.NextDouble());
                 var lean = h * 0.22;
                 dc.DrawGeometry(V((0, A(Lit(b.P, 0.5), 0.20)), (1, A(b.P, 0))), null,
                     Poly([new(x, 0), new(x + top, 0), new(x + bot + lean, h * 0.9), new(x - bot + lean, h * 0.9)]));
             }
-        }, 0, 0, null, null, 0.5);
+        }, -raysPad, 0, w + 2 * raysPad, h, 0.5);
         b.Sway(rays, w * 0.02, 0, 11);
         b.Pulse(rays, 0.5, 1, 8);
 
@@ -306,10 +307,11 @@ internal static class ScenesNature
         var branch = b.Layer(dc => Branch(dc, b, bw, bh), w - bw, 0, bw, bh, 0.75);
         b.Pivot(branch, bw, 0);
         b.Rock(branch, 0.8, 7);
+        var mistPad = w * 0.08;
         var mist = b.Layer(dc =>
         {
-            for (var i = 0; i < 4; i++) GlowE(dc, w * (0.15 + 0.25 * i), h * (0.64 + 0.04 * (i % 2)), w * 0.22, h * 0.05, pink, 0.13);
-        }, 0, 0, null, null, 0.4);
+            for (var i = 0; i < 4; i++) GlowE(dc, mistPad + w * (0.15 + 0.25 * i), h * (0.64 + 0.04 * (i % 2)), w * 0.22, h * 0.05, pink, 0.13);
+        }, -mistPad, 0, w + 2 * mistPad, h, 0.4);
         b.Sway(mist, w * 0.05, 0, 17);
         // petals: three depths falling and drifting left
         for (var d = 0; d < 3; d++)
@@ -424,11 +426,11 @@ internal static class ScenesNature
                 Poly([new(lx, ly - lh * 1.1), new(lx - w * 0.5, ly - lh * 1.35), new(lx - w * 0.5, ly - lh * 0.85)]));
             Forest(dc, r, w, h + 3, h * 0.05, h * 0.11, Br(Dim(b.Bg, 0.85)), w / 22);
         });
-        // lightning: the sky and the bolt flash together
-        var flashSky = b.Layer(dc => Fill(dc, w, h, V((0, A(Lit(b.Q, 0.7), 0.28)), (1, A(Lit(b.Q, 0.7), 0.04)))), 0, 0, null, null, 0.25);
-        var bx = w * (0.18 + 0.4 * r.NextDouble());
-        var bolt = b.Layer(dc =>
+        // lightning: sky glow and bolt in one layer so only one clock and one full-screen surface animate
+        var bx = w * (0.18 + 0.4 * b.Seed(52).NextDouble());
+        var flash = b.Layer(dc =>
         {
+            Fill(dc, w, h, V((0, A(Lit(b.Q, 0.7), 0.28)), (1, A(Lit(b.Q, 0.7), 0.04))));
             var g = Bolt(b.Seed(3), new Point(bx, 0), new Point(bx + w * 0.05, h * 0.72), 11, w * 0.07);
             var g2 = Bolt(b.Seed(8), new Point(bx + w * 0.012, h * 0.3), new Point(bx - w * 0.06, h * 0.6), 6, w * 0.05);
             foreach (var gg in new[] { g, g2 })
@@ -437,39 +439,34 @@ internal static class ScenesNature
                 dc.DrawGeometry(null, Pn(Lit(b.Q, 0.6), 4, 0.35, PenLineCap.Round), gg);
                 dc.DrawGeometry(null, Pn(Colors.White, 1.6, 0.95, PenLineCap.Round), gg);
             }
-        }, 0, 0, null, null, 1);
-        b.Flash(flashSky, 11, 3, 5);
-        b.Flash(bolt, 11, 3, 5);
-        // clouds: two slow bands in front of the sky
-        for (var d = 0; d < 2; d++)
+        }, 0, 0, null, null, 0.75);
+        b.Flash(flash, 11, 3, 15);
+        // clouds: one slow band combining far and near cloud puffs
+        b.Loop((dc, tw, th) =>
         {
-            var depth = d;
-            b.Loop((dc, tw, th) =>
+            var q = b.Seed(90);
+            for (var i = 0; i < 14; i++)
             {
-                var q = b.Seed(90 + depth);
-                for (var i = 0; i < 9; i++)
-                {
-                    var (cx, cy, rx, ry) = (q.NextDouble() * tw, th * (0.3 + 0.4 * q.NextDouble()), tw * (0.10 + 0.12 * q.NextDouble()), th * (0.14 + 0.14 * q.NextDouble()));
-                    Wrap(tw, 1, (ox, _) => GlowE(dc, cx + ox, cy, rx, ry, Mix(Dim(b.Bg, 0.5), b.P, 0.12 + 0.08 * depth), 0.55 - 0.1 * depth));
-                }
-            }, 900, h * (0.34 - 0.08 * d), -1, 0, 130 - 50 * d, 0.5, 5, 1, h * (0.34 - 0.08 * d), h * 0.1 * d);
-        }
-        // rain, two depths
-        for (var d = 0; d < 2; d++)
+                var depth = i % 2;
+                var (cx, cy, rx, ry) = (q.NextDouble() * tw, th * (0.2 + 0.5 * q.NextDouble()), tw * (0.10 + 0.12 * q.NextDouble()), th * (0.13 + 0.13 * q.NextDouble()));
+                Wrap(tw, 1, (ox, _) => GlowE(dc, cx + ox, cy, rx, ry, Mix(Dim(b.Bg, 0.5), b.P, 0.12 + 0.08 * depth), 0.52 - 0.1 * depth));
+            }
+        }, 900, h * 0.38, -1, 0, 100, 0.45, 10, 1, h * 0.38, h * 0.03);
+        // rain: one tiled loop with far and near streaks mixed in the same raster
+        b.Loop((dc, tw, th) =>
         {
-            var depth = d;
-            b.Loop((dc, tw, th) =>
+            var q = b.Seed(120);
+            var farPen = Pn(Lit(b.P, 0.55), 1.0, 0.11);
+            var nearPen = Pn(Lit(b.P, 0.55), 1.3, 0.22);
+            for (var i = 0; i < 140; i++)
             {
-                var q = b.Seed(120 + depth);
-                for (var i = 0; i < 34 - 10 * depth; i++)
-                {
-                    var p = new Point(q.NextDouble() * tw, q.NextDouble() * th);
-                    var len = 26 + q.NextDouble() * 34 + 12 * depth; // long streaks: at 8 fps they still read as one falling line
-                    var pen = Pn(Lit(b.P, 0.55), 1 + 0.3 * depth, 0.06 + 0.10 * depth + 0.10 * q.NextDouble());
-                    Wrap(tw, th, (ox, oy) => dc.DrawLine(pen, new Point(p.X + ox, p.Y + oy), new Point(p.X + ox - len * 0.23, p.Y + oy + len)));
-                }
-            }, 120, 512, -1, 1, 1.4 - 0.3 * d, 1, 5);
-        }
+                var near = i % 3 == 0;
+                var p = new Point(q.NextDouble() * tw, q.NextDouble() * th);
+                var len = 26 + q.NextDouble() * 34 + (near ? 12 : 0);
+                var pen = near ? nearPen : farPen;
+                Wrap(tw, th, (ox, oy) => dc.DrawLine(pen, new Point(p.X + ox, p.Y + oy), new Point(p.X + ox - len * 0.23, p.Y + oy + len)));
+            }
+        }, 640, 512, -1, 1, 1.25, 1, 16);
         b.Still(dc => Vignette(dc, w, h, 0.5));
     }
 }

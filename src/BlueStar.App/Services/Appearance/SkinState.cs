@@ -112,7 +112,7 @@ internal static class SkinTextures
             CardTexture.Weave => new Size(8, 8),
             CardTexture.Hex => new Size(30, 17.32),
             CardTexture.Dots => new Size(12, 12),
-            CardTexture.Paper => new Size(96, 96),
+            CardTexture.Paper => new Size(128, 128),
             CardTexture.Hatch => new Size(8, 8),
             CardTexture.Brick => new Size(48, 24),
             _ => new Size(8, 8)
@@ -143,14 +143,21 @@ internal static class SkinTextures
                 Seg(0, 8.66, 7.5, 0); Seg(7.5, 0, 22.5, 0); Seg(22.5, 0, 30, 8.66); Seg(30, 8.66, 22.5, 17.32); Seg(0, 8.66, 7.5, 17.32); break;
             case CardTexture.Brick:
                 Dot(0, 0, tile.Width, 1); Dot(0, 12, tile.Width, 1); Dot(0, 0, 1, 12); Dot(24, 12, 1, 12); break;
-            case CardTexture.Paper: // fibres: fixed pseudo-random hairlines
+            case CardTexture.Paper: // fibres: uniform 128x128 tile wrapped across boundaries so no gaps or grid seams appear
             {
                 var seed = 777u;
-                for (var i = 0; i < 40; i++)
+                for (var i = 0; i < 72; i++)
                 {
                     seed = seed * 1664525u + 1013904223u;
-                    double x = seed >> 8 & 95, y = seed >> 16 & 95;
-                    Seg(x, y, x + (seed >> 4 & 7) + 3, y + (seed >> 12 & 3) - 1);
+                    double x = (seed >> 8) & 127, y = (seed >> 16) & 127;
+                    double dx = ((seed >> 4) & 7) + 4, dy = (int)((seed >> 12) & 3) - 1;
+                    for (var ox = -128; ox <= 128; ox += 128)
+                        for (var oy = -128; oy <= 128; oy += 128)
+                        {
+                            double sx = x + ox, sy = y + oy, ex = sx + dx, ey = sy + dy;
+                            if (Math.Max(sx, ex) >= 0 && Math.Min(sx, ex) <= 128 && Math.Max(sy, ey) >= 0 && Math.Min(sy, ey) <= 128)
+                                Seg(sx + 0.5, sy + 0.5, ex + 0.5, ey + 0.5);
+                        }
                 }
                 break;
             }
@@ -169,6 +176,9 @@ internal static class SkinTextures
             TileMode = TileMode.Tile, Stretch = Stretch.None, ViewboxUnits = BrushMappingMode.Absolute,
             Viewbox = new Rect(tile), ViewportUnits = BrushMappingMode.Absolute, Viewport = new Rect(tile)
         };
+        RenderOptions.SetCachingHint(brush, CachingHint.Cache);
+        RenderOptions.SetCacheInvalidationThresholdMinimum(brush, 0.5);
+        RenderOptions.SetCacheInvalidationThresholdMaximum(brush, 2);
         brush.Freeze();
         return brush;
     }

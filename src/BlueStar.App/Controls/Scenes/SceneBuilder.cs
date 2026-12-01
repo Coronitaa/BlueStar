@@ -110,21 +110,45 @@ internal sealed class SceneBuilder
     {
         Flush();
         var tile = Raster(Group(dc => drawTile(dc, tileW, tileH), tileW, tileH), tileW, tileH, scale);
-        var lw = Math.Ceiling(W / tileW + (vx == 0 ? 0 : 1)) * tileW;
-        var lh = height ?? Math.Ceiling(H / tileH + (vy == 0 ? 0 : 1)) * tileH;
-        var brush = new ImageBrush(tile)
+        var cols = (int)Math.Ceiling(W / tileW) + (vx == 0 ? 0 : 1);
+        var rows = (int)Math.Ceiling((height ?? H) / tileH) + (vy == 0 ? 0 : 1);
+        var lw = cols * tileW;
+        var lh = height ?? rows * tileH;
+        UIElement layer;
+        // When only a few tiles cover the viewport (e.g. Matrix strips or wide rain tiles), direct Image quads avoid ImageBrush tiling overhead.
+        if (cols * rows <= 6 && height == null)
         {
-            TileMode = TileMode.Tile, Stretch = Stretch.Fill, ViewportUnits = BrushMappingMode.Absolute, Viewport = new Rect(0, 0, tileW, tileH)
-        };
-        brush.Freeze();
-        var layer = new System.Windows.Shapes.Rectangle { Width = lw, Height = lh, Fill = brush, Opacity = opacity, IsHitTestVisible = false };
+            var canvas = new Canvas { Width = lw, Height = lh, Opacity = opacity, IsHitTestVisible = false };
+            for (var r = 0; r < rows; r++)
+                for (var c = 0; c < cols; c++)
+                {
+                    var img = new Image { Source = tile, Width = tileW, Height = tileH, Stretch = Stretch.Fill, IsHitTestVisible = false };
+                    RenderOptions.SetBitmapScalingMode(img, BitmapScalingMode.LowQuality);
+                    Canvas.SetLeft(img, c * tileW);
+                    Canvas.SetTop(img, r * tileH);
+                    canvas.Children.Add(img);
+                }
+            layer = canvas;
+        }
+        else
+        {
+            var brush = new ImageBrush(tile)
+            {
+                TileMode = TileMode.Tile, Stretch = Stretch.Fill, ViewportUnits = BrushMappingMode.Absolute, Viewport = new Rect(0, 0, tileW, tileH)
+            };
+            RenderOptions.SetCachingHint(brush, CachingHint.Cache);
+            brush.Freeze();
+            var rect = new System.Windows.Shapes.Rectangle { Width = lw, Height = lh, Fill = brush, Opacity = opacity, IsHitTestVisible = false };
+            RenderOptions.SetBitmapScalingMode(rect, BitmapScalingMode.LowQuality);
+            layer = rect;
+        }
         Canvas.SetLeft(layer, vx > 0 ? -tileW : 0);
         Canvas.SetTop(layer, (vy > 0 ? -tileH : 0) + top);
         Layers.Add(layer);
         var t = Xf(layer).T;
         if (vx != 0) Anim(t, TranslateTransform.XProperty, new DoubleAnimation(0, vx * tileW, Secs(secs)) { RepeatBehavior = RepeatBehavior.Forever }, fps);
         if (vy != 0) Anim(t, TranslateTransform.YProperty, new DoubleAnimation(0, vy * tileH, Secs(secs)) { RepeatBehavior = RepeatBehavior.Forever }, fps);
-        return layer;
+        return (FrameworkElement)layer;
     }
 
     // ---- motion ---------------------------------------------------------------------------------------------

@@ -103,8 +103,9 @@ internal static class ScenesTech
             if (!cache.TryGetValue(c, out var g)) cache[c] = g = Text(c.ToString(), 20, Mono, new Point(0, 0));
             return g;
         }
-        // three depths (one shared frame rate, so the layers repaint together): small slow dim, medium, large fast bright
-        (double Size, double Secs, double Alpha, int Fps, double Density)[] depths = [(11, 52, 0.38, 4, 0.55), (15, 30, 0.65, 4, 0.5), (21, 16, 0.95, 4, 0.32)];
+        // Two depths at one shared frame rate (far dim + near bright), with center-column dimming baked into the glyphs
+        // so pages stay readable without an extra full-screen overlay layer on top of the rain.
+        (double Size, double Secs, double Alpha, int Fps, double Density)[] depths = [(12, 44, 0.45, 16, 0.56), (19, 18, 0.92, 16, 0.34)];
         for (var d = 0; d < depths.Length; d++)
         {
             var (size, secs, alpha, fps, density) = depths[d];
@@ -117,19 +118,40 @@ internal static class ScenesTech
                 var cols = (int)(tw / cell);
                 var rows = (int)(th / cell);
                 var s = size / 20.0;
+                // Quantize brushes so we reuse a small frozen palette instead of allocating one brush per glyph.
+                var headBr = Br(Lit(green, 0.7), alpha);
+                var neckBr = Br(Lit(green, 0.25), 0.75 * alpha);
+                var tailBrs = new Brush[6];
+                for (var bi = 0; bi < tailBrs.Length; bi++)
+                    tailBrs[bi] = Br(green, (0.12 + 0.63 * (bi / (double)(tailBrs.Length - 1))) * alpha);
+                var dimHeadBr = Br(Lit(green, 0.7), alpha * 0.42);
+                var dimNeckBr = Br(Lit(green, 0.25), 0.75 * alpha * 0.42);
+                var dimTailBrs = new Brush[6];
+                for (var bi = 0; bi < dimTailBrs.Length; bi++)
+                    dimTailBrs[bi] = Br(green, (0.12 + 0.63 * (bi / (double)(dimTailBrs.Length - 1))) * alpha * 0.42);
+
                 for (var col = 0; col < cols; col++)
                 {
                     if (rr.NextDouble() > density) continue;
+                    var u = col / (double)Math.Max(1, cols - 1);
+                    var inCenter = u > 0.10 && u < 0.90;
                     var head = rr.Next(rows);
                     var len = 5 + rr.Next(rows / 2);
                     for (var i = 0; i < len; i++)
                     {
                         var row = ((head - i) % rows + rows) % rows;
-                        var a = i == 0 ? 1.0 : 0.75 * Math.Pow(1 - i / (double)len, 1.5);
-                        var color = i == 0 ? Lit(green, 0.7) : i == 1 ? Lit(green, 0.25) : green;
+                        Brush br;
+                        if (i == 0) br = inCenter ? dimHeadBr : headBr;
+                        else if (i == 1) br = inCenter ? dimNeckBr : neckBr;
+                        else
+                        {
+                            var t = Math.Pow(1 - i / (double)len, 1.5);
+                            var idx = Math.Clamp((int)(t * (tailBrs.Length - 1)), 0, tailBrs.Length - 1);
+                            br = (inCenter ? dimTailBrs : tailBrs)[idx];
+                        }
                         dc.PushTransform(new TranslateTransform(col * cell, row * cell));
                         dc.PushTransform(new ScaleTransform(s, s));
-                        dc.DrawGeometry(Br(color, a * alpha), null, Glyph(Glyphs[rr.Next(Glyphs.Length)], size));
+                        dc.DrawGeometry(br, null, Glyph(Glyphs[rr.Next(Glyphs.Length)], size));
                         dc.Pop();
                         dc.Pop();
                     }
@@ -138,8 +160,6 @@ internal static class ScenesTech
         }
         b.Still(dc =>
         {
-            // the pages put text on the bare backdrop: keep the rain at full strength only in the side gutters
-            dc.DrawRectangle(Hz((0, A(b.Bg, 0.1)), (0.1, A(b.Bg, 0.62)), (0.9, A(b.Bg, 0.62)), (1, A(b.Bg, 0.1))), null, new Rect(0, 0, w, h));
             Vignette(dc, w, h, 0.6);
             Scan(dc, w, h, 0.10);
         });

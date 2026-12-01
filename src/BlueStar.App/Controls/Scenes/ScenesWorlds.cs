@@ -413,6 +413,6 @@ internal static class ScenesWorlds
         b.Sweep(sheen, 0, w + 360, 10, 6);
         var pulse = b.Layer(dc => Glow(dc, w * 0.5, h * 0.5, Math.Max(w, h) * 0.5, vein, 0.07), 0, 0, null, null, 0.2);
         b.Pulse(pulse, 0.2, 1, 8);
-        b.Loop((dc, tw, th) => Wrap(tw, th, (ox, oy) => { var q = b.Seed(8); Specks(dc, q, R(ox, oy, tw, th), 20, 1, 2, Colors.White, 0.1, 0.35); }), 480, 540, 1, 0, 70, 1, 10);
+        b.Loop((dc, tw, th) => Wrap(tw, th, (ox, oy) => { var q = b.Seed(8); Specks(dc, q, R(ox, oy, tw, th), 20, 1, 2, Colors.White, 0.1, 0.35); }), 480, 540, 1, 0, 70, 1, 15);
     }
 }

@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -89,6 +90,57 @@ public sealed class ThemeBackdropTests
             using var fs = File.Create(Path.Combine(dir, e + ".png"));
             enc.Save(fs);
         }
+    });
+
+    [Fact]
+    public void Paper_texture_covers_all_tile_quadrants_evenly() => StaTestHelper.Run(() =>
+    {
+        var prevSkin = SkinState.Current.Skin;
+        var prevAccent = SkinState.Current.Accent;
+        var prevSurface = SkinState.Current.Surface;
+        var prevSecondary = SkinState.Current.Secondary;
+        try
+        {
+            SkinState.Current.Set(new SkinSpec(Texture: CardTexture.Paper), Colors.Gold, Colors.Black);
+            var brush = SkinState.Current.TextureBrush;
+            brush.Should().NotBeNull();
+            var dv = new DrawingVisual();
+            using (var dc = dv.RenderOpen()) dc.DrawRectangle(brush, null, new Rect(0, 0, 128, 128));
+            var rtb = new RenderTargetBitmap(128, 128, 96, 96, PixelFormats.Pbgra32);
+            rtb.Render(dv);
+            var px = new byte[128 * 128 * 4];
+            rtb.CopyPixels(px, 128 * 4, 0);
+            // Check all 16 32x32 cells (catches bitmask gaps like "& 95" that left [32..63] empty)
+            for (var cy = 0; cy < 4; cy++)
+                for (var cx = 0; cx < 4; cx++)
+                {
+                    var lit = 0;
+                    for (var y = cy * 32; y < (cy + 1) * 32; y++)
+                        for (var x = cx * 32; x < (cx + 1) * 32; x++)
+                            if (px[(y * 128 + x) * 4 + 3] > 0) lit++;
+                    lit.Should().BeGreaterThan(0, $"cell ({cx},{cy}) should have fibres");
+                }
+        }
+        finally
+        {
+            SkinState.Current.Set(prevSkin, prevAccent, prevSurface, prevSecondary);
+        }
+    });
+
+    [Fact]
+    public void Space_nebula_overscans_beyond_viewport_for_sway() => StaTestHelper.Run(() =>
+    {
+        var style = StyleCatalog.Styles.Single(s => s.Id == "space");
+        var c = new ThemeBackdrop { Effect = "space", Primary = style.Primary, Secondary = style.Secondary, Background = style.Background };
+        c.Measure(new Size(1280, 720));
+        c.Arrange(new Rect(0, 0, 1280, 720));
+        var root = (Canvas)VisualTreeHelper.GetChild(c, 0);
+        // First animated Image after static sky is the nebula; it must start outside (0,0) and exceed (1280,720).
+        var nebula = root.Children.OfType<Image>().Skip(1).First();
+        Canvas.GetLeft(nebula).Should().BeLessThan(-18);
+        Canvas.GetTop(nebula).Should().BeLessThan(-7);
+        (Canvas.GetLeft(nebula) + nebula.Width).Should().BeGreaterThan(1280 + 18);
+        (Canvas.GetTop(nebula) + nebula.Height).Should().BeGreaterThan(720 + 7);
     });
 
     private static void Pump()
