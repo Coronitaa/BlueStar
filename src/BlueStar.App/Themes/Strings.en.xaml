@@ -1788,4 +1788,6 @@
     <sys:String x:Key="String_CatTopSellersSub">Top selling releases and deals worldwide</sys:String>
     <sys:String x:Key="String_CatTopRatedTitle">Top Rated &amp; Anticipated</sys:String>
     <sys:String x:Key="String_CatTopRatedSub">Top rated by community and critics</sys:String>
+    <sys:String x:Key="String_BluCodePlaceholder">Paste your activation code</sys:String>
+    <sys:String x:Key="String_ApiKeyPlaceholder">Paste your API key</sys:String>
 </ResourceDictionary>

@@ -1787,4 +1787,6 @@
     <sys:String x:Key="String_CatTopSellersSub">Lanzamientos y ofertas más vendidos del mundo</sys:String>
     <sys:String x:Key="String_CatTopRatedTitle">Mejor valorados y esperados</sys:String>
     <sys:String x:Key="String_CatTopRatedSub">Mejor valorados por la comunidad y la crítica</sys:String>
+    <sys:String x:Key="String_BluCodePlaceholder">Pega tu código de activación</sys:String>
+    <sys:String x:Key="String_ApiKeyPlaceholder">Pega tu clave API</sys:String>
 </ResourceDictionary>

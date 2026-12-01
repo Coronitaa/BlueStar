@@ -372,14 +372,19 @@
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <TextBox Style="{StaticResource DarkTextBox}" MaxLength="64"
-                                 CharacterCasing="Upper" IsReadOnly="{Binding IsBusy}"
-                                 Text="{Binding CodeInput, UpdateSourceTrigger=PropertyChanged}"
-                                 AutomationProperties.Name="{DynamicResource String_BluCodeLabel}">
-                            <TextBox.InputBindings>
-                                <KeyBinding Key="Return" Command="{Binding ActivateCommand}"/>
-                            </TextBox.InputBindings>
-                        </TextBox>
+                        <Grid>
+                            <TextBox Style="{StaticResource DarkTextBox}" MaxLength="64"
+                                     CharacterCasing="Upper" IsReadOnly="{Binding IsBusy}"
+                                     Text="{Binding CodeInput, UpdateSourceTrigger=PropertyChanged}"
+                                     AutomationProperties.Name="{DynamicResource String_BluCodeLabel}">
+                                <TextBox.InputBindings>
+                                    <KeyBinding Key="Return" Command="{Binding ActivateCommand}"/>
+                                </TextBox.InputBindings>
+                            </TextBox>
+                            <TextBlock Text="{DynamicResource String_BluCodePlaceholder}" Foreground="{StaticResource MutedTextBrush}" FontSize="13"
+                                       VerticalAlignment="Center" Margin="13,0,0,0" IsHitTestVisible="False"
+                                       Visibility="{Binding CodeInput, Converter={StaticResource InverseNullToVisibilityConverter}}"/>
+                        </Grid>
                         <Button Grid.Column="1" Style="{StaticResource PrimaryButton}" Padding="16,8" Margin="10,0,0,0"
                                 Content="{DynamicResource String_BluActivateBtn}"
                                 Command="{Binding ActivateCommand}"/>
@@ -542,9 +547,13 @@
                                                     </Grid>
                                                     <TextBlock Text="{DynamicResource String_ApiKeyHelp}"
                                                                Style="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,0,0,8"/>
-                                                    <TextBox Style="{StaticResource DarkTextBox}"
-                                                             Text="{Binding ApiKey, UpdateSourceTrigger=PropertyChanged}"
-                                                             Margin="0,0,0,14"/>
+                                                    <Grid Margin="0,0,0,14">
+                                                        <TextBox Style="{StaticResource DarkTextBox}"
+                                                                 Text="{Binding ApiKey, UpdateSourceTrigger=PropertyChanged}"/>
+                                                        <TextBlock Text="{DynamicResource String_ApiKeyPlaceholder}" Foreground="{StaticResource MutedTextBrush}" FontSize="13"
+                                                                   VerticalAlignment="Center" Margin="13,0,0,0" IsHitTestVisible="False"
+                                                                   Visibility="{Binding ApiKey, Converter={StaticResource InverseNullToVisibilityConverter}}"/>
+                                                    </Grid>
 
                                                     <StackPanel Orientation="Horizontal">
                                                         <Button Content="{DynamicResource String_SavePersonalKeyBtn}"
@@ -613,9 +622,13 @@
                                                             Command="{Binding OpenPortalCommand}"/>
                                                 </Grid>
                                                 <TextBlock Text="{Binding StatusMessage}" Style="{StaticResource BodySmall}" TextWrapping="Wrap" Margin="0,0,0,8"/>
-                                                <TextBox Style="{StaticResource DarkTextBox}"
-                                                         Text="{Binding KeyText, UpdateSourceTrigger=PropertyChanged}"
-                                                         Margin="0,0,0,14"/>
+                                                <Grid Margin="0,0,0,14">
+                                                    <TextBox Style="{StaticResource DarkTextBox}"
+                                                             Text="{Binding KeyText, UpdateSourceTrigger=PropertyChanged}"/>
+                                                    <TextBlock Text="{DynamicResource String_ApiKeyPlaceholder}" Foreground="{StaticResource MutedTextBrush}" FontSize="13"
+                                                               VerticalAlignment="Center" Margin="13,0,0,0" IsHitTestVisible="False"
+                                                               Visibility="{Binding KeyText, Converter={StaticResource InverseNullToVisibilityConverter}}"/>
+                                                </Grid>
 
                                                 <StackPanel Orientation="Horizontal">
                                                     <Button Content="{DynamicResource String_SavePersonalKeyBtn}"
@@ -684,9 +697,13 @@
                                                                 <TextBlock Text="{Binding StatusMessage}" Style="{StaticResource BodySmall}" TextWrapping="Wrap" Margin="0,0,0,10"/>
 
                                                                 <TextBlock Text="{DynamicResource String_ApiKeyLabel}" Style="{StaticResource CaptionBold}" Margin="0,0,0,4"/>
-                                                                <TextBox Style="{StaticResource DarkTextBox}"
-                                                                         Text="{Binding KeyText, UpdateSourceTrigger=PropertyChanged}"
-                                                                         Margin="0,0,0,12"/>
+                                                                <Grid Margin="0,0,0,12">
+                                                                    <TextBox Style="{StaticResource DarkTextBox}"
+                                                                             Text="{Binding KeyText, UpdateSourceTrigger=PropertyChanged}"/>
+                                                                    <TextBlock Text="{DynamicResource String_ApiKeyPlaceholder}" Foreground="{StaticResource MutedTextBrush}" FontSize="13"
+                                                                               VerticalAlignment="Center" Margin="13,0,0,0" IsHitTestVisible="False"
+                                                                               Visibility="{Binding KeyText, Converter={StaticResource InverseNullToVisibilityConverter}}"/>
+                                                                </Grid>
 
                                                                 <StackPanel Visibility="{Binding SupportsCustomApiUrl, Converter={StaticResource BoolToVisibilityConverter}}">
                                                                     <TextBlock Text="{DynamicResource String_ModApiUrlLabel}" Style="{StaticResource CaptionBold}" Margin="0,0,0,4"/>
