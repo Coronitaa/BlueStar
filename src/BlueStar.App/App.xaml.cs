@@ -54,6 +54,7 @@ public partial class App : Application
     /// <inheritdoc />
     protected override void OnStartup(StartupEventArgs e)
     {
+        var startupClock = System.Diagnostics.Stopwatch.StartNew();
         _singleInstanceMutex = new Mutex(true, MutexId, out bool isFirstInstance);
         if (!isFirstInstance)
         {
@@ -268,7 +269,16 @@ public partial class App : Application
             });
         };
 
+        var servicesReadyMs = startupClock.ElapsedMilliseconds;
         base.OnStartup(e);
+        var windowCreatedMs = startupClock.ElapsedMilliseconds;
+        if (MainWindow != null)
+        {
+            var processAgeMs = (long)(DateTime.Now - System.Diagnostics.Process.GetCurrentProcess().StartTime).TotalMilliseconds;
+            MainWindow.ContentRendered += (_, _) => Log.Information(
+                "Startup: services {Services} ms, main window created {Created} ms, first frame {Frame} ms in OnStartup ({Process} ms since process start)",
+                servicesReadyMs, windowCreatedMs, startupClock.ElapsedMilliseconds, processAgeMs);
+        }
 
         // The debug console is its own top-level window. Under the old OnLastWindowClose mode,
         // leaving it open and closing the main window left the app running with no visible UI,
