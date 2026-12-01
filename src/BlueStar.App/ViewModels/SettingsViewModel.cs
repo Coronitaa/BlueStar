@@ -564,12 +564,12 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
             {
                 ApiKey = customKey;
                 HasCustomKey = true;
-                AuthStatusMessage = "🔑 Personal Key active: Overriding backend default API configuration.";
+                AuthStatusMessage = L("String_BackendPersonalKeyActive", "🔑 Personal Key active: Overriding backend default API configuration.");
             }
             else
             {
                 HasCustomKey = false;
-                AuthStatusMessage = "🌐 Built-in backend API active and operational. Personal API key is optional.";
+                AuthStatusMessage = L("String_BackendBuiltInActive", "🌐 Built-in backend API active and operational. Personal API key is optional.");
             }
 
             foreach (var item in ModApiKeys)
@@ -595,12 +595,14 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
         {
             await _appSettings.SetDefaultApiUrlAsync(DefaultApiUrl).ConfigureAwait(true);
             await _appSettings.SetDefaultApiKeyAsync(DefaultApiKey).ConfigureAwait(true);
-            _notificationService.ShowSuccess("Backend API Updated", "Default API settings were saved successfully.");
-            ConnectionTestResult = "✅ Default API configuration updated.";
+            _notificationService.ShowSuccess(
+                L("String_BackendApiUpdatedTitle", "Backend API Updated"),
+                L("String_BackendApiUpdatedDesc", "Default API settings were saved successfully."));
+            ConnectionTestResult = L("String_BackendApiUpdatedStatus", "✅ Default API configuration updated.");
         }
         catch (Exception ex)
         {
-            _notificationService.ShowError("Configuration Error", ex.Message);
+            _notificationService.ShowError(L("String_ConfigErrorTitle", "Configuration Error"), ex.Message);
         }
     }
 
@@ -615,17 +617,21 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
             await _authService.SetCustomApiKeyAsync(ApiKey, CancellationToken.None).ConfigureAwait(true);
             HasCustomKey = !string.IsNullOrWhiteSpace(ApiKey);
             AuthStatusMessage = HasCustomKey
-                ? "🔑 Personal Key active: Overriding backend default API configuration."
-                : "🌐 No personal override: Using built-in default backend API.";
+                ? L("String_BackendPersonalKeyActive", "🔑 Personal Key active: Overriding backend default API configuration.")
+                : L("String_BackendNoPersonalOverride", "🌐 No personal override: Using built-in default backend API.");
 
-            ConnectionTestResult = "✅ Personal key saved as active override.";
-            _notificationService.ShowSuccess("Settings Saved", "Personal API key updated in secure storage.");
+            ConnectionTestResult = L("String_PersonalKeySavedStatus", "✅ Personal key saved as active override.");
+            _notificationService.ShowSuccess(
+                L("String_SettingsSavedTitle", "Settings Saved"),
+                L("String_PersonalKeyUpdatedDesc", "Personal API key updated in secure storage."));
             _logger.LogInformation("DepotBox personal API key saved");
         }
         catch (Exception ex)
         {
-            ConnectionTestResult = $"❌ Failed to save: {ex.Message}";
-            _notificationService.ShowError("Configuration Error", $"Could not save key: {ex.Message}");
+            ConnectionTestResult = string.Format(L("String_FailedToSaveFormat", "❌ Failed to save: {0}"), ex.Message);
+            _notificationService.ShowError(
+                L("String_ConfigErrorTitle", "Configuration Error"),
+                string.Format(L("String_CouldNotSaveKeyFormat", "Could not save key: {0}"), ex.Message));
             _logger.LogError(ex, "Failed to save API key");
         }
     }
@@ -641,9 +647,11 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
             ApiKey = string.Empty;
             await _authService.ClearCustomApiKeyAsync(CancellationToken.None).ConfigureAwait(true);
             HasCustomKey = false;
-            AuthStatusMessage = "🌐 Personal override removed: Using built-in default backend API.";
-            ConnectionTestResult = "ℹ Personal override removed. Using built-in default API.";
-            _notificationService.ShowInfo("Override Removed", "Reverted to built-in default backend API.");
+            AuthStatusMessage = L("String_BackendOverrideRemovedStatus", "🌐 Personal override removed: Using built-in default backend API.");
+            ConnectionTestResult = L("String_OverrideRemovedStatusInfo", "ℹ Personal override removed. Using built-in default API.");
+            _notificationService.ShowInfo(
+                L("String_OverrideRemovedTitle", "Override Removed"),
+                L("String_OverrideRemovedDesc", "Reverted to built-in default backend API."));
         }
         catch (Exception ex)
         {
@@ -671,24 +679,28 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
 
             // Test with a simple availability check
             var isAvailable = await _apiClient.CheckAvailabilityAsync(730, CancellationToken.None).ConfigureAwait(true);
-            ConnectionTestResult = "✅ Connection successful! DepotBox API is responsive and online.";
-            _notificationService.ShowSuccess("DepotBox Connected", "Connection test to DepotBox API succeeded.");
+            ConnectionTestResult = L("String_DepotBoxConnectedStatus", "✅ Connection successful! DepotBox API is responsive and online.");
+            _notificationService.ShowSuccess(
+                L("String_DepotBoxConnectedTitle", "DepotBox Connected"),
+                L("String_DepotBoxConnectedDesc", "Connection test to DepotBox API succeeded."));
             _logger.LogInformation("DepotBox API connection test passed");
         }
         catch (UnauthorizedAccessException)
         {
-            ConnectionTestResult = "❌ Invalid API key or unauthorized access (401).";
-            _notificationService.ShowError("Authentication Error", "The current API key is invalid.");
+            ConnectionTestResult = L("String_InvalidApiKeyStatus", "❌ Invalid API key or unauthorized access (401).");
+            _notificationService.ShowError(
+                L("String_AuthErrorTitle", "Authentication Error"),
+                L("String_InvalidApiKeyDesc", "The current API key is invalid."));
         }
         catch (HttpRequestException ex)
         {
-            ConnectionTestResult = $"❌ Connection error with DepotBox backend: {ex.Message}";
-            _notificationService.ShowError("Connection Error", ex.Message);
+            ConnectionTestResult = string.Format(L("String_DepotBoxConnectionErrorStatusFormat", "❌ Connection error with DepotBox backend: {0}"), ex.Message);
+            _notificationService.ShowError(L("String_ConnectionErrorTitle", "Connection Error"), ex.Message);
         }
         catch (Exception ex)
         {
             ConnectionTestResult = $"❌ Error: {ex.Message}";
-            _notificationService.ShowError("Test Error", ex.Message);
+            _notificationService.ShowError(L("String_TestErrorTitle", "Test Error"), ex.Message);
         }
         finally
         {
@@ -704,7 +716,7 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
     {
         var dialog = new Microsoft.Win32.OpenFolderDialog
         {
-            Title = "Select Default Game Downloads & Installation Directory",
+            Title = L("String_SelectDefaultDownloadDirDialogTitle", "Select Default Game Downloads & Installation Directory"),
             Multiselect = false
         };
 
@@ -717,7 +729,9 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
         {
             DefaultDownloadDirectory = dialog.FolderName;
             await _appSettings.SetDefaultDownloadDirectoryAsync(dialog.FolderName).ConfigureAwait(true);
-            _notificationService.ShowSuccess("Directory Updated", $"Default download location set to:\n{dialog.FolderName}");
+            _notificationService.ShowSuccess(
+                L("String_DirectoryUpdatedTitle", "Directory Updated"),
+                string.Format(L("String_DirectoryUpdatedDescFormat", "Default download location set to:\n{0}"), dialog.FolderName));
         }
     }
 
@@ -917,7 +931,9 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to open debug console window");
-            _notificationService.ShowError("Console Error", $"Could not open debug console: {ex.Message}");
+            _notificationService.ShowError(
+                L("String_ConsoleErrorTitle", "Console Error"),
+                string.Format(L("String_CouldNotOpenConsoleFormat", "Could not open debug console: {0}"), ex.Message));
         }
     }
 
@@ -1163,7 +1179,7 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
             catch (Exception ex)
             {
                 _logger.LogError(ex, "Error checking for BlueStar updates");
-                _notificationService.ShowError("Update Check Failed", ex.Message);
+                _notificationService.ShowError(L("String_UpdateCheckFailedTitle", "Update Check Failed"), ex.Message);
                 UpdateButtonText = _localizationService.CurrentLanguage == "es" ? "Buscar actualizaciones" : "Check for updates";
             }
             finally
@@ -1189,7 +1205,7 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
             {
                 IsCheckingForUpdates = false;
                 UpdateButtonText = _localizationService.CurrentLanguage == "es" ? "Instalar actualización" : "Install update";
-                _notificationService.ShowError("Update Failed", ex.Message);
+                _notificationService.ShowError(L("String_UpdateFailedTitle", "Update Failed"), ex.Message);
             }
             return;
         }
@@ -1221,7 +1237,7 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error checking for BlueStar updates");
-            _notificationService.ShowError("Update Check Failed", ex.Message);
+            _notificationService.ShowError(L("String_UpdateCheckFailedTitle", "Update Check Failed"), ex.Message);
             UpdateButtonText = _localizationService.CurrentLanguage == "es" ? "Buscar actualizaciones" : "Check for updates";
         }
         finally

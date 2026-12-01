@@ -734,7 +734,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to load instances");
-            ErrorMessage = $"Failed to load instances: {ex.Message}";
+            ErrorMessage = string.Format(Res("LoadInstancesFailedFormat", "Failed to load instances: {0}"), ex.Message);
         }
         finally
         {
@@ -1012,13 +1012,13 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
             IsBulkDeleteModalOpen = false;
 
             _notificationService?.ShowSuccess(
-                "Instances Deleted",
-                $"{countDeleted} instance(s) removed successfully.");
+                Res("InstancesDeletedTitle", "Instances Deleted"),
+                string.Format(Res("InstancesDeletedCountFormat", "{0} instance(s) removed successfully."), countDeleted));
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed during bulk deletion of instances");
-            ErrorMessage = $"Bulk delete failed: {ex.Message}";
+            ErrorMessage = string.Format(Res("BulkDeleteFailedFormat", "Bulk delete failed: {0}"), ex.Message);
         }
         finally
         {
@@ -1148,7 +1148,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
             var games = await SteamLibraryScanner.ScanInstalledGamesAsync(CancellationToken.None).ConfigureAwait(true);
             if (games.Count == 0)
             {
-                SteamScanError = "No installed Steam games detected in local library folders.";
+                SteamScanError = Res("SteamNoGamesFound", "No installed Steam games detected in local library folders.");
             }
             else
             {
@@ -1159,7 +1159,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to scan Steam games");
-            SteamScanError = $"Error scanning Steam library: {ex.Message}";
+            SteamScanError = string.Format(Res("SteamScanErrorFormat", "Error scanning Steam library: {0}"), ex.Message);
         }
         finally
         {
@@ -1219,7 +1219,9 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
                 ImportedSteamAppIds.Add(steamGame.AppId);
             }
 
-            _notificationService?.ShowSuccess("Steam Game Imported", $"{steamGame.Name} is now ready in your library!");
+            _notificationService?.ShowSuccess(
+                Res("SteamGameImportedTitle", "Steam Game Imported"),
+                string.Format(Res("GameReadyInLibraryFormat", "{0} is now ready in your library!"), steamGame.Name));
 
             IsAddInstanceModalOpen = false;
             OnManageInstanceRequested?.Invoke(created);
@@ -1281,7 +1283,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
                 var games = await EpicGamesLibraryScanner.ScanInstalledGamesAsync(CancellationToken.None).ConfigureAwait(true);
                 if (games.Count == 0)
                 {
-                    PlatformScanError = "No installed Epic Games titles detected on this PC.";
+                    PlatformScanError = Res("EpicNoGamesFound", "No installed Epic Games titles detected on this PC.");
                 }
                 else
                 {
@@ -1300,7 +1302,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
                 var games = await MicrosoftStoreLibraryScanner.ScanInstalledGamesAsync(CancellationToken.None).ConfigureAwait(true);
                 if (games.Count == 0)
                 {
-                    PlatformScanError = "No installed Microsoft Store / Xbox games detected on this PC.";
+                    PlatformScanError = Res("MicrosoftNoGamesFound", "No installed Microsoft Store / Xbox games detected on this PC.");
                 }
                 else
                 {
@@ -1320,7 +1322,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to scan {Origin} games", origin);
-            PlatformScanError = $"Error scanning library: {ex.Message}";
+            PlatformScanError = string.Format(Res("PlatformScanErrorFormat", "Error scanning library: {0}"), ex.Message);
         }
         finally
         {
@@ -1403,7 +1405,9 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
             ApplyFilters();
 
             var platformLabel = game.Origin == InstanceOrigin.EpicGames ? "Epic Games" : "Microsoft Store";
-            _notificationService?.ShowSuccess($"{platformLabel} Game Imported", $"{created.Name} is now ready in your library!");
+            _notificationService?.ShowSuccess(
+                string.Format(Res("PlatformGameImportedTitleFormat", "{0} Game Imported"), platformLabel),
+                string.Format(Res("GameReadyInLibraryFormat", "{0} is now ready in your library!"), created.Name));
 
             IsAddInstanceModalOpen = false;
             OnManageInstanceRequested?.Invoke(created);
@@ -1457,7 +1461,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     {
         var dialog = new OpenFileDialog
         {
-            Title = "Import DepotBox Archive",
+            Title = Res("ImportDepotArchiveDialogTitle", "Import DepotBox Archive"),
             Filter = "ZIP Archives (*.zip)|*.zip|All Files (*.*)|*.*",
             Multiselect = false
         };
@@ -1479,7 +1483,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
             var archive = await _archiveParser.ParseAsync(zipPath, CancellationToken.None).ConfigureAwait(true);
             if (archive.Games.Count == 0)
             {
-                ZipErrorMessage = "No games found inside the selected ZIP archive.";
+                ZipErrorMessage = Res("ZipNoGamesFound", "No games found inside the selected ZIP archive.");
                 return;
             }
 
@@ -1542,7 +1546,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to parse ZIP archive");
-            ZipErrorMessage = $"Error reading ZIP: {ex.Message}";
+            ZipErrorMessage = string.Format(Res("ZipReadErrorFormat", "Error reading ZIP archive: {0}"), ex.Message);
         }
         finally
         {
@@ -1555,7 +1559,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     {
         var dialog = new OpenFolderDialog
         {
-            Title = "Select Installation Directory",
+            Title = Res("SelectInstallDirDialogTitle", "Select Installation Directory"),
             InitialDirectory = Directory.Exists(PreviewInstallPath) ? PreviewInstallPath : null
         };
 
@@ -1574,7 +1578,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     {
         if (_pendingArchive == null || string.IsNullOrWhiteSpace(PendingZipPath))
         {
-            ZipErrorMessage = "Please select a valid ZIP archive first.";
+            ZipErrorMessage = Res("ZipSelectValidFirst", "Please select a valid ZIP archive first.");
             return;
         }
 
@@ -1594,7 +1598,9 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
             Instances.Add(created);
             ApplyFilters();
 
-            _notificationService?.ShowSuccess("Depot Instance Imported", $"{created.Name} is ready in your library.");
+            _notificationService?.ShowSuccess(
+                Res("DepotInstanceImportedTitle", "Depot Instance Imported"),
+                string.Format(Res("DepotInstanceReadyInLibraryFormat", "{0} is ready in your library."), created.Name));
             _logger.LogInformation("Successfully imported instance: {Name} ({AppId})", created.Name, created.AppId);
             _ = FetchMissingMetadataAsync(new List<GameInstance> { created });
 
@@ -1605,7 +1611,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to confirm ZIP import");
-            ZipErrorMessage = $"Import failed: {ex.Message}";
+            ZipErrorMessage = string.Format(Res("ImportFailedFormat", "Import failed: {0}"), ex.Message);
         }
         finally
         {
@@ -1633,7 +1639,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     {
         var dialog = new OpenFolderDialog
         {
-            Title = "Select Game Installation Folder"
+            Title = Res("SelectGameInstallFolderDialogTitle", "Select Game Installation Folder")
         };
 
         if (dialog.ShowDialog() != true) return;
@@ -1702,7 +1708,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     {
         var dialog = new OpenFileDialog
         {
-            Title = "Select Game Executable",
+            Title = Res("SelectGameExecutableDialogTitle", "Select Game Executable"),
             Filter = "Executable Files (*.exe)|*.exe|All Files (*.*)|*.*",
             InitialDirectory = Directory.Exists(FolderPath) ? FolderPath : null
         };
@@ -1830,7 +1836,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     {
         if (string.IsNullOrWhiteSpace(FolderPath) || !Directory.Exists(FolderPath))
         {
-            FolderErrorMessage = "Please select a valid game folder first.";
+            FolderErrorMessage = Res("FolderSelectValidFirst", "Please select a valid game folder first.");
             return;
         }
 
@@ -1842,7 +1848,9 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
             Instances.Add(created);
             ApplyFilters();
 
-            _notificationService?.ShowSuccess("Game Folder Imported", $"{created.Name} is now added to your library!");
+            _notificationService?.ShowSuccess(
+                Res("GameFolderImportedTitle", "Game Folder Imported"),
+                string.Format(Res("GameAddedToLibraryFormat", "{0} is now added to your library!"), created.Name));
 
             IsAddInstanceModalOpen = false;
             OnManageInstanceRequested?.Invoke(created);

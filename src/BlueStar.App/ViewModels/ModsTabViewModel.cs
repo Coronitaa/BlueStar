@@ -3713,9 +3713,11 @@ public sealed partial class ModsTabViewModel : ObservableObject
 
     private static string? DefaultPickModFile()
     {
+        var title = System.Windows.Application.Current?.TryFindResource("String_SelectModFileDialogTitle") as string
+            ?? "Select Mod File or Package";
         var dialog = new OpenFileDialog
         {
-            Title = "Select Mod File or Package",
+            Title = title,
             Filter = "Mod packages (*.zip, *.rar, *.7z, *.pak, *.dll, *.esp, *.vpk)|*.zip;*.rar;*.7z;*.pak;*.ucas;*.utoc;*.dll;*.esp;*.esm;*.esl;*.vpk|All Files (*.*)|*.*"
         };
 

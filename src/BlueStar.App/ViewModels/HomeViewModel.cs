@@ -583,9 +583,19 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
     {
         try
         {
-            if (App.Current?.TryFindResource("String_" + resourceKey) is string localized && !string.IsNullOrWhiteSpace(localized))
+            var app = App.Current;
+            if (app != null)
             {
-                return localized;
+                if (app.Dispatcher == null || app.Dispatcher.CheckAccess())
+                {
+                    if (app.TryFindResource("String_" + resourceKey) is string localized && !string.IsNullOrWhiteSpace(localized))
+                        return localized;
+                }
+                else
+                {
+                    var localized = app.Dispatcher.Invoke(() => app.TryFindResource("String_" + resourceKey) as string);
+                    if (!string.IsNullOrWhiteSpace(localized)) return localized;
+                }
             }
         }
         catch { }
@@ -745,15 +755,15 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
         }
         catch (UnauthorizedAccessException)
         {
-            CatalogErrorMessage = "Configure your DepotBox API key in Settings to search the full catalog.";
+            CatalogErrorMessage = Localize("CatalogMissingDepotBoxKey", "Configure your DepotBox API key in Settings to search the full catalog.");
         }
         catch (HttpRequestException ex)
         {
-            CatalogErrorMessage = $"Connection error: {ex.Message}";
+            CatalogErrorMessage = string.Format(Localize("ConnectionErrorFormat", "Connection error: {0}"), ex.Message);
         }
         catch (Exception ex)
         {
-            CatalogErrorMessage = $"Search error: {ex.Message}";
+            CatalogErrorMessage = string.Format(Localize("SearchErrorFormat", "Search error: {0}"), ex.Message);
         }
         finally
         {
@@ -1005,10 +1015,12 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
         if (result == null) return;
 
         result.IsCreating = true;
-        result.CreationStatus = "Preparing...";
+        result.CreationStatus = Localize("PreparingShort", "Preparing...");
         CatalogErrorMessage = null;
 
-        _notificationService?.ShowInfo("Preparing Instance", $"Fetching manifests for {result.Name}...");
+        _notificationService?.ShowInfo(
+            Localize("PreparingInstanceTitle", "Preparing Instance"),
+            string.Format(Localize("FetchingManifestsFormat", "Fetching manifests for {0}..."), result.Name));
 
         if (_backgroundTaskService != null)
         {
@@ -1092,7 +1104,7 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
 
             App.Current?.Dispatcher?.Invoke(() =>
             {
-                result.CreationStatus = $"Downloading ({p.Percentage:F0}%)...";
+                result.CreationStatus = string.Format(Localize("DownloadingPercentFormat", "Downloading ({0:F0}%)..."), p.Percentage);
             });
         });
 
@@ -1119,11 +1131,12 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
         if (!hasDepots)
         {
             _logger.LogWarning("No depots found in DepotBox for {Name} ({AppId})", result.Name, result.AppId);
+            var noDepotsMsg = string.Format(Localize("NoDepotsFoundInDepotBoxFormat", "No depots found for \"{0}\" (AppID: {1}) in DepotBox."), result.Name, result.AppId);
             App.Current?.Dispatcher?.Invoke(() =>
             {
-                CatalogErrorMessage = $"No depots found for \"{result.Name}\" (AppID: {result.AppId}) in DepotBox.";
+                CatalogErrorMessage = noDepotsMsg;
             });
-            _notificationService?.ShowError("Depots Not Found", $"No depots were found for \"{result.Name}\" (AppID: {result.AppId}) in DepotBox.");
+            _notificationService?.ShowError(Localize("DepotsNotFoundTitle", "Depots Not Found"), noDepotsMsg);
             throw new InvalidOperationException($"No depots found for \"{result.Name}\" (AppID: {result.AppId}) in DepotBox.");
         }
 
@@ -1190,14 +1203,16 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
         }
 
         _logger.LogInformation("Created new instance from Home: {Id} ({Name})", created.Id, created.Name);
-        _notificationService?.ShowSuccess("Instance Created", $"Configured {newInstance.Name} with {newInstance.Depots.Count} depot(s).");
+        _notificationService?.ShowSuccess(
+            Localize("InstanceCreatedTitle", "Instance Created"),
+            string.Format(Localize("InstanceCreatedConfiguredFormat", "Configured {0} with {1} depot(s)."), newInstance.Name, newInstance.Depots.Count));
         _ = _statsService?.ReportInstanceAddedAsync(created.AppId, created.Name);
 
         progress.Report(new BackgroundTaskProgress(100, $"Ready ({newInstance.Depots.Count} depots configured)", "Complete"));
 
         App.Current?.Dispatcher?.Invoke(async () =>
         {
-            result.CreationStatus = "Ready";
+            result.CreationStatus = Localize("ReadyShort", "Ready");
             await LoadDashboardDataAsync();
             OnManageInstanceRequested?.Invoke(created);
         });
@@ -1280,7 +1295,7 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
             var games = await SteamLibraryScanner.ScanInstalledGamesAsync(CancellationToken.None).ConfigureAwait(true);
             if (games.Count == 0)
             {
-                SteamScanError = "No installed Steam games detected in local library folders.";
+                SteamScanError = Localize("SteamNoGamesFound", "No installed Steam games detected in local library folders.");
             }
             else
             {
@@ -1291,7 +1306,7 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to scan Steam games");
-            SteamScanError = $"Error scanning Steam library: {ex.Message}";
+            SteamScanError = string.Format(Localize("SteamScanErrorFormat", "Error scanning Steam library: {0}"), ex.Message);
         }
         finally
         {
@@ -1377,7 +1392,9 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
                 ImportedSteamAppIds.Add(steamGame.AppId);
             }
 
-            _notificationService?.ShowSuccess("Steam Game Imported", $"{created.Name} added to BlueStar instances.");
+            _notificationService?.ShowSuccess(
+                Localize("SteamGameImportedTitle", "Steam Game Imported"),
+                string.Format(Localize("GameAddedToInstancesFormat", "{0} added to BlueStar instances."), created.Name));
             IsSteamImportModalOpen = false;
             await LoadDashboardDataAsync();
             OnManageInstanceRequested?.Invoke(created);
@@ -1385,7 +1402,7 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to import Steam game: {Name}", steamGame.Name);
-            _notificationService?.ShowError("Import Error", ex.Message);
+            _notificationService?.ShowError(Localize("ImportErrorTitle", "Import Error"), ex.Message);
         }
         finally
         {
@@ -1444,7 +1461,7 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
                 var games = await EpicGamesLibraryScanner.ScanInstalledGamesAsync(CancellationToken.None).ConfigureAwait(true);
                 if (games.Count == 0)
                 {
-                    PlatformScanError = "No installed Epic Games titles detected on this PC.";
+                    PlatformScanError = Localize("EpicNoGamesFound", "No installed Epic Games titles detected on this PC.");
                 }
                 else
                 {
@@ -1463,7 +1480,7 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
                 var games = await MicrosoftStoreLibraryScanner.ScanInstalledGamesAsync(CancellationToken.None).ConfigureAwait(true);
                 if (games.Count == 0)
                 {
-                    PlatformScanError = "No installed Microsoft Store / Xbox games detected on this PC.";
+                    PlatformScanError = Localize("MicrosoftNoGamesFound", "No installed Microsoft Store / Xbox games detected on this PC.");
                 }
                 else
                 {
@@ -1483,7 +1500,7 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to scan {Origin} games", origin);
-            PlatformScanError = $"Error scanning library: {ex.Message}";
+            PlatformScanError = string.Format(Localize("PlatformScanErrorFormat", "Error scanning library: {0}"), ex.Message);
         }
         finally
         {
@@ -1571,7 +1588,9 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
             }
 
             var platformLabel = game.Origin == InstanceOrigin.EpicGames ? "Epic Games" : "Microsoft Store";
-            _notificationService?.ShowSuccess($"{platformLabel} Game Imported", $"{created.Name} added to BlueStar instances.");
+            _notificationService?.ShowSuccess(
+                string.Format(Localize("PlatformGameImportedTitleFormat", "{0} Game Imported"), platformLabel),
+                string.Format(Localize("GameAddedToInstancesFormat", "{0} added to BlueStar instances."), created.Name));
             IsPlatformImportModalOpen = false;
             await LoadDashboardDataAsync();
             OnManageInstanceRequested?.Invoke(created);
@@ -1579,7 +1598,7 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to import {Origin} game: {Name}", game.Origin, game.DisplayName);
-            _notificationService?.ShowError("Import Error", ex.Message);
+            _notificationService?.ShowError(Localize("ImportErrorTitle", "Import Error"), ex.Message);
         }
         finally
         {
@@ -1631,7 +1650,7 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
     {
         var dialog = new OpenFileDialog
         {
-            Title = "Select DepotBox ZIP Archive",
+            Title = Localize("SelectDepotZipDialogTitle", "Select DepotBox ZIP Archive"),
             Filter = "DepotBox ZIP Archives (*.zip)|*.zip|All Files (*.*)|*.*",
             Multiselect = false
         };
@@ -1653,7 +1672,7 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
             var archive = await _archiveParser.ParseAsync(zipPath, CancellationToken.None).ConfigureAwait(true);
             if (archive.Games.Count == 0)
             {
-                ZipErrorMessage = "No games found inside the selected ZIP archive.";
+                ZipErrorMessage = Localize("ZipNoGamesFound", "No games found inside the selected ZIP archive.");
                 return;
             }
 
@@ -1709,7 +1728,7 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to parse ZIP archive");
-            ZipErrorMessage = $"Error reading ZIP archive: {ex.Message}";
+            ZipErrorMessage = string.Format(Localize("ZipReadErrorFormat", "Error reading ZIP archive: {0}"), ex.Message);
         }
         finally
         {
@@ -1722,7 +1741,7 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
     {
         if (_pendingArchive == null || string.IsNullOrWhiteSpace(PendingZipPath))
         {
-            ZipErrorMessage = "Please select a valid ZIP archive first.";
+            ZipErrorMessage = Localize("ZipSelectValidFirst", "Please select a valid ZIP archive first.");
             return;
         }
 
@@ -1793,7 +1812,9 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
             var created = await _instanceManager.CreateAsync(newInstance, CancellationToken.None).ConfigureAwait(true);
             ExtractManifestsToInstanceStorage(PendingZipPath, created.Id);
 
-            _notificationService?.ShowSuccess("Depot Instance Imported", $"{created.Name} is ready to download and configure.");
+            _notificationService?.ShowSuccess(
+                Localize("DepotInstanceImportedTitle", "Depot Instance Imported"),
+                string.Format(Localize("DepotInstanceReadyToDownloadFormat", "{0} is ready to download and configure."), created.Name));
             IsZipImportModalOpen = false;
             await LoadDashboardDataAsync();
             OnManageInstanceRequested?.Invoke(created);
@@ -1838,7 +1859,7 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
     {
         var dialog = new OpenFolderDialog
         {
-            Title = "Select Game Folder"
+            Title = Localize("SelectGameFolderDialogTitle", "Select Game Folder")
         };
 
         if (dialog.ShowDialog() != true) return;
@@ -1850,7 +1871,7 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
     {
         var dialog = new OpenFileDialog
         {
-            Title = "Select Game Executable",
+            Title = Localize("SelectGameExecutableDialogTitle", "Select Game Executable"),
             Filter = "Executable Files (*.exe)|*.exe|All Files (*.*)|*.*",
             InitialDirectory = Directory.Exists(FolderPath) ? FolderPath : null
         };
@@ -1973,7 +1994,7 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to inspect game folder");
-            FolderErrorMessage = $"Error reading folder: {ex.Message}";
+            FolderErrorMessage = string.Format(Localize("FolderReadErrorFormat", "Error reading folder: {0}"), ex.Message);
         }
         finally
         {
@@ -2035,13 +2056,13 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
     {
         if (string.IsNullOrWhiteSpace(FolderPath) || !Directory.Exists(FolderPath))
         {
-            FolderErrorMessage = "Please select a valid game folder first.";
+            FolderErrorMessage = Localize("FolderSelectValidFirst", "Please select a valid game folder first.");
             return;
         }
 
         if (string.IsNullOrWhiteSpace(FolderGameName))
         {
-            FolderErrorMessage = "Please provide a valid game name.";
+            FolderErrorMessage = Localize("FolderProvideValidName", "Please provide a valid game name.");
             return;
         }
 
@@ -2071,7 +2092,9 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
             };
 
             var created = await _instanceManager.CreateAsync(newInstance, CancellationToken.None).ConfigureAwait(true);
-            _notificationService?.ShowSuccess("Folder Instance Added", $"{created.Name} configured successfully.");
+            _notificationService?.ShowSuccess(
+                Localize("FolderInstanceAddedTitle", "Folder Instance Added"),
+                string.Format(Localize("FolderInstanceConfiguredFormat", "{0} configured successfully."), created.Name));
             IsFolderImportModalOpen = false;
             await LoadDashboardDataAsync();
             OnManageInstanceRequested?.Invoke(created);

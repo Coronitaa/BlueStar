@@ -2629,8 +2629,8 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         if (contentCandidates.Count == 0)
         {
             _notificationService?.ShowInfo(
-                "No tags to match",
-                $"Steam lists no store tags for {target.Name}, so there is nothing to find similar games by.");
+                Localize("NoTagsToMatchTitle", "No tags to match"),
+                string.Format(Localize("NoTagsToMatchDescFormat", "Steam lists no store tags for {0}, so there is nothing to find similar games by."), target.Name));
             return;
         }
 
@@ -2696,8 +2696,8 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         if (applied.Count == 0)
         {
             _notificationService?.ShowInfo(
-                "No matching filters",
-                $"None of the tags on {target.Name} are in the filter panel, so Explore has nothing to narrow by.");
+                Localize("NoMatchingFiltersTitle", "No matching filters"),
+                string.Format(Localize("NoMatchingFiltersDescFormat", "None of the tags on {0} are in the filter panel, so Explore has nothing to narrow by."), target.Name));
             return;
         }
 
@@ -2908,11 +2908,13 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         if (result == null) return;
 
         result.IsCreating = true;
-        result.CreationStatus = "Preparando...";
+        result.CreationStatus = Localize("PreparingShort", "Preparing...");
         IsCreatingInstance = true;
         ErrorMessage = null;
 
-        _notificationService?.ShowInfo("Preparing Instance", $"Fetching manifests and preparing {result.Name}...");
+        _notificationService?.ShowInfo(
+            Localize("PreparingInstanceTitle", "Preparing Instance"),
+            string.Format(Localize("FetchingManifestsPrepareFormat", "Fetching manifests and preparing {0}..."), result.Name));
 
         if (_backgroundTaskService != null)
         {
@@ -3001,7 +3003,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
 
             App.Current?.Dispatcher?.Invoke(() =>
             {
-                result.CreationStatus = $"Downloading ({p.Percentage:F0}%)...";
+                result.CreationStatus = string.Format(Localize("DownloadingPercentFormat", "Downloading ({0:F0}%)..."), p.Percentage);
             });
         });
 
@@ -3135,14 +3137,16 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         }
 
         _logger.LogInformation("Created new instance: {Id} ({Name})", created.Id, created.Name);
-        _notificationService?.ShowSuccess("Instance Created", $"Configured {newInstance.Name} with {newInstance.Depots.Count} available depot(s).");
+        _notificationService?.ShowSuccess(
+            Localize("InstanceCreatedTitle", "Instance Created"),
+            string.Format(Localize("InstanceCreatedAvailableConfiguredFormat", "Configured {0} with {1} available depot(s)."), newInstance.Name, newInstance.Depots.Count));
         _ = _statsService?.ReportInstanceAddedAsync(created.AppId, created.Name);
 
         progress.Report(new BackgroundTaskProgress(100, $"Ready ({newInstance.Depots.Count} depots configured)", "Complete"));
 
         App.Current?.Dispatcher?.Invoke(() =>
         {
-            result.CreationStatus = "Instance ready";
+            result.CreationStatus = Localize("InstanceReadyShort", "Instance ready");
             OnManageInstanceRequested?.Invoke(created);
         });
     }

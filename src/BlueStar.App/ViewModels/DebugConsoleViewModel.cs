@@ -222,6 +222,9 @@ public partial class DebugConsoleViewModel : ObservableObject, IDisposable
         return false;
     }
 
+    private static string Res(string key, string fallback) =>
+        Application.Current?.TryFindResource("String_" + key) is string { Length: > 0 } text ? text : fallback;
+
     [RelayCommand]
     private void ClearLogs()
     {
@@ -232,7 +235,7 @@ public partial class DebugConsoleViewModel : ObservableObject, IDisposable
         }
         FilteredLogs.Clear();
         UpdateCounters();
-        StatusMessage = "Console and in-memory log buffer cleared.";
+        StatusMessage = Res("DebugLogsClearedStatus", "Console and in-memory log buffer cleared.");
     }
 
     [RelayCommand]
@@ -253,12 +256,14 @@ public partial class DebugConsoleViewModel : ObservableObject, IDisposable
             }
 
             Clipboard.SetDataObject(sb.ToString(), true);
-            StatusMessage = $"Copied {logsToCopy.Count} log lines to clipboard.";
-            _notificationService.ShowSuccess("Logs Copied", $"Copied {logsToCopy.Count} log entries to clipboard.");
+            StatusMessage = string.Format(Res("DebugLogsCopiedStatusFormat", "Copied {0} log lines to clipboard."), logsToCopy.Count);
+            _notificationService.ShowSuccess(
+                Res("DebugLogsCopiedTitle", "Logs Copied"),
+                string.Format(Res("DebugLogsCopiedDescFormat", "Copied {0} log entries to clipboard."), logsToCopy.Count));
         }
         catch (Exception ex)
         {
-            StatusMessage = $"Copy failed: {ex.Message}";
+            StatusMessage = string.Format(Res("DebugCopyFailedFormat", "Copy failed: {0}"), ex.Message);
         }
     }
 
@@ -268,15 +273,17 @@ public partial class DebugConsoleViewModel : ObservableObject, IDisposable
         if (IsGeneratingReport) return;
 
         IsGeneratingReport = true;
-        StatusMessage = "Compiling diagnostic report...";
+        StatusMessage = Res("DebugCompilingReport", "Compiling diagnostic report...");
 
         try
         {
             var filePath = await _debugLogService.GenerateDiagnosticReportAsync(CancellationToken.None).ConfigureAwait(true);
             var fileName = Path.GetFileName(filePath);
 
-            StatusMessage = $"✅ Diagnostic log ready: {fileName}";
-            _notificationService.ShowSuccess("Diagnostic Report Generated", $"Created: {fileName}\nReady for GitHub issues and troubleshooting.");
+            StatusMessage = string.Format(Res("DebugReportReadyStatusFormat", "✅ Diagnostic log ready: {0}"), fileName);
+            _notificationService.ShowSuccess(
+                Res("DebugReportGeneratedTitle", "Diagnostic Report Generated"),
+                string.Format(Res("DebugReportGeneratedDescFormat", "Created: {0}\nReady for GitHub issues and troubleshooting."), fileName));
 
             try
             {
@@ -286,8 +293,8 @@ public partial class DebugConsoleViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex)
         {
-            StatusMessage = $"Error generating report: {ex.Message}";
-            _notificationService.ShowError("Report Generation Failed", ex.Message);
+            StatusMessage = string.Format(Res("DebugReportErrorStatusFormat", "Error generating report: {0}"), ex.Message);
+            _notificationService.ShowError(Res("DebugReportFailedTitle", "Report Generation Failed"), ex.Message);
         }
         finally
         {
@@ -314,7 +321,7 @@ public partial class DebugConsoleViewModel : ObservableObject, IDisposable
         }
         catch (Exception ex)
         {
-            StatusMessage = $"Could not open folder: {ex.Message}";
+            StatusMessage = string.Format(Res("DebugOpenFolderErrorFormat", "Could not open folder: {0}"), ex.Message);
         }
     }
 
