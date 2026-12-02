@@ -856,7 +856,51 @@
                                                           Style="{StaticResource DarkCheckBox}"
                                                           Margin="0,0,0,8"/>
                                                 <TextBlock Text="{DynamicResource String_AutoDeleteDepotsHelp}"
-                                                           Style="{StaticResource Muted}" TextWrapping="Wrap"/>
+                                                           Style="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,0,0,14"/>
+
+                                                <Separator Margin="0,0,0,12" Background="{StaticResource SubtleBorderBrush}"/>
+
+                                                <!-- Download Limits, Schedule & Post-Queue Action -->
+                                                <TextBlock Text="{DynamicResource String_DownloadSpeedLimitLabel}" Style="{StaticResource CaptionBold}" Margin="0,0,0,4"/>
+                                                <TextBox Text="{Binding MaxDownloadSpeedKbps, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                         Style="{StaticResource DarkTextBox}" Margin="0,0,0,4"/>
+                                                <TextBlock Text="{DynamicResource String_DownloadSpeedLimitHelp}"
+                                                           Style="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,0,0,12"/>
+
+                                                <CheckBox Content="{DynamicResource String_PauseDownloadsWhilePlayingLabel}"
+                                                          IsChecked="{Binding PauseDownloadsWhilePlaying, Mode=TwoWay}"
+                                                          Style="{StaticResource DarkCheckBox}" Margin="0,0,0,10"/>
+
+                                                <CheckBox Content="{DynamicResource String_DownloadScheduleEnabledLabel}"
+                                                          IsChecked="{Binding DownloadScheduleEnabled, Mode=TwoWay}"
+                                                          Style="{StaticResource DarkCheckBox}" Margin="0,0,0,8"/>
+                                                <Grid Visibility="{Binding DownloadScheduleEnabled, Converter={StaticResource BoolToVisibilityConverter}}" Margin="0,0,0,12">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="12"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <StackPanel Grid.Column="0">
+                                                        <TextBlock Text="{DynamicResource String_DownloadScheduleStartHourLabel}" Style="{StaticResource Caption}" Margin="0,0,0,4"/>
+                                                        <TextBox Text="{Binding DownloadScheduleStartHour, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                                 Style="{StaticResource DarkTextBox}"/>
+                                                    </StackPanel>
+                                                    <StackPanel Grid.Column="2">
+                                                        <TextBlock Text="{DynamicResource String_DownloadScheduleEndHourLabel}" Style="{StaticResource Caption}" Margin="0,0,0,4"/>
+                                                        <TextBox Text="{Binding DownloadScheduleEndHour, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                                 Style="{StaticResource DarkTextBox}"/>
+                                                    </StackPanel>
+                                                </Grid>
+
+                                                <TextBlock Text="{DynamicResource String_PostDownloadPowerLabel}" Style="{StaticResource CaptionBold}" Margin="0,0,0,6"/>
+                                                <ComboBox ItemsSource="{Binding PostDownloadPowerOptions}"
+                                                          SelectedItem="{Binding SelectedPostDownloadPowerOption, Mode=TwoWay}"
+                                                          DisplayMemberPath="DisplayName"
+                                                          Height="34"
+                                                          HorizontalAlignment="Stretch"
+                                                          FontSize="13"
+                                                          VerticalContentAlignment="Center"
+                                                          Style="{StaticResource DarkComboBox}"/>
                                             </StackPanel>
                                         </Expander>
                     </StackPanel>

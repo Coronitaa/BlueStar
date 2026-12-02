@@ -65,4 +65,13 @@ public interface IInstanceManager
     /// Gets the standard immutable base depot path for an AppId (e.g., data/depots/<AppId>_base/).
     /// </summary>
     string GetBaseDepotPath(uint appId);
+
+    /// <summary>
+    /// Moves an installed instance's game files to <paramref name="destinationPath"/> and updates its stored paths.
+    /// </summary>
+    Task<GameInstance> MoveInstanceAsync(
+        Guid instanceId,
+        string destinationPath,
+        IProgress<double>? progress = null,
+        CancellationToken ct = default);
 }

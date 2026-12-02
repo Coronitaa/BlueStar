@@ -4060,7 +4060,18 @@
                             <TextBlock Text="{DynamicResource String_CustomLaunchArgsLabel}" Style="{StaticResource CaptionBold}" Margin="0,0,0,6"/>
                             <TextBox Style="{StaticResource DarkTextBox}" Text="{Binding CustomLaunchArgs, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,20"/>
 
-                            <Button Content="{DynamicResource String_SaveSettingsAliasBtn}" Style="{StaticResource PrimaryButton}" Padding="20,10" HorizontalAlignment="Left" Command="{Binding SaveSettingsCommand}"/>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,0">
+                                <Button Content="{DynamicResource String_SaveSettingsAliasBtn}" Style="{StaticResource PrimaryButton}" Padding="20,10" Margin="0,0,10,0" HorizontalAlignment="Left" Command="{Binding SaveSettingsCommand}"/>
+                                <Button Style="{StaticResource SecondaryButton}" Padding="16,10" Command="{Binding MoveInstallationCommand}"
+                                        IsEnabled="{Binding IsMovingInstance, Converter={StaticResource InverseBoolConverter}}">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Path Data="{StaticResource IconFolder}" Fill="{StaticResource PrimaryTextBrush}" Stretch="Uniform" Width="13" Height="13" Margin="0,0,8,0"/>
+                                        <TextBlock Text="{DynamicResource String_MoveInstanceBtn}"/>
+                                    </StackPanel>
+                                </Button>
+                            </StackPanel>
+                            <TextBlock Text="{Binding MoveStatusMessage}" Style="{StaticResource Caption}" Margin="0,8,0,0"
+                                       Visibility="{Binding MoveStatusMessage, Converter={StaticResource NullToVisibilityConverter}}"/>
                         </StackPanel>
                     </Border>
 

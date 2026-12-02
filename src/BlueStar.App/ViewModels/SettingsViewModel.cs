@@ -287,6 +287,91 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
     }
 
     [ObservableProperty]
+    private int _maxDownloadSpeedKbps;
+
+    partial void OnMaxDownloadSpeedKbpsChanged(int value)
+    {
+        if (_isInitializingDownloadPrefs) return;
+        _ = _appSettings.SetMaxDownloadSpeedKbpsAsync(Math.Max(0, value));
+    }
+
+    [ObservableProperty]
+    private bool _downloadScheduleEnabled;
+
+    partial void OnDownloadScheduleEnabledChanged(bool value)
+    {
+        if (_isInitializingDownloadPrefs) return;
+        _ = _appSettings.SetDownloadScheduleAsync(value, DownloadScheduleStartHour * 60, DownloadScheduleEndHour * 60);
+    }
+
+    [ObservableProperty]
+    private int _downloadScheduleStartHour;
+
+    partial void OnDownloadScheduleStartHourChanged(int value)
+    {
+        if (_isInitializingDownloadPrefs) return;
+        _ = _appSettings.SetDownloadScheduleAsync(DownloadScheduleEnabled, Math.Clamp(value, 0, 23) * 60, Math.Clamp(DownloadScheduleEndHour, 0, 23) * 60);
+    }
+
+    [ObservableProperty]
+    private int _downloadScheduleEndHour = 6;
+
+    partial void OnDownloadScheduleEndHourChanged(int value)
+    {
+        if (_isInitializingDownloadPrefs) return;
+        _ = _appSettings.SetDownloadScheduleAsync(DownloadScheduleEnabled, Math.Clamp(DownloadScheduleStartHour, 0, 23) * 60, Math.Clamp(value, 0, 23) * 60);
+    }
+
+    [ObservableProperty]
+    private bool _pauseDownloadsWhilePlaying = true;
+
+    partial void OnPauseDownloadsWhilePlayingChanged(bool value)
+    {
+        if (_isInitializingDownloadPrefs) return;
+        _ = _appSettings.SetPauseDownloadsWhilePlayingAsync(value);
+    }
+
+    public sealed record PowerActionOption(string Value, string DisplayName);
+
+    public System.Collections.ObjectModel.ObservableCollection<PowerActionOption> PostDownloadPowerOptions { get; } = [];
+
+    [ObservableProperty]
+    private PowerActionOption? _selectedPostDownloadPowerOption;
+
+    partial void OnSelectedPostDownloadPowerOptionChanged(PowerActionOption? value)
+    {
+        if (_isInitializingDownloadPrefs || value == null) return;
+        _ = _appSettings.SetPostDownloadPowerActionAsync(value.Value);
+    }
+
+    private bool _isInitializingDownloadPrefs;
+
+    private void InitializeDownloadSchedulerAndLimits()
+    {
+        _isInitializingDownloadPrefs = true;
+        try
+        {
+            MaxDownloadSpeedKbps = _appSettings.MaxDownloadSpeedKbps;
+            DownloadScheduleEnabled = _appSettings.DownloadScheduleEnabled;
+            DownloadScheduleStartHour = _appSettings.DownloadScheduleStartMinute / 60;
+            DownloadScheduleEndHour = _appSettings.DownloadScheduleEndMinute / 60;
+            PauseDownloadsWhilePlaying = _appSettings.PauseDownloadsWhilePlaying;
+
+            PostDownloadPowerOptions.Clear();
+            PostDownloadPowerOptions.Add(new("none", L("String_PowerActionNone", "Do nothing")));
+            PostDownloadPowerOptions.Add(new("sleep", L("String_PowerActionSleep", "Put PC to sleep (60s countdown)")));
+            PostDownloadPowerOptions.Add(new("shutdown", L("String_PowerActionShutdown", "Shut down PC (60s countdown)")));
+            SelectedPostDownloadPowerOption = PostDownloadPowerOptions.FirstOrDefault(o =>
+                string.Equals(o.Value, _appSettings.PostDownloadPowerAction, StringComparison.OrdinalIgnoreCase))
+                ?? PostDownloadPowerOptions[0];
+        }
+        finally
+        {
+            _isInitializingDownloadPrefs = false;
+        }
+    }
+
+    [ObservableProperty]
     private bool _showNsfwContent;
 
     partial void OnShowNsfwContentChanged(bool value)
@@ -476,6 +561,7 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
 
         DeleteDepotsAfterInstall = _appSettings.DeleteDepotsAfterInstall;
         InitializeDownloadServerOptions();
+        InitializeDownloadSchedulerAndLimits();
         ShowNsfwContent = _appSettings.ShowNsfwContent;
         ShowDrmContent = _appSettings.ShowDrmContent;
         EnableDebugSystem = _appSettings.EnableDebugSystem;

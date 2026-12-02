@@ -104,6 +104,42 @@ public static class GameUpdateDetectionHelper
     }
 
     /// <summary>
+    /// Compares a direct-hosted instance against an admin catalog preset when available.
+    /// </summary>
+    public static (UpdateCheckStatus Status, string? Description) CheckDirectArchiveUpdate(
+        GameInstance instance,
+        AdminCatalog? catalog)
+    {
+        if (instance == null || instance.SourceKind != AdminSourceKind.DirectArchive || catalog == null)
+            return (UpdateCheckStatus.Unknown, null);
+
+        var game = catalog.Games.FirstOrDefault(g => g.AppId == instance.AppId);
+        var preset = game?.Presets.FirstOrDefault(p =>
+            p.SourceKind == AdminSourceKind.DirectArchive
+            && p.DirectSource != null
+            && (string.IsNullOrEmpty(instance.AdminPresetId) || string.Equals(p.Id, instance.AdminPresetId, StringComparison.Ordinal)));
+
+        if (preset?.DirectSource == null)
+            return (UpdateCheckStatus.Unknown, null);
+
+        if (!string.IsNullOrWhiteSpace(preset.DirectSource.Sha256)
+            && !string.IsNullOrWhiteSpace(instance.DirectSourceSha256)
+            && !string.Equals(preset.DirectSource.Sha256, instance.DirectSourceSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            return (UpdateCheckStatus.UpdateAvailable, $"New direct build available ({preset.DirectSource.Version ?? "updated"})");
+        }
+
+        if (!string.IsNullOrWhiteSpace(preset.DirectSource.Version)
+            && !string.IsNullOrWhiteSpace(instance.DirectSourceVersion)
+            && !string.Equals(preset.DirectSource.Version, instance.DirectSourceVersion, StringComparison.OrdinalIgnoreCase))
+        {
+            return (UpdateCheckStatus.UpdateAvailable, $"New direct build {preset.DirectSource.Version} available");
+        }
+
+        return (UpdateCheckStatus.UpToDate, null);
+    }
+
+    /// <summary>
     /// Checks whether a newer build or updated depot manifests are available for the given game instance.
     /// </summary>
     public static async Task<(UpdateCheckStatus Status, string? Description)> CheckInstanceUpdateAsync(

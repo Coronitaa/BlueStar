@@ -70,6 +70,19 @@ public record InstanceStorageStats
 }
 
 /// <summary>
+/// Pre-flight check before relocating a game instance directory.
+/// </summary>
+public sealed record MoveInstancePreview
+{
+    public long TotalBytes { get; init; }
+    public long TargetFreeBytes { get; init; }
+    public bool SameVolume { get; init; }
+    public bool IsTargetInsideSource { get; init; }
+    public bool TargetAlreadyExists { get; init; }
+    public bool HasEnoughSpace => SameVolume || TargetFreeBytes >= TotalBytes;
+}
+
+/// <summary>
 /// Manager for zero-copy game instance creation, Copy-on-Write (CoW) link breaking,
 /// and safe instance unlinking.
 /// </summary>
@@ -107,4 +120,10 @@ public interface IInstanceStorageManager
     /// Calculates disk allocation statistics for an instance, distinguishing shared hardlink size vs unique local space.
     /// </summary>
     Task<InstanceStorageStats> GetStorageStatsAsync(string instancePath, CancellationToken ct = default);
+
+    /// <summary>Inspects space and volume characteristics before moving an instance.</summary>
+    Task<MoveInstancePreview> PreviewMoveAsync(string sourcePath, string destinationPath, CancellationToken ct = default);
+
+    /// <summary>Moves an instance folder atomically on the same volume, or streams+verifies+cleans across volumes.</summary>
+    Task<bool> MoveInstanceAsync(string sourcePath, string destinationPath, IProgress<double>? progress = null, CancellationToken ct = default);
 }

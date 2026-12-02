@@ -92,6 +92,26 @@ public sealed class AppSettingsService
     /// <summary>Whether to delete downloaded depot files and archives after installation completes.</summary>
     public bool DeleteDepotsAfterInstall => _current.DeleteDepotsAfterInstall;
 
+    /// <summary>Global download bandwidth ceiling in KB/s (0 = unlimited).</summary>
+    public int MaxDownloadSpeedKbps => Math.Max(0, _current.MaxDownloadSpeedKbps);
+
+    /// <summary>Whether scheduled downloads window is enforced.</summary>
+    public bool DownloadScheduleEnabled => _current.DownloadScheduleEnabled;
+
+    /// <summary>Minutes from midnight [0..1439] when the allowed download window starts.</summary>
+    public int DownloadScheduleStartMinute => Math.Clamp(_current.DownloadScheduleStartMinute, 0, 1439);
+
+    /// <summary>Minutes from midnight [0..1439] when the allowed download window ends.</summary>
+    public int DownloadScheduleEndMinute => Math.Clamp(_current.DownloadScheduleEndMinute, 0, 1439);
+
+    /// <summary>Pause active downloads automatically while a game session is running.</summary>
+    public bool PauseDownloadsWhilePlaying => _current.PauseDownloadsWhilePlaying;
+
+    /// <summary>Power action after queue finishes cleanly: "none", "sleep", or "shutdown".</summary>
+    public string PostDownloadPowerAction => string.IsNullOrWhiteSpace(_current.PostDownloadPowerAction)
+        ? "none"
+        : _current.PostDownloadPowerAction;
+
     /// <summary>Default backend API base URL.</summary>
     public string DefaultApiUrl
     {
@@ -170,6 +190,44 @@ public sealed class AppSettingsService
     public async Task SetDeleteDepotsAfterInstallAsync(bool delete)
     {
         lock (_updateGate) _current = _current with { DeleteDepotsAfterInstall = delete };
+        await SaveAsync().ConfigureAwait(false);
+    }
+
+    public async Task SetMaxDownloadSpeedKbpsAsync(int kbps)
+    {
+        lock (_updateGate) _current = _current with { MaxDownloadSpeedKbps = Math.Max(0, kbps) };
+        await SaveAsync().ConfigureAwait(false);
+    }
+
+    public async Task SetDownloadScheduleAsync(bool enabled, int startMinute, int endMinute)
+    {
+        lock (_updateGate)
+        {
+            _current = _current with
+            {
+                DownloadScheduleEnabled = enabled,
+                DownloadScheduleStartMinute = Math.Clamp(startMinute, 0, 1439),
+                DownloadScheduleEndMinute = Math.Clamp(endMinute, 0, 1439)
+            };
+        }
+        await SaveAsync().ConfigureAwait(false);
+    }
+
+    public async Task SetPauseDownloadsWhilePlayingAsync(bool pause)
+    {
+        lock (_updateGate) _current = _current with { PauseDownloadsWhilePlaying = pause };
+        await SaveAsync().ConfigureAwait(false);
+    }
+
+    public async Task SetPostDownloadPowerActionAsync(string? action)
+    {
+        var normalized = action?.Trim().ToLowerInvariant() switch
+        {
+            "sleep" => "sleep",
+            "shutdown" => "shutdown",
+            _ => "none"
+        };
+        lock (_updateGate) _current = _current with { PostDownloadPowerAction = normalized };
         await SaveAsync().ConfigureAwait(false);
     }
 
@@ -624,6 +682,12 @@ public sealed class AppSettingsService
         public string? LastInstallDirectory { get; init; }
         public string? DefaultDownloadDirectory { get; init; }
         public bool DeleteDepotsAfterInstall { get; init; } = true;
+        public int MaxDownloadSpeedKbps { get; init; } = 0;
+        public bool DownloadScheduleEnabled { get; init; } = false;
+        public int DownloadScheduleStartMinute { get; init; } = 0;
+        public int DownloadScheduleEndMinute { get; init; } = 360;
+        public bool PauseDownloadsWhilePlaying { get; init; } = true;
+        public string? PostDownloadPowerAction { get; init; } = "none";
         public bool ShowNsfwContent { get; init; } = false;
         public bool ShowDrmContent { get; init; } = true;
         public bool ExploreGridView { get; init; } = true;

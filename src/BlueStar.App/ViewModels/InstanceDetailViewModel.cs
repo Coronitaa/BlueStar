@@ -8210,6 +8210,26 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     {
         if (Instance is null) return;
 
+        // Hybrid mode: if the chosen admin preset specifies a direct HTTPS archive, bypass Steam depots cleanly.
+        if (SelectedInstallModalPreset is { SourceKind: AdminSourceKind.DirectArchive, DirectSource: { } ds })
+        {
+            var directInstance = Instance with
+            {
+                SourceKind = AdminSourceKind.DirectArchive,
+                DirectSourceUrl = ds.Url.AbsoluteUri,
+                DirectSourceSha256 = ds.Sha256,
+                DirectSourceVersion = ds.Version ?? SelectedInstallModalPreset.BuildId,
+                DirectSourceSizeBytes = ds.SizeBytes,
+                AdminPresetId = SelectedInstallModalPreset.Id,
+                ExecutablePath = !string.IsNullOrWhiteSpace(ds.ExecutableRelativePath) ? ds.ExecutableRelativePath : Instance.ExecutablePath
+            };
+            StatusMessage = null;
+            _ = _downloadQueueManager.StartDownloadAsync(directInstance);
+            ActiveJob = _downloadQueueManager.Queue.FirstOrDefault(j => j.Instance.Id == Instance.Id);
+            NotifyDownloadProps();
+            return;
+        }
+
         // Check if manifests or source archive exist
         var instanceManifestDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -8954,6 +8974,60 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         IsShortcutModalOpen = false;
         ShortcutStatusMessage = null;
         ShowRestartSteamButton = false;
+    }
+
+    [ObservableProperty]
+    private bool _isMovingInstance;
+
+    [ObservableProperty]
+    private double _moveProgress;
+
+    [ObservableProperty]
+    private string? _moveStatusMessage;
+
+    [RelayCommand]
+    private async Task MoveInstallationAsync()
+    {
+        if (Instance == null || IsMovingInstance) return;
+        if (Instance.Status != InstanceStatus.Ready)
+        {
+            _notificationService?.ShowWarning(
+                GetString("String_MoveInstanceTitle", "Move Installation"),
+                GetString("String_MoveInstanceMustBeReady", "Only ready installations (not currently running or downloading) can be moved."));
+            return;
+        }
+
+        var dlg = new OpenFolderDialog
+        {
+            Title = GetString("String_MoveInstanceSelectDestTitle", "Select destination folder for the game installation")
+        };
+
+        if (dlg.ShowDialog() != true || string.IsNullOrWhiteSpace(dlg.FolderName)) return;
+
+        var leafName = new DirectoryInfo(Instance.InstallPath).Name;
+        var destination = Path.Combine(dlg.FolderName, string.IsNullOrWhiteSpace(leafName) ? Instance.Name : leafName);
+
+        IsMovingInstance = true;
+        MoveProgress = 0;
+        MoveStatusMessage = GetString("String_MoveInstanceInProgress", "Moving installation files...");
+        try
+        {
+            var progress = new Progress<double>(p => MoveProgress = p * 100.0);
+            var updated = await _instanceManager.MoveInstanceAsync(Instance.Id, destination, progress, _cts.Token).ConfigureAwait(true);
+            Instance = updated;
+            MoveStatusMessage = GetString("String_MoveInstanceSuccess", "Installation moved successfully.");
+            _notificationService?.ShowSuccess(GetString("String_MoveInstanceTitle", "Move Installation"), MoveStatusMessage);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to move instance {Id}", Instance?.Id);
+            MoveStatusMessage = ex.Message;
+            _notificationService?.ShowError(GetString("String_MoveInstanceTitle", "Move Installation"), ex.Message);
+        }
+        finally
+        {
+            IsMovingInstance = false;
+        }
     }
 
     [RelayCommand]

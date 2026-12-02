@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using BlueStar.Core.Interfaces;
 using BlueStar.Core.Models;
+using BlueStar.Infrastructure.Services;
+using BlueStar.Infrastructure.Storage;
 using CommunityToolkit.Mvvm.ComponentModel;
 using Microsoft.Extensions.Logging;
 
@@ -373,6 +375,25 @@ public class DownloadQueueManager
     public double PeakWriteSpeed { get; private set; }
 
     private readonly IAdminPresetDeployer? _adminPresetDeployer;
+    private readonly AppSettingsService? _appSettings;
+    private readonly IGameLauncher? _gameLauncher;
+    private readonly AfterQueuePowerService? _powerService;
+    private readonly HashSet<Guid> _autoPausedByGameplay = [];
+    private readonly HashSet<Guid> _runningGames = [];
+    private readonly object _autoPauseLock = new();
+
+    public bool IsPausedBySchedule { get; private set; }
+    public bool IsPausedByGameplay { get; private set; }
+
+    public static bool IsWithinScheduleWindow(bool enabled, int startMinute, int endMinute, DateTimeOffset now)
+    {
+        if (!enabled) return true;
+        if (startMinute == endMinute) return true;
+        int cur = now.Hour * 60 + now.Minute;
+        return startMinute < endMinute
+            ? cur >= startMinute && cur < endMinute
+            : cur >= startMinute || cur < endMinute;
+    }
 
     public DownloadQueueManager(
         IDownloadProvider downloadProvider,
@@ -384,9 +405,15 @@ public class DownloadQueueManager
         IGameFixDeployService? gameFixDeployService = null,
         ICacheService? cacheService = null,
         string? historyFilePath = null,
-        IAdminPresetDeployer? adminPresetDeployer = null)
+        IAdminPresetDeployer? adminPresetDeployer = null,
+        AppSettingsService? appSettings = null,
+        IGameLauncher? gameLauncher = null,
+        AfterQueuePowerService? powerService = null)
     {
         _adminPresetDeployer = adminPresetDeployer;
+        _appSettings = appSettings;
+        _gameLauncher = gameLauncher;
+        _powerService = powerService;
         _downloadProvider = downloadProvider;
         _logger = logger;
         _instanceManager = instanceManager;
@@ -405,6 +432,123 @@ public class DownloadQueueManager
 
         LoadHistory();
         HistoryLog.CollectionChanged += (_, _) => DebouncedSaveHistory();
+
+        if (_gameLauncher != null)
+        {
+            _gameLauncher.RunningStateChanged += OnGameRunningStateChanged;
+        }
+    }
+
+    private void OnGameRunningStateChanged(object? sender, (Guid InstanceId, bool IsRunning) e)
+    {
+        if (_appSettings != null && !_appSettings.PauseDownloadsWhilePlaying)
+        {
+            return;
+        }
+
+        List<Guid> toPause = [];
+        List<Guid> toResume = [];
+        lock (_autoPauseLock)
+        {
+            if (e.IsRunning)
+            {
+                _runningGames.Add(e.InstanceId);
+                foreach (var job in Queue)
+                {
+                    if (job.CanPause && _autoPausedByGameplay.Add(job.Instance.Id))
+                    {
+                        toPause.Add(job.Instance.Id);
+                    }
+                }
+                IsPausedByGameplay = _runningGames.Count > 0;
+            }
+            else
+            {
+                _runningGames.Remove(e.InstanceId);
+                IsPausedByGameplay = _runningGames.Count > 0;
+                if (!IsPausedByGameplay && _autoPausedByGameplay.Count > 0)
+                {
+                    toResume.AddRange(_autoPausedByGameplay);
+                    _autoPausedByGameplay.Clear();
+                }
+            }
+        }
+
+        foreach (var id in toPause)
+        {
+            _ = PauseAsync(id);
+        }
+        foreach (var id in toResume)
+        {
+            _ = ResumeAsync(id);
+        }
+
+        if (toPause.Count > 0 || toResume.Count > 0)
+        {
+            NotifyQueueChanged();
+        }
+    }
+
+    /// <summary>Estimates reclaimable bytes inside local download staging directories (DepotWork / archives).</summary>
+    public long CalculateTempDownloadBytes()
+    {
+        long total = 0;
+        string[] dirs =
+        [
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BlueStar", "DepotWork"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BlueStar", "archives")
+        ];
+
+        foreach (var dir in dirs)
+        {
+            if (!Directory.Exists(dir)) continue;
+            try
+            {
+                foreach (var f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+                {
+                    try { total += new FileInfo(f).Length; } catch { }
+                }
+            }
+            catch { }
+        }
+        return total;
+    }
+
+    /// <summary>Deletes safe staging/temp files when no download is currently active.</summary>
+    public async Task<long> ClearTempDownloadFilesAsync(CancellationToken ct = default)
+    {
+        if (Queue.Any(q => q.IsActive)) return 0;
+
+        long freed = 0;
+        await Task.Run(() =>
+        {
+            string[] dirs =
+            [
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BlueStar", "DepotWork"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BlueStar", "archives")
+            ];
+
+            foreach (var dir in dirs)
+            {
+                if (ct.IsCancellationRequested || !Directory.Exists(dir)) continue;
+                try
+                {
+                    foreach (var f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+                    {
+                        try
+                        {
+                            freed += new FileInfo(f).Length;
+                            File.Delete(f);
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+            }
+        }, ct).ConfigureAwait(false);
+
+        NotifyQueueChanged();
+        return freed;
     }
 
     private void UpdateTelemetry(double netSpeed, double writeSpeed)
@@ -1079,6 +1223,29 @@ public class DownloadQueueManager
         bool gateTaken = false;
         try
         {
+            while (!cts.Token.IsCancellationRequested
+                   && _appSettings != null
+                   && !IsWithinScheduleWindow(
+                       _appSettings.DownloadScheduleEnabled,
+                       _appSettings.DownloadScheduleStartMinute,
+                       _appSettings.DownloadScheduleEndMinute,
+                       DateTimeOffset.Now))
+            {
+                IsPausedBySchedule = true;
+                RunOnUi(() =>
+                {
+                    if (job.JobStatus != DownloadJobStatus.Paused && job.JobStatus != DownloadJobStatus.Canceled)
+                    {
+                        job.JobStatus = DownloadJobStatus.Queued;
+                        job.StatusMessage = "Waiting for scheduled download window...";
+                        job.NotifyMetricsChanged();
+                        NotifyQueueChanged();
+                    }
+                });
+                await Task.Delay(TimeSpan.FromSeconds(10), cts.Token).ConfigureAwait(false);
+            }
+            IsPausedBySchedule = false;
+
             if (!await _downloadGate.WaitAsync(0).ConfigureAwait(false))
             {
                 RunOnUi(() =>
@@ -1699,6 +1866,11 @@ public class DownloadQueueManager
                 if (!Queue.Any(q => q.IsDownloading))
                 {
                     UpdateTelemetry(0, 0);
+                }
+
+                if (!Queue.Any(q => q.IsActive || q.JobStatus == DownloadJobStatus.Paused))
+                {
+                    _powerService?.ScheduleIfConfigured(Queue.Any(q => q.IsFailed));
                 }
             });
         }

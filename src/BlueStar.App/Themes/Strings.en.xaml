@@ -1910,4 +1910,20 @@
     <sys:String x:Key="String_HwVerdictMinimum">Meets minimum requirements</sys:String>
     <sys:String x:Key="String_HwVerdictBelowMinimum">Below minimum requirements</sys:String>
     <sys:String x:Key="String_HwVerdictUnknown">Requirements not specified</sys:String>
+    <sys:String x:Key="String_DownloadSpeedLimitLabel">Download bandwidth limit (KB/s, 0 = unlimited)</sys:String>
+    <sys:String x:Key="String_DownloadSpeedLimitHelp">Applies live to active direct HTTP/HTTPS downloads.</sys:String>
+    <sys:String x:Key="String_PauseDownloadsWhilePlayingLabel">Pause downloads while playing a game</sys:String>
+    <sys:String x:Key="String_DownloadScheduleEnabledLabel">Restrict downloads to a scheduled time window</sys:String>
+    <sys:String x:Key="String_DownloadScheduleStartHourLabel">Start hour (0-23)</sys:String>
+    <sys:String x:Key="String_DownloadScheduleEndHourLabel">End hour (0-23)</sys:String>
+    <sys:String x:Key="String_PostDownloadPowerLabel">Action when download queue completes</sys:String>
+    <sys:String x:Key="String_PowerActionNone">Do nothing</sys:String>
+    <sys:String x:Key="String_PowerActionSleep">Put PC to sleep (60s countdown)</sys:String>
+    <sys:String x:Key="String_PowerActionShutdown">Shut down PC (60s countdown)</sys:String>
+    <sys:String x:Key="String_MoveInstanceTitle">Move Installation</sys:String>
+    <sys:String x:Key="String_MoveInstanceBtn">Move folder...</sys:String>
+    <sys:String x:Key="String_MoveInstanceMustBeReady">Only ready installations (not currently running or downloading) can be moved.</sys:String>
+    <sys:String x:Key="String_MoveInstanceSelectDestTitle">Select destination folder for the game installation</sys:String>
+    <sys:String x:Key="String_MoveInstanceInProgress">Moving installation files...</sys:String>
+    <sys:String x:Key="String_MoveInstanceSuccess">Installation moved successfully.</sys:String>
 </ResourceDictionary>

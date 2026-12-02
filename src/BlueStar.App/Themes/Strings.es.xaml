@@ -1909,4 +1909,20 @@
     <sys:String x:Key="String_HwVerdictMinimum">Cumple los requisitos mínimos</sys:String>
     <sys:String x:Key="String_HwVerdictBelowMinimum">Por debajo de los requisitos mínimos</sys:String>
     <sys:String x:Key="String_HwVerdictUnknown">Requisitos no especificados</sys:String>
+    <sys:String x:Key="String_DownloadSpeedLimitLabel">Límite de velocidad de descarga (KB/s, 0 = sin límite)</sys:String>
+    <sys:String x:Key="String_DownloadSpeedLimitHelp">Se aplica en vivo a las descargas directas HTTP/HTTPS activas.</sys:String>
+    <sys:String x:Key="String_PauseDownloadsWhilePlayingLabel">Pausar descargas mientras juego una partida</sys:String>
+    <sys:String x:Key="String_DownloadScheduleEnabledLabel">Restringir descargas a un horario programado</sys:String>
+    <sys:String x:Key="String_DownloadScheduleStartHourLabel">Hora inicio (0-23)</sys:String>
+    <sys:String x:Key="String_DownloadScheduleEndHourLabel">Hora fin (0-23)</sys:String>
+    <sys:String x:Key="String_PostDownloadPowerLabel">Acción al finalizar toda la cola de descargas</sys:String>
+    <sys:String x:Key="String_PowerActionNone">No hacer nada</sys:String>
+    <sys:String x:Key="String_PowerActionSleep">Suspender PC (cuenta regresiva de 60s)</sys:String>
+    <sys:String x:Key="String_PowerActionShutdown">Apagar PC (cuenta regresiva de 60s)</sys:String>
+    <sys:String x:Key="String_MoveInstanceTitle">Mover instalación</sys:String>
+    <sys:String x:Key="String_MoveInstanceBtn">Mover carpeta...</sys:String>
+    <sys:String x:Key="String_MoveInstanceMustBeReady">Solo podés mover instalaciones listas que no estén en ejecución ni descargando.</sys:String>
+    <sys:String x:Key="String_MoveInstanceSelectDestTitle">Seleccionar carpeta de destino para mover el juego</sys:String>
+    <sys:String x:Key="String_MoveInstanceInProgress">Moviendo archivos de instalación...</sys:String>
+    <sys:String x:Key="String_MoveInstanceSuccess">Instalación movida correctamente.</sys:String>
 </ResourceDictionary>

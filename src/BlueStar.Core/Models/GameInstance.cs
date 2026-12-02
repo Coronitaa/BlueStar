@@ -350,6 +350,24 @@ public record GameInstance
     /// <summary>Linux only: the Wine prefix this instance runs in, saved on first launch.</summary>
     public string? CompatPrefixPath { get; init; }
 
+    /// <summary>Source transport used to acquire or update this instance (Steam depots or hybrid direct HTTP archive).</summary>
+    public AdminSourceKind SourceKind { get; init; } = AdminSourceKind.SteamDepot;
+
+    /// <summary>Selected admin preset identifier when installed from the admin catalog.</summary>
+    public string? AdminPresetId { get; init; }
+
+    /// <summary>HTTPS URL when <see cref="SourceKind"/> is <see cref="AdminSourceKind.DirectArchive"/>.</summary>
+    public string? DirectSourceUrl { get; init; }
+
+    /// <summary>Optional SHA-256 hex digest pinned for a direct archive download.</summary>
+    public string? DirectSourceSha256 { get; init; }
+
+    /// <summary>Admin-declared build/version label for a direct archive instance.</summary>
+    public string? DirectSourceVersion { get; init; }
+
+    /// <summary>Declared uncompressed/archive byte size when known.</summary>
+    public long? DirectSourceSizeBytes { get; init; }
+
     /// <summary>
     /// Gets the Steam header or custom grid banner image URL/path for this game instance in the library grid.
     /// Prefers CustomGridBannerPath or local header artwork, then falls back to Steam metadata.
