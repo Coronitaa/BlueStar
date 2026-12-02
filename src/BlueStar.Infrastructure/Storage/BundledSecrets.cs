@@ -82,47 +82,15 @@ public sealed record BundledSecrets
             var dir = Path.GetFullPath(startDirectory);
             BundledSecrets? secrets = null;
             string? depotKey = null;
+            string? gitMainWorktreeRoot = null;
 
             for (int i = 0; i < 12 && !string.IsNullOrEmpty(dir); i++)
             {
-                if (secrets == null)
-                {
-                    var modKeysCandidate = Path.Combine(dir, "modkeys.json");
-                    if (File.Exists(modKeysCandidate))
-                    {
-                        var json = File.ReadAllText(modKeysCandidate);
-                        secrets = JsonSerializer.Deserialize<BundledSecrets>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
-                    }
-                }
+                TryReadSecretsInDirectory(dir, ref secrets, ref depotKey);
 
-                if (string.IsNullOrWhiteSpace(depotKey))
+                if (gitMainWorktreeRoot == null)
                 {
-                    var depotJsonCandidate = Path.Combine(dir, "depotkey.json");
-                    if (File.Exists(depotJsonCandidate))
-                    {
-                        try
-                        {
-                            using var doc = JsonDocument.Parse(File.ReadAllText(depotJsonCandidate));
-                            if (doc.RootElement.TryGetProperty("DepotBox", out var prop) || doc.RootElement.TryGetProperty("defaultApiKey", out prop))
-                            {
-                                var val = prop.GetString()?.Trim();
-                                if (!string.IsNullOrWhiteSpace(val) && val != "YOUR-API-KEY")
-                                {
-                                    depotKey = val;
-                                }
-                            }
-                        }
-                        catch { }
-                    }
-
-                    if (string.IsNullOrWhiteSpace(depotKey))
-                    {
-                        var depotKeyCandidate = Path.Combine(dir, "depotbox.key");
-                        if (File.Exists(depotKeyCandidate))
-                        {
-                            depotKey = File.ReadAllText(depotKeyCandidate).Trim();
-                        }
-                    }
+                    gitMainWorktreeRoot = TryResolveGitMainWorktreeRoot(dir);
                 }
 
                 if (secrets != null && !string.IsNullOrWhiteSpace(depotKey))
@@ -133,6 +101,11 @@ public sealed record BundledSecrets
                 var parent = Directory.GetParent(dir);
                 if (parent == null) break;
                 dir = parent.FullName;
+            }
+
+            if ((secrets == null || string.IsNullOrWhiteSpace(depotKey)) && !string.IsNullOrWhiteSpace(gitMainWorktreeRoot))
+            {
+                TryReadSecretsInDirectory(gitMainWorktreeRoot, ref secrets, ref depotKey);
             }
 
             if (!string.IsNullOrWhiteSpace(depotKey))
@@ -152,6 +125,85 @@ public sealed record BundledSecrets
         {
             // Ignore dev read errors
         }
+        return null;
+    }
+
+    private static void TryReadSecretsInDirectory(string dir, ref BundledSecrets? secrets, ref string? depotKey)
+    {
+        if (secrets == null)
+        {
+            var modKeysCandidate = Path.Combine(dir, "modkeys.json");
+            if (File.Exists(modKeysCandidate))
+            {
+                var json = File.ReadAllText(modKeysCandidate);
+                secrets = JsonSerializer.Deserialize<BundledSecrets>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(depotKey))
+        {
+            var depotJsonCandidate = Path.Combine(dir, "depotkey.json");
+            if (File.Exists(depotJsonCandidate))
+            {
+                try
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllText(depotJsonCandidate));
+                    if (doc.RootElement.TryGetProperty("DepotBox", out var prop) || doc.RootElement.TryGetProperty("defaultApiKey", out prop))
+                    {
+                        var val = prop.GetString()?.Trim();
+                        if (!string.IsNullOrWhiteSpace(val) && val != "YOUR-API-KEY")
+                        {
+                            depotKey = val;
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            if (string.IsNullOrWhiteSpace(depotKey))
+            {
+                var depotKeyCandidate = Path.Combine(dir, "depotbox.key");
+                if (File.Exists(depotKeyCandidate))
+                {
+                    var val = File.ReadAllText(depotKeyCandidate).Trim();
+                    if (!string.IsNullOrWhiteSpace(val) && val != "YOUR-API-KEY")
+                    {
+                        depotKey = val;
+                    }
+                }
+            }
+        }
+    }
+
+    private static string? TryResolveGitMainWorktreeRoot(string directory)
+    {
+        try
+        {
+            var dotGitFile = Path.Combine(directory, ".git");
+            if (!File.Exists(dotGitFile)) return null;
+
+            var firstLine = File.ReadLines(dotGitFile).FirstOrDefault()?.Trim();
+            if (string.IsNullOrWhiteSpace(firstLine) || !firstLine.StartsWith("gitdir:", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            var rawGitDir = firstLine["gitdir:".Length..].Trim();
+            var resolvedGitDir = Path.IsPathRooted(rawGitDir)
+                ? Path.GetFullPath(rawGitDir)
+                : Path.GetFullPath(Path.Combine(directory, rawGitDir));
+
+            // Standard git worktree layout: <mainRepo>/.git/worktrees/<worktreeName>
+            var worktreesDir = Directory.GetParent(resolvedGitDir);
+            if (worktreesDir != null && string.Equals(worktreesDir.Name, "worktrees", StringComparison.OrdinalIgnoreCase))
+            {
+                var commonGitDir = worktreesDir.Parent;
+                if (commonGitDir != null && string.Equals(commonGitDir.Name, ".git", StringComparison.OrdinalIgnoreCase))
+                {
+                    return commonGitDir.Parent?.FullName;
+                }
+            }
+        }
+        catch { }
+
         return null;
     }
 

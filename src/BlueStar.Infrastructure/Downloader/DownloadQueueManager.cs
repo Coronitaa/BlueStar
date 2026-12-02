@@ -34,6 +34,12 @@ public sealed class DownloadLogEntry
 
     public string FormattedTime => Timestamp.ToString("HH:mm:ss");
 
+    public bool IsCompleted => Status == DownloadJobStatus.Completed;
+    public bool IsFailed => Status == DownloadJobStatus.Failed;
+    public bool IsCanceled => Status == DownloadJobStatus.Canceled;
+    public bool CanPlay => Instance != null && Status == DownloadJobStatus.Completed;
+    public bool CanRetry => Instance != null && Status is DownloadJobStatus.Failed or DownloadJobStatus.Canceled;
+
     public string StatusEmoji => Status switch
     {
         DownloadJobStatus.Completed => "✅",

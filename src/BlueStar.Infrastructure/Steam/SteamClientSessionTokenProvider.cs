@@ -43,7 +43,30 @@ public sealed partial class SteamClientSessionTokenProvider : ISteamActiveUserTo
 
         _steamStatus.CheckStatusNow();
         var status = _steamStatus.CurrentStatus;
-        if (!status.IsRunning || string.IsNullOrWhiteSpace(status.AccountName))
+        if (!status.IsRunning)
+        {
+            return Task.FromResult<SteamActiveUserToken?>(null);
+        }
+
+        var accountName = status.AccountName;
+        if (string.IsNullOrWhiteSpace(accountName) || !Ascii.IsValid(accountName))
+        {
+            var steamPath = ShortcutHelper.GetSteamPath();
+            if (!string.IsNullOrWhiteSpace(steamPath))
+            {
+                var loginUsersFile = Path.Combine(steamPath, "config", "loginusers.vdf");
+                if (File.Exists(loginUsersFile))
+                {
+                    var (_, vdfAccount) = SteamStatusService.ParseLoginUsers(loginUsersFile, status.SteamId64);
+                    if (!string.IsNullOrWhiteSpace(vdfAccount))
+                    {
+                        accountName = vdfAccount;
+                    }
+                }
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(accountName))
         {
             return Task.FromResult<SteamActiveUserToken?>(null);
         }
@@ -56,7 +79,7 @@ public sealed partial class SteamClientSessionTokenProvider : ISteamActiveUserTo
             try
             {
                 var content = File.ReadAllText(path, Encoding.UTF8);
-                var token = TryReadTokenFromVdfContent(content, status.AccountName, status.SteamId64);
+                var token = TryReadTokenFromVdfContent(content, accountName, status.SteamId64);
                 if (token != null)
                 {
                     return Task.FromResult<SteamActiveUserToken?>(token);

@@ -416,9 +416,23 @@
                                                         <ColumnDefinition Width="Auto"/>
                                                     </Grid.ColumnDefinitions>
 
-                                                    <Path Grid.Column="0" Data="{StaticResource IconCheck}"
+                                                    <Path Grid.Column="0"
                                                           Fill="{Binding Status, Converter={StaticResource DownloadStatusToBrushConverter}}"
-                                                          Width="14" Height="14" Stretch="Uniform" VerticalAlignment="Center"/>
+                                                          Width="14" Height="14" Stretch="Uniform" VerticalAlignment="Center">
+                                                        <Path.Style>
+                                                            <Style TargetType="Path">
+                                                                <Setter Property="Data" Value="{StaticResource IconCheck}"/>
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding IsFailed}" Value="True">
+                                                                        <Setter Property="Data" Value="{StaticResource IconClose}"/>
+                                                                    </DataTrigger>
+                                                                    <DataTrigger Binding="{Binding IsCanceled}" Value="True">
+                                                                        <Setter Property="Data" Value="{StaticResource IconAlertTriangle}"/>
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </Path.Style>
+                                                    </Path>
 
                                                     <StackPanel Grid.Column="2" VerticalAlignment="Center">
                                                         <TextBlock Text="{Binding GameName}" Style="{StaticResource BodyMedium}" TextTrimming="CharacterEllipsis"/>
@@ -432,12 +446,22 @@
                                                     <StackPanel Grid.Column="5" Orientation="Horizontal" VerticalAlignment="Center">
                                                         <Button Style="{StaticResource PrimaryButton}" Padding="8,4" Margin="0,0,6,0" FontSize="11" Height="28"
                                                                 ToolTip="{DynamicResource String_Play}"
-                                                                Visibility="{Binding Instance, Converter={StaticResource NullToVisibilityConverter}}"
+                                                                Visibility="{Binding CanPlay, Converter={StaticResource BoolToVisibilityConverter}}"
                                                                 Command="{Binding DataContext.PlayHistoryEntryCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
                                                                 CommandParameter="{Binding}">
                                                             <StackPanel Orientation="Horizontal">
                                                                 <Path Data="{StaticResource IconPlay}" Fill="{StaticResource AccentOnBrush}" Width="10" Height="10" Stretch="Uniform" Margin="0,0,4,0"/>
                                                                 <TextBlock Text="{DynamicResource String_Play}" FontSize="11"/>
+                                                            </StackPanel>
+                                                        </Button>
+                                                        <Button Style="{StaticResource SecondaryButton}" Padding="8,4" Margin="0,0,6,0" FontSize="11" Height="28"
+                                                                ToolTip="{DynamicResource String_RetryAction}"
+                                                                Visibility="{Binding CanRetry, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                                Command="{Binding DataContext.RetryHistoryEntryCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                                CommandParameter="{Binding}">
+                                                            <StackPanel Orientation="Horizontal">
+                                                                <Path Data="{StaticResource IconRefresh}" Fill="{StaticResource PrimaryTextBrush}" Width="10" Height="10" Stretch="Uniform" Margin="0,0,4,0"/>
+                                                                <TextBlock Text="{DynamicResource String_RetryAction}" FontSize="11"/>
                                                             </StackPanel>
                                                         </Button>
                                                         <Button Style="{StaticResource SecondaryButton}" Padding="6" Width="28" Height="28"
