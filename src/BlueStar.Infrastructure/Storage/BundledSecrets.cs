@@ -137,9 +137,12 @@ public sealed record BundledSecrets
 
             if (!string.IsNullOrWhiteSpace(depotKey))
             {
+                var existingKey = secrets?.DefaultApiKey?.Trim();
+                bool existingIsReal = !string.IsNullOrWhiteSpace(existingKey) &&
+                                      !string.Equals(existingKey, "YOUR-API-KEY", StringComparison.OrdinalIgnoreCase);
                 secrets = (secrets ?? new BundledSecrets()) with
                 {
-                    DefaultApiKey = string.IsNullOrWhiteSpace(secrets?.DefaultApiKey) ? depotKey : secrets.DefaultApiKey
+                    DefaultApiKey = existingIsReal ? existingKey : depotKey
                 };
             }
 

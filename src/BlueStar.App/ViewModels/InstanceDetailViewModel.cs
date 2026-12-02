@@ -8538,6 +8538,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         var instanceManifestDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
             "BlueStar", "instances", Instance.Id.ToString(), "manifests");
+        Directory.CreateDirectory(instanceManifestDir);
 
         bool hasValidManifests = Directory.Exists(instanceManifestDir) &&
             Directory.EnumerateFiles(instanceManifestDir, "*.manifest").Any(f => new FileInfo(f).Length > 32);
@@ -8564,12 +8565,19 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                     var archive = await _archiveParser.ParseAsync(archivePath, CancellationToken.None).ConfigureAwait(true);
                     ExtractManifestsToInstanceStorage(archivePath, Instance.Id);
 
+                    var keysByAppOrDepot = archive.Games
+                        .Where(g => !string.IsNullOrWhiteSpace(g.DepotKey))
+                        .GroupBy(g => g.AppId)
+                        .ToDictionary(grp => grp.Key, grp => grp.First().DepotKey!);
+
                     var updatedDepots = archive.Games.SelectMany(g => g.Depots.Select(d => new DepotInfo
                     {
                         DepotId = d.DepotId,
                         ManifestId = d.ManifestId,
                         SizeBytes = d.SizeBytes,
-                        DepotKey = g.DepotKey,
+                        DepotKey = !string.IsNullOrWhiteSpace(g.DepotKey)
+                            ? g.DepotKey
+                            : keysByAppOrDepot.GetValueOrDefault(d.DepotId),
                         Name = d.Name ?? (g.IsDlc ? $"{CleanName(g.Name)} Depot" : "Base Game Content"),
                         Category = d.Category,
                         Platform = d.Platform,
@@ -8629,18 +8637,19 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         // queue, which then "completed" it in a couple of seconds without downloading a byte.
         var depotsMissingManifest = new List<uint>();
 
-        if (_manifestRegistry != null && Instance.AppId > 0)
+        if (Instance.AppId > 0)
         {
             for (int i = 0; i < combinedDepots.Count; i++)
             {
                 var d = combinedDepots[i];
                 var manifestFile = Path.Combine(instanceManifestDir, $"{d.DepotId}_{d.ManifestId}.manifest");
-                if (!File.Exists(manifestFile) && d.ManifestId > 0)
+                bool missingOrCorrupt = !File.Exists(manifestFile) || new FileInfo(manifestFile).Length <= 32;
+                if (_manifestRegistry != null && missingOrCorrupt && d.ManifestId > 0)
                 {
                     try
                     {
                         var acquired = await _manifestRegistry.AcquireManifestAsync(d.DepotId, d.ManifestId, Instance.AppId).ConfigureAwait(true);
-                        if (!string.IsNullOrWhiteSpace(acquired) && File.Exists(acquired))
+                        if (!string.IsNullOrWhiteSpace(acquired) && File.Exists(acquired) && new FileInfo(acquired).Length > 32)
                         {
                             File.Copy(acquired, manifestFile, overwrite: true);
                         }

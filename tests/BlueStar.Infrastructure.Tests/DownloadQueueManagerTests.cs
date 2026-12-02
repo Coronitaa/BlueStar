@@ -281,5 +281,140 @@ public class DownloadQueueManagerTests
         updatedInstance.InstalledManifestMap[501].Should().Be(oldManifestId);
         updatedInstance.BuildHistory.Should().BeEmpty(); // unapplied BuildHistory[0] removed!
     }
+
+    [Fact]
+    public async Task CancelAsync_WhenNotInstalledWithNoRestoredDepots_KeepsNotInstalledStatus()
+    {
+        var instanceId = Guid.NewGuid();
+        var freshInstance = new GameInstance
+        {
+            Id = instanceId,
+            Name = "Fresh Canceled Game",
+            AppId = 502,
+            InstallPath = Path.Combine(Path.GetTempPath(), "BlueStar_Revert_" + instanceId.ToString("N")),
+            Status = InstanceStatus.NotInstalled,
+            Depots = [new DepotInfo { DepotId = 503, ManifestId = 0, IsDownloaded = false }]
+        };
+
+        GameInstance? updatedInstance = null;
+        var mockInstanceManager = new Mock<IInstanceManager>();
+        mockInstanceManager
+            .Setup(m => m.GetByIdAsync(instanceId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(freshInstance);
+        mockInstanceManager
+            .Setup(m => m.UpdateAsync(It.IsAny<GameInstance>(), It.IsAny<CancellationToken>()))
+            .Callback<GameInstance, CancellationToken>((inst, _) => updatedInstance = inst)
+            .ReturnsAsync((GameInstance inst, CancellationToken _) => inst);
+
+        var mockDownloadProvider = new Mock<IDownloadProvider>();
+        mockDownloadProvider.Setup(p => p.CancelAsync(instanceId)).Returns(Task.CompletedTask);
+
+        var queueManager = new DownloadQueueManager(
+            mockDownloadProvider.Object,
+            NullLogger<DownloadQueueManager>.Instance,
+            mockInstanceManager.Object);
+
+        await queueManager.CancelAsync(instanceId);
+
+        updatedInstance.Should().NotBeNull();
+        updatedInstance!.Status.Should().Be(InstanceStatus.NotInstalled);
+    }
+
+    [Fact]
+    public void CommitAndCleanStagedManifests_CommitsFromBothDirsBeforeDeletingWorkingDir()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "BlueStar_CommitClean_" + Guid.NewGuid().ToString("N"));
+        var workDir = Path.Combine(root, "work");
+        var stagingDir = Path.Combine(root, "game", ".DepotDownloader");
+        var destDir = Path.Combine(root, "manifests");
+        try
+        {
+            Directory.CreateDirectory(workDir);
+            Directory.CreateDirectory(stagingDir);
+            File.WriteAllBytes(Path.Combine(workDir, "1001_2002.manifest"), new byte[] { 1, 2, 3, 4 });
+            File.WriteAllBytes(Path.Combine(stagingDir, "1002_3003.manifest"), new byte[] { 5, 6, 7, 8 });
+
+            var committed = ManifestCommitHelper.CommitAndCleanStagedManifests(
+                workDir, destDir, stagingDir, deleteWorkingDir: true, NullLogger.Instance);
+
+            committed.Should().ContainKey(1001u).WhoseValue.Should().Be(2002UL);
+            committed.Should().ContainKey(1002u).WhoseValue.Should().Be(3003UL);
+            File.Exists(Path.Combine(destDir, "1001_2002.manifest")).Should().BeTrue();
+            File.Exists(Path.Combine(destDir, "1002_3003.manifest")).Should().BeTrue();
+            Directory.Exists(workDir).Should().BeFalse();
+            Directory.Exists(stagingDir).Should().BeTrue();
+        }
+        finally
+        {
+            try { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task PauseThenImmediateResume_DoesNotCancelOrRevertResumedDownload()
+    {
+        var instanceId = Guid.NewGuid();
+        var instance = new GameInstance
+        {
+            Id = instanceId,
+            Name = "Quick Resume Game",
+            AppId = 505,
+            InstallPath = Path.Combine(Path.GetTempPath(), "BlueStar_QuickResume_" + instanceId.ToString("N")),
+            Status = InstanceStatus.NotInstalled,
+            Depots = [new DepotInfo { DepotId = 506, ManifestId = 777UL, SizeBytes = 1024 }]
+        };
+
+        var firstRunStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowSecondRunFinish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int runCount = 0;
+
+        var mockDownloadProvider = new Mock<IDownloadProvider>();
+        mockDownloadProvider
+            .Setup(p => p.DownloadAsync(It.IsAny<GameInstance>(), It.IsAny<IProgress<DownloadProgress>>(), It.IsAny<CancellationToken>()))
+            .Returns<GameInstance, IProgress<DownloadProgress>, CancellationToken>(async (_, _, ct) =>
+            {
+                var attempt = Interlocked.Increment(ref runCount);
+                if (attempt == 1)
+                {
+                    firstRunStarted.TrySetResult();
+                    await Task.Delay(Timeout.Infinite, ct);
+                }
+                else
+                {
+                    await allowSecondRunFinish.Task.WaitAsync(ct);
+                }
+            });
+
+        var mockInstanceManager = new Mock<IInstanceManager>();
+        mockInstanceManager
+            .Setup(m => m.GetByIdAsync(instanceId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(instance);
+        mockInstanceManager
+            .Setup(m => m.UpdateAsync(It.IsAny<GameInstance>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((GameInstance inst, CancellationToken _) => inst);
+
+        var queueManager = new DownloadQueueManager(
+            mockDownloadProvider.Object,
+            NullLogger<DownloadQueueManager>.Instance,
+            mockInstanceManager.Object);
+
+        var run1Task = queueManager.StartDownloadAsync(instance);
+        await firstRunStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        await queueManager.PauseAsync(instanceId);
+        var resumeTask = queueManager.ResumeAsync(instanceId);
+
+        // Give run1 teardown time to race if broken
+        await Task.Delay(100);
+        mockDownloadProvider.Verify(p => p.CancelAsync(instanceId), Times.Never);
+
+        var job = queueManager.Queue.Single(q => q.Instance.Id == instanceId);
+        job.JobStatus.Should().NotBe(DownloadJobStatus.Canceled);
+
+        allowSecondRunFinish.TrySetResult();
+        await Task.WhenAll(run1Task, resumeTask).WaitAsync(TimeSpan.FromSeconds(5));
+
+        job.JobStatus.Should().Be(DownloadJobStatus.Completed);
+    }
 }
 

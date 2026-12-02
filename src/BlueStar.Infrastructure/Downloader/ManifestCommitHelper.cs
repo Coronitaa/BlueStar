@@ -18,6 +18,50 @@ public static partial class ManifestCommitHelper
     private static partial Regex ManifestNameRegex();
 
     /// <summary>
+    /// Copies every staged manifest from <paramref name="workingDir"/> and optional
+    /// <paramref name="secondaryDepotDir"/> to <paramref name="destDir"/>, returning the
+    /// depot to manifest map of committed files, and optionally deletes <paramref name="workingDir"/>
+    /// afterward so staging data never wipes manifests before commit completes.
+    /// </summary>
+    public static IReadOnlyDictionary<uint, ulong> CommitAndCleanStagedManifests(
+        string workingDir,
+        string destDir,
+        string? secondaryDepotDir = null,
+        bool deleteWorkingDir = false,
+        ILogger? logger = null)
+    {
+        var committed = CommitStagedManifests(workingDir, destDir, logger);
+
+        if (!string.IsNullOrWhiteSpace(secondaryDepotDir) && Directory.Exists(secondaryDepotDir))
+        {
+            var merged = new Dictionary<uint, ulong>(committed);
+            var secondaryCommitted = CommitStagedManifests(secondaryDepotDir, destDir, logger);
+            foreach (var (depotId, manifestId) in secondaryCommitted)
+            {
+                if (!merged.ContainsKey(depotId) && manifestId > 0)
+                {
+                    merged[depotId] = manifestId;
+                }
+            }
+            committed = merged;
+        }
+
+        if (deleteWorkingDir && !string.IsNullOrWhiteSpace(workingDir) && Directory.Exists(workingDir))
+        {
+            try
+            {
+                Directory.Delete(workingDir, recursive: true);
+            }
+            catch (Exception ex)
+            {
+                logger?.LogDebug(ex, "Failed to delete depot staging directory {WorkingDir} after commit", workingDir);
+            }
+        }
+
+        return committed;
+    }
+
+    /// <summary>
     /// Copies every staged manifest to <paramref name="destDir"/> and returns the depot to manifest
     /// map of the files that were committed (newest staged file wins per depot).
     /// </summary>

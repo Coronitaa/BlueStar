@@ -205,10 +205,11 @@ public partial class DepotDownloaderProvider : IDownloadProvider
 
             _logger.LogInformation("Completed download for {GameName}", instance.Name);
 
-            // Step 5: Clean up
+            // Step 5: Prune .DepotDownloader staging safely while keeping workingDir intact for
+            // DownloadQueueManager.CommitStagedManifests (DownloadQueueManager cleans workingDir afterward).
             if (_appSettings is null || _appSettings.DeleteDepotsAfterInstall)
             {
-                CleanUpDownloadedDepots(instance, workingDir);
+                PruneDepotStagingDirectory(instance);
             }
         }
         catch (OperationCanceledException)
@@ -338,32 +339,8 @@ public partial class DepotDownloaderProvider : IDownloadProvider
         }
     }
 
-    /// <summary>
-    /// Deletes temporary depot working directory, .DepotDownloader staging folder, and source ZIP archive after installation completes.
-    /// </summary>
-    private void CleanUpDownloadedDepots(GameInstance instance, string workingDir)
+    private void PruneDepotStagingDirectory(GameInstance instance)
     {
-        _logger.LogInformation("Cleaning up downloaded depots and temporary working files for {GameName}", instance.Name);
-
-        try
-        {
-            if (Directory.Exists(workingDir))
-            {
-                Directory.Delete(workingDir, recursive: true);
-                _logger.LogInformation("Deleted depot working directory: {Dir}", workingDir);
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to delete depot working directory {Dir}", workingDir);
-        }
-
-        // The .DepotDownloader folder is NOT disposable: it holds the installed .manifest files,
-        // their .sha checksums and depot.config, which is exactly what DepotDownloader diffs
-        // against to download only the changed chunks on the next update. Deleting it turned every
-        // subsequent update into a full re-download, and also removed one of the sources
-        // GameUpdateDetectionHelper.GetInstalledManifestDate() scans to date the installed build.
-        // So prune it instead of deleting it: keep the small state files, drop everything else.
         try
         {
             var stagingDir = Path.Combine(instance.InstallPath, ".DepotDownloader");
@@ -539,20 +516,14 @@ public partial class DepotDownloaderProvider : IDownloadProvider
     {
         var exactName = $"{depotId}_{manifestId}.manifest";
 
-        // 1. Check working directory
+        // 1. Check working directory (exact manifest ID only)
         if (Directory.Exists(workingDir))
         {
             var exactPath = Path.Combine(workingDir, exactName);
             if (File.Exists(exactPath) && new FileInfo(exactPath).Length > 32) return exactPath;
-
-            var candidates = Directory.GetFiles(workingDir, $"{depotId}_*.manifest");
-            foreach (var candidate in candidates)
-            {
-                if (new FileInfo(candidate).Length > 32) return candidate;
-            }
         }
 
-        // 2. Check persistent instance manifests directory
+        // 2. Check persistent instance manifests directory (exact manifest ID only)
         if (Directory.Exists(instanceManifestDir))
         {
             var persistentExact = Path.Combine(instanceManifestDir, exactName);
@@ -561,17 +532,6 @@ public partial class DepotDownloaderProvider : IDownloadProvider
                 var copyDest = Path.Combine(workingDir, exactName);
                 File.Copy(persistentExact, copyDest, overwrite: true);
                 return copyDest;
-            }
-
-            var candidates = Directory.GetFiles(instanceManifestDir, $"{depotId}_*.manifest");
-            foreach (var candidate in candidates)
-            {
-                if (new FileInfo(candidate).Length > 32)
-                {
-                    var copyDest = Path.Combine(workingDir, Path.GetFileName(candidate));
-                    File.Copy(candidate, copyDest, overwrite: true);
-                    return copyDest;
-                }
             }
         }
 

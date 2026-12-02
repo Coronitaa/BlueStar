@@ -363,10 +363,16 @@ public class DownloadQueueManager
     /// "Queued" state the UI already shows actually mean something.
     /// </para>
     /// </summary>
+    private sealed class DownloadRunState
+    {
+        public CancellationTokenSource Cts { get; } = new();
+        public volatile bool PausedByUser;
+        public volatile bool CanceledByUser;
+    }
+
     private readonly SemaphoreSlim _downloadGate = new(1, 1);
-    private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _ctsMap = new();
+    private readonly ConcurrentDictionary<Guid, DownloadRunState> _runStates = new();
     private readonly ConcurrentDictionary<Guid, Task> _runningTasks = new();
-    private readonly ConcurrentDictionary<Guid, bool> _pausedInstances = new();
     private readonly SynchronizationContext? _uiContext;
 
     /// <summary>All jobs (active + finished) — the UI binds to this for the active card list.</summary>
@@ -723,11 +729,10 @@ public class DownloadQueueManager
         var item = Queue.FirstOrDefault(q => q.Instance.Id == instanceId);
         if (item is null || !item.CanPause) return Task.CompletedTask;
 
-        _pausedInstances[instanceId] = true;
-
-        if (_ctsMap.TryGetValue(instanceId, out var cts))
+        if (_runStates.TryGetValue(instanceId, out var runState))
         {
-            try { cts.Cancel(); } catch { }
+            runState.PausedByUser = true;
+            try { runState.Cts.Cancel(); } catch { }
         }
 
         RunOnUi(() =>
@@ -743,15 +748,6 @@ public class DownloadQueueManager
 
         _logger.LogInformation("Paused download for {Game}", item.Instance.Name);
 
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await _downloadProvider.CancelAsync(instanceId).ConfigureAwait(false);
-            }
-            catch { }
-        });
-
         return Task.CompletedTask;
     }
 
@@ -760,8 +756,6 @@ public class DownloadQueueManager
     {
         var item = Queue.FirstOrDefault(q => q.Instance.Id == instanceId);
         if (item is null || !item.CanResume) return Task.CompletedTask;
-
-        _pausedInstances.TryRemove(instanceId, out _);
 
         _logger.LogInformation("Resuming download for {Game}", item.Instance.Name);
         return StartDownloadAsync(item.Instance);
@@ -781,7 +775,6 @@ public class DownloadQueueManager
     /// <summary>Cancels an active or paused download.</summary>
     public async Task CancelAsync(Guid instanceId)
     {
-        _pausedInstances.TryRemove(instanceId, out _);
         _stateManager?.ClearState(instanceId);
 
         var item = Queue.FirstOrDefault(q => q.Instance.Id == instanceId);
@@ -795,7 +788,7 @@ public class DownloadQueueManager
             });
         }
 
-        if (item is not null && (item.IsPaused || item.JobStatus == DownloadJobStatus.Queued || !_ctsMap.ContainsKey(instanceId)))
+        if (item is not null && (item.IsPaused || item.JobStatus == DownloadJobStatus.Queued || !_runStates.ContainsKey(instanceId)))
         {
             RunOnUi(() =>
             {
@@ -817,9 +810,10 @@ public class DownloadQueueManager
             });
         }
 
-        if (_ctsMap.TryGetValue(instanceId, out var cts))
+        if (_runStates.TryGetValue(instanceId, out var runState))
         {
-            try { cts.Cancel(); } catch { }
+            runState.CanceledByUser = true;
+            try { runState.Cts.Cancel(); } catch { }
         }
 
         try
@@ -834,7 +828,6 @@ public class DownloadQueueManager
     /// <summary>Cancels if active, then removes the job from the queue.</summary>
     public async Task CancelOrRemoveJobAsync(Guid instanceId)
     {
-        _pausedInstances.TryRemove(instanceId, out _);
         _stateManager?.ClearState(instanceId);
 
         try
@@ -868,12 +861,12 @@ public class DownloadQueueManager
     /// <summary>Removes a job from the active queue list.</summary>
     public void RemoveJob(Guid instanceId)
     {
-        _pausedInstances.TryRemove(instanceId, out _);
         _stateManager?.ClearState(instanceId);
 
-        if (_ctsMap.TryGetValue(instanceId, out var cts))
+        if (_runStates.TryGetValue(instanceId, out var runState))
         {
-            try { cts.Cancel(); } catch { }
+            runState.CanceledByUser = true;
+            try { runState.Cts.Cancel(); } catch { }
         }
 
         try
@@ -1155,10 +1148,13 @@ public class DownloadQueueManager
                 return d;
             }).ToList();
 
+            bool hasAnyInstalledState = restoredDepots.Any(d => d.IsDownloaded) || restoredManifestMap.Count > 0;
             var reverted = existing with
             {
                 AwaitingPostUpdateRedeploy = false,
-                Status = InstanceStatus.Ready,
+                Status = (existing.Status == InstanceStatus.NotInstalled && !hasAnyInstalledState)
+                    ? InstanceStatus.NotInstalled
+                    : InstanceStatus.Ready,
                 Depots = restoredDepots.AsReadOnly(),
                 InstalledManifestMap = restoredManifestMap,
                 BuildHistory = newHistory.AsReadOnly()
@@ -1234,8 +1230,9 @@ public class DownloadQueueManager
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _runningTasks[instance.Id] = tcs.Task;
 
-        var cts = new CancellationTokenSource();
-        _ctsMap[instance.Id] = cts;
+        var runState = new DownloadRunState();
+        var cts = runState.Cts;
+        _runStates[instance.Id] = runState;
 
         RunOnUi(() =>
         {
@@ -1295,17 +1292,20 @@ public class DownloadQueueManager
         catch (OperationCanceledException)
         {
             // Cancelled or paused while still queued: never started, so just settle the job.
-            bool wasPausedWhileQueued = _pausedInstances.TryRemove(instance.Id, out _) || job.IsPaused;
+            bool wasPausedWhileQueued = runState.PausedByUser || (!runState.CanceledByUser && job.IsPaused);
             RunOnUi(() =>
             {
-                job.JobStatus = wasPausedWhileQueued ? DownloadJobStatus.Paused : DownloadJobStatus.Canceled;
-                job.StatusMessage = wasPausedWhileQueued ? L("String_DlStatusPausedHint", "Paused, click Resume to continue") : L("String_DlPhaseCanceled", "Canceled");
-                job.SpeedBytesPerSec = 0;
-                job.NotifyMetricsChanged();
-                NotifyQueueChanged();
+                if (job.JobStatus != DownloadJobStatus.Downloading)
+                {
+                    job.JobStatus = wasPausedWhileQueued ? DownloadJobStatus.Paused : DownloadJobStatus.Canceled;
+                    job.StatusMessage = wasPausedWhileQueued ? L("String_DlStatusPausedHint", "Paused, click Resume to continue") : L("String_DlPhaseCanceled", "Canceled");
+                    job.SpeedBytesPerSec = 0;
+                    job.NotifyMetricsChanged();
+                    NotifyQueueChanged();
+                }
             });
-            _ctsMap.TryRemove(instance.Id, out _);
-            _runningTasks.TryRemove(instance.Id, out _);
+            ((ICollection<KeyValuePair<Guid, DownloadRunState>>)_runStates).Remove(new(instance.Id, runState));
+            ((ICollection<KeyValuePair<Guid, Task>>)_runningTasks).Remove(new(instance.Id, tcs.Task));
             tcs.TrySetResult();
             return;
         }
@@ -1399,11 +1399,16 @@ public class DownloadQueueManager
                         var workingDir = Path.Combine(
                             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                             "BlueStar", "DepotWork", instance.Id.ToString());
+                        var installDepotDir = string.IsNullOrWhiteSpace(instance.InstallPath)
+                            ? null
+                            : Path.Combine(instance.InstallPath, ".DepotDownloader");
                         var instanceManifestDir = Path.Combine(
                             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                             "BlueStar", "instances", instance.Id.ToString(), "manifests");
-                        // Per-file commit: one failing file must not drop the other depots' manifests.
-                        committedManifests = ManifestCommitHelper.CommitStagedManifests(workingDir, instanceManifestDir, _logger);
+                        bool deleteWorkDir = _appSettings?.DeleteDepotsAfterInstall ?? true;
+                        // Commit staged manifests from both DepotWork and .DepotDownloader before cleaning workingDir.
+                        committedManifests = ManifestCommitHelper.CommitAndCleanStagedManifests(
+                            workingDir, instanceManifestDir, installDepotDir, deleteWorkDir, _logger);
                     }
                     catch (Exception ex)
                     {
@@ -1769,14 +1774,14 @@ public class DownloadQueueManager
         }
         catch (OperationCanceledException oce)
         {
-            bool wasPaused = _pausedInstances.TryRemove(instance.Id, out _) || job.IsPaused;
+            bool wasPaused = runState.PausedByUser || (!runState.CanceledByUser && job.IsPaused);
 
             // A cancellation that did NOT come from our own token is not a user action.
             // DepotDownloader signals unrecoverable failures (manifest unavailable, CDN 403/404,
             // "failed to find any server with chunk X") by cancelling its *internal* linked token
             // and rethrowing OperationCanceledException. Reporting those as "canceled by user" is
             // what makes downloads look like they stopped at 0% for no reason.
-            bool userRequested = wasPaused || cts.IsCancellationRequested;
+            bool userRequested = wasPaused || runState.CanceledByUser || cts.IsCancellationRequested;
 
             if (!userRequested)
             {
@@ -1890,8 +1895,8 @@ public class DownloadQueueManager
                 try { _downloadGate.Release(); } catch (SemaphoreFullException) { }
             }
 
-            _ctsMap.TryRemove(instance.Id, out _);
-            _runningTasks.TryRemove(instance.Id, out _);
+            ((ICollection<KeyValuePair<Guid, DownloadRunState>>)_runStates).Remove(new(instance.Id, runState));
+            ((ICollection<KeyValuePair<Guid, Task>>)_runningTasks).Remove(new(instance.Id, tcs.Task));
             tcs.TrySetResult();
 
             RunOnUi(() =>
