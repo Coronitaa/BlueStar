@@ -1204,12 +1204,18 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
 
                     HasMoreResults = _ladderRung < _ladder.Count && _fetched.Count < MaxMaterialized;
 
-                    RebuildVisible();
-                    SearchState = Results.Count > 0 ? SearchState.ShowingResults : SearchState.Empty;
-
                     await PreFillFromCatalogAsync(fresh, token).ConfigureAwait(true);
                     _ = ResolveResultTagsAsync(fresh);
                     QueueEnrichment(fresh);
+
+                    RebuildVisible();
+                    var (needsHwNow, needsCommNow) = GetActiveEnrichmentNeeds();
+                    bool awaitingEnrich = Results.Count == 0 && (needsHwNow || needsCommNow) && (IsEnriching || _priorityEnrichQueue.Count > 0);
+                    SearchState = Results.Count > 0
+                        ? SearchState.ShowingResults
+                        : awaitingEnrich
+                            ? SearchState.LoadingInitial
+                            : SearchState.Empty;
 
                     if (pipelineLanded > 0)
                     {
@@ -1322,12 +1328,18 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
 
                 HasMoreResults = _ladderRung < _ladder.Count && _fetched.Count < MaxMaterialized;
 
-                RebuildVisible();
-                SearchState = Results.Count > 0 ? SearchState.ShowingResults : SearchState.Empty;
-
                 await PreFillFromCatalogAsync(fresh, token).ConfigureAwait(true);
                 _ = ResolveResultTagsAsync(fresh);
                 QueueEnrichment(fresh);
+
+                RebuildVisible();
+                var (needsHwNow, needsCommNow) = GetActiveEnrichmentNeeds();
+                bool awaitingEnrich = Results.Count == 0 && (needsHwNow || needsCommNow) && (IsEnriching || _priorityEnrichQueue.Count > 0);
+                SearchState = Results.Count > 0
+                    ? SearchState.ShowingResults
+                    : awaitingEnrich
+                        ? SearchState.LoadingInitial
+                        : SearchState.Empty;
 
                 if (landed > 0)
                 {
@@ -1950,7 +1962,18 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                   .ToList();
         }
 
-        HiddenByContentFilters = Math.Max(_fetched.Count - visible.Count, _pipelineHiddenCount);
+        int hiddenByPrefs = _pipelineHiddenCount;
+        for (int i = 0; i < _fetched.Count; i++)
+        {
+            var item = _fetched[i];
+            if ((!snapshot.AllowNsfw && item.IsNsfw)
+                || (!snapshot.AllowDrm && item.HasDrm)
+                || _adminHidden.Contains(item.AppId))
+            {
+                hiddenByPrefs++;
+            }
+        }
+        HiddenByContentFilters = hiddenByPrefs;
 
         SyncCollection(Results, visible);
     }
@@ -2392,6 +2415,10 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                         EnrichedCount = _fetched.Count(f => f.IsEnriched);
                         RebuildVisible();
                     }
+                    if (!IsSearching)
+                    {
+                        SearchState = Results.Count > 0 ? SearchState.ShowingResults : SearchState.Empty;
+                    }
                     if (IsEnriching) IsEnriching = false;
 
                     if ((needsHw || needsComm) && Results.Count < 12 && HasMoreResults && !IsLoadingMore && !IsSearching && _autoPageCount < 3)
@@ -2416,11 +2443,11 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             }
 
             idle = 0;
-            if (!IsEnriching && EnrichTotal > 0 && EnrichedCount < EnrichTotal)
+            if (!IsEnriching)
             {
                 App.Current?.Dispatcher?.Invoke(() =>
                 {
-                    if (!_isDisposed && EnrichTotal > 0 && EnrichedCount < EnrichTotal)
+                    if (!_isDisposed)
                     {
                         IsEnriching = true;
                     }
@@ -2558,8 +2585,8 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     private string? _activeQuickPreset;
 
     public string TagMatchModeLabel => IsStrictTagAnd
-        ? Localize("String_TagMatchModeAnd", "Tags: All")
-        : Localize("String_TagMatchModeOr", "Tags: Any");
+        ? Localize("TagMatchModeAnd", "Tags: All")
+        : Localize("TagMatchModeOr", "Tags: Any");
 
     [RelayCommand]
     public async Task ToggleTagMatchMode()
@@ -2577,6 +2604,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         if (param is int iv) gb = iv;
         else if (param is string s && int.TryParse(s, out var parsed)) gb = parsed;
         SelectedMaxSizeGb = gb;
+        ActiveQuickPreset = gb switch { 10 => "small_10", 50 => "small_50", _ => null };
         _autoPageCount = 0;
         RefreshActiveFilters();
         if (gb > 0) QueueEnrichment(_fetched, priority: 1);
@@ -2639,7 +2667,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                 break;
 
             case "coop":
-                ActivateFacet("mode", "9");
+                ActivateFacet("mode", "38");
                 break;
 
             case "small_10":
@@ -3137,9 +3165,13 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         }
 
         _suppressSearch = true;
-        // Search across the whole catalog
+        // Search across the whole catalog without inheriting prior size/preset constraints
         SelectedStoreList = StoreListOptions.FirstOrDefault(o => string.IsNullOrEmpty(o.Value));
         SearchQuery = string.Empty;
+        SelectedMaxSizeGb = 0;
+        IsStrictTagAnd = false;
+        ActiveQuickPreset = null;
+        OnPropertyChanged(nameof(TagMatchModeLabel));
         foreach (var group in FilterGroups) group.ClearSelection();
 
         // Only search and activate in content/genre/theme/gameplay/pace/style groups

@@ -381,7 +381,6 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 Navigate("Explore");
                 var (_, bvm) = GetExploreView();
                 bvm.SearchQuery = q;
-                _ = bvm.SearchAsync();
             },
             L);
 
@@ -1661,10 +1660,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             new("nav_home", L("String_NavDashboard", "Home"), L("String_TitleDashboard", "Dashboard"), catNav, "IconHome", () => Navigate("Home")),
             new("nav_explore", L("String_NavExplore", "Explore"), L("String_TitleExplore", "Catalog & Search"), catNav, "IconExplore", () => Navigate("Explore")),
-            new("nav_library", catLibrary, L("String_TitleLibrary", "Installed instances"), catNav, "IconGamepad", () => Navigate("Library")),
+            new("nav_library", catLibrary, L("String_PaletteNavLibraryDesc", "Installed games & instances"), catNav, "IconGamepad", () => Navigate("Library")),
             new("nav_downloads", L("String_TitleDownloads", "Downloads"), L("String_DownloadsSubtitle", "Queue & speed monitor"), catNav, "IconDownload", () => Navigate("Downloads")),
             new("nav_settings", L("String_NavSettings", "Settings"), L("String_TitleSettings", "Preferences & BLU"), catNav, "IconSettings", () => Navigate("Settings")),
-            new("act_bigpicture", L("String_OpenBigPictureTooltip", "Big Picture Mode"), L("String_PaletteFullscreenDesc", "Fullscreen controller mode"), catAction, "IconMonitor", OpenBigPicture),
+            new("act_bigpicture", L("String_PaletteBigPictureTitle", "Big Picture Mode"), L("String_PaletteFullscreenDesc", "Fullscreen controller mode"), catAction, "IconMonitor", OpenBigPicture),
             new("act_pause", L("String_PauseAllDownloadsBtn", "Pause all downloads"), L("String_TitleDownloads", "Downloads"), catAction, "IconPause", () =>
             {
                 foreach (var j in _downloadQueueManager.Queue.Where(q => q.CanPause).ToList())

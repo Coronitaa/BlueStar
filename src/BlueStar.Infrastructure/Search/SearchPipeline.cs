@@ -491,6 +491,20 @@ public sealed class SearchPipeline : ISearchPipeline
                 }).ToList();
             }
 
+            if (SteamStoreFacets.IsHiddenGemsSort(sortBase) && items.Count > 1)
+            {
+                items = items
+                    .OrderByDescending(i =>
+                    {
+                        double pct = i.ReviewPercent ?? 0;
+                        double cnt = Math.Max(1, i.ReviewCount ?? 1);
+                        double nicheBoost = (i.TagIds?.Contains(492) == true ? 1.15 : 1.0)
+                                          * (cnt < 5000 ? 1.2 : cnt < 25000 ? 1.0 : 0.72);
+                        return pct * nicheBoost;
+                    })
+                    .ToList();
+            }
+
             if (validation.RequiresLocalSortFallback)
             {
                 var localBrowseQuery = new LocalCatalogQuery

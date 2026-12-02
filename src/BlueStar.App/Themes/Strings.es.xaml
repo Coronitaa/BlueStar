@@ -557,7 +557,7 @@
     <sys:String x:Key="String_DlcsBottomNotice">Descarga archivos de contenido DLC (si son necesarios) y registra los emuladores/SmokeAPI automáticamente.</sys:String>
     <sys:String x:Key="String_DlcUnlockedBadge">🔓 Desbloqueado</sys:String>
     <sys:String x:Key="String_InstanceDisableUpdatesTitle">Desactivar búsqueda de actualizaciones</sys:String>
-    <sys:String x:Key="String_InstanceDisableUpdatesDesc">Evita que BlueStar busque nuevas versiones de este juego. El escaneo de la biblioteca lo omitirá, no aparecerá la insignia de actualización y la vista de detalle no comprobará automáticamente. Podés comprobar manualmente desde la pestaña Resumen.</sys:String>
+    <sys:String x:Key="String_InstanceDisableUpdatesDesc">Evita que BlueStar busque nuevas versiones de este juego. El escaneo de la biblioteca lo omitirá, no aparecerá la insignia de actualización y la vista de detalle no comprobará automáticamente. Puedes comprobar manualmente desde la pestaña Resumen.</sys:String>
     <sys:String x:Key="String_InstanceDisableUpdatesOnBadge">Búsqueda de actualizaciones DESACTIVADA en esta instancia</sys:String>
     <sys:String x:Key="String_BepInExLoaderTitle">Cargador de Mods BepInEx</sys:String>
     <sys:String x:Key="String_BepInExDesc">Framework de modding e inyector de plugins para juegos de Unity (IL2CPP y Mono).</sys:String>
@@ -1070,20 +1070,20 @@
     <sys:String x:Key="String_VersionCuratedAppliedFormat">✅ Fijado en la build curada {0}. La búsqueda de actualizaciones quedó desactivada.</sys:String>
     <sys:String x:Key="String_VersionRollbackDesc">Builds que esta instancia tuvo instaladas. Se reconstruyen con los manifiestos que quedaron en caché.</sys:String>
     <sys:String x:Key="String_VersionRollbackEmptyTitle">Todavía no hay builds anteriores registradas</sys:String>
-    <sys:String x:Key="String_VersionRollbackEmptyDesc">La primera vez que actualices este juego, la build que deja se registra acá para que puedas volver a ella.</sys:String>
+    <sys:String x:Key="String_VersionRollbackEmptyDesc">La primera vez que actualices este juego, la build que deja se registra aquí para que puedas volver a ella.</sys:String>
     <sys:String x:Key="String_VersionRollbackBtn">Volver a esta</sys:String>
     <sys:String x:Key="String_VersionRollbackHint">Los manifiestos viven en %APPDATA%\BlueStar\instances\{id}\manifests. Una entrada incompleta se puede recuperar buscando el manifiesto desde el modo Personalizada.</sys:String>
     <sys:String x:Key="String_VersionRollbackStartedTitle">Volviendo atrás</sys:String>
     <sys:String x:Key="String_VersionRollbackStartedFormat">⏪ Volviendo a la build {0}. Se desactivó la búsqueda de actualizaciones.</sys:String>
     <sys:String x:Key="String_VersionRollbackFailedTitle">No se pudo volver atrás</sys:String>
     <sys:String x:Key="String_GameRunningTitle">El juego está abierto</sys:String>
-    <sys:String x:Key="String_GameRunningRollbackDesc">Cerrá el juego antes de volver a otra versión.</sys:String>
+    <sys:String x:Key="String_GameRunningRollbackDesc">Cierra el juego antes de volver a otra versión.</sys:String>
     <sys:String x:Key="String_VersionCustomBuildIdLabel">Build ID</sys:String>
     <sys:String x:Key="String_VersionCustomBuildNameLabel">Nombre (opcional)</sys:String>
     <sys:String x:Key="String_VersionCustomColDepot">DEPOT</sys:String>
     <sys:String x:Key="String_VersionCustomColManifest">MANIFIESTO</sys:String>
     <sys:String x:Key="String_VersionCustomColState">ESTADO</sys:String>
-    <sys:String x:Key="String_VersionCustomDropHint">Arrastrá archivos .manifest o un .zip de DepotBox acá para rellenar la tabla automáticamente</sys:String>
+    <sys:String x:Key="String_VersionCustomDropHint">Arrastra archivos .manifest o un .zip de DepotBox aquí para rellenar la tabla automáticamente</sys:String>
     <sys:String x:Key="String_VersionCustomFooterDesc">Guardar conserva la configuración sin descargar nada.</sys:String>
     <sys:String x:Key="String_VersionCustomSaveBtn">Guardar sin descargar</sys:String>
     <sys:String x:Key="String_VersionCustomDownloadBtn">Descargar build</sys:String>
@@ -1133,10 +1133,10 @@
 
     <!-- ══ Version: saved custom builds ══ -->
     <sys:String x:Key="String_VersionPresetsTitle">Tus builds guardadas</sys:String>
-    <sys:String x:Key="String_VersionPresetsDesc">Conjuntos de manifiestos que guardaste. Hacé clic en uno para cargarlo en la tabla de abajo.</sys:String>
+    <sys:String x:Key="String_VersionPresetsDesc">Conjuntos de manifiestos guardados. Haz clic en uno para cargarlo en la tabla de abajo.</sys:String>
     <sys:String x:Key="String_VersionPresetApplyTooltip">Cargar este conjunto de manifiestos en la tabla</sys:String>
     <sys:String x:Key="String_VersionPresetDeleteTooltip">Quitar esta build guardada</sys:String>
-    <sys:String x:Key="String_VersionCustomSavedFormat">✅ Build personalizada “{0}” guardada. Podés recuperarla cuando quieras desde las burbujas de arriba.</sys:String>
+    <sys:String x:Key="String_VersionCustomSavedFormat">✅ Build personalizada “{0}” guardada. Puedes recuperarla cuando quieras desde las burbujas de arriba.</sys:String>
     <sys:String x:Key="String_VersionCustomPresetAppliedFormat">📋 Cargada “{0}” ({1} depot(s) completados).</sys:String>
     <sys:String x:Key="String_VersionCustomPresetDeletedFormat">🗑 Se quitó la build guardada “{0}”.</sys:String>
 
@@ -1896,7 +1896,7 @@
     <sys:String x:Key="String_DebugReportFailedTitle">Error al generar el informe</sys:String>
     <sys:String x:Key="String_DebugOpenFolderErrorFormat">No se pudo abrir la carpeta: {0}</sys:String>
     <sys:String x:Key="String_CommunityTelemetryLabel">Compartir estadísticas anónimas de juegos (opcional)</sys:String>
-    <sys:String x:Key="String_CommunityTelemetryDesc">Desactivado por defecto. Si lo activás, envía solo AppID, nombre del juego y duración de sesión (3+ min) para armar el ranking comunitario. No se envían cuentas ni datos personales.</sys:String>
+    <sys:String x:Key="String_CommunityTelemetryDesc">Desactivado por defecto. Si lo activas, envía solo AppID, nombre del juego y duración de sesión (3+ min) para armar el ranking comunitario. No se envían cuentas ni datos personales.</sys:String>
     <sys:String x:Key="String_HwBadgeRecommended">Recomendado</sys:String>
     <sys:String x:Key="String_HwBadgeMinimum">Funciona</sys:String>
     <sys:String x:Key="String_HwBadgeBelowMin">Bajo mínimo</sys:String>
@@ -1929,13 +1929,13 @@
     <sys:String x:Key="String_CommunityTestedBadge">Probado</sys:String>
     <sys:String x:Key="String_QuickSizeFilterLabel">Tamaño:</sys:String>
     <sys:String x:Key="String_QuickSizeAny">Cualquiera</sys:String>
-    <sys:String x:Key="String_TagMatchModeAnd">Tags: Todos (AND)</sys:String>
-    <sys:String x:Key="String_TagMatchModeOr">Tags: Alguno / Smart</sys:String>
+    <sys:String x:Key="String_TagMatchModeAnd">Coincidir: Todas</sys:String>
+    <sys:String x:Key="String_TagMatchModeOr">Coincidir: Alguna</sys:String>
     <sys:String x:Key="String_ReFixProfileManagerTitle">Perfiles y Guardados (ReFix Mixed)</sys:String>
     <sys:String x:Key="String_ReFixProfileManagerDesc">Elige el perfil de ReFix para este juego, separa guardados por perfil y crea o restaura copias ZIP.</sys:String>
     <sys:String x:Key="String_OpenReFixFolderBtn">Abrir carpeta ReFix</sys:String>
     <sys:String x:Key="String_ReFixApplyProfileBtn">Usar en juego</sys:String>
-    <sys:String x:Key="String_ReFixBackupZipBtn">Backup ZIP</sys:String>
+    <sys:String x:Key="String_ReFixBackupZipBtn">Copia ZIP</sys:String>
     <sys:String x:Key="String_ReFixNewProfilePlaceholder">Nombre del nuevo perfil...</sys:String>
     <sys:String x:Key="String_ReFixCreateProfileBtn">Crear perfil</sys:String>
     <sys:String x:Key="String_ReFixRestoreZipBtn">Restaurar ZIP</sys:String>
@@ -1993,7 +1993,7 @@
     <sys:String x:Key="String_BigPictureHints">Cruceta / Flechas navegar · A / Enter jugar · X cambiar perfil ReFix · LB/RB pestañas · B / Esc salir</sys:String>
     <sys:String x:Key="String_PresetHiddenGems">Joyas ocultas</sys:String>
     <sys:String x:Key="String_PresetMyPc">Mi PC</sys:String>
-    <sys:String x:Key="String_PresetCommunityTested">Probado (5 vers.)</sys:String>
+    <sys:String x:Key="String_PresetCommunityTested">Verificado por comunidad</sys:String>
     <sys:String x:Key="String_PresetCoop">Coop online</sys:String>
     <sys:String x:Key="String_DlInQueueFormat">{0} en cola</sys:String>
     <sys:String x:Key="String_DlPeakFormat">Pico {0}</sys:String>
@@ -2046,4 +2046,8 @@
     <sys:String x:Key="String_DlNotifyErrorBodyFmt">Error al descargar {0}: {1}</sys:String>
     <sys:String x:Key="String_DlNotifyPresetIncompleteTitle">Preset incompleto</sys:String>
     <sys:String x:Key="String_DlNotifyPresetIncompleteBodyFmt">{0} se instaló, pero falló algún mod o el emulador del preset.</sys:String>
+    <sys:String x:Key="String_PaletteNavLibraryDesc">Juegos e instancias instaladas</sys:String>
+    <sys:String x:Key="String_PaletteBigPictureTitle">Modo Big Picture</sys:String>
+    <sys:String x:Key="String_DownloadingProgressFormat">Descargando {0}</sys:String>
+    <sys:String x:Key="String_UpdateReFixButtonFmt">Actualizar emulador ReFix v{0}</sys:String>
 </ResourceDictionary>

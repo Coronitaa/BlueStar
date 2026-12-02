@@ -557,6 +557,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     [NotifyPropertyChangedFor(nameof(QuickInstallTabButtonText))]
     [NotifyPropertyChangedFor(nameof(AreAllSelectedDepotsDownloaded))]
     [NotifyPropertyChangedFor(nameof(CanStartDownload))]
+    [NotifyPropertyChangedFor(nameof(CanQuickInstallFromTab))]
     [NotifyPropertyChangedFor(nameof(InstallModalGameTitle))]
     [NotifyPropertyChangedFor(nameof(InstallModalSubtitle))]
     [NotifyPropertyChangedFor(nameof(InstallModalShortDescription))]
@@ -1083,7 +1084,8 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     [NotifyPropertyChangedFor(nameof(ReFixUpdateButtonText))]
     private string _currentGlobalReFixVersion = "1.0";
 
-    public string ReFixUpdateButtonText => $"⚡ Update ReFix emulator v{CurrentGlobalReFixVersion}";
+    public string ReFixUpdateButtonText =>
+        string.Format(GetString("String_UpdateReFixButtonFmt", "Update ReFix emulator v{0}"), CurrentGlobalReFixVersion);
 
     [ObservableProperty]
     private string _instanceReFixVersion = "1.0";
@@ -1330,6 +1332,8 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     public bool CanStartDownload =>
         SelectedDepotsCount > 0 &&
         (!IsInstanceDownloading || ActiveJob?.IsPaused == true || ActiveJob?.IsCompleted == true || ActiveJob?.IsFailed == true);
+
+    public bool CanQuickInstallFromTab => Instance?.Status == InstanceStatus.NotInstalled || CanStartDownload;
 
     [RelayCommand]
     public async Task DownloadSelectedDepotsAsync()
@@ -3426,6 +3430,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         OnPropertyChanged(nameof(DownloadButtonText));
         OnPropertyChanged(nameof(QuickInstallTabButtonText));
         OnPropertyChanged(nameof(CanStartDownload));
+        OnPropertyChanged(nameof(CanQuickInstallFromTab));
         OnPropertyChanged(nameof(SelectedDepotsCount));
         OnPropertyChanged(nameof(SelectedDepotsSize));
         OnPropertyChanged(nameof(IsStatusMessageVisible));
@@ -6702,8 +6707,9 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     public async Task StartSteamAndLaunchAsync()
     {
         IsStartingSteam = true;
-        SteamLaunchStatusText = GetResourceString("String_SteamStartingAndWaiting", "Iniciando Steam y esperando a que cargue por completo...");
-        StatusMessage = "⏳ Iniciando Steam y esperando a que cargue por completo...";
+        var waitingMsg = GetResourceString("String_SteamStartingAndWaiting", "Starting Steam and waiting for it to finish loading...");
+        SteamLaunchStatusText = waitingMsg;
+        StatusMessage = $"⏳ {waitingMsg}";
 
         bool steamLoaded = false;
         try

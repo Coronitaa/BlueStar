@@ -198,7 +198,15 @@ public partial class DownloadsViewModel : ObservableObject, ISharedViewModel
 
         var phase = HeroJob?.Phase ?? string.Empty;
         double pct = Math.Clamp(HeroJob?.Percentage ?? 0, 0, 100);
-        if (phase.Contains("Install", StringComparison.OrdinalIgnoreCase)
+        if (HeroJob?.JobStatus == DownloadJobStatus.Queued)
+        {
+            ActiveStageIndex = 0;
+            DownloadStagePercent = 0;
+            VerifyStagePercent = 0;
+            InstallStagePercent = 0;
+            HeroActiveStageSummary = GetLoc("String_DlPhaseQueued", "Waiting in queue");
+        }
+        else if (phase.Contains("Install", StringComparison.OrdinalIgnoreCase)
             || phase.Contains("Extract", StringComparison.OrdinalIgnoreCase)
             || phase.Contains("Completed", StringComparison.OrdinalIgnoreCase))
         {

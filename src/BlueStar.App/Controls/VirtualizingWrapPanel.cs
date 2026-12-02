@@ -31,7 +31,7 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
             nameof(ItemHeight),
             typeof(double),
             typeof(VirtualizingWrapPanel),
-            new FrameworkPropertyMetadata(376.0, FrameworkPropertyMetadataOptions.AffectsMeasure));
+            new FrameworkPropertyMetadata(392.0, FrameworkPropertyMetadataOptions.AffectsMeasure));
 
     public static readonly DependencyProperty OrientationProperty =
         DependencyProperty.Register(
@@ -96,7 +96,7 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
         if (d is VirtualizingWrapPanel panel && e.NewValue is bool isGrid)
         {
             panel.ItemWidth = isGrid ? 300.0 : 0.0;
-            panel.ItemHeight = isGrid ? 376.0 : 150.0;
+            panel.ItemHeight = isGrid ? 392.0 : 150.0;
             panel.ResetContainers();
         }
     }

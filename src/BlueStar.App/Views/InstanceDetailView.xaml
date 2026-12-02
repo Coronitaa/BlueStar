@@ -278,7 +278,7 @@
                                                 <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
                                             </MultiDataTrigger>
                                             <DataTrigger Binding="{Binding HasActiveJob}" Value="True">
-                                                <Setter Property="Content" Value="{Binding InstanceDownloadLabel, StringFormat='Downloading {0}'}"/>
+                                                <Setter Property="Content" Value="{Binding InstanceDownloadLabel, StringFormat={StaticResource String_DownloadingProgressFormat}}"/>
                                                 <Setter Property="IsEnabled" Value="False"/>
                                             </DataTrigger>
                                             <DataTrigger Binding="{Binding IsGameRunning}" Value="True">
@@ -1470,7 +1470,7 @@
                             <Button Grid.Column="1" Content="{Binding QuickInstallTabButtonText}"
                                     Style="{StaticResource PrimaryButton}" Padding="20,12" VerticalAlignment="Center"
                                     Command="{Binding QuickInstallFromTabCommand}"
-                                    IsEnabled="{Binding CanStartDownload}"/>
+                                    IsEnabled="{Binding CanQuickInstallFromTab}"/>
                         </Grid>
                     </Border>
 

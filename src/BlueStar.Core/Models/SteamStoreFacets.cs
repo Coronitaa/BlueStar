@@ -172,7 +172,8 @@ public static class SteamStoreFacets
     /// </remarks>
     public static string ComposeSort(string? sortBase, bool descending)
     {
-        if (string.IsNullOrEmpty(sortBase) || IsDownloadsSort(sortBase) || IsHiddenGemsSort(sortBase)) return string.Empty;
+        if (string.IsNullOrEmpty(sortBase) || IsDownloadsSort(sortBase)) return string.Empty;
+        if (IsHiddenGemsSort(sortBase)) return "Reviews_DESC";
         if (sortBase.StartsWith('_')) return sortBase;
 
         var canonical = sortBase.ToLowerInvariant() switch

@@ -1930,8 +1930,8 @@
     <sys:String x:Key="String_CommunityTestedBadge">Community Tested</sys:String>
     <sys:String x:Key="String_QuickSizeFilterLabel">Size:</sys:String>
     <sys:String x:Key="String_QuickSizeAny">Any</sys:String>
-    <sys:String x:Key="String_TagMatchModeAnd">Tags: All (AND)</sys:String>
-    <sys:String x:Key="String_TagMatchModeOr">Tags: Any / Smart</sys:String>
+    <sys:String x:Key="String_TagMatchModeAnd">Match: All tags</sys:String>
+    <sys:String x:Key="String_TagMatchModeOr">Match: Any tag</sys:String>
     <sys:String x:Key="String_ReFixProfileManagerTitle">Profiles &amp; Saves (ReFix Mixed)</sys:String>
     <sys:String x:Key="String_ReFixProfileManagerDesc">Assign the active ReFix profile for this game, isolate saves per profile, and export/restore ZIP backups.</sys:String>
     <sys:String x:Key="String_OpenReFixFolderBtn">Open ReFix folder</sys:String>
@@ -1994,7 +1994,7 @@
     <sys:String x:Key="String_BigPictureHints">D-Pad / Arrows navigate · A / Enter play · X switch ReFix profile · LB/RB tabs · B / Esc exit</sys:String>
     <sys:String x:Key="String_PresetHiddenGems">Hidden Gems</sys:String>
     <sys:String x:Key="String_PresetMyPc">My PC</sys:String>
-    <sys:String x:Key="String_PresetCommunityTested">Tested (5 vers.)</sys:String>
+    <sys:String x:Key="String_PresetCommunityTested">Community Verified</sys:String>
     <sys:String x:Key="String_PresetCoop">Online Co-op</sys:String>
     <sys:String x:Key="String_DlInQueueFormat">{0} in queue</sys:String>
     <sys:String x:Key="String_DlPeakFormat">Peak {0}</sys:String>
@@ -2047,4 +2047,8 @@
     <sys:String x:Key="String_DlNotifyErrorBodyFmt">Failed to download {0}: {1}</sys:String>
     <sys:String x:Key="String_DlNotifyPresetIncompleteTitle">Preset Incomplete</sys:String>
     <sys:String x:Key="String_DlNotifyPresetIncompleteBodyFmt">{0} installed, but some mods or the preset emulator failed.</sys:String>
+    <sys:String x:Key="String_PaletteNavLibraryDesc">Installed games &amp; instances</sys:String>
+    <sys:String x:Key="String_PaletteBigPictureTitle">Big Picture Mode</sys:String>
+    <sys:String x:Key="String_DownloadingProgressFormat">Downloading {0}</sys:String>
+    <sys:String x:Key="String_UpdateReFixButtonFmt">Update ReFix emulator v{0}</sys:String>
 </ResourceDictionary>
