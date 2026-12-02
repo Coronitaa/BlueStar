@@ -134,6 +134,10 @@ public partial class SelectableDepotItem : ObservableObject
     public Action<uint, ulong>? OnManifestUpdated { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(FormattedSize))]
+    [NotifyPropertyChangedFor(nameof(ManifestId))]
+    [NotifyPropertyChangedFor(nameof(ManifestIdText))]
+    [NotifyPropertyChangedFor(nameof(ManifestIdHex))]
     private DepotInfo _depot = null!;
 
     [ObservableProperty]
@@ -345,9 +349,10 @@ public partial class SelectableDepotItem : ObservableObject
 
     public string FormattedSize => Depot.SizeBytes switch
     {
-        > 1024 * 1024 * 1024 => $"{Depot.SizeBytes / (1024.0 * 1024.0 * 1024.0):F2} GB",
+        > 1024L * 1024 * 1024 => $"{Depot.SizeBytes / (1024.0 * 1024.0 * 1024.0):F2} GB",
         > 1024 * 1024 => $"{Depot.SizeBytes / (1024.0 * 1024.0):F1} MB",
-        _ => $"{Depot.SizeBytes / 1024.0:F0} KB"
+        > 0 => $"{Math.Max(1, Depot.SizeBytes / 1024.0):F0} KB",
+        _ => "—"
     };
 
     /// <summary>
@@ -488,9 +493,10 @@ public partial class DepotUpdateItem : ObservableObject
 
     public string FormattedSize => SizeBytes switch
     {
-        > 1024 * 1024 * 1024 => $"{SizeBytes / (1024.0 * 1024.0 * 1024.0):F2} GB",
+        > 1024L * 1024 * 1024 => $"{SizeBytes / (1024.0 * 1024.0 * 1024.0):F2} GB",
         > 1024 * 1024 => $"{SizeBytes / (1024.0 * 1024.0):F1} MB",
-        _ => $"{SizeBytes / 1024.0:F0} KB"
+        > 0 => $"{Math.Max(1, SizeBytes / 1024.0):F0} KB",
+        _ => "—"
     };
 
     public string CategoryTag => string.IsNullOrWhiteSpace(Category) ? "Base Game" : Category;
@@ -8340,10 +8346,10 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
     private static string FormatFileSize(long bytes) => bytes switch
     {
-        > 1024 * 1024 * 1024 => $"{bytes / (1024.0 * 1024.0 * 1024.0):F2} GB",
+        > 1024L * 1024 * 1024 => $"{bytes / (1024.0 * 1024.0 * 1024.0):F2} GB",
         > 1024 * 1024 => $"{bytes / (1024.0 * 1024.0):F1} MB",
-        > 0 => $"{bytes / 1024.0:F0} KB",
-        _ => "0 KB"
+        > 0 => $"{Math.Max(1, bytes / 1024.0):F0} KB",
+        _ => "—"
     };
 
     private void RecalculateSelectedSize()
@@ -10058,10 +10064,36 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                         item.ManifestInputText = item.SelectedManifestOption.ManifestId.ToString();
                     }
 
+                    // Backfill SizeBytes whenever an existing instance or discovered depot arrived with 0 KB
+                    if (item.Depot.SizeBytes <= 0)
+                    {
+                        long resolvedSize = 0;
+                        foreach (var v in versions ?? [])
+                        {
+                            var match = v?.Depots?.FirstOrDefault(d => d != null && d.DepotId == depotId && d.SizeBytes > 0);
+                            if (match != null) { resolvedSize = match.SizeBytes; break; }
+                        }
+                        if (resolvedSize <= 0 && depotBoxManifests != null)
+                        {
+                            var dbHit = depotBoxManifests.FirstOrDefault(m => m != null && m.DepotId == depotId && m.SizeBytes > 0);
+                            if (dbHit != null) resolvedSize = dbHit.SizeBytes;
+                        }
+                        if (resolvedSize > 0)
+                        {
+                            item.Depot = item.Depot with { SizeBytes = resolvedSize };
+                        }
+                    }
+
                     if (item.Depot != null)
                     {
                         _ = item.CheckAvailabilityForIdAsync(item.Depot.ManifestId);
                     }
+                }
+
+                if (Depots.Any(d => d.Depot.SizeBytes > 0))
+                {
+                    Instance = Instance with { Depots = Depots.Select(d => d.Depot).ToList().AsReadOnly() };
+                    RecalculateSelectedSize();
                 }
             }, null);
         }

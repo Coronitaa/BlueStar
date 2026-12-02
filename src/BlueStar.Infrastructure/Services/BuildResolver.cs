@@ -47,7 +47,7 @@ public sealed class BuildResolver : IBuildResolver
     {
         if (appId == 0) return [];
 
-        var cacheKey = $"build_versions_{appId}";
+        var cacheKey = $"build_versions_{appId}_v2";
         if (_cache != null)
         {
             try
@@ -80,8 +80,10 @@ public sealed class BuildResolver : IBuildResolver
 
             try
             {
-                // 1. Query canonical SteamCMD branches and builds
-                var steamBuilds = await _steamClient.GetAppBuildsAsync(appId, innerCt).ConfigureAwait(false);
+                // 1. Query canonical SteamCMD unified info (branches, builds, and per-depot maxsize metadata)
+                var unified = await _steamClient.GetAppUnifiedInfoAsync(appId, innerCt).ConfigureAwait(false);
+                var steamBuilds = unified?.Builds ?? [];
+                var depotEnrichment = unified?.DepotEnrichment ?? new Dictionary<uint, SteamStoreApiClient.SteamDepotMeta>();
 
                 // 2. Discover manifests across all registered providers
                 var discoveredManifests = await _manifestRegistry.DiscoverManifestsAsync(appId, innerCt).ConfigureAwait(false);
@@ -117,12 +119,23 @@ public sealed class BuildResolver : IBuildResolver
                             effectiveManifestId = disc.ManifestId;
                         }
 
+                        long sizeBytes = 0;
+                        if (build.DepotSizes != null && build.DepotSizes.TryGetValue(depotId, out var bSize) && bSize > 0)
+                            sizeBytes = bSize;
+                        else if (latestDiscoveredByDepot.TryGetValue(depotId, out var discMeta) && discMeta.SizeBytes > 0)
+                            sizeBytes = discMeta.SizeBytes;
+                        else if (depotEnrichment.TryGetValue(depotId, out var enrichMeta) && enrichMeta.MaxSizeBytes > 0)
+                            sizeBytes = enrichMeta.MaxSizeBytes;
+
                         knownKeys.TryGetValue(depotId, out var key);
                         depots.Add(new DepotVersion
                         {
                             DepotId = depotId,
                             ManifestId = effectiveManifestId,
-                            Name = $"Depot {depotId}",
+                            Name = depotEnrichment.TryGetValue(depotId, out var nMeta) && !string.IsNullOrWhiteSpace(nMeta.Name)
+                                ? nMeta.Name!
+                                : $"Depot {depotId}",
+                            SizeBytes = sizeBytes,
                             DepotKey = key,
                             IsRecommended = true
                         });

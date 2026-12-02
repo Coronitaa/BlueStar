@@ -49,6 +49,11 @@ public record GameBuildInfo
     public IReadOnlyDictionary<uint, ulong> DepotManifests { get; init; } = new Dictionary<uint, ulong>();
 
     /// <summary>
+    /// Gets or sets known byte sizes per DepotId for this build when supplied by SteamCMD.
+    /// </summary>
+    public IReadOnlyDictionary<uint, long> DepotSizes { get; init; } = new Dictionary<uint, long>();
+
+    /// <summary>
     /// Gets or sets the total size in bytes for the depots in this build if known.
     /// </summary>
     public long TotalSizeBytes { get; init; }
