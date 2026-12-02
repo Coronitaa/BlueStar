@@ -22,6 +22,7 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
     private readonly DownloadQueueManager _downloadQueueManager;
     private readonly IReFixProfileSaveService? _refixProfiles;
     private readonly IGamepadInputService? _gamepad;
+    private readonly ILocalizationService? _localizationService;
     private readonly SynchronizationContext? _uiContext;
     private readonly CancellationTokenSource _cts = new();
 
@@ -42,7 +43,7 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
     private string _activeSection = "Library"; // "Library" | "Downloads"
 
     [ObservableProperty]
-    private string _activeProfileBadgeText = "Default";
+    private string _activeProfileBadgeText = string.Empty;
 
     [ObservableProperty]
     private string _statusMessage = string.Empty;
@@ -54,14 +55,17 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
         IGameLauncher gameLauncher,
         DownloadQueueManager downloadQueueManager,
         IReFixProfileSaveService? refixProfiles = null,
-        IGamepadInputService? gamepad = null)
+        IGamepadInputService? gamepad = null,
+        ILocalizationService? localizationService = null)
     {
         _instanceManager = instanceManager ?? throw new ArgumentNullException(nameof(instanceManager));
         _gameLauncher = gameLauncher ?? throw new ArgumentNullException(nameof(gameLauncher));
         _downloadQueueManager = downloadQueueManager ?? throw new ArgumentNullException(nameof(downloadQueueManager));
         _refixProfiles = refixProfiles;
         _gamepad = gamepad;
+        _localizationService = localizationService;
         _uiContext = SynchronizationContext.Current;
+        _activeProfileBadgeText = L("String_UiDefault", "Default");
 
         if (_gamepad != null)
         {
@@ -173,7 +177,7 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
         }
 
         if (SelectedGame == null) return;
-        StatusMessage = $"Launching {SelectedGame.Name}...";
+        StatusMessage = string.Format(L("String_LaunchingGameFormat", "Launching {0}..."), SelectedGame.Name);
         var res = await _gameLauncher.LaunchAsync(SelectedGame, null, _cts.Token).ConfigureAwait(true);
         StatusMessage = res.Success ? SelectedGame.Name : res.Message;
     }
@@ -196,8 +200,10 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
         var next = Profiles[(curIdx + 1) % Profiles.Count];
         await _refixProfiles.SetActiveProfileForGameAsync(SelectedGame.AppId, SelectedGame.Name, SelectedGame.ExecutablePath, next.Id, _cts.Token).ConfigureAwait(true);
         ActiveProfileBadgeText = next.Name;
-        StatusMessage = $"ReFix profile: {next.Name}";
+        StatusMessage = string.Format(L("String_ReFixProfileSwitchedFormat", "Active profile for this game: {0}"), next.Name);
     }
+
+    private string L(string key, string fallback) => _localizationService?.GetString(key, fallback) ?? fallback;
 
     [RelayCommand]
     public void ExitBigPicture() => OnExitRequested?.Invoke();

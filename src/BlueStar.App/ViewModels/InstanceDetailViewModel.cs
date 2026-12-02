@@ -6675,7 +6675,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
         if (IsGameRunning)
         {
-            StatusMessage = "Stopping game process...";
+            StatusMessage = GetString("String_StoppingGameProcess", "Stopping game...");
             await _gameLauncher.KillAsync(Instance.Id).ConfigureAwait(true);
             return;
         }
@@ -7940,8 +7940,10 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             }
             else
             {
-                StatusMessage = "❌ Failed to update ReFix in this instance.";
-                _notificationService?.ShowError("Update Error", $"Could not update ReFix in {Instance.Name}.");
+                var errTitle = GetString("String_UpdateErrorTitle", "Update Error");
+                var failMsg = string.Format(GetString("String_ReFixUpdateFailedFormat", "Could not update ReFix in {0}."), Instance.Name);
+                StatusMessage = $"❌ {failMsg}";
+                _notificationService?.ShowError(errTitle, failMsg);
             }
 
             await LoadEmulatorsCoreAsync(forceReload: true).ConfigureAwait(true);
@@ -7949,8 +7951,8 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error updating ReFix for {Name}", Instance.Name);
-            StatusMessage = $"❌ Failed to update: {ex.Message}";
-            _notificationService?.ShowError("Update Error", ex.Message);
+            StatusMessage = $"❌ {ex.Message}";
+            _notificationService?.ShowError(GetString("String_UpdateErrorTitle", "Update Error"), ex.Message);
         }
         finally
         {

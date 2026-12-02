@@ -179,7 +179,7 @@
 
             <!-- ═══ BOTTOM CONTROLLER HINTS ═══ -->
             <Border Grid.Row="2" Padding="16,10" Background="{StaticResource SurfaceCardBrush}" CornerRadius="{StaticResource RadiusMd}" Margin="0,18,0,0">
-                <TextBlock Text="{DynamicResource String_BigPictureHints}" Style="{StaticResource BodyMedium}" Foreground="{StaticResource SecondaryTextBrush}" HorizontalAlignment="Center"/>
+                <TextBlock Text="{DynamicResource String_BigPictureHints}" Style="{StaticResource BodyMedium}" Foreground="{StaticResource SecondaryTextBrush}" HorizontalAlignment="Center" TextAlignment="Center" TextWrapping="Wrap"/>
             </Border>
         </Grid>
     </Grid>

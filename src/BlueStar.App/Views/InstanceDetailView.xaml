@@ -157,7 +157,7 @@
                             <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
                                 <TextBlock Text="{Binding Instance.AppId, StringFormat='Steam AppID: {0}'}"
                                            Style="{StaticResource Caption}" Margin="0,0,14,0"/>
-                                <TextBlock Text="{Binding Instance.TotalPlayTime, Converter={StaticResource PlayTimeToFormattedConverter}, StringFormat='Playtime: {0}'}"
+                                <TextBlock Text="{Binding Instance.TotalPlayTime, Converter={StaticResource PlayTimeToFormattedConverter}, StringFormat={StaticResource String_PlaytimePrefixFormat}}"
                                            Style="{StaticResource Caption}"/>
                             </StackPanel>
 
@@ -352,17 +352,17 @@
 
                             <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                                 <TextBlock Text="{Binding ActiveJob.PhaseGlyph}" FontSize="14" VerticalAlignment="Center" Margin="0,0,7,0"/>
-                                <TextBlock Text="{Binding ActiveJob.FriendlyPhase, FallbackValue='Working'}"
+                                <TextBlock Text="{Binding ActiveJob.FriendlyPhase}"
                                            FontWeight="SemiBold" FontSize="13"
                                            Foreground="{StaticResource PrimaryTextBrush}"
                                            VerticalAlignment="Center"/>
-                                <TextBlock Text="{Binding ActiveJob.FormattedSpeed, StringFormat='  •  {0}'}"
+                                <TextBlock Text="{Binding ActiveJob.FormattedSpeed, StringFormat='  ·  {0}'}"
                                            Style="{StaticResource Caption}"
                                            Foreground="{StaticResource AccentBrush}"
                                            FontWeight="SemiBold"
                                            VerticalAlignment="Center"
                                            Visibility="{Binding ActiveJob.IsDownloading, Converter={StaticResource BoolToVisibilityConverter}}"/>
-                                <TextBlock Text="{Binding ActiveJob.FormattedEta, StringFormat='  •  {0} left'}"
+                                <TextBlock Text="{Binding ActiveJob.FormattedEta, StringFormat='  ·  {0}'}"
                                            Style="{StaticResource Caption}"
                                            Foreground="{StaticResource SecondaryTextBrush}"
                                            VerticalAlignment="Center"
@@ -949,7 +949,7 @@
                                         <StackPanel>
                                             <Grid Margin="0,0,0,8">
                                                 <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="72"/>
+                                                    <ColumnDefinition Width="88"/>
                                                     <ColumnDefinition Width="*"/>
                                                     <ColumnDefinition Width="*"/>
                                                     <ColumnDefinition Width="*"/>
@@ -965,7 +965,7 @@
                                                         <Border BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="0,1,0,0" Padding="0,7">
                                                             <Grid>
                                                                 <Grid.ColumnDefinitions>
-                                                                    <ColumnDefinition Width="72"/>
+                                                                    <ColumnDefinition Width="88"/>
                                                                     <ColumnDefinition Width="*"/>
                                                                     <ColumnDefinition Width="*"/>
                                                                     <ColumnDefinition Width="*"/>
@@ -3732,11 +3732,11 @@
                                         Content="{DynamicResource String_ReFixRestoreZipBtn}"/>
                             </Grid>
 
-                            <StackPanel Orientation="Horizontal" Margin="0,2,0,0">
+                            <WrapPanel Orientation="Horizontal" Margin="0,2,0,0">
                                 <TextBlock Text="{Binding ReFixSyncStatusText}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" Margin="0,0,12,0"/>
                                 <TextBlock Text="{Binding ReFixProfileStatusMessage}" Style="{StaticResource Caption}" Foreground="{StaticResource AccentBrush}"
                                            Visibility="{Binding ReFixProfileStatusMessage, Converter={StaticResource NullToVisibilityConverter}}"/>
-                            </StackPanel>
+                            </WrapPanel>
                         </StackPanel>
                     </Border>
 
@@ -3749,7 +3749,7 @@
                                 <TextBlock Text="{DynamicResource String_ActiveFixLayersTitle}" Style="{StaticResource H2}"/>
                                 <Border Background="{StaticResource SuccessBgBrush}" BorderBrush="{StaticResource SuccessBrush}" BorderThickness="1"
                                         CornerRadius="{StaticResource RadiusXs}" Padding="8,2" Margin="12,0,0,0" VerticalAlignment="Center">
-                                    <TextBlock Text="{Binding NonOnlineInstalledFixLayers.Count, StringFormat='{}{0} Stacked Layers'}"
+                                    <TextBlock Text="{Binding NonOnlineInstalledFixLayers.Count, StringFormat={StaticResource String_ActiveFixLayersCountFormat}}"
                                                FontSize="11" FontWeight="Bold" Foreground="{StaticResource SuccessBrush}"/>
                                 </Border>
                             </StackPanel>

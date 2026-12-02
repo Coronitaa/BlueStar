@@ -58,6 +58,10 @@ public sealed class DownloadLogEntry
 /// </summary>
 public partial class DownloadJobItem : ObservableObject
 {
+    internal ILocalizationService? Localizer { get; set; }
+
+    private string L(string key, string fallback) => Localizer?.GetString(key, fallback) ?? fallback;
+
     [ObservableProperty] private GameInstance _instance = null!;
     [ObservableProperty] private double _percentage;
     [ObservableProperty] private double _speedBytesPerSec;
@@ -176,28 +180,28 @@ public partial class DownloadJobItem : ObservableObject
         {
             if (IsCanceling)
             {
-                return "Canceling...";
+                return L("String_DlPhaseCanceling", "Canceling...");
             }
 
             return JobStatus switch
             {
-                DownloadJobStatus.Queued    => "Waiting in queue",
-                DownloadJobStatus.Paused    => "Paused",
-                DownloadJobStatus.Completed => "Finished",
-                DownloadJobStatus.Failed    => "Failed",
-                DownloadJobStatus.Canceled  => "Canceled",
+                DownloadJobStatus.Queued    => L("String_DlPhaseQueued", "Waiting in queue"),
+                DownloadJobStatus.Paused    => L("String_DlPhasePaused", "Paused"),
+                DownloadJobStatus.Completed => L("String_DlPhaseFinished", "Finished"),
+                DownloadJobStatus.Failed    => L("String_DlPhaseFailed", "Failed"),
+                DownloadJobStatus.Canceled  => L("String_DlPhaseCanceled", "Canceled"),
                 _ => (Phase ?? string.Empty).ToLowerInvariant() switch
                 {
-                    "initializing" => "Connecting to Steam",
-                    "preparing"    => "Preparing files",
-                    "manifests"    => "Fetching manifests",
-                    "downloading"  => "Downloading",
-                    "verifying" or "validating" => "Verifying files",
-                    "installing"   => "Writing to disk",
-                    "completed"    => "Finishing up",
-                    "paused"       => "Paused",
-                    "failed"       => "Failed",
-                    _ => "Working"
+                    "initializing" => L("String_DlPhaseConnecting", "Connecting to Steam"),
+                    "preparing"    => L("String_DlPhasePreparing", "Preparing files"),
+                    "manifests"    => L("String_DlPhaseManifests", "Fetching manifests"),
+                    "downloading"  => L("String_DlStageDownloading", "Downloading"),
+                    "verifying" or "validating" => L("String_DlPhaseVerifying", "Verifying files"),
+                    "installing"   => L("String_DlPhaseWriting", "Writing to disk"),
+                    "completed"    => L("String_DlPhaseFinishing", "Finishing up"),
+                    "paused"       => L("String_DlPhasePaused", "Paused"),
+                    "failed"       => L("String_DlPhaseFailed", "Failed"),
+                    _ => L("String_DlPhaseWorking", "Working")
                 }
             };
         }
@@ -386,7 +390,10 @@ public class DownloadQueueManager
     private readonly AppSettingsService? _appSettings;
     private readonly IGameLauncher? _gameLauncher;
     private readonly AfterQueuePowerService? _powerService;
+    private readonly ILocalizationService? _localizationService;
     private readonly HashSet<Guid> _autoPausedByGameplay = [];
+
+    private string L(string key, string fallback) => _localizationService?.GetString(key, fallback) ?? fallback;
     private readonly HashSet<Guid> _runningGames = [];
     private readonly object _autoPauseLock = new();
 
@@ -416,12 +423,14 @@ public class DownloadQueueManager
         IAdminPresetDeployer? adminPresetDeployer = null,
         AppSettingsService? appSettings = null,
         IGameLauncher? gameLauncher = null,
-        AfterQueuePowerService? powerService = null)
+        AfterQueuePowerService? powerService = null,
+        ILocalizationService? localizationService = null)
     {
         _adminPresetDeployer = adminPresetDeployer;
         _appSettings = appSettings;
         _gameLauncher = gameLauncher;
         _powerService = powerService;
+        _localizationService = localizationService;
         _downloadProvider = downloadProvider;
         _logger = logger;
         _instanceManager = instanceManager;
@@ -654,7 +663,12 @@ public class DownloadQueueManager
         bool isResume = false;
         if (existing is null)
         {
-            existing = new DownloadJobItem { Instance = instance, StatusMessage = "Queued..." };
+            existing = new DownloadJobItem
+            {
+                Instance = instance,
+                Localizer = _localizationService,
+                StatusMessage = L("String_DlPhaseQueued", "Waiting in queue")
+            };
             var toAdd = existing;
             RunOnUi(() =>
             {
@@ -665,6 +679,7 @@ public class DownloadQueueManager
         else
         {
             isResume = existing.JobStatus == DownloadJobStatus.Paused;
+            existing.Localizer ??= _localizationService;
             existing.Instance = instance;
             existing.ErrorDetail = null;
             existing.SpeedBytesPerSec = 0;
@@ -679,17 +694,23 @@ public class DownloadQueueManager
         }
 
         existing.JobStatus = DownloadJobStatus.Queued;
-        existing.StatusMessage = isResume ? "Resuming download..." : "Starting download...";
+        existing.StatusMessage = isResume
+            ? L("String_DlStatusResuming", "Resuming download...")
+            : L("String_DlStatusStarting", "Starting download...");
         existing.StartedAt = DateTimeOffset.Now;
         NotifyQueueChanged();
 
         if (!isResume)
         {
-            _notificationService?.ShowInfo("Download Started", $"{instance.Name} added to the download queue.");
+            _notificationService?.ShowInfo(
+                L("String_DlNotifyStartedTitle", "Download Started"),
+                string.Format(L("String_DlNotifyStartedBodyFmt", "{0} added to the download queue."), instance.Name));
         }
         else
         {
-            _notificationService?.ShowInfo("Download Resumed", $"Resuming download for {instance.Name}.");
+            _notificationService?.ShowInfo(
+                L("String_DlNotifyResumedTitle", "Download Resumed"),
+                string.Format(L("String_DlNotifyResumedBodyFmt", "Resuming download for {0}."), instance.Name));
         }
 
         return RunDownloadAsync(existing, instance);
@@ -712,7 +733,7 @@ public class DownloadQueueManager
         RunOnUi(() =>
         {
             item.JobStatus = DownloadJobStatus.Paused;
-            item.StatusMessage = "Paused — click Resume to continue";
+            item.StatusMessage = L("String_DlStatusPausedHint", "Paused, click Resume to continue");
             item.SpeedBytesPerSec = 0;
             item.WriteBytesPerSec = 0;
             item.NotifyMetricsChanged();
@@ -769,7 +790,7 @@ public class DownloadQueueManager
             RunOnUi(() =>
             {
                 item.IsCanceling = true;
-                item.StatusMessage = "Canceling...";
+                item.StatusMessage = L("String_DlPhaseCanceling", "Canceling...");
                 item.NotifyMetricsChanged();
             });
         }
@@ -779,7 +800,7 @@ public class DownloadQueueManager
             RunOnUi(() =>
             {
                 item.JobStatus = DownloadJobStatus.Canceled;
-                item.StatusMessage = "Canceled";
+                item.StatusMessage = L("String_DlPhaseCanceled", "Canceled");
                 item.SpeedBytesPerSec = 0;
                 item.WriteBytesPerSec = 0;
                 item.CompletedAt = DateTimeOffset.Now;
@@ -791,7 +812,7 @@ public class DownloadQueueManager
             {
                 GameName = item.Instance.Name,
                 Status = DownloadJobStatus.Canceled,
-                Message = "Download canceled by user",
+                Message = L("String_DlPhaseCanceled", "Canceled"),
                 Instance = item.Instance
             });
         }
@@ -1222,7 +1243,7 @@ public class DownloadQueueManager
             job.WriteBytesPerSec = 0;
             job.CompletedAt = null;
             job.JobStatus = DownloadJobStatus.Downloading;
-            job.StatusMessage = "Downloading...";
+            job.StatusMessage = L("String_DlStageDownloading", "Downloading");
             job.NotifyMetricsChanged();
             NotifyQueueChanged();
         });
@@ -1245,7 +1266,7 @@ public class DownloadQueueManager
                     if (job.JobStatus != DownloadJobStatus.Paused && job.JobStatus != DownloadJobStatus.Canceled)
                     {
                         job.JobStatus = DownloadJobStatus.Queued;
-                        job.StatusMessage = "Waiting for scheduled download window...";
+                        job.StatusMessage = L("String_DlStatusWaitSchedule", "Waiting for scheduled download window...");
                         job.NotifyMetricsChanged();
                         NotifyQueueChanged();
                     }
@@ -1261,7 +1282,7 @@ public class DownloadQueueManager
                     if (job.JobStatus == DownloadJobStatus.Downloading)
                     {
                         job.JobStatus = DownloadJobStatus.Queued;
-                        job.StatusMessage = "Waiting for the active download to finish...";
+                        job.StatusMessage = L("String_DlStatusWaitTurn", "Waiting for the active download to finish...");
                         job.NotifyMetricsChanged();
                         NotifyQueueChanged();
                     }
@@ -1278,7 +1299,7 @@ public class DownloadQueueManager
             RunOnUi(() =>
             {
                 job.JobStatus = wasPausedWhileQueued ? DownloadJobStatus.Paused : DownloadJobStatus.Canceled;
-                job.StatusMessage = wasPausedWhileQueued ? "Paused \u2014 click Resume to continue" : "Canceled";
+                job.StatusMessage = wasPausedWhileQueued ? L("String_DlStatusPausedHint", "Paused, click Resume to continue") : L("String_DlPhaseCanceled", "Canceled");
                 job.SpeedBytesPerSec = 0;
                 job.NotifyMetricsChanged();
                 NotifyQueueChanged();
@@ -1614,7 +1635,7 @@ public class DownloadQueueManager
                             RunOnUi(() =>
                             {
                                 job.Phase = "Installing";
-                                job.StatusMessage = "Installing recommended preset...";
+                                job.StatusMessage = L("String_DlStatusPresetInstalling", "Installing preset...");
                                 job.NotifyMetricsChanged();
                             });
 
@@ -1631,8 +1652,8 @@ public class DownloadQueueManager
                                 if (!presetOk)
                                 {
                                     _notificationService?.ShowError(
-                                        "Preset Incomplete",
-                                        $"{updatedInstance.Name} was installed, but some mods or the preset emulator could not be installed. Check the log for details.");
+                                        L("String_DlNotifyPresetIncompleteTitle", "Preset Incomplete"),
+                                        string.Format(L("String_DlNotifyPresetIncompleteBodyFmt", "{0} installed, but some mods or the preset emulator failed."), updatedInstance.Name));
                                 }
                             }
                             catch (Exception ex)
@@ -1784,7 +1805,9 @@ public class DownloadQueueManager
                 });
 
                 _logger.LogError(oce, "Download aborted (not user-initiated) for {Game}", instance.Name);
-                _notificationService?.ShowError("Download Failed", $"{instance.Name} could not be downloaded. {detail}");
+                _notificationService?.ShowError(
+                    L("String_DlNotifyFailedTitle", "Download Failed"),
+                    string.Format(L("String_DlNotifyFailedBodyFmt", "{0} could not be downloaded. {1}"), instance.Name, detail));
             }
             else if (wasPaused)
             {
@@ -1794,7 +1817,7 @@ public class DownloadQueueManager
                     if (job.JobStatus != DownloadJobStatus.Downloading && job.JobStatus != DownloadJobStatus.Queued)
                     {
                         job.JobStatus = DownloadJobStatus.Paused;
-                        job.StatusMessage = "Paused — click Resume to continue";
+                        job.StatusMessage = L("String_DlStatusPausedHint", "Paused, click Resume to continue");
                         job.SpeedBytesPerSec = 0;
                         job.WriteBytesPerSec = 0;
                         job.NotifyMetricsChanged();
@@ -1813,7 +1836,7 @@ public class DownloadQueueManager
                 RunOnUi(() =>
                 {
                     job.JobStatus = DownloadJobStatus.Canceled;
-                    job.StatusMessage = "Canceled";
+                    job.StatusMessage = L("String_DlPhaseCanceled", "Canceled");
                     job.SpeedBytesPerSec = 0;
                     job.WriteBytesPerSec = 0;
                     job.CompletedAt = DateTimeOffset.Now;
@@ -1825,7 +1848,7 @@ public class DownloadQueueManager
                 {
                     GameName = instance.Name,
                     Status = DownloadJobStatus.Canceled,
-                    Message = "Download canceled by user",
+                    Message = L("String_DlPhaseCanceled", "Canceled"),
                     Instance = instance
                 });
 
@@ -1836,13 +1859,13 @@ public class DownloadQueueManager
         {
             var userErrorMessage = ex switch
             {
-                SteamKit2.AsyncJobFailedException => "Steam CDN connection timed out or failed. Please check your network connection and try again.",
-                _ when ex.InnerException is SteamKit2.AsyncJobFailedException => "Steam CDN connection timed out or failed. Please check your network connection and try again.",
+                SteamKit2.AsyncJobFailedException => L("String_DlCdnTimeout", "Steam CDN connection timed out. Check your connection and try again."),
+                _ when ex.InnerException is SteamKit2.AsyncJobFailedException => L("String_DlCdnTimeout", "Steam CDN connection timed out. Check your connection and try again."),
                 _ => ex.Message
             };
 
             job.JobStatus = DownloadJobStatus.Failed;
-            job.StatusMessage = "Failed ❌";
+            job.StatusMessage = L("String_DlPhaseFailed", "Failed");
             job.ErrorDetail = userErrorMessage;
             job.CompletedAt = DateTimeOffset.Now;
             NotifyQueueChanged();
@@ -1851,12 +1874,14 @@ public class DownloadQueueManager
             {
                 GameName = instance.Name,
                 Status = DownloadJobStatus.Failed,
-                Message = $"Error: {userErrorMessage}",
+                Message = $"{L("String_StatusError", "Error")}: {userErrorMessage}",
                 Instance = instance
             });
 
             _logger.LogError(ex, "Download failed for {Game}: {Error}", instance.Name, userErrorMessage);
-            _notificationService?.ShowError("Download Error", $"Failed to download {instance.Name}: {userErrorMessage}");
+            _notificationService?.ShowError(
+                L("String_DlNotifyErrorTitle", "Download Error"),
+                string.Format(L("String_DlNotifyErrorBodyFmt", "Failed to download {0}: {1}"), instance.Name, userErrorMessage));
         }
         finally
         {

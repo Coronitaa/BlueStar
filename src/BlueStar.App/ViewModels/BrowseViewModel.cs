@@ -337,6 +337,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         _hardwareProfileService = hardwareProfileService;
         _emulatorRatingService = emulatorRatingService;
         _refixUpdateService = refixUpdateService;
+        _loadingStatusText = Localize("ExploreLoadingCatalog", "Loading catalog...");
         if (adminCatalog != null) _ = LoadAdminCatalogAsync();
         _apiClient = apiClient;
         _instanceManager = instanceManager;
