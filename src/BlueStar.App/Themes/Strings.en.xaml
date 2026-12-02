@@ -2067,4 +2067,7 @@
     <sys:String x:Key="String_ReFixHiddenAchievementDesc">Hidden achievement</sys:String>
     <sys:String x:Key="String_ReFixNoAchievementsYet">No achievements recorded yet for this profile and game.</sys:String>
     <sys:String x:Key="String_ReFixStatsCountFormat">{0} tracked stats</sys:String>
+    <sys:String x:Key="String_ExploreCatalogSyncTitle">Downloading weekly Steam catalog</sys:String>
+    <sys:String x:Key="String_ExploreCatalogSyncDesc">Explore unlocks automatically as soon as the local catalog finishes indexing.</sys:String>
+    <sys:String x:Key="String_ExploreCatalogSyncRetry">Retry download</sys:String>
 </ResourceDictionary>

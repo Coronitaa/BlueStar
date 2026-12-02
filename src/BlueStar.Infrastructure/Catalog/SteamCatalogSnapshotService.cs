@@ -24,6 +24,16 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
     private readonly ILocalCatalogRepository _catalogRepo;
     private readonly ILogger<SteamCatalogSnapshotService> _logger;
     private readonly string _stateFilePath;
+    private readonly SemaphoreSlim _syncLock = new(1, 1);
+
+    private volatile bool _isSyncing;
+    private CatalogSyncProgress? _latestProgress;
+
+    public bool IsSyncing => _isSyncing;
+    public CatalogSyncProgress? LatestProgress => _latestProgress;
+
+    public event EventHandler<CatalogSyncProgress>? SyncProgressChanged;
+    public event EventHandler<int>? SnapshotUpdated;
 
     public SteamCatalogSnapshotService(
         HttpClient http,
@@ -40,6 +50,48 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
             "BlueStar", "catalog");
         Directory.CreateDirectory(dir);
         _stateFilePath = Path.Combine(dir, "catalog-state.json");
+    }
+
+    private void ReportProgress(IProgress<CatalogSyncProgress>? progress, CatalogSyncProgress payload)
+    {
+        _latestProgress = payload;
+        progress?.Report(payload);
+        SyncProgressChanged?.Invoke(this, payload);
+    }
+
+    public async Task<bool> IsWeeklySyncDueAsync(DateTimeOffset? nowUtc = null, CancellationToken ct = default)
+    {
+        var count = await _catalogRepo.GetCountAsync(ct).ConfigureAwait(false);
+        if (count == 0) return true;
+
+        var lastSyncStr = await _catalogRepo.GetMetadataAsync("last_sync_at", ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(lastSyncStr) ||
+            !DateTimeOffset.TryParse(lastSyncStr, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var lastSync))
+        {
+            return true;
+        }
+
+        var now = nowUtc ?? DateTimeOffset.UtcNow;
+        // CatalogBuilder runs every Sunday at 04:00 UTC. Consider any sync before the most recent Sunday 04:30 UTC (or > 7 days old) due.
+        int daysSinceSunday = ((int)now.DayOfWeek - (int)DayOfWeek.Sunday + 7) % 7;
+        var mostRecentSundayPublish = new DateTimeOffset(now.Year, now.Month, now.Day, 4, 30, 0, TimeSpan.Zero)
+            .AddDays(-daysSinceSunday);
+        if (mostRecentSundayPublish > now)
+        {
+            mostRecentSundayPublish = mostRecentSundayPublish.AddDays(-7);
+        }
+
+        return lastSync < mostRecentSundayPublish || (now - lastSync) >= TimeSpan.FromDays(7);
+    }
+
+    public async Task NotifyCatalogEnrichedAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            var count = await _catalogRepo.GetCountAsync(ct).ConfigureAwait(false);
+            SnapshotUpdated?.Invoke(this, count);
+        }
+        catch { }
     }
 
     /// <summary>
@@ -82,15 +134,38 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
     /// downloads the snapshot, verifies its SHA256 checksum, decompresses if .zst, imports it into the repository,
     /// and updates the local version state.
     /// </summary>
-    public async Task<bool> CheckAndUpdateSnapshotAsync(string manifestUrl, CancellationToken ct = default)
+    public Task<bool> CheckAndUpdateSnapshotAsync(string manifestUrl, CancellationToken ct = default)
+        => CheckAndUpdateSnapshotAsync(manifestUrl, progress: null, forceCheck: false, ct);
+
+    /// <inheritdoc />
+    public async Task<bool> CheckAndUpdateSnapshotAsync(
+        string manifestUrl,
+        IProgress<CatalogSyncProgress>? progress,
+        bool forceCheck = false,
+        CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(manifestUrl)) return false;
 
+        await _syncLock.WaitAsync(ct).ConfigureAwait(false);
+        _isSyncing = true;
         try
         {
+            if (!forceCheck && !await IsWeeklySyncDueAsync(ct: ct).ConfigureAwait(false))
+            {
+                var existingCount = await _catalogRepo.GetCountAsync(ct).ConfigureAwait(false);
+                _logger.LogDebug("Weekly catalog sync not due yet ({Count} apps already indexed).", existingCount);
+                ReportProgress(progress, new CatalogSyncProgress(100, "Catalog up to date", "Complete", IsActive: false));
+                return false;
+            }
+
+            ReportProgress(progress, new CatalogSyncProgress(2, "Checking catalog manifest...", "Checking"));
             _logger.LogInformation("Checking catalog manifest at {Url}", manifestUrl);
             var manifest = await _http.GetFromJsonAsync<CatalogManifest>(manifestUrl, ct).ConfigureAwait(false);
-            if (manifest == null) return false;
+            if (manifest == null)
+            {
+                ReportProgress(progress, new CatalogSyncProgress(100, "Catalog manifest unavailable", "Complete", IsActive: false));
+                return false;
+            }
 
             var currentVersion = await GetCurrentVersionAsync(ct).ConfigureAwait(false);
             var currentSha = await _catalogRepo.GetMetadataAsync("snapshot_sha256", ct).ConfigureAwait(false);
@@ -101,7 +176,9 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
 
             if (!isNewerVersion && !isHashDifferent)
             {
+                await _catalogRepo.SetMetadataAsync("last_sync_at", DateTimeOffset.UtcNow.ToString("O"), ct).ConfigureAwait(false);
                 _logger.LogInformation("Catalog is up-to-date (Local: {Current}, Remote: {Remote})", currentVersion, manifest.Version);
+                ReportProgress(progress, new CatalogSyncProgress(100, "Catalog up to date", "Complete", IsActive: false));
                 return false;
             }
 
@@ -114,14 +191,39 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
                 using (var response = await _http.GetAsync(manifest.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false))
                 {
                     response.EnsureSuccessStatusCode();
+                    var totalBytes = response.Content.Headers.ContentLength ?? manifest.CompressedSizeBytes;
                     await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
                     await using var fileStream = File.Create(tempDownloaded);
-                    await stream.CopyToAsync(fileStream, ct).ConfigureAwait(false);
+
+                    var buffer = new byte[81920];
+                    long downloaded = 0;
+                    int read;
+                    var lastReport = Environment.TickCount64;
+
+                    ReportProgress(progress, new CatalogSyncProgress(5, "Downloading weekly catalog...", "Downloading", 0, totalBytes));
+                    while ((read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+                    {
+                        await fileStream.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                        downloaded += read;
+
+                        var nowTicks = Environment.TickCount64;
+                        if (nowTicks - lastReport >= 150)
+                        {
+                            lastReport = nowTicks;
+                            double dlRatio = totalBytes > 0 ? Math.Clamp((double)downloaded / totalBytes, 0.0, 1.0) : 0.5;
+                            double pct = 5.0 + dlRatio * 75.0; // 5% -> 80%
+                            string sizeLabel = totalBytes > 0
+                                ? $"{downloaded / (1024.0 * 1024.0):F1} / {totalBytes / (1024.0 * 1024.0):F1} MB"
+                                : $"{downloaded / (1024.0 * 1024.0):F1} MB";
+                            ReportProgress(progress, new CatalogSyncProgress(pct, $"Downloading catalog ({sizeLabel})...", "Downloading", downloaded, totalBytes));
+                        }
+                    }
                 }
 
                 // Verify SHA256 of downloaded archive/file if declared
                 if (!string.IsNullOrWhiteSpace(manifest.Sha256))
                 {
+                    ReportProgress(progress, new CatalogSyncProgress(82, "Verifying catalog checksum...", "Verifying"));
                     await using var verifyStream = File.OpenRead(tempDownloaded);
                     var hashBytes = await SHA256.HashDataAsync(verifyStream, ct).ConfigureAwait(false);
                     var computedHash = Convert.ToHexString(hashBytes).ToLowerInvariant();
@@ -129,6 +231,7 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
                     if (!computedHash.Equals(manifest.Sha256, StringComparison.OrdinalIgnoreCase))
                     {
                         _logger.LogError("Catalog snapshot SHA256 mismatch! Expected: {Expected}, Got: {Got}", manifest.Sha256, computedHash);
+                        ReportProgress(progress, new CatalogSyncProgress(0, "Catalog verification failed", "Error", IsActive: false));
                         return false;
                     }
                 }
@@ -140,6 +243,7 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
                 string fileToImport;
                 if (isZstd)
                 {
+                    ReportProgress(progress, new CatalogSyncProgress(85, "Decompressing catalog snapshot...", "Decompressing"));
                     _logger.LogInformation("Decompressing Zstandard catalog snapshot...");
                     await using var compressedStream = File.OpenRead(tempDownloaded);
                     await using var decompressedStream = File.Create(tempSqlite);
@@ -152,7 +256,8 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
                     fileToImport = tempDownloaded;
                 }
 
-                // Import verified snapshot
+                // Import verified snapshot atomically
+                ReportProgress(progress, new CatalogSyncProgress(93, "Importing local catalog index...", "Importing"));
                 await _catalogRepo.ImportSnapshotAsync(fileToImport, ct).ConfigureAwait(false);
 
                 // Update persistent metadata in SQLite
@@ -172,7 +277,10 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
                 var stateJson = JsonSerializer.Serialize(new { version = manifest.Version, updatedAt = DateTimeOffset.UtcNow, appCount = manifest.TotalApps });
                 await File.WriteAllTextAsync(_stateFilePath, stateJson, ct).ConfigureAwait(false);
 
-                _logger.LogInformation("Catalog successfully updated to version {Version} with {TotalApps} apps", manifest.Version, manifest.TotalApps);
+                var finalCount = await _catalogRepo.GetCountAsync(ct).ConfigureAwait(false);
+                _logger.LogInformation("Catalog successfully updated to version {Version} with {TotalApps} apps", manifest.Version, finalCount);
+                ReportProgress(progress, new CatalogSyncProgress(100, $"Catalog ready ({finalCount:N0} apps)", "Complete", IsActive: false));
+                SnapshotUpdated?.Invoke(this, finalCount);
                 return true;
             }
             finally
@@ -183,12 +291,19 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
         }
         catch (OperationCanceledException)
         {
+            ReportProgress(progress, new CatalogSyncProgress(0, "Catalog sync canceled", "Canceled", IsActive: false));
             return false;
         }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Catalog snapshot update check/download skipped or failed. Continuing offline with local catalog.");
+            ReportProgress(progress, new CatalogSyncProgress(0, "Catalog sync failed (offline mode)", "Error", IsActive: false));
             return false;
+        }
+        finally
+        {
+            _isSyncing = false;
+            _syncLock.Release();
         }
     }
 
@@ -448,7 +563,8 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
                         include_tag_count = 20,
                         include_release = true,
                         include_reviews = true,
-                        include_platforms = true
+                        include_platforms = true,
+                        include_ratings = true
                     }
                 };
 
@@ -523,15 +639,18 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
                         if (sf.TryGetProperty("review_count", out var rc) && rc.TryGetInt32(out var pCnt)) revCnt = pCnt;
                     }
 
-                    // Platforms
+                    // Platforms & Steam Deck compat
                     var hasWin = true;
                     var hasMac = false;
                     var hasLin = false;
+                    int? deckCompat = null;
                     if (el.TryGetProperty("platforms", out var plats))
                     {
                         if (plats.TryGetProperty("windows", out var w)) hasWin = w.GetBoolean();
                         if (plats.TryGetProperty("mac", out var m)) hasMac = m.GetBoolean();
                         if (plats.TryGetProperty("steamos_linux", out var l)) hasLin = l.GetBoolean();
+                        if (plats.TryGetProperty("steam_deck_compat_category", out var sd) && sd.TryGetInt32(out var sdv))
+                            deckCompat = sdv;
                     }
 
                     // NSFW flag
@@ -577,7 +696,8 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
                         hasLin,
                         isNsfw,
                         ReleaseDateText: relDateText,
-                        PriceText: priceText
+                        PriceText: priceText,
+                        SteamDeckCompat: deckCompat
                     ));
                 }
 
@@ -591,6 +711,150 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Enriches storage size (MB), DLC count, EULA, and Steam Deck compatibility in bulk via anonymous SteamKit2 PICS
+    /// (zero HTTP rate limits, ~100 apps per request). Used by both CatalogBuilder and background local hydration.
+    /// </summary>
+    public static async Task<int> EnrichSpecsViaPicsAsync(
+        ILocalCatalogRepository repo,
+        IReadOnlyList<uint> appIds,
+        int batchSize = 100,
+        Action<int, int>? progressCallback = null,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(repo);
+        ArgumentNullException.ThrowIfNull(appIds);
+        if (appIds.Count == 0) return 0;
+
+        var client = new SteamKit2.SteamClient();
+        var mgr = new SteamKit2.CallbackManager(client);
+        var user = client.GetHandler<SteamKit2.SteamUser>()!;
+        var apps = client.GetHandler<SteamKit2.SteamApps>()!;
+        var loggedOnTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        mgr.Subscribe<SteamKit2.SteamClient.ConnectedCallback>(_ => user.LogOnAnonymous());
+        mgr.Subscribe<SteamKit2.SteamClient.DisconnectedCallback>(_ =>
+        {
+            if (!loggedOnTcs.Task.IsCompleted)
+                loggedOnTcs.TrySetException(new IOException("Disconnected from Steam3 during PICS catalog sync."));
+        });
+        mgr.Subscribe<SteamKit2.SteamUser.LoggedOnCallback>(cb =>
+        {
+            if (cb.Result == SteamKit2.EResult.OK) loggedOnTcs.TrySetResult();
+            else loggedOnTcs.TrySetException(new InvalidOperationException($"Steam3 anonymous logon failed: {cb.Result}"));
+        });
+
+        using var pumpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var pumpTask = Task.Run(() =>
+        {
+            while (!pumpCts.IsCancellationRequested)
+            {
+                mgr.RunWaitCallbacks(TimeSpan.FromMilliseconds(50));
+            }
+        }, CancellationToken.None);
+
+        int totalUpdated = 0;
+        try
+        {
+            client.Connect();
+            await loggedOnTcs.Task.WaitAsync(TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+
+            for (int offset = 0; offset < appIds.Count; offset += batchSize)
+            {
+                ct.ThrowIfCancellationRequested();
+                var slice = appIds.Skip(offset).Take(batchSize).ToList();
+                var reqs = slice.Select(id => new SteamKit2.SteamApps.PICSRequest(id)).ToList();
+
+                var picsJob = apps.PICSGetProductInfo(reqs, []);
+                var resultSet = await picsJob.ToTask().WaitAsync(TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+                if (resultSet.Results == null) continue;
+
+                var batch = new List<AppSpecsEnrichment>(slice.Count);
+                foreach (var cb in resultSet.Results)
+                {
+                    foreach (var (appId, info) in cb.Apps)
+                    {
+                        var kv = info.KeyValues;
+                        long totalBytes = 0;
+                        var depots = kv["depots"];
+                        if (depots != SteamKit2.KeyValue.Invalid)
+                        {
+                            foreach (var child in depots.Children)
+                            {
+                                if (!uint.TryParse(child.Name, out _)) continue;
+                                if (child["depotfromapp"] != SteamKit2.KeyValue.Invalid) continue;
+
+                                var oslist = child["config"]["oslist"].AsString();
+                                if (!string.IsNullOrWhiteSpace(oslist) &&
+                                    !oslist.Contains("windows", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    continue;
+                                }
+
+                                var maxSize = child["maxsize"].AsLong(0);
+                                if (maxSize <= 0)
+                                {
+                                    maxSize = child["manifests"]["public"]["size"].AsLong(0);
+                                }
+                                if (maxSize > 0) totalBytes += maxSize;
+                            }
+                        }
+
+                        int? storageMb = totalBytes > 0
+                            ? (int)Math.Max(1, Math.Ceiling(totalBytes / (1024.0 * 1024.0)))
+                            : null;
+
+                        int? dlcCount = null;
+                        var listOfDlc = kv["extended"]["listofdlc"].AsString();
+                        if (!string.IsNullOrWhiteSpace(listOfDlc))
+                        {
+                            dlcCount = listOfDlc.Split(',', StringSplitOptions.RemoveEmptyEntries).Length;
+                        }
+
+                        string? eulaName = null;
+                        var eulas = kv["common"]["eulas"];
+                        if (eulas != SteamKit2.KeyValue.Invalid && eulas.Children.Count > 0)
+                        {
+                            eulaName = eulas.Children[0]["name"].AsString();
+                            if (string.IsNullOrWhiteSpace(eulaName)) eulaName = "EULA";
+                        }
+
+                        int? deckCompat = null;
+                        var deckCat = kv["common"]["steam_deck_compatibility"]["category"].AsInteger(0);
+                        if (deckCat > 0) deckCompat = deckCat;
+
+                        if (storageMb.HasValue || dlcCount.HasValue || !string.IsNullOrWhiteSpace(eulaName) || deckCompat.HasValue)
+                        {
+                            batch.Add(new AppSpecsEnrichment(
+                                appId,
+                                StorageMb: storageMb,
+                                DlcCount: dlcCount,
+                                EulaName: eulaName,
+                                SteamDeckCompat: deckCompat));
+                        }
+                    }
+                }
+
+                if (batch.Count > 0)
+                {
+                    await repo.UpdateAppSpecsBatchAsync(batch, ct).ConfigureAwait(false);
+                    totalUpdated += batch.Count;
+                }
+
+                int done = Math.Min(offset + slice.Count, appIds.Count);
+                progressCallback?.Invoke(done, appIds.Count);
+            }
+        }
+        finally
+        {
+            pumpCts.Cancel();
+            try { client.Disconnect(); } catch { }
+            try { await pumpTask.ConfigureAwait(false); } catch { }
+        }
+
+        return totalUpdated;
     }
 }
 

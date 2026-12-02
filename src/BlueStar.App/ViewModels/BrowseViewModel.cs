@@ -37,6 +37,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     private readonly IHardwareProfileService? _hardwareProfileService;
     private readonly IEmulatorRatingService? _emulatorRatingService;
     private readonly IReFixUpdateService? _refixUpdateService;
+    private readonly ICatalogSnapshotService? _snapshotService;
     private readonly ILogger<BrowseViewModel> _logger;
     private IReadOnlyList<string>? _recentEmulatorVersions;
     private readonly SemaphoreSlim _recentVersionsLock = new(1, 1);
@@ -69,6 +70,18 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     }
 
     private readonly object _activeFiltersLock = new();
+
+    [ObservableProperty]
+    private bool _isExploreBlocked;
+
+    [ObservableProperty]
+    private bool _isCatalogSyncing;
+
+    [ObservableProperty]
+    private double _catalogSyncProgressPercent;
+
+    [ObservableProperty]
+    private string _catalogSyncStatusText = string.Empty;
 
     [ObservableProperty]
     private string _searchQuery = string.Empty;
@@ -331,12 +344,14 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         IAdminCatalogService? adminCatalog = null,
         IHardwareProfileService? hardwareProfileService = null,
         IEmulatorRatingService? emulatorRatingService = null,
-        IReFixUpdateService? refixUpdateService = null)
+        IReFixUpdateService? refixUpdateService = null,
+        ICatalogSnapshotService? snapshotService = null)
     {
         _adminCatalog = adminCatalog;
         _hardwareProfileService = hardwareProfileService;
         _emulatorRatingService = emulatorRatingService;
         _refixUpdateService = refixUpdateService;
+        _snapshotService = snapshotService;
         _loadingStatusText = Localize("ExploreLoadingCatalog", "Loading catalog...");
         if (adminCatalog != null) _ = LoadAdminCatalogAsync();
         _apiClient = apiClient;
@@ -404,7 +419,66 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         System.Windows.Data.BindingOperations.EnableCollectionSynchronization(_results, _resultsLock);
         System.Windows.Data.BindingOperations.EnableCollectionSynchronization(_activeFilters, _activeFiltersLock);
 
+        if (_snapshotService != null)
+        {
+            _snapshotService.SyncProgressChanged += OnCatalogSyncProgressChanged;
+            _snapshotService.SnapshotUpdated += OnCatalogSnapshotUpdated;
+            if (_snapshotService.IsSyncing && _snapshotService.LatestProgress is { } latest)
+            {
+                _isCatalogSyncing = true;
+                _catalogSyncProgressPercent = latest.Percentage;
+                _catalogSyncStatusText = latest.StatusMessage;
+            }
+        }
+
         _initTask = InitializeAsync(autoSearch);
+    }
+
+    private void OnCatalogSyncProgressChanged(object? sender, CatalogSyncProgress e)
+    {
+        Dispatch(() =>
+        {
+            if (_isDisposed) return;
+            IsCatalogSyncing = e.IsActive;
+            CatalogSyncProgressPercent = e.Percentage;
+            CatalogSyncStatusText = e.StatusMessage;
+        });
+    }
+
+    private void OnCatalogSnapshotUpdated(object? sender, int totalApps)
+    {
+        Dispatch(() =>
+        {
+            if (_isDisposed) return;
+            IsCatalogSyncing = false;
+            if (totalApps > 0)
+            {
+                IsExploreBlocked = false;
+                CatalogSyncProgressPercent = 100;
+                _ = InitializeAsync(autoSearch: true);
+            }
+        });
+    }
+
+    [RelayCommand]
+    private async Task RetryCatalogSyncAsync()
+    {
+        if (_snapshotService == null || _isDisposed) return;
+        var manifestUrl = _settingsService?.CatalogManifestUrl;
+        if (string.IsNullOrWhiteSpace(manifestUrl)) return;
+
+        IsCatalogSyncing = true;
+        CatalogSyncProgressPercent = 2;
+        CatalogSyncStatusText = Localize("ExploreCatalogSyncTitle", "Downloading local game catalog...");
+
+        await _snapshotService.CheckAndUpdateSnapshotAsync(manifestUrl, progress: null, forceCheck: true, ct: _cts.Token)
+            .ConfigureAwait(true);
+
+        if (_localRepo != null && await _localRepo.GetCountAsync(_cts.Token).ConfigureAwait(true) > 0)
+        {
+            IsExploreBlocked = false;
+            await InitializeAsync(autoSearch: true).ConfigureAwait(true);
+        }
     }
 
     private static void Dispatch(Action action)
@@ -441,6 +515,32 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
 
             await LoadUsageAsync().ConfigureAwait(false);
             await BuildFilterGroupsAsync().ConfigureAwait(false);
+
+            if (_localRepo != null && _snapshotService != null)
+            {
+                var indexedCount = await _localRepo.GetCountAsync(_cts.Token).ConfigureAwait(false);
+                if (indexedCount == 0)
+                {
+                    Dispatch(() =>
+                    {
+                        IsExploreBlocked = true;
+                        IsCatalogSyncing = _snapshotService.IsSyncing;
+                        if (_snapshotService.LatestProgress is { } p)
+                        {
+                            CatalogSyncProgressPercent = p.Percentage;
+                            CatalogSyncStatusText = p.StatusMessage;
+                        }
+                        else
+                        {
+                            CatalogSyncStatusText = Localize("ExploreCatalogSyncDesc", "Preparing your offline catalog for instant filtering...");
+                        }
+                        IsFirstLoad = false;
+                    });
+                    return;
+                }
+            }
+
+            Dispatch(() => IsExploreBlocked = false);
 
             if (!autoSearch)
             {
@@ -1124,6 +1224,11 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
 
                     var queryStart = _rungStart;
 
+                    var hwGroup = FilterGroups.FirstOrDefault(g => g.Key == "requirements");
+                    bool reqMin = hwGroup?.ActiveOptions.Any(o => o.Option.Value == "minimum") == true;
+                    bool reqRec = hwGroup?.ActiveOptions.Any(o => o.Option.Value == "recommended") == true;
+                    var localHw = (reqMin || reqRec) ? _hardwareProfileService?.GetLocalProfile() : null;
+
                     var req = new SearchRequest
                     {
                         RawQuery = rung.Term,
@@ -1148,6 +1253,13 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                         NoEula = noEula,
                         DiscountedOnly = discounted,
                         MaxPriceCents = maxPriceCents,
+                        MaxSizeMb = SelectedMaxSizeMb > 0 ? SelectedMaxSizeMb : null,
+                        MeetsMinimum = reqMin,
+                        MeetsRecommended = reqRec,
+                        LocalRamMb = localHw != null ? localHw.RamGb * 1024 : 0,
+                        LocalVramMb = localHw?.PrimaryGpu?.VramMb ?? 0,
+                        LocalCpuScore = localHw?.CpuScore ?? 0,
+                        LocalGpuScore = localHw?.PrimaryGpu?.MatchedScore ?? 0,
                         HideAdult = !(_settingsService?.ShowNsfwContent ?? false),
                         RestrictToAppIds = downloadsRank,
                         Facets = BuildFacets(rung.Tags)
@@ -2118,23 +2230,29 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             }
         }
 
-        // Strict hardware / disk size / 5-version community-tested gates reject unmatching or pending items
-        // instead of flooding results with unverified entries.
+        // Strict hardware / disk size / 5-version community-tested gates:
+        // When results come from SQLite (`item.IsEnriched` via catalog columns), SQLite already verified hardware & storage_mb.
         if (f.MeetsRecommended)
         {
-            if (!item.IsRequirementsEnriched || item.Requirements != RequirementsVerdict.MeetsRecommended)
+            if (item.IsRequirementsEnriched && item.Requirements != RequirementsVerdict.MeetsRecommended)
+                return false;
+            if (!item.IsRequirementsEnriched && !item.IsEnriched)
                 return false;
         }
         else if (f.MeetsMinimum)
         {
-            if (!item.IsRequirementsEnriched || item.Requirements is not (RequirementsVerdict.MeetsMinimum or RequirementsVerdict.MeetsRecommended))
+            if (item.IsRequirementsEnriched && item.Requirements is not (RequirementsVerdict.MeetsMinimum or RequirementsVerdict.MeetsRecommended))
+                return false;
+            if (!item.IsRequirementsEnriched && !item.IsEnriched)
                 return false;
         }
 
         if (f.MaxSizeMb > 0)
         {
             long limitBytes = (long)f.MaxSizeMb * 1024L * 1024L;
-            if (!item.IsRequirementsEnriched || !item.EstimatedSizeBytes.HasValue || item.EstimatedSizeBytes.Value <= 0 || item.EstimatedSizeBytes.Value > limitBytes)
+            if (item.EstimatedSizeBytes is > 0 && item.EstimatedSizeBytes.Value > limitBytes)
+                return false;
+            if (!item.EstimatedSizeBytes.HasValue || item.EstimatedSizeBytes.Value <= 0)
                 return false;
         }
 
@@ -2418,8 +2536,9 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     /// </summary>
     private (bool NeedsHwOrSize, bool NeedsCommunity) GetActiveEnrichmentNeeds()
     {
-        bool needsHwOrSize = SelectedMaxSizeMb > 0
-            || (FilterGroups.FirstOrDefault(g => g.Key == "requirements")?.ActiveOptions.Any() == true);
+        // SQLite handles MaxSizeMb and Hardware requirements directly in <30ms when SearchPipeline is active.
+        bool needsHwOrSize = _searchPipeline == null &&
+            (SelectedMaxSizeMb > 0 || (FilterGroups.FirstOrDefault(g => g.Key == "requirements")?.ActiveOptions.Any() == true));
         bool needsCommunity = FilterGroups.FirstOrDefault(g => g.Key == "content")
             ?.ActiveOptions.Any(o => o.Option.Value is "community_tested" or "community_broken" or "community_recommended") == true;
         return (needsHwOrSize, needsCommunity);
@@ -2732,12 +2851,8 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             ActiveQuickPreset = mb switch { 10240 => "small_10", 51200 => "small_50", _ => null };
             _autoPageCount = 0;
             RefreshActiveFilters();
-            if (mb > 0) QueueEnrichment(_fetched, priority: 1);
-            RebuildVisible();
-            if (mb > 0 && Results.Count < 12 && HasMoreResults && !IsLoadingMore && !IsSearching)
-            {
-                _ = LoadMoreAsync();
-            }
+            CurrentPage = 1;
+            _ = RunSearchAsync();
         }
     }
 
@@ -3920,6 +4035,11 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         if (_isDisposed) return;
         _isDisposed = true;
         PageLayoutState.Current.PropertyChanged -= OnExploreVariantChanged;
+        if (_snapshotService != null)
+        {
+            _snapshotService.SyncProgressChanged -= OnCatalogSyncProgressChanged;
+            _snapshotService.SnapshotUpdated -= OnCatalogSnapshotUpdated;
+        }
 
         if (_tagCountsDirty)
         {

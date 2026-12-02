@@ -135,6 +135,25 @@ public static class Program
 
             enrichSw.Stop();
             Console.WriteLine($"✓ Enriquecimiento completado: {totalEnriched:N0} juegos procesados en {enrichSw.Elapsed.TotalSeconds:F1}s.");
+
+            Console.WriteLine("[3b/6] Enriqueciendo tamaños de disco, DLCs, EULA y Steam Deck vía Steam3 PICS (sin rate limits)...");
+            var picsSw = Stopwatch.StartNew();
+            var lastPicsPct = -1;
+            var picsCount = await SteamCatalogSnapshotService.EnrichSpecsViaPicsAsync(
+                repo,
+                toEnrich,
+                batchSize: 100,
+                progressCallback: (done, total) =>
+                {
+                    var pct = (int)((double)done / total * 100);
+                    if (pct != lastPicsPct && pct % 10 == 0)
+                    {
+                        lastPicsPct = pct;
+                        Console.WriteLine($"  -> PICS: {done:N0} / {total:N0} apps ({pct}%) [{picsSw.Elapsed.TotalSeconds:F0}s]");
+                    }
+                }).ConfigureAwait(false);
+            picsSw.Stop();
+            Console.WriteLine($"✓ PICS completado: {picsCount:N0} apps con tamaño/specs en {picsSw.Elapsed.TotalSeconds:F1}s.");
         }
         else
         {
@@ -162,6 +181,10 @@ public static class Program
             await conn.OpenAsync().ConfigureAwait(false);
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
+                PRAGMA journal_mode = DELETE;
+                UPDATE apps SET header_image_url = NULL
+                WHERE header_image_url LIKE 'https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/%/header.jpg'
+                   OR header_image_url LIKE 'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/%/header.jpg';
                 INSERT INTO apps_fts(apps_fts) VALUES('rebuild');
                 PRAGMA optimize;
                 VACUUM;

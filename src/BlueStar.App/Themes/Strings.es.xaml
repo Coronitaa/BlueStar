@@ -2066,4 +2066,7 @@
     <sys:String x:Key="String_ReFixHiddenAchievementDesc">Logro oculto</sys:String>
     <sys:String x:Key="String_ReFixNoAchievementsYet">Todavía no hay logros registrados para este perfil y juego.</sys:String>
     <sys:String x:Key="String_ReFixStatsCountFormat">{0} estadísticas registradas</sys:String>
+    <sys:String x:Key="String_ExploreCatalogSyncTitle">Descargando catálogo semanal de Steam</sys:String>
+    <sys:String x:Key="String_ExploreCatalogSyncDesc">Explorar se desbloqueará automáticamente cuando termine de indexarse el catálogo local.</sys:String>
+    <sys:String x:Key="String_ExploreCatalogSyncRetry">Reintentar descarga</sys:String>
 </ResourceDictionary>

@@ -443,20 +443,66 @@ public partial class App : Application
             }
         });
 
-        // Background check for updated catalog snapshot
+        // Background weekly catalog snapshot check + fast local PICS size hydration (visible in Tasks bar)
         _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(3000).ConfigureAwait(false);
+                await Task.Delay(1500).ConfigureAwait(false);
                 var snapshotService = Services.GetService<ICatalogSnapshotService>();
-                if (snapshotService != null)
+                var repo = Services.GetService<ILocalCatalogRepository>();
+                var bgTasks = Services.GetService<IBackgroundTaskService>();
+                var settings = Services.GetService<BlueStar.Infrastructure.Storage.AppSettingsService>();
+                var manifestUrl = settings?.CatalogManifestUrl;
+
+                if (snapshotService != null && !string.IsNullOrWhiteSpace(manifestUrl))
                 {
-                    var settings = Services.GetService<BlueStar.Infrastructure.Storage.AppSettingsService>();
-                    var manifestUrl = settings?.CatalogManifestUrl;
-                    if (!string.IsNullOrWhiteSpace(manifestUrl))
+                    bool isDue = await snapshotService.IsWeeklySyncDueAsync().ConfigureAwait(false);
+                    if (isDue)
                     {
-                        await snapshotService.CheckAndUpdateSnapshotAsync(manifestUrl).ConfigureAwait(false);
+                        if (bgTasks != null)
+                        {
+                            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                            bgTasks.QueueTask(
+                                "Catalog Sync",
+                                "Steam Catalog",
+                                async (taskProgress, ct) =>
+                                {
+                                    try
+                                    {
+                                        var progressAdapter = new Progress<BlueStar.Core.Models.CatalogSyncProgress>(p =>
+                                            taskProgress.Report(new BlueStar.Core.Models.BackgroundTaskProgress(p.Percentage, p.StatusMessage, p.Phase)));
+                                        await snapshotService.CheckAndUpdateSnapshotAsync(manifestUrl, progressAdapter, forceCheck: false, ct).ConfigureAwait(false);
+                                        tcs.TrySetResult();
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        tcs.TrySetException(ex);
+                                        throw;
+                                    }
+                                });
+                            await tcs.Task.ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            await snapshotService.CheckAndUpdateSnapshotAsync(manifestUrl).ConfigureAwait(false);
+                        }
+                    }
+                }
+
+                // If local catalog exists from before Sunday's PICS-enriched build, hydrate top 2,500 games' disk sizes via PICS in ~4s (zero rate limits)
+                if (repo != null && snapshotService != null)
+                {
+                    var totalApps = await repo.GetCountAsync().ConfigureAwait(false);
+                    var populatedSpecs = await repo.GetSpecsPopulatedCountAsync().ConfigureAwait(false);
+                    if (totalApps > 0 && populatedSpecs < 500)
+                    {
+                        var unpopulated = await repo.GetUnpopulatedSpecAppIdsAsync(2500).ConfigureAwait(false);
+                        if (unpopulated.Count > 0)
+                        {
+                            await SteamCatalogSnapshotService.EnrichSpecsViaPicsAsync(repo, unpopulated, batchSize: 100).ConfigureAwait(false);
+                            await snapshotService.NotifyCatalogEnrichedAsync().ConfigureAwait(false);
+                        }
                     }
                 }
             }

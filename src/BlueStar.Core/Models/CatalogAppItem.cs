@@ -62,6 +62,16 @@ public sealed record CatalogAppItem
     public bool HasEula { get; init; }
     public string? EulaName { get; init; }
     public int? DlcCount { get; init; }
+    public int? StorageMb { get; init; }
+    public int? MinRamMb { get; init; }
+    public int? RecRamMb { get; init; }
+    public int? MinVramMb { get; init; }
+    public int? RecVramMb { get; init; }
+    public int? MinCpuScore { get; init; }
+    public int? RecCpuScore { get; init; }
+    public int? MinGpuScore { get; init; }
+    public int? RecGpuScore { get; init; }
+    public int SteamDeckCompat { get; init; }
     public bool IsEnriched { get; init; }
     public IReadOnlyList<int> TagIds { get; init; } = [];
 
@@ -142,6 +152,51 @@ public sealed record AppMetadataEnrichment(
     string? AntiCheatName = null,
     string? AccountName = null,
     string? EulaName = null,
-    bool IsEnriched = false
+    bool IsEnriched = false,
+    int? StorageMb = null,
+    int? MinRamMb = null,
+    int? RecRamMb = null,
+    int? MinVramMb = null,
+    int? RecVramMb = null,
+    int? MinCpuScore = null,
+    int? RecCpuScore = null,
+    int? MinGpuScore = null,
+    int? RecGpuScore = null,
+    int? SteamDeckCompat = null
+);
+
+/// <summary>
+/// Compact hardware and storage enrichment batch entry produced by PICS or HTML requirement parsers.
+/// </summary>
+public sealed record AppSpecsEnrichment(
+    uint AppId,
+    int? StorageMb = null,
+    int? DlcCount = null,
+    string? EulaName = null,
+    string? DrmName = null,
+    string? LauncherName = null,
+    string? AntiCheatName = null,
+    string? AccountName = null,
+    int? MinRamMb = null,
+    int? RecRamMb = null,
+    int? MinVramMb = null,
+    int? RecVramMb = null,
+    int? MinCpuScore = null,
+    int? RecCpuScore = null,
+    int? MinGpuScore = null,
+    int? RecGpuScore = null,
+    int? SteamDeckCompat = null
+);
+
+/// <summary>
+/// Live progress payload for weekly catalog snapshot downloads and local indexing.
+/// </summary>
+public sealed record CatalogSyncProgress(
+    double Percentage,
+    string StatusMessage,
+    string Phase,
+    long DownloadedBytes = 0,
+    long TotalBytes = 0,
+    bool IsActive = true
 );
 

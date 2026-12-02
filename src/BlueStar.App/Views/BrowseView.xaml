@@ -1209,7 +1209,7 @@
             </Grid.ColumnDefinitions>
 
             <!-- ── Results column ── -->
-            <Grid Grid.Column="0">
+            <Grid Grid.Column="0" IsEnabled="{Binding IsExploreBlocked, Converter={StaticResource InverseBoolConverter}}">
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
                     <RowDefinition Height="*"/>
@@ -1519,11 +1519,45 @@
             </Grid>
 
             <!-- ── Filter panel ── -->
-            <ScrollViewer Grid.Column="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+            <ScrollViewer Grid.Column="2" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                          IsEnabled="{Binding IsExploreBlocked, Converter={StaticResource InverseBoolConverter}}">
                 <ItemsControl ItemsSource="{Binding FilterGroups}"
                               ItemTemplate="{StaticResource FilterGroupTemplate}"
                               Margin="0,0,4,16"/>
             </ScrollViewer>
+
+            <!-- ── CATALOG SYNC GATE (shown when no local catalog is loaded yet) ── -->
+            <Border Grid.Column="0" Grid.ColumnSpan="3"
+                    Background="{StaticResource BaseBackgroundBrush}"
+                    Visibility="{Binding IsExploreBlocked, Converter={StaticResource BoolToVisibilityConverter}}">
+                <Border Background="{StaticResource SurfaceCardBrush}"
+                        BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
+                        CornerRadius="{StaticResource RadiusLg}" Padding="40,34"
+                        MaxWidth="460" VerticalAlignment="Center" HorizontalAlignment="Center">
+                    <StackPanel>
+                        <Path Data="{StaticResource IconDownload}" Fill="{StaticResource AccentBrush}"
+                              Width="36" Height="36" Stretch="Uniform" HorizontalAlignment="Center" Margin="0,0,0,14"/>
+                        <TextBlock Text="{DynamicResource String_ExploreCatalogSyncTitle}" Style="{StaticResource H2}"
+                                   HorizontalAlignment="Center" TextAlignment="Center"/>
+                        <TextBlock Text="{DynamicResource String_ExploreCatalogSyncDesc}" Style="{StaticResource Caption}"
+                                   Foreground="{StaticResource MutedTextBrush}" HorizontalAlignment="Center"
+                                   TextAlignment="Center" TextWrapping="Wrap" Margin="0,6,0,18"/>
+                        <ProgressBar Value="{Binding CatalogSyncProgressPercent, Mode=OneWay}" Maximum="100"
+                                     Height="8" Style="{StaticResource DownloadProgressBar}" Margin="0,0,0,10"/>
+                        <Grid Margin="0,0,0,16">
+                            <TextBlock Text="{Binding CatalogSyncStatusText}" Style="{StaticResource Caption}"
+                                       Foreground="{StaticResource SecondaryTextBrush}" TextTrimming="CharacterEllipsis"/>
+                            <TextBlock Text="{Binding CatalogSyncProgressPercent, StringFormat={}{0:F0}%}"
+                                       Style="{StaticResource CaptionBold}" Foreground="{StaticResource AccentBrush}"
+                                       HorizontalAlignment="Right"/>
+                        </Grid>
+                        <Button Content="{DynamicResource String_ExploreCatalogSyncRetry}"
+                                Style="{StaticResource SecondaryButton}" HorizontalAlignment="Center"
+                                Visibility="{Binding IsCatalogSyncing, Converter={StaticResource InverseBoolToVisibilityConverter}}"
+                                Command="{Binding RetryCatalogSyncCommand}"/>
+                    </StackPanel>
+                </Border>
+            </Border>
         </Grid>
 
         <!-- ═══ STORE PAGE MODAL ═══ -->
