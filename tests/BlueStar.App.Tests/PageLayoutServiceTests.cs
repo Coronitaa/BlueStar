@@ -45,7 +45,7 @@ public sealed class PageLayoutServiceTests : IDisposable
     public void Effective_Auto_FollowsTheShellLayout()
     {
         var s = Service();
-        _appearance.ShowLayout("bigpicture");
+        _appearance.ShowLayout("theater");
         s.Effective("home").Should().Be("featured");
         s.Effective("explore").Should().Be("grid");
         s.Effective("library").Should().Be("compact");
@@ -61,7 +61,7 @@ public sealed class PageLayoutServiceTests : IDisposable
     [Fact]
     public void SectionItem_EffectiveNameKey_ResolvesAutoToTheVariantName()
     {
-        _appearance.ShowLayout("bigpicture");
+        _appearance.ShowLayout("theater");
         var home = new PageLayoutsViewModel(Service()).Sections.Single(x => x.Id == "home");
         home.Selected.Should().Be("auto");
         home.EffectiveNameKey.Should().Be("String_PageVariantHomeFeatured");
@@ -72,7 +72,7 @@ public sealed class PageLayoutServiceTests : IDisposable
     public async Task Effective_SavedChoice_BeatsTheDistribution_AndIsLive()
     {
         var s = Service();
-        _appearance.ShowLayout("bigpicture");
+        _appearance.ShowLayout("theater");
         await s.SetAsync("home", "compact");
         s.Effective("home").Should().Be("compact");
         PageLayoutState.Current.Home.Should().Be("compact");
@@ -88,7 +88,7 @@ public sealed class PageLayoutServiceTests : IDisposable
         await s.SetAsync("instance", "immersive");
         Member(false);
         var free = new PageLayoutService(_settings, _appearance);
-        _appearance.ShowLayout("bigpicture");
+        _appearance.ShowLayout("theater");
         free.Effective("instance").Should().Be("side");
         free.Effective("home").Should().Be("panel");
         PageLayoutState.Current.Library.Should().BeNull();
@@ -125,16 +125,16 @@ public sealed class PageLayoutServiceTests : IDisposable
     public async Task Choices_AreKeptPerDistribution()
     {
         var s = Service();
-        await s.SetAsync("bigpicture", "home", "compact");
-        s.Selected("bigpicture", "home").Should().Be("compact");
+        await s.SetAsync("theater", "home", "compact");
+        s.Selected("theater", "home").Should().Be("compact");
         s.Selected("classic", "home").Should().Be("auto");
-        s.Effective("bigpicture", "home").Should().Be("compact");
+        s.Effective("theater", "home").Should().Be("compact");
         s.Effective("compact", "home").Should().Be("compact", "that distribution's own default");
-        _appearance.ShowLayout("bigpicture");
+        _appearance.ShowLayout("theater");
         PageLayoutState.Current.Home.Should().Be("compact");
         _appearance.ShowLayout("classic");
         PageLayoutState.Current.Home.Should().Be("panel");
-        _settings.PageLayouts.Should().ContainKey("bigpicture/home");
+        _settings.PageLayouts.Should().ContainKey("theater/home");
     }
 
     [Fact]
@@ -142,9 +142,9 @@ public sealed class PageLayoutServiceTests : IDisposable
     {
         await _settings.SetPageLayoutAsync("library", "list");
         await _settings.SetPageLayoutAsync("classic/home", "compact");
-        await _settings.MigratePageLayoutsAsync("bigpicture");
+        await _settings.MigratePageLayoutsAsync("theater");
         _settings.PageLayouts.Should().NotContainKey("library");
-        _settings.PageLayouts["bigpicture/library"].Should().Be("list");
+        _settings.PageLayouts["theater/library"].Should().Be("list");
         _settings.PageLayouts["classic/home"].Should().Be("compact");
     }
 

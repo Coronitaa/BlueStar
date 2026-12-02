@@ -31,9 +31,9 @@ public static class PageLayoutCatalog
     /// <summary>What a section looks like for a shell layout when the user left it on automatic.</summary>
     public static string DefaultFor(string section, string shellLayout) => (shellLayout, section) switch
     {
-        ("bigpicture", Home) => "featured",
-        ("bigpicture", Library) => "compact",
-        ("bigpicture", Instance) => "immersive",
+        ("theater", Home) => "featured",
+        ("theater", Library) => "compact",
+        ("theater", Instance) => "immersive",
         ("compact", Home) => "compact",
         ("compact", Explore) => "compact",
         ("compact", Library) => "compact",

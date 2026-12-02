@@ -252,8 +252,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
     /// <summary>Where the navigation sits: "classic", "right", "wide" or "top". Changes live from the BLU card.</summary>
     public string ShellLayout => _appearance?.LayoutId ?? BlueStar.App.Services.AppearanceService.Free.Layout.Id;
 
-    /// <summary>Nav is a bar along the top or bottom (top, bottom, bigpicture): items flow horizontally.</summary>
-    public bool IsShellHorizontal => ShellLayout is "top" or "bottom" or "bigpicture";
+    /// <summary>Nav is a bar along the top or bottom (top, bottom, theater): items flow horizontally.</summary>
+    public bool IsShellHorizontal => ShellLayout is "top" or "bottom" or "theater";
 
     /// <summary>Nav is a column on the left (classic, wide, floating, compact); the title-bar brand sits above it.</summary>
     public bool HasLeftNav => !(IsShellHorizontal || ShellLayout == "right");
@@ -1620,6 +1620,22 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public void OpenCommandPalette() => CommandPalette.Open();
 
     [RelayCommand]
+    public void OpenBigPicture()
+    {
+        try
+        {
+            var vm = App.Services.GetRequiredService<BigPictureViewModel>();
+            var win = new BigPictureWindow(vm);
+            if (Application.Current?.MainWindow != null) win.Owner = Application.Current.MainWindow;
+            win.Show();
+        }
+        catch (Exception ex)
+        {
+            App.Services.GetService<ILogger<MainViewModel>>()?.LogError(ex, "Could not launch Big Picture window");
+        }
+    }
+
+    [RelayCommand]
     public void InstallUpdateNow()
     {
         if (AvailableAppUpdate != null)
@@ -1652,6 +1668,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             new("nav_library", L("String_NavLibrary", "Library"), L("String_TitleLibrary", "Installed instances"), "Navigate", "IconGamepad", () => Navigate("Library")),
             new("nav_downloads", L("String_TitleDownloads", "Downloads"), L("String_DownloadsSubtitle", "Queue & speed monitor"), "Navigate", "IconDownload", () => Navigate("Downloads")),
             new("nav_settings", L("String_NavSettings", "Settings"), L("String_TitleSettings", "Preferences & BLU"), "Navigate", "IconSettings", () => Navigate("Settings")),
+            new("act_bigpicture", L("String_OpenBigPictureTooltip", "Big Picture Mode"), "Fullscreen controller mode", "Action", "IconMonitor", OpenBigPicture),
             new("act_pause", L("String_PauseAllDownloadsBtn", "Pause all downloads"), L("String_TitleDownloads", "Downloads"), "Action", "IconPause", () =>
             {
                 foreach (var j in _downloadQueueManager.Queue.Where(q => q.CanPause).ToList())

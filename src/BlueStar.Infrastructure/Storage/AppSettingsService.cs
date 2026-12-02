@@ -404,6 +404,26 @@ public sealed class AppSettingsService
                 _logger.LogInformation("Removed the built-in DepotBox API key from the user's settings file");
             }
 
+            if (string.Equals(_current.LayoutId, "bigpicture", StringComparison.OrdinalIgnoreCase))
+            {
+                _current = _current with { LayoutId = "theater" };
+                dirty = true;
+            }
+
+            if (_current.PageLayouts is { Count: > 0 } pl && pl.Keys.Any(k => k.StartsWith("bigpicture/", StringComparison.OrdinalIgnoreCase)))
+            {
+                var migrated = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (k, v) in pl)
+                {
+                    var key = k.StartsWith("bigpicture/", StringComparison.OrdinalIgnoreCase)
+                        ? "theater/" + k["bigpicture/".Length..]
+                        : k;
+                    migrated[key] = v;
+                }
+                _current = _current with { PageLayouts = migrated };
+                dirty = true;
+            }
+
             if (dirty)
             {
                 File.WriteAllText(_settingsPath, JsonSerializer.Serialize(_current, JsonOptions));

@@ -18,6 +18,7 @@
 
     <Window.InputBindings>
         <KeyBinding Key="K" Modifiers="Control" Command="{Binding OpenCommandPaletteCommand}"/>
+        <KeyBinding Key="B" Modifiers="Control+Shift" Command="{Binding OpenBigPictureCommand}"/>
         <KeyBinding Key="Left" Modifiers="Alt" Command="{Binding GoBackCommand}"/>
         <KeyBinding Key="Right" Modifiers="Alt" Command="{Binding GoForwardCommand}"/>
     </Window.InputBindings>
@@ -48,7 +49,7 @@
                     <Setter Property="Width" Value="NaN"/>
                     <Setter Property="Height" Value="48"/>
                 </DataTrigger>
-                <DataTrigger Binding="{Binding ShellLayout}" Value="bigpicture">
+                <DataTrigger Binding="{Binding ShellLayout}" Value="theater">
                     <Setter Property="Grid.Row" Value="0"/>
                     <Setter Property="Grid.ColumnSpan" Value="5"/>
                     <Setter Property="Width" Value="NaN"/>
@@ -195,7 +196,7 @@
                     <Setter Property="HorizontalAlignment" Value="Center"/>
                     <Setter Property="Margin" Value="0"/>
                 </DataTrigger>
-                <DataTrigger Binding="{Binding ShellLayout}" Value="bigpicture">
+                <DataTrigger Binding="{Binding ShellLayout}" Value="theater">
                     <Setter Property="HorizontalAlignment" Value="Center"/>
                     <Setter Property="Margin" Value="0"/>
                 </DataTrigger>
@@ -291,7 +292,7 @@
                 <DataTrigger Binding="{Binding ShellLayout}" Value="floating">
                     <Setter Property="Margin" Value="10"/>
                 </DataTrigger>
-                <DataTrigger Binding="{Binding ShellLayout}" Value="bigpicture">
+                <DataTrigger Binding="{Binding ShellLayout}" Value="theater">
                     <Setter Property="Margin" Value="24,16"/>
                     <Setter Property="LayoutTransform">
                         <Setter.Value>
@@ -419,10 +420,18 @@
                     </Button>
                 </Grid>
 
-                <!-- Steam Status Pill & Window Control Buttons -->
+                <!-- Free Big Picture Button, Steam Status Pill & Window Control Buttons -->
                 <StackPanel Grid.Column="2" Orientation="Horizontal"
                             WindowChrome.IsHitTestVisibleInChrome="True"
                             VerticalAlignment="Center">
+
+                    <!-- Free Big Picture Mode Button (no BLU required) -->
+                    <Button Command="{Binding OpenBigPictureCommand}"
+                            Style="{StaticResource GhostButton}"
+                            ToolTip="{DynamicResource String_OpenBigPictureTooltip}"
+                            Padding="8,5" Height="26" Margin="0,0,8,0" VerticalAlignment="Center">
+                        <Path Data="{StaticResource IconMonitor}" Fill="{StaticResource SecondaryTextBrush}" Width="14" Height="14" Stretch="Uniform"/>
+                    </Button>
 
                     <!-- Steam Status Button (Toggle: hidden launch / bring to front) -->
                     <Button Command="{Binding ToggleSteamCommand}"

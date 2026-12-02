@@ -189,6 +189,7 @@ public partial class App : Application
         services.AddSingleton<ViewModels.BrowseViewModel>();
         services.AddTransient<ViewModels.DownloadsViewModel>();
         services.AddTransient<ViewModels.SettingsViewModel>();
+        services.AddTransient<ViewModels.BigPictureViewModel>();
         services.AddTransient<ViewModels.AboutViewModel>();
         services.AddTransient<ViewModels.DebugConsoleViewModel>();
         Services = services.BuildServiceProvider();

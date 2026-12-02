@@ -1683,7 +1683,7 @@
     <sys:String x:Key="String_BluStyleTactical">Tactical</sys:String>
     <sys:String x:Key="String_BluStyleStorm">Storm</sys:String>
     <sys:String x:Key="String_BluLayoutBottom">Bottom dock</sys:String>
-    <sys:String x:Key="String_BluLayoutBigpicture">Big picture</sys:String>
+    <sys:String x:Key="String_BluLayoutTheater">Theater</sys:String>
     <sys:String x:Key="String_BluLayoutFloating">Floating</sys:String>
     <sys:String x:Key="String_BluLayoutCompact">Compact</sys:String>
     <sys:String x:Key="String_BluPresetSunset">Sunset</sys:String>
@@ -1985,4 +1985,11 @@
     <sys:String x:Key="String_UpdateBannerAfterDownloads">After downloads</sys:String>
     <sys:String x:Key="String_UpdateBannerLater">Later</sys:String>
     <sys:String x:Key="String_ExploreShortcutsHint">Enter open · D download</sys:String>
+    <sys:String x:Key="String_OpenBigPictureTooltip">Big Picture Mode (Ctrl+Shift+B)</sys:String>
+    <sys:String x:Key="String_BigPictureExit">Exit Big Picture</sys:String>
+    <sys:String x:Key="String_BigPictureTabLibrary">Library</sys:String>
+    <sys:String x:Key="String_BigPictureTabDownloads">Downloads</sys:String>
+    <sys:String x:Key="String_BigPicturePlayBtn">Play</sys:String>
+    <sys:String x:Key="String_BigPictureSwitchProfileBtn">Switch ReFix profile (X)</sys:String>
+    <sys:String x:Key="String_BigPictureHints">D-Pad / Arrows navigate · A / Enter play · X switch ReFix profile · LB/RB tabs · B / Esc exit</sys:String>
 </ResourceDictionary>

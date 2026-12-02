@@ -50,6 +50,7 @@ public static class BlueStarServiceCollectionExtensions
         services.AddSingleton<IDlcInstaller, BlueStar.Infrastructure.Dlc.CreamInstallerService>();
         services.AddSingleton<DownloadStateManager>();
         services.AddSingleton<BlueStar.Infrastructure.Downloader.DownloadBandwidthLimiter>();
+        services.AddSingleton<IGamepadInputService, BlueStar.Infrastructure.Services.GamepadInputService>();
         services.AddSingleton<BlueStar.Infrastructure.Downloader.DepotDownloaderProvider>();
         services.AddHttpClient<BlueStar.Infrastructure.Downloader.DirectHttpDownloadProvider>(client =>
         {

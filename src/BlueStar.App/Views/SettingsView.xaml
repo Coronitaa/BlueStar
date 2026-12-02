@@ -57,7 +57,7 @@
                                                     <DataTrigger Binding="{Binding Id}" Value="wide"><Setter Property="Margin" Value="31,0,0,0"/></DataTrigger>
                                                     <DataTrigger Binding="{Binding Id}" Value="top"><Setter Property="Margin" Value="0,12,0,0"/></DataTrigger>
                                                     <DataTrigger Binding="{Binding Id}" Value="bottom"><Setter Property="Margin" Value="0"/></DataTrigger>
-                                                    <DataTrigger Binding="{Binding Id}" Value="bigpicture"><Setter Property="Margin" Value="0,16,0,0"/></DataTrigger>
+                                                    <DataTrigger Binding="{Binding Id}" Value="theater"><Setter Property="Margin" Value="0,16,0,0"/></DataTrigger>
                                                     <DataTrigger Binding="{Binding Id}" Value="floating"><Setter Property="Margin" Value="19,0,0,0"/></DataTrigger>
                                                     <DataTrigger Binding="{Binding Id}" Value="compact"><Setter Property="Margin" Value="11,0,0,0"/></DataTrigger>
                                                 </Style.Triggers>
@@ -89,7 +89,7 @@
                                                         <Setter Property="Height" Value="6"/>
                                                         <Setter Property="Margin" Value="0,0,0,3"/>
                                                     </DataTrigger>
-                                                    <DataTrigger Binding="{Binding Id}" Value="bigpicture">
+                                                    <DataTrigger Binding="{Binding Id}" Value="theater">
                                                         <Setter Property="HorizontalAlignment" Value="Center"/>
                                                         <Setter Property="VerticalAlignment" Value="Top"/>
                                                         <Setter Property="Width" Value="38"/>

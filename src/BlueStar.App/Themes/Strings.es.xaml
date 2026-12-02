@@ -1682,7 +1682,7 @@
     <sys:String x:Key="String_BluStyleTactical">Táctico</sys:String>
     <sys:String x:Key="String_BluStyleStorm">Tormenta</sys:String>
     <sys:String x:Key="String_BluLayoutBottom">Dock inferior</sys:String>
-    <sys:String x:Key="String_BluLayoutBigpicture">Modo TV</sys:String>
+    <sys:String x:Key="String_BluLayoutTheater">Cine</sys:String>
     <sys:String x:Key="String_BluLayoutFloating">Flotante</sys:String>
     <sys:String x:Key="String_BluLayoutCompact">Compacto</sys:String>
     <sys:String x:Key="String_BluPresetSunset">Atardecer</sys:String>
@@ -1984,4 +1984,11 @@
     <sys:String x:Key="String_UpdateBannerAfterDownloads">Al terminar descargas</sys:String>
     <sys:String x:Key="String_UpdateBannerLater">Más tarde</sys:String>
     <sys:String x:Key="String_ExploreShortcutsHint">Enter abrir · D descargar</sys:String>
+    <sys:String x:Key="String_OpenBigPictureTooltip">Modo Big Picture (Ctrl+Shift+B)</sys:String>
+    <sys:String x:Key="String_BigPictureExit">Salir de Big Picture</sys:String>
+    <sys:String x:Key="String_BigPictureTabLibrary">Biblioteca</sys:String>
+    <sys:String x:Key="String_BigPictureTabDownloads">Descargas</sys:String>
+    <sys:String x:Key="String_BigPicturePlayBtn">Jugar</sys:String>
+    <sys:String x:Key="String_BigPictureSwitchProfileBtn">Cambiar perfil ReFix (X)</sys:String>
+    <sys:String x:Key="String_BigPictureHints">Cruceta / Flechas navegar · A / Enter jugar · X cambiar perfil ReFix · LB/RB pestañas · B / Esc salir</sys:String>
 </ResourceDictionary>
