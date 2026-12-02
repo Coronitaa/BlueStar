@@ -172,6 +172,16 @@ public sealed class SteamStoreApiClient : IMetadataProvider
             if (!appElement.TryGetProperty("data", out var data))
                 return null;
 
+            string? minReqHtml = null;
+            string? recReqHtml = null;
+            if (data.TryGetProperty("pc_requirements", out var pcReqs) && pcReqs.ValueKind == JsonValueKind.Object)
+            {
+                if (pcReqs.TryGetProperty("minimum", out var minEl) && minEl.ValueKind == JsonValueKind.String)
+                    minReqHtml = minEl.GetString();
+                if (pcReqs.TryGetProperty("recommended", out var recEl) && recEl.ValueKind == JsonValueKind.String)
+                    recReqHtml = recEl.GetString();
+            }
+
             var meta = new GameMetadata
             {
                 AppId = appId,
@@ -189,6 +199,8 @@ public sealed class SteamStoreApiClient : IMetadataProvider
                 Website = data.TryGetProperty("website", out var site) ? site.GetString() : null,
                 MetacriticScore = GetMetacriticScore(data),
                 Platforms = GetPlatforms(data),
+                MinimumRequirementsHtml = minReqHtml,
+                RecommendedRequirementsHtml = recReqHtml,
                 LastUpdated = DateTimeOffset.UtcNow
             };
 
@@ -305,7 +317,9 @@ public sealed class SteamStoreApiClient : IMetadataProvider
         string? EulaNotice = null,
         string? PriceText = null,
         int? PriceCents = null,
-        int DiscountPercent = 0
+        int DiscountPercent = 0,
+        string? MinimumRequirementsHtml = null,
+        string? RecommendedRequirementsHtml = null
     );
 
     /// <inheritdoc />
@@ -347,6 +361,8 @@ public sealed class SteamStoreApiClient : IMetadataProvider
                     if (cached.PriceCents.HasValue) result.PriceCents = cached.PriceCents;
                     result.DiscountPercent = cached.DiscountPercent;
                     if (!string.IsNullOrWhiteSpace(cached.Version)) result.Version = cached.Version;
+                    result.MinimumRequirementsHtml = cached.MinimumRequirementsHtml;
+                    result.RecommendedRequirementsHtml = cached.RecommendedRequirementsHtml;
                     result.IsEnriched = true;
                     return;
                 }
@@ -778,6 +794,15 @@ public sealed class SteamStoreApiClient : IMetadataProvider
                     result.HasEula = !string.IsNullOrWhiteSpace(eulaName);
                     result.EulaName = eulaName;
                     result.EulaNotice = eulaNotice;
+
+                    if (data.TryGetProperty("pc_requirements", out var pcReqsEl) && pcReqsEl.ValueKind == JsonValueKind.Object)
+                    {
+                        if (pcReqsEl.TryGetProperty("minimum", out var minEl) && minEl.ValueKind == JsonValueKind.String)
+                            result.MinimumRequirementsHtml = minEl.GetString();
+                        if (pcReqsEl.TryGetProperty("recommended", out var recEl) && recEl.ValueKind == JsonValueKind.String)
+                            result.RecommendedRequirementsHtml = recEl.GetString();
+                    }
+
                     result.IsEnriched = true;
 
                     // Also persist into local repo if available
@@ -824,7 +849,9 @@ public sealed class SteamStoreApiClient : IMetadataProvider
                             result.EulaNotice,
                             result.PriceText,
                             result.PriceCents,
-                            result.DiscountPercent
+                            result.DiscountPercent,
+                            result.MinimumRequirementsHtml,
+                            result.RecommendedRequirementsHtml
                         );
                         try { await _cache.SetAsync(cacheKey, item, TimeSpan.FromDays(7), ct).ConfigureAwait(false); } catch { }
                     }

@@ -307,6 +307,13 @@ public static class SteamStoreFacets
         new(SteamFacetKind.Toggle, "hidef2p", "Hide free to play")
     ];
 
+    /// <summary>Client-side local hardware compatibility filters.</summary>
+    public static readonly IReadOnlyList<SteamFacetOption> LocalHardware =
+    [
+        new(SteamFacetKind.LocalRequirements, "minimum", "Meets minimum requirements"),
+        new(SteamFacetKind.LocalRequirements, "recommended", "Meets recommended requirements")
+    ];
+
     /// <summary>
     /// Resolved from <c>appdetails</c> after the page loads, not from Steam's search facets.
     /// </summary>

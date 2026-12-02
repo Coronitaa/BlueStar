@@ -41,6 +41,8 @@ public class SearchResult : INotifyPropertyChanged
     private long? _releaseDateUtc;
     private bool _isCreating;
     private string? _creationStatus;
+    private string? _minimumRequirementsHtml;
+    private string? _recommendedRequirementsHtml;
 
     /// <summary>
     /// Gets or sets the application identifier.
@@ -695,7 +697,27 @@ public class SearchResult : INotifyPropertyChanged
     public RequirementsVerdict Requirements
     {
         get => _requirements;
-        set => SetField(ref _requirements, value);
+        set
+        {
+            if (SetField(ref _requirements, value))
+            {
+                OnPropertyChanged(nameof(HasKnownRequirements));
+            }
+        }
+    }
+
+    public bool HasKnownRequirements => _requirements != RequirementsVerdict.Unknown;
+
+    public string? MinimumRequirementsHtml
+    {
+        get => _minimumRequirementsHtml;
+        set => SetField(ref _minimumRequirementsHtml, value);
+    }
+
+    public string? RecommendedRequirementsHtml
+    {
+        get => _recommendedRequirementsHtml;
+        set => SetField(ref _recommendedRequirementsHtml, value);
     }
 
     /// <summary>

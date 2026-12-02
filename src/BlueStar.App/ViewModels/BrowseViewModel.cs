@@ -34,6 +34,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     private readonly IBackgroundTaskService? _backgroundTaskService;
     private readonly IGameCatalogProvider? _catalogProvider;
     private readonly IBuildResolver? _buildResolver;
+    private readonly IHardwareProfileService? _hardwareProfileService;
     private readonly ILogger<BrowseViewModel> _logger;
     private readonly CancellationTokenSource _cts = new();
     private bool _isDisposed;
@@ -322,9 +323,11 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         ISearchPipeline? searchPipeline = null,
         ILocalCatalogRepository? localRepo = null,
         bool autoSearch = true,
-        IAdminCatalogService? adminCatalog = null)
+        IAdminCatalogService? adminCatalog = null,
+        IHardwareProfileService? hardwareProfileService = null)
     {
         _adminCatalog = adminCatalog;
+        _hardwareProfileService = hardwareProfileService;
         if (adminCatalog != null) _ = LoadAdminCatalogAsync();
         _apiClient = apiClient;
         _instanceManager = instanceManager;
@@ -586,11 +589,8 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
 
         groups.Add(Group("mode", "Game mode", "IconTarget", 12, true, SteamStoreFacets.PlayerSupport, exclude: false));
         groups.Add(Group("platform", "Platform", "IconMonitor", 9, true, SteamStoreFacets.Platform, exclude: false));
+        groups.Add(Group("requirements", "My PC", "IconCpu", 2, true, SteamStoreFacets.LocalHardware, exclude: false));
         groups.Add(Group("features", "Steam features", "IconSliders", 10, false, SteamStoreFacets.Features, exclude: false));
-
-        // No "My PC" group: judging a result against the machine needs detected hardware and a
-        // parsed pc_requirements, and nothing produces either yet. A group of bubbles that can
-        // never answer is worse than no group, so it is gone until the verdict exists.
 
         groups.Add(Group("language", "Language", "IconLanguage", 8, false, SteamStoreFacets.Languages, exclude: false));
 
@@ -1381,6 +1381,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                     };
 
                     await _metadataProvider.EnrichSearchResultAsync(resolved, token).ConfigureAwait(true);
+                    EvaluateLocalHardware(resolved);
                     resolved.IsEnriched = true;
                 }
             }
@@ -1798,6 +1799,8 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         public readonly bool WinOnly;
         public readonly bool MacOnly;
         public readonly bool LinuxOnly;
+        public readonly bool MeetsMinimum;
+        public readonly bool MeetsRecommended;
         public readonly FacetState NoDrm;
         public readonly FacetState NoLauncher;
         public readonly FacetState NoAntiCheat;
@@ -1815,7 +1818,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             AllowNsfw = allowNsfw;
             AllowDrm = allowDrm;
 
-            FilterGroupViewModel? content = null, rating = null, priceGroup = null, platGroup = null;
+            FilterGroupViewModel? content = null, rating = null, priceGroup = null, platGroup = null, reqGroup = null;
             for (int i = 0; i < filterGroups.Count; i++)
             {
                 var g = filterGroups[i];
@@ -1825,6 +1828,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                     case "rating": rating = g; break;
                     case "price": priceGroup = g; break;
                     case "platform": platGroup = g; break;
+                    case "requirements": reqGroup = g; break;
                 }
             }
 
@@ -1847,6 +1851,8 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             WinOnly = StateOf(platGroup, "win") == FacetState.Include;
             MacOnly = StateOf(platGroup, "mac") == FacetState.Include;
             LinuxOnly = StateOf(platGroup, "linux") == FacetState.Include;
+            MeetsMinimum = StateOf(reqGroup, "minimum") == FacetState.Include;
+            MeetsRecommended = StateOf(reqGroup, "recommended") == FacetState.Include;
 
             NoDrm = StateOf(content, "no_drm");
             NoLauncher = StateOf(content, "no_launcher");
@@ -2029,7 +2035,10 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
 
         // These answers only exist once appdetails has been read for this result. Until then the
         // result stays visible and carries its pending badge rather than being judged blind.
-        if (f.AnyContentFilter && !item.IsEnriched) return true;
+        if ((f.AnyContentFilter || f.MeetsMinimum || f.MeetsRecommended) && !item.IsEnriched) return true;
+
+        if (f.MeetsRecommended && item.Requirements != RequirementsVerdict.MeetsRecommended) return false;
+        if (f.MeetsMinimum && item.Requirements is not (RequirementsVerdict.MeetsMinimum or RequirementsVerdict.MeetsRecommended)) return false;
 
         if (f.NoDrm == FacetState.Include && item.HasDrm) return false;
         if (f.NoDrm == FacetState.Exclude && !item.HasDrm) return false;
@@ -2325,6 +2334,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             try
             {
                 await _metadataProvider!.EnrichSearchResultAsync(item, _cts.Token).ConfigureAwait(false);
+                EvaluateLocalHardware(item);
             }
             catch (OperationCanceledException)
             {
@@ -2366,6 +2376,25 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         }
 
         App.Current?.Dispatcher?.Invoke(() => IsEnriching = false);
+    }
+
+    private void EvaluateLocalHardware(SearchResult item)
+    {
+        if (_hardwareProfileService == null) return;
+        if (string.IsNullOrWhiteSpace(item.MinimumRequirementsHtml) && string.IsNullOrWhiteSpace(item.RecommendedRequirementsHtml))
+        {
+            return;
+        }
+
+        try
+        {
+            var eval = _hardwareProfileService.Evaluate(item.MinimumRequirementsHtml, item.RecommendedRequirementsHtml);
+            item.Requirements = eval.Verdict;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Hardware evaluation failed for AppId={AppId}", item.AppId);
+        }
     }
 
     /// <summary>

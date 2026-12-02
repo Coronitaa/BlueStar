@@ -1896,4 +1896,17 @@
     <sys:String x:Key="String_DebugOpenFolderErrorFormat">No se pudo abrir la carpeta: {0}</sys:String>
     <sys:String x:Key="String_CommunityTelemetryLabel">Compartir estadísticas anónimas de juegos (opcional)</sys:String>
     <sys:String x:Key="String_CommunityTelemetryDesc">Desactivado por defecto. Si lo activás, envía solo AppID, nombre del juego y duración de sesión (3+ min) para armar el ranking comunitario. No se envían cuentas ni datos personales.</sys:String>
+    <sys:String x:Key="String_HwBadgeRecommended">Recomendado</sys:String>
+    <sys:String x:Key="String_HwBadgeMinimum">Funciona</sys:String>
+    <sys:String x:Key="String_HwBadgeBelowMin">Bajo mínimo</sys:String>
+    <sys:String x:Key="String_HwCardTitle">Tu PC vs Requisitos</sys:String>
+    <sys:String x:Key="String_HwYourPcLabel">Hardware detectado</sys:String>
+    <sys:String x:Key="String_HwComponentColumn">Componente</sys:String>
+    <sys:String x:Key="String_HwYourPcColumn">Tu PC</sys:String>
+    <sys:String x:Key="String_HwMinimumColumn">Mínimo</sys:String>
+    <sys:String x:Key="String_HwRecommendedColumn">Recomendado</sys:String>
+    <sys:String x:Key="String_HwVerdictRecommended">Cumple los requisitos recomendados</sys:String>
+    <sys:String x:Key="String_HwVerdictMinimum">Cumple los requisitos mínimos</sys:String>
+    <sys:String x:Key="String_HwVerdictBelowMinimum">Por debajo de los requisitos mínimos</sys:String>
+    <sys:String x:Key="String_HwVerdictUnknown">Requisitos no especificados</sys:String>
 </ResourceDictionary>

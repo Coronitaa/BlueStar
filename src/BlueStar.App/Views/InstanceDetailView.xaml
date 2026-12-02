@@ -857,6 +857,112 @@
                                 </StackPanel>
                             </Border>
 
+                            <!-- Local PC vs Steam system requirements comparison -->
+                            <Border Style="{StaticResource Card}" Margin="0,0,0,18"
+                                    Visibility="{Binding HasHardwareRequirements, Converter={StaticResource BoolToVisibilityConverter}}">
+                                <StackPanel>
+                                    <Grid Margin="0,0,0,10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Path Data="{StaticResource IconCpu}" Fill="{StaticResource AccentBrush}"
+                                                  Stretch="Uniform" Width="15" Height="15" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                                            <TextBlock Text="{DynamicResource String_HwCardTitle}" Style="{StaticResource H2}" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                        <Border Grid.Column="1" CornerRadius="{StaticResource RadiusXs}" Padding="8,3" VerticalAlignment="Center">
+                                            <Border.Style>
+                                                <Style TargetType="Border">
+                                                    <Setter Property="Background" Value="{StaticResource InfoBgBrush}"/>
+                                                    <Setter Property="BorderBrush" Value="{StaticResource InfoBorderBrush}"/>
+                                                    <Setter Property="BorderThickness" Value="1"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding HardwareVerdict}" Value="MeetsRecommended">
+                                                            <Setter Property="Background" Value="{StaticResource SuccessBgBrush}"/>
+                                                            <Setter Property="BorderBrush" Value="{StaticResource SuccessBorderBrush}"/>
+                                                        </DataTrigger>
+                                                        <DataTrigger Binding="{Binding HardwareVerdict}" Value="BelowMinimum">
+                                                            <Setter Property="Background" Value="{StaticResource WarningBgBrush}"/>
+                                                            <Setter Property="BorderBrush" Value="{StaticResource WarningBorderBrush}"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Border.Style>
+                                            <TextBlock Text="{Binding HardwareVerdictText}" FontSize="11" FontWeight="SemiBold">
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock">
+                                                        <Setter Property="Foreground" Value="{StaticResource InfoBrush}"/>
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding HardwareVerdict}" Value="MeetsRecommended">
+                                                                <Setter Property="Foreground" Value="{StaticResource SuccessBrush}"/>
+                                                            </DataTrigger>
+                                                            <DataTrigger Binding="{Binding HardwareVerdict}" Value="BelowMinimum">
+                                                                <Setter Property="Foreground" Value="{StaticResource WarningBrush}"/>
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
+                                        </Border>
+                                    </Grid>
+
+                                    <TextBlock Text="{Binding LocalHardwareSummary}" Style="{StaticResource Caption}"
+                                               Foreground="{StaticResource MutedTextBrush}" TextWrapping="Wrap" Margin="0,0,0,12"/>
+
+                                    <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusMd}" Padding="12,10">
+                                        <StackPanel>
+                                            <Grid Margin="0,0,0,8">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="72"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="{DynamicResource String_HwComponentColumn}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource MutedTextBrush}"/>
+                                                <TextBlock Grid.Column="1" Text="{DynamicResource String_HwYourPcColumn}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource MutedTextBrush}" Margin="6,0,0,0"/>
+                                                <TextBlock Grid.Column="2" Text="{DynamicResource String_HwMinimumColumn}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource MutedTextBrush}" Margin="6,0,0,0"/>
+                                                <TextBlock Grid.Column="3" Text="{DynamicResource String_HwRecommendedColumn}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource MutedTextBrush}" Margin="6,0,0,0"/>
+                                            </Grid>
+                                            <ItemsControl ItemsSource="{Binding HardwareComparisons}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Border BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="0,1,0,0" Padding="0,7">
+                                                            <Grid>
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="72"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                </Grid.ColumnDefinitions>
+                                                                <TextBlock Grid.Column="0" Text="{Binding Component}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource SecondaryTextBrush}" VerticalAlignment="Top"/>
+                                                                <TextBlock Grid.Column="1" Text="{Binding LocalValue}" TextWrapping="Wrap" Margin="6,0,0,0">
+                                                                    <TextBlock.Style>
+                                                                        <Style TargetType="TextBlock" BasedOn="{StaticResource Caption}">
+                                                                            <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
+                                                                            <Style.Triggers>
+                                                                                <DataTrigger Binding="{Binding MeetsRecommended}" Value="True">
+                                                                                    <Setter Property="Foreground" Value="{StaticResource SuccessBrush}"/>
+                                                                                </DataTrigger>
+                                                                                <DataTrigger Binding="{Binding MeetsMinimum}" Value="False">
+                                                                                    <Setter Property="Foreground" Value="{StaticResource WarningBrush}"/>
+                                                                                </DataTrigger>
+                                                                            </Style.Triggers>
+                                                                        </Style>
+                                                                    </TextBlock.Style>
+                                                                </TextBlock>
+                                                                <TextBlock Grid.Column="2" Text="{Binding MinimumValue}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" TextWrapping="Wrap" Margin="6,0,0,0"/>
+                                                                <TextBlock Grid.Column="3" Text="{Binding RecommendedValue}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" TextWrapping="Wrap" Margin="6,0,0,0"/>
+                                                            </Grid>
+                                                        </Border>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </StackPanel>
+                                    </Border>
+                                </StackPanel>
+                            </Border>
+
                             <!-- Screenshots loading skeleton while Steam showcase metadata loads -->
                             <Border Style="{StaticResource Card}" Margin="0,0,0,18"
                                     Visibility="{Binding ShowMediaSkeleton, Converter={StaticResource BoolToVisibilityConverter}}">

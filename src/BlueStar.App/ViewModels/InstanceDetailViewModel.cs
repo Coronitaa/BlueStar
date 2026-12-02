@@ -2912,6 +2912,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     private readonly ICacheService? _cacheService;
     private readonly IRecommendationProvider? _recommendationProvider;
     private readonly IAdminCatalogService? _adminCatalog;
+    private readonly IHardwareProfileService? _hardwareProfileService;
 
     /// <summary>The admin's install presets for this game, shown as recommended versions in the install modal.</summary>
     [ObservableProperty]
@@ -3028,9 +3029,11 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         INexusModsService? nexusModsService = null,
         IAdminCatalogService? adminCatalog = null,
         IBluMembership? bluMembership = null,
-        IUe4ssService? ue4ssService = null)
+        IUe4ssService? ue4ssService = null,
+        IHardwareProfileService? hardwareProfileService = null)
     {
         _adminCatalog = adminCatalog;
+        _hardwareProfileService = hardwareProfileService;
         ModsTab = new ModsTabViewModel(
             modInstallPipeline,
             modManagerRegistry,
@@ -5299,6 +5302,114 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         OnPropertyChanged(nameof(ShowTagsSkeleton));
         OnPropertyChanged(nameof(ShowStatusRowSkeleton));
         OnPropertyChanged(nameof(ShowHeroTagsSkeleton));
+        RefreshHardwareEvaluation();
+    }
+
+    public sealed record HardwareComparisonRow(
+        string Component,
+        string LocalValue,
+        string MinimumValue,
+        string RecommendedValue,
+        bool? MeetsMinimum,
+        bool? MeetsRecommended);
+
+    [ObservableProperty]
+    private bool _hasHardwareRequirements;
+
+    [ObservableProperty]
+    private RequirementsVerdict _hardwareVerdict = RequirementsVerdict.Unknown;
+
+    [ObservableProperty]
+    private string _hardwareVerdictText = string.Empty;
+
+    [ObservableProperty]
+    private string _localHardwareSummary = string.Empty;
+
+    [ObservableProperty]
+    private ObservableCollection<HardwareComparisonRow> _hardwareComparisons = [];
+
+    private void RefreshHardwareEvaluation()
+    {
+        if (_hardwareProfileService == null || Instance?.Metadata == null)
+        {
+            HasHardwareRequirements = false;
+            HardwareVerdict = RequirementsVerdict.Unknown;
+            HardwareVerdictText = string.Empty;
+            LocalHardwareSummary = string.Empty;
+            HardwareComparisons = [];
+            return;
+        }
+
+        var meta = Instance.Metadata;
+        if (string.IsNullOrWhiteSpace(meta.MinimumRequirementsHtml) && string.IsNullOrWhiteSpace(meta.RecommendedRequirementsHtml))
+        {
+            HasHardwareRequirements = false;
+            HardwareVerdict = RequirementsVerdict.Unknown;
+            HardwareVerdictText = GetString("String_HwVerdictUnknown", "Requirements not specified");
+            HardwareComparisons = [];
+            return;
+        }
+
+        try
+        {
+            var profile = _hardwareProfileService.GetLocalProfile();
+            var gpuLabel = profile.PrimaryGpu != null && !string.IsNullOrWhiteSpace(profile.PrimaryGpu.Name)
+                ? (profile.PrimaryGpu.VramMb > 0 ? $"{profile.PrimaryGpu.Name} ({Math.Max(1, profile.PrimaryGpu.VramMb / 1024)} GB)" : profile.PrimaryGpu.Name)
+                : string.Empty;
+            LocalHardwareSummary = string.Join(" · ", new[]
+            {
+                profile.CpuName,
+                gpuLabel,
+                profile.RamGb > 0 ? $"{profile.RamGb} GB RAM" : string.Empty
+            }.Where(s => !string.IsNullOrWhiteSpace(s)));
+
+            var eval = _hardwareProfileService.Evaluate(meta.MinimumRequirementsHtml, meta.RecommendedRequirementsHtml);
+            HardwareVerdict = eval.Verdict;
+            HardwareVerdictText = eval.Verdict switch
+            {
+                RequirementsVerdict.MeetsRecommended => GetString("String_HwVerdictRecommended", "Meets recommended requirements"),
+                RequirementsVerdict.MeetsMinimum => GetString("String_HwVerdictMinimum", "Meets minimum requirements"),
+                RequirementsVerdict.BelowMinimum => GetString("String_HwVerdictBelowMinimum", "Below minimum requirements"),
+                _ => GetString("String_HwVerdictUnknown", "Requirements not specified")
+            };
+
+            var recMap = eval.RecommendedComponents.ToDictionary(c => c.Component, StringComparer.OrdinalIgnoreCase);
+            var rows = new List<HardwareComparisonRow>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var min in eval.MinimumComponents)
+            {
+                seen.Add(min.Component);
+                recMap.TryGetValue(min.Component, out var rec);
+                rows.Add(new HardwareComparisonRow(
+                    min.Component,
+                    string.IsNullOrWhiteSpace(min.LocalValue) ? "—" : min.LocalValue,
+                    string.IsNullOrWhiteSpace(min.RequiredValue) ? "—" : min.RequiredValue,
+                    string.IsNullOrWhiteSpace(rec?.RequiredValue) ? "—" : rec!.RequiredValue,
+                    min.Meets,
+                    rec?.Meets));
+            }
+
+            foreach (var rec in eval.RecommendedComponents)
+            {
+                if (!seen.Add(rec.Component)) continue;
+                rows.Add(new HardwareComparisonRow(
+                    rec.Component,
+                    string.IsNullOrWhiteSpace(rec.LocalValue) ? "—" : rec.LocalValue,
+                    "—",
+                    string.IsNullOrWhiteSpace(rec.RequiredValue) ? "—" : rec.RequiredValue,
+                    null,
+                    rec.Meets));
+            }
+
+            HardwareComparisons = new ObservableCollection<HardwareComparisonRow>(rows);
+            HasHardwareRequirements = rows.Count > 0 || eval.Verdict != RequirementsVerdict.Unknown;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not evaluate hardware requirements for AppId={AppId}", Instance.AppId);
+            HasHardwareRequirements = false;
+        }
     }
 
     /// <summary>Measures the install folder so the Overview can show what it occupies on disk.</summary>

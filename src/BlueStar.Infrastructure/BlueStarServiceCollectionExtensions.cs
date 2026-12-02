@@ -125,6 +125,7 @@ public static class BlueStarServiceCollectionExtensions
         // Storage, Linking, and Multi-Instance Services
         services.AddSingleton(sp => UnixLinker.ForCurrentOs(sp.GetRequiredService<ILoggerFactory>()));
         services.AddSingleton<BlueStar.Core.Storage.IInstanceStorageManager, BlueStar.Infrastructure.Storage.InstanceStorageManager>();
+        services.AddSingleton<IHardwareProfileService, BlueStar.Infrastructure.Services.HardwareProfileService>();
         services.AddSingleton<IReFixManager, BlueStar.Infrastructure.Emulators.ReFixManager>();
         services.AddSingleton<IModLoaderProvisioner, BlueStar.Infrastructure.Mods.ModLoaderProvisioner>();
         services.AddSingleton<IUgcBridge, BlueStar.Infrastructure.Workshop.UgcBridge>();

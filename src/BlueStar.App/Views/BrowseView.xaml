@@ -547,6 +547,62 @@
             <WrapPanel Orientation="Horizontal">
 
                 <Border CornerRadius="{StaticResource RadiusXs}" Padding="6,2" Margin="0,0,4,4"
+                        Visibility="{Binding HasKnownRequirements, Converter={StaticResource BoolToVisibilityConverter}}">
+                    <Border.Style>
+                        <Style TargetType="Border">
+                            <Setter Property="Background" Value="{StaticResource InfoBgBrush}"/>
+                            <Setter Property="BorderBrush" Value="{StaticResource InfoBorderBrush}"/>
+                            <Setter Property="BorderThickness" Value="1"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding Requirements}" Value="MeetsRecommended">
+                                    <Setter Property="Background" Value="{StaticResource SuccessBgBrush}"/>
+                                    <Setter Property="BorderBrush" Value="{StaticResource SuccessBorderBrush}"/>
+                                </DataTrigger>
+                                <DataTrigger Binding="{Binding Requirements}" Value="BelowMinimum">
+                                    <Setter Property="Background" Value="{StaticResource WarningBgBrush}"/>
+                                    <Setter Property="BorderBrush" Value="{StaticResource WarningBorderBrush}"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Border.Style>
+                    <StackPanel Orientation="Horizontal">
+                        <Path Data="{StaticResource IconCpu}" Stretch="Uniform" Width="9" Height="9" Margin="0,0,4,0" VerticalAlignment="Center">
+                            <Path.Style>
+                                <Style TargetType="Path">
+                                    <Setter Property="Fill" Value="{StaticResource InfoBrush}"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding Requirements}" Value="MeetsRecommended">
+                                            <Setter Property="Fill" Value="{StaticResource SuccessBrush}"/>
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding Requirements}" Value="BelowMinimum">
+                                            <Setter Property="Fill" Value="{StaticResource WarningBrush}"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Path.Style>
+                        </Path>
+                        <TextBlock FontSize="10" FontWeight="SemiBold">
+                            <TextBlock.Style>
+                                <Style TargetType="TextBlock">
+                                    <Setter Property="Text" Value="{DynamicResource String_HwBadgeMinimum}"/>
+                                    <Setter Property="Foreground" Value="{StaticResource InfoBrush}"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding Requirements}" Value="MeetsRecommended">
+                                            <Setter Property="Text" Value="{DynamicResource String_HwBadgeRecommended}"/>
+                                            <Setter Property="Foreground" Value="{StaticResource SuccessBrush}"/>
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding Requirements}" Value="BelowMinimum">
+                                            <Setter Property="Text" Value="{DynamicResource String_HwBadgeBelowMin}"/>
+                                            <Setter Property="Foreground" Value="{StaticResource WarningBrush}"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </TextBlock.Style>
+                        </TextBlock>
+                    </StackPanel>
+                </Border>
+
+                <Border CornerRadius="{StaticResource RadiusXs}" Padding="6,2" Margin="0,0,4,4"
                         Background="{StaticResource WarningBgBrush}"
                         BorderBrush="{StaticResource WarningBorderBrush}" BorderThickness="1"
                         ToolTip="{Binding DrmNotice}"
