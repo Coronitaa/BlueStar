@@ -63,7 +63,7 @@
                                            FontSize="11"
                                            Foreground="{StaticResource SecondaryTextBrush}"
                                            TextTrimming="CharacterEllipsis"
-                                           MaxWidth="168"
+                                           MaxWidth="220"
                                            VerticalAlignment="Center"/>
                                 <TextBlock x:Name="Count"
                                            Text="{Binding CountText}"
@@ -524,23 +524,25 @@
         </ControlTemplate>
 
         <DataTemplate x:Key="CardMetaTemplate">
-            <StackPanel Orientation="Horizontal">
+            <WrapPanel Orientation="Horizontal">
                 <TextBlock Text="{Binding ReviewDisplayText}" FontSize="11" FontWeight="SemiBold"
                            Foreground="{Binding ReviewPercent, Converter={StaticResource ReviewScoreToBrushConverter}}" Margin="0,0,8,0"
-                           TextTrimming="CharacterEllipsis" MaxWidth="220"
+                           TextTrimming="CharacterEllipsis" MaxWidth="185"
                            Visibility="{Binding ReviewDisplayText, Converter={StaticResource NullToVisibilityConverter}}"/>
                 <TextBlock Text="{Binding ReleaseDateText}" FontSize="11"
                            Foreground="{StaticResource MutedTextBrush}" Margin="0,0,8,0"/>
-                <Path Data="{StaticResource IconWindows}" Fill="{StaticResource MutedTextBrush}"
-                           Stretch="Uniform" Width="11" Height="11" Margin="0,0,4,0" VerticalAlignment="Center"
-                           Visibility="{Binding HasWindows, Converter={StaticResource BoolToVisibilityConverter}}"/>
-                <Path Data="{StaticResource IconApple}" Fill="{StaticResource MutedTextBrush}"
-                           Stretch="Uniform" Width="11" Height="11" Margin="0,0,4,0" VerticalAlignment="Center"
-                           Visibility="{Binding HasMac, Converter={StaticResource BoolToVisibilityConverter}}"/>
-                <Path Data="{StaticResource IconLinux}" Fill="{StaticResource MutedTextBrush}"
-                           Stretch="Uniform" Width="11" Height="11" VerticalAlignment="Center"
-                           Visibility="{Binding HasLinux, Converter={StaticResource BoolToVisibilityConverter}}"/>
-            </StackPanel>
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Path Data="{StaticResource IconWindows}" Fill="{StaticResource MutedTextBrush}"
+                               Stretch="Uniform" Width="11" Height="11" Margin="0,0,4,0" VerticalAlignment="Center"
+                               Visibility="{Binding HasWindows, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                    <Path Data="{StaticResource IconApple}" Fill="{StaticResource MutedTextBrush}"
+                               Stretch="Uniform" Width="11" Height="11" Margin="0,0,4,0" VerticalAlignment="Center"
+                               Visibility="{Binding HasMac, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                    <Path Data="{StaticResource IconLinux}" Fill="{StaticResource MutedTextBrush}"
+                               Stretch="Uniform" Width="11" Height="11" VerticalAlignment="Center"
+                               Visibility="{Binding HasLinux, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                </StackPanel>
+            </WrapPanel>
         </DataTemplate>
 
         <DataTemplate x:Key="CardBadgesTemplate">
@@ -690,7 +692,9 @@
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="7"/>
+                    <ColumnDefinition Width="6"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="6"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
                 <Button Grid.Column="0" Style="{StaticResource PrimaryButton}" Padding="10,0" Height="34"
@@ -702,13 +706,22 @@
                         <Path Data="{StaticResource IconPlus}" Fill="{StaticResource InverseTextBrush}"
                               Stretch="Uniform" Width="11" Height="11" Margin="0,0,6,0" VerticalAlignment="Center"
                               Visibility="{Binding IsCreating, Converter={StaticResource InverseBoolToVisibilityConverter}}"/>
-                        <TextBlock Text="{DynamicResource String_AddToInstances}" FontSize="12"
+                        <TextBlock Text="{DynamicResource String_AddToInstances}" FontSize="12" TextTrimming="CharacterEllipsis"
                                    Visibility="{Binding IsCreating, Converter={StaticResource InverseBoolToVisibilityConverter}}"/>
-                        <TextBlock Text="{Binding CreationStatus}" FontSize="12"
+                        <TextBlock Text="{Binding CreationStatus}" FontSize="12" TextTrimming="CharacterEllipsis"
                                    Visibility="{Binding IsCreating, Converter={StaticResource BoolToVisibilityConverter}}"/>
                     </StackPanel>
                 </Button>
-                <Button Grid.Column="2" Style="{StaticResource SecondaryButton}" Padding="10,0" Height="34"
+                <Button Grid.Column="2" Style="{StaticResource SecondaryButton}" Padding="9,0" Height="34"
+                        VerticalAlignment="Stretch" VerticalContentAlignment="Center"
+                        ToolTip="{DynamicResource String_SimilarGames}"
+                        AutomationProperties.Name="{DynamicResource String_SimilarGames}"
+                        Command="{Binding DataContext.FindSimilarCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                        CommandParameter="{Binding}">
+                    <Path Data="{StaticResource IconSimilar}" Fill="{StaticResource SecondaryTextBrush}"
+                          Stretch="Uniform" Width="12" Height="12"/>
+                </Button>
+                <Button Grid.Column="4" Style="{StaticResource SecondaryButton}" Padding="9,0" Height="34"
                         VerticalAlignment="Stretch" VerticalContentAlignment="Center"
                         ToolTip="{DynamicResource String_ViewOnSteamDb}"
                         Command="{Binding DataContext.OpenSteamDbCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
@@ -723,7 +736,9 @@
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="7"/>
+                    <ColumnDefinition Width="6"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="6"/>
                     <ColumnDefinition Width="Auto"/>
                 </Grid.ColumnDefinitions>
                 <Button Grid.Column="0" Style="{StaticResource PrimaryButton}" Padding="10,0" Height="34"
@@ -735,13 +750,22 @@
                         <Path Data="{StaticResource IconPlus}" Fill="{StaticResource InverseTextBrush}"
                               Stretch="Uniform" Width="11" Height="11" Margin="0,0,6,0" VerticalAlignment="Center"
                               Visibility="{Binding IsCreating, Converter={StaticResource InverseBoolToVisibilityConverter}}"/>
-                        <TextBlock Text="{DynamicResource String_AddToInstancesShort}" FontSize="12"
+                        <TextBlock Text="{DynamicResource String_AddToInstancesShort}" FontSize="12" TextTrimming="CharacterEllipsis"
                                    Visibility="{Binding IsCreating, Converter={StaticResource InverseBoolToVisibilityConverter}}"/>
-                        <TextBlock Text="{Binding CreationStatus}" FontSize="12"
+                        <TextBlock Text="{Binding CreationStatus}" FontSize="12" TextTrimming="CharacterEllipsis"
                                    Visibility="{Binding IsCreating, Converter={StaticResource BoolToVisibilityConverter}}"/>
                     </StackPanel>
                 </Button>
-                <Button Grid.Column="2" Style="{StaticResource SecondaryButton}" Padding="10,0" Height="34"
+                <Button Grid.Column="2" Style="{StaticResource SecondaryButton}" Padding="9,0" Height="34"
+                        VerticalAlignment="Stretch" VerticalContentAlignment="Center"
+                        ToolTip="{DynamicResource String_SimilarGames}"
+                        AutomationProperties.Name="{DynamicResource String_SimilarGames}"
+                        Command="{Binding DataContext.FindSimilarCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                        CommandParameter="{Binding}">
+                    <Path Data="{StaticResource IconSimilar}" Fill="{StaticResource SecondaryTextBrush}"
+                          Stretch="Uniform" Width="12" Height="12"/>
+                </Button>
+                <Button Grid.Column="4" Style="{StaticResource SecondaryButton}" Padding="9,0" Height="34"
                         VerticalAlignment="Stretch" VerticalContentAlignment="Center"
                         ToolTip="{DynamicResource String_ViewOnSteamDb}"
                         Command="{Binding DataContext.OpenSteamDbCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
@@ -808,7 +832,7 @@
 
         <!-- ═══ RESULT CARD — GRID ═══ -->
         <DataTemplate x:Key="ResultCardTemplate">
-            <Border Style="{StaticResource InteractiveCard}" Padding="0" Width="288" MinHeight="330"
+            <Border Style="{StaticResource InteractiveCard}" Padding="0" Width="288" MinHeight="356"
                     Margin="0,0,12,12" Cursor="Hand"
                     Focusable="True"
                     FocusVisualStyle="{StaticResource ModernFocusVisual}"
@@ -873,7 +897,7 @@
                                 Command="{Binding DataContext.OpenDetailCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                 CommandParameter="{Binding}"/>
                 </Border.InputBindings>
-                <Grid Height="128">
+                <Grid MinHeight="136">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto"/>
                         <ColumnDefinition Width="*"/>
@@ -954,7 +978,7 @@
                 </StackPanel>
                 <TextBlock Text="{DynamicResource String_ExploreCatalogSubtitle}"
                            Style="{StaticResource Caption}" Margin="0,4,0,12"/>
-                <StackPanel Orientation="Horizontal">
+                <WrapPanel Orientation="Horizontal">
                     <RadioButton GroupName="ExploreAppType" Style="{StaticResource TabRadioButton}"
                                  Content="{DynamicResource String_FilterAll}"
                                  IsChecked="{Binding SelectedAppType, Mode=OneWay, Converter={StaticResource StringMatchConverter}, ConverterParameter=998\,994}"
@@ -970,6 +994,26 @@
 
                     <Border Width="1" Height="16" Background="{StaticResource SubtleBorderBrush}" Margin="10,0" VerticalAlignment="Center"/>
 
+                    <!-- Quick Discovery Presets for effortless browsing -->
+                    <RadioButton GroupName="ExploreQuickPreset" Style="{StaticResource FilterChipRadioButton}" Margin="0,2,6,2"
+                                 Content="{DynamicResource String_PresetHiddenGems}"
+                                 IsChecked="{Binding ActiveQuickPreset, Mode=OneWay, Converter={StaticResource StringMatchConverter}, ConverterParameter=hidden_gems}"
+                                 Command="{Binding ApplyQuickPresetCommand}" CommandParameter="hidden_gems"/>
+                    <RadioButton GroupName="ExploreQuickPreset" Style="{StaticResource FilterChipRadioButton}" Margin="0,2,6,2"
+                                 Content="{DynamicResource String_PresetMyPc}"
+                                 IsChecked="{Binding ActiveQuickPreset, Mode=OneWay, Converter={StaticResource StringMatchConverter}, ConverterParameter=my_pc}"
+                                 Command="{Binding ApplyQuickPresetCommand}" CommandParameter="my_pc"/>
+                    <RadioButton GroupName="ExploreQuickPreset" Style="{StaticResource FilterChipRadioButton}" Margin="0,2,6,2"
+                                 Content="{DynamicResource String_PresetCommunityTested}"
+                                 IsChecked="{Binding ActiveQuickPreset, Mode=OneWay, Converter={StaticResource StringMatchConverter}, ConverterParameter=community_tested}"
+                                 Command="{Binding ApplyQuickPresetCommand}" CommandParameter="community_tested"/>
+                    <RadioButton GroupName="ExploreQuickPreset" Style="{StaticResource FilterChipRadioButton}" Margin="0,2,6,2"
+                                 Content="{DynamicResource String_PresetCoop}"
+                                 IsChecked="{Binding ActiveQuickPreset, Mode=OneWay, Converter={StaticResource StringMatchConverter}, ConverterParameter=coop}"
+                                 Command="{Binding ApplyQuickPresetCommand}" CommandParameter="coop"/>
+
+                    <Border Width="1" Height="16" Background="{StaticResource SubtleBorderBrush}" Margin="6,0,10,0" VerticalAlignment="Center"/>
+
                     <TextBlock Text="{DynamicResource String_QuickSizeFilterLabel}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center" Margin="0,0,6,0"/>
                     <RadioButton GroupName="ExploreQuickSize" Style="{StaticResource TabRadioButton}" Content="{DynamicResource String_QuickSizeAny}"
                                  IsChecked="{Binding SelectedMaxSizeGb, Mode=OneWay, Converter={StaticResource StringMatchConverter}, ConverterParameter=0}"
@@ -984,11 +1028,11 @@
                                  IsChecked="{Binding SelectedMaxSizeGb, Mode=OneWay, Converter={StaticResource StringMatchConverter}, ConverterParameter=100}"
                                  Command="{Binding SetMaxSizeGbCommand}" CommandParameter="100"/>
 
-                    <Button Style="{StaticResource SecondaryButton}" Padding="10,4" Margin="10,0,0,0" VerticalAlignment="Center"
+                    <Button Style="{StaticResource SecondaryButton}" Padding="10,4" Margin="8,2,0,2" VerticalAlignment="Center"
                             Command="{Binding ToggleTagMatchModeCommand}">
                         <TextBlock Text="{Binding TagMatchModeLabel}" FontSize="11"/>
                     </Button>
-                </StackPanel>
+                </WrapPanel>
         </StackPanel>
 
         <!-- ═══ TOOLBAR ═══ -->
@@ -1254,6 +1298,7 @@
                                    Margin="12,0,0,0"
                                    VerticalAlignment="Center"
                                    FontSize="12"
+                                   TextWrapping="Wrap"
                                    Foreground="{StaticResource SecondaryTextBrush}"
                                    TextOptions.TextFormattingMode="Display"
                                    TextOptions.TextRenderingMode="ClearType"

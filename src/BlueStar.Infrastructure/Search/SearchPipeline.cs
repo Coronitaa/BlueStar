@@ -1064,6 +1064,13 @@ public sealed class SearchPipeline : ISearchPipeline
             "reviews" => descending
                 ? items.OrderByDescending(i => Math.Min(i.ReviewPercent ?? 0, 99)).ThenByDescending(i => i.ReviewCount ?? 0).ThenByDescending(i => i.MatchedTagCount).ThenByDescending(i => i.AppId).ToList()
                 : items.OrderBy(i => Math.Min(i.ReviewPercent ?? 100, 99)).ThenBy(i => i.ReviewCount ?? 0).ThenBy(i => i.MatchedTagCount).ThenBy(i => i.AppId).ToList(),
+            "hiddengems" => items
+                .OrderBy(i => (i.ReviewPercent ?? 0) >= 85 && (i.ReviewCount ?? 0) is >= 30 and <= 8000 ? 0
+                             : (i.ReviewPercent ?? 0) >= 80 && (i.ReviewCount ?? 0) is >= 10 and <= 15000 ? 1 : 2)
+                .ThenByDescending(i => Math.Min(i.ReviewPercent ?? 0, 99))
+                .ThenBy(i => i.ReviewCount ?? int.MaxValue)
+                .ThenByDescending(i => i.AppId)
+                .ToList(),
             "appid" => descending
                 ? items.OrderByDescending(i => i.AppId).ToList()
                 : items.OrderBy(i => i.AppId).ToList(),

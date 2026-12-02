@@ -45,6 +45,8 @@ public class SearchResult : INotifyPropertyChanged
     private string? _recommendedRequirementsHtml;
     private bool _isCommunityTested;
     private long? _estimatedSizeBytes;
+    private bool _isRequirementsEnriched;
+    private bool _isCommunityTestedEvaluated;
 
     /// <summary>
     /// Gets or sets the application identifier.
@@ -693,6 +695,18 @@ public class SearchResult : INotifyPropertyChanged
         set => SetField(ref _isEnriched, value);
     }
 
+    public bool IsRequirementsEnriched
+    {
+        get => _isRequirementsEnriched;
+        set => SetField(ref _isRequirementsEnriched, value);
+    }
+
+    public bool IsCommunityTestedEvaluated
+    {
+        get => _isCommunityTestedEvaluated;
+        set => SetField(ref _isCommunityTestedEvaluated, value);
+    }
+
     /// <summary>
     /// How the detected hardware compares to this app's stated requirements.
     /// </summary>
@@ -703,6 +717,7 @@ public class SearchResult : INotifyPropertyChanged
         {
             if (SetField(ref _requirements, value))
             {
+                if (value != RequirementsVerdict.Unknown) IsRequirementsEnriched = true;
                 OnPropertyChanged(nameof(HasKnownRequirements));
             }
         }
@@ -725,7 +740,13 @@ public class SearchResult : INotifyPropertyChanged
     public bool IsCommunityTested
     {
         get => _isCommunityTested;
-        set => SetField(ref _isCommunityTested, value);
+        set
+        {
+            if (SetField(ref _isCommunityTested, value) && value)
+            {
+                IsCommunityTestedEvaluated = true;
+            }
+        }
     }
 
     public long? EstimatedSizeBytes

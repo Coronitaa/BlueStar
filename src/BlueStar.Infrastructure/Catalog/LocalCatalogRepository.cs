@@ -848,6 +848,8 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
             "released" => $"ORDER BY a.release_date_utc {dir} NULLS LAST, a.app_id {dir}",
             "modified" or "last_modified" => $"ORDER BY a.last_modified {dir}, a.app_id {dir}",
             "reviews" or "rating" => $"ORDER BY (CASE WHEN a.review_percent >= 100 THEN 99 ELSE a.review_percent END) {dir} NULLS LAST, a.review_count DESC NULLS LAST, a.app_id {dir}",
+            "hiddengems" => $"ORDER BY (CASE WHEN COALESCE(a.review_percent, 0) >= 85 AND COALESCE(a.review_count, 0) BETWEEN 30 AND 8000 THEN 0 WHEN COALESCE(a.review_percent, 0) >= 80 AND COALESCE(a.review_count, 0) BETWEEN 10 AND 15000 THEN 1 ELSE 2 END) ASC, (CASE WHEN a.review_percent >= 100 THEN 99 ELSE COALESCE(a.review_percent, 0) END) DESC, COALESCE(a.review_count, 0) ASC, a.app_id ASC",
+            "deckcompatdate" or "deck" => $"ORDER BY (CASE WHEN a.deck_compatibility = 'Verified' THEN 3 WHEN a.deck_compatibility = 'Playable' THEN 2 WHEN a.deck_compatibility = 'Unsupported' THEN 1 ELSE 0 END) {dir}, a.release_date_utc DESC NULLS LAST, a.app_id {dir}",
             "reviewcount" or "reviews_count" => $"ORDER BY a.review_count {dir} NULLS LAST, a.app_id {dir}",
             "price" => $"ORDER BY (CASE WHEN a.price_cents IS NOT NULL THEN a.price_cents WHEN a.price_text IS NULL OR a.price_text = '' THEN 999999 WHEN LOWER(a.price_text) LIKE '%free%' OR LOWER(a.price_text) LIKE '%gratis%' THEN 0 ELSE CAST(REPLACE(REPLACE(REPLACE(a.price_text, '$', ''), '€', ''), ',', '.') AS REAL) * 100 END) {dir}, a.release_date_utc DESC NULLS LAST, a.app_id {dir}",
             "discount" => $"ORDER BY a.discount_percent {dir}, a.app_id {dir}",

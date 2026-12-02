@@ -283,6 +283,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     private int _ladderRung;
     private int _rungStart;
     private int _pipelineHiddenCount;
+    private int _autoPageCount;
 
     private readonly PriorityQueue<SearchResult, int> _priorityEnrichQueue = new();
     private readonly HashSet<uint> _enqueuedEnrichAppIds = [];
@@ -589,28 +590,29 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             if (group != null) groups.Add(group);
         }
 
-        // Prioritize user hardware, community-tested trust signals, platform, and mode before granular genres.
+        // Utility-first order for discovery:
+        // 1. Hardware fit, Player mode, Core Genres, Mood & Pace, Review Rating, Trust/Community Tested (open)
+        // 2. Platform, Price, Settings, Gameplay, Visual style, Technical facets (collapsed, searchable)
         groups.Add(Group("requirements", "My PC", "IconCpu", 2, true, SteamStoreFacets.LocalHardware, exclude: false));
-        groups.Add(Group("content", "Content", "IconShield", 6, true, SteamStoreFacets.Content));
-        groups.Add(Group("platform", "Platform", "IconMonitor", 9, true, SteamStoreFacets.Platform, exclude: false));
-        groups.Add(Group("mode", "Game mode", "IconTarget", 12, true, SteamStoreFacets.PlayerSupport, exclude: false));
+        groups.Add(Group("mode", "Game mode", "IconTarget", 10, true, SteamStoreFacets.PlayerSupport, exclude: false));
 
         AddTag("genre");
+        AddTag("pace");
+
+        groups.Add(Group("rating", "Review rating", "IconStar", 6, true, SteamStoreFacets.Ratings, single: true));
+        groups.Add(Group("content", "Content", "IconShield", 6, true, SteamStoreFacets.Content));
+
+        groups.Add(Group("platform", "Platform", "IconMonitor", 9, false, SteamStoreFacets.Platform, exclude: false));
+        groups.Add(Group("price", "Price", "IconMoney", 6, false, SteamStoreFacets.Price, exclude: false));
+
         AddTag("setting");
         AddTag("gameplay");
-        AddTag("pace");
         AddTag("style");
 
         groups.Add(Group("features", "Steam features", "IconSliders", 10, false, SteamStoreFacets.Features, exclude: false));
-
         groups.Add(Group("language", "Language", "IconLanguage", 8, false, SteamStoreFacets.Languages, exclude: false));
-
-        // Review standing reads as a floor rather than a set, so only one band at a time.
-        groups.Add(Group("rating", "Review rating", "IconStar", 6, false, SteamStoreFacets.Ratings, single: true));
-
         groups.Add(Group("controller", "Controller support", "IconGamepad", 8, false, SteamStoreFacets.Controller, exclude: false));
         groups.Add(Group("accessibility", "Accessibility", "IconAccessibility", 8, false, SteamStoreFacets.Accessibility, exclude: false));
-        groups.Add(Group("price", "Price", "IconMoney", 6, false, SteamStoreFacets.Price, exclude: false));
 
         // Adult content goes last, and only exists while settings allow it.
         _adultGroup = tagGroups.FirstOrDefault(g => g.Key == SteamTagGroups.AdultGroupKey);
@@ -964,7 +966,10 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         var active = FilterGroups.SelectMany(g => g.ActiveOptions).ToList();
         ActiveFilters = new ObservableCollection<FilterOptionItem>(active);
         System.Windows.Data.BindingOperations.EnableCollectionSynchronization(ActiveFilters, _activeFiltersLock);
-        HasActiveFilters = active.Count > 0 || !string.IsNullOrWhiteSpace(SearchQuery);
+        HasActiveFilters = active.Count > 0
+            || !string.IsNullOrWhiteSpace(SearchQuery)
+            || SelectedMaxSizeGb > 0
+            || !string.IsNullOrEmpty(ActiveQuickPreset);
 
         _activeTagNames = active
             .Where(o => o.Option.Kind == SteamFacetKind.Tag && o.State == FacetState.Include)
@@ -1042,6 +1047,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             _ladderRung = 0;
             _rungStart = 0;
             _pipelineHiddenCount = 0;
+            _autoPageCount = 0;
             ExactMatchCount = 0;
             IsShowingRelated = false;
             HasMoreResults = true;
@@ -1889,7 +1895,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             AnyContentFilter = NoDrm != FacetState.Neutral || NoLauncher != FacetState.Neutral
                 || NoAntiCheat != FacetState.Neutral || NoAccount != FacetState.Neutral
                 || NoEula != FacetState.Neutral || HasDlc != FacetState.Neutral
-                || HideAdult != FacetState.Neutral || CommunityTested != FacetState.Neutral;
+                || HideAdult != FacetState.Neutral;
         }
 
         private static FacetState StateOf(FilterGroupViewModel? group, string value)
@@ -2061,10 +2067,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             }
         }
 
-        // These answers only exist once appdetails has been read for this result. Until then the
-        // result stays visible and carries its pending badge rather than being judged blind.
-        if ((f.AnyContentFilter || f.MeetsMinimum || f.MeetsRecommended || f.MaxSizeGb > 0) && !item.IsEnriched) return true;
-
+        // Enforce strict tag AND matching immediately from known TagIds (never delayed by enrichment).
         if (f.StrictTagAnd && _selectedTagIds.Count > 1)
         {
             if (item.TagIds == null) return false;
@@ -2074,17 +2077,37 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             }
         }
 
+        // Strict hardware / disk size / 5-version community-tested gates reject unmatching or pending items
+        // instead of flooding results with unverified entries.
+        if (f.MeetsRecommended)
+        {
+            if (!item.IsRequirementsEnriched || item.Requirements != RequirementsVerdict.MeetsRecommended)
+                return false;
+        }
+        else if (f.MeetsMinimum)
+        {
+            if (!item.IsRequirementsEnriched || item.Requirements is not (RequirementsVerdict.MeetsMinimum or RequirementsVerdict.MeetsRecommended))
+                return false;
+        }
+
         if (f.MaxSizeGb > 0)
         {
             long limitBytes = (long)f.MaxSizeGb * 1024L * 1024L * 1024L;
-            if (!item.EstimatedSizeBytes.HasValue || item.EstimatedSizeBytes.Value <= 0 || item.EstimatedSizeBytes.Value > limitBytes) return false;
+            if (!item.IsRequirementsEnriched || !item.EstimatedSizeBytes.HasValue || item.EstimatedSizeBytes.Value <= 0 || item.EstimatedSizeBytes.Value > limitBytes)
+                return false;
         }
 
-        if (f.CommunityTested == FacetState.Include && !item.IsCommunityTested) return false;
-        if (f.CommunityTested == FacetState.Exclude && item.IsCommunityTested) return false;
+        if (f.CommunityTested == FacetState.Include)
+        {
+            if (!item.IsCommunityTestedEvaluated || !item.IsCommunityTested) return false;
+        }
+        else if (f.CommunityTested == FacetState.Exclude && item.IsCommunityTestedEvaluated && item.IsCommunityTested)
+        {
+            return false;
+        }
 
-        if (f.MeetsRecommended && item.Requirements != RequirementsVerdict.MeetsRecommended) return false;
-        if (f.MeetsMinimum && item.Requirements is not (RequirementsVerdict.MeetsMinimum or RequirementsVerdict.MeetsRecommended)) return false;
+        // Traditional Store content flags wait for appdetails enrichment before hiding.
+        if (f.AnyContentFilter && !item.IsEnriched) return true;
 
         if (f.NoDrm == FacetState.Include && item.HasDrm) return false;
         if (f.NoDrm == FacetState.Exclude && !item.HasDrm) return false;
@@ -2276,26 +2299,44 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     /// Priority 2: Visible in current view.
     /// Priority 3: Pre-fetched background items.
     /// </summary>
+    private (bool NeedsHwOrSize, bool NeedsCommunity) GetActiveEnrichmentNeeds()
+    {
+        bool needsHwOrSize = SelectedMaxSizeGb > 0
+            || (FilterGroups.FirstOrDefault(g => g.Key == "requirements")?.ActiveOptions.Any() == true);
+        bool needsCommunity = FilterGroups.FirstOrDefault(g => g.Key == "content")
+            ?.ActiveOptions.Any(o => o.Option.Value == "community_tested") == true;
+        return (needsHwOrSize, needsCommunity);
+    }
+
     private void QueueEnrichment(IReadOnlyList<SearchResult> items, int priority = 2)
     {
-        if (_metadataProvider is null || items.Count == 0 || _isDisposed) return;
+        if (items.Count == 0 || _isDisposed) return;
 
         var anyContentFilter = FilterGroups
             .FirstOrDefault(g => g.Key == "content")?.ActiveOptions.Any() == true;
+        var (needsHwOrSize, needsCommunity) = GetActiveEnrichmentNeeds();
+
+        if (_metadataProvider is null && !needsCommunity && !needsHwOrSize) return;
 
         lock (_enrichLock)
         {
             foreach (var item in items)
             {
-                if (item.IsEnriched) continue;
+                bool itemNeedsMeta = _metadataProvider != null && (!item.IsEnriched || (needsHwOrSize && !item.IsRequirementsEnriched));
+                bool itemNeedsComm = needsCommunity && !item.IsCommunityTestedEvaluated;
+                if (!itemNeedsMeta && !itemNeedsComm) continue;
+
                 if (_enqueuedEnrichAppIds.Add(item.AppId))
                 {
-                    var itemPriority = anyContentFilter ? 1 : priority;
+                    var itemPriority = (anyContentFilter || needsHwOrSize || needsCommunity) ? 1 : priority;
                     _priorityEnrichQueue.Enqueue(item, itemPriority);
                 }
             }
 
-            _enrichWorker ??= Task.Run(DrainEnrichQueueAsync);
+            if (_priorityEnrichQueue.Count > 0)
+            {
+                _enrichWorker ??= Task.Run(DrainEnrichQueueAsync);
+            }
         }
 
         EnrichTotal = _fetched.Count;
@@ -2307,7 +2348,9 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     /// </summary>
     public void PrioritizeEnrichment(SearchResult item)
     {
-        if (item.IsEnriched || _metadataProvider is null || _isDisposed) return;
+        if (item.IsEnriched && item.IsRequirementsEnriched && item.IsCommunityTestedEvaluated) return;
+        if (_metadataProvider is null && _emulatorRatingService is null) return;
+        if (_isDisposed) return;
 
         lock (_enrichLock)
         {
@@ -2319,27 +2362,27 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     private async Task DrainEnrichQueueAsync()
     {
         var idle = 0;
-
         var pendingRebuild = false;
         var lastRebuildTicks = System.Diagnostics.Stopwatch.GetTimestamp();
         var rebuildIntervalTicks = (long)(0.35 * System.Diagnostics.Stopwatch.Frequency);
 
         while (!_isDisposed && !_cts.IsCancellationRequested)
         {
-            SearchResult? item = null;
+            var batch = new List<SearchResult>(4);
             lock (_enrichLock)
             {
-                if (_priorityEnrichQueue.TryDequeue(out var dequeued, out _))
+                while (batch.Count < 4 && _priorityEnrichQueue.TryDequeue(out var dequeued, out _))
                 {
-                    item = dequeued;
-                    _enqueuedEnrichAppIds.Remove(item.AppId);
+                    _enqueuedEnrichAppIds.Remove(dequeued.AppId);
+                    batch.Add(dequeued);
                 }
             }
 
-            if (item is null)
+            if (batch.Count == 0)
             {
                 var flushRebuild = pendingRebuild;
                 pendingRebuild = false;
+                var (needsHw, needsComm) = GetActiveEnrichmentNeeds();
                 App.Current?.Dispatcher?.Invoke(() =>
                 {
                     if (_isDisposed) return;
@@ -2349,6 +2392,12 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                         RebuildVisible();
                     }
                     if (IsEnriching) IsEnriching = false;
+
+                    if ((needsHw || needsComm) && Results.Count < 12 && HasMoreResults && !IsLoadingMore && !IsSearching && _autoPageCount < 3)
+                    {
+                        _autoPageCount++;
+                        _ = LoadMoreAsync();
+                    }
                 });
 
                 if (++idle > 20) break;
@@ -2377,22 +2426,29 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                 });
             }
 
-            try
+            await Task.WhenAll(batch.Select(async item =>
             {
-                await _metadataProvider!.EnrichSearchResultAsync(item, _cts.Token).ConfigureAwait(false);
-                EvaluateLocalHardware(item);
-                await EvaluateCommunityTestedAsync(item).ConfigureAwait(false);
-            }
-            catch (OperationCanceledException)
-            {
-                return;
-            }
-            catch (Exception ex)
-            {
-                _logger.LogDebug(ex, "Enrichment failed for AppId={AppId}", item.AppId);
-            }
+                try
+                {
+                    if (_metadataProvider != null && (!item.IsEnriched || (string.IsNullOrWhiteSpace(item.MinimumRequirementsHtml) && string.IsNullOrWhiteSpace(item.RecommendedRequirementsHtml))))
+                    {
+                        await _metadataProvider.EnrichSearchResultAsync(item, _cts.Token).ConfigureAwait(false);
+                    }
+                    EvaluateLocalHardware(item);
+                    await EvaluateCommunityTestedAsync(item).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Enrichment failed for AppId={AppId}", item.AppId);
+                }
 
-            item.IsEnriched = true;
+                item.IsEnriched = true;
+            })).ConfigureAwait(false);
+
             pendingRebuild = true;
 
             var nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
@@ -2427,27 +2483,38 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
 
     private void EvaluateLocalHardware(SearchResult item)
     {
-        if (_hardwareProfileService == null) return;
-        if (string.IsNullOrWhiteSpace(item.MinimumRequirementsHtml) && string.IsNullOrWhiteSpace(item.RecommendedRequirementsHtml))
+        if (_hardwareProfileService == null)
         {
+            item.IsRequirementsEnriched = true;
             return;
         }
 
         try
         {
-            var eval = _hardwareProfileService.Evaluate(item.MinimumRequirementsHtml, item.RecommendedRequirementsHtml);
-            item.Requirements = eval.Verdict;
-            item.EstimatedSizeBytes = eval.Minimum?.StorageBytes ?? eval.Recommended?.StorageBytes;
+            if (!string.IsNullOrWhiteSpace(item.MinimumRequirementsHtml) || !string.IsNullOrWhiteSpace(item.RecommendedRequirementsHtml))
+            {
+                var eval = _hardwareProfileService.Evaluate(item.MinimumRequirementsHtml, item.RecommendedRequirementsHtml);
+                item.Requirements = eval.Verdict;
+                item.EstimatedSizeBytes = eval.Minimum?.StorageBytes ?? eval.Recommended?.StorageBytes;
+            }
         }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Hardware evaluation failed for AppId={AppId}", item.AppId);
         }
+        finally
+        {
+            item.IsRequirementsEnriched = true;
+        }
     }
 
     private async Task EvaluateCommunityTestedAsync(SearchResult item)
     {
-        if (_emulatorRatingService == null || item.AppId == 0) return;
+        if (_emulatorRatingService == null || item.AppId == 0)
+        {
+            item.IsCommunityTestedEvaluated = true;
+            return;
+        }
 
         try
         {
@@ -2474,6 +2541,10 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         {
             _logger.LogDebug(ex, "Community Tested check failed for AppId={AppId}", item.AppId);
         }
+        finally
+        {
+            item.IsCommunityTestedEvaluated = true;
+        }
     }
 
     [ObservableProperty]
@@ -2482,9 +2553,12 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     [ObservableProperty]
     private int _selectedMaxSizeGb;
 
+    [ObservableProperty]
+    private string? _activeQuickPreset;
+
     public string TagMatchModeLabel => IsStrictTagAnd
-        ? Localize("String_TagMatchModeAnd", "Tags: All (AND)")
-        : Localize("String_TagMatchModeOr", "Tags: Any / Smart");
+        ? Localize("String_TagMatchModeAnd", "Tags: All")
+        : Localize("String_TagMatchModeOr", "Tags: Any");
 
     [RelayCommand]
     public async Task ToggleTagMatchMode()
@@ -2502,7 +2576,84 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         if (param is int iv) gb = iv;
         else if (param is string s && int.TryParse(s, out var parsed)) gb = parsed;
         SelectedMaxSizeGb = gb;
+        _autoPageCount = 0;
+        RefreshActiveFilters();
+        if (gb > 0) QueueEnrichment(_fetched, priority: 1);
         RebuildVisible();
+        if (gb > 0 && Results.Count < 12 && HasMoreResults && !IsLoadingMore && !IsSearching)
+        {
+            _ = LoadMoreAsync();
+        }
+    }
+
+    [RelayCommand]
+    public void ApplyQuickPreset(string? preset)
+    {
+        if (string.IsNullOrWhiteSpace(preset)) return;
+
+        bool togglingOff = string.Equals(ActiveQuickPreset, preset, StringComparison.OrdinalIgnoreCase);
+        if (togglingOff)
+        {
+            ClearAllFilters();
+            return;
+        }
+
+        _suppressSearch = true;
+        foreach (var group in FilterGroups) group.ClearSelection();
+        SelectedMaxSizeGb = 0;
+        IsStrictTagAnd = false;
+        OnPropertyChanged(nameof(TagMatchModeLabel));
+        ActiveQuickPreset = preset;
+
+        void ActivateFacet(string groupKey, string optionValue)
+        {
+            var g = FilterGroups.FirstOrDefault(x => x.Key == groupKey);
+            var opt = g?.AllOptions.FirstOrDefault(o => string.Equals(o.Option.Value, optionValue, StringComparison.OrdinalIgnoreCase));
+            if (opt != null)
+            {
+                opt.State = FacetState.Include;
+                g!.Refresh();
+            }
+        }
+
+        switch (preset.ToLowerInvariant())
+        {
+            case "hidden_gems":
+                SelectedStoreList = StoreListOptions.FirstOrDefault(o => string.IsNullOrEmpty(o.Value));
+                SelectedSort = SortOptions.FirstOrDefault(o => string.Equals(o.Value, SteamStoreFacets.SortHiddenGems, StringComparison.OrdinalIgnoreCase))
+                               ?? SelectedSort;
+                IsSortDescending = true;
+                ActivateFacet("rating", "rating_min_80");
+                break;
+
+            case "my_pc":
+                ActivateFacet("requirements", "minimum");
+                if (OperatingSystem.IsWindows()) ActivateFacet("platform", "win");
+                else if (OperatingSystem.IsLinux()) ActivateFacet("platform", "linux");
+                else if (OperatingSystem.IsMacOS()) ActivateFacet("platform", "mac");
+                break;
+
+            case "community_tested":
+                ActivateFacet("content", "community_tested");
+                break;
+
+            case "coop":
+                ActivateFacet("mode", "9");
+                break;
+
+            case "small_10":
+                SelectedMaxSizeGb = 10;
+                break;
+
+            case "small_50":
+                SelectedMaxSizeGb = 50;
+                break;
+        }
+
+        CurrentPage = 1;
+        _suppressSearch = false;
+        RefreshActiveFilters();
+        _ = RunSearchAsync();
     }
 
     /// <summary>
@@ -2663,7 +2814,9 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             if (!CanChooseSort) return false;
 
             var value = SelectedSort?.Value;
-            return !string.IsNullOrEmpty(value);
+            return !string.IsNullOrEmpty(value)
+                && !SteamStoreFacets.IsDownloadsSort(value)
+                && !SteamStoreFacets.IsHiddenGemsSort(value);
         }
     }
 
@@ -2780,6 +2933,10 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
 
         foreach (var group in FilterGroups) group.ClearSelection();
         SearchQuery = string.Empty;
+        SelectedMaxSizeGb = 0;
+        IsStrictTagAnd = false;
+        ActiveQuickPreset = null;
+        OnPropertyChanged(nameof(TagMatchModeLabel));
         CurrentPage = 1;
         HiddenByContentFilters = 0;
 

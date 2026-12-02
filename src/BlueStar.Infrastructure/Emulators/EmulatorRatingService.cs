@@ -363,7 +363,7 @@ public sealed class EmulatorRatingService : IEmulatorRatingService
             }
         }
 
-        if (anyVersionedData)
+        if (anyVersionedData || recentSet.Count > 0)
         {
             return (versionedPos + versionedNeg) > 0 && versionedPos > versionedNeg;
         }
@@ -371,11 +371,18 @@ public sealed class EmulatorRatingService : IEmulatorRatingService
         return (aggPos + aggNeg) > 0 && aggPos > aggNeg;
     }
 
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<uint, long> _communityFetchTimestamps = new();
+
     /// <inheritdoc />
     public async Task<bool> IsCommunityTestedAsync(uint appId, IReadOnlyCollection<string> recentVersions, CancellationToken ct = default)
     {
         if (appId == 0) return false;
-        await FetchRemoteRatingsAsync(appId, ct).ConfigureAwait(false);
+        long nowSec = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (!_communityFetchTimestamps.TryGetValue(appId, out long lastFetch) || (nowSec - lastFetch) > 900)
+        {
+            await FetchRemoteRatingsAsync(appId, ct).ConfigureAwait(false);
+            _communityFetchTimestamps[appId] = nowSec;
+        }
         return IsCommunityTested(appId, recentVersions);
     }
 

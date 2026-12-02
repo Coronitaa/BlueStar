@@ -110,14 +110,17 @@ public static class SteamStoreFacets
     /// Relevance is deliberately absent: <c>sort_by=_ASC</c> is byte-for-byte the answer Steam
     /// gives with no sort at all, so it would be a second "no particular order" entry.
     /// </remarks>
+    public const string SortHiddenGems = "HiddenGems";
+
     public static readonly IReadOnlyList<(string Value, string FallbackName)> SortOptions =
     [
-        ("Released", "Release date (newest first)"),
         ("Reviews", "User reviews (best first)"),
-        ("Name", "Name (A-Z)"),
+        (SortHiddenGems, "Hidden gems (high score)"),
+        (SortDownloads, "Downloads (most first)"),
+        ("Released", "Release date (newest first)"),
         ("Price", "Price"),
-        ("DeckCompatDate", "Steam Deck review date (newest first)"),
-        (SortDownloads, "Downloads (most first)")
+        ("Name", "Name (A-Z)"),
+        ("DeckCompatDate", "Steam Deck review date (newest first)")
     ];
 
     /// <summary>
@@ -129,6 +132,9 @@ public static class SteamStoreFacets
     public static bool IsDownloadsSort(string? sortBase) =>
         string.Equals(sortBase, SortDownloads, System.StringComparison.OrdinalIgnoreCase);
 
+    public static bool IsHiddenGemsSort(string? sortBase) =>
+        string.Equals(sortBase, SortHiddenGems, System.StringComparison.OrdinalIgnoreCase);
+
     /// <summary>
     /// The direction Steam actually implements for a field that only has one.
     /// </summary>
@@ -137,6 +143,7 @@ public static class SteamStoreFacets
         if (string.IsNullOrEmpty(sortBase)) return false;
         return string.Equals(sortBase, "Released", System.StringComparison.OrdinalIgnoreCase)
             || string.Equals(sortBase, "Reviews", System.StringComparison.OrdinalIgnoreCase)
+            || IsHiddenGemsSort(sortBase)
             || string.Equals(sortBase, "DeckCompatDate", System.StringComparison.OrdinalIgnoreCase)
             || IsDownloadsSort(sortBase)
             || string.Equals(sortBase, "Deck", System.StringComparison.OrdinalIgnoreCase);
@@ -165,7 +172,7 @@ public static class SteamStoreFacets
     /// </remarks>
     public static string ComposeSort(string? sortBase, bool descending)
     {
-        if (string.IsNullOrEmpty(sortBase) || IsDownloadsSort(sortBase)) return string.Empty;
+        if (string.IsNullOrEmpty(sortBase) || IsDownloadsSort(sortBase) || IsHiddenGemsSort(sortBase)) return string.Empty;
         if (sortBase.StartsWith('_')) return sortBase;
 
         var canonical = sortBase.ToLowerInvariant() switch
