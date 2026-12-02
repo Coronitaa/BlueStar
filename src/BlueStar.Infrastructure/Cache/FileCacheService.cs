@@ -15,6 +15,7 @@ public sealed class FileCacheService : ICacheService
     private readonly string _cachePath;
     private readonly ILogger<FileCacheService> _logger;
     private readonly ConcurrentDictionary<string, CacheEntry<object>> _memoryCache = new(StringComparer.Ordinal);
+    private long _accessSequence;
     private const int MaxL1Entries = 1000;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -62,6 +63,7 @@ public sealed class FileCacheService : ICacheService
 
             if (memEntry.Value is T typedValue)
             {
+                memEntry.Touch(Interlocked.Increment(ref _accessSequence));
                 return typedValue;
             }
             if (memEntry.Value is JsonElement jsonElement)
@@ -71,7 +73,9 @@ public sealed class FileCacheService : ICacheService
                     var converted = jsonElement.Deserialize<T>(JsonOptions);
                     if (converted is not null)
                     {
-                        _memoryCache[key] = new CacheEntry<object> { Value = converted, ExpiresAt = memEntry.ExpiresAt };
+                        var updated = new CacheEntry<object> { Value = converted, ExpiresAt = memEntry.ExpiresAt };
+                        updated.Touch(Interlocked.Increment(ref _accessSequence));
+                        _memoryCache[key] = updated;
                         return converted;
                     }
                 }
@@ -111,7 +115,9 @@ public sealed class FileCacheService : ICacheService
                 {
                     PruneL1Cache();
                 }
-                _memoryCache[key] = new CacheEntry<object> { Value = entry.Value, ExpiresAt = entry.ExpiresAt };
+                var mem = new CacheEntry<object> { Value = entry.Value, ExpiresAt = entry.ExpiresAt };
+                mem.Touch(Interlocked.Increment(ref _accessSequence));
+                _memoryCache[key] = mem;
             }
 
             return entry.Value;
@@ -144,7 +150,9 @@ public sealed class FileCacheService : ICacheService
             {
                 PruneL1Cache();
             }
-            _memoryCache[key] = new CacheEntry<object> { Value = value, ExpiresAt = expiresAt };
+            var mem = new CacheEntry<object> { Value = value, ExpiresAt = expiresAt };
+            mem.Touch(Interlocked.Increment(ref _accessSequence));
+            _memoryCache[key] = mem;
         }
 
         // 2. Persist to L2 Disk Cache atomically
@@ -258,10 +266,15 @@ public sealed class FileCacheService : ICacheService
             _memoryCache.TryRemove(k, out _);
         }
 
-        // If still over limit, drop oldest entries
+        // If still over limit, drop least-recently-used entries
         if (_memoryCache.Count >= MaxL1Entries)
         {
-            var excessKeys = _memoryCache.Keys.Take(200).ToList();
+            int removeCount = Math.Max(1, _memoryCache.Count - MaxL1Entries + 200);
+            var excessKeys = _memoryCache
+                .OrderBy(kvp => kvp.Value.LastAccessSeq)
+                .Take(removeCount)
+                .Select(kvp => kvp.Key)
+                .ToList();
             foreach (var k in excessKeys)
             {
                 _memoryCache.TryRemove(k, out _);
@@ -278,7 +291,10 @@ public sealed class FileCacheService : ICacheService
 
     private sealed record CacheEntry<T>
     {
+        private long _lastAccessSeq;
         public T? Value { get; init; }
         public DateTimeOffset? ExpiresAt { get; init; }
+        public long LastAccessSeq => Interlocked.Read(ref _lastAccessSeq);
+        public void Touch(long seq) => Interlocked.Exchange(ref _lastAccessSeq, seq);
     }
 }

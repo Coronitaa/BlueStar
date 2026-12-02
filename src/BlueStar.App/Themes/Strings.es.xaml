@@ -1894,4 +1894,6 @@
     <sys:String x:Key="String_DebugReportErrorStatusFormat">Error al generar el informe: {0}</sys:String>
     <sys:String x:Key="String_DebugReportFailedTitle">Error al generar el informe</sys:String>
     <sys:String x:Key="String_DebugOpenFolderErrorFormat">No se pudo abrir la carpeta: {0}</sys:String>
+    <sys:String x:Key="String_CommunityTelemetryLabel">Compartir estadísticas anónimas de juegos (opcional)</sys:String>
+    <sys:String x:Key="String_CommunityTelemetryDesc">Desactivado por defecto. Si lo activás, envía solo AppID, nombre del juego y duración de sesión (3+ min) para armar el ranking comunitario. No se envían cuentas ni datos personales.</sys:String>
 </ResourceDictionary>

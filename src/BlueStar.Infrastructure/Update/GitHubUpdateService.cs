@@ -409,15 +409,18 @@ public class GitHubUpdateService : IUpdateService
 
         _logger.LogInformation("Downloading update v{Version} from {Url}", update.Version, update.DownloadUrl);
 
+        string? actualSha256 = null;
         {
             using var response = await _httpClient.GetAsync(update.DownloadUrl, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
             response.EnsureSuccessStatusCode();
 
             var totalBytes = response.Content.Headers.ContentLength ?? update.FileSize;
             using var contentStream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-            using var fileStream = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None, 8192, true);
+            const int CopyBufferSize = 81920;
+            using var fileStream = new FileStream(destPath, FileMode.Create, FileAccess.Write, FileShare.None, CopyBufferSize, true);
+            using var sha256 = update.Sha256 != null ? IncrementalHash.CreateHash(HashAlgorithmName.SHA256) : null;
 
-            var buffer = new byte[8192];
+            var buffer = new byte[CopyBufferSize];
             long totalRead = 0;
             int bytesRead;
 
@@ -425,6 +428,7 @@ public class GitHubUpdateService : IUpdateService
 
             while ((bytesRead = await contentStream.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
             {
+                sha256?.AppendData(buffer, 0, bytesRead);
                 await fileStream.WriteAsync(buffer.AsMemory(0, bytesRead), ct).ConfigureAwait(false);
                 totalRead += bytesRead;
 
@@ -444,19 +448,19 @@ public class GitHubUpdateService : IUpdateService
                     });
                 }
             }
+
+            if (sha256 != null)
+            {
+                actualSha256 = Convert.ToHexStringLower(sha256.GetHashAndReset());
+            }
         }
 
         // The installer runs silently afterwards, so a corrupted or altered download must never get that far.
-        if (update.Sha256 != null)
+        if (update.Sha256 != null && actualSha256 != null &&
+            !string.Equals(actualSha256, update.Sha256, StringComparison.OrdinalIgnoreCase))
         {
-            string actual;
-            await using (var downloaded = File.OpenRead(destPath))
-                actual = Convert.ToHexStringLower(await SHA256.HashDataAsync(downloaded, ct).ConfigureAwait(false));
-            if (!string.Equals(actual, update.Sha256, StringComparison.OrdinalIgnoreCase))
-            {
-                File.Delete(destPath);
-                throw new InvalidDataException($"Update download is corrupted: SHA-256 {actual} does not match the release ({update.Sha256}).");
-            }
+            File.Delete(destPath);
+            throw new InvalidDataException($"Update download is corrupted: SHA-256 {actualSha256} does not match the release ({update.Sha256}).");
         }
 
         // Save pending update marker so relaunch can apply if app closes

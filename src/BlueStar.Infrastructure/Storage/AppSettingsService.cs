@@ -594,6 +594,15 @@ public sealed class AppSettingsService
         await SaveAsync().ConfigureAwait(false);
     }
 
+    /// <summary>Whether anonymous community library/playtime statistics are shared with the community worker (opt-in, default false).</summary>
+    public bool EnableCommunityTelemetry => _current.EnableCommunityTelemetry;
+
+    public async Task SetEnableCommunityTelemetryAsync(bool enabled)
+    {
+        lock (_updateGate) _current = _current with { EnableCommunityTelemetry = enabled };
+        await SaveAsync().ConfigureAwait(false);
+    }
+
     public DateTimeOffset? LastCommunitySyncUtc => _current.LastCommunitySyncUtc;
 
     public async Task SetLastCommunitySyncUtcAsync(DateTimeOffset timestamp)
@@ -621,6 +630,7 @@ public sealed class AppSettingsService
         public bool CheckSystemRequirementsOnStartup { get; init; } = true;
         public bool EnableAdvancedBuildOptions { get; init; } = false;
         public bool EnableDebugSystem { get; init; } = false;
+        public bool EnableCommunityTelemetry { get; init; } = false;
         public string? CatalogManifestUrl { get; init; }
         public DateTimeOffset? LastCommunitySyncUtc { get; init; }
         public BlueStar.Core.Models.CompatSettings? Compat { get; init; }

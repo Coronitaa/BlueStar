@@ -910,7 +910,7 @@
                                                 </Border>
 
                                                 <!-- DRM Filter Toggle -->
-                                                <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}" Padding="12,10">
+                                                <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}" Padding="12,10" Margin="0,0,0,10">
                                                     <Grid>
                                                         <Grid.ColumnDefinitions>
                                                             <ColumnDefinition Width="*"/>
@@ -923,6 +923,25 @@
                                                         </StackPanel>
                                                         <CheckBox Grid.Column="1"
                                                                   IsChecked="{Binding ShowDrmContent, Mode=TwoWay}"
+                                                                  Style="{StaticResource DarkCheckBox}"
+                                                                  VerticalAlignment="Center"/>
+                                                    </Grid>
+                                                </Border>
+
+                                                <!-- Opt-in Community Telemetry Toggle -->
+                                                <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}" Padding="12,10">
+                                                    <Grid>
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="*"/>
+                                                            <ColumnDefinition Width="Auto"/>
+                                                        </Grid.ColumnDefinitions>
+                                                        <StackPanel Grid.Column="0" Margin="0,0,12,0" VerticalAlignment="Center">
+                                                            <TextBlock Text="{DynamicResource String_CommunityTelemetryLabel}" FontWeight="SemiBold" FontSize="13" Foreground="{StaticResource PrimaryTextBrush}" Margin="0,0,0,2"/>
+                                                            <TextBlock Text="{DynamicResource String_CommunityTelemetryDesc}"
+                                                                       Style="{StaticResource Muted}" TextWrapping="Wrap"/>
+                                                        </StackPanel>
+                                                        <CheckBox Grid.Column="1"
+                                                                  IsChecked="{Binding EnableCommunityTelemetry, Mode=TwoWay}"
                                                                   Style="{StaticResource DarkCheckBox}"
                                                                   VerticalAlignment="Center"/>
                                                     </Grid>

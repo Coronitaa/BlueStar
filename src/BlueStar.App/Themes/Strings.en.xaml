@@ -1895,4 +1895,6 @@
     <sys:String x:Key="String_DebugReportErrorStatusFormat">Error generating report: {0}</sys:String>
     <sys:String x:Key="String_DebugReportFailedTitle">Report Generation Failed</sys:String>
     <sys:String x:Key="String_DebugOpenFolderErrorFormat">Could not open folder: {0}</sys:String>
+    <sys:String x:Key="String_CommunityTelemetryLabel">Share anonymous community game stats (opt-in)</sys:String>
+    <sys:String x:Key="String_CommunityTelemetryDesc">Disabled by default. When enabled, sends only AppID, game title, and session duration (3+ min) to power the community most-downloaded rankings. No account or personal data is sent.</sys:String>
 </ResourceDictionary>

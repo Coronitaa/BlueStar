@@ -157,14 +157,9 @@ public partial class App : Application
             Console.WriteLine($"[FATAL DISPATCHER ERROR] {args.Exception}");
         };
 
-        AppDomain.CurrentDomain.FirstChanceException += (s, args) =>
-        {
-            if (args.Exception is InvalidOperationException ex && ex.Message.Contains("Foreground"))
-            {
-                Log.Fatal(ex, "[FIRST CHANCE FOREGROUND ERROR] {Message}\nStackTrace:\n{StackTrace}", ex.Message, ex.StackTrace);
-                Console.WriteLine($"[FIRST CHANCE FOREGROUND ERROR] {ex.Message}\n{ex.StackTrace}");
-            }
-        };
+        // Track incomplete startups so repeated crashes activate --safe-mode automatically
+        var startupState = new BlueStar.Infrastructure.Services.StartupStateManager();
+        var isSafeMode = startupState.BeginStartup(e.Args);
 
         // Build DI container
         var services = new ServiceCollection();
@@ -199,11 +194,21 @@ public partial class App : Application
         Services = services.BuildServiceProvider();
 
         // Before the first view: styles and views pick the theme brushes up when they are created.
+        var appSettings = Services.GetRequiredService<BlueStar.Infrastructure.Storage.AppSettingsService>();
+        if (appSettings.EnableDebugSystem)
+        {
+            AppDomain.CurrentDomain.FirstChanceException += (_, args) =>
+            {
+                if (args.Exception is InvalidOperationException ex && ex.Message.Contains("Foreground"))
+                    Log.Fatal(ex, "[FIRST CHANCE FOREGROUND ERROR] {Message}\nStackTrace:\n{StackTrace}", ex.Message, ex.StackTrace);
+            };
+        }
+
         Services.GetRequiredService<BlueStar.App.Services.AppearanceService>().Apply(Resources);
-        // Code-driven motion follows the animations setting live.
+        // Code-driven motion follows the animations setting live (disabled in --safe-mode).
         var appearance = Services.GetRequiredService<BlueStar.App.Services.AppearanceService>();
-        BlueStar.App.Helpers.MotionPolicy.SetAppSetting(appearance.AnimationsEnabled);
-        appearance.AnimationsChanged += (_, _) => BlueStar.App.Helpers.MotionPolicy.SetAppSetting(appearance.AnimationsEnabled);
+        BlueStar.App.Helpers.MotionPolicy.SetAppSetting(!isSafeMode && appearance.AnimationsEnabled);
+        appearance.AnimationsChanged += (_, _) => BlueStar.App.Helpers.MotionPolicy.SetAppSetting(!isSafeMode && appearance.AnimationsEnabled);
         // Pages read the live variants from PageLayoutState; the service keeps it current.
         Services.GetRequiredService<BlueStar.App.Services.PageLayoutService>();
 
@@ -279,9 +284,13 @@ public partial class App : Application
         if (MainWindow != null)
         {
             var processAgeMs = (long)(DateTime.Now - System.Diagnostics.Process.GetCurrentProcess().StartTime).TotalMilliseconds;
-            MainWindow.ContentRendered += (_, _) => Log.Information(
-                "Startup: services {Services} ms, main window created {Created} ms, first frame {Frame} ms in OnStartup ({Process} ms since process start)",
-                servicesReadyMs, windowCreatedMs, startupClock.ElapsedMilliseconds, processAgeMs);
+            MainWindow.ContentRendered += (_, _) =>
+            {
+                startupState.MarkFirstFrameSucceeded();
+                Log.Information(
+                    "Startup: services {Services} ms, main window created {Created} ms, first frame {Frame} ms in OnStartup ({Process} ms since process start, SafeMode={SafeMode})",
+                    servicesReadyMs, windowCreatedMs, startupClock.ElapsedMilliseconds, processAgeMs, isSafeMode);
+            };
         }
 
         // The debug console is its own top-level window. Under the old OnLastWindowClose mode,

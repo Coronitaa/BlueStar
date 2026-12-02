@@ -120,69 +120,102 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
                 await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
-            // CRITICAL: Ensure columns exist on pre-existing database tables BEFORE creating indexes on them
-            using (var altCmd = connection.CreateCommand())
+            const int TargetSchemaVersion = 2;
+            int currentVersion = 0;
+            using (var verCmd = connection.CreateCommand())
             {
-                altCmd.CommandText = "ALTER TABLE apps ADD COLUMN release_date_utc INTEGER;";
-                try { await altCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false); } catch { }
-                altCmd.CommandText = "ALTER TABLE apps ADD COLUMN price_cents INTEGER;";
-                try { await altCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false); } catch { }
-                altCmd.CommandText = "ALTER TABLE apps ADD COLUMN drm_name TEXT;";
-                try { await altCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false); } catch { }
-                altCmd.CommandText = "ALTER TABLE apps ADD COLUMN launcher_name TEXT;";
-                try { await altCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false); } catch { }
-                altCmd.CommandText = "ALTER TABLE apps ADD COLUMN dlc_count INTEGER DEFAULT 0;";
-                try { await altCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false); } catch { }
-                altCmd.CommandText = "ALTER TABLE apps ADD COLUMN anticheat_name TEXT;";
-                try { await altCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false); } catch { }
-                altCmd.CommandText = "ALTER TABLE apps ADD COLUMN account_name TEXT;";
-                try { await altCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false); } catch { }
-                altCmd.CommandText = "ALTER TABLE apps ADD COLUMN eula_name TEXT;";
-                try { await altCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false); } catch { }
-                altCmd.CommandText = "ALTER TABLE apps ADD COLUMN is_enriched INTEGER DEFAULT 0;";
-                try { await altCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false); } catch { }
+                verCmd.CommandText = "PRAGMA user_version;";
+                var verObj = await verCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+                if (verObj != null && verObj != DBNull.Value)
+                    currentVersion = Convert.ToInt32(verObj, CultureInfo.InvariantCulture);
             }
 
-            // Backfill release_date_utc and price_cents for legacy rows if any exist
-            using (var backfillCmd = connection.CreateCommand())
+            // Migrate legacy columns/backfill only when upgrading from schema v0/v1
+            if (currentVersion < TargetSchemaVersion)
             {
-                backfillCmd.CommandText = """
-                    SELECT app_id, release_date_text, price_text 
-                    FROM apps 
-                    WHERE (release_date_utc IS NULL AND release_date_text IS NOT NULL AND release_date_text != '')
-                       OR (price_cents IS NULL AND price_text IS NOT NULL AND price_text != '');
+                using (var altCmd = connection.CreateCommand())
+                {
+                    foreach (var alterSql in new[]
+                    {
+                        "ALTER TABLE apps ADD COLUMN release_date_utc INTEGER;",
+                        "ALTER TABLE apps ADD COLUMN price_cents INTEGER;",
+                        "ALTER TABLE apps ADD COLUMN drm_name TEXT;",
+                        "ALTER TABLE apps ADD COLUMN launcher_name TEXT;",
+                        "ALTER TABLE apps ADD COLUMN dlc_count INTEGER DEFAULT 0;",
+                        "ALTER TABLE apps ADD COLUMN anticheat_name TEXT;",
+                        "ALTER TABLE apps ADD COLUMN account_name TEXT;",
+                        "ALTER TABLE apps ADD COLUMN eula_name TEXT;",
+                        "ALTER TABLE apps ADD COLUMN is_enriched INTEGER DEFAULT 0;"
+                    })
+                    {
+                        altCmd.CommandText = alterSql;
+                        try { await altCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false); } catch { }
+                    }
+                }
+
+                // Backfill release_date_utc and price_cents for legacy rows if any exist
+                using (var backfillCmd = connection.CreateCommand())
+                {
+                    backfillCmd.CommandText = """
+                        SELECT app_id, release_date_text, price_text 
+                        FROM apps 
+                        WHERE (release_date_utc IS NULL AND release_date_text IS NOT NULL AND release_date_text != '')
+                           OR (price_cents IS NULL AND price_text IS NOT NULL AND price_text != '');
+                        """;
+                    var toUpdate = new List<(uint id, long? relUtc, int? prcCents)>();
+                    using (var reader = await backfillCmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+                    {
+                        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                        {
+                            var id = (uint)reader.GetInt64(0);
+                            var relText = reader.IsDBNull(1) ? null : reader.GetString(1);
+                            var prcText = reader.IsDBNull(2) ? null : reader.GetString(2);
+                            toUpdate.Add((id, ParseReleaseDateToUtcSeconds(relText), ParsePriceToCents(prcText)));
+                        }
+                    }
+
+                    if (toUpdate.Count > 0)
+                    {
+                        using var updateTx = connection.BeginTransaction();
+                        using var upCmd = connection.CreateCommand();
+                        upCmd.Transaction = updateTx;
+                        upCmd.CommandText = "UPDATE apps SET release_date_utc = @rel, price_cents = @prc WHERE app_id = @id;";
+                        var pId = upCmd.Parameters.Add("@id", Microsoft.Data.Sqlite.SqliteType.Integer);
+                        var pRel = upCmd.Parameters.Add("@rel", Microsoft.Data.Sqlite.SqliteType.Integer);
+                        var pPrc = upCmd.Parameters.Add("@prc", Microsoft.Data.Sqlite.SqliteType.Integer);
+
+                        foreach (var (id, rel, prc) in toUpdate)
+                        {
+                            pId.Value = id;
+                            pRel.Value = rel.HasValue ? rel.Value : DBNull.Value;
+                            pPrc.Value = prc.HasValue ? prc.Value : DBNull.Value;
+                            await upCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                        }
+                        await updateTx.CommitAsync(ct).ConfigureAwait(false);
+                    }
+                }
+            }
+
+            // Normalized tag index table (v2): replaces full-table tag_ids LIKE scans
+            using (var tagTableCmd = connection.CreateCommand())
+            {
+                tagTableCmd.CommandText = """
+                    CREATE TABLE IF NOT EXISTS app_tags (
+                        tag_id INTEGER NOT NULL,
+                        app_id INTEGER NOT NULL,
+                        PRIMARY KEY (tag_id, app_id)
+                    ) WITHOUT ROWID;
+                    CREATE INDEX IF NOT EXISTS idx_app_tags_app ON app_tags(app_id);
                     """;
-                var toUpdate = new List<(uint id, long? relUtc, int? prcCents)>();
-                using (var reader = await backfillCmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
-                {
-                    while (await reader.ReadAsync(ct).ConfigureAwait(false))
-                    {
-                        var id = (uint)reader.GetInt64(0);
-                        var relText = reader.IsDBNull(1) ? null : reader.GetString(1);
-                        var prcText = reader.IsDBNull(2) ? null : reader.GetString(2);
-                        toUpdate.Add((id, ParseReleaseDateToUtcSeconds(relText), ParsePriceToCents(prcText)));
-                    }
-                }
+                await tagTableCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
 
-                if (toUpdate.Count > 0)
-                {
-                    using var updateTx = connection.BeginTransaction();
-                    using var upCmd = connection.CreateCommand();
-                    upCmd.Transaction = updateTx;
-                    upCmd.CommandText = "UPDATE apps SET release_date_utc = @rel, price_cents = @prc WHERE app_id = @id;";
-                    var pId = upCmd.Parameters.Add("@id", Microsoft.Data.Sqlite.SqliteType.Integer);
-                    var pRel = upCmd.Parameters.Add("@rel", Microsoft.Data.Sqlite.SqliteType.Integer);
-                    var pPrc = upCmd.Parameters.Add("@prc", Microsoft.Data.Sqlite.SqliteType.Integer);
-
-                    foreach (var (id, rel, prc) in toUpdate)
-                    {
-                        pId.Value = id;
-                        pRel.Value = rel.HasValue ? rel.Value : DBNull.Value;
-                        pPrc.Value = prc.HasValue ? prc.Value : DBNull.Value;
-                        await upCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-                    }
-                    await updateTx.CommitAsync(ct).ConfigureAwait(false);
-                }
+            if (currentVersion < TargetSchemaVersion)
+            {
+                await BackfillAppTagsIfNeededAsync(connection, ct).ConfigureAwait(false);
+                using var setVerCmd = connection.CreateCommand();
+                setVerCmd.CommandText = $"PRAGMA user_version = {TargetSchemaVersion};";
+                await setVerCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
             bool ftsExisted;
@@ -444,6 +477,11 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
             pIsEnriched.Value = app.IsEnriched ? 1 : 0;
 
             await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+            if (app.TagIds.Count > 0)
+            {
+                await SyncAppTagsAsync(connection, transaction, app.AppId, app.TagIds, ct).ConfigureAwait(false);
+            }
         }
 
             await transaction.CommitAsync(ct).ConfigureAwait(false);
@@ -650,11 +688,11 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
 
             if (hasGames && !hasSoftware)
             {
-                whereClauses.Add("(LOWER(a.app_type) = 'game' AND a.tag_ids NOT LIKE '%,8013,%' AND a.tag_ids NOT LIKE '%,87,%' AND a.tag_ids NOT LIKE '%,84,%' AND a.tag_ids NOT LIKE '%,872,%' AND a.tag_ids NOT LIKE '%,1027,%')");
+                whereClauses.Add("(LOWER(a.app_type) = 'game' AND NOT EXISTS (SELECT 1 FROM app_tags t WHERE t.app_id = a.app_id AND t.tag_id IN (8013, 87, 84, 872, 1027)))");
             }
             else if (hasSoftware && !hasGames)
             {
-                whereClauses.Add("(LOWER(a.app_type) IN ('software', 'application', 'tool', 'utility') OR a.tag_ids LIKE '%,8013,%' OR a.tag_ids LIKE '%,87,%' OR a.tag_ids LIKE '%,84,%' OR a.tag_ids LIKE '%,872,%' OR a.tag_ids LIKE '%,1027,%' OR a.tag_ids LIKE '%,784,%' OR a.tag_ids LIKE '%,1445,%')");
+                whereClauses.Add("(LOWER(a.app_type) IN ('software', 'application', 'tool', 'utility') OR EXISTS (SELECT 1 FROM app_tags t WHERE t.app_id = a.app_id AND t.tag_id IN (8013, 87, 84, 872, 1027, 784, 1445)))");
             }
         }
 
@@ -694,27 +732,27 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
             parameters.Add(new SqliteParameter("@maxRating", query.MaxRatingPercent.Value));
         }
 
-        // Tags included
+        // Tags included (indexed via app_tags)
         if (query.IncludedTagIds != null && query.IncludedTagIds.Count > 0)
         {
             var idx = 0;
             foreach (var tagId in query.IncludedTagIds)
             {
                 var pName = $"@incTag{idx++}";
-                whereClauses.Add($"a.tag_ids LIKE {pName}");
-                parameters.Add(new SqliteParameter(pName, $"%,{tagId},%"));
+                whereClauses.Add($"EXISTS (SELECT 1 FROM app_tags t WHERE t.app_id = a.app_id AND t.tag_id = {pName})");
+                parameters.Add(new SqliteParameter(pName, tagId));
             }
         }
 
-        // Tags excluded
+        // Tags excluded (indexed via app_tags)
         if (query.ExcludedTagIds != null && query.ExcludedTagIds.Count > 0)
         {
             var idx = 0;
             foreach (var tagId in query.ExcludedTagIds)
             {
                 var pName = $"@excTag{idx++}";
-                whereClauses.Add($"(a.tag_ids IS NULL OR a.tag_ids NOT LIKE {pName})");
-                parameters.Add(new SqliteParameter(pName, $"%,{tagId},%"));
+                whereClauses.Add($"NOT EXISTS (SELECT 1 FROM app_tags t WHERE t.app_id = a.app_id AND t.tag_id = {pName})");
+                parameters.Add(new SqliteParameter(pName, tagId));
             }
         }
 
@@ -750,42 +788,49 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
             ? "WHERE " + string.Join(" AND ", whereClauses)
             : string.Empty;
 
-        // 1. Total count
+        // 1. Total count + single-pass hidden count (avoiding a second full table scan)
         int totalCount = 0;
-        using (var countCmd = connection.CreateCommand())
+        int hiddenCount = 0;
+        bool computeHidden = query.HideAdult == true || query.NoDrm == true;
+        if (computeHidden)
         {
+            var baseClauses = whereClauses
+                .Where(c => c != "a.is_nsfw = 0" && !c.Contains("a.has_drm"))
+                .ToList();
+            var baseWhereSql = baseClauses.Count > 0
+                ? "WHERE " + string.Join(" AND ", baseClauses)
+                : string.Empty;
+            var hiddenPredicateParts = new List<string>();
+            if (query.HideAdult == true) hiddenPredicateParts.Add("a.is_nsfw = 0");
+            if (query.NoDrm == true) hiddenPredicateParts.Add("(a.has_drm = 0 AND (a.drm_name IS NULL OR a.drm_name = ''))");
+            var passPredicate = string.Join(" AND ", hiddenPredicateParts);
+
+            using var countCmd = connection.CreateCommand();
+            countCmd.CommandText = $"""
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN {passPredicate} THEN 1 ELSE 0 END), 0)
+                {fromClause} {baseWhereSql};
+                """;
+            foreach (var p in parameters) countCmd.Parameters.Add(p);
+
+            using var reader = await countCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            if (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                var unfilteredTotal = reader.IsDBNull(0) ? 0 : reader.GetInt32(0);
+                totalCount = reader.IsDBNull(1) ? 0 : reader.GetInt32(1);
+                hiddenCount = Math.Max(0, unfilteredTotal - totalCount);
+            }
+        }
+        else
+        {
+            using var countCmd = connection.CreateCommand();
             countCmd.CommandText = $"SELECT COUNT(*) {fromClause} {whereSql};";
             foreach (var p in parameters) countCmd.Parameters.Add(p);
 
             var countRes = await countCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
             if (countRes is long l) totalCount = (int)l;
             else if (countRes is int i) totalCount = i;
-        }
-
-        // Hidden count calculation (unfiltered total - totalCount)
-        int hiddenCount = 0;
-        if (query.HideAdult == true || query.NoDrm == true)
-        {
-            var unfilteredClauses = whereClauses
-                .Where(c => c != "a.is_nsfw = 0" && !c.Contains("a.has_drm"))
-                .ToList();
-
-            var unfilteredWhereSql = unfilteredClauses.Count > 0
-                ? "WHERE " + string.Join(" AND ", unfilteredClauses)
-                : string.Empty;
-
-            using (var unfilterCmd = connection.CreateCommand())
-            {
-                unfilterCmd.CommandText = $"SELECT COUNT(*) {fromClause} {unfilteredWhereSql};";
-                foreach (var p in parameters) unfilterCmd.Parameters.Add(new SqliteParameter(p.ParameterName, p.Value));
-
-                var unfilterRes = await unfilterCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
-                int unfilteredTotal = 0;
-                if (unfilterRes is long ul) unfilteredTotal = (int)ul;
-                else if (unfilterRes is int ui) unfilteredTotal = ui;
-
-                hiddenCount = Math.Max(0, unfilteredTotal - totalCount);
-            }
         }
 
         // 2. Sorting
@@ -902,8 +947,6 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
         try
         {
             SqliteConnection.ClearAllPools();
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
 
             // 1. Copy candidate to staging
             SafeFileCopy(sqliteFilePath, stagingPath, overwrite: true);
@@ -1140,17 +1183,97 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
         using var connection = new SqliteConnection(_connectionString);
         await connection.OpenAsync(ct).ConfigureAwait(false);
 
-        foreach (var tagId in distinct)
+        using var cmd = connection.CreateCommand();
+        var paramNames = new List<string>(distinct.Count);
+        for (int i = 0; i < distinct.Count; i++)
         {
-            ct.ThrowIfCancellationRequested();
-            using var cmd = connection.CreateCommand();
-            cmd.CommandText = "SELECT COUNT(*) FROM apps WHERE tag_ids LIKE @pat";
-            cmd.Parameters.AddWithValue("@pat", $"%,{tagId},%");
-            var scalar = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
-            result[tagId] = scalar != null && scalar != DBNull.Value ? Convert.ToInt32(scalar) : 0;
+            var pName = $"@t{i}";
+            paramNames.Add(pName);
+            cmd.Parameters.AddWithValue(pName, distinct[i]);
+            result[distinct[i]] = 0;
+        }
+
+        cmd.CommandText = $"SELECT tag_id, COUNT(*) FROM app_tags WHERE tag_id IN ({string.Join(',', paramNames)}) GROUP BY tag_id;";
+        using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            result[reader.GetInt32(0)] = reader.GetInt32(1);
         }
 
         return result;
+    }
+
+    private static async Task SyncAppTagsAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        uint appId,
+        IReadOnlyList<int> tagIds,
+        CancellationToken ct)
+    {
+        using (var delCmd = connection.CreateCommand())
+        {
+            delCmd.Transaction = transaction;
+            delCmd.CommandText = "DELETE FROM app_tags WHERE app_id = @id;";
+            delCmd.Parameters.AddWithValue("@id", appId);
+            await delCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        using var insCmd = connection.CreateCommand();
+        insCmd.Transaction = transaction;
+        insCmd.CommandText = "INSERT OR IGNORE INTO app_tags (tag_id, app_id) VALUES (@tid, @aid);";
+        var pTid = insCmd.Parameters.Add("@tid", SqliteType.Integer);
+        var pAid = insCmd.Parameters.Add("@aid", SqliteType.Integer);
+        pAid.Value = appId;
+
+        foreach (var tid in tagIds.Distinct())
+        {
+            pTid.Value = tid;
+            await insCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task BackfillAppTagsIfNeededAsync(SqliteConnection connection, CancellationToken ct)
+    {
+        using var countCmd = connection.CreateCommand();
+        countCmd.CommandText = "SELECT 1 FROM app_tags LIMIT 1;";
+        if (await countCmd.ExecuteScalarAsync(ct).ConfigureAwait(false) != null)
+            return;
+
+        using var readCmd = connection.CreateCommand();
+        readCmd.CommandText = "SELECT app_id, tag_ids FROM apps WHERE tag_ids IS NOT NULL AND tag_ids != '';";
+        var pending = new List<(uint appId, string tags)>();
+        using (var reader = await readCmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+        {
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                pending.Add(((uint)reader.GetInt64(0), reader.GetString(1)));
+            }
+        }
+
+        if (pending.Count == 0) return;
+
+        using var tx = connection.BeginTransaction();
+        using var insCmd = connection.CreateCommand();
+        insCmd.Transaction = tx;
+        insCmd.CommandText = "INSERT OR IGNORE INTO app_tags (tag_id, app_id) VALUES (@tid, @aid);";
+        var pTid = insCmd.Parameters.Add("@tid", SqliteType.Integer);
+        var pAid = insCmd.Parameters.Add("@aid", SqliteType.Integer);
+
+        foreach (var (appId, tags) in pending)
+        {
+            pAid.Value = appId;
+            var parts = tags.Split(',', StringSplitOptions.RemoveEmptyEntries);
+            foreach (var part in parts)
+            {
+                if (int.TryParse(part, NumberStyles.Integer, CultureInfo.InvariantCulture, out var tid))
+                {
+                    pTid.Value = tid;
+                    await insCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+            }
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
     }
 
     private static CatalogAppItem ReadApp(SqliteDataReader reader)
@@ -1418,6 +1541,15 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
                 pIsEnriched.Value = item.IsEnriched ? 1 : 0;
 
                 await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(item.TagIds))
+                {
+                    var parsed = item.TagIds.Split(',', StringSplitOptions.RemoveEmptyEntries)
+                        .Select(s => int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v : -1)
+                        .Where(v => v >= 0)
+                        .ToList();
+                    if (parsed.Count > 0)
+                        await SyncAppTagsAsync(connection, tx, item.AppId, parsed, ct).ConfigureAwait(false);
+                }
             }
 
             await tx.CommitAsync(ct).ConfigureAwait(false);

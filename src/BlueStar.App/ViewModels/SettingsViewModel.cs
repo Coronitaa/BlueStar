@@ -318,6 +318,14 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
         _ = _appSettings.SetEnableDebugSystemAsync(value);
     }
 
+    [ObservableProperty]
+    private bool _enableCommunityTelemetry;
+
+    partial void OnEnableCommunityTelemetryChanged(bool value)
+    {
+        _ = _appSettings.SetEnableCommunityTelemetryAsync(value);
+    }
+
     public ObservableCollection<SortOptionItem> ExploreStoreListOptions { get; } = [];
     public ObservableCollection<SortOptionItem> ExploreSortOptions { get; } = [];
     public ObservableCollection<SortOptionItem> ExploreSortDirectionOptions { get; } = [];
@@ -471,6 +479,7 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
         ShowNsfwContent = _appSettings.ShowNsfwContent;
         ShowDrmContent = _appSettings.ShowDrmContent;
         EnableDebugSystem = _appSettings.EnableDebugSystem;
+        EnableCommunityTelemetry = _appSettings.EnableCommunityTelemetry;
         CheckSystemRequirementsOnStartup = _appSettings.CheckSystemRequirementsOnStartup;
 
         DefaultApiUrl = _appSettings.DefaultApiUrl;

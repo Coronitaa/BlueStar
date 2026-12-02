@@ -641,7 +641,7 @@ public class CommunityStatsService : ICommunityStatsService
     /// <inheritdoc />
     public async Task ReportInstanceAddedAsync(uint appId, string name, CancellationToken ct = default)
     {
-        if (appId <= 0 || IsCircuitOpen()) return;
+        if (!_settingsService.EnableCommunityTelemetry || appId <= 0 || IsCircuitOpen()) return;
 
         // Rate limit: at most once per AppId per 24 hours per machine to protect Cloudflare KV limits
         if (_reportedInstances.TryGetValue(appId, out var lastReported) &&
@@ -676,7 +676,7 @@ public class CommunityStatsService : ICommunityStatsService
     /// <inheritdoc />
     public async Task ReportGamePlayAsync(int appId, string name, TimeSpan duration, CancellationToken ct = default)
     {
-        if (appId <= 0 || IsCircuitOpen()) return;
+        if (!_settingsService.EnableCommunityTelemetry || appId <= 0 || IsCircuitOpen()) return;
 
         // Rate limit & filter: ignore short test launches under 3 minutes
         if (duration.TotalMinutes < 3)
@@ -727,7 +727,7 @@ public class CommunityStatsService : ICommunityStatsService
     /// <inheritdoc />
     public async Task SyncInstancesAsync(IEnumerable<GameInstance> instances, CancellationToken ct = default)
     {
-        if (instances == null || IsCircuitOpen()) return;
+        if (!_settingsService.EnableCommunityTelemetry || instances == null || IsCircuitOpen()) return;
 
         // 24-hour rate limit on instance syncing to protect Cloudflare KV free tier
         var lastSync = _settingsService.LastCommunitySyncUtc;
