@@ -31,6 +31,9 @@ public sealed class ReFixUpdateService : IReFixUpdateService
     private readonly IEmulatorLifecycleService? _emulatorLifecycleService;
     private readonly IEmulatorRatingService? _emulatorRatingService;
     private readonly ILogger<ReFixUpdateService> _logger;
+    private IReadOnlyList<string>? _cachedRecentVersions;
+    private DateTimeOffset _recentVersionsFetchedAt = DateTimeOffset.MinValue;
+    private readonly SemaphoreSlim _recentVersionsGate = new(1, 1);
 
     public ReFixUpdateService(
         HttpClient httpClient,
@@ -350,6 +353,55 @@ public sealed class ReFixUpdateService : IReFixUpdateService
         }
         return Array.Empty<ReFixVersionInfo>();
     }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<string>> GetRecentVersionsAsync(int count = 5, CancellationToken ct = default)
+    {
+        if (count <= 0) return Array.Empty<string>();
+
+        if (_cachedRecentVersions != null && (DateTimeOffset.UtcNow - _recentVersionsFetchedAt) < TimeSpan.FromMinutes(15))
+        {
+            return _cachedRecentVersions.Take(count).ToList();
+        }
+
+        await _recentVersionsGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_cachedRecentVersions != null && (DateTimeOffset.UtcNow - _recentVersionsFetchedAt) < TimeSpan.FromMinutes(15))
+            {
+                return _cachedRecentVersions.Take(count).ToList();
+            }
+
+            var releases = await GetAvailableReleasesAsync(ct).ConfigureAwait(false);
+            var list = releases
+                .Select(r => NormalizeVersion(r.Version))
+                .Where(v => !string.IsNullOrEmpty(v))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var local = NormalizeVersion(GetCurrentInstalledVersion());
+            if (!string.IsNullOrEmpty(local) && !list.Contains(local, StringComparer.OrdinalIgnoreCase))
+            {
+                list.Insert(0, local);
+            }
+
+            if (list.Count == 0 && !string.IsNullOrEmpty(local))
+            {
+                list.Add(local);
+            }
+
+            _cachedRecentVersions = list;
+            _recentVersionsFetchedAt = DateTimeOffset.UtcNow;
+            return list.Take(count).ToList();
+        }
+        finally
+        {
+            _recentVersionsGate.Release();
+        }
+    }
+
+    private static string NormalizeVersion(string? raw)
+        => string.IsNullOrWhiteSpace(raw) ? string.Empty : raw.Trim().TrimStart('v', 'V');
 
     /// <inheritdoc />
     public async Task CheckAndPerformAutoUpdateAsync(CancellationToken ct = default)

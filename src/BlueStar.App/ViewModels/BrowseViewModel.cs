@@ -35,7 +35,11 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     private readonly IGameCatalogProvider? _catalogProvider;
     private readonly IBuildResolver? _buildResolver;
     private readonly IHardwareProfileService? _hardwareProfileService;
+    private readonly IEmulatorRatingService? _emulatorRatingService;
+    private readonly IReFixUpdateService? _refixUpdateService;
     private readonly ILogger<BrowseViewModel> _logger;
+    private IReadOnlyList<string>? _recentEmulatorVersions;
+    private readonly SemaphoreSlim _recentVersionsLock = new(1, 1);
     private readonly CancellationTokenSource _cts = new();
     private bool _isDisposed;
     private readonly EventHandler? _settingsChangedHandler;
@@ -324,10 +328,14 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         ILocalCatalogRepository? localRepo = null,
         bool autoSearch = true,
         IAdminCatalogService? adminCatalog = null,
-        IHardwareProfileService? hardwareProfileService = null)
+        IHardwareProfileService? hardwareProfileService = null,
+        IEmulatorRatingService? emulatorRatingService = null,
+        IReFixUpdateService? refixUpdateService = null)
     {
         _adminCatalog = adminCatalog;
         _hardwareProfileService = hardwareProfileService;
+        _emulatorRatingService = emulatorRatingService;
+        _refixUpdateService = refixUpdateService;
         if (adminCatalog != null) _ = LoadAdminCatalogAsync();
         _apiClient = apiClient;
         _instanceManager = instanceManager;
@@ -1678,6 +1686,12 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             return;
         }
 
+        if (IsStrictTagAnd && included.Count > 1)
+        {
+            _ladder.Add(new SearchRung(included, term));
+            return;
+        }
+
         for (var size = included.Count; size >= 1; size--)
         {
             foreach (var combination in Combinations(included, size))
@@ -1808,15 +1822,22 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         public readonly FacetState NoEula;
         public readonly FacetState HasDlc;
         public readonly FacetState HideAdult;
+        public readonly FacetState CommunityTested;
+        public readonly int MaxSizeGb;
+        public readonly bool StrictTagAnd;
         public readonly bool AnyContentFilter;
 
         public LocalFilterSnapshot(
             bool allowNsfw,
             bool allowDrm,
-            IReadOnlyList<FilterGroupViewModel> filterGroups)
+            IReadOnlyList<FilterGroupViewModel> filterGroups,
+            int maxSizeGb = 0,
+            bool strictTagAnd = false)
         {
             AllowNsfw = allowNsfw;
             AllowDrm = allowDrm;
+            MaxSizeGb = maxSizeGb;
+            StrictTagAnd = strictTagAnd;
 
             FilterGroupViewModel? content = null, rating = null, priceGroup = null, platGroup = null, reqGroup = null;
             for (int i = 0; i < filterGroups.Count; i++)
@@ -1861,11 +1882,12 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             NoEula = StateOf(content, "no_eula");
             HasDlc = StateOf(content, "has_dlc");
             HideAdult = StateOf(content, "hide_adult");
+            CommunityTested = StateOf(content, "community_tested");
 
             AnyContentFilter = NoDrm != FacetState.Neutral || NoLauncher != FacetState.Neutral
                 || NoAntiCheat != FacetState.Neutral || NoAccount != FacetState.Neutral
                 || NoEula != FacetState.Neutral || HasDlc != FacetState.Neutral
-                || HideAdult != FacetState.Neutral;
+                || HideAdult != FacetState.Neutral || CommunityTested != FacetState.Neutral;
         }
 
         private static FacetState StateOf(FilterGroupViewModel? group, string value)
@@ -1892,7 +1914,9 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         var snapshot = new LocalFilterSnapshot(
             _settingsService?.ShowNsfwContent ?? false,
             _settingsService?.ShowDrmContent ?? true,
-            FilterGroups);
+            FilterGroups,
+            SelectedMaxSizeGb,
+            IsStrictTagAnd);
 
         var visible = new List<SearchResult>(_fetched.Count);
         for (int i = 0; i < _fetched.Count; i++)
@@ -1977,7 +2001,9 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         var snapshot = new LocalFilterSnapshot(
             _settingsService?.ShowNsfwContent ?? false,
             _settingsService?.ShowDrmContent ?? true,
-            FilterGroups);
+            FilterGroups,
+            SelectedMaxSizeGb,
+            IsStrictTagAnd);
         return PassesLocalFilters(item, in snapshot);
     }
 
@@ -2035,7 +2061,25 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
 
         // These answers only exist once appdetails has been read for this result. Until then the
         // result stays visible and carries its pending badge rather than being judged blind.
-        if ((f.AnyContentFilter || f.MeetsMinimum || f.MeetsRecommended) && !item.IsEnriched) return true;
+        if ((f.AnyContentFilter || f.MeetsMinimum || f.MeetsRecommended || f.MaxSizeGb > 0) && !item.IsEnriched) return true;
+
+        if (f.StrictTagAnd && _selectedTagIds.Count > 1)
+        {
+            if (item.TagIds == null) return false;
+            for (int i = 0; i < _selectedTagIds.Count; i++)
+            {
+                if (!item.TagIds.Contains(_selectedTagIds[i])) return false;
+            }
+        }
+
+        if (f.MaxSizeGb > 0)
+        {
+            long limitBytes = (long)f.MaxSizeGb * 1024L * 1024L * 1024L;
+            if (!item.EstimatedSizeBytes.HasValue || item.EstimatedSizeBytes.Value <= 0 || item.EstimatedSizeBytes.Value > limitBytes) return false;
+        }
+
+        if (f.CommunityTested == FacetState.Include && !item.IsCommunityTested) return false;
+        if (f.CommunityTested == FacetState.Exclude && item.IsCommunityTested) return false;
 
         if (f.MeetsRecommended && item.Requirements != RequirementsVerdict.MeetsRecommended) return false;
         if (f.MeetsMinimum && item.Requirements is not (RequirementsVerdict.MeetsMinimum or RequirementsVerdict.MeetsRecommended)) return false;
@@ -2335,6 +2379,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             {
                 await _metadataProvider!.EnrichSearchResultAsync(item, _cts.Token).ConfigureAwait(false);
                 EvaluateLocalHardware(item);
+                await EvaluateCommunityTestedAsync(item).ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
@@ -2390,11 +2435,72 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         {
             var eval = _hardwareProfileService.Evaluate(item.MinimumRequirementsHtml, item.RecommendedRequirementsHtml);
             item.Requirements = eval.Verdict;
+            item.EstimatedSizeBytes = eval.Minimum?.StorageBytes ?? eval.Recommended?.StorageBytes;
         }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Hardware evaluation failed for AppId={AppId}", item.AppId);
         }
+    }
+
+    private async Task EvaluateCommunityTestedAsync(SearchResult item)
+    {
+        if (_emulatorRatingService == null || item.AppId == 0) return;
+
+        try
+        {
+            var versions = _recentEmulatorVersions;
+            if (versions == null && _refixUpdateService != null)
+            {
+                await _recentVersionsLock.WaitAsync(_cts.Token).ConfigureAwait(false);
+                try
+                {
+                    _recentEmulatorVersions ??= await _refixUpdateService.GetRecentVersionsAsync(5, _cts.Token).ConfigureAwait(false);
+                    versions = _recentEmulatorVersions;
+                }
+                finally
+                {
+                    _recentVersionsLock.Release();
+                }
+            }
+
+            item.IsCommunityTested = await _emulatorRatingService
+                .IsCommunityTestedAsync(item.AppId, versions ?? Array.Empty<string>(), _cts.Token)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Community Tested check failed for AppId={AppId}", item.AppId);
+        }
+    }
+
+    [ObservableProperty]
+    private bool _isStrictTagAnd;
+
+    [ObservableProperty]
+    private int _selectedMaxSizeGb;
+
+    public string TagMatchModeLabel => IsStrictTagAnd
+        ? Localize("String_TagMatchModeAnd", "Tags: All (AND)")
+        : Localize("String_TagMatchModeOr", "Tags: Any / Smart");
+
+    [RelayCommand]
+    public async Task ToggleTagMatchMode()
+    {
+        IsStrictTagAnd = !IsStrictTagAnd;
+        OnPropertyChanged(nameof(TagMatchModeLabel));
+        CurrentPage = 1;
+        await RunSearchAsync().ConfigureAwait(true);
+    }
+
+    [RelayCommand]
+    public void SetMaxSizeGb(object? param)
+    {
+        int gb = 0;
+        if (param is int iv) gb = iv;
+        else if (param is string s && int.TryParse(s, out var parsed)) gb = parsed;
+        SelectedMaxSizeGb = gb;
+        RebuildVisible();
     }
 
     /// <summary>

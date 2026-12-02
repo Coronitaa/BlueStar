@@ -43,6 +43,8 @@ public class SearchResult : INotifyPropertyChanged
     private string? _creationStatus;
     private string? _minimumRequirementsHtml;
     private string? _recommendedRequirementsHtml;
+    private bool _isCommunityTested;
+    private long? _estimatedSizeBytes;
 
     /// <summary>
     /// Gets or sets the application identifier.
@@ -718,6 +720,18 @@ public class SearchResult : INotifyPropertyChanged
     {
         get => _recommendedRequirementsHtml;
         set => SetField(ref _recommendedRequirementsHtml, value);
+    }
+
+    public bool IsCommunityTested
+    {
+        get => _isCommunityTested;
+        set => SetField(ref _isCommunityTested, value);
+    }
+
+    public long? EstimatedSizeBytes
+    {
+        get => _estimatedSizeBytes;
+        set => SetField(ref _estimatedSizeBytes, value);
     }
 
     /// <summary>

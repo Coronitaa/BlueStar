@@ -44,6 +44,23 @@ public interface IEmulatorRatingService
     Task<bool> SubmitVoteAsync(uint appId, string optionId, bool isPositive, CancellationToken ct = default);
 
     /// <summary>
+    /// Submits a vote (positive or negative) scoped to a specific emulator version.
+    /// </summary>
+    Task<bool> SubmitVoteAsync(uint appId, string optionId, bool isPositive, string? emulatorVersion, CancellationToken ct = default)
+        => SubmitVoteAsync(appId, optionId, isPositive, ct);
+
+    /// <summary>
+    /// Returns true when community votes across the recent emulator versions have a strict positive majority.
+    /// </summary>
+    bool IsCommunityTested(uint appId, IReadOnlyCollection<string> recentVersions) => false;
+
+    /// <summary>
+    /// Syncs remote ratings (best effort) and evaluates whether the app is community tested across recent versions.
+    /// </summary>
+    Task<bool> IsCommunityTestedAsync(uint appId, IReadOnlyCollection<string> recentVersions, CancellationToken ct = default)
+        => Task.FromResult(IsCommunityTested(appId, recentVersions));
+
+    /// <summary>
     /// Checks whether the user has already submitted a feedback vote for this instance, option, and specific version.
     /// </summary>
     bool HasUserVoted(GameInstance instance, string optionId, string? emulatorVersion = null);

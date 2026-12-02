@@ -1346,6 +1346,7 @@
     <sys:String x:Key="String_Facet_Vr_402">Compatible con RV</sys:String>
     <sys:String x:Key="String_Facet_Toggle_specials">Solo con descuento</sys:String>
     <sys:String x:Key="String_Facet_Toggle_hidef2p">Ocultar free to play</sys:String>
+    <sys:String x:Key="String_Facet_LocalPostFilter_community_tested">Probado por la comunidad (5 versiones)</sys:String>
     <sys:String x:Key="String_Facet_LocalPostFilter_no_drm">Sin DRM de terceros</sys:String>
     <sys:String x:Key="String_Facet_LocalPostFilter_no_launcher">Sin launcher externo</sys:String>
     <sys:String x:Key="String_Facet_LocalPostFilter_no_anticheat">Sin anti-cheat de terceros</sys:String>
@@ -1925,4 +1926,24 @@
     <sys:String x:Key="String_MoveInstanceSelectDestTitle">Seleccionar carpeta de destino para mover el juego</sys:String>
     <sys:String x:Key="String_MoveInstanceInProgress">Moviendo archivos de instalación...</sys:String>
     <sys:String x:Key="String_MoveInstanceSuccess">Instalación movida correctamente.</sys:String>
+    <sys:String x:Key="String_CommunityTestedBadge">Probado</sys:String>
+    <sys:String x:Key="String_QuickSizeFilterLabel">Tamaño:</sys:String>
+    <sys:String x:Key="String_QuickSizeAny">Cualquiera</sys:String>
+    <sys:String x:Key="String_TagMatchModeAnd">Tags: Todos (AND)</sys:String>
+    <sys:String x:Key="String_TagMatchModeOr">Tags: Alguno / Smart</sys:String>
+    <sys:String x:Key="String_ReFixProfileManagerTitle">Perfiles y Guardados (ReFix Mixed)</sys:String>
+    <sys:String x:Key="String_ReFixProfileManagerDesc">Elegí el perfil de ReFix para este juego, aislá partidas por perfil y creá/restaurá copias ZIP.</sys:String>
+    <sys:String x:Key="String_OpenReFixFolderBtn">Abrir carpeta ReFix</sys:String>
+    <sys:String x:Key="String_ReFixApplyProfileBtn">Usar en juego</sys:String>
+    <sys:String x:Key="String_ReFixBackupZipBtn">Backup ZIP</sys:String>
+    <sys:String x:Key="String_ReFixNewProfilePlaceholder">Nombre del nuevo perfil...</sys:String>
+    <sys:String x:Key="String_ReFixCreateProfileBtn">Crear perfil</sys:String>
+    <sys:String x:Key="String_ReFixRestoreZipBtn">Restaurar ZIP</sys:String>
+    <sys:String x:Key="String_ReFixSyncLastFormat">Sincronizado · {0}</sys:String>
+    <sys:String x:Key="String_ReFixSyncLocalOnly">Perfil local</sys:String>
+    <sys:String x:Key="String_ReFixProfileSwitchedFormat">Perfil activo para este juego: {0}</sys:String>
+    <sys:String x:Key="String_ReFixProfileCreatedFormat">Perfil '{0}' creado.</sys:String>
+    <sys:String x:Key="String_ReFixBackupCreatedFormat">Copia guardada: {0}</sys:String>
+    <sys:String x:Key="String_ReFixNoSavesToBackup">No se encontraron guardados para respaldar.</sys:String>
+    <sys:String x:Key="String_ReFixBackupRestoredFormat">Se restauraron {0} archivo(s) de guardado.</sys:String>
 </ResourceDictionary>

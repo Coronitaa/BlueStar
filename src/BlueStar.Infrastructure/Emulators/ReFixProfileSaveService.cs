@@ -1,0 +1,735 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
+using BlueStar.Core.Interfaces;
+using BlueStar.Core.Models;
+using Microsoft.Extensions.Logging;
+
+namespace BlueStar.Infrastructure.Emulators;
+
+/// <summary>
+/// Reads and safely updates ReFix Mixed configuration under <c>%APPDATA%\ReFix</c>
+/// (preserving UTF-16 LE BOM for <c>profiles.ini</c>, <c>saves.ini</c>, and <c>profile.ini</c>,
+/// and UTF-8 for <c>sync.ini</c>).
+/// </summary>
+public sealed class ReFixProfileSaveService : IReFixProfileSaveService
+{
+    private static readonly Encoding Utf16LeBom = new UnicodeEncoding(bigEndian: false, byteOrderMark: true);
+    private static readonly Encoding Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
+    private readonly string _refixRoot;
+    private readonly string _backupRoot;
+    private readonly ILogger<ReFixProfileSaveService>? _logger;
+    private readonly SemaphoreSlim _gate = new(1, 1);
+
+    public ReFixProfileSaveService(
+        ILogger<ReFixProfileSaveService>? logger = null,
+        string? refixRoot = null,
+        string? backupRoot = null)
+    {
+        _logger = logger;
+        if (!string.IsNullOrWhiteSpace(refixRoot))
+        {
+            _refixRoot = Path.GetFullPath(refixRoot);
+        }
+        else if (OperatingSystem.IsWindows())
+        {
+            var appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            _refixRoot = Path.Combine(appData, "ReFix");
+        }
+        else
+        {
+            var cfg = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            if (string.IsNullOrWhiteSpace(cfg))
+                cfg = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".config");
+            _refixRoot = Path.Combine(cfg, "ReFix");
+        }
+
+        _backupRoot = !string.IsNullOrWhiteSpace(backupRoot)
+            ? Path.GetFullPath(backupRoot)
+            : Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "BlueStar", "save-backups");
+    }
+
+    public string GetReFixRootPath() => _refixRoot;
+
+    private string ProfilesIniPath => Path.Combine(_refixRoot, "profiles.ini");
+    private string SavesIniPath => Path.Combine(_refixRoot, "saves.ini");
+    private string SyncIniPath => Path.Combine(_refixRoot, "sync.ini");
+    private string ProfilesDir => Path.Combine(_refixRoot, "Profiles");
+
+    public async Task<IReadOnlyList<ReFixProfileInfo>> GetProfilesAsync(CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return ReadProfilesInternal();
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<string?> GetActiveProfileForGameAsync(string gameName, string? executablePath = null, CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var profilesIni = ReadIni(ProfilesIniPath);
+            string exeKey = BuildExeIniKey(executablePath, gameName);
+            if (!string.IsNullOrEmpty(exeKey)
+                && profilesIni.TryGetValue("LastProfile", out var lastByGame)
+                && lastByGame.TryGetValue(exeKey, out var gameProfile)
+                && !string.IsNullOrWhiteSpace(gameProfile))
+            {
+                return gameProfile.Trim();
+            }
+
+            if (profilesIni.TryGetValue("General", out var gen)
+                && gen.TryGetValue("LastProfile", out var defProfile)
+                && !string.IsNullOrWhiteSpace(defProfile))
+            {
+                return defProfile.Trim();
+            }
+
+            return ReadProfilesInternal().FirstOrDefault()?.Id;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<IReadOnlyList<ReFixSaveEntry>> GetGameSaveEntriesAsync(uint appId, string gameName, string? executablePath = null, CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return ReadGameSaveEntriesInternal(appId, gameName, executablePath);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task SetActiveProfileForGameAsync(uint appId, string gameName, string? executablePath, string profileId, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(profileId)) throw new ArgumentNullException(nameof(profileId));
+
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var targetDir = Path.Combine(ProfilesDir, profileId);
+            if (!Directory.Exists(targetDir))
+                throw new DirectoryNotFoundException($"ReFix profile '{profileId}' not found.");
+
+            var entries = ReadGameSaveEntriesInternal(appId, gameName, executablePath);
+            var savesIni = ReadIni(SavesIniPath);
+            if (!savesIni.TryGetValue("Owners", out var owners))
+            {
+                owners = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                savesIni["Owners"] = owners;
+            }
+            if (!savesIni.TryGetValue("Paths", out var paths))
+            {
+                paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                savesIni["Paths"] = paths;
+            }
+
+            foreach (var entry in entries)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (string.IsNullOrWhiteSpace(entry.LivePath)) continue;
+
+                string livePath = entry.LivePath!;
+                string currentOwner = owners.TryGetValue(entry.Label, out var o) && !string.IsNullOrWhiteSpace(o)
+                    ? o.Trim()
+                    : "_pc";
+
+                if (string.Equals(currentOwner, profileId, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                // 1. Snapshot current owner's live saves before switching so nothing is overwritten.
+                if (Directory.Exists(livePath))
+                {
+                    string backupDest = currentOwner == "_pc"
+                        ? Path.Combine(_refixRoot, "Saves", "_pc", entry.Label)
+                        : Path.Combine(ProfilesDir, currentOwner, "Saves", entry.Label);
+                    CopyDirectoryClean(livePath, backupDest);
+                }
+
+                // 2. Deploy target profile's saved state (or leave clean directory when profile has none yet).
+                string targetSaveSrc = Path.Combine(ProfilesDir, profileId, "Saves", entry.Label);
+                if (Directory.Exists(targetSaveSrc))
+                {
+                    CopyDirectoryClean(targetSaveSrc, livePath);
+                }
+                else if (Directory.Exists(livePath))
+                {
+                    try { Directory.Delete(livePath, recursive: true); } catch { }
+                    Directory.CreateDirectory(livePath);
+                }
+
+                owners[entry.Label] = profileId;
+            }
+
+            if (entries.Count > 0 || File.Exists(SavesIniPath))
+            {
+                Directory.CreateDirectory(_refixRoot);
+                WriteIni(SavesIniPath, savesIni, Utf16LeBom);
+            }
+
+            var profilesIni = ReadIni(ProfilesIniPath);
+            if (!profilesIni.TryGetValue("General", out var general))
+            {
+                general = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                profilesIni["General"] = general;
+            }
+            general["LastProfile"] = profileId;
+
+            if (!profilesIni.TryGetValue("LastProfile", out var lastByGame))
+            {
+                lastByGame = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                profilesIni["LastProfile"] = lastByGame;
+            }
+            string exeKey = BuildExeIniKey(executablePath, gameName);
+            if (!string.IsNullOrEmpty(exeKey))
+            {
+                lastByGame[exeKey] = profileId;
+            }
+
+            Directory.CreateDirectory(_refixRoot);
+            WriteIni(ProfilesIniPath, profilesIni, Utf16LeBom);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<ReFixProfileInfo> CreateProfileAsync(string name, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(name)) throw new ArgumentNullException(nameof(name));
+        var cleanName = name.Trim();
+
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            Directory.CreateDirectory(ProfilesDir);
+            string id = GenerateHexId();
+            while (Directory.Exists(Path.Combine(ProfilesDir, id)))
+            {
+                id = GenerateHexId();
+            }
+
+            var profileDir = Path.Combine(ProfilesDir, id);
+            Directory.CreateDirectory(profileDir);
+            Directory.CreateDirectory(Path.Combine(profileDir, "Saves"));
+
+            string steamId = GenerateSteamId64();
+            var ini = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["Profile"] = new(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["Name"] = cleanName,
+                    ["SteamId"] = steamId,
+                    ["NativeSaves"] = "0",
+                    ["ImportedFromSteam"] = "0",
+                    ["LastUsed"] = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture),
+                    ["PlaytimeSeconds"] = "0"
+                },
+                ["Favorites"] = new(StringComparer.OrdinalIgnoreCase),
+                ["Games"] = new(StringComparer.OrdinalIgnoreCase)
+            };
+
+            WriteIni(Path.Combine(profileDir, "profile.ini"), ini, Utf16LeBom);
+            return ReadProfilesInternal().First(p => p.Id == id);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task RenameProfileAsync(string profileId, string newName, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(profileId)) throw new ArgumentNullException(nameof(profileId));
+        if (string.IsNullOrWhiteSpace(newName)) throw new ArgumentNullException(nameof(newName));
+
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var iniPath = Path.Combine(ProfilesDir, profileId, "profile.ini");
+            if (!File.Exists(iniPath))
+                throw new FileNotFoundException($"profile.ini not found for profile '{profileId}'.");
+
+            var ini = ReadIni(iniPath);
+            if (!ini.TryGetValue("Profile", out var profileSection))
+            {
+                profileSection = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                ini["Profile"] = profileSection;
+            }
+            profileSection["Name"] = newName.Trim();
+            WriteIni(iniPath, ini, Utf16LeBom);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task CopySavesBetweenProfilesAsync(IReadOnlyList<string> saveLabels, string sourceProfileId, string targetProfileId, CancellationToken ct = default)
+    {
+        if (saveLabels == null || saveLabels.Count == 0) return;
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var savesIni = ReadIni(SavesIniPath);
+            var owners = savesIni.TryGetValue("Owners", out var o) ? o : null;
+            var paths = savesIni.TryGetValue("Paths", out var p) ? p : null;
+
+            foreach (var label in saveLabels)
+            {
+                ct.ThrowIfCancellationRequested();
+                string srcDir = Path.Combine(ProfilesDir, sourceProfileId, "Saves", label);
+
+                // If source currently owns the live folder, take the freshest bytes from livePath first.
+                if (owners != null && paths != null
+                    && owners.TryGetValue(label, out var activeOwner)
+                    && string.Equals(activeOwner?.Trim(), sourceProfileId, StringComparison.OrdinalIgnoreCase)
+                    && paths.TryGetValue(label, out var livePath)
+                    && Directory.Exists(livePath))
+                {
+                    srcDir = livePath;
+                }
+
+                if (!Directory.Exists(srcDir)) continue;
+                string dstDir = Path.Combine(ProfilesDir, targetProfileId, "Saves", label);
+                CopyDirectoryClean(srcDir, dstDir);
+            }
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<bool> RestoreNativePcSaveAsync(string saveLabel, string targetProfileId, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(saveLabel) || string.IsNullOrWhiteSpace(targetProfileId)) return false;
+
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            string pcDir = Path.Combine(_refixRoot, "Saves", "_pc", saveLabel);
+            if (!Directory.Exists(pcDir)) return false;
+
+            string dstDir = Path.Combine(ProfilesDir, targetProfileId, "Saves", saveLabel);
+            CopyDirectoryClean(pcDir, dstDir);
+            return true;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<ReFixBackupInfo?> CreateBackupZipAsync(uint appId, string gameName, string? executablePath, string? profileId = null, CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var entries = ReadGameSaveEntriesInternal(appId, gameName, executablePath);
+            if (entries.Count == 0) return null;
+
+            var savesIni = ReadIni(SavesIniPath);
+            var owners = savesIni.TryGetValue("Owners", out var o) ? o : null;
+            var paths = savesIni.TryGetValue("Paths", out var p) ? p : null;
+
+            string effectiveProfile = profileId ?? ReadIni(ProfilesIniPath).GetValueOrDefault("General")?.GetValueOrDefault("LastProfile") ?? "default";
+            string appBackupDir = Path.Combine(_backupRoot, appId.ToString(CultureInfo.InvariantCulture));
+            Directory.CreateDirectory(appBackupDir);
+
+            string stamp = DateTimeOffset.UtcNow.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture);
+            string fileName = $"refix_{effectiveProfile}_{stamp}.zip";
+            string zipPath = Path.Combine(appBackupDir, fileName);
+
+            int addedFiles = 0;
+            using (var zip = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+            {
+                foreach (var entry in entries)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    string? srcDir = null;
+
+                    if (owners != null && paths != null
+                        && owners.TryGetValue(entry.Label, out var activeOwner)
+                        && string.Equals(activeOwner?.Trim(), effectiveProfile, StringComparison.OrdinalIgnoreCase)
+                        && paths.TryGetValue(entry.Label, out var live)
+                        && Directory.Exists(live))
+                    {
+                        srcDir = live;
+                    }
+                    else
+                    {
+                        string profSave = Path.Combine(ProfilesDir, effectiveProfile, "Saves", entry.Label);
+                        if (Directory.Exists(profSave)) srcDir = profSave;
+                        else if (!string.IsNullOrWhiteSpace(entry.LivePath) && Directory.Exists(entry.LivePath)) srcDir = entry.LivePath;
+                    }
+
+                    if (string.IsNullOrWhiteSpace(srcDir) || !Directory.Exists(srcDir)) continue;
+
+                    foreach (var file in Directory.EnumerateFiles(srcDir, "*", SearchOption.AllDirectories))
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        string rel = Path.GetRelativePath(srcDir, file).Replace('\\', '/');
+                        string entryName = $"{entry.Label}/{rel}";
+                        zip.CreateEntryFromFile(file, entryName, CompressionLevel.Optimal);
+                        addedFiles++;
+                    }
+                }
+            }
+
+            if (addedFiles == 0)
+            {
+                try { File.Delete(zipPath); } catch { }
+                return null;
+            }
+
+            var fi = new FileInfo(zipPath);
+            return new ReFixBackupInfo
+            {
+                FilePath = zipPath,
+                FileName = fileName,
+                CreatedAtUtc = fi.CreationTimeUtc,
+                ProfileId = effectiveProfile,
+                SizeBytes = fi.Length
+            };
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<int> RestoreBackupZipAsync(string zipPath, string targetProfileId, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(zipPath) || !File.Exists(zipPath)) return 0;
+        if (string.IsNullOrWhiteSpace(targetProfileId)) throw new ArgumentNullException(nameof(targetProfileId));
+
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            string targetRoot = Path.GetFullPath(Path.Combine(ProfilesDir, targetProfileId, "Saves"));
+            Directory.CreateDirectory(targetRoot);
+            string targetRootWithSep = targetRoot.EndsWith(Path.DirectorySeparatorChar) ? targetRoot : targetRoot + Path.DirectorySeparatorChar;
+
+            int restored = 0;
+            using var zip = ZipFile.OpenRead(zipPath);
+            foreach (var entry in zip.Entries)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (string.IsNullOrEmpty(entry.Name)) continue;
+
+                string dest = Path.GetFullPath(Path.Combine(targetRoot, entry.FullName));
+                if (!dest.StartsWith(targetRootWithSep, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException($"Blocked unsafe Zip-Slip entry in backup archive: '{entry.FullName}'");
+
+                var parent = Path.GetDirectoryName(dest);
+                if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+                entry.ExtractToFile(dest, overwrite: true);
+                restored++;
+            }
+
+            return restored;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public Task<IReadOnlyList<ReFixBackupInfo>> ListBackupsAsync(uint appId, CancellationToken ct = default)
+    {
+        string appBackupDir = Path.Combine(_backupRoot, appId.ToString(CultureInfo.InvariantCulture));
+        if (!Directory.Exists(appBackupDir))
+            return Task.FromResult<IReadOnlyList<ReFixBackupInfo>>([]);
+
+        var list = new List<ReFixBackupInfo>();
+        foreach (var file in Directory.EnumerateFiles(appBackupDir, "*.zip", SearchOption.TopDirectoryOnly))
+        {
+            ct.ThrowIfCancellationRequested();
+            var fi = new FileInfo(file);
+            var match = Regex.Match(fi.Name, @"^refix_([^_]+)_", RegexOptions.IgnoreCase);
+            list.Add(new ReFixBackupInfo
+            {
+                FilePath = file,
+                FileName = fi.Name,
+                CreatedAtUtc = fi.LastWriteTimeUtc,
+                ProfileId = match.Success ? match.Groups[1].Value : null,
+                SizeBytes = fi.Length
+            });
+        }
+
+        return Task.FromResult<IReadOnlyList<ReFixBackupInfo>>(list.OrderByDescending(b => b.CreatedAtUtc).ToList());
+    }
+
+    private List<ReFixProfileInfo> ReadProfilesInternal()
+    {
+        var result = new List<ReFixProfileInfo>();
+        if (!Directory.Exists(ProfilesDir)) return result;
+
+        var syncIni = ReadIni(SyncIniPath);
+        foreach (var dir in Directory.GetDirectories(ProfilesDir))
+        {
+            string id = Path.GetFileName(dir);
+            var ini = ReadIni(Path.Combine(dir, "profile.ini"));
+            ini.TryGetValue("Profile", out var sec);
+
+            string name = sec?.GetValueOrDefault("Name") ?? id;
+            string steamId = sec?.GetValueOrDefault("SteamId") ?? string.Empty;
+            string? avatar = sec?.GetValueOrDefault("Avatar");
+            string avatarFile = Path.Combine(dir, "avatar.png");
+            if (string.IsNullOrWhiteSpace(avatar) && File.Exists(avatarFile))
+                avatar = avatarFile;
+
+            bool nativeSaves = sec?.GetValueOrDefault("NativeSaves") == "1";
+            bool imported = sec?.GetValueOrDefault("ImportedFromSteam") == "1";
+            long.TryParse(sec?.GetValueOrDefault("PlaytimeSeconds"), NumberStyles.Integer, CultureInfo.InvariantCulture, out long playtime);
+
+            syncIni.TryGetValue(id, out var syncSec);
+
+            result.Add(new ReFixProfileInfo
+            {
+                Id = id,
+                Name = name,
+                SteamId = steamId,
+                AvatarPath = avatar,
+                NativeSaves = nativeSaves,
+                ImportedFromSteam = imported,
+                LastUsedRaw = sec?.GetValueOrDefault("LastUsed"),
+                OriginGame = sec?.GetValueOrDefault("OriginGame"),
+                PlaytimeSeconds = playtime,
+                SyncLastHash = syncSec?.GetValueOrDefault("LastHash"),
+                SyncLastTime = syncSec?.GetValueOrDefault("LastSync"),
+                SyncLastRemoteHash = syncSec?.GetValueOrDefault("LastRemoteHash"),
+                SyncLastRemoteTag = syncSec?.GetValueOrDefault("LastRemoteTag")
+            });
+        }
+
+        return result.OrderByDescending(p => p.LastUsedRaw ?? string.Empty, StringComparer.Ordinal).ThenBy(p => p.Name, StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private List<ReFixSaveEntry> ReadGameSaveEntriesInternal(uint appId, string gameName, string? executablePath)
+    {
+        var savesIni = ReadIni(SavesIniPath);
+        var owners = savesIni.TryGetValue("Owners", out var o) ? o : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var paths = savesIni.TryGetValue("Paths", out var p) ? p : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        var candidateLabels = new HashSet<string>(paths.Keys, StringComparer.OrdinalIgnoreCase);
+        if (Directory.Exists(ProfilesDir))
+        {
+            foreach (var profDir in Directory.GetDirectories(ProfilesDir))
+            {
+                var savesSub = Path.Combine(profDir, "Saves");
+                if (Directory.Exists(savesSub))
+                {
+                    foreach (var lblDir in Directory.GetDirectories(savesSub))
+                        candidateLabels.Add(Path.GetFileName(lblDir));
+                }
+            }
+        }
+
+        string exeStem = !string.IsNullOrWhiteSpace(executablePath)
+            ? Path.GetFileNameWithoutExtension(executablePath)
+            : string.Empty;
+        string cleanTitle = Regex.Replace(gameName ?? string.Empty, @"[^a-zA-Z0-9]", string.Empty);
+        string cleanExe = Regex.Replace(exeStem, @"[^a-zA-Z0-9]", string.Empty);
+        string appIdStr = appId > 0 ? appId.ToString(CultureInfo.InvariantCulture) : string.Empty;
+
+        bool MatchesGame(string label, string? livePath)
+        {
+            string cleanLabel = Regex.Replace(label, @"[^a-zA-Z0-9]", string.Empty);
+            if (!string.IsNullOrEmpty(cleanTitle) && (cleanLabel.Contains(cleanTitle, StringComparison.OrdinalIgnoreCase) || cleanTitle.Contains(cleanLabel, StringComparison.OrdinalIgnoreCase)))
+                return true;
+            if (!string.IsNullOrEmpty(cleanExe) && (cleanLabel.Contains(cleanExe, StringComparison.OrdinalIgnoreCase) || cleanExe.Contains(cleanLabel, StringComparison.OrdinalIgnoreCase)))
+                return true;
+            if (!string.IsNullOrEmpty(appIdStr) && !string.IsNullOrEmpty(livePath) && livePath.Contains(appIdStr, StringComparison.OrdinalIgnoreCase))
+                return true;
+            return false;
+        }
+
+        var list = new List<ReFixSaveEntry>();
+        foreach (var label in candidateLabels.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+        {
+            paths.TryGetValue(label, out var livePath);
+            if (!MatchesGame(label, livePath)) continue;
+
+            owners.TryGetValue(label, out var owner);
+            long liveSize = 0;
+            if (!string.IsNullOrWhiteSpace(livePath) && Directory.Exists(livePath))
+            {
+                try
+                {
+                    liveSize = Directory.EnumerateFiles(livePath, "*", SearchOption.AllDirectories).Sum(f => new FileInfo(f).Length);
+                }
+                catch { }
+            }
+
+            var profIds = new List<string>();
+            if (Directory.Exists(ProfilesDir))
+            {
+                foreach (var profDir in Directory.GetDirectories(ProfilesDir))
+                {
+                    if (Directory.Exists(Path.Combine(profDir, "Saves", label)))
+                        profIds.Add(Path.GetFileName(profDir));
+                }
+            }
+
+            list.Add(new ReFixSaveEntry
+            {
+                Label = label,
+                LivePath = livePath,
+                OwnerProfileId = owner,
+                LiveSizeBytes = liveSize,
+                ProfileIdsWithSnapshot = profIds,
+                HasNativePcSnapshot = Directory.Exists(Path.Combine(_refixRoot, "Saves", "_pc", label))
+            });
+        }
+
+        return list;
+    }
+
+    private static string BuildExeIniKey(string? executablePath, string gameName)
+    {
+        if (!string.IsNullOrWhiteSpace(executablePath))
+        {
+            var stem = Path.GetFileNameWithoutExtension(executablePath);
+            if (!string.IsNullOrWhiteSpace(stem)) return stem + "_exe";
+        }
+        if (!string.IsNullOrWhiteSpace(gameName))
+        {
+            var stem = Regex.Replace(gameName, @"[^a-zA-Z0-9_-]", string.Empty);
+            if (!string.IsNullOrWhiteSpace(stem)) return stem + "_exe";
+        }
+        return string.Empty;
+    }
+
+    private static string GenerateHexId()
+    {
+        Span<byte> bytes = stackalloc byte[4];
+        RandomNumberGenerator.Fill(bytes);
+        return Convert.ToHexString(bytes).ToLowerInvariant();
+    }
+
+    private static string GenerateSteamId64()
+    {
+        uint accountId = (uint)RandomNumberGenerator.GetInt32(10_000_000, int.MaxValue);
+        ulong id64 = 76561197960265728UL + accountId;
+        return id64.ToString(CultureInfo.InvariantCulture);
+    }
+
+    private static void CopyDirectoryClean(string sourceDir, string destDir)
+    {
+        if (Directory.Exists(destDir))
+        {
+            Directory.Delete(destDir, recursive: true);
+        }
+        Directory.CreateDirectory(destDir);
+
+        foreach (var dir in Directory.GetDirectories(sourceDir, "*", SearchOption.AllDirectories))
+        {
+            var rel = Path.GetRelativePath(sourceDir, dir);
+            Directory.CreateDirectory(Path.Combine(destDir, rel));
+        }
+
+        foreach (var file in Directory.GetFiles(sourceDir, "*", SearchOption.AllDirectories))
+        {
+            var rel = Path.GetRelativePath(sourceDir, file);
+            var target = Path.Combine(destDir, rel);
+            var parent = Path.GetDirectoryName(target);
+            if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+            File.Copy(file, target, overwrite: true);
+        }
+    }
+
+    private Dictionary<string, Dictionary<string, string>> ReadIni(string path)
+    {
+        var map = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+        if (!File.Exists(path)) return map;
+
+        try
+        {
+            string[] lines;
+            using (var sr = new StreamReader(path, Utf8NoBom, detectEncodingFromByteOrderMarks: true))
+            {
+                lines = sr.ReadToEnd().Split(["\r\n", "\n"], StringSplitOptions.None);
+            }
+
+            string currentSection = string.Empty;
+            foreach (var raw in lines)
+            {
+                var line = raw.Trim();
+                if (string.IsNullOrEmpty(line) || line.StartsWith(';') || line.StartsWith('#')) continue;
+
+                if (line.StartsWith('[') && line.EndsWith(']') && line.Length >= 2)
+                {
+                    currentSection = line[1..^1].Trim();
+                    if (!map.ContainsKey(currentSection))
+                        map[currentSection] = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    continue;
+                }
+
+                int eq = line.IndexOf('=');
+                if (eq <= 0) continue;
+
+                string k = line[..eq].Trim();
+                string v = line[(eq + 1)..].Trim();
+                if (!map.TryGetValue(currentSection, out var sec))
+                {
+                    sec = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    map[currentSection] = sec;
+                }
+                sec[k] = v;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogWarning(ex, "Failed reading ReFix INI file: {Path}", path);
+        }
+
+        return map;
+    }
+
+    private static void WriteIni(string path, Dictionary<string, Dictionary<string, string>> sections, Encoding encoding)
+    {
+        var sb = new StringBuilder();
+        bool first = true;
+        foreach (var (secName, kvps) in sections)
+        {
+            if (string.IsNullOrEmpty(secName) && kvps.Count == 0) continue;
+            if (!first) sb.Append("\r\n");
+            first = false;
+            if (!string.IsNullOrEmpty(secName)) sb.Append('[').Append(secName).Append("]\r\n");
+            foreach (var (k, v) in kvps)
+            {
+                sb.Append(k).Append('=').Append(v ?? string.Empty).Append("\r\n");
+            }
+        }
+
+        var parent = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+        File.WriteAllText(path, sb.ToString(), encoding);
+    }
+}

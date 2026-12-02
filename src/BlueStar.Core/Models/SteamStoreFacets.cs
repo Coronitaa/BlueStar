@@ -319,6 +319,7 @@ public static class SteamStoreFacets
     /// </summary>
     public static readonly IReadOnlyList<SteamFacetOption> Content =
     [
+        new(SteamFacetKind.LocalPostFilter, "community_tested", "Community tested"),
         new(SteamFacetKind.LocalPostFilter, "no_drm", "No third-party DRM"),
         new(SteamFacetKind.LocalPostFilter, "no_launcher", "No external launcher"),
         new(SteamFacetKind.LocalPostFilter, "no_anticheat", "No third-party anti-cheat"),

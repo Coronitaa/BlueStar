@@ -172,6 +172,7 @@ public static class BlueStarServiceCollectionExtensions
         if (OperatingSystem.IsWindows())
             services.AddHttpClient<IPrerequisiteService, BlueStar.Infrastructure.Services.PrerequisiteService>();
         services.AddSingleton<IGameFixDeployService, BlueStar.Infrastructure.Services.GameFixDeployService>();
+        services.AddSingleton<IReFixProfileSaveService, BlueStar.Infrastructure.Emulators.ReFixProfileSaveService>();
         services.AddSingleton<BlueStar.Infrastructure.Emulators.ReFixInstanceService>();
         if (OperatingSystem.IsLinux())
             services.AddSingleton<BlueStar.Infrastructure.Compat.CompatLauncher>();

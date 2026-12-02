@@ -3577,6 +3577,78 @@
                         </Grid>
                     </Border>
 
+                    <!-- ═══ REFIX MIXED PROFILES & SAVES MANAGER ═══ -->
+                    <Border Style="{StaticResource Card}" Margin="0,0,0,18"
+                            Visibility="{Binding HasReFixProfileManager, Converter={StaticResource BoolToVisibilityConverter}}">
+                        <StackPanel>
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Path Data="{StaticResource IconUsers}" Fill="{StaticResource AccentBrush}" Width="16" Height="16" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                        <TextBlock Text="{DynamicResource String_ReFixProfileManagerTitle}" Style="{StaticResource H2}"/>
+                                    </StackPanel>
+                                    <TextBlock Text="{DynamicResource String_ReFixProfileManagerDesc}" Style="{StaticResource Caption}" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                                </StackPanel>
+                                <Button Grid.Column="1" Style="{StaticResource SecondaryButton}" Padding="12,6" VerticalAlignment="Top"
+                                        Command="{Binding OpenReFixFolderCommand}">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Path Data="{StaticResource IconFolder}" Fill="{StaticResource SecondaryTextBrush}" Width="12" Height="12" Stretch="Uniform" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                        <TextBlock Text="{DynamicResource String_OpenReFixFolderBtn}" FontSize="12"/>
+                                    </StackPanel>
+                                </Button>
+                            </Grid>
+
+                            <Grid Margin="0,0,0,12">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="8"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <ComboBox Grid.Column="0" Style="{StaticResource DarkComboBox}" Height="36"
+                                          ItemsSource="{Binding ReFixProfiles}"
+                                          SelectedItem="{Binding SelectedReFixProfile, Mode=TwoWay}"
+                                          DisplayMemberPath="Name"/>
+                                <Button Grid.Column="2" Style="{StaticResource PrimaryButton}" Padding="14,8"
+                                        Command="{Binding SwitchReFixProfileCommand}"
+                                        Content="{DynamicResource String_ReFixApplyProfileBtn}"/>
+                                <Button Grid.Column="4" Style="{StaticResource SecondaryButton}" Padding="14,8"
+                                        Command="{Binding BackupReFixSavesCommand}"
+                                        Content="{DynamicResource String_ReFixBackupZipBtn}"/>
+                            </Grid>
+
+                            <Grid Margin="0,0,0,10">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="8"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBox Grid.Column="0" Style="{StaticResource DarkTextBox}"
+                                         Text="{Binding NewReFixProfileName, UpdateSourceTrigger=PropertyChanged}"
+                                         Tag="{DynamicResource String_ReFixNewProfilePlaceholder}"/>
+                                <Button Grid.Column="2" Style="{StaticResource SecondaryButton}" Padding="12,8"
+                                        Command="{Binding CreateReFixProfileCommand}"
+                                        Content="{DynamicResource String_ReFixCreateProfileBtn}"/>
+                                <Button Grid.Column="4" Style="{StaticResource SecondaryButton}" Padding="12,8"
+                                        Command="{Binding RestoreLatestReFixBackupCommand}"
+                                        Content="{DynamicResource String_ReFixRestoreZipBtn}"/>
+                            </Grid>
+
+                            <StackPanel Orientation="Horizontal" Margin="0,2,0,0">
+                                <TextBlock Text="{Binding ReFixSyncStatusText}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" Margin="0,0,12,0"/>
+                                <TextBlock Text="{Binding ReFixProfileStatusMessage}" Style="{StaticResource Caption}" Foreground="{StaticResource AccentBrush}"
+                                           Visibility="{Binding ReFixProfileStatusMessage, Converter={StaticResource NullToVisibilityConverter}}"/>
+                            </StackPanel>
+                        </StackPanel>
+                    </Border>
+
                     <!-- ═══ 2. ACTIVE INSTALLED FIX LAYERS STACK (POSITIONED DIRECTLY BELOW EMULATOR STATUS) ═══ -->
                     <Border Style="{StaticResource Card}" Margin="0,0,0,18"
                             BorderBrush="#8B5CF6" BorderThickness="1.5"

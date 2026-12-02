@@ -2913,6 +2913,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     private readonly IRecommendationProvider? _recommendationProvider;
     private readonly IAdminCatalogService? _adminCatalog;
     private readonly IHardwareProfileService? _hardwareProfileService;
+    private readonly IReFixProfileSaveService? _refixProfileSaveService;
 
     /// <summary>The admin's install presets for this game, shown as recommended versions in the install modal.</summary>
     [ObservableProperty]
@@ -3030,10 +3031,12 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         IAdminCatalogService? adminCatalog = null,
         IBluMembership? bluMembership = null,
         IUe4ssService? ue4ssService = null,
-        IHardwareProfileService? hardwareProfileService = null)
+        IHardwareProfileService? hardwareProfileService = null,
+        IReFixProfileSaveService? refixProfileSaveService = null)
     {
         _adminCatalog = adminCatalog;
         _hardwareProfileService = hardwareProfileService;
+        _refixProfileSaveService = refixProfileSaveService;
         ModsTab = new ModsTabViewModel(
             modInstallPipeline,
             modManagerRegistry,
@@ -3822,6 +3825,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             // ── Overview: Steam showcase + on-disk size ──
             _ = LoadSteamShowcaseAsync();
             _ = RefreshInstalledSizeAsync();
+            _ = RefreshReFixProfilesAsync();
             NotifyOverviewProps();
 
             // ── Version tab: prime the four modes ──
@@ -5409,6 +5413,163 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         {
             _logger.LogDebug(ex, "Could not evaluate hardware requirements for AppId={AppId}", Instance.AppId);
             HasHardwareRequirements = false;
+        }
+    }
+
+    // ── ReFix Mixed Per-Game Profiles & Saves Manager ──
+    [ObservableProperty]
+    private bool _hasReFixProfileManager;
+
+    [ObservableProperty]
+    private ObservableCollection<ReFixProfileInfo> _reFixProfiles = [];
+
+    [ObservableProperty]
+    private ReFixProfileInfo? _selectedReFixProfile;
+
+    partial void OnSelectedReFixProfileChanged(ReFixProfileInfo? value)
+    {
+        if (value == null)
+        {
+            ReFixSyncStatusText = string.Empty;
+            return;
+        }
+
+        ReFixSyncStatusText = value.HasSyncMetadata
+            ? string.Format(GetString("String_ReFixSyncLastFormat", "Synced · {0}"), value.SyncLastTime ?? value.SyncLastHash)
+            : GetString("String_ReFixSyncLocalOnly", "Local profile");
+    }
+
+    [ObservableProperty]
+    private ObservableCollection<ReFixSaveEntry> _reFixGameSaves = [];
+
+    [ObservableProperty]
+    private ObservableCollection<ReFixBackupInfo> _reFixBackups = [];
+
+    [ObservableProperty]
+    private string _reFixSyncStatusText = string.Empty;
+
+    [ObservableProperty]
+    private string _newReFixProfileName = string.Empty;
+
+    [ObservableProperty]
+    private string? _reFixProfileStatusMessage;
+
+    private async Task RefreshReFixProfilesAsync()
+    {
+        if (_refixProfileSaveService == null || Instance == null)
+        {
+            HasReFixProfileManager = false;
+            return;
+        }
+
+        try
+        {
+            var profiles = await _refixProfileSaveService.GetProfilesAsync(_cts.Token).ConfigureAwait(true);
+            var activeId = await _refixProfileSaveService.GetActiveProfileForGameAsync(Instance.Name, Instance.ExecutablePath, _cts.Token).ConfigureAwait(true);
+            var saves = await _refixProfileSaveService.GetGameSaveEntriesAsync(Instance.AppId, Instance.Name, Instance.ExecutablePath, _cts.Token).ConfigureAwait(true);
+            var backups = await _refixProfileSaveService.ListBackupsAsync(Instance.AppId, _cts.Token).ConfigureAwait(true);
+
+            if (_isDisposed) return;
+            ReFixProfiles = new ObservableCollection<ReFixProfileInfo>(profiles);
+            SelectedReFixProfile = profiles.FirstOrDefault(p => string.Equals(p.Id, activeId, StringComparison.OrdinalIgnoreCase))
+                                   ?? profiles.FirstOrDefault();
+            ReFixGameSaves = new ObservableCollection<ReFixSaveEntry>(saves);
+            ReFixBackups = new ObservableCollection<ReFixBackupInfo>(backups);
+            HasReFixProfileManager = Directory.Exists(_refixProfileSaveService.GetReFixRootPath()) || profiles.Count > 0 || saves.Count > 0 || backups.Count > 0;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not load ReFix Mixed profiles");
+        }
+    }
+
+    [RelayCommand]
+    private async Task SwitchReFixProfileAsync()
+    {
+        if (_refixProfileSaveService == null || Instance == null || SelectedReFixProfile == null) return;
+        try
+        {
+            await _refixProfileSaveService.SetActiveProfileForGameAsync(
+                Instance.AppId, Instance.Name, Instance.ExecutablePath, SelectedReFixProfile.Id, _cts.Token).ConfigureAwait(true);
+            ReFixProfileStatusMessage = string.Format(
+                GetString("String_ReFixProfileSwitchedFormat", "Active profile for this game: {0}"),
+                SelectedReFixProfile.Name);
+            await RefreshReFixProfilesAsync().ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            ReFixProfileStatusMessage = ex.Message;
+        }
+    }
+
+    [RelayCommand]
+    private async Task CreateReFixProfileAsync()
+    {
+        if (_refixProfileSaveService == null || string.IsNullOrWhiteSpace(NewReFixProfileName)) return;
+        try
+        {
+            var created = await _refixProfileSaveService.CreateProfileAsync(NewReFixProfileName.Trim(), _cts.Token).ConfigureAwait(true);
+            NewReFixProfileName = string.Empty;
+            await RefreshReFixProfilesAsync().ConfigureAwait(true);
+            SelectedReFixProfile = ReFixProfiles.FirstOrDefault(p => p.Id == created.Id) ?? SelectedReFixProfile;
+            ReFixProfileStatusMessage = string.Format(GetString("String_ReFixProfileCreatedFormat", "Profile '{0}' created."), created.Name);
+        }
+        catch (Exception ex)
+        {
+            ReFixProfileStatusMessage = ex.Message;
+        }
+    }
+
+    [RelayCommand]
+    private async Task BackupReFixSavesAsync()
+    {
+        if (_refixProfileSaveService == null || Instance == null) return;
+        try
+        {
+            var backup = await _refixProfileSaveService.CreateBackupZipAsync(
+                Instance.AppId, Instance.Name, Instance.ExecutablePath, SelectedReFixProfile?.Id, _cts.Token).ConfigureAwait(true);
+            await RefreshReFixProfilesAsync().ConfigureAwait(true);
+            ReFixProfileStatusMessage = backup != null
+                ? string.Format(GetString("String_ReFixBackupCreatedFormat", "Backup saved: {0}"), backup.FileName)
+                : GetString("String_ReFixNoSavesToBackup", "No game save files found to back up.");
+        }
+        catch (Exception ex)
+        {
+            ReFixProfileStatusMessage = ex.Message;
+        }
+    }
+
+    [RelayCommand]
+    private async Task RestoreLatestReFixBackupAsync()
+    {
+        if (_refixProfileSaveService == null || Instance == null || SelectedReFixProfile == null) return;
+        var latest = ReFixBackups.FirstOrDefault();
+        if (latest == null) return;
+        try
+        {
+            int count = await _refixProfileSaveService.RestoreBackupZipAsync(latest.FilePath, SelectedReFixProfile.Id, _cts.Token).ConfigureAwait(true);
+            await RefreshReFixProfilesAsync().ConfigureAwait(true);
+            ReFixProfileStatusMessage = string.Format(GetString("String_ReFixBackupRestoredFormat", "Restored {0} save file(s)."), count);
+        }
+        catch (Exception ex)
+        {
+            ReFixProfileStatusMessage = ex.Message;
+        }
+    }
+
+    [RelayCommand]
+    private void OpenReFixFolder()
+    {
+        if (_refixProfileSaveService == null) return;
+        var root = _refixProfileSaveService.GetReFixRootPath();
+        if (!Directory.Exists(root)) Directory.CreateDirectory(root);
+        try
+        {
+            Process.Start(new ProcessStartInfo { FileName = root, UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not open ReFix folder");
         }
     }
 
@@ -7756,7 +7917,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         var onlineLayer = Instance.InstalledFixLayers?.FirstOrDefault(l => l.IsOnline);
         var emuVer = onlineLayer?.Version ?? Instance.InstalledEmulatorVersion ?? (_refixUpdateService?.GetCurrentInstalledVersion() ?? ReFixEmulator.GetCurrentVersion());
 
-        await _emulatorRatingService.SubmitVoteAsync(Instance.AppId, FeedbackOptionId, true, CancellationToken.None).ConfigureAwait(true);
+        await _emulatorRatingService.SubmitVoteAsync(Instance.AppId, FeedbackOptionId, true, emuVer, CancellationToken.None).ConfigureAwait(true);
         await _emulatorRatingService.RecordUserVoteFlagAsync(Instance, FeedbackOptionId, emuVer, CancellationToken.None).ConfigureAwait(true);
         IsFeedbackModalOpen = false;
         StatusMessage = "👍 Thank you for your feedback! Upvote recorded in community statistics.";
@@ -7770,7 +7931,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         var onlineLayer = Instance.InstalledFixLayers?.FirstOrDefault(l => l.IsOnline);
         var emuVer = onlineLayer?.Version ?? Instance.InstalledEmulatorVersion ?? (_refixUpdateService?.GetCurrentInstalledVersion() ?? ReFixEmulator.GetCurrentVersion());
 
-        await _emulatorRatingService.SubmitVoteAsync(Instance.AppId, FeedbackOptionId, false, CancellationToken.None).ConfigureAwait(true);
+        await _emulatorRatingService.SubmitVoteAsync(Instance.AppId, FeedbackOptionId, false, emuVer, CancellationToken.None).ConfigureAwait(true);
         await _emulatorRatingService.RecordUserVoteFlagAsync(Instance, FeedbackOptionId, emuVer, CancellationToken.None).ConfigureAwait(true);
         ShowFeedbackUninstallPrompt = true;
         await LoadEmulatorsCoreAsync(forceReload: true).ConfigureAwait(true);
@@ -9213,6 +9374,17 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
         try
         {
+            if (_refixProfileSaveService != null)
+            {
+                try
+                {
+                    await _refixProfileSaveService.CreateBackupZipAsync(
+                        Instance.AppId, Instance.Name, Instance.ExecutablePath,
+                        SelectedReFixProfile?.Id, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch { }
+            }
+
             if (deleteFiles && !string.IsNullOrWhiteSpace(Instance.InstallPath) && Directory.Exists(Instance.InstallPath))
             {
                 var fullPath = Path.GetFullPath(Instance.InstallPath);
