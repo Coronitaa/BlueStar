@@ -416,6 +416,46 @@ public partial class DepotDownloaderProvider : IDownloadProvider
         }
     }
 
+    private void CleanUpDownloadedDepots(GameInstance instance, string workingDir)
+    {
+        try
+        {
+            if (Directory.Exists(workingDir))
+            {
+                Directory.Delete(workingDir, recursive: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to delete working directory {Dir}", workingDir);
+        }
+
+        try
+        {
+            var stagingDir = Path.Combine(instance.InstallPath, ".DepotDownloader");
+            if (Directory.Exists(stagingDir))
+            {
+                Directory.Delete(stagingDir, recursive: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to delete .DepotDownloader staging directory in {Path}", instance.InstallPath);
+        }
+
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(instance.SourceArchivePath) && File.Exists(instance.SourceArchivePath))
+            {
+                File.Delete(instance.SourceArchivePath);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to delete source archive {Path}", instance.SourceArchivePath);
+        }
+    }
+
     /// <inheritdoc />
     public async Task<bool> ValidateAsync(GameInstance instance, CancellationToken ct)
     {

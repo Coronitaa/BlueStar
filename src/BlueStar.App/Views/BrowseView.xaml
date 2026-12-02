@@ -579,7 +579,7 @@
                     <StackPanel Orientation="Horizontal">
                         <Path Data="{StaticResource IconStar}" Fill="{StaticResource CyanBrush}"
                               Stretch="Uniform" Width="9" Height="9" Margin="0,0,4,0" VerticalAlignment="Center"/>
-                        <TextBlock Text="{DynamicResource String_CommunityRecommendedBadge}" FontSize="10" FontWeight="SemiBold"
+                        <TextBlock Text="{DynamicResource String_ExploreRecommendedBadge}" FontSize="10" FontWeight="SemiBold"
                                    Foreground="{StaticResource CyanBrush}"/>
                     </StackPanel>
                 </Border>

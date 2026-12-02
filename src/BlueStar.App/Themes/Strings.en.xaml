@@ -1346,7 +1346,7 @@
     <sys:String x:Key="String_Facet_Vr_402">VR supported</sys:String>
     <sys:String x:Key="String_Facet_Toggle_specials">Discounted only</sys:String>
     <sys:String x:Key="String_Facet_Toggle_hidef2p">Hide free to play</sys:String>
-    <sys:String x:Key="String_Facet_LocalPostFilter_community_tested">Community tested (last 5 builds)</sys:String>
+    <sys:String x:Key="String_Facet_LocalPostFilter_community_tested">Works (community)</sys:String>
     <sys:String x:Key="String_Facet_LocalPostFilter_no_drm">No third-party DRM</sys:String>
     <sys:String x:Key="String_Facet_LocalPostFilter_no_launcher">No external launcher</sys:String>
     <sys:String x:Key="String_Facet_LocalPostFilter_no_anticheat">No third-party anti-cheat</sys:String>
@@ -1418,7 +1418,6 @@
     <sys:String x:Key="String_Sort_Downloads">Most downloaded (BlueStar)</sys:String>
     <sys:String x:Key="String_Facet_LocalPostFilter_community_broken">Reported broken (community)</sys:String>
     <sys:String x:Key="String_Facet_LocalPostFilter_community_recommended">Recommended (BlueStar)</sys:String>
-    <sys:String x:Key="String_Facet_LocalPostFilter_community_tested">Works (community)</sys:String>
     <sys:String x:Key="String_ExploreLoadingFilters">Loading filters and catalog…</sys:String>
     <sys:String x:Key="String_ExploreLoadingDiscover">Discovering games…</sys:String>
 
@@ -1933,7 +1932,7 @@
     <sys:String x:Key="String_MoveInstanceSuccess">Installation moved successfully.</sys:String>
     <sys:String x:Key="String_CommunityTestedBadge">Works</sys:String>
     <sys:String x:Key="String_CommunityBrokenBadge">Doesn't work</sys:String>
-    <sys:String x:Key="String_CommunityRecommendedBadge">Recommended</sys:String>
+    <sys:String x:Key="String_ExploreRecommendedBadge">Recommended</sys:String>
     <sys:String x:Key="String_QuickSizeFilterLabel">Max size:</sys:String>
     <sys:String x:Key="String_QuickSizeAny">Any</sys:String>
     <sys:String x:Key="String_TagMatchModeAnd">Match: All tags</sys:String>

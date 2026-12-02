@@ -1346,7 +1346,7 @@
     <sys:String x:Key="String_Facet_Vr_402">Compatible con RV</sys:String>
     <sys:String x:Key="String_Facet_Toggle_specials">Solo con descuento</sys:String>
     <sys:String x:Key="String_Facet_Toggle_hidef2p">Ocultar free to play</sys:String>
-    <sys:String x:Key="String_Facet_LocalPostFilter_community_tested">Probado por la comunidad (5 versiones)</sys:String>
+    <sys:String x:Key="String_Facet_LocalPostFilter_community_tested">Funciona (comunidad)</sys:String>
     <sys:String x:Key="String_Facet_LocalPostFilter_no_drm">Sin DRM de terceros</sys:String>
     <sys:String x:Key="String_Facet_LocalPostFilter_no_launcher">Sin launcher externo</sys:String>
     <sys:String x:Key="String_Facet_LocalPostFilter_no_anticheat">Sin anti-cheat de terceros</sys:String>
@@ -1418,7 +1418,6 @@
     <sys:String x:Key="String_Sort_Downloads">Más descargados (BlueStar)</sys:String>
     <sys:String x:Key="String_Facet_LocalPostFilter_community_broken">No funciona (comunidad)</sys:String>
     <sys:String x:Key="String_Facet_LocalPostFilter_community_recommended">Recomendado (BlueStar)</sys:String>
-    <sys:String x:Key="String_Facet_LocalPostFilter_community_tested">Funciona (comunidad)</sys:String>
     <sys:String x:Key="String_ExploreLoadingFilters">Cargando filtros y catálogo…</sys:String>
     <sys:String x:Key="String_ExploreLoadingDiscover">Descubriendo juegos…</sys:String>
 
@@ -1932,7 +1931,7 @@
     <sys:String x:Key="String_MoveInstanceSuccess">Instalación movida correctamente.</sys:String>
     <sys:String x:Key="String_CommunityTestedBadge">Funciona</sys:String>
     <sys:String x:Key="String_CommunityBrokenBadge">No funciona</sys:String>
-    <sys:String x:Key="String_CommunityRecommendedBadge">Recomendado</sys:String>
+    <sys:String x:Key="String_ExploreRecommendedBadge">Recomendado</sys:String>
     <sys:String x:Key="String_QuickSizeFilterLabel">Tamaño máx.:</sys:String>
     <sys:String x:Key="String_QuickSizeAny">Sin límite</sys:String>
     <sys:String x:Key="String_TagMatchModeAnd">Coincidir: Todas</sys:String>
