@@ -97,6 +97,14 @@
                                 </LinearGradientBrush>
                             </Border.Background>
                         </Border>
+                        <Border CornerRadius="{StaticResource RadiusLg}" IsHitTestVisible="False">
+                            <Border.Background>
+                                <RadialGradientBrush GradientOrigin="0.2,0.5" Center="0.2,0.5" RadiusX="0.8" RadiusY="0.9">
+                                    <GradientStop Color="{Binding HeroAdaptiveTintColor}" Offset="0"/>
+                                    <GradientStop Color="#00000000" Offset="1"/>
+                                </RadialGradientBrush>
+                            </Border.Background>
+                        </Border>
                     </Grid>
                 </Border>
 

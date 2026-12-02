@@ -1721,6 +1721,13 @@
             <Setter Property="HorizontalAlignment" Value="Stretch"/>
             <Setter Property="Height" Value="40"/>
         </DataTrigger>
+        <DataTrigger Binding="{Binding DataContext.ShellLayout, RelativeSource={RelativeSource AncestorType=Window}}" Value="modern">
+            <Setter Property="Template" Value="{StaticResource ShellWideNavTemplate}"/>
+            <Setter Property="Width" Value="NaN"/>
+            <Setter Property="HorizontalAlignment" Value="Stretch"/>
+            <Setter Property="Height" Value="38"/>
+            <Setter Property="Margin" Value="8,2"/>
+        </DataTrigger>
         <DataTrigger Binding="{Binding DataContext.ShellLayout, RelativeSource={RelativeSource AncestorType=Window}}" Value="top">
             <Setter Property="Template" Value="{StaticResource ShellWideNavTemplate}"/>
             <Setter Property="Width" Value="NaN"/>
@@ -1815,6 +1822,13 @@
             <Setter Property="Width" Value="NaN"/>
             <Setter Property="HorizontalAlignment" Value="Stretch"/>
             <Setter Property="Height" Value="44"/>
+        </DataTrigger>
+        <DataTrigger Binding="{Binding DataContext.ShellLayout, RelativeSource={RelativeSource AncestorType=Window}}" Value="modern">
+            <Setter Property="Template" Value="{StaticResource ShellWideShortcutTemplate}"/>
+            <Setter Property="Width" Value="NaN"/>
+            <Setter Property="HorizontalAlignment" Value="Stretch"/>
+            <Setter Property="Height" Value="40"/>
+            <Setter Property="Margin" Value="8,1"/>
         </DataTrigger>
         <DataTrigger Binding="{Binding DataContext.ShellLayout, RelativeSource={RelativeSource AncestorType=Window}}" Value="top">
             <Setter Property="Template" Value="{StaticResource ShellWideShortcutTemplate}"/>

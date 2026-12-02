@@ -1112,6 +1112,9 @@
             </StackPanel>
 
             <StackPanel Grid.Column="6" Orientation="Horizontal" VerticalAlignment="Center">
+                <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="7,3" Margin="0,0,10,0" VerticalAlignment="Center">
+                    <TextBlock Text="{DynamicResource String_ExploreShortcutsHint}" FontSize="10.5" Foreground="{StaticResource MutedTextBrush}"/>
+                </Border>
                 <RadioButton GroupName="ViewMode" Style="{StaticResource FilterChipRadioButton}"
                              AutomationProperties.AutomationId="ViewGridButton"
                              AutomationProperties.Name="{DynamicResource String_ViewGrid}"
@@ -1201,6 +1204,7 @@
                 </DockPanel>
 
                 <ScrollViewer Grid.Row="1" x:Name="ResultsScroller" MinHeight="180"
+                          PreviewKeyDown="OnResultsPreviewKeyDown"
                           VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                 <StackPanel Margin="0,0,4,16">
 

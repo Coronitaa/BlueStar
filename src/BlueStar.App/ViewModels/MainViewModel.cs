@@ -156,7 +156,30 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     // ── App Update Available State ──
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsUpdateBannerVisible))]
     private bool _isAppUpdateAvailable;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsUpdateBannerVisible))]
+    private bool _isUpdateBannerDismissed;
+
+    [ObservableProperty]
+    private bool _installUpdateAfterDownloadsPending;
+
+    public bool IsUpdateBannerVisible => IsAppUpdateAvailable && !IsUpdateBannerDismissed;
+
+    [ObservableProperty]
+    private string _activeSpeedPillText = string.Empty;
+
+    [ObservableProperty]
+    private bool _isActiveSpeedPillVisible;
+
+    public System.Collections.ObjectModel.ObservableCollection<GameInstance> InstalledQuickList { get; } = [];
+
+    [ObservableProperty]
+    private string _installedCountBadgeText = "0";
+
+    public CommandPaletteViewModel CommandPalette { get; } = new();
 
     [ObservableProperty]
     private string _appUpdateVersion = string.Empty;
@@ -350,6 +373,16 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         // Default navigation landing page is Home Dashboard
         Navigate("Home");
+
+        CommandPalette.Configure(
+            BuildCommandPaletteItems,
+            q =>
+            {
+                Navigate("Explore");
+                var (_, bvm) = GetExploreView();
+                bvm.SearchQuery = q;
+                _ = bvm.SearchAsync();
+            });
 
         // Handle initial startup loading & update check
         _ = InitializeStartupAsync();
@@ -765,7 +798,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (totalPendingCount == 0)
         {
             DownloadsButtonText = "Downloads";
+            ActiveSpeedPillText = string.Empty;
+            IsActiveSpeedPillVisible = false;
             StatusText = totalJobs > 0 && completedJobs == totalJobs ? "All downloads completed" : "Ready";
+            if (InstallUpdateAfterDownloadsPending && AvailableAppUpdate != null)
+            {
+                InstallUpdateAfterDownloadsPending = false;
+                _ = DownloadAndPromptUpdateAsync(AvailableAppUpdate);
+            }
         }
         else if (activeCount == 1)
         {
@@ -773,6 +813,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
             var gameName = singleJob.Instance?.Name ?? "Game";
             var pct = singleJob.Percentage;
             var speed = singleJob.FormattedSpeed;
+            ActiveSpeedPillText = speed;
+            IsActiveSpeedPillVisible = true;
             DownloadsButtonText = $"Downloads: {gameName} ({pct:F0}%) • {speed}";
             StatusText = $"Downloading {gameName} ({pct:F0}%) • {speed}";
         }
@@ -780,16 +822,22 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             var totalSpeed = activeDownloadingJobs.Sum(j => j.SpeedBytesPerSec);
             var formattedSpeed = FormatSpeed(totalSpeed);
+            ActiveSpeedPillText = formattedSpeed;
+            IsActiveSpeedPillVisible = true;
             DownloadsButtonText = $"Downloads ({completedJobs}/{totalJobs}) • {formattedSpeed}";
             StatusText = $"{activeCount} downloads active ({completedJobs}/{totalJobs} completed) • {formattedSpeed}";
         }
         else if (pausedCount > 0)
         {
+            ActiveSpeedPillText = string.Empty;
+            IsActiveSpeedPillVisible = false;
             DownloadsButtonText = "Downloads: Paused";
             StatusText = pausedCount == 1 ? "1 download paused in queue" : $"{pausedCount} downloads paused in queue";
         }
         else
         {
+            ActiveSpeedPillText = string.Empty;
+            IsActiveSpeedPillVisible = false;
             DownloadsButtonText = "Downloads: Queued";
             StatusText = queuedJobs.Count == 1 ? "1 download queued" : $"{queuedJobs.Count} downloads queued";
         }
@@ -1116,6 +1164,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             _downloadsViewModel = App.Services.GetRequiredService<DownloadsViewModel>();
             _downloadsViewModel.OnOpenInstanceRequested = OpenInstanceDetail;
+            _downloadsViewModel.OnOpenSettingsRequested = () => Navigate("Settings");
             _downloadsView = new DownloadsView { DataContext = _downloadsViewModel };
         }
         return (_downloadsView, _downloadsViewModel!);
@@ -1552,9 +1601,82 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 {
                     RecentShortcuts.Add(inst);
                 }
+
+                InstalledQuickList.Clear();
+                var ready = instances.Where(i => i.Status == InstanceStatus.Ready || i.Status == InstanceStatus.Running)
+                    .OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                foreach (var inst in ready.Take(12))
+                {
+                    InstalledQuickList.Add(inst);
+                }
+                InstalledCountBadgeText = ready.Count.ToString(CultureInfo.InvariantCulture);
             }, null);
         }
         catch { }
+    }
+
+    [RelayCommand]
+    public void OpenCommandPalette() => CommandPalette.Open();
+
+    [RelayCommand]
+    public void InstallUpdateNow()
+    {
+        if (AvailableAppUpdate != null)
+        {
+            _ = DownloadAndPromptUpdateAsync(AvailableAppUpdate);
+        }
+    }
+
+    [RelayCommand]
+    public void InstallUpdateAfterDownloads()
+    {
+        if (!HasPendingOrActiveDownloads)
+        {
+            InstallUpdateNow();
+            return;
+        }
+        InstallUpdateAfterDownloadsPending = true;
+        IsUpdateBannerDismissed = true;
+    }
+
+    [RelayCommand]
+    public void DismissUpdateBanner() => IsUpdateBannerDismissed = true;
+
+    private System.Collections.Generic.IReadOnlyList<CommandPaletteItem> BuildCommandPaletteItems()
+    {
+        var list = new System.Collections.Generic.List<CommandPaletteItem>
+        {
+            new("nav_home", L("String_NavDashboard", "Home"), L("String_TitleDashboard", "Dashboard"), "Navigate", "IconHome", () => Navigate("Home")),
+            new("nav_explore", L("String_NavExplore", "Explore"), L("String_TitleExplore", "Catalog & Search"), "Navigate", "IconExplore", () => Navigate("Explore")),
+            new("nav_library", L("String_NavLibrary", "Library"), L("String_TitleLibrary", "Installed instances"), "Navigate", "IconGamepad", () => Navigate("Library")),
+            new("nav_downloads", L("String_TitleDownloads", "Downloads"), L("String_DownloadsSubtitle", "Queue & speed monitor"), "Navigate", "IconDownload", () => Navigate("Downloads")),
+            new("nav_settings", L("String_NavSettings", "Settings"), L("String_TitleSettings", "Preferences & BLU"), "Navigate", "IconSettings", () => Navigate("Settings")),
+            new("act_pause", L("String_PauseAllDownloadsBtn", "Pause all downloads"), L("String_TitleDownloads", "Downloads"), "Action", "IconPause", () =>
+            {
+                foreach (var j in _downloadQueueManager.Queue.Where(q => q.CanPause).ToList())
+                    _ = _downloadQueueManager.PauseAsync(j.Instance.Id);
+            })
+        };
+
+        try
+        {
+            var instances = _instanceManager.GetAllAsync(CancellationToken.None).GetAwaiter().GetResult();
+            foreach (var inst in instances.OrderByDescending(i => i.LastPlayedAt ?? i.CreatedAt))
+            {
+                var captured = inst;
+                list.Add(new CommandPaletteItem(
+                    $"inst_{captured.Id}",
+                    captured.Name,
+                    captured.Status == InstanceStatus.Ready ? L("String_ReadyToPlay", "Installed") : captured.Status.ToString(),
+                    L("String_TitleLibrary", "Library"),
+                    "IconGamepad",
+                    () => OpenInstanceDetail(captured)));
+            }
+        }
+        catch { }
+
+        return list;
     }
 
     #region System Requirements Management

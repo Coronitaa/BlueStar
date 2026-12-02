@@ -1,35 +1,55 @@
+using System;
 using System.Collections.ObjectModel;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using BlueStar.Core.Models;
 using BlueStar.Infrastructure.Downloader;
+using BlueStar.Infrastructure.Services;
+using BlueStar.Infrastructure.Storage;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 
 namespace BlueStar.App.ViewModels;
 
 /// <summary>
-/// ViewModel for the Downloads tab. Exposes the active queue and history log,
-/// plus commands to pause, resume, retry, cancel, and remove jobs.
+/// ViewModel for the Downloads tab. Exposes active queue, hero 3-stage progress,
+/// storage forecast, temp cleanup, and speed/schedule/power limits summary.
 /// </summary>
 public partial class DownloadsViewModel : ObservableObject, ISharedViewModel
 {
     private readonly DownloadQueueManager _queueManager;
     private readonly BlueStar.Core.Interfaces.IInstanceManager? _instanceManager;
+    private readonly AppSettingsService? _appSettings;
+    private readonly AfterQueuePowerService? _powerService;
 
-    /// <summary>Access to the queue manager for controls and telemetry.</summary>
     public DownloadQueueManager QueueManager => _queueManager;
-
-    /// <summary>Active + paused download jobs (shown as cards at top).</summary>
     public ObservableCollection<DownloadJobItem> DownloadQueue => _queueManager.Queue;
-
-    /// <summary>Completed / failed / canceled history (shown in log section below).</summary>
     public ObservableCollection<DownloadLogEntry> HistoryLog => _queueManager.HistoryLog;
 
-    /// <summary>Callback to navigate to an instance detail view.</summary>
-    public Action<BlueStar.Core.Models.GameInstance>? OnOpenInstanceRequested { get; set; }
+    public Action<GameInstance>? OnOpenInstanceRequested { get; set; }
+    public Action? OnOpenSettingsRequested { get; set; }
 
-    public DownloadsViewModel(DownloadQueueManager queueManager, BlueStar.Core.Interfaces.IInstanceManager? instanceManager = null)
+    public DownloadsViewModel(
+        DownloadQueueManager queueManager,
+        BlueStar.Core.Interfaces.IInstanceManager? instanceManager = null,
+        AppSettingsService? appSettings = null,
+        AfterQueuePowerService? powerService = null)
     {
         _queueManager = queueManager;
         _instanceManager = instanceManager;
+        _appSettings = appSettings;
+        _powerService = powerService;
+
+        _queueManager.QueueChanged += (_, _) => RefreshAllOnUi();
+        _queueManager.Queue.CollectionChanged += (_, _) => RefreshAllOnUi();
+        _queueManager.SpeedSampleReceived += (_, _) => RefreshLiveHeroMetrics();
+        if (_appSettings != null) _appSettings.SettingsChanged += (_, _) => RefreshLimitsAndStorage();
+        if (_powerService != null) _powerService.StateChanged += (_, _) => RefreshPowerCountdown();
+
+        RefreshLimitsAndStorage();
+        RefreshLiveHeroMetrics();
+        RefreshPowerCountdown();
     }
 
     [ObservableProperty]
@@ -40,6 +60,228 @@ public partial class DownloadsViewModel : ObservableObject, ISharedViewModel
 
     [ObservableProperty]
     private string _removeModalGameName = string.Empty;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasHeroJob))]
+    private DownloadJobItem? _heroJob;
+
+    public bool HasHeroJob => HeroJob != null;
+
+    [ObservableProperty]
+    private int _activeStageIndex;
+
+    public bool IsStageDownloading => ActiveStageIndex == 0;
+    public bool IsStageVerifying => ActiveStageIndex == 1;
+    public bool IsStageInstalling => ActiveStageIndex == 2;
+
+    partial void OnActiveStageIndexChanged(int value)
+    {
+        OnPropertyChanged(nameof(IsStageDownloading));
+        OnPropertyChanged(nameof(IsStageVerifying));
+        OnPropertyChanged(nameof(IsStageInstalling));
+    }
+
+    [ObservableProperty]
+    private string _driveLabel = "C:\\";
+
+    [ObservableProperty]
+    private string _storageForecastText = string.Empty;
+
+    [ObservableProperty]
+    private string _remainingAfterQueueText = string.Empty;
+
+    [ObservableProperty]
+    private bool _queueFitsOnDrive = true;
+
+    [ObservableProperty]
+    private string _tempDownloadSizeText = "0 MB";
+
+    [ObservableProperty]
+    private bool _hasTempDownloadBytes;
+
+    [ObservableProperty]
+    private string _speedLimitSummary = "Unlimited";
+
+    [ObservableProperty]
+    private string _scheduleSummary = "Off";
+
+    [ObservableProperty]
+    private string _pauseOnPlaySummary = "On";
+
+    [ObservableProperty]
+    private string _powerActionSummary = "None";
+
+    [ObservableProperty]
+    private bool _isPowerCountdownActive;
+
+    [ObservableProperty]
+    private string _afterQueueCountdownText = string.Empty;
+
+    [ObservableProperty]
+    private string _liveSpeedSummary = "0 MB/s";
+
+    [ObservableProperty]
+    private string _peakSpeedSummary = "0 MB/s";
+
+    private void RefreshAllOnUi()
+    {
+        var disp = App.Current?.Dispatcher;
+        if (disp != null && !disp.CheckAccess())
+        {
+            disp.BeginInvoke(new Action(RefreshAllOnUi));
+            return;
+        }
+        RefreshLiveHeroMetrics();
+        RefreshLimitsAndStorage();
+        RefreshPowerCountdown();
+    }
+
+    private void RefreshLiveHeroMetrics()
+    {
+        HeroJob = DownloadQueue.FirstOrDefault(q => q.IsDownloading)
+                  ?? DownloadQueue.FirstOrDefault(q => q.IsActive)
+                  ?? DownloadQueue.FirstOrDefault(q => q.IsPaused);
+
+        var phase = HeroJob?.Phase ?? string.Empty;
+        if (phase.Contains("Install", StringComparison.OrdinalIgnoreCase)
+            || phase.Contains("Extract", StringComparison.OrdinalIgnoreCase))
+        {
+            ActiveStageIndex = 2;
+        }
+        else if (phase.Contains("Verif", StringComparison.OrdinalIgnoreCase)
+                 || phase.Contains("Valid", StringComparison.OrdinalIgnoreCase))
+        {
+            ActiveStageIndex = 1;
+        }
+        else
+        {
+            ActiveStageIndex = 0;
+        }
+
+        LiveSpeedSummary = FormatSpeed(_queueManager.TotalDownloadSpeed);
+        PeakSpeedSummary = FormatSpeed(_queueManager.PeakDownloadSpeed);
+    }
+
+    private void RefreshLimitsAndStorage()
+    {
+        try
+        {
+            string targetDir = _appSettings?.DefaultDownloadDirectory
+                               ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Games");
+            var root = Path.GetPathRoot(Path.GetFullPath(targetDir)) ?? "C:\\";
+            DriveLabel = targetDir;
+
+            long freeBytes = 0;
+            try { freeBytes = new DriveInfo(root).AvailableFreeSpace; } catch { }
+
+            long neededBytes = DownloadQueue
+                .Where(q => q.JobStatus is DownloadJobStatus.Downloading or DownloadJobStatus.Queued or DownloadJobStatus.Paused)
+                .Sum(q => Math.Max(0, q.TotalBytes - q.DownloadedBytes));
+
+            QueueFitsOnDrive = freeBytes >= neededBytes;
+            StorageForecastText = neededBytes > 0
+                ? string.Format(GetLoc("String_StorageForecastNeedFormat", "{0} remaining in queue · {1} free"), FormatBytes(neededBytes), FormatBytes(freeBytes))
+                : string.Format(GetLoc("String_StorageForecastIdleFormat", "{0} free on drive"), FormatBytes(freeBytes));
+
+            RemainingAfterQueueText = QueueFitsOnDrive
+                ? string.Format(GetLoc("String_StorageFitsFormat", "Fits, {0} will remain free"), FormatBytes(Math.Max(0, freeBytes - neededBytes)))
+                : GetLoc("String_StorageTightWarning", "Low disk space for queued downloads");
+
+            long tempBytes = _queueManager.CalculateTempDownloadBytes();
+            HasTempDownloadBytes = tempBytes > 0;
+            TempDownloadSizeText = FormatBytes(tempBytes);
+
+            int maxKbps = _appSettings?.MaxDownloadSpeedKbps ?? 0;
+            SpeedLimitSummary = maxKbps > 0
+                ? $"{maxKbps / 1024.0:F1} MB/s"
+                : GetLoc("String_LimitNone", "None");
+
+            bool sched = _appSettings?.DownloadScheduleEnabled ?? false;
+            int sh = (_appSettings?.DownloadScheduleStartMinute ?? 0) / 60;
+            int eh = (_appSettings?.DownloadScheduleEndMinute ?? 360) / 60;
+            ScheduleSummary = sched ? $"{sh:D2}:00 - {eh:D2}:00" : GetLoc("String_LimitOff", "Disabled");
+
+            PauseOnPlaySummary = (_appSettings?.PauseDownloadsWhilePlaying ?? true)
+                ? GetLoc("String_LimitOn", "Enabled")
+                : GetLoc("String_LimitOff", "Disabled");
+
+            PowerActionSummary = (_appSettings?.PostDownloadPowerAction ?? "none").ToLowerInvariant() switch
+            {
+                "sleep" => GetLoc("String_PowerActionSleepShort", "Sleep"),
+                "shutdown" => GetLoc("String_PowerActionShutdownShort", "Shut down"),
+                _ => GetLoc("String_LimitNone", "None")
+            };
+        }
+        catch
+        {
+        }
+    }
+
+    private void RefreshPowerCountdown()
+    {
+        if (_powerService == null)
+        {
+            IsPowerCountdownActive = false;
+            AfterQueueCountdownText = string.Empty;
+            return;
+        }
+
+        IsPowerCountdownActive = _powerService.IsCountdownActive;
+        AfterQueueCountdownText = _powerService.IsCountdownActive
+            ? string.Format(
+                GetLoc("String_AfterQueueCountdownFormat", "Action '{0}' in {1}s..."),
+                _powerService.ActiveAction,
+                _powerService.RemainingSeconds)
+            : string.Empty;
+    }
+
+    private static string FormatBytes(long bytes)
+    {
+        if (bytes < 1024) return $"{bytes} B";
+        if (bytes < 1024L * 1024) return $"{bytes / 1024.0:F0} KB";
+        if (bytes < 1024L * 1024 * 1024) return $"{bytes / (1024.0 * 1024):F1} MB";
+        return $"{bytes / (1024.0 * 1024 * 1024):F1} GB";
+    }
+
+    private static string FormatSpeed(double bytesPerSec)
+    {
+        if (bytesPerSec <= 0) return "0 MB/s";
+        if (bytesPerSec < 1024 * 1024) return $"{bytesPerSec / 1024.0:F0} KB/s";
+        return $"{bytesPerSec / (1024.0 * 1024):F1} MB/s";
+    }
+
+    private static string GetLoc(string key, string fallback)
+    {
+        try
+        {
+            if (System.Windows.Application.Current?.TryFindResource(key) is string s && !string.IsNullOrEmpty(s))
+                return s;
+        }
+        catch { }
+        return fallback;
+    }
+
+    [RelayCommand]
+    private async Task PauseAllAsync()
+    {
+        foreach (var item in DownloadQueue.Where(q => q.CanPause).ToList())
+        {
+            await _queueManager.PauseAsync(item.Instance.Id).ConfigureAwait(true);
+        }
+    }
+
+    [RelayCommand]
+    private async Task CleanTempDownloadsAsync()
+    {
+        await _queueManager.ClearTempDownloadFilesAsync().ConfigureAwait(true);
+        RefreshLimitsAndStorage();
+    }
+
+    [RelayCommand]
+    private void CancelPowerCountdown() => _powerService?.Cancel();
+
+    [RelayCommand]
+    private void OpenDownloadSettings() => OnOpenSettingsRequested?.Invoke();
 
     [RelayCommand]
     private void RequestRemoveJob(DownloadJobItem? job)
@@ -74,7 +316,7 @@ public partial class DownloadsViewModel : ObservableObject, ISharedViewModel
     }
 
     [RelayCommand]
-    private async Task OpenInstanceAsync(BlueStar.Core.Models.GameInstance? instance)
+    private async Task OpenInstanceAsync(GameInstance? instance)
     {
         if (instance != null)
         {
@@ -86,16 +328,13 @@ public partial class DownloadsViewModel : ObservableObject, ISharedViewModel
     }
 
     [RelayCommand]
-    private void PauseDownload(Guid instanceId) =>
-        _ = _queueManager.PauseAsync(instanceId);
+    private void PauseDownload(Guid instanceId) => _ = _queueManager.PauseAsync(instanceId);
 
     [RelayCommand]
-    private void ResumeDownload(Guid instanceId) =>
-        _ = _queueManager.ResumeAsync(instanceId);
+    private void ResumeDownload(Guid instanceId) => _ = _queueManager.ResumeAsync(instanceId);
 
     [RelayCommand]
-    private void RetryDownload(Guid instanceId) =>
-        _ = _queueManager.RetryAsync(instanceId);
+    private void RetryDownload(Guid instanceId) => _ = _queueManager.RetryAsync(instanceId);
 
     [RelayCommand]
     private void CancelDownload(Guid instanceId)
@@ -115,41 +354,30 @@ public partial class DownloadsViewModel : ObservableObject, ISharedViewModel
     }
 
     [RelayCommand]
-    private void RemoveJob(Guid instanceId) =>
-        _queueManager.RemoveJob(instanceId);
+    private void RemoveJob(Guid instanceId) => _queueManager.RemoveJob(instanceId);
 
     [RelayCommand]
-    private void ClearCompleted() =>
-        _queueManager.ClearCompleted();
+    private void ClearCompleted() => _queueManager.ClearCompleted();
 
     [RelayCommand]
-    private void ClearFailed() =>
-        _queueManager.ClearFailed();
+    private void ClearFailed() => _queueManager.ClearFailed();
 
     [RelayCommand]
-    private void ClearAll() =>
-        _queueManager.ClearAll();
+    private void ClearAll() => _queueManager.ClearAll();
 
     [RelayCommand]
-    private void ClearHistory() =>
-        _queueManager.ClearAll();
+    private void ClearHistory() => _queueManager.ClearAll();
 
     [RelayCommand]
     private void RemoveHistoryEntry(DownloadLogEntry? entry)
     {
-        if (entry != null)
-        {
-            HistoryLog.Remove(entry);
-        }
+        if (entry != null) HistoryLog.Remove(entry);
     }
 
     [RelayCommand]
     private void RetryHistoryEntry(DownloadLogEntry? entry)
     {
-        if (entry?.Instance != null)
-        {
-            _ = _queueManager.StartDownloadAsync(entry.Instance);
-        }
+        if (entry?.Instance != null) _ = _queueManager.StartDownloadAsync(entry.Instance);
     }
 
     [RelayCommand]

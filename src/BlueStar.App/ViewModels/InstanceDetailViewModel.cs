@@ -609,6 +609,34 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     [ObservableProperty]
     private ArtworkSlotViewModel? _instanceLogoArtwork;
 
+    [ObservableProperty]
+    private System.Windows.Media.Color _heroAdaptiveTintColor = System.Windows.Media.Color.FromArgb(0, 0, 0, 0);
+
+    private void UpdateAdaptiveHeroTint()
+    {
+        var url = Instance?.FeaturedImageUrl ?? Instance?.HeaderImageUrl;
+        uint appId = Instance?.AppId ?? 0;
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            HeroAdaptiveTintColor = System.Windows.Media.Color.FromArgb(0, 0, 0, 0);
+            return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var col = ImageCacheService.Instance.GetDominantDarkColor(url, appId);
+                if (col.HasValue && !_isDisposed)
+                {
+                    var tinted = System.Windows.Media.Color.FromArgb(145, col.Value.R, col.Value.G, col.Value.B);
+                    App.Current?.Dispatcher?.BeginInvoke(() => HeroAdaptiveTintColor = tinted);
+                }
+            }
+            catch { }
+        });
+    }
+
     /// <summary>Wide hero art (library_hero) for the big banners; falls back to the cover banner.</summary>
     public System.Windows.Media.ImageSource? HeroBannerImage
     {
@@ -3826,6 +3854,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             _ = LoadSteamShowcaseAsync();
             _ = RefreshInstalledSizeAsync();
             _ = RefreshReFixProfilesAsync();
+            UpdateAdaptiveHeroTint();
             NotifyOverviewProps();
 
             // ── Version tab: prime the four modes ──

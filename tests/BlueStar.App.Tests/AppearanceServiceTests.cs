@@ -128,7 +128,7 @@ public sealed class AppearanceServiceTests : IDisposable
             && s.Border >= 0 && s.Border <= 1);
         AppearanceService.Styles.Select(s => (s.Primary, s.Secondary, s.Background, s.Surface)).Should().OnlyHaveUniqueItems();
         AppearanceService.Layouts.Select(l => l.Id).Should().Equal(
-            "classic", "right", "wide", "top", "bottom", "bigpicture", "floating", "compact");
+            "classic", "modern", "right", "wide", "top", "bottom", "bigpicture", "floating", "compact");
         AppearanceService.Presets.Should().HaveCountGreaterThanOrEqualTo(16);
     }
 

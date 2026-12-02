@@ -42,6 +42,39 @@ public partial class BrowseView : UserControl
         DataContextChanged += OnDataContextChanged;
     }
 
+    private void OnResultsPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (_viewModel == null || Keyboard.FocusedElement is TextBox) return;
+
+        SearchResult? target = null;
+        if (Keyboard.FocusedElement is DependencyObject d)
+        {
+            var cur = d;
+            while (cur != null)
+            {
+                if (cur is FrameworkElement fe && fe.DataContext is SearchResult sr)
+                {
+                    target = sr;
+                    break;
+                }
+                cur = VisualTreeHelper.GetParent(cur);
+            }
+        }
+        target ??= _viewModel.Results.FirstOrDefault();
+        if (target == null) return;
+
+        if (e.Key == Key.Enter)
+        {
+            _viewModel.OpenDetailCommand.Execute(target);
+            e.Handled = true;
+        }
+        else if (e.Key == Key.D && !target.IsCreating)
+        {
+            _viewModel.AddToLibraryCommand.Execute(target);
+            e.Handled = true;
+        }
+    }
+
     /// <remarks>
     /// This page is built once and shown again on every visit to Explore, so loading has to be
     /// idempotent: the handlers are detached before being attached, and the ViewModel is picked
