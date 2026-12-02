@@ -554,6 +554,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     [NotifyPropertyChangedFor(nameof(CanDeployEmulator))]
     [NotifyPropertyChangedFor(nameof(ShowDownloadButton))]
     [NotifyPropertyChangedFor(nameof(DownloadButtonText))]
+    [NotifyPropertyChangedFor(nameof(QuickInstallTabButtonText))]
     [NotifyPropertyChangedFor(nameof(AreAllSelectedDepotsDownloaded))]
     [NotifyPropertyChangedFor(nameof(CanStartDownload))]
     [NotifyPropertyChangedFor(nameof(InstallModalGameTitle))]
@@ -1317,7 +1318,13 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         }
     }
 
-    public string DownloadButtonText => AreAllSelectedDepotsDownloaded ? "🔄 Reinstall Selected" : "⬇ Download Selected";
+    public string DownloadButtonText => AreAllSelectedDepotsDownloaded
+        ? GetResourceString("String_VersionReinstallSelected", "Reinstall selected")
+        : GetResourceString("String_VersionDownloadSelected", "Download selected");
+
+    public string QuickInstallTabButtonText => Instance?.Status == InstanceStatus.NotInstalled
+        ? GetResourceString("String_InstallModalStartBtn", "Install now")
+        : DownloadButtonText;
 
     /// <summary>Whether a download can be initiated (at least 1 depot checked and not currently downloading).</summary>
     public bool CanStartDownload =>
@@ -1327,6 +1334,18 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     [RelayCommand]
     public async Task DownloadSelectedDepotsAsync()
     {
+        await StartDownloadAsync().ConfigureAwait(true);
+    }
+
+    [RelayCommand]
+    public async Task QuickInstallFromTabAsync()
+    {
+        if (Instance == null) return;
+        if (Instance.Status == InstanceStatus.NotInstalled)
+        {
+            await OpenInstallModalAsync().ConfigureAwait(true);
+            return;
+        }
         await StartDownloadAsync().ConfigureAwait(true);
     }
 
@@ -1384,6 +1403,38 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
     [ObservableProperty]
     private string _installModalSelectedBranch = "public";
+
+    [ObservableProperty]
+    private bool _isInstallModalAdvancedExpanded;
+
+    public string InstallModalAdvancedChevron => IsInstallModalAdvancedExpanded ? "▼" : "▶";
+
+    partial void OnIsInstallModalAdvancedExpandedChanged(bool value)
+    {
+        OnPropertyChanged(nameof(InstallModalAdvancedChevron));
+    }
+
+    [RelayCommand]
+    public void ToggleInstallModalAdvanced()
+    {
+        IsInstallModalAdvancedExpanded = !IsInstallModalAdvancedExpanded;
+    }
+
+    [ObservableProperty]
+    private bool _isInstallTabAdvancedExpanded;
+
+    public string InstallTabAdvancedChevron => IsInstallTabAdvancedExpanded ? "▼" : "▶";
+
+    partial void OnIsInstallTabAdvancedExpandedChanged(bool value)
+    {
+        OnPropertyChanged(nameof(InstallTabAdvancedChevron));
+    }
+
+    [RelayCommand]
+    public void ToggleInstallTabAdvanced()
+    {
+        IsInstallTabAdvancedExpanded = !IsInstallTabAdvancedExpanded;
+    }
 
     [ObservableProperty]
     private bool _isInstallModalAdvancedOptionsExpanded;
@@ -1488,6 +1539,10 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         OnPropertyChanged(nameof(IsInstallModalVersionRecommended));
         OnPropertyChanged(nameof(IsInstallModalVersionLatest));
         OnPropertyChanged(nameof(IsInstallModalVersionCustom));
+        if (IsInstallModalVersionCustom && !IsInstallModalAdvancedExpanded)
+        {
+            IsInstallModalAdvancedExpanded = true;
+        }
         UpdateInstallModalDiskSpace();
     }
 
@@ -2424,9 +2479,9 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             InstallModalTargetVersionMode = "Latest";
         }
         NotifyInstallModalVersionModeChanged();
+        IsInstallModalAdvancedExpanded = IsInstallModalVersionCustom;
 
-        // The Custom mode edits the same per-depot manifest table the Game Version tab uses, so
-        // it needs the build id and the validation strip seeded here too.
+        // The Custom mode edits the same per-depot manifest table the Game Version tab uses.
         if (string.IsNullOrWhiteSpace(CustomVersionBuildId))
         {
             CustomVersionBuildId = Instance.ActiveBuildId ?? string.Empty;
@@ -3369,6 +3424,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         OnPropertyChanged(nameof(CanDeployEmulator));
         OnPropertyChanged(nameof(AreAllSelectedDepotsDownloaded));
         OnPropertyChanged(nameof(DownloadButtonText));
+        OnPropertyChanged(nameof(QuickInstallTabButtonText));
         OnPropertyChanged(nameof(CanStartDownload));
         OnPropertyChanged(nameof(SelectedDepotsCount));
         OnPropertyChanged(nameof(SelectedDepotsSize));
@@ -3433,6 +3489,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         InstallModalFreeSpaceText = string.Empty;
         InstallModalHasEnoughSpace = true;
         IsInstallModalAdvancedOptionsExpanded = false;
+        IsInstallTabAdvancedExpanded = false;
 
         // Synchronously clear collections
         OnlineGameFixes.Clear();
@@ -5806,6 +5863,10 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
     partial void OnVersionModeChanged(string value)
     {
+        if (value != VersionModeLatest && !IsInstallTabAdvancedExpanded)
+        {
+            IsInstallTabAdvancedExpanded = true;
+        }
         if (value == VersionModeLatest)
         {
             ApplyLatestAutoSelection();
@@ -8406,6 +8467,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         OnPropertyChanged(nameof(DlcActionButtonText));
         OnPropertyChanged(nameof(AreAllSelectedDepotsDownloaded));
         OnPropertyChanged(nameof(DownloadButtonText));
+        OnPropertyChanged(nameof(QuickInstallTabButtonText));
 
         NotifyDownloadProps();
     }

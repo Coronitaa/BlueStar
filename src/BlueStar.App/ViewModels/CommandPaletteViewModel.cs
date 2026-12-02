@@ -13,7 +13,11 @@ public sealed record CommandPaletteItem(
     string Subtitle,
     string Category,
     string IconKey,
-    Action Execute);
+    Action Execute,
+    string? ImageUrl = null)
+{
+    public bool HasImage => !string.IsNullOrWhiteSpace(ImageUrl);
+}
 
 /// <summary>
 /// Global Ctrl+K Command Palette searching library instances, navigation routes, Explore queries, and actions.
@@ -22,6 +26,7 @@ public partial class CommandPaletteViewModel : ObservableObject
 {
     private Func<IReadOnlyList<CommandPaletteItem>>? _provider;
     private Action<string>? _exploreSearchHandler;
+    private Func<string, string, string>? _localizer;
     private IReadOnlyList<CommandPaletteItem> _allItems = [];
 
     [ObservableProperty]
@@ -39,10 +44,24 @@ public partial class CommandPaletteViewModel : ObservableObject
 
     public void Configure(
         Func<IReadOnlyList<CommandPaletteItem>> provider,
-        Action<string> exploreSearchHandler)
+        Action<string> exploreSearchHandler,
+        Func<string, string, string>? localizer = null)
     {
         _provider = provider;
         _exploreSearchHandler = exploreSearchHandler;
+        _localizer = localizer;
+    }
+
+    private string L(string key, string fallback)
+    {
+        if (_localizer != null) return _localizer(key, fallback);
+        try
+        {
+            if (System.Windows.Application.Current?.TryFindResource(key) is string text && !string.IsNullOrEmpty(text))
+                return text;
+        }
+        catch { }
+        return fallback;
     }
 
     [RelayCommand]
@@ -117,9 +136,9 @@ public partial class CommandPaletteViewModel : ObservableObject
             string captured = q;
             Results.Add(new CommandPaletteItem(
                 "explore_search",
-                $"Search Explore for \"{captured}\"",
-                "Open catalog search results",
-                "Explore",
+                string.Format(L("String_PaletteSearchExploreFmt", "Search Explore for \"{0}\""), captured),
+                L("String_PaletteSearchCatalogDesc", "Open catalog search results"),
+                L("String_NavExplore", "Explore"),
                 "IconSearch",
                 () => _exploreSearchHandler(captured)));
         }

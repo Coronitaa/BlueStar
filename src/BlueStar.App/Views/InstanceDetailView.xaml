@@ -20,8 +20,6 @@
     <UserControl.Resources>
         <conv:VariantVisibilityConverter x:Key="VariantVisibility"/>
         <conv:VariantNumberConverter x:Key="VariantNumber"/>
-        <sys:String x:Key="String_InstallModalDiskWarning">⚠️ Warning: Free space on the selected drive is less than required ({0}).</sys:String>
-        <sys:String x:Key="String_InstallModalSpecificFixInfo">Applies custom fix: {0}</sys:String>
     </UserControl.Resources>
 
     <Grid>
@@ -1445,12 +1443,48 @@
                         </StackPanel>
                     </Grid>
                 </StackPanel>
-                <!-- ── 2. VERSION TAB (four intent-based download modes) ── -->
+                <!-- ── 2. VERSION TAB (one-click install first, advanced modes behind toggle) ── -->
                 <StackPanel controls:Reveal.OnShow="True" Visibility="{Binding SelectedTab, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=Files}">
 
                     <TextBlock Text="{DynamicResource String_VersionPaneTitle}" Style="{StaticResource H2}"/>
                     <TextBlock Text="{DynamicResource String_VersionPaneDesc}" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,5,0,14"/>
 
+                    <!-- Beginner-friendly One-Click Install / Update Hero Card -->
+                    <Border Style="{StaticResource Card}" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1" Margin="0,0,0,12">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,16,0">
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                    <TextBlock Text="{Binding SelectedDepotsSize}" Style="{StaticResource H3}" Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center"/>
+                                    <Border Background="{StaticResource SuccessBgBrush}" BorderBrush="{StaticResource SuccessBorderBrush}"
+                                            BorderThickness="1" CornerRadius="{StaticResource RadiusSm}" Padding="8,2" Margin="10,0,0,0" VerticalAlignment="Center">
+                                        <TextBlock Text="{DynamicResource String_VersionAutoBadge}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource SuccessBrush}"/>
+                                    </Border>
+                                </StackPanel>
+                                <TextBlock Text="{Binding AutoSelectionSummary}" Style="{StaticResource BodyMedium}" TextWrapping="Wrap"/>
+                                <TextBlock Text="{Binding LatestBuildDateText}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" Margin="0,3,0,0"/>
+                            </StackPanel>
+                            <Button Grid.Column="1" Content="{Binding QuickInstallTabButtonText}"
+                                    Style="{StaticResource PrimaryButton}" Padding="20,12" VerticalAlignment="Center"
+                                    Command="{Binding QuickInstallFromTabCommand}"
+                                    IsEnabled="{Binding CanStartDownload}"/>
+                        </Grid>
+                    </Border>
+
+                    <!-- Advanced Toggle for branches, curated presets, rollback & depots -->
+                    <Button Style="{StaticResource GhostButton}"
+                            Command="{Binding ToggleInstallTabAdvancedCommand}"
+                            HorizontalAlignment="Left" Padding="4,4" Margin="0,0,0,10" Cursor="Hand">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="{Binding InstallTabAdvancedChevron}" FontSize="10" Margin="0,0,6,0" VerticalAlignment="Center" Foreground="{StaticResource AccentBrush}"/>
+                            <TextBlock Text="{DynamicResource String_InstallTabAdvancedToggle}" FontWeight="SemiBold" FontSize="12" Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Button>
+
+                    <StackPanel Visibility="{Binding IsInstallTabAdvancedExpanded, Converter={StaticResource BoolToVisibilityConverter}}">
                     <!-- ═══ MODE PICKER ═══ -->
                     <UniformGrid Rows="1" Margin="0,0,0,16">
                         <RadioButton Style="{StaticResource VersionModeCard}"
@@ -1632,7 +1666,7 @@
                                     <TextBlock Style="{StaticResource BodyMedium}">
                                         <Run Text="{Binding SelectedDepotsCount, Mode=OneWay}"/>
                                         <Run Text="{DynamicResource String_VersionDepotsSelectedSuffix}"/>
-                                        <Run Text=" — "/>
+                                        <Run Text=" · "/>
                                         <Run Text="{Binding SelectedDepotsSize, Mode=OneWay}" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}"/>
                                     </TextBlock>
                                     <TextBlock Text="{DynamicResource String_VersionLayersNotice}" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,4,0,0"/>
@@ -2083,6 +2117,8 @@
                                         IsEnabled="{Binding IsCustomBuildValid}"/>
                             </Grid>
                         </Border>
+                    </StackPanel>
+
                     </StackPanel>
 
                 </StackPanel>
@@ -5556,7 +5592,10 @@
                                 <StackPanel Grid.Column="0" VerticalAlignment="Center">
                                     <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
                                         <Border Background="{StaticResource SurfaceCardBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1" CornerRadius="{StaticResource RadiusXs}" Padding="8,2">
-                                            <TextBlock Text="{Binding InstallModalRequiredSpaceText, StringFormat='📦 {0}'}" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource PrimaryTextBrush}"/>
+                                            <StackPanel Orientation="Horizontal">
+                                                <Path Data="{StaticResource IconDownload}" Fill="{StaticResource AccentBrush}" Width="10" Height="10" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                                <TextBlock Text="{Binding InstallModalRequiredSpaceText}" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource PrimaryTextBrush}" VerticalAlignment="Center"/>
+                                            </StackPanel>
                                         </Border>
                                     </StackPanel>
                                     <TextBlock Text="{Binding InstallModalGameTitle}" Style="{StaticResource H2}" FontSize="20" Margin="0,0,0,4"
@@ -5593,249 +5632,9 @@
                                            Style="{StaticResource Caption}" Foreground="{StaticResource DangerBrush}" TextWrapping="Wrap"/>
                             </Border>
 
-                            <Separator Margin="0,4,0,14" Background="{StaticResource SubtleBorderBrush}"/>
-
-                            <!-- 2. Target Version (Recommended [only if available], Latest, Custom) -->
-                            <TextBlock Text="{DynamicResource String_InstallModalVersionTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,8"/>
-
-                            <UniformGrid Rows="1" Margin="0,0,0,8">
-                                <!-- Option 1: Recommended (Curated) - Only visible if available for this game -->
-                                <RadioButton Style="{StaticResource VersionModeCard}"
-                                             GroupName="InstallModalVersionGroup"
-                                             controls:ToggleableRadio.AllowUncheck="True"
-                                             Visibility="{Binding InstallModalHasRecommendedVersion, Converter={StaticResource BoolToVisibilityConverter}}"
-                                             IsChecked="{Binding IsInstallModalVersionRecommended, Mode=TwoWay}">
-                                    <StackPanel>
-                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,3">
-                                            <Path Data="{StaticResource IconStar}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
-                                                  Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                            <TextBlock Text="{DynamicResource String_InstallModalVersionRecommended}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"
-                                                       TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
-                                            <Border Background="{StaticResource AccentTranslucentBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="4,1" Margin="6,0,0,0">
-                                                <TextBlock Text="{DynamicResource String_UiVerified}" FontSize="8" FontWeight="Bold" Foreground="{StaticResource AccentBrush}"/>
-                                            </Border>
-                                        </StackPanel>
-                                        <TextBlock Text="{DynamicResource String_InstallModalVersionRecommendedDesc}"
-                                                   Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
-                                                   TextWrapping="Wrap" MinHeight="28" TextTrimming="CharacterEllipsis"/>
-                                    </StackPanel>
-                                </RadioButton>
-
-                                <!-- Option 2: Latest -->
-                                <RadioButton Style="{StaticResource VersionModeCard}"
-                                             GroupName="InstallModalVersionGroup"
-                                             controls:ToggleableRadio.AllowUncheck="True"
-                                             IsChecked="{Binding IsInstallModalVersionLatest, Mode=TwoWay}">
-                                    <StackPanel>
-                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,3">
-                                            <Path Data="{StaticResource IconRefresh}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
-                                                  Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                            <TextBlock Text="{DynamicResource String_InstallModalVersionLatest}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"/>
-                                            <Border Background="{StaticResource SurfaceCardBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1" CornerRadius="{StaticResource RadiusXs}" Padding="4,1" Margin="6,0,0,0">
-                                                <TextBlock Text="Steam" FontSize="8" FontWeight="SemiBold" Foreground="{StaticResource SecondaryTextBrush}"/>
-                                            </Border>
-                                        </StackPanel>
-                                        <TextBlock Text="{DynamicResource String_InstallModalVersionLatestDesc}"
-                                                   Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
-                                                   TextWrapping="Wrap" MinHeight="28" TextTrimming="CharacterEllipsis"/>
-                                    </StackPanel>
-                                </RadioButton>
-
-                                <!-- Option 3: Custom -->
-                                <RadioButton Style="{StaticResource VersionModeCard}"
-                                             GroupName="InstallModalVersionGroup"
-                                             controls:ToggleableRadio.AllowUncheck="True"
-                                             IsChecked="{Binding IsInstallModalVersionCustom, Mode=TwoWay}">
-                                    <StackPanel>
-                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,3">
-                                            <Path Data="{StaticResource IconFilter}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
-                                                  Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                            <TextBlock Text="{DynamicResource String_InstallModalVersionCustom}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"/>
-                                        </StackPanel>
-                                        <TextBlock Text="{DynamicResource String_InstallModalVersionCustomDesc}"
-                                                   Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
-                                                   TextWrapping="Wrap" MinHeight="28" TextTrimming="CharacterEllipsis"/>
-                                    </StackPanel>
-                                </RadioButton>
-                            </UniformGrid>
-
-                            <!-- Detail panel depending on selected version mode -->
-                            <!-- If Recommended is selected -->
-                            <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1"
-                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14"
-                                    Visibility="{Binding IsInstallModalVersionRecommended, Converter={StaticResource BoolToVisibilityConverter}}">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0">
-                                        <!-- More than one admin preset: pick which recommended version to install -->
-                                        <ComboBox Style="{StaticResource DarkComboBox}" Margin="0,0,0,6"
-                                                  AutomationProperties.Name="{DynamicResource String_InstallModalPresetPicker}"
-                                                  ItemsSource="{Binding InstallModalPresets}"
-                                                  SelectedItem="{Binding SelectedInstallModalPreset, Mode=TwoWay}"
-                                                  DisplayMemberPath="DisplayName"
-                                                  Visibility="{Binding HasMultipleInstallModalPresets, Converter={StaticResource BoolToVisibilityConverter}}"/>
-                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
-                                            <TextBlock Text="{Binding CuratedBuildIdText, StringFormat='Build {0}'}" FontWeight="SemiBold" FontSize="12" Foreground="{StaticResource PrimaryTextBrush}"/>
-                                            <TextBlock Text="{Binding CuratedSummaryText, StringFormat=' · {0}'}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-                                        </StackPanel>
-                                        <TextBlock Text="{Binding CuratedNotesText}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
-                                                   Visibility="{Binding HasCuratedNotes, Converter={StaticResource BoolToVisibilityConverter}}"
-                                                   TextWrapping="Wrap" Margin="0,2,0,0"/>
-                                        <TextBlock Text="{Binding InstallModalPresetExtrasText}" Style="{StaticResource Caption}" Foreground="{StaticResource PrimaryTextBrush}"
-                                                   Visibility="{Binding HasInstallModalPresetExtras, Converter={StaticResource BoolToVisibilityConverter}}"
-                                                   TextWrapping="Wrap" Margin="0,4,0,0"/>
-                                    </StackPanel>
-                                    <Border Grid.Column="1" Background="{StaticResource AccentTranslucentBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="8,3" VerticalAlignment="Center">
-                                        <TextBlock Text="{DynamicResource String_InstallModalRecommendedBadge}" FontSize="9" FontWeight="Bold" Foreground="{StaticResource AccentBrush}"/>
-                                    </Border>
-                                </Grid>
-                            </Border>
-
-                            <!-- If Latest is selected -->
-                            <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
-                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14"
-                                    Visibility="{Binding IsInstallModalVersionLatest, Converter={StaticResource BoolToVisibilityConverter}}">
-                                <Grid VerticalAlignment="Center">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Path Grid.Column="0" Data="{StaticResource IconCheck}" Fill="{StaticResource SuccessBrush}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                    <TextBlock Grid.Column="1" TextWrapping="Wrap" Text="{DynamicResource String_InstallModalLatestInfo}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"/>
-                                </Grid>
-                            </Border>
-
-                            <!-- If Custom is selected: Show Branch ComboBox -->
-                            <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
-                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,10" Margin="0,0,0,14"
-                                    Visibility="{Binding IsInstallModalVersionCustom, Converter={StaticResource BoolToVisibilityConverter}}">
-                                <StackPanel AllowDrop="True" Drop="DepotDropZone_Drop" DragOver="DepotDropZone_DragOver">
-                                    <TextBlock Text="{DynamicResource String_InstallModalCustomBranchLabel}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" Margin="0,0,0,6"/>
-                                    <ComboBox Style="{StaticResource DarkComboBox}"
-                                              IsEditable="True"
-                                              ItemsSource="{Binding InstallModalAvailableBranches}"
-                                              SelectedItem="{Binding InstallModalSelectedBranch, UpdateSourceTrigger=PropertyChanged}"
-                                              Text="{Binding InstallModalSelectedBranch, UpdateSourceTrigger=PropertyChanged}"/>
-
-                                    <!-- Per-depot manifests, the same table the Game Version tab's
-                                         Custom mode edits, so "Custom" means the same thing in both. -->
-                                    <Separator Margin="0,14,0,12" Background="{StaticResource SubtleBorderBrush}"/>
-
-                                    <Grid Margin="0,0,0,10">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" MinWidth="110"/>
-                                            <ColumnDefinition Width="10"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0">
-                                            <TextBlock Text="{DynamicResource String_VersionCustomBuildIdLabel}" Style="{StaticResource CaptionBold}"
-                                                       TextTrimming="CharacterEllipsis" Margin="0,0,0,5"/>
-                                            <TextBox Style="{StaticResource DarkTextBox}" MinHeight="32"
-                                                     VerticalContentAlignment="Center"
-                                                     Text="{Binding CustomVersionBuildId, UpdateSourceTrigger=PropertyChanged}"/>
-                                        </StackPanel>
-                                        <StackPanel Grid.Column="2" VerticalAlignment="Bottom">
-                                            <Button Content="{DynamicResource String_ImportFromManifestFilesBtn}"
-                                                    Style="{StaticResource SecondaryButton}" Padding="12,7" MinHeight="32"
-                                                    Command="{Binding ImportManifestFilesDirectlyCommand}"/>
-                                        </StackPanel>
-                                    </Grid>
-
-                                    <TextBlock Text="{DynamicResource String_VersionCustomNoDepots}"
-                                               Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}"
-                                               HorizontalAlignment="Center" Margin="0,6,0,6" TextWrapping="Wrap"
-                                               Visibility="{Binding InstallModalDepots.Count, Converter={StaticResource ZeroToVisibilityConverter}}"/>
-
-                                    <Border Background="{StaticResource SurfaceCardBrush}" BorderBrush="{StaticResource SubtleBorderBrush}"
-                                            BorderThickness="1" CornerRadius="{StaticResource RadiusMd}" MaxHeight="190"
-                                            Visibility="{Binding InstallModalDepots.Count, Converter={StaticResource NullToVisibilityConverter}}">
-                                        <ScrollViewer VerticalScrollBarVisibility="Auto">
-                                            <ItemsControl ItemsSource="{Binding InstallModalDepots}">
-                                                <ItemsControl.ItemTemplate>
-                                                    <DataTemplate>
-                                                        <Border BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="0,0,0,1" Padding="10,8">
-                                                            <Grid>
-                                                                <Grid.ColumnDefinitions>
-                                                                    <ColumnDefinition Width="1.1*" MinWidth="90"/>
-                                                                    <ColumnDefinition Width="1.5*" MinWidth="120"/>
-                                                                    <ColumnDefinition Width="Auto"/>
-                                                                </Grid.ColumnDefinitions>
-
-                                                                <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
-                                                                    <TextBlock Text="{Binding DisplayName}" Style="{StaticResource BodySmall}" TextTrimming="CharacterEllipsis"/>
-                                                                    <TextBlock Style="{StaticResource Caption}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis">
-                                                                        <Run Text="{Binding Depot.DepotId, Mode=OneWay}"/>
-                                                                        <Run Text=" · "/>
-                                                                        <Run Text="{Binding PlatformTag, Mode=OneWay}"/>
-                                                                        <Run Text=" · "/>
-                                                                        <Run Text="{Binding ArchitectureTag, Mode=OneWay}"/>
-                                                                    </TextBlock>
-                                                                </StackPanel>
-
-                                                                <ComboBox Grid.Column="1" Style="{StaticResource CompactDarkComboBox}"
-                                                                          IsEditable="True" Margin="0,0,10,0" VerticalAlignment="Center"
-                                                                          ItemsSource="{Binding KnownManifestVersions}"
-                                                                          SelectedItem="{Binding SelectedManifestOption}"
-                                                                          TextSearch.TextPath="ManifestIdString"
-                                                                          Text="{Binding ManifestInputText, UpdateSourceTrigger=PropertyChanged}"
-                                                                          ToolTip="{DynamicResource String_SelectManifestVersion}"/>
-
-                                                                <Border Grid.Column="2" Background="{StaticResource SurfaceInputBrush}"
-                                                                        BorderBrush="{Binding AvailabilityBadgeColor}" BorderThickness="1"
-                                                                        CornerRadius="{StaticResource RadiusSm}" Padding="7,3" VerticalAlignment="Center">
-                                                                    <TextBlock Text="{Binding AvailabilityStatus}" FontSize="10" FontWeight="SemiBold"
-                                                                               Foreground="{Binding AvailabilityBadgeColor}"/>
-                                                                </Border>
-                                                            </Grid>
-                                                        </Border>
-                                                    </DataTemplate>
-                                                </ItemsControl.ItemTemplate>
-                                            </ItemsControl>
-                                        </ScrollViewer>
-                                    </Border>
-
-                                    <TextBlock Text="{DynamicResource String_VersionCustomDropHint}" Style="{StaticResource Caption}"
-                                               Foreground="{StaticResource MutedTextBrush}" TextWrapping="Wrap"
-                                               HorizontalAlignment="Center" TextAlignment="Center" Margin="0,8,0,0"/>
-
-                                    <Border CornerRadius="{StaticResource RadiusMd}" Padding="10,8" Margin="0,10,0,0" BorderThickness="1"
-                                            Visibility="{Binding CustomBuildValidationMessage, Converter={StaticResource NullToVisibilityConverter}}">
-                                        <Border.Style>
-                                            <Style TargetType="Border">
-                                                <Setter Property="Background" Value="{StaticResource DangerBgBrush}"/>
-                                                <Setter Property="BorderBrush" Value="{StaticResource DangerBorderBrush}"/>
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding IsCustomBuildValid}" Value="True">
-                                                        <Setter Property="Background" Value="{StaticResource SuccessBgBrush}"/>
-                                                        <Setter Property="BorderBrush" Value="{StaticResource SuccessBorderBrush}"/>
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </Border.Style>
-                                        <TextBlock Text="{Binding CustomBuildValidationMessage}" TextWrapping="Wrap" FontSize="11">
-                                            <TextBlock.Style>
-                                                <Style TargetType="TextBlock" BasedOn="{StaticResource Body}">
-                                                    <Setter Property="Foreground" Value="{StaticResource DangerBrush}"/>
-                                                    <Style.Triggers>
-                                                        <DataTrigger Binding="{Binding IsCustomBuildValid}" Value="True">
-                                                            <Setter Property="Foreground" Value="{StaticResource SuccessBrush}"/>
-                                                        </DataTrigger>
-                                                    </Style.Triggers>
-                                                </Style>
-                                            </TextBlock.Style>
-                                        </TextBlock>
-                                    </Border>
-                                </StackPanel>
-                            </Border>
-
-                            <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
-
                             <!-- No depots found for this title -->
                             <Border Background="{StaticResource DangerBgBrush}" BorderBrush="{StaticResource DangerBorderBrush}" BorderThickness="1"
-                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,10" Margin="0,0,0,14"
+                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,10" Margin="0,4,0,12"
                                     Visibility="{Binding InstallModalHasNoDepots, Converter={StaticResource BoolToVisibilityConverter}}">
                                 <StackPanel>
                                     <Grid Margin="0,0,0,3">
@@ -5851,58 +5650,12 @@
                                 </StackPanel>
                             </Border>
 
-                            <!-- 3. Game Emulator -->
+                            <Separator Margin="0,4,0,12" Background="{StaticResource SubtleBorderBrush}"/>
+
+                            <!-- 2. Essential Play Mode (ReFix Mixed highlighted first for 1-click multiplayer/offline setup) -->
                             <TextBlock Text="{DynamicResource String_InstallModalEmulatorSelectorTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,8"/>
-                            <UniformGrid Columns="3" Margin="0,0,0,2">
-                                <!-- Option 1: None / Vanilla -->
-                                <RadioButton Style="{StaticResource VersionModeCard}"
-                                             GroupName="InstallModalEmulatorGroup"
-                                             controls:ToggleableRadio.AllowUncheck="True"
-                                             IsChecked="{Binding IsInstallModalEmulatorNone, Mode=TwoWay}"
-                                             Margin="0,0,4,6">
-                                    <StackPanel>
-                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,3">
-                                            <Path Data="{StaticResource IconSteam}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
-                                                  Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                            <TextBlock Text="{DynamicResource String_InstallModalEmulatorNone}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"/>
-                                        </StackPanel>
-                                        <TextBlock Text="{DynamicResource String_InstallModalEmulatorNoneDesc}"
-                                                   Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
-                                                   TextWrapping="Wrap" MinHeight="28" TextTrimming="CharacterEllipsis"/>
-                                    </StackPanel>
-                                </RadioButton>
-
-                                <!-- Option 2: ReFix Online (Steam Spacewar) -->
-                                <RadioButton Style="{StaticResource VersionModeCard}"
-                                             GroupName="InstallModalEmulatorGroup"
-                                             controls:ToggleableRadio.AllowUncheck="True"
-                                             IsChecked="{Binding IsInstallModalEmulatorValve, Mode=TwoWay}"
-                                             Margin="2,0,2,6">
-                                    <StackPanel>
-                                        <Grid Margin="0,0,0,3">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                            </Grid.ColumnDefinitions>
-                                            <StackPanel Grid.Column="0" Orientation="Horizontal">
-                                                <Path Data="{StaticResource IconEmulator}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
-                                                      Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                                <TextBlock Text="{DynamicResource String_InstallModalEmulatorValve}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"
-                                                           TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
-                                            </StackPanel>
-                                            <Border Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="4,0,0,0"
-                                                    Background="{StaticResource AccentTranslucentBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="5,1"
-                                                    Visibility="{Binding IsValveRecommendedForGame, Converter={StaticResource BoolToVisibilityConverter}}">
-                                                <TextBlock Text="{DynamicResource String_InstallModalRecommendedBadge}" FontSize="8" FontWeight="Bold" Foreground="{StaticResource AccentBrush}"/>
-                                            </Border>
-                                        </Grid>
-                                        <TextBlock Text="{DynamicResource String_InstallModalEmulatorValveDesc}"
-                                                   Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
-                                                   TextWrapping="Wrap" MinHeight="28" TextTrimming="CharacterEllipsis"/>
-                                    </StackPanel>
-                                </RadioButton>
-
-                                <!-- Option 3: ReFix LAN -->
+                            <UniformGrid Columns="2" Margin="-3,0,-3,4">
+                                <!-- Option 1: ReFix Mixed (default recommended) -->
                                 <RadioButton Style="{StaticResource VersionModeCard}"
                                              GroupName="InstallModalEmulatorGroup"
                                              controls:ToggleableRadio.AllowUncheck="True"
@@ -5932,7 +5685,37 @@
                                     </StackPanel>
                                 </RadioButton>
 
-                                <!-- Option 3b: ReFix LAN Offline (the previous LAN build, local network only) -->
+                                <!-- Option 2: ReFix Online (Steam Spacewar) -->
+                                <RadioButton Style="{StaticResource VersionModeCard}"
+                                             GroupName="InstallModalEmulatorGroup"
+                                             controls:ToggleableRadio.AllowUncheck="True"
+                                             IsChecked="{Binding IsInstallModalEmulatorValve, Mode=TwoWay}"
+                                             Margin="3,0,3,6">
+                                    <StackPanel>
+                                        <Grid Margin="0,0,0,3">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0" Orientation="Horizontal">
+                                                <Path Data="{StaticResource IconEmulator}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
+                                                      Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                                <TextBlock Text="{DynamicResource String_InstallModalEmulatorValve}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"
+                                                           TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
+                                            </StackPanel>
+                                            <Border Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="4,0,0,0"
+                                                    Background="{StaticResource AccentTranslucentBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="5,1"
+                                                    Visibility="{Binding IsValveRecommendedForGame, Converter={StaticResource BoolToVisibilityConverter}}">
+                                                <TextBlock Text="{DynamicResource String_InstallModalRecommendedBadge}" FontSize="8" FontWeight="Bold" Foreground="{StaticResource AccentBrush}"/>
+                                            </Border>
+                                        </Grid>
+                                        <TextBlock Text="{DynamicResource String_InstallModalEmulatorValveDesc}"
+                                                   Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
+                                                   TextWrapping="Wrap" MinHeight="28" TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+                                </RadioButton>
+
+                                <!-- Option 3: ReFix LAN Offline -->
                                 <RadioButton Style="{StaticResource VersionModeCard}"
                                              GroupName="InstallModalEmulatorGroup"
                                              controls:ToggleableRadio.AllowUncheck="True"
@@ -5951,13 +5734,31 @@
                                     </StackPanel>
                                 </RadioButton>
 
-                                <!-- Option 4: Game-Specific Online Fix (Only visible if available) -->
+                                <!-- Option 4: None / Vanilla -->
+                                <RadioButton Style="{StaticResource VersionModeCard}"
+                                             GroupName="InstallModalEmulatorGroup"
+                                             controls:ToggleableRadio.AllowUncheck="True"
+                                             IsChecked="{Binding IsInstallModalEmulatorNone, Mode=TwoWay}"
+                                             Margin="3,0,3,6">
+                                    <StackPanel>
+                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,3">
+                                            <Path Data="{StaticResource IconSteam}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
+                                                  Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                            <TextBlock Text="{DynamicResource String_InstallModalEmulatorNone}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                        <TextBlock Text="{DynamicResource String_InstallModalEmulatorNoneDesc}"
+                                                   Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
+                                                   TextWrapping="Wrap" MinHeight="28" TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+                                </RadioButton>
+
+                                <!-- Option 5: Game-Specific Online Fix (Only visible if available) -->
                                 <RadioButton Style="{StaticResource VersionModeCard}"
                                              GroupName="InstallModalEmulatorGroup"
                                              controls:ToggleableRadio.AllowUncheck="True"
                                              Visibility="{Binding HasModalSpecificOnlineFix, Converter={StaticResource BoolToVisibilityConverter}}"
                                              IsChecked="{Binding IsInstallModalEmulatorSpecific, Mode=TwoWay}"
-                                             Margin="3,0,0,6">
+                                             Margin="3,0,3,6">
                                     <StackPanel>
                                         <Grid Margin="0,0,0,3">
                                             <Grid.ColumnDefinitions>
@@ -5982,61 +5783,9 @@
                                 </RadioButton>
                             </UniformGrid>
 
-                            <!-- Emulator detail box depending on selection -->
-                            <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
-                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14"
-                                    Visibility="{Binding IsInstallModalEmulatorNone, Converter={StaticResource BoolToVisibilityConverter}}">
-                                <Grid VerticalAlignment="Center">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Path Grid.Column="0" Data="{StaticResource IconInfo}" Fill="{StaticResource SecondaryTextBrush}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                    <TextBlock Grid.Column="1" TextWrapping="Wrap" Text="{DynamicResource String_InstallModalEmulatorNoneInfo}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"/>
-                                </Grid>
-                            </Border>
-
-                            <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
-                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14"
-                                    Visibility="{Binding IsInstallModalEmulatorValve, Converter={StaticResource BoolToVisibilityConverter}}">
-                                <Grid VerticalAlignment="Center">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Path Grid.Column="0" Data="{StaticResource IconCheck}" Fill="{StaticResource SuccessBrush}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                    <TextBlock Grid.Column="1" TextWrapping="Wrap" Text="{DynamicResource String_InstallModalEmulatorValveInfo}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"/>
-                                </Grid>
-                            </Border>
-
-                            <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
-                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14"
-                                    Visibility="{Binding IsInstallModalEmulatorGoldberg, Converter={StaticResource BoolToVisibilityConverter}}">
-                                <Grid VerticalAlignment="Center">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Path Grid.Column="0" Data="{StaticResource IconCheck}" Fill="{StaticResource SuccessBrush}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                    <TextBlock Grid.Column="1" TextWrapping="Wrap" Text="{DynamicResource String_InstallModalEmulatorGoldbergInfo}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"/>
-                                </Grid>
-                            </Border>
-
-                            <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
-                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14"
-                                    Visibility="{Binding IsInstallModalEmulatorLanOffline, Converter={StaticResource BoolToVisibilityConverter}}">
-                                <Grid VerticalAlignment="Center">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Path Grid.Column="0" Data="{StaticResource IconCheck}" Fill="{StaticResource SuccessBrush}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                    <TextBlock Grid.Column="1" TextWrapping="Wrap" Text="{DynamicResource String_InstallModalEmulatorLanOfflineInfo}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"/>
-                                </Grid>
-                            </Border>
-
+                            <!-- Game-specific fix variant picker (only shown when Online-Fix is chosen) -->
                             <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1"
-                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,10" Margin="0,0,0,14"
+                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,10" Margin="0,0,0,10"
                                     Visibility="{Binding IsInstallModalEmulatorSpecific, Converter={StaticResource BoolToVisibilityConverter}}">
                                 <StackPanel>
                                     <Grid Margin="0,0,0,6" Visibility="{Binding OnlineGameFixes.Count, Converter={StaticResource NullToVisibilityConverter}}">
@@ -6062,93 +5811,303 @@
                                         </Grid.ColumnDefinitions>
                                         <Path Grid.Column="0" Data="{StaticResource IconCheck}" Fill="{StaticResource SuccessBrush}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
                                         <TextBlock Grid.Column="1" TextWrapping="Wrap" Text="{Binding SelectedModalSpecificGameFix.Name, StringFormat={StaticResource String_InstallModalSpecificFixInfo}}"
-                                        Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"/>
+                                                   Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"/>
                                     </Grid>
                                 </StackPanel>
                             </Border>
 
-                            <!-- Layerable fixes: bypasses, hypervisor fixes and anything else
-                                 that is not an online fix. These sit on top of whatever emulator
-                                 was chosen above, ReFix included, and several can apply at once —
-                                 so they are tick boxes, not another radio. -->
-                            <StackPanel Visibility="{Binding InstallModalHasExtraFixes, Converter={StaticResource BoolToVisibilityConverter}}">
-                                <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
+                            <Separator Margin="0,4,0,10" Background="{StaticResource SubtleBorderBrush}"/>
 
-                                <TextBlock Text="{DynamicResource String_InstallModalExtraFixesTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,4"/>
-                                <TextBlock Text="{DynamicResource String_InstallModalExtraFixesDesc}"
-                                           Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
-                                           TextWrapping="Wrap" Margin="0,0,0,8"/>
+                            <!-- Unified Advanced Options Toggle (Version, DLCs, Fixes, Shortcuts, .ini, Prerequisites) -->
+                            <Button Style="{StaticResource GhostButton}"
+                                    Command="{Binding ToggleInstallModalAdvancedCommand}"
+                                    HorizontalAlignment="Left" Padding="4,4" Margin="0,0,0,6" Cursor="Hand">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="{Binding InstallModalAdvancedChevron}" FontSize="10" Margin="0,0,6,0" VerticalAlignment="Center" Foreground="{StaticResource AccentBrush}"/>
+                                    <TextBlock Text="{DynamicResource String_InstallModalAdvancedToggle}" FontWeight="SemiBold" FontSize="12" Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
 
-                                <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14" MaxHeight="130"
-                                        BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1">
-                                    <ScrollViewer VerticalScrollBarVisibility="Auto">
-                                        <ItemsControl ItemsSource="{Binding InstallModalExtraFixes}">
-                                            <ItemsControl.ItemTemplate>
-                                                <DataTemplate>
-                                                    <Grid Margin="0,3,0,3">
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="Auto"/>
-                                                            <ColumnDefinition Width="Auto"/>
-                                                            <ColumnDefinition Width="*"/>
-                                                        </Grid.ColumnDefinitions>
-                                                        <CheckBox Grid.Column="0" IsChecked="{Binding IsSelected, Mode=TwoWay}" Style="{StaticResource DarkCheckBox}" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                                        <Border Grid.Column="1" Background="{StaticResource AccentTranslucentBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="5,1" VerticalAlignment="Center" Margin="0,0,8,0">
-                                                            <TextBlock Text="{Binding Kind}" FontSize="8" FontWeight="Bold" Foreground="{StaticResource AccentBrush}"/>
-                                                        </Border>
-                                                        <StackPanel Grid.Column="2" VerticalAlignment="Center">
-                                                            <TextBlock Text="{Binding Name}" Style="{StaticResource BodySmall}" TextTrimming="CharacterEllipsis"/>
-                                                            <TextBlock Text="{Binding Detail}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" TextTrimming="CharacterEllipsis"/>
-                                                        </StackPanel>
-                                                    </Grid>
-                                                </DataTemplate>
-                                            </ItemsControl.ItemTemplate>
-                                        </ItemsControl>
-                                    </ScrollViewer>
+                            <StackPanel Visibility="{Binding IsInstallModalAdvancedExpanded, Converter={StaticResource BoolToVisibilityConverter}}" Margin="0,4,0,0">
+                                <!-- Target Version (Recommended [only if available], Latest, Custom) -->
+                                <TextBlock Text="{DynamicResource String_InstallModalVersionTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,8"/>
+
+                                <UniformGrid Rows="1" Margin="0,0,0,8">
+                                    <RadioButton Style="{StaticResource VersionModeCard}"
+                                                 GroupName="InstallModalVersionGroup"
+                                                 controls:ToggleableRadio.AllowUncheck="True"
+                                                 Visibility="{Binding InstallModalHasRecommendedVersion, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                 IsChecked="{Binding IsInstallModalVersionRecommended, Mode=TwoWay}">
+                                        <StackPanel>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,3">
+                                                <Path Data="{StaticResource IconStar}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
+                                                      Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                                <TextBlock Text="{DynamicResource String_InstallModalVersionRecommended}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"
+                                                           TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
+                                                <Border Background="{StaticResource AccentTranslucentBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="4,1" Margin="6,0,0,0">
+                                                    <TextBlock Text="{DynamicResource String_UiVerified}" FontSize="8" FontWeight="Bold" Foreground="{StaticResource AccentBrush}"/>
+                                                </Border>
+                                            </StackPanel>
+                                            <TextBlock Text="{DynamicResource String_InstallModalVersionRecommendedDesc}"
+                                                       Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
+                                                       TextWrapping="Wrap" MinHeight="28" TextTrimming="CharacterEllipsis"/>
+                                        </StackPanel>
+                                    </RadioButton>
+
+                                    <RadioButton Style="{StaticResource VersionModeCard}"
+                                                 GroupName="InstallModalVersionGroup"
+                                                 controls:ToggleableRadio.AllowUncheck="True"
+                                                 IsChecked="{Binding IsInstallModalVersionLatest, Mode=TwoWay}">
+                                        <StackPanel>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,3">
+                                                <Path Data="{StaticResource IconRefresh}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
+                                                      Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                                <TextBlock Text="{DynamicResource String_InstallModalVersionLatest}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"/>
+                                                <Border Background="{StaticResource SurfaceCardBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1" CornerRadius="{StaticResource RadiusXs}" Padding="4,1" Margin="6,0,0,0">
+                                                    <TextBlock Text="Steam" FontSize="8" FontWeight="SemiBold" Foreground="{StaticResource SecondaryTextBrush}"/>
+                                                </Border>
+                                            </StackPanel>
+                                            <TextBlock Text="{DynamicResource String_InstallModalVersionLatestDesc}"
+                                                       Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
+                                                       TextWrapping="Wrap" MinHeight="28" TextTrimming="CharacterEllipsis"/>
+                                        </StackPanel>
+                                    </RadioButton>
+
+                                    <RadioButton Style="{StaticResource VersionModeCard}"
+                                                 GroupName="InstallModalVersionGroup"
+                                                 controls:ToggleableRadio.AllowUncheck="True"
+                                                 IsChecked="{Binding IsInstallModalVersionCustom, Mode=TwoWay}">
+                                        <StackPanel>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,3">
+                                                <Path Data="{StaticResource IconFilter}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
+                                                      Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                                <TextBlock Text="{DynamicResource String_InstallModalVersionCustom}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"/>
+                                            </StackPanel>
+                                            <TextBlock Text="{DynamicResource String_InstallModalVersionCustomDesc}"
+                                                       Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
+                                                       TextWrapping="Wrap" MinHeight="28" TextTrimming="CharacterEllipsis"/>
+                                        </StackPanel>
+                                    </RadioButton>
+                                </UniformGrid>
+
+                                <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1"
+                                        CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14"
+                                        Visibility="{Binding IsInstallModalVersionRecommended, Converter={StaticResource BoolToVisibilityConverter}}">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0">
+                                            <ComboBox Style="{StaticResource DarkComboBox}" Margin="0,0,0,6"
+                                                      AutomationProperties.Name="{DynamicResource String_InstallModalPresetPicker}"
+                                                      ItemsSource="{Binding InstallModalPresets}"
+                                                      SelectedItem="{Binding SelectedInstallModalPreset, Mode=TwoWay}"
+                                                      DisplayMemberPath="DisplayName"
+                                                      Visibility="{Binding HasMultipleInstallModalPresets, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
+                                                <TextBlock Text="{Binding CuratedBuildIdText, StringFormat='Build {0}'}" FontWeight="SemiBold" FontSize="12" Foreground="{StaticResource PrimaryTextBrush}"/>
+                                                <TextBlock Text="{Binding CuratedSummaryText, StringFormat=' · {0}'}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                            </StackPanel>
+                                            <TextBlock Text="{Binding CuratedNotesText}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
+                                                       Visibility="{Binding HasCuratedNotes, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                       TextWrapping="Wrap" Margin="0,2,0,0"/>
+                                            <TextBlock Text="{Binding InstallModalPresetExtrasText}" Style="{StaticResource Caption}" Foreground="{StaticResource PrimaryTextBrush}"
+                                                       Visibility="{Binding HasInstallModalPresetExtras, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                       TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                        </StackPanel>
+                                        <Border Grid.Column="1" Background="{StaticResource AccentTranslucentBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="8,3" VerticalAlignment="Center">
+                                            <TextBlock Text="{DynamicResource String_InstallModalRecommendedBadge}" FontSize="9" FontWeight="Bold" Foreground="{StaticResource AccentBrush}"/>
+                                        </Border>
+                                    </Grid>
                                 </Border>
-                            </StackPanel>
 
-                            <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
+                                <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
+                                        CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14"
+                                        Visibility="{Binding IsInstallModalVersionLatest, Converter={StaticResource BoolToVisibilityConverter}}">
+                                    <Grid VerticalAlignment="Center">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <Path Grid.Column="0" Data="{StaticResource IconCheck}" Fill="{StaticResource SuccessBrush}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                        <TextBlock Grid.Column="1" TextWrapping="Wrap" Text="{DynamicResource String_InstallModalLatestInfo}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"/>
+                                    </Grid>
+                                </Border>
 
-                            <!-- 3.5. Emulator Advanced Options (.ini Overrides for ReFix & OnlineFix) -->
-                            <StackPanel Margin="0,0,0,14">
-                                <Button Style="{StaticResource GhostButton}"
-                                        Command="{Binding ToggleInstallModalAdvancedOptionsCommand}"
-                                        HorizontalAlignment="Left"
-                                        Padding="0,3" Margin="0,0,0,4"
-                                        Cursor="Hand">
-                                    <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="{Binding AdvancedOptionsChevron, FallbackValue='▶'}"
-                                                   FontSize="10" Margin="0,0,6,0" VerticalAlignment="Center"
-                                                   Foreground="{StaticResource AccentBrush}"/>
-                                        <TextBlock Text="{DynamicResource String_InstallModalAdvancedOptions}"
-                                                   FontWeight="SemiBold" FontSize="12"
-                                                   Foreground="{StaticResource AccentBrush}"
-                                                   TextDecorations="Underline" VerticalAlignment="Center"/>
+                                <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
+                                        CornerRadius="{StaticResource RadiusMd}" Padding="12,10" Margin="0,0,0,14"
+                                        Visibility="{Binding IsInstallModalVersionCustom, Converter={StaticResource BoolToVisibilityConverter}}">
+                                    <StackPanel AllowDrop="True" Drop="DepotDropZone_Drop" DragOver="DepotDropZone_DragOver">
+                                        <TextBlock Text="{DynamicResource String_InstallModalCustomBranchLabel}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" Margin="0,0,0,6"/>
+                                        <ComboBox Style="{StaticResource DarkComboBox}"
+                                                  IsEditable="True"
+                                                  ItemsSource="{Binding InstallModalAvailableBranches}"
+                                                  SelectedItem="{Binding InstallModalSelectedBranch, UpdateSourceTrigger=PropertyChanged}"
+                                                  Text="{Binding InstallModalSelectedBranch, UpdateSourceTrigger=PropertyChanged}"/>
+
+                                        <Separator Margin="0,14,0,12" Background="{StaticResource SubtleBorderBrush}"/>
+
+                                        <Grid Margin="0,0,0,10">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" MinWidth="110"/>
+                                                <ColumnDefinition Width="10"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0">
+                                                <TextBlock Text="{DynamicResource String_VersionCustomBuildIdLabel}" Style="{StaticResource CaptionBold}"
+                                                           TextTrimming="CharacterEllipsis" Margin="0,0,0,5"/>
+                                                <TextBox Style="{StaticResource DarkTextBox}" MinHeight="32"
+                                                         VerticalContentAlignment="Center"
+                                                         Text="{Binding CustomVersionBuildId, UpdateSourceTrigger=PropertyChanged}"/>
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="2" VerticalAlignment="Bottom">
+                                                <Button Content="{DynamicResource String_ImportFromManifestFilesBtn}"
+                                                        Style="{StaticResource SecondaryButton}" Padding="12,7" MinHeight="32"
+                                                        Command="{Binding ImportManifestFilesDirectlyCommand}"/>
+                                            </StackPanel>
+                                        </Grid>
+
+                                        <TextBlock Text="{DynamicResource String_VersionCustomNoDepots}"
+                                                   Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}"
+                                                   HorizontalAlignment="Center" Margin="0,6,0,6" TextWrapping="Wrap"
+                                                   Visibility="{Binding InstallModalDepots.Count, Converter={StaticResource ZeroToVisibilityConverter}}"/>
+
+                                        <Border Background="{StaticResource SurfaceCardBrush}" BorderBrush="{StaticResource SubtleBorderBrush}"
+                                                BorderThickness="1" CornerRadius="{StaticResource RadiusMd}" MaxHeight="190"
+                                                Visibility="{Binding InstallModalDepots.Count, Converter={StaticResource NullToVisibilityConverter}}">
+                                            <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                                <ItemsControl ItemsSource="{Binding InstallModalDepots}">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <Border BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="0,0,0,1" Padding="10,8">
+                                                                <Grid>
+                                                                    <Grid.ColumnDefinitions>
+                                                                        <ColumnDefinition Width="1.1*" MinWidth="90"/>
+                                                                        <ColumnDefinition Width="1.5*" MinWidth="120"/>
+                                                                        <ColumnDefinition Width="Auto"/>
+                                                                    </Grid.ColumnDefinitions>
+
+                                                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                                                                        <TextBlock Text="{Binding DisplayName}" Style="{StaticResource BodySmall}" TextTrimming="CharacterEllipsis"/>
+                                                                        <TextBlock Style="{StaticResource Caption}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis">
+                                                                            <Run Text="{Binding Depot.DepotId, Mode=OneWay}"/>
+                                                                            <Run Text=" · "/>
+                                                                            <Run Text="{Binding PlatformTag, Mode=OneWay}"/>
+                                                                            <Run Text=" · "/>
+                                                                            <Run Text="{Binding ArchitectureTag, Mode=OneWay}"/>
+                                                                        </TextBlock>
+                                                                    </StackPanel>
+
+                                                                    <ComboBox Grid.Column="1" Style="{StaticResource CompactDarkComboBox}"
+                                                                              IsEditable="True" Margin="0,0,10,0" VerticalAlignment="Center"
+                                                                              ItemsSource="{Binding KnownManifestVersions}"
+                                                                              SelectedItem="{Binding SelectedManifestOption}"
+                                                                              TextSearch.TextPath="ManifestIdString"
+                                                                              Text="{Binding ManifestInputText, UpdateSourceTrigger=PropertyChanged}"
+                                                                              ToolTip="{DynamicResource String_SelectManifestVersion}"/>
+
+                                                                    <Border Grid.Column="2" Background="{StaticResource SurfaceInputBrush}"
+                                                                            BorderBrush="{Binding AvailabilityBadgeColor}" BorderThickness="1"
+                                                                            CornerRadius="{StaticResource RadiusSm}" Padding="7,3" VerticalAlignment="Center">
+                                                                        <TextBlock Text="{Binding AvailabilityStatus}" FontSize="10" FontWeight="SemiBold"
+                                                                                   Foreground="{Binding AvailabilityBadgeColor}"/>
+                                                                    </Border>
+                                                                </Grid>
+                                                            </Border>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                            </ScrollViewer>
+                                        </Border>
+
+                                        <TextBlock Text="{DynamicResource String_VersionCustomDropHint}" Style="{StaticResource Caption}"
+                                                   Foreground="{StaticResource MutedTextBrush}" TextWrapping="Wrap"
+                                                   HorizontalAlignment="Center" TextAlignment="Center" Margin="0,8,0,0"/>
+
+                                        <Border CornerRadius="{StaticResource RadiusMd}" Padding="10,8" Margin="0,10,0,0" BorderThickness="1"
+                                                Visibility="{Binding CustomBuildValidationMessage, Converter={StaticResource NullToVisibilityConverter}}">
+                                            <Border.Style>
+                                                <Style TargetType="Border">
+                                                    <Setter Property="Background" Value="{StaticResource DangerBgBrush}"/>
+                                                    <Setter Property="BorderBrush" Value="{StaticResource DangerBorderBrush}"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsCustomBuildValid}" Value="True">
+                                                            <Setter Property="Background" Value="{StaticResource SuccessBgBrush}"/>
+                                                            <Setter Property="BorderBrush" Value="{StaticResource SuccessBorderBrush}"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Border.Style>
+                                            <TextBlock Text="{Binding CustomBuildValidationMessage}" TextWrapping="Wrap" FontSize="11">
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock" BasedOn="{StaticResource Body}">
+                                                        <Setter Property="Foreground" Value="{StaticResource DangerBrush}"/>
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsCustomBuildValid}" Value="True">
+                                                                <Setter Property="Foreground" Value="{StaticResource SuccessBrush}"/>
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
+                                        </Border>
                                     </StackPanel>
-                                </Button>
+                                </Border>
+
+                                <!-- Layerable Extra Fixes -->
+                                <StackPanel Visibility="{Binding InstallModalHasExtraFixes, Converter={StaticResource BoolToVisibilityConverter}}">
+                                    <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
+
+                                    <TextBlock Text="{DynamicResource String_InstallModalExtraFixesTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,4"/>
+                                    <TextBlock Text="{DynamicResource String_InstallModalExtraFixesDesc}"
+                                               Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
+                                               TextWrapping="Wrap" Margin="0,0,0,8"/>
+
+                                    <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14" MaxHeight="130"
+                                            BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1">
+                                        <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                            <ItemsControl ItemsSource="{Binding InstallModalExtraFixes}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Grid Margin="0,3,0,3">
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                                <ColumnDefinition Width="*"/>
+                                                            </Grid.ColumnDefinitions>
+                                                            <CheckBox Grid.Column="0" IsChecked="{Binding IsSelected, Mode=TwoWay}" Style="{StaticResource DarkCheckBox}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                                            <Border Grid.Column="1" Background="{StaticResource AccentTranslucentBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="5,1" VerticalAlignment="Center" Margin="0,0,8,0">
+                                                                <TextBlock Text="{Binding Kind}" FontSize="8" FontWeight="Bold" Foreground="{StaticResource AccentBrush}"/>
+                                                            </Border>
+                                                            <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                                                                <TextBlock Text="{Binding Name}" Style="{StaticResource BodySmall}" TextTrimming="CharacterEllipsis"/>
+                                                                <TextBlock Text="{Binding Detail}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" TextTrimming="CharacterEllipsis"/>
+                                                            </StackPanel>
+                                                        </Grid>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </ScrollViewer>
+                                    </Border>
+                                </StackPanel>
+
+                                <!-- Emulator .ini Identity Overrides -->
+                                <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
+                                <TextBlock Text="{DynamicResource String_InstallModalAdvancedOptions}" Style="{StaticResource CaptionBold}" Margin="0,0,0,4"/>
+                                <TextBlock Text="{DynamicResource String_InstallModalAdvancedOptionsDesc}"
+                                           Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
+                                           TextWrapping="Wrap" Margin="0,0,0,10"/>
 
                                 <Border Background="{StaticResource SurfaceInputBrush}"
-                                        BorderBrush="{StaticResource SubtleBorderBrush}"
-                                        BorderThickness="1"
-                                        CornerRadius="{StaticResource RadiusMd}"
-                                        Padding="14,12" Margin="0,6,0,0"
-                                        Visibility="{Binding IsInstallModalAdvancedOptionsExpanded, Converter={StaticResource BoolToVisibilityConverter}}">
+                                        BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
+                                        CornerRadius="{StaticResource RadiusMd}" Padding="14,12" Margin="0,0,0,14">
                                     <StackPanel>
-                                        <TextBlock Text="{DynamicResource String_InstallModalAdvancedOptionsDesc}"
-                                                   Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
-                                                   TextWrapping="Wrap" Margin="0,0,0,12"/>
+                                        <TextBlock Text="{DynamicResource String_InstallModalUsernameLabel}" Style="{StaticResource CaptionBold}" Margin="0,0,0,4"/>
+                                        <TextBox Style="{StaticResource DarkTextBox}" Text="{Binding InstallModalCustomUsername, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12"/>
 
-                                        <!-- Username Field -->
-                                        <TextBlock Text="{DynamicResource String_InstallModalUsernameLabel}"
-                                                   Style="{StaticResource CaptionBold}" Margin="0,0,0,4"/>
-                                        <TextBox Style="{StaticResource DarkTextBox}"
-                                                 Text="{Binding InstallModalCustomUsername, UpdateSourceTrigger=PropertyChanged}"
-                                                 Margin="0,0,0,12"/>
-
-                                        <!-- SteamID Field -->
-                                        <TextBlock Text="{DynamicResource String_InstallModalSteamIdLabel}"
-                                                   Style="{StaticResource CaptionBold}" Margin="0,0,0,4"/>
-                                        <Grid Margin="0,0,0,4">
+                                        <TextBlock Text="{DynamicResource String_InstallModalSteamIdLabel}" Style="{StaticResource CaptionBold}" Margin="0,0,0,4"/>
+                                        <Grid>
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="*"/>
                                                 <ColumnDefinition Width="8"/>
@@ -6156,143 +6115,106 @@
                                                 <ColumnDefinition Width="8"/>
                                                 <ColumnDefinition Width="Auto"/>
                                             </Grid.ColumnDefinitions>
-                                            <TextBox Grid.Column="0" Style="{StaticResource DarkTextBox}"
-                                                     Text="{Binding InstallModalCustomSteamId, UpdateSourceTrigger=PropertyChanged}"/>
-                                            <Button Grid.Column="2" Content="{DynamicResource String_InstallModalGenerateRandomSteamId}"
-                                                    Style="{StaticResource SecondaryButton}" Padding="10,6"
-                                                    Command="{Binding GenerateInstallModalRandomSteamIdCommand}"/>
-                                            <Button Grid.Column="4" Content="{DynamicResource String_InstallModalResetIdentity}"
-                                                    Style="{StaticResource GhostButton}" Padding="8,6"
-                                                    Command="{Binding ResetInstallModalEmulatorIdentityCommand}"/>
+                                            <TextBox Grid.Column="0" Style="{StaticResource DarkTextBox}" Text="{Binding InstallModalCustomSteamId, UpdateSourceTrigger=PropertyChanged}"/>
+                                            <Button Grid.Column="2" Content="{DynamicResource String_InstallModalGenerateRandomSteamId}" Style="{StaticResource SecondaryButton}" Padding="10,6" Command="{Binding GenerateInstallModalRandomSteamIdCommand}"/>
+                                            <Button Grid.Column="4" Content="{DynamicResource String_InstallModalResetIdentity}" Style="{StaticResource GhostButton}" Padding="8,6" Command="{Binding ResetInstallModalEmulatorIdentityCommand}"/>
                                         </Grid>
                                     </StackPanel>
                                 </Border>
-                            </StackPanel>
 
-                            <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
+                                <!-- Optional DLCs & Unlocker -->
+                                <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="{DynamicResource String_InstallModalDlcsTitle}" Style="{StaticResource CaptionBold}" VerticalAlignment="Center"/>
+                                    <CheckBox Grid.Column="1" Content="{DynamicResource String_InstallModalSelectAllDlcs}"
+                                              Style="{StaticResource DarkCheckBox}"
+                                              IsChecked="{Binding InstallModalSelectAllDlcs, Mode=TwoWay}"
+                                              Visibility="{Binding InstallModalDlcs.Count, Converter={StaticResource NullToVisibilityConverter}}"/>
+                                </Grid>
 
-                            <!-- 4. Optional DLCs -->
-                            <Grid Margin="0,0,0,8">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="Auto"/>
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0" Text="{DynamicResource String_InstallModalDlcsTitle}" Style="{StaticResource CaptionBold}" VerticalAlignment="Center"/>
-                                <CheckBox Grid.Column="1" Content="{DynamicResource String_InstallModalSelectAllDlcs}"
-                                          Style="{StaticResource DarkCheckBox}"
-                                          IsChecked="{Binding InstallModalSelectAllDlcs, Mode=TwoWay}"
-                                          Visibility="{Binding InstallModalDlcs.Count, Converter={StaticResource NullToVisibilityConverter}}"/>
-                            </Grid>
-
-                            <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14" MaxHeight="130"
-                                    BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1">
-                                <ScrollViewer VerticalScrollBarVisibility="Auto">
-                                    <StackPanel>
-                                        <TextBlock Text="{DynamicResource String_InstallModalNoDlcs}"
-                                                   Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
-                                                   HorizontalAlignment="Center" Margin="0,10"
-                                                   Visibility="{Binding InstallModalDlcs.Count, Converter={StaticResource ZeroToVisibilityConverter}}"/>
-                                        <ItemsControl ItemsSource="{Binding InstallModalDlcs}">
-                                            <ItemsControl.ItemTemplate>
-                                                <DataTemplate>
-                                                    <Grid Margin="0,3,0,3">
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="Auto"/>
-                                                            <ColumnDefinition Width="*"/>
-                                                            <ColumnDefinition Width="Auto"/>
-                                                            <ColumnDefinition Width="Auto"/>
-                                                        </Grid.ColumnDefinitions>
-                                                        <CheckBox Grid.Column="0" IsChecked="{Binding IsSelected}" Style="{StaticResource DarkCheckBox}" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                                        <TextBlock Grid.Column="1" Text="{Binding Name}" Style="{StaticResource BodySmall}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-                                                        <Border Grid.Column="2" Background="{StaticResource PurpleBgBrush}" BorderBrush="{StaticResource PurpleBrush}" BorderThickness="1"
-                                                                CornerRadius="{StaticResource RadiusXs}" Padding="5,1" Margin="6,0,0,0" VerticalAlignment="Center"
-                                                                Visibility="{Binding ArchitectureTag, Converter={StaticResource NullToVisibilityConverter}}">
-                                                            <TextBlock Text="{Binding ArchitectureTag}" FontSize="9" FontWeight="SemiBold" Foreground="{StaticResource PurpleBrush}"/>
-                                                        </Border>
-                                                        <TextBlock Grid.Column="3" Text="{Binding FormattedSize}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" VerticalAlignment="Center" Margin="8,0,0,0"/>
-                                                    </Grid>
-                                                </DataTemplate>
-                                            </ItemsControl.ItemTemplate>
-                                        </ItemsControl>
-                                    </StackPanel>
-                                </ScrollViewer>
-                            </Border>
-
-                            <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
-
-                            <!-- 5. DLC Unlocker Method -->
-                            <TextBlock Text="{DynamicResource String_DlcMethodSettingTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,8"/>
-                            <Grid Margin="0,0,0,14">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="*"/>
-                                </Grid.ColumnDefinitions>
-                                <RadioButton Grid.Column="0"
-                                             GroupName="InstallModalDlcGroup"
-                                             controls:ToggleableRadio.AllowUncheck="True"
-                                             IsChecked="{Binding IsModalSmokeApiSelected}"
-                                             Style="{StaticResource VersionModeCard}"
-                                             Margin="0,0,6,0">
-                                    <StackPanel>
-                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
-                                            <TextBlock Text="SmokeAPI" FontWeight="Bold" FontSize="12" Foreground="{StaticResource PrimaryTextBrush}"/>
-                                            <Border Background="{StaticResource AccentTranslucentBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="5,1" Margin="6,0,0,0">
-                                                <TextBlock Text="{DynamicResource String_UiDefault}" FontSize="9" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}"/>
-                                            </Border>
+                                <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14" MaxHeight="130"
+                                        BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1">
+                                    <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                        <StackPanel>
+                                            <TextBlock Text="{DynamicResource String_InstallModalNoDlcs}"
+                                                       Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
+                                                       HorizontalAlignment="Center" Margin="0,10"
+                                                       Visibility="{Binding InstallModalDlcs.Count, Converter={StaticResource ZeroToVisibilityConverter}}"/>
+                                            <ItemsControl ItemsSource="{Binding InstallModalDlcs}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Grid Margin="0,3,0,3">
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                                <ColumnDefinition Width="*"/>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                            </Grid.ColumnDefinitions>
+                                                            <CheckBox Grid.Column="0" IsChecked="{Binding IsSelected}" Style="{StaticResource DarkCheckBox}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                                            <TextBlock Grid.Column="1" Text="{Binding Name}" Style="{StaticResource BodySmall}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                                            <Border Grid.Column="2" Background="{StaticResource PurpleBgBrush}" BorderBrush="{StaticResource PurpleBrush}" BorderThickness="1"
+                                                                    CornerRadius="{StaticResource RadiusXs}" Padding="5,1" Margin="6,0,0,0" VerticalAlignment="Center"
+                                                                    Visibility="{Binding ArchitectureTag, Converter={StaticResource NullToVisibilityConverter}}">
+                                                                <TextBlock Text="{Binding ArchitectureTag}" FontSize="9" FontWeight="SemiBold" Foreground="{StaticResource PurpleBrush}"/>
+                                                            </Border>
+                                                            <TextBlock Grid.Column="3" Text="{Binding FormattedSize}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                                                        </Grid>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
                                         </StackPanel>
-                                        <TextBlock Text="{DynamicResource String_InstallModalSmokeApiDesc}"
-                                                   FontSize="10" Foreground="{StaticResource SecondaryTextBrush}" TextWrapping="Wrap"/>
-                                    </StackPanel>
-                                </RadioButton>
-                                <RadioButton Grid.Column="1"
-                                             GroupName="InstallModalDlcGroup"
-                                             controls:ToggleableRadio.AllowUncheck="True"
-                                             IsChecked="{Binding IsModalCreamApiSelected}"
-                                             Style="{StaticResource VersionModeCard}"
-                                             Margin="6,0,0,0">
-                                    <StackPanel>
-                                        <TextBlock Text="CreamAPI" FontWeight="Bold" FontSize="12" Foreground="{StaticResource PrimaryTextBrush}" Margin="0,0,0,2"/>
-                                        <TextBlock Text="{DynamicResource String_InstallModalCreamApiDesc}"
-                                                   FontSize="10" Foreground="{StaticResource SecondaryTextBrush}" TextWrapping="Wrap"/>
-                                    </StackPanel>
-                                </RadioButton>
-                            </Grid>
+                                    </ScrollViewer>
+                                </Border>
 
-                            <TextBlock Text="{DynamicResource String_InstallModalDlcMethodNoneHint}"
-                                       Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}"
-                                       TextWrapping="Wrap" Margin="0,-8,0,14"
-                                       Visibility="{Binding InstallModalHasSelectedDlcs, Converter={StaticResource InverseBoolToVisibilityConverter}}"/>
+                                <TextBlock Text="{DynamicResource String_DlcMethodSettingTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,8"/>
+                                <Grid Margin="0,0,0,14">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <RadioButton Grid.Column="0" GroupName="InstallModalDlcGroup" controls:ToggleableRadio.AllowUncheck="True" IsChecked="{Binding IsModalSmokeApiSelected}" Style="{StaticResource VersionModeCard}" Margin="0,0,6,0">
+                                        <StackPanel>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
+                                                <TextBlock Text="SmokeAPI" FontWeight="Bold" FontSize="12" Foreground="{StaticResource PrimaryTextBrush}"/>
+                                                <Border Background="{StaticResource AccentTranslucentBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="5,1" Margin="6,0,0,0">
+                                                    <TextBlock Text="{DynamicResource String_UiDefault}" FontSize="9" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}"/>
+                                                </Border>
+                                            </StackPanel>
+                                            <TextBlock Text="{DynamicResource String_InstallModalSmokeApiDesc}" FontSize="10" Foreground="{StaticResource SecondaryTextBrush}" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </RadioButton>
+                                    <RadioButton Grid.Column="1" GroupName="InstallModalDlcGroup" controls:ToggleableRadio.AllowUncheck="True" IsChecked="{Binding IsModalCreamApiSelected}" Style="{StaticResource VersionModeCard}" Margin="6,0,0,0">
+                                        <StackPanel>
+                                            <TextBlock Text="CreamAPI" FontWeight="Bold" FontSize="12" Foreground="{StaticResource PrimaryTextBrush}" Margin="0,0,0,2"/>
+                                            <TextBlock Text="{DynamicResource String_InstallModalCreamApiDesc}" FontSize="10" Foreground="{StaticResource SecondaryTextBrush}" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </RadioButton>
+                                </Grid>
 
-                            <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
+                                <TextBlock Text="{DynamicResource String_InstallModalDlcMethodNoneHint}"
+                                           Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}"
+                                           TextWrapping="Wrap" Margin="0,-8,0,14"
+                                           Visibility="{Binding InstallModalHasSelectedDlcs, Converter={StaticResource InverseBoolToVisibilityConverter}}"/>
 
-                            <!-- 5. Shortcuts -->
-                            <TextBlock Text="{DynamicResource String_InstallModalShortcutsTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,8"/>
-                            <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
-                                <CheckBox Content="{DynamicResource String_InstallModalDesktopShortcut}"
-                                          Style="{StaticResource DarkCheckBox}"
-                                          IsChecked="{Binding InstallModalCreateDesktopShortcut}"
-                                          Margin="0,0,24,0"/>
-                                <CheckBox Content="{DynamicResource String_InstallModalStartMenuShortcut}"
-                                          Style="{StaticResource DarkCheckBox}"
-                                          IsChecked="{Binding InstallModalCreateStartMenuShortcut}"
-                                          Margin="0,0,24,0"/>
-                                <CheckBox Content="{DynamicResource String_SteamLibraryShortcutOption}"
-                                          Style="{StaticResource DarkCheckBox}"
-                                          IsChecked="{Binding InstallModalCreateSteamShortcut}"/>
+                                <!-- Shortcuts -->
+                                <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
+                                <TextBlock Text="{DynamicResource String_InstallModalShortcutsTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,8"/>
+                                <WrapPanel Orientation="Horizontal" Margin="0,0,0,14">
+                                    <CheckBox Content="{DynamicResource String_InstallModalDesktopShortcut}" Style="{StaticResource DarkCheckBox}" IsChecked="{Binding InstallModalCreateDesktopShortcut}" Margin="0,0,20,6"/>
+                                    <CheckBox Content="{DynamicResource String_InstallModalStartMenuShortcut}" Style="{StaticResource DarkCheckBox}" IsChecked="{Binding InstallModalCreateStartMenuShortcut}" Margin="0,0,20,6"/>
+                                    <CheckBox Content="{DynamicResource String_SteamLibraryShortcutOption}" Style="{StaticResource DarkCheckBox}" IsChecked="{Binding InstallModalCreateSteamShortcut}" Margin="0,0,0,6"/>
+                                </WrapPanel>
+
+                                <!-- System Prerequisites -->
+                                <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
+                                <TextBlock Text="{DynamicResource String_InstallModalPrereqsTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,8"/>
+                                <CheckBox Content="{DynamicResource String_InstallModalInstallPrereqsCheck}" Style="{StaticResource DarkCheckBox}" IsChecked="{Binding InstallModalInstallPrerequisites}" Margin="0,0,0,6"/>
+                                <TextBlock Text="{Binding InstallModalPrereqStatusText}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" Margin="24,0,0,4"/>
                             </StackPanel>
-
-                            <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
-
-                            <!-- 6. System Prerequisites -->
-                            <TextBlock Text="{DynamicResource String_InstallModalPrereqsTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,8"/>
-                            <CheckBox Content="{DynamicResource String_InstallModalInstallPrereqsCheck}"
-                                      Style="{StaticResource DarkCheckBox}"
-                                      IsChecked="{Binding InstallModalInstallPrerequisites}"
-                                      Margin="0,0,0,6"/>
-                            <TextBlock Text="{Binding InstallModalPrereqStatusText}"
-                                       Style="{StaticResource Caption}"
-                                       Foreground="{StaticResource SecondaryTextBrush}"
-                                       Margin="24,0,0,0"/>
 
                             <!-- Prereq install progress bar/message when installing -->
                             <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,10,0,0"

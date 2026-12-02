@@ -382,7 +382,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 var (_, bvm) = GetExploreView();
                 bvm.SearchQuery = q;
                 _ = bvm.SearchAsync();
-            });
+            },
+            L);
 
         // Handle initial startup loading & update check
         _ = InitializeStartupAsync();
@@ -1653,15 +1654,18 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     private System.Collections.Generic.IReadOnlyList<CommandPaletteItem> BuildCommandPaletteItems()
     {
+        var catNav = L("String_PaletteCatNavigate", "Navigate");
+        var catAction = L("String_PaletteCatAction", "Action");
+        var catLibrary = L("String_TitleLibrary", "Library");
         var list = new System.Collections.Generic.List<CommandPaletteItem>
         {
-            new("nav_home", L("String_NavDashboard", "Home"), L("String_TitleDashboard", "Dashboard"), "Navigate", "IconHome", () => Navigate("Home")),
-            new("nav_explore", L("String_NavExplore", "Explore"), L("String_TitleExplore", "Catalog & Search"), "Navigate", "IconExplore", () => Navigate("Explore")),
-            new("nav_library", L("String_NavLibrary", "Library"), L("String_TitleLibrary", "Installed instances"), "Navigate", "IconGamepad", () => Navigate("Library")),
-            new("nav_downloads", L("String_TitleDownloads", "Downloads"), L("String_DownloadsSubtitle", "Queue & speed monitor"), "Navigate", "IconDownload", () => Navigate("Downloads")),
-            new("nav_settings", L("String_NavSettings", "Settings"), L("String_TitleSettings", "Preferences & BLU"), "Navigate", "IconSettings", () => Navigate("Settings")),
-            new("act_bigpicture", L("String_OpenBigPictureTooltip", "Big Picture Mode"), "Fullscreen controller mode", "Action", "IconMonitor", OpenBigPicture),
-            new("act_pause", L("String_PauseAllDownloadsBtn", "Pause all downloads"), L("String_TitleDownloads", "Downloads"), "Action", "IconPause", () =>
+            new("nav_home", L("String_NavDashboard", "Home"), L("String_TitleDashboard", "Dashboard"), catNav, "IconHome", () => Navigate("Home")),
+            new("nav_explore", L("String_NavExplore", "Explore"), L("String_TitleExplore", "Catalog & Search"), catNav, "IconExplore", () => Navigate("Explore")),
+            new("nav_library", catLibrary, L("String_TitleLibrary", "Installed instances"), catNav, "IconGamepad", () => Navigate("Library")),
+            new("nav_downloads", L("String_TitleDownloads", "Downloads"), L("String_DownloadsSubtitle", "Queue & speed monitor"), catNav, "IconDownload", () => Navigate("Downloads")),
+            new("nav_settings", L("String_NavSettings", "Settings"), L("String_TitleSettings", "Preferences & BLU"), catNav, "IconSettings", () => Navigate("Settings")),
+            new("act_bigpicture", L("String_OpenBigPictureTooltip", "Big Picture Mode"), L("String_PaletteFullscreenDesc", "Fullscreen controller mode"), catAction, "IconMonitor", OpenBigPicture),
+            new("act_pause", L("String_PauseAllDownloadsBtn", "Pause all downloads"), L("String_TitleDownloads", "Downloads"), catAction, "IconPause", () =>
             {
                 foreach (var j in _downloadQueueManager.Queue.Where(q => q.CanPause).ToList())
                     _ = _downloadQueueManager.PauseAsync(j.Instance.Id);
@@ -1674,13 +1678,24 @@ public partial class MainViewModel : ObservableObject, IDisposable
             foreach (var inst in instances.OrderByDescending(i => i.LastPlayedAt ?? i.CreatedAt))
             {
                 var captured = inst;
+                var statusLabel = captured.Status switch
+                {
+                    InstanceStatus.Ready => L("String_ReadyToPlay", "Installed"),
+                    InstanceStatus.Downloading => L("String_StatusDownloading", "Downloading"),
+                    InstanceStatus.Updating => L("String_StatusUpdating", "Updating"),
+                    InstanceStatus.Error => L("String_StatusError", "Error"),
+                    _ => L("String_StatusNotInstalled", "Not installed")
+                };
                 list.Add(new CommandPaletteItem(
                     $"inst_{captured.Id}",
                     captured.Name,
-                    captured.Status == InstanceStatus.Ready ? L("String_ReadyToPlay", "Installed") : captured.Status.ToString(),
-                    L("String_TitleLibrary", "Library"),
+                    statusLabel,
+                    catLibrary,
                     "IconGamepad",
-                    () => OpenInstanceDetail(captured)));
+                    () => OpenInstanceDetail(captured),
+                    ImageUrl: !string.IsNullOrWhiteSpace(captured.NavLogoUrl)
+                        ? captured.NavLogoUrl
+                        : captured.HeaderImageUrl));
             }
         }
         catch { }
