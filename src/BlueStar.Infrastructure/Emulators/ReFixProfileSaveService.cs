@@ -80,19 +80,20 @@ public sealed class ReFixProfileSaveService : IReFixProfileSaveService
         }
     }
 
-    public async Task<string?> GetActiveProfileForGameAsync(string gameName, string? executablePath = null, CancellationToken ct = default)
+    public async Task<string?> GetActiveProfileForGameAsync(string gameName, string? executablePath = null, CancellationToken ct = default, string? installPath = null)
     {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             var profilesIni = ReadIni(ProfilesIniPath);
-            string exeKey = BuildExeIniKey(executablePath, gameName);
-            if (!string.IsNullOrEmpty(exeKey)
-                && profilesIni.TryGetValue("LastProfile", out var lastByGame)
-                && lastByGame.TryGetValue(exeKey, out var gameProfile)
-                && !string.IsNullOrWhiteSpace(gameProfile))
+            var exeKeys = BuildExeIniKeys(executablePath, gameName, installPath);
+            if (profilesIni.TryGetValue("LastProfile", out var lastByGame))
             {
-                return gameProfile.Trim();
+                foreach (var exeKey in exeKeys)
+                {
+                    if (lastByGame.TryGetValue(exeKey, out var gameProfile) && !string.IsNullOrWhiteSpace(gameProfile))
+                        return gameProfile.Trim();
+                }
             }
 
             if (profilesIni.TryGetValue("General", out var gen)
@@ -123,7 +124,7 @@ public sealed class ReFixProfileSaveService : IReFixProfileSaveService
         }
     }
 
-    public async Task SetActiveProfileForGameAsync(uint appId, string gameName, string? executablePath, string profileId, CancellationToken ct = default)
+    public async Task SetActiveProfileForGameAsync(uint appId, string gameName, string? executablePath, string profileId, CancellationToken ct = default, string? installPath = null)
     {
         if (string.IsNullOrWhiteSpace(profileId)) throw new ArgumentNullException(nameof(profileId));
 
@@ -196,21 +197,49 @@ public sealed class ReFixProfileSaveService : IReFixProfileSaveService
                 general = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 profilesIni["General"] = general;
             }
-            general["LastProfile"] = profileId;
+            // Only seed [General] LastProfile if empty so switching one game never leaks into another game's default.
+            if (!general.TryGetValue("LastProfile", out var existingGen) || string.IsNullOrWhiteSpace(existingGen))
+            {
+                general["LastProfile"] = profileId;
+            }
 
             if (!profilesIni.TryGetValue("LastProfile", out var lastByGame))
             {
                 lastByGame = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
                 profilesIni["LastProfile"] = lastByGame;
             }
-            string exeKey = BuildExeIniKey(executablePath, gameName);
-            if (!string.IsNullOrEmpty(exeKey))
+            var exeKeys = BuildExeIniKeys(executablePath, gameName, installPath);
+            foreach (var exeKey in exeKeys)
             {
                 lastByGame[exeKey] = profileId;
             }
 
             Directory.CreateDirectory(_refixRoot);
             WriteIni(ProfilesIniPath, profilesIni, Utf16LeBom);
+
+            // Update target profile's own profile.ini [Games] & LastUsed FILETIME
+            var profIniPath = Path.Combine(targetDir, "profile.ini");
+            if (File.Exists(profIniPath))
+            {
+                var profIni = ReadIni(profIniPath);
+                if (!profIni.TryGetValue("Profile", out var profSec))
+                {
+                    profSec = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    profIni["Profile"] = profSec;
+                }
+                profSec["LastUsed"] = DateTime.UtcNow.ToFileTimeUtc().ToString(CultureInfo.InvariantCulture);
+
+                if (exeKeys.Count > 0)
+                {
+                    if (!profIni.TryGetValue("Games", out var gamesSec))
+                    {
+                        gamesSec = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                        profIni["Games"] = gamesSec;
+                    }
+                    gamesSec[exeKeys[0]] = string.IsNullOrWhiteSpace(gameName) ? exeKeys[0] : gameName;
+                }
+                WriteIni(profIniPath, profIni, Utf16LeBom);
+            }
         }
         finally
         {
@@ -493,16 +522,30 @@ public sealed class ReFixProfileSaveService : IReFixProfileSaveService
         var syncIni = ReadIni(SyncIniPath);
         foreach (var dir in Directory.GetDirectories(ProfilesDir))
         {
+            string profIniPath = Path.Combine(dir, "profile.ini");
+            if (!File.Exists(profIniPath)) continue; // skip Guest_Slot0..2 / scratch dirs
+
             string id = Path.GetFileName(dir);
-            var ini = ReadIni(Path.Combine(dir, "profile.ini"));
+            var ini = ReadIni(profIniPath);
             ini.TryGetValue("Profile", out var sec);
 
             string name = sec?.GetValueOrDefault("Name") ?? id;
             string steamId = sec?.GetValueOrDefault("SteamId") ?? string.Empty;
             string? avatar = sec?.GetValueOrDefault("Avatar");
-            string avatarFile = Path.Combine(dir, "avatar.png");
-            if (string.IsNullOrWhiteSpace(avatar) && File.Exists(avatarFile))
-                avatar = avatarFile;
+
+            string? avatarImagePath = null;
+            foreach (var imgName in new[] { "avatar.png", "avatar.jpg", "avatar.jpeg", "avatar.webp" })
+            {
+                string candidate = Path.Combine(dir, imgName);
+                if (File.Exists(candidate))
+                {
+                    avatarImagePath = candidate;
+                    break;
+                }
+            }
+            int? avatarPreset = int.TryParse(avatar, NumberStyles.Integer, CultureInfo.InvariantCulture, out int presetVal)
+                ? presetVal
+                : null;
 
             bool nativeSaves = sec?.GetValueOrDefault("NativeSaves") == "1";
             bool imported = sec?.GetValueOrDefault("ImportedFromSteam") == "1";
@@ -515,7 +558,9 @@ public sealed class ReFixProfileSaveService : IReFixProfileSaveService
                 Id = id,
                 Name = name,
                 SteamId = steamId,
-                AvatarPath = avatar,
+                AvatarPath = avatarImagePath ?? avatar,
+                AvatarImagePath = avatarImagePath,
+                AvatarPresetIndex = avatarPreset,
                 NativeSaves = nativeSaves,
                 ImportedFromSteam = imported,
                 LastUsedRaw = sec?.GetValueOrDefault("LastUsed"),
@@ -611,19 +656,56 @@ public sealed class ReFixProfileSaveService : IReFixProfileSaveService
         return list;
     }
 
-    private static string BuildExeIniKey(string? executablePath, string gameName)
+    internal static List<string> BuildExeIniKeys(string? executablePath, string gameName, string? installPath = null)
     {
-        if (!string.IsNullOrWhiteSpace(executablePath))
+        var keys = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddNormalized(string? rawName)
         {
-            var stem = Path.GetFileNameWithoutExtension(executablePath);
-            if (!string.IsNullOrWhiteSpace(stem)) return stem + "_exe";
+            if (string.IsNullOrWhiteSpace(rawName)) return;
+            var stem = Path.GetFileNameWithoutExtension(rawName.Trim());
+            if (string.IsNullOrWhiteSpace(stem)) return;
+            var normalized = Regex.Replace(stem.ToLowerInvariant(), @"[^a-z0-9]+", "_").Trim('_');
+            if (!string.IsNullOrEmpty(normalized))
+            {
+                var k = normalized + "_exe";
+                if (seen.Add(k)) keys.Add(k);
+            }
+            var legacy = Regex.Replace(stem, @"[^a-zA-Z0-9_-]", string.Empty);
+            if (!string.IsNullOrEmpty(legacy))
+            {
+                var kLegacy = legacy + "_exe";
+                if (seen.Add(kLegacy)) keys.Add(kLegacy);
+            }
         }
-        if (!string.IsNullOrWhiteSpace(gameName))
+
+        AddNormalized(executablePath);
+
+        if (!string.IsNullOrWhiteSpace(installPath) && Directory.Exists(installPath))
         {
-            var stem = Regex.Replace(gameName, @"[^a-zA-Z0-9_-]", string.Empty);
-            if (!string.IsNullOrWhiteSpace(stem)) return stem + "_exe";
+            try
+            {
+                foreach (var shippingExe in Directory.EnumerateFiles(installPath, "*-Shipping.exe", SearchOption.AllDirectories).Take(4))
+                {
+                    AddNormalized(shippingExe);
+                }
+                foreach (var topExe in Directory.EnumerateFiles(installPath, "*.exe", SearchOption.TopDirectoryOnly).Take(6))
+                {
+                    var fn = Path.GetFileName(topExe);
+                    if (fn.Contains("crash", StringComparison.OrdinalIgnoreCase)
+                        || fn.Contains("unins", StringComparison.OrdinalIgnoreCase)
+                        || fn.Contains("unitycrash", StringComparison.OrdinalIgnoreCase)
+                        || fn.Contains("redist", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    AddNormalized(topExe);
+                }
+            }
+            catch { }
         }
-        return string.Empty;
+
+        AddNormalized(gameName);
+        return keys;
     }
 
     private static string GenerateHexId()

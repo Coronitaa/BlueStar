@@ -15,11 +15,11 @@ public interface IReFixProfileSaveService
 
     Task<IReadOnlyList<ReFixProfileInfo>> GetProfilesAsync(CancellationToken ct = default);
 
-    Task<string?> GetActiveProfileForGameAsync(string gameName, string? executablePath = null, CancellationToken ct = default);
+    Task<string?> GetActiveProfileForGameAsync(string gameName, string? executablePath = null, CancellationToken ct = default, string? installPath = null);
 
     Task<IReadOnlyList<ReFixSaveEntry>> GetGameSaveEntriesAsync(uint appId, string gameName, string? executablePath = null, CancellationToken ct = default);
 
-    Task SetActiveProfileForGameAsync(uint appId, string gameName, string? executablePath, string profileId, CancellationToken ct = default);
+    Task SetActiveProfileForGameAsync(uint appId, string gameName, string? executablePath, string profileId, CancellationToken ct = default, string? installPath = null);
 
     Task<ReFixProfileInfo> CreateProfileAsync(string name, CancellationToken ct = default);
 

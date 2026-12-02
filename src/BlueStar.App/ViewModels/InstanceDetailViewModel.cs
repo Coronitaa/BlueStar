@@ -922,6 +922,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         get
         {
             if (Instance == null) return false;
+            if (!Instance.EmulatorEnabled && !IsEmulatorInstalled) return false;
             var id = Instance.EmulatorId;
             if (string.Equals(id, "refix_goldberg", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(id, "refix_goldberg_offline", StringComparison.OrdinalIgnoreCase))
@@ -1050,11 +1051,14 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     private EmulatorOptionInfo? _recommendedEmulatorOption;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsRefixLanOrMixedEmulator))]
+    [NotifyPropertyChangedFor(nameof(ShowHeaderReFixProfilePicker))]
     [NotifyPropertyChangedFor(nameof(CanLaunchAdditionalInstance))]
     private bool _isEmulatorInstalled;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsRefixLanOrMixedEmulator))]
+    [NotifyPropertyChangedFor(nameof(ShowHeaderReFixProfilePicker))]
     [NotifyPropertyChangedFor(nameof(CanLaunchAdditionalInstance))]
     private string? _installedEmulatorMode;
 
@@ -5452,11 +5456,16 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     }
 
     // ── ReFix Mixed Per-Game Profiles & Saves Manager ──
+    private bool _isLoadingReFixProfiles;
+
     [ObservableProperty]
     private bool _hasReFixProfileManager;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowHeaderReFixProfilePicker))]
     private ObservableCollection<ReFixProfileInfo> _reFixProfiles = [];
+
+    public bool ShowHeaderReFixProfilePicker => IsRefixLanOrMixedEmulator && ReFixProfiles.Count > 0;
 
     [ObservableProperty]
     private ReFixProfileInfo? _selectedReFixProfile;
@@ -5472,6 +5481,11 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         ReFixSyncStatusText = value.HasSyncMetadata
             ? string.Format(GetString("String_ReFixSyncLastFormat", "Synced · {0}"), value.SyncLastTime ?? value.SyncLastHash)
             : GetString("String_ReFixSyncLocalOnly", "Local profile");
+
+        if (!_isLoadingReFixProfiles)
+        {
+            _ = SwitchReFixProfileAsync();
+        }
     }
 
     [ObservableProperty]
@@ -5497,10 +5511,12 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             return;
         }
 
+        _isLoadingReFixProfiles = true;
         try
         {
             var profiles = await _refixProfileSaveService.GetProfilesAsync(_cts.Token).ConfigureAwait(true);
-            var activeId = await _refixProfileSaveService.GetActiveProfileForGameAsync(Instance.Name, Instance.ExecutablePath, _cts.Token).ConfigureAwait(true);
+            var activeId = await _refixProfileSaveService.GetActiveProfileForGameAsync(
+                Instance.Name, Instance.ExecutablePath, _cts.Token, Instance.InstallPath).ConfigureAwait(true);
             var saves = await _refixProfileSaveService.GetGameSaveEntriesAsync(Instance.AppId, Instance.Name, Instance.ExecutablePath, _cts.Token).ConfigureAwait(true);
             var backups = await _refixProfileSaveService.ListBackupsAsync(Instance.AppId, _cts.Token).ConfigureAwait(true);
 
@@ -5510,11 +5526,17 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                                    ?? profiles.FirstOrDefault();
             ReFixGameSaves = new ObservableCollection<ReFixSaveEntry>(saves);
             ReFixBackups = new ObservableCollection<ReFixBackupInfo>(backups);
-            HasReFixProfileManager = Directory.Exists(_refixProfileSaveService.GetReFixRootPath()) || profiles.Count > 0 || saves.Count > 0 || backups.Count > 0;
+            HasReFixProfileManager = IsRefixLanOrMixedEmulator
+                && (Directory.Exists(_refixProfileSaveService.GetReFixRootPath()) || profiles.Count > 0 || saves.Count > 0 || backups.Count > 0);
+            OnPropertyChanged(nameof(ShowHeaderReFixProfilePicker));
         }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Could not load ReFix Mixed profiles");
+        }
+        finally
+        {
+            _isLoadingReFixProfiles = false;
         }
     }
 
@@ -5524,11 +5546,13 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         if (_refixProfileSaveService == null || Instance == null || SelectedReFixProfile == null) return;
         try
         {
+            var targetId = SelectedReFixProfile.Id;
+            var targetName = SelectedReFixProfile.Name;
             await _refixProfileSaveService.SetActiveProfileForGameAsync(
-                Instance.AppId, Instance.Name, Instance.ExecutablePath, SelectedReFixProfile.Id, _cts.Token).ConfigureAwait(true);
+                Instance.AppId, Instance.Name, Instance.ExecutablePath, targetId, _cts.Token, Instance.InstallPath).ConfigureAwait(true);
             ReFixProfileStatusMessage = string.Format(
                 GetString("String_ReFixProfileSwitchedFormat", "Active profile for this game: {0}"),
-                SelectedReFixProfile.Name);
+                targetName);
             await RefreshReFixProfilesAsync().ConfigureAwait(true);
         }
         catch (Exception ex)
@@ -6694,6 +6718,20 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
     private async Task LaunchGameInternalAsync()
     {
+        if (Instance == null) return;
+        if (IsRefixLanOrMixedEmulator && SelectedReFixProfile != null && _refixProfileSaveService != null)
+        {
+            try
+            {
+                await _refixProfileSaveService.SetActiveProfileForGameAsync(
+                    Instance.AppId, Instance.Name, Instance.ExecutablePath, SelectedReFixProfile.Id, CancellationToken.None, Instance.InstallPath).ConfigureAwait(true);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not apply ReFix profile before launch");
+            }
+        }
+
         StatusMessage = "🚀 Launching game...";
         ConsoleLogs.Add($"[{DateTime.Now:HH:mm:ss}] Launching {Instance.Name}...");
 

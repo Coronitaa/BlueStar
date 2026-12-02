@@ -8,10 +8,41 @@ namespace BlueStar.Core.Models;
 /// </summary>
 public sealed record ReFixProfileInfo
 {
+    private static readonly string[] AvatarPalette =
+    [
+        "#38BDF8", "#818CF8", "#A78BFA", "#F472B6",
+        "#FB7185", "#F59E0B", "#34D399", "#2DD4BF",
+        "#60A5FA", "#C084FC", "#FBBF24", "#4ADE80"
+    ];
+
     public string Id { get; init; } = string.Empty;
     public string Name { get; init; } = string.Empty;
     public string SteamId { get; init; } = string.Empty;
     public string? AvatarPath { get; init; }
+    public string? AvatarImagePath { get; init; }
+    public int? AvatarPresetIndex { get; init; }
+    public bool HasAvatarImage => !string.IsNullOrWhiteSpace(AvatarImagePath);
+    public string AvatarInitial => string.IsNullOrWhiteSpace(Name)
+        ? "?"
+        : char.ToUpperInvariant(Name.Trim()[0]).ToString();
+    public string AvatarColorHex
+    {
+        get
+        {
+            if (AvatarPresetIndex.HasValue)
+            {
+                int idx = Math.Abs(AvatarPresetIndex.Value) % AvatarPalette.Length;
+                return AvatarPalette[idx];
+            }
+            uint h = 2166136261u;
+            foreach (char c in Id ?? string.Empty)
+            {
+                h ^= c;
+                h *= 16777619u;
+            }
+            return AvatarPalette[(int)(h % (uint)AvatarPalette.Length)];
+        }
+    }
     public bool NativeSaves { get; init; }
     public bool ImportedFromSteam { get; init; }
     public string? LastUsedRaw { get; init; }

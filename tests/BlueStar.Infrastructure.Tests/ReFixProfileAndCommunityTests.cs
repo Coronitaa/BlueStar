@@ -128,4 +128,52 @@ public class ReFixProfileAndCommunityTests : IDisposable
         await svc.SubmitVoteAsync(8888, "refix_goldberg", isPositive: true, emulatorVersion: "2.6.0");
         svc.IsCommunityTested(8888, last5).Should().BeTrue();
     }
+
+    [Fact]
+    public async Task ReFixProfileSaveService_IsolatesPerGameLastProfile_ResolvesCustomAvatars_AndSkipsScratchDirs()
+    {
+        var refixRoot = Path.Combine(_dir, "ReFixIsolation");
+        var backupsRoot = Path.Combine(_dir, "BackupsIsolation");
+        var utf16Le = new UnicodeEncoding(bigEndian: false, byteOrderMark: true);
+
+        var p1 = Path.Combine(refixRoot, "Profiles", "29e87514");
+        var p2 = Path.Combine(refixRoot, "Profiles", "297913d9");
+        Directory.CreateDirectory(p1);
+        Directory.CreateDirectory(p2);
+        Directory.CreateDirectory(Path.Combine(refixRoot, "Profiles", "Guest_Slot0")); // no profile.ini
+
+        await File.WriteAllTextAsync(Path.Combine(p1, "profile.ini"), "[Profile]\r\nName=Corønita\r\nSteamId=76561198000000010\r\nAvatar=custom\r\n", utf16Le);
+        await File.WriteAllBytesAsync(Path.Combine(p1, "avatar.png"), new byte[] { 137, 80, 78, 71 });
+        await File.WriteAllTextAsync(Path.Combine(p2, "profile.ini"), "[Profile]\r\nName=Pisita\r\nSteamId=76561198000000011\r\nAvatar=9\r\n", utf16Le);
+
+        await File.WriteAllTextAsync(
+            Path.Combine(refixRoot, "profiles.ini"),
+            "[General]\r\nLastProfile=29e87514\r\n[LastProfile]\r\namong_us_exe=29e87514\r\n",
+            utf16Le);
+
+        var svc = new ReFixProfileSaveService(NullLogger<ReFixProfileSaveService>.Instance, refixRoot, backupsRoot);
+        var profiles = await svc.GetProfilesAsync();
+        profiles.Should().HaveCount(2);
+
+        var customProf = profiles.Should().ContainSingle(p => p.Id == "29e87514").Subject;
+        customProf.HasAvatarImage.Should().BeTrue();
+        customProf.AvatarImagePath.Should().Be(Path.Combine(p1, "avatar.png"));
+
+        var presetProf = profiles.Should().ContainSingle(p => p.Id == "297913d9").Subject;
+        presetProf.HasAvatarImage.Should().BeFalse();
+        presetProf.AvatarPresetIndex.Should().Be(9);
+        presetProf.AvatarInitial.Should().Be("P");
+
+        // Switch Palworld (Unreal Shipping exe inside installPath) to p2
+        var palworldDir = Path.Combine(_dir, "Games", "Palworld", "Pal", "Binaries", "Win64");
+        Directory.CreateDirectory(palworldDir);
+        await File.WriteAllBytesAsync(Path.Combine(palworldDir, "Palworld-Win64-Shipping.exe"), []);
+
+        await svc.SetActiveProfileForGameAsync(1623730, "Palworld", null, "297913d9", installPath: Path.Combine(_dir, "Games", "Palworld"));
+
+        // Game A ("Among Us") must still return p1, NOT p2!
+        (await svc.GetActiveProfileForGameAsync("Among Us", "Among Us.exe")).Should().Be("29e87514");
+        // Palworld must return p2 via palworld_win64_shipping_exe
+        (await svc.GetActiveProfileForGameAsync("Palworld", null, installPath: Path.Combine(_dir, "Games", "Palworld"))).Should().Be("297913d9");
+    }
 }
