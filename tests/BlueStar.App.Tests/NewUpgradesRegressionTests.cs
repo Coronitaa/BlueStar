@@ -201,6 +201,8 @@ public sealed class NewUpgradesRegressionTests
         palette.Results.Should().HaveCount(2);
         palette.Results[0].HasImage.Should().BeFalse();
         palette.Results[0].IconKey.Should().Be("IconSettings");
+        palette.Results[0].IconColorHex.Should().StartWith("#");
+        palette.Results[0].IconBgHex.Should().StartWith("#1F");
         palette.Results[1].HasImage.Should().BeTrue();
 
         palette.Query = "bal";

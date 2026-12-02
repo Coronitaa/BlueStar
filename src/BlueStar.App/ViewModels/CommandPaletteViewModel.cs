@@ -14,9 +14,13 @@ public sealed record CommandPaletteItem(
     string Category,
     string IconKey,
     Action Execute,
-    string? ImageUrl = null)
+    string? ImageUrl = null,
+    string IconColorHex = "#38BDF8")
 {
     public bool HasImage => !string.IsNullOrWhiteSpace(ImageUrl);
+    public string IconBgHex => IconColorHex.Length == 7 && IconColorHex[0] == '#'
+        ? "#1F" + IconColorHex[1..]
+        : "#1A2230";
 }
 
 /// <summary>
@@ -140,7 +144,8 @@ public partial class CommandPaletteViewModel : ObservableObject
                 L("String_PaletteSearchCatalogDesc", "Open catalog search results"),
                 L("String_NavExplore", "Explore"),
                 "IconSearch",
-                () => _exploreSearchHandler(captured)));
+                () => _exploreSearchHandler(captured),
+                IconColorHex: "#60A5FA"));
         }
 
         SelectedIndex = Results.Count > 0 ? 0 : -1;

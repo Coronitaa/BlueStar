@@ -11,17 +11,21 @@
              IsVisibleChanged="OnOverlayIsVisibleChanged"
              Panel.ZIndex="2500">
     <Grid Background="#E6000000" MouseLeftButtonDown="OnBackdropMouseDown">
-        <Border Background="#05070B"
-                BorderBrush="#1A2230"
-                BorderThickness="1"
-                CornerRadius="12"
-                Width="620" MaxHeight="520"
-                VerticalAlignment="Top" Margin="0,68,0,0"
-                HorizontalAlignment="Center"
-                MouseLeftButtonDown="OnCardMouseDown">
-            <Border.Effect>
-                <DropShadowEffect Color="#000000" BlurRadius="34" ShadowDepth="10" Opacity="0.78"/>
-            </Border.Effect>
+        <!-- Subtle outer LED halo so the OLED modal detaches crisply from the backdrop -->
+        <Grid Width="622" MaxHeight="522" VerticalAlignment="Top" Margin="0,68,0,0" HorizontalAlignment="Center">
+            <Border CornerRadius="13" BorderThickness="1.5" Background="#05070B" MouseLeftButtonDown="OnCardMouseDown">
+                <Border.BorderBrush>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                        <GradientStop Color="#4438BDF8" Offset="0"/>
+                        <GradientStop Color="#880EA5E9" Offset="0.35"/>
+                        <GradientStop Color="#77818CF8" Offset="0.72"/>
+                        <GradientStop Color="#4422D3EE" Offset="1"/>
+                    </LinearGradientBrush>
+                </Border.BorderBrush>
+                <Border.Effect>
+                    <DropShadowEffect Color="#0EA5E9" BlurRadius="26" ShadowDepth="0" Opacity="0.38"/>
+                </Border.Effect>
+                <Border Background="#05070B" CornerRadius="11.5" ClipToBounds="True">
             <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
@@ -110,17 +114,17 @@
                                     <ColumnDefinition Width="Auto"/>
                                 </Grid.ColumnDefinitions>
 
-                                <!-- Adaptive visual: real instance artwork when HasImage=True, matching vector icon otherwise -->
+                                <!-- Adaptive visual: real instance artwork when HasImage=True, matching vector icon with distinctive command tint otherwise -->
                                 <Border Grid.Column="0" Width="34" Height="34" CornerRadius="7"
-                                        Background="#0B101A" BorderBrush="#1A2333" BorderThickness="1"
+                                        Background="{Binding IconBgHex}" BorderBrush="{Binding IconColorHex}" BorderThickness="1"
                                         ClipToBounds="True" VerticalAlignment="Center">
                                     <Grid>
                                         <Path Data="{Binding IconKey, Converter={StaticResource ResourceKeyConverter}}"
-                                              Fill="{StaticResource AccentBrush}"
+                                              Fill="{Binding IconColorHex}"
                                               Width="15" Height="15" Stretch="Uniform"
                                               HorizontalAlignment="Center" VerticalAlignment="Center"
                                               Visibility="{Binding HasImage, Converter={StaticResource InverseBoolToVisibilityConverter}}"/>
-                                        <Border CornerRadius="6" ClipToBounds="True"
+                                        <Border CornerRadius="6" ClipToBounds="True" Background="#0B101A"
                                                 Visibility="{Binding HasImage, Converter={StaticResource BoolToVisibilityConverter}}">
                                             <Image ctrl:AsyncImage.Url="{Binding ImageUrl}" Stretch="UniformToFill"
                                                    RenderOptions.BitmapScalingMode="HighQuality"/>
@@ -147,6 +151,8 @@
                     <TextBlock Text="{DynamicResource String_CommandPaletteHints}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}"/>
                 </Border>
             </Grid>
-        </Border>
+                </Border>
+            </Border>
+        </Grid>
     </Grid>
 </UserControl>
