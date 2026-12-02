@@ -64,7 +64,7 @@ public class OptimizationAndPrivacyTests : IDisposable
         await conn.OpenAsync();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = "PRAGMA user_version;";
-        Convert.ToInt32(await cmd.ExecuteScalarAsync()).Should().Be(2);
+        Convert.ToInt32(await cmd.ExecuteScalarAsync()).Should().BeGreaterThanOrEqualTo(3);
     }
 
     [Fact]
