@@ -2969,4 +2969,120 @@
         </Setter>
     </Style>
 
+    <!-- ── MODERN FILTER SLIDER (Dark OLED track, Accent fill, crisp circular thumb) ── -->
+    <Style x:Key="ModernSliderTrackRepeatLeft" TargetType="RepeatButton">
+        <Setter Property="OverridesDefaultStyle" Value="True"/>
+        <Setter Property="IsTabStop" Value="False"/>
+        <Setter Property="Focusable" Value="False"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="RepeatButton">
+                    <Grid Background="Transparent" Height="20">
+                        <Border Height="5" VerticalAlignment="Center"
+                                Background="{StaticResource AccentBrush}"
+                                CornerRadius="2.5,0,0,2.5"/>
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style x:Key="ModernSliderTrackRepeatRight" TargetType="RepeatButton">
+        <Setter Property="OverridesDefaultStyle" Value="True"/>
+        <Setter Property="IsTabStop" Value="False"/>
+        <Setter Property="Focusable" Value="False"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="RepeatButton">
+                    <Grid Background="Transparent" Height="20">
+                        <Border Height="5" VerticalAlignment="Center"
+                                Background="{StaticResource SurfaceInputBrush}"
+                                BorderBrush="{StaticResource SubtleBorderBrush}"
+                                BorderThickness="0,1,1,1"
+                                CornerRadius="0,2.5,2.5,0"/>
+                    </Grid>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style x:Key="ModernSliderThumb" TargetType="Thumb">
+        <Setter Property="OverridesDefaultStyle" Value="True"/>
+        <Setter Property="Width" Value="18"/>
+        <Setter Property="Height" Value="18"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Thumb">
+                    <Grid Width="18" Height="18" Background="Transparent">
+                        <Border x:Name="ThumbCircle" Width="14" Height="14" CornerRadius="7"
+                                HorizontalAlignment="Center" VerticalAlignment="Center"
+                                Background="{StaticResource WhiteBrush}"
+                                BorderBrush="{StaticResource AccentBrush}"
+                                BorderThickness="2.5"
+                                SnapsToDevicePixels="True"/>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="ThumbCircle" Property="BorderBrush" Value="{StaticResource AccentHoverBrush}"/>
+                            <Setter TargetName="ThumbCircle" Property="Width" Value="16"/>
+                            <Setter TargetName="ThumbCircle" Property="Height" Value="16"/>
+                            <Setter TargetName="ThumbCircle" Property="CornerRadius" Value="8"/>
+                        </Trigger>
+                        <Trigger Property="IsDragging" Value="True">
+                            <Setter TargetName="ThumbCircle" Property="Background" Value="{StaticResource AccentBrush}"/>
+                            <Setter TargetName="ThumbCircle" Property="BorderBrush" Value="{StaticResource WhiteBrush}"/>
+                            <Setter TargetName="ThumbCircle" Property="Width" Value="16"/>
+                            <Setter TargetName="ThumbCircle" Property="Height" Value="16"/>
+                            <Setter TargetName="ThumbCircle" Property="CornerRadius" Value="8"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style x:Key="ModernFilterSlider" TargetType="Slider">
+        <Setter Property="OverridesDefaultStyle" Value="True"/>
+        <Setter Property="IsMoveToPointEnabled" Value="True"/>
+        <Setter Property="Height" Value="22"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource ModernFocusVisualSm}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="Slider">
+                    <Grid VerticalAlignment="Center" Background="Transparent">
+                        <Border x:Name="TrackBase" Height="5" VerticalAlignment="Center"
+                                Background="{StaticResource SurfaceInputBrush}"
+                                BorderBrush="{StaticResource SubtleBorderBrush}"
+                                BorderThickness="1" CornerRadius="2.5"/>
+                        <Track x:Name="PART_Track" VerticalAlignment="Center">
+                            <Track.DecreaseRepeatButton>
+                                <RepeatButton Style="{StaticResource ModernSliderTrackRepeatLeft}"
+                                              Command="Slider.DecreaseLarge"/>
+                            </Track.DecreaseRepeatButton>
+                            <Track.IncreaseRepeatButton>
+                                <RepeatButton Style="{StaticResource ModernSliderTrackRepeatRight}"
+                                              Command="Slider.IncreaseLarge"/>
+                            </Track.IncreaseRepeatButton>
+                            <Track.Thumb>
+                                <Thumb Style="{StaticResource ModernSliderThumb}"/>
+                            </Track.Thumb>
+                        </Track>
+                    </Grid>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="TrackBase" Property="BorderBrush" Value="{StaticResource StrongBorderBrush}"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False">
+                            <Setter Property="Opacity" Value="0.45"/>
+                        </Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
 </ResourceDictionary>

@@ -1988,6 +1988,11 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         HiddenByContentFilters = hiddenByPrefs;
 
         SyncCollection(Results, visible);
+
+        if (Results.Count > 0 && SearchState == SearchState.Empty)
+        {
+            SearchState = SearchState.ShowingResults;
+        }
     }
 
     /// <summary>
