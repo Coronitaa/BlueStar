@@ -1396,8 +1396,8 @@
                                     <TextBlock Text="{DynamicResource String_QuickActionsTitle}" Style="{StaticResource H3}" Margin="0,0,0,12"/>
                                     <Button Style="{StaticResource SecondaryButton}" Padding="14,9" Margin="0,0,0,8" Command="{Binding OpenFolderCommand}">
                                         <StackPanel Orientation="Horizontal">
-                                            <TextBlock Text="📁 "/>
-                                            <TextBlock Text="{DynamicResource String_OpenGameFolder}"/>
+                                            <Path Data="{StaticResource IconFolder}" Fill="{StaticResource PrimaryTextBrush}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                            <TextBlock Text="{DynamicResource String_OpenGameFolder}" VerticalAlignment="Center"/>
                                         </StackPanel>
                                     </Button>
                                     <Button Style="{StaticResource SecondaryButton}" Padding="14,9" Margin="0,0,0,8" Command="{Binding OpenShortcutModalCommand}">
@@ -3566,7 +3566,7 @@
                                         ToolTip="{DynamicResource String_ConfigureReFixTooltip}"
                                         IsEnabled="{Binding IsEmulatorInstalled}">
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                        <TextBlock Text="⚙ " FontSize="12" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                        <Path Data="{StaticResource IconSettings}" Fill="{StaticResource PrimaryTextBrush}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
                                         <TextBlock Text="{DynamicResource String_Configure}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"/>
                                     </StackPanel>
                                     <Button.Style>
@@ -3694,9 +3694,11 @@
                                                             <TextBlock Text="{Binding TagsSummary}" FontSize="10" FontWeight="Bold" Foreground="{StaticResource AccentBrush}"/>
                                                         </Border>
                                                     </StackPanel>
-                                                    <StackPanel Orientation="Horizontal">
-                                                        <TextBlock Text="{Binding DeployedFiles.Count, StringFormat='📁 {0} managed files'}" Style="{StaticResource Caption}" Margin="0,0,14,0"/>
-                                                        <TextBlock Text="{Binding InstalledAt, StringFormat='🕒 Installed: {0:yyyy-MM-dd HH:mm}'}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" Margin="0,4,0,0"/>
+                                                    <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
+                                                        <Path Data="{StaticResource IconFolder}" Fill="{StaticResource MutedTextBrush}" Width="11" Height="11" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                                                        <TextBlock Text="{Binding DeployedFiles.Count, StringFormat='{}{0} managed files'}" Style="{StaticResource Caption}" Margin="0,0,14,0" VerticalAlignment="Center"/>
+                                                        <Path Data="{StaticResource IconCalendar}" Fill="{StaticResource MutedTextBrush}" Width="11" Height="11" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                                                        <TextBlock Text="{Binding InstalledAt, StringFormat='Installed: {0:yyyy-MM-dd HH:mm}'}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center"/>
                                                     </StackPanel>
                                                 </StackPanel>
 

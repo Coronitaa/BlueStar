@@ -1089,7 +1089,6 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 "Browse" or "Explore" => GetExploreView().View,
                 "Downloads" => GetDownloadsView().View,
                 "Settings" => GetSettingsView(),
-                "About" => GetAboutView(),
                 _ => null
             };
 
@@ -1151,6 +1150,17 @@ public partial class MainViewModel : ObservableObject, IDisposable
             _libraryViewModel.OnManageInstanceRequested = OpenInstanceDetail;
             _libraryViewModel.OnManageInstanceRequestedWithUpdate = (inst, autoCheck) => OpenInstanceDetail(inst, autoCheckUpdates: autoCheck);
             _libraryViewModel.OnNavigateRequested = Navigate;
+            _libraryViewModel.OnDelegateImportStep = step =>
+            {
+                switch (step)
+                {
+                    case "Steam": _ = HomeViewModel.OpenSteamImportModalAsync(); break;
+                    case "Epic": _ = HomeViewModel.OpenEpicImportModalAsync(); break;
+                    case "Microsoft": _ = HomeViewModel.OpenMicrosoftImportModalAsync(); break;
+                    case "Zip": HomeViewModel.OpenZipImportModal(); break;
+                    case "Folder": HomeViewModel.OpenFolderImportModal(); break;
+                }
+            };
             _libraryView = new LibraryView { DataContext = _libraryViewModel };
         }
         return (_libraryView, _libraryViewModel!);
@@ -1180,18 +1190,6 @@ public partial class MainViewModel : ObservableObject, IDisposable
             _settingsView = new SettingsView { DataContext = _settingsViewModel };
         }
         return _settingsView;
-    }
-
-    private AboutView? _aboutView;
-    private AboutViewModel? _aboutViewModel;
-    private AboutView GetAboutView()
-    {
-        if (_aboutView == null)
-        {
-            _aboutViewModel = App.Services.GetRequiredService<AboutViewModel>();
-            _aboutView = new AboutView { DataContext = _aboutViewModel };
-        }
-        return _aboutView;
     }
 
     private InstanceDetailView? _instanceDetailView;
@@ -1259,12 +1257,6 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (page == "Settings")
         {
             CurrentView = GetSettingsView();
-            return;
-        }
-
-        if (page == "About")
-        {
-            CurrentView = GetAboutView();
             return;
         }
 

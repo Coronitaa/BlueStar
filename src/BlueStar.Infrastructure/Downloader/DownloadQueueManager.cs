@@ -41,6 +41,14 @@ public sealed class DownloadLogEntry
         DownloadJobStatus.Canceled  => "⚠",
         _                           => "ℹ"
     };
+
+    public string StatusIconKey => Status switch
+    {
+        DownloadJobStatus.Completed => "IconCheckCircle",
+        DownloadJobStatus.Failed    => "IconAlertCircle",
+        DownloadJobStatus.Canceled  => "IconWarning",
+        _                           => "IconInfo"
+    };
 }
 
 // ── Active job model ──────────────────────────────────────────────────────────

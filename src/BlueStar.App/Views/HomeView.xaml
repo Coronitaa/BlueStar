@@ -367,7 +367,7 @@
                 <Border Margin="0,0,0,18" Height="230"
                         CornerRadius="{StaticResource RadiusLg}"
                         Background="{StaticResource SurfaceCardBrush}"
-                        Cursor="Hand" Focusable="True" FocusVisualStyle="{x:Null}"
+                        Cursor="Hand" Focusable="True" FocusVisualStyle="{StaticResource ModernFocusVisual}"
                         DataContext="{Binding RecentInstances[0], FallbackValue={x:Null}}">
                     <Border.InputBindings>
                         <MouseBinding MouseAction="LeftClick"
@@ -1041,7 +1041,10 @@
                                                                 BorderBrush="{StaticResource SubtleBorderBrush}"
                                                                 BorderThickness="1"
                                                                 Visibility="{Binding Version, Converter={StaticResource NullToVisibilityConverter}}">
-                                                            <TextBlock Text="{Binding Version, StringFormat='📅 {0}'}" FontSize="11" FontWeight="Normal" Foreground="{StaticResource PrimaryTextBrush}"/>
+                                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                <Path Data="{StaticResource IconCalendar}" Fill="{StaticResource PrimaryTextBrush}" Width="10" Height="10" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                                                <TextBlock Text="{Binding Version}" FontSize="11" FontWeight="Normal" Foreground="{StaticResource PrimaryTextBrush}" VerticalAlignment="Center"/>
+                                                            </StackPanel>
                                                         </Border>
 
                                                         <Border CornerRadius="{StaticResource RadiusSm}"
@@ -1050,7 +1053,10 @@
                                                                 BorderBrush="#608B5CF6"
                                                                 BorderThickness="1"
                                                                 Visibility="{Binding DlcCount, Converter={StaticResource NullToVisibilityConverter}}">
-                                                            <TextBlock Text="{Binding DlcCount, StringFormat='🎁 {0} DLCs'}" FontSize="11" FontWeight="Normal" Foreground="#A78BFA"/>
+                                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                <Path Data="{StaticResource IconGift}" Fill="#A78BFA" Width="10" Height="10" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                                                <TextBlock Text="{Binding DlcCount, StringFormat='{}{0} DLCs'}" FontSize="11" FontWeight="Normal" Foreground="#A78BFA" VerticalAlignment="Center"/>
+                                                            </StackPanel>
                                                         </Border>
 
                                                         <!-- NSFW Badge -->
@@ -1059,7 +1065,7 @@
                                                                 Background="#25EF4444" BorderBrush="#60EF4444" BorderThickness="1"
                                                                 Visibility="{Binding IsNsfw, Converter={StaticResource BoolToVisibilityConverter}}"
                                                                 ToolTip="{DynamicResource String_UiNsfwTooltip}">
-                                                            <TextBlock Text="🔞 NSFW" FontSize="11" FontWeight="Normal" Foreground="#EF4444"/>
+                                                            <TextBlock Text="18+" FontSize="11" FontWeight="SemiBold" Foreground="#EF4444"/>
                                                         </Border>
 
                                                         <!-- DRM Badge -->
@@ -1068,7 +1074,10 @@
                                                                 Background="#25F59E0B" BorderBrush="#60F59E0B" BorderThickness="1"
                                                                 Visibility="{Binding HasDrm, Converter={StaticResource BoolToVisibilityConverter}}"
                                                                 ToolTip="{Binding DrmNotice, FallbackValue='Requires 3rd-party DRM or account'}">
-                                                            <TextBlock Text="🔒 DRM" FontSize="11" FontWeight="Normal" Foreground="#F59E0B"/>
+                                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                <Path Data="{StaticResource IconLock}" Fill="#F59E0B" Width="10" Height="10" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                                                <TextBlock Text="DRM" FontSize="11" FontWeight="Normal" Foreground="#F59E0B" VerticalAlignment="Center"/>
+                                                            </StackPanel>
                                                         </Border>
                                                     </WrapPanel>
 
@@ -1077,17 +1086,26 @@
                                                         <Border CornerRadius="{StaticResource RadiusSm}" Padding="6,2" Margin="0,0,5,4"
                                                                 Background="{StaticResource AccentTint20Brush}" BorderBrush="{StaticResource AccentTint50Brush}" BorderThickness="1"
                                                                 Visibility="{Binding HasWindows, Converter={StaticResource BoolToVisibilityConverter}}">
-                                                            <TextBlock Text="⊞ Windows" FontSize="10" FontWeight="Normal" Foreground="{StaticResource AccentBrush}"/>
+                                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                <Path Data="{StaticResource IconWindows}" Fill="{StaticResource AccentBrush}" Width="10" Height="10" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                                                <TextBlock Text="Windows" FontSize="10" FontWeight="Normal" Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center"/>
+                                                            </StackPanel>
                                                         </Border>
                                                         <Border CornerRadius="{StaticResource RadiusSm}" Padding="6,2" Margin="0,0,5,4"
                                                                 Background="#20F59E0B" BorderBrush="#50F59E0B" BorderThickness="1"
                                                                 Visibility="{Binding HasLinux, Converter={StaticResource BoolToVisibilityConverter}}">
-                                                            <TextBlock Text="🐧 Linux" FontSize="10" FontWeight="Normal" Foreground="{StaticResource WarningBrush}"/>
+                                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                <Path Data="{StaticResource IconLinux}" Fill="{StaticResource WarningBrush}" Width="10" Height="10" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                                                <TextBlock Text="Linux" FontSize="10" FontWeight="Normal" Foreground="{StaticResource WarningBrush}" VerticalAlignment="Center"/>
+                                                            </StackPanel>
                                                         </Border>
                                                         <Border CornerRadius="{StaticResource RadiusSm}" Padding="6,2" Margin="0,0,5,4"
                                                                 Background="#20A1A1AA" BorderBrush="#50A1A1AA" BorderThickness="1"
                                                                 Visibility="{Binding HasMac, Converter={StaticResource BoolToVisibilityConverter}}">
-                                                            <TextBlock Text="🍎 macOS" FontSize="10" FontWeight="Normal" Foreground="{StaticResource SecondaryTextBrush}"/>
+                                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                                <Path Data="{StaticResource IconApple}" Fill="{StaticResource SecondaryTextBrush}" Width="10" Height="10" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                                                <TextBlock Text="macOS" FontSize="10" FontWeight="Normal" Foreground="{StaticResource SecondaryTextBrush}" VerticalAlignment="Center"/>
+                                                            </StackPanel>
                                                         </Border>
                                                     </WrapPanel>
 

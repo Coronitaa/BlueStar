@@ -377,8 +377,6 @@
                                        Visibility="{Binding SelectedNavigation, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=Downloads}"/>
                             <TextBlock Text="{DynamicResource String_TitleSettings}" Style="{StaticResource Caption}"
                                        Visibility="{Binding SelectedNavigation, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=Settings}"/>
-                            <TextBlock Text="{DynamicResource String_TitleAbout}" Style="{StaticResource Caption}"
-                                       Visibility="{Binding SelectedNavigation, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=About}"/>
                         </StackPanel>
                     </StackPanel>
 

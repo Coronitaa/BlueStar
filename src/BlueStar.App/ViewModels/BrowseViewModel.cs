@@ -589,15 +589,18 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             if (group != null) groups.Add(group);
         }
 
+        // Prioritize user hardware, community-tested trust signals, platform, and mode before granular genres.
+        groups.Add(Group("requirements", "My PC", "IconCpu", 2, true, SteamStoreFacets.LocalHardware, exclude: false));
+        groups.Add(Group("content", "Content", "IconShield", 6, true, SteamStoreFacets.Content));
+        groups.Add(Group("platform", "Platform", "IconMonitor", 9, true, SteamStoreFacets.Platform, exclude: false));
+        groups.Add(Group("mode", "Game mode", "IconTarget", 12, true, SteamStoreFacets.PlayerSupport, exclude: false));
+
         AddTag("genre");
         AddTag("setting");
         AddTag("gameplay");
         AddTag("pace");
         AddTag("style");
 
-        groups.Add(Group("mode", "Game mode", "IconTarget", 12, true, SteamStoreFacets.PlayerSupport, exclude: false));
-        groups.Add(Group("platform", "Platform", "IconMonitor", 9, true, SteamStoreFacets.Platform, exclude: false));
-        groups.Add(Group("requirements", "My PC", "IconCpu", 2, true, SteamStoreFacets.LocalHardware, exclude: false));
         groups.Add(Group("features", "Steam features", "IconSliders", 10, false, SteamStoreFacets.Features, exclude: false));
 
         groups.Add(Group("language", "Language", "IconLanguage", 8, false, SteamStoreFacets.Languages, exclude: false));
@@ -608,7 +611,6 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         groups.Add(Group("controller", "Controller support", "IconGamepad", 8, false, SteamStoreFacets.Controller, exclude: false));
         groups.Add(Group("accessibility", "Accessibility", "IconAccessibility", 8, false, SteamStoreFacets.Accessibility, exclude: false));
         groups.Add(Group("price", "Price", "IconMoney", 6, false, SteamStoreFacets.Price, exclude: false));
-        groups.Add(Group("content", "Content", "IconShield", 6, false, SteamStoreFacets.Content));
 
         // Adult content goes last, and only exists while settings allow it.
         _adultGroup = tagGroups.FirstOrDefault(g => g.Key == SteamTagGroups.AdultGroupKey);
