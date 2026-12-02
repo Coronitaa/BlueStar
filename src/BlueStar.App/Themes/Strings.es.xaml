@@ -2050,4 +2050,15 @@
     <sys:String x:Key="String_PaletteBigPictureTitle">Modo Big Picture</sys:String>
     <sys:String x:Key="String_DownloadingProgressFormat">Descargando {0}</sys:String>
     <sys:String x:Key="String_UpdateReFixButtonFmt">Actualizar emulador ReFix v{0}</sys:String>
+    <sys:String x:Key="String_ReFixImportSectionLabel">Importar perfil desde otro juego</sys:String>
+    <sys:String x:Key="String_ReFixImportProfileBtn">Importar</sys:String>
+    <sys:String x:Key="String_ReFixHeaderImportBtn">Importar perfil</sys:String>
+    <sys:String x:Key="String_ReFixNoGameProfilesHint">Este juego aún no tiene perfiles ReFix vinculados. Importa uno existente o crea uno nuevo.</sys:String>
+    <sys:String x:Key="String_ReFixProfileImportedFormat">Perfil '{0}' importado para este juego.</sys:String>
+    <sys:String x:Key="String_ReFixProgressTitle">Progreso del perfil activo</sys:String>
+    <sys:String x:Key="String_ReFixUnlockedLabel">Obtenidos</sys:String>
+    <sys:String x:Key="String_ReFixLockedLabel">Por obtener</sys:String>
+    <sys:String x:Key="String_ReFixHiddenAchievementDesc">Logro oculto</sys:String>
+    <sys:String x:Key="String_ReFixNoAchievementsYet">Todavía no hay logros registrados para este perfil y juego.</sys:String>
+    <sys:String x:Key="String_ReFixStatsCountFormat">{0} estadísticas registradas</sys:String>
 </ResourceDictionary>

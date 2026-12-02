@@ -47,6 +47,14 @@ public sealed record ReFixProfileInfo
     public bool ImportedFromSteam { get; init; }
     public string? LastUsedRaw { get; init; }
     public string? OriginGame { get; init; }
+    public string? OriginGameDisplay { get; init; }
+    public IReadOnlyList<string> AssignedGameKeys { get; init; } = [];
+    public string? GameHintLabel => !string.IsNullOrWhiteSpace(OriginGameDisplay)
+        ? OriginGameDisplay
+        : !string.IsNullOrWhiteSpace(OriginGame)
+            ? OriginGame.Replace("_exe", "", StringComparison.OrdinalIgnoreCase).Replace('_', ' ').Trim()
+            : null;
+    public bool HasGameHint => !string.IsNullOrWhiteSpace(GameHintLabel);
     public long PlaytimeSeconds { get; init; }
     public string? SyncLastHash { get; init; }
     public string? SyncLastTime { get; init; }
@@ -54,6 +62,56 @@ public sealed record ReFixProfileInfo
     public string? SyncLastRemoteTag { get; init; }
     public bool HasSyncMetadata => !string.IsNullOrWhiteSpace(SyncLastSyncOrHash);
     private string? SyncLastSyncOrHash => SyncLastTime ?? SyncLastHash;
+}
+
+/// <summary>
+/// Result of splitting all local ReFix profiles into profiles already used for a specific game
+/// versus other profiles available to import into that game.
+/// </summary>
+public sealed record ReFixGameProfilesResult
+{
+    public IReadOnlyList<ReFixProfileInfo> GameProfiles { get; init; } = [];
+    public IReadOnlyList<ReFixProfileInfo> ImportableProfiles { get; init; } = [];
+    public string? ActiveProfileId { get; init; }
+}
+
+/// <summary>
+/// One achievement entry for a ReFix profile and Steam AppId, combining Steam/ReFix schema metadata
+/// (<c>english.json</c>/<c>spanish.json</c>) with unlock state from <c>stats.ini</c>.
+/// </summary>
+public sealed record ReFixAchievementItem
+{
+    public string InternalName { get; init; } = string.Empty;
+    public string Name { get; init; } = string.Empty;
+    public string Description { get; init; } = string.Empty;
+    public bool IsHidden { get; init; }
+    public bool IsUnlocked { get; init; }
+    public DateTimeOffset? UnlockedAt { get; init; }
+    public string? IconPath { get; init; }
+    public string? GrayIconPath { get; init; }
+    public string? DisplayIconPath => IsUnlocked ? (IconPath ?? GrayIconPath) : (GrayIconPath ?? IconPath);
+    public bool HasIcon => !string.IsNullOrWhiteSpace(DisplayIconPath);
+    public string? GlobalPercentUnlocked { get; init; }
+    public string? ProgressText { get; init; }
+}
+
+/// <summary>
+/// Per-game achievement and progress summary for the currently active ReFix profile.
+/// </summary>
+public sealed record ReFixProfileGameProgress
+{
+    public string ProfileId { get; init; } = string.Empty;
+    public uint AppId { get; init; }
+    public int UnlockedCount { get; init; }
+    public int TotalCount { get; init; }
+    public double CompletionPercent => TotalCount > 0 ? Math.Clamp((double)UnlockedCount / TotalCount * 100.0, 0.0, 100.0) : 0.0;
+    public long PlaytimeSeconds { get; init; }
+    public int StatCount { get; init; }
+    public bool HasSchema { get; init; }
+    public bool HasStatsFile { get; init; }
+    public IReadOnlyList<ReFixAchievementItem> UnlockedAchievements { get; init; } = [];
+    public IReadOnlyList<ReFixAchievementItem> LockedAchievements { get; init; } = [];
+    public bool HasAchievements => TotalCount > 0;
 }
 
 /// <summary>

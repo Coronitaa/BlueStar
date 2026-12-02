@@ -176,4 +176,100 @@ public class ReFixProfileAndCommunityTests : IDisposable
         // Palworld must return p2 via palworld_win64_shipping_exe
         (await svc.GetActiveProfileForGameAsync("Palworld", null, installPath: Path.Combine(_dir, "Games", "Palworld"))).Should().Be("297913d9");
     }
+
+    [Fact]
+    public async Task ReFixProfileSaveService_FiltersProfilesPerGame_AndImportsCrossGame()
+    {
+        var refixRoot = Path.Combine(_dir, "ReFixFilter");
+        var backupsRoot = Path.Combine(_dir, "BackupsFilter");
+        var utf16Le = new UnicodeEncoding(bigEndian: false, byteOrderMark: true);
+
+        var pAmong = Path.Combine(refixRoot, "Profiles", "aaaa0001");
+        var pLethal = Path.Combine(refixRoot, "Profiles", "bbbb0002");
+        Directory.CreateDirectory(pAmong);
+        Directory.CreateDirectory(pLethal);
+
+        await File.WriteAllTextAsync(Path.Combine(pAmong, "profile.ini"),
+            "[Profile]\r\nName=Player\r\nSteamId=76561198000000101\r\nOriginGame=among_us_exe\r\n[Games]\r\namong_us_exe=Among Us\r\n",
+            utf16Le);
+        await File.WriteAllTextAsync(Path.Combine(pLethal, "profile.ini"),
+            "[Profile]\r\nName=Scavenger\r\nSteamId=76561198000000102\r\nOriginGame=lethal_company_exe\r\n[Games]\r\nlethal_company_exe=Lethal Company\r\n",
+            utf16Le);
+
+        var svc = new ReFixProfileSaveService(NullLogger<ReFixProfileSaveService>.Instance, refixRoot, backupsRoot);
+
+        // Before import: Lethal Company lists ONLY Scavenger, while Player is in ImportableProfiles
+        var lethalBefore = await svc.GetGameProfilesAsync(1966720, "Lethal Company", "Lethal Company.exe");
+        lethalBefore.GameProfiles.Should().ContainSingle(p => p.Id == "bbbb0002");
+        lethalBefore.ImportableProfiles.Should().ContainSingle(p => p.Id == "aaaa0001" && p.GameHintLabel == "Among Us");
+
+        // Import Player into Lethal Company
+        await svc.ImportProfileForGameAsync(1966720, "Lethal Company", "Lethal Company.exe", "aaaa0001", setActive: true);
+
+        var lethalAfter = await svc.GetGameProfilesAsync(1966720, "Lethal Company", "Lethal Company.exe");
+        lethalAfter.GameProfiles.Select(p => p.Id).Should().BeEquivalentTo(["bbbb0002", "aaaa0001"]);
+        lethalAfter.ImportableProfiles.Should().BeEmpty();
+        lethalAfter.ActiveProfileId.Should().Be("aaaa0001");
+
+        // Player still belongs to Among Us as well
+        var amongResult = await svc.GetGameProfilesAsync(945360, "Among Us", "Among Us.exe");
+        amongResult.GameProfiles.Should().ContainSingle(p => p.Id == "aaaa0001");
+    }
+
+    [Fact]
+    public async Task ReFixProfileSaveService_ReadsProfileAchievementsAndProgress()
+    {
+        var refixRoot = Path.Combine(_dir, "ReFixAch");
+        var backupsRoot = Path.Combine(_dir, "BackupsAch");
+        var utf16Le = new UnicodeEncoding(bigEndian: false, byteOrderMark: true);
+
+        var pDir = Path.Combine(refixRoot, "Profiles", "cccc0003");
+        var statsDir = Path.Combine(pDir, "Stats", "1607680");
+        var achIconsDir = Path.Combine(refixRoot, "Achievements", "1607680", "icons");
+        Directory.CreateDirectory(statsDir);
+        Directory.CreateDirectory(achIconsDir);
+
+        await File.WriteAllTextAsync(Path.Combine(pDir, "profile.ini"),
+            "[Profile]\r\nName=Hunter\r\nSteamId=76561198000000103\r\nPlaytimeSeconds=4200\r\n[Games]\r\ngame_exe=Demo Game\r\n",
+            utf16Le);
+        await File.WriteAllBytesAsync(Path.Combine(achIconsDir, "kobe.jpg"), new byte[] { 1, 2, 3 });
+        await File.WriteAllBytesAsync(Path.Combine(achIconsDir, "locked.jpg"), new byte[] { 4, 5, 6 });
+
+        var schemaJson = """
+            {
+              "response": {
+                "achievements": [
+                  { "internal_name": "kobe_achievement", "localized_name": "KOBE", "localized_desc": "Encesta la bola", "icon": "kobe.jpg", "icon_gray": "locked.jpg", "hidden": false, "player_percent_unlocked": "12.5" },
+                  { "internal_name": "secret_ach", "localized_name": "Secreto", "localized_desc": "Descubierto", "icon": "kobe.jpg", "icon_gray": "locked.jpg", "hidden": true, "player_percent_unlocked": "1.2" }
+                ]
+              }
+            }
+            """;
+        await File.WriteAllTextAsync(Path.Combine(refixRoot, "Achievements", "1607680", "spanish.json"), schemaJson, new UTF8Encoding(false));
+        await File.WriteAllTextAsync(
+            Path.Combine(statsDir, "stats.ini"),
+            "[IntStats]\r\nmatches=14\r\n[Achievements]\r\nkobe_achievement=1794162170\r\n[AchievementProgress]\r\nsecret_ach=3/5\r\n",
+            utf16Le);
+
+        var svc = new ReFixProfileSaveService(NullLogger<ReFixProfileSaveService>.Instance, refixRoot, backupsRoot);
+        var progress = await svc.GetProfileGameProgressAsync(1607680, "cccc0003", preferSpanish: true);
+
+        progress.HasSchema.Should().BeTrue();
+        progress.HasStatsFile.Should().BeTrue();
+        progress.PlaytimeSeconds.Should().Be(4200);
+        progress.StatCount.Should().Be(1);
+        progress.UnlockedCount.Should().Be(1);
+        progress.TotalCount.Should().Be(2);
+        progress.CompletionPercent.Should().Be(50.0);
+
+        progress.UnlockedAchievements.Should().ContainSingle(a =>
+            a.InternalName == "kobe_achievement"
+            && a.Name == "KOBE"
+            && a.UnlockedAt.HasValue
+            && a.DisplayIconPath == Path.Combine(achIconsDir, "kobe.jpg"));
+        progress.LockedAchievements.Should().ContainSingle(a =>
+            a.InternalName == "secret_ach"
+            && a.ProgressText == "3/5"
+            && a.DisplayIconPath == Path.Combine(achIconsDir, "locked.jpg"));
+    }
 }

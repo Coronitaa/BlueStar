@@ -228,7 +228,7 @@
                                       Stretch="Uniform" Width="15" Height="15"/>
                             </Button>
 
-                            <!-- Per-Game ReFix Mixed/LAN Profile Dropdown (only visible when ReFix Mixed or LAN is installed) -->
+                            <!-- Per-Game ReFix Mixed/LAN Profile Dropdown (only visible when ReFix Mixed or LAN is installed & has profiles for this game) -->
                             <ComboBox Style="{StaticResource DarkComboBox}"
                                       Width="176" Height="38" Margin="0,0,10,0"
                                       VerticalAlignment="Center"
@@ -256,6 +256,16 @@
                                     </DataTemplate>
                                 </ComboBox.ItemTemplate>
                             </ComboBox>
+
+                            <Button Style="{StaticResource SecondaryButton}" Height="38" Padding="12,0" Margin="0,0,10,0"
+                                    VerticalAlignment="Center"
+                                    Visibility="{Binding ShowHeaderReFixImportShortcut, Converter={StaticResource BoolToVisibilityConverter}}"
+                                    Command="{Binding NavigateToEmulatorProfilesTabCommand}">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Path Data="{StaticResource IconUsers}" Fill="{StaticResource AccentBrush}" Width="13" Height="13" Stretch="Uniform" Margin="0,0,7,0"/>
+                                    <TextBlock Text="{DynamicResource String_ReFixHeaderImportBtn}" FontSize="12" FontWeight="SemiBold"/>
+                                </StackPanel>
+                            </Button>
 
                             <!-- Play / Install / Stop Button -->
                             <Button Command="{Binding LaunchGameCommand}">
@@ -1342,6 +1352,183 @@
                                         <TextBlock Text="{DynamicResource String_TabMods}" Style="{StaticResource CaptionBold}"
                                                    Foreground="{StaticResource MutedTextBrush}"/>
                                         <TextBlock Text="{Binding ModsSummaryText}" Style="{StaticResource BodyMedium}" TextWrapping="Wrap" Margin="0,5,0,0"/>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Quick prompt when this game has no ReFix profile yet, allowing 1-click import -->
+                            <Border Style="{StaticResource Card}" Margin="0,0,0,18"
+                                    BorderBrush="{StaticResource SubtleBorderBrush}"
+                                    Visibility="{Binding ShowOverviewImportPromptCard, Converter={StaticResource BoolToVisibilityConverter}}">
+                                <StackPanel>
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                        <Path Data="{StaticResource IconUsers}" Fill="{StaticResource AccentBrush}" Width="14" Height="14" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                        <TextBlock Text="{DynamicResource String_ReFixImportSectionLabel}" Style="{StaticResource H3}" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                    <TextBlock Text="{DynamicResource String_ReFixNoGameProfilesHint}" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,0,0,10"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="8"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <ComboBox Grid.Column="0" Style="{StaticResource DarkComboBox}" Height="34"
+                                                  ItemsSource="{Binding ImportableReFixProfiles}"
+                                                  SelectedItem="{Binding SelectedImportableReFixProfile, Mode=TwoWay}">
+                                            <ComboBox.ItemTemplate>
+                                                <DataTemplate>
+                                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                        <Grid Width="18" Height="18" Margin="0,0,6,0" VerticalAlignment="Center">
+                                                            <Border CornerRadius="9" Background="{Binding AvatarColorHex}">
+                                                                <TextBlock Text="{Binding AvatarInitial}" FontSize="10" FontWeight="Bold" Foreground="#FFFFFF"
+                                                                           HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                            </Border>
+                                                            <Border CornerRadius="9" ClipToBounds="True"
+                                                                    Visibility="{Binding HasAvatarImage, Converter={StaticResource BoolToVisibilityConverter}}">
+                                                                <Image controls:AsyncImage.Url="{Binding AvatarImagePath}" Stretch="UniformToFill"
+                                                                       RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                            </Border>
+                                                        </Grid>
+                                                        <TextBlock Text="{Binding Name}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                                        <TextBlock Text="{Binding GameHintLabel, StringFormat=' · {0}'}" FontSize="11"
+                                                                   Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center"
+                                                                   Visibility="{Binding HasGameHint, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ComboBox.ItemTemplate>
+                                        </ComboBox>
+                                        <Button Grid.Column="2" Style="{StaticResource PrimaryButton}" Padding="12,0" Height="34"
+                                                Command="{Binding ImportReFixProfileCommand}"
+                                                Content="{DynamicResource String_ReFixImportProfileBtn}"/>
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Active ReFix Profile Progress & Achievements -->
+                            <Border Style="{StaticResource Card}" Margin="0,0,0,18"
+                                    Visibility="{Binding HasReFixProgressCard, Converter={StaticResource BoolToVisibilityConverter}}">
+                                <StackPanel>
+                                    <Grid Margin="0,0,0,10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Grid Width="24" Height="24" Margin="0,0,8,0" VerticalAlignment="Center">
+                                                <Border CornerRadius="12" Background="{Binding SelectedReFixProfile.AvatarColorHex, FallbackValue=#38BDF8}">
+                                                    <TextBlock Text="{Binding SelectedReFixProfile.AvatarInitial, FallbackValue=?}" FontSize="11" FontWeight="Bold" Foreground="#FFFFFF"
+                                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                </Border>
+                                                <Border CornerRadius="12" ClipToBounds="True"
+                                                        Visibility="{Binding SelectedReFixProfile.HasAvatarImage, Converter={StaticResource BoolToVisibilityConverter}, FallbackValue=Collapsed}">
+                                                    <Image controls:AsyncImage.Url="{Binding SelectedReFixProfile.AvatarImagePath}" Stretch="UniformToFill"
+                                                           RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                </Border>
+                                            </Grid>
+                                            <StackPanel VerticalAlignment="Center">
+                                                <TextBlock Text="{DynamicResource String_ReFixProgressTitle}" Style="{StaticResource H3}"/>
+                                                <TextBlock Text="{Binding SelectedReFixProfile.Name}" Style="{StaticResource Caption}" Foreground="{StaticResource AccentBrush}" TextTrimming="CharacterEllipsis"/>
+                                            </StackPanel>
+                                        </StackPanel>
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">
+                                            <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
+                                                    CornerRadius="{StaticResource RadiusSm}" Padding="7,3" Margin="0,0,6,0"
+                                                    Visibility="{Binding HasReFixPlaytime, Converter={StaticResource BoolToVisibilityConverter}}">
+                                                <TextBlock Text="{Binding ReFixPlaytimeText}" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource SecondaryTextBrush}"/>
+                                            </Border>
+                                            <Border Background="{StaticResource AccentBgBrush}" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1"
+                                                    CornerRadius="{StaticResource RadiusSm}" Padding="8,3"
+                                                    Visibility="{Binding HasReFixAchievements, Converter={StaticResource BoolToVisibilityConverter}}">
+                                                <TextBlock Text="{Binding ReFixAchievementSummaryText}" FontSize="10" FontWeight="Bold" Foreground="{StaticResource AccentBrush}"/>
+                                            </Border>
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <ProgressBar Height="6" Minimum="0" Maximum="100" Value="{Binding ReFixAchievementProgressPercent}"
+                                                 Foreground="{StaticResource AccentBrush}" Background="{StaticResource SurfaceInputBrush}"
+                                                 BorderThickness="0" Margin="0,0,0,10"
+                                                 Visibility="{Binding HasReFixAchievements, Converter={StaticResource BoolToVisibilityConverter}}"/>
+
+                                    <TextBlock Text="{Binding ReFixStatsSummaryText}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}"
+                                               Margin="0,0,0,8" Visibility="{Binding HasReFixStatsSummary, Converter={StaticResource BoolToVisibilityConverter}}"/>
+
+                                    <TextBlock Text="{DynamicResource String_ReFixNoAchievementsYet}" Style="{StaticResource Caption}" TextWrapping="Wrap"
+                                               Visibility="{Binding HasReFixAchievements, Converter={StaticResource InverseBoolToVisibilityConverter}}"/>
+
+                                    <!-- Obtained achievements -->
+                                    <StackPanel Visibility="{Binding HasUnlockedReFixAchievements, Converter={StaticResource BoolToVisibilityConverter}}" Margin="0,2,0,10">
+                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                            <TextBlock Text="{DynamicResource String_ReFixUnlockedLabel}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource SuccessBrush}"/>
+                                            <TextBlock Text="{Binding ReFixUnlockedCountText, StringFormat=' ({0})'}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource SuccessBrush}"/>
+                                        </StackPanel>
+                                        <ScrollViewer MaxHeight="190" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                            <ItemsControl ItemsSource="{Binding ReFixUnlockedAchievements}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SuccessBorderBrush}" BorderThickness="1"
+                                                                CornerRadius="{StaticResource RadiusSm}" Padding="8,6" Margin="0,0,4,6">
+                                                            <Grid>
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="32"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                </Grid.ColumnDefinitions>
+                                                                <Border Grid.Column="0" Width="28" Height="28" CornerRadius="4" Background="#162231" ClipToBounds="True" VerticalAlignment="Top">
+                                                                    <Grid>
+                                                                        <TextBlock Text="🏆" FontSize="13" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                                        <Image controls:AsyncImage.Url="{Binding DisplayIconPath}" Stretch="UniformToFill"
+                                                                               Visibility="{Binding HasIcon, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                                                    </Grid>
+                                                                </Border>
+                                                                <StackPanel Grid.Column="1" Margin="8,0,0,0" VerticalAlignment="Center">
+                                                                    <TextBlock Text="{Binding Name}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource PrimaryTextBrush}" TextTrimming="CharacterEllipsis"/>
+                                                                    <TextBlock Text="{Binding Description}" FontSize="11" Foreground="{StaticResource SecondaryTextBrush}" TextWrapping="Wrap"
+                                                                               Visibility="{Binding Description, Converter={StaticResource NullToVisibilityConverter}}"/>
+                                                                </StackPanel>
+                                                            </Grid>
+                                                        </Border>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </ScrollViewer>
+                                    </StackPanel>
+
+                                    <!-- Remaining / Locked achievements -->
+                                    <StackPanel Visibility="{Binding HasLockedReFixAchievements, Converter={StaticResource BoolToVisibilityConverter}}">
+                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                            <TextBlock Text="{DynamicResource String_ReFixLockedLabel}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource MutedTextBrush}"/>
+                                            <TextBlock Text="{Binding ReFixLockedCountText, StringFormat=' ({0})'}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource MutedTextBrush}"/>
+                                        </StackPanel>
+                                        <ScrollViewer MaxHeight="190" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                            <ItemsControl ItemsSource="{Binding ReFixLockedAchievements}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}"
+                                                                Padding="8,6" Margin="0,0,4,6" Opacity="0.72">
+                                                            <Grid>
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="32"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                </Grid.ColumnDefinitions>
+                                                                <Border Grid.Column="0" Width="28" Height="28" CornerRadius="4" Background="#121822" ClipToBounds="True" VerticalAlignment="Top">
+                                                                    <Grid>
+                                                                        <TextBlock Text="🔒" FontSize="12" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                                        <Image controls:AsyncImage.Url="{Binding DisplayIconPath}" Stretch="UniformToFill"
+                                                                               Visibility="{Binding HasIcon, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                                                    </Grid>
+                                                                </Border>
+                                                                <StackPanel Grid.Column="1" Margin="8,0,0,0" VerticalAlignment="Center">
+                                                                    <TextBlock Text="{Binding Name}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource SecondaryTextBrush}" TextTrimming="CharacterEllipsis"/>
+                                                                    <TextBlock Text="{Binding Description}" FontSize="11" Foreground="{StaticResource MutedTextBrush}" TextWrapping="Wrap"
+                                                                               Visibility="{Binding Description, Converter={StaticResource NullToVisibilityConverter}}"/>
+                                                                    <TextBlock Text="{Binding ProgressText}" FontSize="10" Foreground="{StaticResource AccentBrush}" Margin="0,2,0,0"
+                                                                               Visibility="{Binding ProgressText, Converter={StaticResource NullToVisibilityConverter}}"/>
+                                                                </StackPanel>
+                                                            </Grid>
+                                                        </Border>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </ScrollViewer>
                                     </StackPanel>
                                 </StackPanel>
                             </Border>
@@ -3675,6 +3862,11 @@
                                 </Button>
                             </Grid>
 
+                            <TextBlock Text="{DynamicResource String_ReFixNoGameProfilesHint}"
+                                       Style="{StaticResource Caption}" Foreground="{StaticResource WarningBrush}"
+                                       TextWrapping="Wrap" Margin="0,0,0,10"
+                                       Visibility="{Binding HasNoReFixGameProfiles, Converter={StaticResource BoolToVisibilityConverter}}"/>
+
                             <Grid Margin="0,0,0,12">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="*"/>
@@ -3712,6 +3904,47 @@
                                         Command="{Binding BackupReFixSavesCommand}"
                                         Content="{DynamicResource String_ReFixBackupZipBtn}"/>
                             </Grid>
+
+                            <StackPanel Margin="0,0,0,12"
+                                        Visibility="{Binding ShowImportableReFixProfiles, Converter={StaticResource BoolToVisibilityConverter}}">
+                                <TextBlock Text="{DynamicResource String_ReFixImportSectionLabel}" Style="{StaticResource CaptionBold}"
+                                           Foreground="{StaticResource MutedTextBrush}" Margin="0,0,0,6"/>
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="10"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <ComboBox Grid.Column="0" Style="{StaticResource DarkComboBox}" Height="36"
+                                              ItemsSource="{Binding ImportableReFixProfiles}"
+                                              SelectedItem="{Binding SelectedImportableReFixProfile, Mode=TwoWay}">
+                                        <ComboBox.ItemTemplate>
+                                            <DataTemplate>
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <Grid Width="22" Height="22" Margin="0,0,8,0" VerticalAlignment="Center">
+                                                        <Border CornerRadius="11" Background="{Binding AvatarColorHex}">
+                                                            <TextBlock Text="{Binding AvatarInitial}" FontSize="11" FontWeight="Bold" Foreground="#FFFFFF"
+                                                                       HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                        </Border>
+                                                        <Border CornerRadius="11" ClipToBounds="True"
+                                                                Visibility="{Binding HasAvatarImage, Converter={StaticResource BoolToVisibilityConverter}}">
+                                                            <Image controls:AsyncImage.Url="{Binding AvatarImagePath}" Stretch="UniformToFill"
+                                                                   RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                        </Border>
+                                                    </Grid>
+                                                    <TextBlock Text="{Binding Name}" VerticalAlignment="Center"/>
+                                                    <TextBlock Text="{Binding GameHintLabel, StringFormat=' · {0}'}"
+                                                               Foreground="{StaticResource MutedTextBrush}" FontSize="11" VerticalAlignment="Center"
+                                                               Visibility="{Binding HasGameHint, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                                </StackPanel>
+                                            </DataTemplate>
+                                        </ComboBox.ItemTemplate>
+                                    </ComboBox>
+                                    <Button Grid.Column="2" Style="{StaticResource SecondaryButton}" Padding="14,8"
+                                            Command="{Binding ImportReFixProfileCommand}"
+                                            Content="{DynamicResource String_ReFixImportProfileBtn}"/>
+                                </Grid>
+                            </StackPanel>
 
                             <Grid Margin="0,0,0,10">
                                 <Grid.ColumnDefinitions>

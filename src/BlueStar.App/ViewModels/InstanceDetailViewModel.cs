@@ -3324,9 +3324,10 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                 Instance = Instance with { Status = e.IsRunning ? InstanceStatus.Running : InstanceStatus.Ready };
                 NotifyDownloadProps();
 
-                // If game was running and just stopped, check if emulator feedback should be displayed
+                // If game was running and just stopped, refresh ReFix progress & check feedback
                 if (wasRunning && !e.IsRunning)
                 {
+                    _ = RefreshReFixProfilesAsync();
                     CheckAndPromptEmulatorFeedback();
                 }
             }, null);
@@ -5525,11 +5526,29 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowHeaderReFixProfilePicker))]
+    [NotifyPropertyChangedFor(nameof(ShowHeaderReFixImportShortcut))]
+    [NotifyPropertyChangedFor(nameof(HasNoReFixGameProfiles))]
+    [NotifyPropertyChangedFor(nameof(ShowOverviewImportPromptCard))]
     private ObservableCollection<ReFixProfileInfo> _reFixProfiles = [];
 
-    public bool ShowHeaderReFixProfilePicker => IsRefixLanOrMixedEmulator && ReFixProfiles.Count > 0;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowImportableReFixProfiles))]
+    [NotifyPropertyChangedFor(nameof(ShowHeaderReFixImportShortcut))]
+    [NotifyPropertyChangedFor(nameof(ShowOverviewImportPromptCard))]
+    private ObservableCollection<ReFixProfileInfo> _importableReFixProfiles = [];
 
     [ObservableProperty]
+    private ReFixProfileInfo? _selectedImportableReFixProfile;
+
+    public bool ShowHeaderReFixProfilePicker => IsRefixLanOrMixedEmulator && ReFixProfiles.Count > 0;
+    public bool ShowImportableReFixProfiles => IsRefixLanOrMixedEmulator && ImportableReFixProfiles.Count > 0;
+    public bool ShowHeaderReFixImportShortcut => IsRefixLanOrMixedEmulator && ReFixProfiles.Count == 0 && ImportableReFixProfiles.Count > 0;
+    public bool HasNoReFixGameProfiles => IsRefixLanOrMixedEmulator && ReFixProfiles.Count == 0;
+    public bool ShowOverviewImportPromptCard => IsRefixLanOrMixedEmulator && SelectedReFixProfile == null && ImportableReFixProfiles.Count > 0;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasReFixProgressCard))]
+    [NotifyPropertyChangedFor(nameof(ShowOverviewImportPromptCard))]
     private ReFixProfileInfo? _selectedReFixProfile;
 
     partial void OnSelectedReFixProfileChanged(ReFixProfileInfo? value)
@@ -5537,6 +5556,17 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         if (value == null)
         {
             ReFixSyncStatusText = string.Empty;
+            ActiveReFixProfileProgress = null;
+            ReFixUnlockedAchievements = [];
+            ReFixLockedAchievements = [];
+            OnPropertyChanged(nameof(HasReFixProgressCard));
+            OnPropertyChanged(nameof(HasReFixAchievements));
+            OnPropertyChanged(nameof(HasUnlockedReFixAchievements));
+            OnPropertyChanged(nameof(HasLockedReFixAchievements));
+            OnPropertyChanged(nameof(ReFixAchievementSummaryText));
+            OnPropertyChanged(nameof(ReFixAchievementProgressPercent));
+            OnPropertyChanged(nameof(ReFixUnlockedCountText));
+            OnPropertyChanged(nameof(ReFixLockedCountText));
             return;
         }
 
@@ -5548,7 +5578,59 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         {
             _ = SwitchReFixProfileAsync();
         }
+        else
+        {
+            _ = RefreshActiveReFixProgressAsync();
+        }
     }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasReFixAchievements))]
+    [NotifyPropertyChangedFor(nameof(HasUnlockedReFixAchievements))]
+    [NotifyPropertyChangedFor(nameof(HasLockedReFixAchievements))]
+    [NotifyPropertyChangedFor(nameof(ReFixAchievementSummaryText))]
+    [NotifyPropertyChangedFor(nameof(ReFixAchievementProgressPercent))]
+    [NotifyPropertyChangedFor(nameof(ReFixUnlockedCountText))]
+    [NotifyPropertyChangedFor(nameof(ReFixLockedCountText))]
+    [NotifyPropertyChangedFor(nameof(ReFixPlaytimeText))]
+    [NotifyPropertyChangedFor(nameof(HasReFixPlaytime))]
+    [NotifyPropertyChangedFor(nameof(ReFixStatsSummaryText))]
+    [NotifyPropertyChangedFor(nameof(HasReFixStatsSummary))]
+    private ReFixProfileGameProgress? _activeReFixProfileProgress;
+
+    [ObservableProperty]
+    private ObservableCollection<ReFixAchievementItem> _reFixUnlockedAchievements = [];
+
+    [ObservableProperty]
+    private ObservableCollection<ReFixAchievementItem> _reFixLockedAchievements = [];
+
+    public bool HasReFixProgressCard => IsRefixLanOrMixedEmulator && SelectedReFixProfile != null;
+    public bool HasReFixAchievements => ActiveReFixProfileProgress?.TotalCount > 0;
+    public bool HasUnlockedReFixAchievements => ReFixUnlockedAchievements.Count > 0;
+    public bool HasLockedReFixAchievements => ReFixLockedAchievements.Count > 0;
+    public double ReFixAchievementProgressPercent => ActiveReFixProfileProgress?.CompletionPercent ?? 0.0;
+    public string ReFixAchievementSummaryText => ActiveReFixProfileProgress is { TotalCount: > 0 } p
+        ? $"{p.UnlockedCount} / {p.TotalCount} ({p.CompletionPercent:0}%)"
+        : "0 / 0";
+    public string ReFixUnlockedCountText => $"{ReFixUnlockedAchievements.Count}";
+    public string ReFixLockedCountText => $"{ReFixLockedAchievements.Count}";
+    public bool HasReFixPlaytime => (ActiveReFixProfileProgress?.PlaytimeSeconds ?? SelectedReFixProfile?.PlaytimeSeconds ?? 0) > 0;
+    public string ReFixPlaytimeText
+    {
+        get
+        {
+            long secs = ActiveReFixProfileProgress?.PlaytimeSeconds ?? SelectedReFixProfile?.PlaytimeSeconds ?? 0;
+            if (secs <= 0) return string.Empty;
+            var ts = TimeSpan.FromSeconds(secs);
+            return ts.TotalHours >= 1
+                ? $"{(int)ts.TotalHours}h {ts.Minutes}m"
+                : $"{Math.Max(1, ts.Minutes)}m";
+        }
+    }
+    public bool HasReFixStatsSummary => (ActiveReFixProfileProgress?.StatCount ?? 0) > 0;
+    public string ReFixStatsSummaryText => ActiveReFixProfileProgress is { StatCount: > 0 } p
+        ? string.Format(GetString("String_ReFixStatsCountFormat", "{0} tracked stats"), p.StatCount)
+        : string.Empty;
 
     [ObservableProperty]
     private ObservableCollection<ReFixSaveEntry> _reFixGameSaves = [];
@@ -5565,6 +5647,43 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     [ObservableProperty]
     private string? _reFixProfileStatusMessage;
 
+    private async Task RefreshActiveReFixProgressAsync()
+    {
+        if (_refixProfileSaveService == null || Instance == null || SelectedReFixProfile == null)
+        {
+            ActiveReFixProfileProgress = null;
+            ReFixUnlockedAchievements = [];
+            ReFixLockedAchievements = [];
+            return;
+        }
+
+        try
+        {
+            var lang = _localizationService?.CurrentLanguage ?? _appSettings.Language ?? "en";
+            bool preferSpanish = lang.StartsWith("es", StringComparison.OrdinalIgnoreCase);
+            var prog = await _refixProfileSaveService.GetProfileGameProgressAsync(
+                Instance.AppId, SelectedReFixProfile.Id, preferSpanish, _cts.Token).ConfigureAwait(true);
+
+            if (_isDisposed) return;
+
+            var hiddenFallback = GetString("String_ReFixHiddenAchievementDesc", "Hidden achievement");
+            var unlocked = prog.UnlockedAchievements.ToList();
+            var locked = prog.LockedAchievements
+                .Select(a => a.IsHidden && string.IsNullOrWhiteSpace(a.Description)
+                    ? a with { Description = hiddenFallback }
+                    : a)
+                .ToList();
+
+            ReFixUnlockedAchievements = new ObservableCollection<ReFixAchievementItem>(unlocked);
+            ReFixLockedAchievements = new ObservableCollection<ReFixAchievementItem>(locked);
+            ActiveReFixProfileProgress = prog;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Could not load ReFix profile game progress");
+        }
+    }
+
     private async Task RefreshReFixProfilesAsync()
     {
         if (_refixProfileSaveService == null || Instance == null)
@@ -5576,21 +5695,32 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         _isLoadingReFixProfiles = true;
         try
         {
-            var profiles = await _refixProfileSaveService.GetProfilesAsync(_cts.Token).ConfigureAwait(true);
-            var activeId = await _refixProfileSaveService.GetActiveProfileForGameAsync(
-                Instance.Name, Instance.ExecutablePath, _cts.Token, Instance.InstallPath).ConfigureAwait(true);
+            var split = await _refixProfileSaveService.GetGameProfilesAsync(
+                Instance.AppId, Instance.Name, Instance.ExecutablePath, Instance.InstallPath, _cts.Token).ConfigureAwait(true);
             var saves = await _refixProfileSaveService.GetGameSaveEntriesAsync(Instance.AppId, Instance.Name, Instance.ExecutablePath, _cts.Token).ConfigureAwait(true);
             var backups = await _refixProfileSaveService.ListBackupsAsync(Instance.AppId, _cts.Token).ConfigureAwait(true);
 
             if (_isDisposed) return;
-            ReFixProfiles = new ObservableCollection<ReFixProfileInfo>(profiles);
-            SelectedReFixProfile = profiles.FirstOrDefault(p => string.Equals(p.Id, activeId, StringComparison.OrdinalIgnoreCase))
-                                   ?? profiles.FirstOrDefault();
+            ReFixProfiles = new ObservableCollection<ReFixProfileInfo>(split.GameProfiles);
+            ImportableReFixProfiles = new ObservableCollection<ReFixProfileInfo>(split.ImportableProfiles);
+            SelectedImportableReFixProfile = split.ImportableProfiles.FirstOrDefault();
+
+            SelectedReFixProfile = split.GameProfiles.FirstOrDefault(p => string.Equals(p.Id, split.ActiveProfileId, StringComparison.OrdinalIgnoreCase))
+                                   ?? split.GameProfiles.FirstOrDefault();
             ReFixGameSaves = new ObservableCollection<ReFixSaveEntry>(saves);
             ReFixBackups = new ObservableCollection<ReFixBackupInfo>(backups);
             HasReFixProfileManager = IsRefixLanOrMixedEmulator
-                && (Directory.Exists(_refixProfileSaveService.GetReFixRootPath()) || profiles.Count > 0 || saves.Count > 0 || backups.Count > 0);
+                && (Directory.Exists(_refixProfileSaveService.GetReFixRootPath())
+                    || split.GameProfiles.Count > 0
+                    || split.ImportableProfiles.Count > 0
+                    || saves.Count > 0
+                    || backups.Count > 0);
             OnPropertyChanged(nameof(ShowHeaderReFixProfilePicker));
+            OnPropertyChanged(nameof(ShowHeaderReFixImportShortcut));
+            OnPropertyChanged(nameof(ShowImportableReFixProfiles));
+            OnPropertyChanged(nameof(HasNoReFixGameProfiles));
+            OnPropertyChanged(nameof(HasReFixProgressCard));
+            OnPropertyChanged(nameof(ShowOverviewImportPromptCard));
         }
         catch (Exception ex)
         {
@@ -5600,6 +5730,8 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         {
             _isLoadingReFixProfiles = false;
         }
+
+        await RefreshActiveReFixProgressAsync().ConfigureAwait(true);
     }
 
     [RelayCommand]
@@ -5624,12 +5756,40 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     }
 
     [RelayCommand]
+    private async Task ImportReFixProfileAsync()
+    {
+        if (_refixProfileSaveService == null || Instance == null || SelectedImportableReFixProfile == null) return;
+        try
+        {
+            var target = SelectedImportableReFixProfile;
+            await _refixProfileSaveService.ImportProfileForGameAsync(
+                Instance.AppId, Instance.Name, Instance.ExecutablePath, target.Id, setActive: true, Instance.InstallPath, _cts.Token).ConfigureAwait(true);
+            ReFixProfileStatusMessage = string.Format(
+                GetString("String_ReFixProfileImportedFormat", "Profile '{0}' imported for this game."),
+                target.Name);
+            await RefreshReFixProfilesAsync().ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            ReFixProfileStatusMessage = ex.Message;
+        }
+    }
+
+    [RelayCommand]
+    private void NavigateToEmulatorProfilesTab()
+    {
+        SelectedTab = "Emulator";
+    }
+
+    [RelayCommand]
     private async Task CreateReFixProfileAsync()
     {
-        if (_refixProfileSaveService == null || string.IsNullOrWhiteSpace(NewReFixProfileName)) return;
+        if (_refixProfileSaveService == null || Instance == null || string.IsNullOrWhiteSpace(NewReFixProfileName)) return;
         try
         {
             var created = await _refixProfileSaveService.CreateProfileAsync(NewReFixProfileName.Trim(), _cts.Token).ConfigureAwait(true);
+            await _refixProfileSaveService.ImportProfileForGameAsync(
+                Instance.AppId, Instance.Name, Instance.ExecutablePath, created.Id, setActive: true, Instance.InstallPath, _cts.Token).ConfigureAwait(true);
             NewReFixProfileName = string.Empty;
             await RefreshReFixProfilesAsync().ConfigureAwait(true);
             SelectedReFixProfile = ReFixProfiles.FirstOrDefault(p => p.Id == created.Id) ?? SelectedReFixProfile;

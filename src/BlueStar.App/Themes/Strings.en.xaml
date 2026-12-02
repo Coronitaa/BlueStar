@@ -2051,4 +2051,15 @@
     <sys:String x:Key="String_PaletteBigPictureTitle">Big Picture Mode</sys:String>
     <sys:String x:Key="String_DownloadingProgressFormat">Downloading {0}</sys:String>
     <sys:String x:Key="String_UpdateReFixButtonFmt">Update ReFix emulator v{0}</sys:String>
+    <sys:String x:Key="String_ReFixImportSectionLabel">Import profile from another game</sys:String>
+    <sys:String x:Key="String_ReFixImportProfileBtn">Import</sys:String>
+    <sys:String x:Key="String_ReFixHeaderImportBtn">Import profile</sys:String>
+    <sys:String x:Key="String_ReFixNoGameProfilesHint">No ReFix profiles linked to this game yet. Import one from another game or create a new profile.</sys:String>
+    <sys:String x:Key="String_ReFixProfileImportedFormat">Profile '{0}' imported for this game.</sys:String>
+    <sys:String x:Key="String_ReFixProgressTitle">Active Profile Progress</sys:String>
+    <sys:String x:Key="String_ReFixUnlockedLabel">Obtained</sys:String>
+    <sys:String x:Key="String_ReFixLockedLabel">Remaining</sys:String>
+    <sys:String x:Key="String_ReFixHiddenAchievementDesc">Hidden achievement</sys:String>
+    <sys:String x:Key="String_ReFixNoAchievementsYet">No achievements recorded yet for this profile and game.</sys:String>
+    <sys:String x:Key="String_ReFixStatsCountFormat">{0} tracked stats</sys:String>
 </ResourceDictionary>
