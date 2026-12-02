@@ -551,12 +551,36 @@
                 <Border CornerRadius="{StaticResource RadiusXs}" Padding="6,2" Margin="0,0,4,4"
                         Background="{StaticResource SuccessBgBrush}"
                         BorderBrush="{StaticResource SuccessBorderBrush}" BorderThickness="1"
-                        Visibility="{Binding IsCommunityTested, Converter={StaticResource BoolToVisibilityConverter}}">
+                        Visibility="{Binding IsCommunityWorks, Converter={StaticResource BoolToVisibilityConverter}}">
                     <StackPanel Orientation="Horizontal">
                         <Path Data="{StaticResource IconCheck}" Fill="{StaticResource SuccessBrush}"
                               Stretch="Uniform" Width="9" Height="9" Margin="0,0,4,0" VerticalAlignment="Center"/>
                         <TextBlock Text="{DynamicResource String_CommunityTestedBadge}" FontSize="10" FontWeight="SemiBold"
                                    Foreground="{StaticResource SuccessBrush}"/>
+                    </StackPanel>
+                </Border>
+
+                <Border CornerRadius="{StaticResource RadiusXs}" Padding="6,2" Margin="0,0,4,4"
+                        Background="{StaticResource DangerBgBrush}"
+                        BorderBrush="{StaticResource DangerBorderBrush}" BorderThickness="1"
+                        Visibility="{Binding IsCommunityBroken, Converter={StaticResource BoolToVisibilityConverter}}">
+                    <StackPanel Orientation="Horizontal">
+                        <Path Data="{StaticResource IconShield}" Fill="{StaticResource DangerBrush}"
+                              Stretch="Uniform" Width="9" Height="9" Margin="0,0,4,0" VerticalAlignment="Center"/>
+                        <TextBlock Text="{DynamicResource String_CommunityBrokenBadge}" FontSize="10" FontWeight="SemiBold"
+                                   Foreground="{StaticResource DangerBrush}"/>
+                    </StackPanel>
+                </Border>
+
+                <Border CornerRadius="{StaticResource RadiusXs}" Padding="6,2" Margin="0,0,4,4"
+                        Background="{StaticResource CyanBgBrush}"
+                        BorderBrush="#5506B6D4" BorderThickness="1"
+                        Visibility="{Binding IsCommunityRecommended, Converter={StaticResource BoolToVisibilityConverter}}">
+                    <StackPanel Orientation="Horizontal">
+                        <Path Data="{StaticResource IconStar}" Fill="{StaticResource CyanBrush}"
+                              Stretch="Uniform" Width="9" Height="9" Margin="0,0,4,0" VerticalAlignment="Center"/>
+                        <TextBlock Text="{DynamicResource String_CommunityRecommendedBadge}" FontSize="10" FontWeight="SemiBold"
+                                   Foreground="{StaticResource CyanBrush}"/>
                     </StackPanel>
                 </Border>
 
@@ -863,12 +887,12 @@
                                    TextTrimming="CharacterEllipsis" ToolTip="{Binding Name}"/>
                         <ContentPresenter Content="{Binding}" ContentTemplate="{StaticResource CardMetaTemplate}"
                                           Margin="0,3,0,0"/>
-                        <ItemsControl ItemsSource="{Binding StoreTags}" Margin="0,7,0,0"
-                                      ItemTemplate="{StaticResource CardTagTemplate}">
-                            <ItemsControl.ItemsPanel>
-                                <ItemsPanelTemplate><WrapPanel Orientation="Horizontal"/></ItemsPanelTemplate>
-                            </ItemsControl.ItemsPanel>
-                        </ItemsControl>
+                        <ctrl:OverflowTagBar Width="264" HorizontalAlignment="Left"
+                                             TagStyle="{StaticResource CardTagBubble}"
+                                             ItemsSource="{Binding StoreTags}"
+                                             TagCommand="{Binding DataContext.FilterByTagCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                             MoreTextFormat="{DynamicResource String_MoreTagsFormat}"
+                                             Margin="0,7,0,0"/>
                         <ContentPresenter Content="{Binding}" ContentTemplate="{StaticResource CardBadgesTemplate}"
                                           Margin="0,3,0,0"/>
                     </StackPanel>
@@ -1014,19 +1038,17 @@
 
                     <Border Width="1" Height="16" Background="{StaticResource SubtleBorderBrush}" Margin="6,0,10,0" VerticalAlignment="Center"/>
 
-                    <TextBlock Text="{DynamicResource String_QuickSizeFilterLabel}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                    <RadioButton GroupName="ExploreQuickSize" Style="{StaticResource TabRadioButton}" Content="{DynamicResource String_QuickSizeAny}"
-                                 IsChecked="{Binding SelectedMaxSizeGb, Mode=OneWay, Converter={StaticResource StringMatchConverter}, ConverterParameter=0}"
-                                 Command="{Binding SetMaxSizeGbCommand}" CommandParameter="0"/>
-                    <RadioButton GroupName="ExploreQuickSize" Style="{StaticResource TabRadioButton}" Content="&lt; 10 GB"
-                                 IsChecked="{Binding SelectedMaxSizeGb, Mode=OneWay, Converter={StaticResource StringMatchConverter}, ConverterParameter=10}"
-                                 Command="{Binding SetMaxSizeGbCommand}" CommandParameter="10"/>
-                    <RadioButton GroupName="ExploreQuickSize" Style="{StaticResource TabRadioButton}" Content="&lt; 50 GB"
-                                 IsChecked="{Binding SelectedMaxSizeGb, Mode=OneWay, Converter={StaticResource StringMatchConverter}, ConverterParameter=50}"
-                                 Command="{Binding SetMaxSizeGbCommand}" CommandParameter="50"/>
-                    <RadioButton GroupName="ExploreQuickSize" Style="{StaticResource TabRadioButton}" Content="&lt; 100 GB"
-                                 IsChecked="{Binding SelectedMaxSizeGb, Mode=OneWay, Converter={StaticResource StringMatchConverter}, ConverterParameter=100}"
-                                 Command="{Binding SetMaxSizeGbCommand}" CommandParameter="100"/>
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <TextBlock Text="{DynamicResource String_QuickSizeFilterLabel}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                        <Slider Width="118" Minimum="0" Maximum="8" TickFrequency="1" IsSnapToTickEnabled="True"
+                                VerticalAlignment="Center"
+                                Value="{Binding SizeSliderStep, Mode=TwoWay}"/>
+                        <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}"
+                                BorderThickness="1" CornerRadius="{StaticResource RadiusXs}" Padding="7,2" Margin="6,0,0,0" VerticalAlignment="Center">
+                            <TextBlock Text="{Binding SizeFilterDisplayLabel}" FontSize="11" FontWeight="SemiBold"
+                                       Foreground="{StaticResource AccentBrush}" MinWidth="54" TextAlignment="Center"/>
+                        </Border>
+                    </StackPanel>
 
                     <Button Style="{StaticResource SecondaryButton}" Padding="10,4" Margin="8,2,0,2" VerticalAlignment="Center"
                             Command="{Binding ToggleTagMatchModeCommand}">

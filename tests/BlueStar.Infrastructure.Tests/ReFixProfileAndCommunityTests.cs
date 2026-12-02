@@ -7,6 +7,7 @@ using BlueStar.Core.Models;
 using BlueStar.Infrastructure.Emulators;
 using FluentAssertions;
 using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
 using Xunit;
 
 namespace BlueStar.Infrastructure.Tests;
@@ -271,5 +272,85 @@ public class ReFixProfileAndCommunityTests : IDisposable
             a.InternalName == "secret_ach"
             && a.ProgressText == "3/5"
             && a.DisplayIconPath == Path.Combine(achIconsDir, "locked.jpg"));
+    }
+
+    [Fact]
+    public async Task EmulatorRatingService_ReturnsWorksBrokenOrUnknown_AcrossRecentVersions()
+    {
+        var dataDir = Path.Combine(_dir, "VerdictData");
+        var svc = new EmulatorRatingService(NullLogger<EmulatorRatingService>.Instance, dataDirectory: dataDir);
+        string[] recent = ["2.6.2", "2.6.1", "2.6.0", "2.5.9", "2.5.8"];
+
+        svc.GetCommunityVerdict(101, recent).Should().Be(CommunityEmulatorVerdict.Unknown);
+
+        await svc.SubmitVoteAsync(101, "refix_goldberg", isPositive: true, emulatorVersion: "2.6.2");
+        await svc.SubmitVoteAsync(101, "refix_goldberg", isPositive: true, emulatorVersion: "2.6.1");
+        svc.GetCommunityVerdict(101, recent).Should().Be(CommunityEmulatorVerdict.Works);
+
+        // App 102 with majority negative votes across recent versions -> DoesNotWork
+        await svc.SubmitVoteAsync(102, "refix_goldberg", isPositive: false, emulatorVersion: "2.6.2");
+        await svc.SubmitVoteAsync(102, "refix_goldberg", isPositive: false, emulatorVersion: "2.6.1");
+        await svc.SubmitVoteAsync(102, "refix_goldberg", isPositive: true, emulatorVersion: "2.6.0");
+        svc.GetCommunityVerdict(102, recent).Should().Be(CommunityEmulatorVerdict.DoesNotWork);
+        svc.IsCommunityTested(102, recent).Should().BeFalse();
+    }
+
+    [Fact]
+    public void CommunityStatsService_PersistsPermanentRecommended_WhenThresholdReached()
+    {
+        var recFile = Path.Combine(_dir, "community_recommended.json");
+        var http = new HttpClient();
+        var cache = new Mock<BlueStar.Core.Interfaces.ICacheService>();
+        var settings = new BlueStar.Infrastructure.Storage.AppSettingsService(NullLogger<BlueStar.Infrastructure.Storage.AppSettingsService>.Instance, Path.Combine(_dir, "settings.json"));
+
+        var svc1 = new BlueStar.Infrastructure.Services.CommunityStatsService(
+            http, cache.Object, settings, NullLogger<BlueStar.Infrastructure.Services.CommunityStatsService>.Instance, recommendedStorePath: recFile);
+
+        svc1.RecordCommunityDownloadCount(555, BlueStar.Infrastructure.Services.CommunityStatsService.RecommendedDownloadThreshold - 1);
+        svc1.IsCommunityRecommended(555).Should().BeFalse();
+
+        svc1.RecordCommunityDownloadCount(555, BlueStar.Infrastructure.Services.CommunityStatsService.RecommendedDownloadThreshold);
+        svc1.IsCommunityRecommended(555).Should().BeTrue();
+
+        // Reload in a brand-new service instance -> badge remains permanent!
+        var svc2 = new BlueStar.Infrastructure.Services.CommunityStatsService(
+            http, cache.Object, settings, NullLogger<BlueStar.Infrastructure.Services.CommunityStatsService>.Instance, recommendedStorePath: recFile);
+        svc2.IsCommunityRecommended(555).Should().BeTrue();
+    }
+
+    [Fact]
+    public void HiddenGemScore_PrioritizesHighReplayabilityAndGoodReviews()
+    {
+        var replayableGem = new SearchResult
+        {
+            AppId = 1,
+            Name = "Balatro-like",
+            ReviewPercent = 94,
+            ReviewCount = 1200,
+            TagIds = [1716, 4711, 492] // Roguelike, Replay Value, Indie
+        };
+        var oneShotLinear = new SearchResult
+        {
+            AppId = 2,
+            Name = "Short Linear",
+            ReviewPercent = 94,
+            ReviewCount = 1200,
+            TagIds = []
+        };
+        var mainstreamHit = new SearchResult
+        {
+            AppId = 3,
+            Name = "Megahit",
+            ReviewPercent = 94,
+            ReviewCount = 150_000,
+            TagIds = [1716]
+        };
+
+        var scoreGem = BlueStar.Infrastructure.Search.SearchPipeline.ComputeHiddenGemScore(replayableGem);
+        var scoreLinear = BlueStar.Infrastructure.Search.SearchPipeline.ComputeHiddenGemScore(oneShotLinear);
+        var scoreMainstream = BlueStar.Infrastructure.Search.SearchPipeline.ComputeHiddenGemScore(mainstreamHit);
+
+        scoreGem.Should().BeGreaterThan(scoreLinear);
+        scoreGem.Should().BeGreaterThan(scoreMainstream);
     }
 }

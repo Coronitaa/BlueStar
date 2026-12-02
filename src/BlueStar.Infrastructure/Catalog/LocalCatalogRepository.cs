@@ -27,6 +27,8 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
     private readonly SemaphoreSlim _lock = new(1, 1);
     private bool _initialized;
     private bool _disposed;
+    private CatalogCompleteness? _completenessCache;
+    private DateTimeOffset _completenessCachedAt;
 
     public LocalCatalogRepository(ILogger<LocalCatalogRepository> logger, string? dbPath = null)
     {
@@ -71,7 +73,7 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
             await connection.OpenAsync(ct).ConfigureAwait(false);
 
             using var pragmaCmd = connection.CreateCommand();
-            pragmaCmd.CommandText = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;";
+            pragmaCmd.CommandText = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32000;";
             await pragmaCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
 
             using (var cmd = connection.CreateCommand())
@@ -234,6 +236,12 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
                     CREATE INDEX IF NOT EXISTS idx_apps_last_modified ON apps(last_modified);
                     CREATE INDEX IF NOT EXISTS idx_apps_release_utc ON apps(release_date_utc);
                     CREATE INDEX IF NOT EXISTS idx_apps_price_cents ON apps(price_cents);
+                    CREATE INDEX IF NOT EXISTS idx_apps_type ON apps(app_type);
+                    CREATE INDEX IF NOT EXISTS idx_apps_windows ON apps(has_windows);
+                    CREATE INDEX IF NOT EXISTS idx_apps_nsfw ON apps(is_nsfw);
+                    CREATE INDEX IF NOT EXISTS idx_apps_drm ON apps(has_drm);
+                    CREATE INDEX IF NOT EXISTS idx_apps_review_count ON apps(review_count);
+                    CREATE INDEX IF NOT EXISTS idx_apps_discount ON apps(discount_percent);
 
                     CREATE VIRTUAL TABLE IF NOT EXISTS apps_fts USING fts5(
                         name,
@@ -485,6 +493,7 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
         }
 
             await transaction.CommitAsync(ct).ConfigureAwait(false);
+            _completenessCache = null;
         }
         finally
         {
@@ -763,15 +772,15 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
             whereClauses.Add($"a.app_id IN ({idList})");
         }
 
-        // Release window: the indexed column narrows the rows first, the exact check (shared with the Steam results) decides
+        // Release window: pure indexed SQL path whenever release_date_utc is populated, UDF fallback only for null UTC
         if (query.Released.HasValue)
         {
             var nowUtc = DateTime.UtcNow;
             connection.CreateFunction("bs_released",
                 (string? text, long? utc) => Search.SearchPipeline.IsReleased(text, utc, nowUtc));
             whereClauses.Add(query.Released.Value
-                ? "(a.release_date_utc <= @nowUtc AND bs_released(a.release_date_text, a.release_date_utc))"
-                : "NOT bs_released(a.release_date_text, a.release_date_utc)");
+                ? "((a.release_date_utc IS NOT NULL AND a.release_date_utc <= @nowUtc) OR (a.release_date_utc IS NULL AND bs_released(a.release_date_text, a.release_date_utc)))"
+                : "((a.release_date_utc IS NOT NULL AND a.release_date_utc > @nowUtc) OR (a.release_date_utc IS NULL AND NOT bs_released(a.release_date_text, a.release_date_utc)))");
             parameters.Add(new SqliteParameter("@nowUtc", new DateTimeOffset(nowUtc).ToUnixTimeSeconds()));
         }
 
@@ -840,6 +849,10 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
             : null;
         if (downloadsRank != null) parameters.Add(new SqliteParameter("@downloadsRank", downloadsRank));
 
+        var replayTagList = query.ReplayabilityTagIds is { Count: > 0 } customReplay
+            ? string.Join(',', customReplay.Where(id => id > 0))
+            : "1716,3959,42804,1091588,1759,5125,3810,1662,4711,1669,9,1685,3843";
+
         var sortSql = (query.SortBy ?? string.Empty).ToLowerInvariant() switch
         {
             // RestrictToAppIds holds the community-downloads ranking, most downloaded first
@@ -848,8 +861,8 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
             "released" => $"ORDER BY a.release_date_utc {dir} NULLS LAST, a.app_id {dir}",
             "modified" or "last_modified" => $"ORDER BY a.last_modified {dir}, a.app_id {dir}",
             "reviews" or "rating" => $"ORDER BY (CASE WHEN a.review_percent >= 100 THEN 99 ELSE a.review_percent END) {dir} NULLS LAST, a.review_count DESC NULLS LAST, a.app_id {dir}",
-            "hiddengems" => $"ORDER BY (CASE WHEN COALESCE(a.review_percent, 0) >= 85 AND COALESCE(a.review_count, 0) BETWEEN 30 AND 8000 THEN 0 WHEN COALESCE(a.review_percent, 0) >= 80 AND COALESCE(a.review_count, 0) BETWEEN 10 AND 15000 THEN 1 ELSE 2 END) ASC, (CASE WHEN a.review_percent >= 100 THEN 99 ELSE COALESCE(a.review_percent, 0) END) DESC, COALESCE(a.review_count, 0) ASC, a.app_id ASC",
-            "deckcompatdate" or "deck" => $"ORDER BY (CASE WHEN a.deck_compatibility = 'Verified' THEN 3 WHEN a.deck_compatibility = 'Playable' THEN 2 WHEN a.deck_compatibility = 'Unsupported' THEN 1 ELSE 0 END) {dir}, a.release_date_utc DESC NULLS LAST, a.app_id {dir}",
+            "hiddengems" => $"ORDER BY (CASE WHEN COALESCE(a.review_percent, 0) >= 85 AND COALESCE(a.review_count, 0) BETWEEN 30 AND 8000 AND EXISTS (SELECT 1 FROM app_tags rt WHERE rt.app_id = a.app_id AND rt.tag_id IN ({replayTagList})) THEN 0 WHEN COALESCE(a.review_percent, 0) >= 85 AND COALESCE(a.review_count, 0) BETWEEN 30 AND 8000 THEN 1 WHEN COALESCE(a.review_percent, 0) >= 80 AND COALESCE(a.review_count, 0) BETWEEN 15 AND 15000 AND EXISTS (SELECT 1 FROM app_tags rt WHERE rt.app_id = a.app_id AND rt.tag_id IN ({replayTagList})) THEN 2 WHEN COALESCE(a.review_percent, 0) >= 80 AND COALESCE(a.review_count, 0) BETWEEN 10 AND 15000 THEN 3 ELSE 4 END) ASC, (CASE WHEN a.review_percent >= 100 THEN 99 ELSE COALESCE(a.review_percent, 0) END) DESC, COALESCE(a.review_count, 0) ASC, a.app_id ASC",
+            "deckcompatdate" or "deck" => $"ORDER BY a.release_date_utc {dir} NULLS LAST, a.app_id {dir}",
             "reviewcount" or "reviews_count" => $"ORDER BY a.review_count {dir} NULLS LAST, a.app_id {dir}",
             "price" => $"ORDER BY (CASE WHEN a.price_cents IS NOT NULL THEN a.price_cents WHEN a.price_text IS NULL OR a.price_text = '' THEN 999999 WHEN LOWER(a.price_text) LIKE '%free%' OR LOWER(a.price_text) LIKE '%gratis%' THEN 0 ELSE CAST(REPLACE(REPLACE(REPLACE(a.price_text, '$', ''), '€', ''), ',', '.') AS REAL) * 100 END) {dir}, a.release_date_utc DESC NULLS LAST, a.app_id {dir}",
             "discount" => $"ORDER BY a.discount_percent {dir}, a.app_id {dir}",
@@ -1050,6 +1063,12 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
     /// <inheritdoc />
     public async Task<CatalogCompleteness> GetCompletenessAsync(CancellationToken ct = default)
     {
+        var cached = _completenessCache;
+        if (cached != null && (DateTimeOffset.UtcNow - _completenessCachedAt) < TimeSpan.FromMinutes(10))
+        {
+            return cached;
+        }
+
         await InitializeAsync(ct).ConfigureAwait(false);
 
         using var connection = new SqliteConnection(_connectionString);
@@ -1119,7 +1138,7 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
 
             bool identityComplete = isIdentityExplicit || (expectedApps > 0 && total >= (int)(expectedApps * 0.95)) || (expectedApps == 0 && total >= 50_000);
 
-            return new CatalogCompleteness
+            var completeness = new CatalogCompleteness
             {
                 IdentityComplete = identityComplete,
                 SnapshotVersion = snapshotVer,
@@ -1132,6 +1151,9 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
                 TagsCoverage = (double)withTags / total,
                 GenresComplete = false
             };
+            _completenessCache = completeness;
+            _completenessCachedAt = DateTimeOffset.UtcNow;
+            return completeness;
         }
 
         return CatalogCompleteness.Empty;
@@ -1155,6 +1177,7 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
         cmd.Parameters.AddWithValue("@key", key);
         cmd.Parameters.AddWithValue("@value", value);
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        _completenessCache = null;
     }
 
     /// <inheritdoc />

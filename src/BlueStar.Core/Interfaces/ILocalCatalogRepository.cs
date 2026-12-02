@@ -15,6 +15,7 @@ public sealed class LocalCatalogQuery
     public string? Term { get; init; }
     public IReadOnlyCollection<int>? IncludedTagIds { get; init; }
     public IReadOnlyCollection<int>? ExcludedTagIds { get; init; }
+    public IReadOnlyCollection<int>? ReplayabilityTagIds { get; init; }
     public string? AppTypes { get; init; } = SteamStoreFacets.AppTypeAll;
     public bool? HasWindows { get; init; }
     public bool? HasMac { get; init; }

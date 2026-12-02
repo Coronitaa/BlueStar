@@ -61,6 +61,20 @@ public interface IEmulatorRatingService
         => Task.FromResult(IsCommunityTested(appId, recentVersions));
 
     /// <summary>
+    /// Evaluates the tri-state BlueStar community emulator verdict (Works / DoesNotWork / Unknown).
+    /// </summary>
+    CommunityEmulatorVerdict GetCommunityVerdict(uint appId, IReadOnlyCollection<string> recentVersions)
+        => IsCommunityTested(appId, recentVersions) ? CommunityEmulatorVerdict.Works : CommunityEmulatorVerdict.Unknown;
+
+    /// <summary>
+    /// Syncs remote ratings (best effort) and returns the tri-state BlueStar community emulator verdict.
+    /// </summary>
+    async Task<CommunityEmulatorVerdict> GetCommunityVerdictAsync(uint appId, IReadOnlyCollection<string> recentVersions, CancellationToken ct = default)
+        => await IsCommunityTestedAsync(appId, recentVersions, ct).ConfigureAwait(false)
+            ? CommunityEmulatorVerdict.Works
+            : CommunityEmulatorVerdict.Unknown;
+
+    /// <summary>
     /// Checks whether the user has already submitted a feedback vote for this instance, option, and specific version.
     /// </summary>
     bool HasUserVoted(GameInstance instance, string optionId, string? emulatorVersion = null);

@@ -114,14 +114,36 @@ public static class SteamStoreFacets
 
     public static readonly IReadOnlyList<(string Value, string FallbackName)> SortOptions =
     [
-        ("Reviews", "User reviews (best first)"),
-        (SortHiddenGems, "Hidden gems (high score)"),
-        (SortDownloads, "Downloads (most first)"),
+        ("Reviews", "Best rated"),
+        (SortDownloads, "Most downloaded (BlueStar)"),
+        (SortHiddenGems, "Hidden gems (replayable & acclaimed)"),
         ("Released", "Release date (newest first)"),
         ("Price", "Price"),
-        ("Name", "Name (A-Z)"),
-        ("DeckCompatDate", "Steam Deck review date (newest first)")
+        ("Name", "Name (A-Z)")
     ];
+
+    public static readonly IReadOnlySet<string> ReplayabilityTagNames = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase)
+    {
+        "Replay Value",
+        "Roguelike",
+        "Roguelite",
+        "Action Roguelike",
+        "Roguelike Deckbuilder",
+        "Traditional Roguelike",
+        "Procedural Generation",
+        "Sandbox",
+        "Survival",
+        "Perma Death",
+        "Deckbuilding",
+        "Co-op",
+        "Online Co-Op",
+        "Local Co-Op",
+        "Moddable",
+        "Strategy",
+        "Grand Strategy",
+        "Colony Sim",
+        "City Builder"
+    };
 
     /// <summary>
     /// BlueStar community downloads (instances added). Not a Steam token: it is ranked locally from the
@@ -327,7 +349,9 @@ public static class SteamStoreFacets
     /// </summary>
     public static readonly IReadOnlyList<SteamFacetOption> Content =
     [
-        new(SteamFacetKind.LocalPostFilter, "community_tested", "Community tested"),
+        new(SteamFacetKind.LocalPostFilter, "community_tested", "Works (community)"),
+        new(SteamFacetKind.LocalPostFilter, "community_broken", "Reported broken (community)"),
+        new(SteamFacetKind.LocalPostFilter, "community_recommended", "Recommended (BlueStar)"),
         new(SteamFacetKind.LocalPostFilter, "no_drm", "No third-party DRM"),
         new(SteamFacetKind.LocalPostFilter, "no_launcher", "No external launcher"),
         new(SteamFacetKind.LocalPostFilter, "no_anticheat", "No third-party anti-cheat"),

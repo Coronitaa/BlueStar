@@ -1410,11 +1410,15 @@
     <sys:String x:Key="String_ShowingResultsFor">Showing results for</sys:String>
     <sys:String x:Key="String_Sort__ASC">Relevance</sys:String>
     <sys:String x:Key="String_Sort_Released">Release date</sys:String>
-    <sys:String x:Key="String_Sort_Reviews">User reviews</sys:String>
+    <sys:String x:Key="String_Sort_Reviews">Best rated</sys:String>
+    <sys:String x:Key="String_Sort_HiddenGems">Hidden gems (replayable &amp; acclaimed)</sys:String>
     <sys:String x:Key="String_Sort_Name">Name</sys:String>
     <sys:String x:Key="String_Sort_Price">Price</sys:String>
-    <sys:String x:Key="String_Sort_DeckCompatDate">Steam Deck review date</sys:String>
-    <sys:String x:Key="String_Sort_Downloads">Downloads</sys:String>
+    <sys:String x:Key="String_Sort_DeckCompatDate">Release date</sys:String>
+    <sys:String x:Key="String_Sort_Downloads">Most downloaded (BlueStar)</sys:String>
+    <sys:String x:Key="String_Facet_LocalPostFilter_community_broken">Reported broken (community)</sys:String>
+    <sys:String x:Key="String_Facet_LocalPostFilter_community_recommended">Recommended (BlueStar)</sys:String>
+    <sys:String x:Key="String_Facet_LocalPostFilter_community_tested">Works (community)</sys:String>
     <sys:String x:Key="String_ExploreLoadingFilters">Loading filters and catalog…</sys:String>
     <sys:String x:Key="String_ExploreLoadingDiscover">Discovering games…</sys:String>
 
@@ -1898,9 +1902,9 @@
     <sys:String x:Key="String_DebugOpenFolderErrorFormat">Could not open folder: {0}</sys:String>
     <sys:String x:Key="String_CommunityTelemetryLabel">Share anonymous community game stats (opt-in)</sys:String>
     <sys:String x:Key="String_CommunityTelemetryDesc">Disabled by default. When enabled, sends only AppID, game title, and session duration (3+ min) to power the community most-downloaded rankings. No account or personal data is sent.</sys:String>
-    <sys:String x:Key="String_HwBadgeRecommended">Runs Great</sys:String>
-    <sys:String x:Key="String_HwBadgeMinimum">Runs</sys:String>
-    <sys:String x:Key="String_HwBadgeBelowMin">Below Min</sys:String>
+    <sys:String x:Key="String_HwBadgeRecommended">Rec PC</sys:String>
+    <sys:String x:Key="String_HwBadgeMinimum">Min PC</sys:String>
+    <sys:String x:Key="String_HwBadgeBelowMin">Low PC</sys:String>
     <sys:String x:Key="String_HwCardTitle">Your PC vs Requirements</sys:String>
     <sys:String x:Key="String_HwYourPcLabel">Detected hardware</sys:String>
     <sys:String x:Key="String_HwComponentColumn">Component</sys:String>
@@ -1927,8 +1931,10 @@
     <sys:String x:Key="String_MoveInstanceSelectDestTitle">Select destination folder for the game installation</sys:String>
     <sys:String x:Key="String_MoveInstanceInProgress">Moving installation files...</sys:String>
     <sys:String x:Key="String_MoveInstanceSuccess">Installation moved successfully.</sys:String>
-    <sys:String x:Key="String_CommunityTestedBadge">Community Tested</sys:String>
-    <sys:String x:Key="String_QuickSizeFilterLabel">Size:</sys:String>
+    <sys:String x:Key="String_CommunityTestedBadge">Works</sys:String>
+    <sys:String x:Key="String_CommunityBrokenBadge">Doesn't work</sys:String>
+    <sys:String x:Key="String_CommunityRecommendedBadge">Recommended</sys:String>
+    <sys:String x:Key="String_QuickSizeFilterLabel">Max size:</sys:String>
     <sys:String x:Key="String_QuickSizeAny">Any</sys:String>
     <sys:String x:Key="String_TagMatchModeAnd">Match: All tags</sys:String>
     <sys:String x:Key="String_TagMatchModeOr">Match: Any tag</sys:String>

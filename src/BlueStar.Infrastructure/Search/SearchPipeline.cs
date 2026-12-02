@@ -434,6 +434,7 @@ public sealed class SearchPipeline : ISearchPipeline
                     DiscountedOnly = request.DiscountedOnly,
                     IncludedTagIds = request.IncludedTagIds?.ToList(),
                     ExcludedTagIds = request.ExcludedTagIds?.ToList(),
+                    ReplayabilityTagIds = request.ReplayabilityTagIds?.ToList(),
                     RestrictToAppIds = request.RestrictToAppIds?.ToList(),
                     Released = ReleaseWindowFor(request.Pool, sortBase),
                     Offset = request.Start,
@@ -494,14 +495,7 @@ public sealed class SearchPipeline : ISearchPipeline
             if (SteamStoreFacets.IsHiddenGemsSort(sortBase) && items.Count > 1)
             {
                 items = items
-                    .OrderByDescending(i =>
-                    {
-                        double pct = i.ReviewPercent ?? 0;
-                        double cnt = Math.Max(1, i.ReviewCount ?? 1);
-                        double nicheBoost = (i.TagIds?.Contains(492) == true ? 1.15 : 1.0)
-                                          * (cnt < 5000 ? 1.2 : cnt < 25000 ? 1.0 : 0.72);
-                        return pct * nicheBoost;
-                    })
+                    .OrderByDescending(ComputeHiddenGemScore)
                     .ToList();
             }
 
@@ -525,6 +519,7 @@ public sealed class SearchPipeline : ISearchPipeline
                     DiscountedOnly = request.DiscountedOnly,
                     IncludedTagIds = request.IncludedTagIds?.ToList(),
                     ExcludedTagIds = request.ExcludedTagIds?.ToList(),
+                    ReplayabilityTagIds = request.ReplayabilityTagIds?.ToList(),
                     RestrictToAppIds = request.RestrictToAppIds?.ToList(),
                     Released = ReleaseWindowFor(request.Pool, sortBase),
                     Offset = request.Start,
@@ -690,6 +685,7 @@ public sealed class SearchPipeline : ISearchPipeline
                     DiscountedOnly = request.DiscountedOnly,
                     IncludedTagIds = request.IncludedTagIds?.ToList(),
                     ExcludedTagIds = request.ExcludedTagIds?.ToList(),
+                    ReplayabilityTagIds = request.ReplayabilityTagIds?.ToList(),
                     RestrictToAppIds = request.RestrictToAppIds?.ToList(),
                     Released = ReleaseWindowFor(request.Pool, sortBase),
                     Offset = request.Start,
@@ -1079,10 +1075,7 @@ public sealed class SearchPipeline : ISearchPipeline
                 ? items.OrderByDescending(i => Math.Min(i.ReviewPercent ?? 0, 99)).ThenByDescending(i => i.ReviewCount ?? 0).ThenByDescending(i => i.MatchedTagCount).ThenByDescending(i => i.AppId).ToList()
                 : items.OrderBy(i => Math.Min(i.ReviewPercent ?? 100, 99)).ThenBy(i => i.ReviewCount ?? 0).ThenBy(i => i.MatchedTagCount).ThenBy(i => i.AppId).ToList(),
             "hiddengems" => items
-                .OrderBy(i => (i.ReviewPercent ?? 0) >= 85 && (i.ReviewCount ?? 0) is >= 30 and <= 8000 ? 0
-                             : (i.ReviewPercent ?? 0) >= 80 && (i.ReviewCount ?? 0) is >= 10 and <= 15000 ? 1 : 2)
-                .ThenByDescending(i => Math.Min(i.ReviewPercent ?? 0, 99))
-                .ThenBy(i => i.ReviewCount ?? int.MaxValue)
+                .OrderByDescending(ComputeHiddenGemScore)
                 .ThenByDescending(i => i.AppId)
                 .ToList(),
             "appid" => descending
@@ -1120,6 +1113,57 @@ public sealed class SearchPipeline : ISearchPipeline
                 : items.OrderBy(i => i.DeckCompatibility ?? string.Empty).ThenBy(i => i.AppId).ToList(),
             _ => items
         };
+    }
+
+    private static readonly int[] DefaultReplayabilityTagIds =
+    [
+        1716,    // Roguelike
+        3959,    // Roguelite
+        42804,   // Action Roguelike
+        1091588, // Roguelike Deckbuilder
+        1759,    // Perma Death
+        5125,    // Procedural Generation
+        3810,    // Sandbox
+        1662,    // Survival
+        4711,    // Replay Value
+        1669,    // Moddable
+        9,       // Strategy
+        1685,    // Co-op
+        3843     // Online Co-Op
+    ];
+
+    internal static double ComputeHiddenGemScore(SearchResult item)
+    {
+        double pct = Math.Min(item.ReviewPercent ?? 0, 99);
+        int cnt = item.ReviewCount ?? 0;
+
+        // Hidden gems require genuinely strong reviews (>=80%), real signal (not 1-2 fake votes),
+        // without being an ultra-mainstream blockbusters (>25k reviews), and boost high-replayability games.
+        double band = (pct >= 85 && cnt is >= 30 and <= 8000) ? 3.0
+                    : (pct >= 80 && cnt is >= 10 and <= 15000) ? 2.0
+                    : pct >= 75 ? 1.0 : 0.25;
+
+        int replayHits = 0;
+        if (item.TagIds is { Count: > 0 })
+        {
+            for (int i = 0; i < DefaultReplayabilityTagIds.Length; i++)
+            {
+                if (item.TagIds.Contains(DefaultReplayabilityTagIds[i]))
+                    replayHits++;
+            }
+        }
+        if (item.StoreTags is { Count: > 0 })
+        {
+            for (int i = 0; i < item.StoreTags.Count; i++)
+            {
+                if (SteamStoreFacets.ReplayabilityTagNames.Contains(item.StoreTags[i].Name))
+                    replayHits++;
+            }
+        }
+
+        double replayBoost = 1.0 + Math.Min(replayHits, 3) * 0.22;
+        double indieBoost = item.TagIds?.Contains(492) == true ? 1.08 : 1.0;
+        return band * 100.0 + (pct * replayBoost * indieBoost) - (cnt > 25000 ? 40.0 : 0.0);
     }
 
     private static bool MatchesRequestFilters(SearchResult res, SearchRequest req)

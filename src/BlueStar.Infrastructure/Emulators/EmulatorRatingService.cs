@@ -328,8 +328,12 @@ public sealed class EmulatorRatingService : IEmulatorRatingService
 
     /// <inheritdoc />
     public bool IsCommunityTested(uint appId, IReadOnlyCollection<string> recentVersions)
+        => GetCommunityVerdict(appId, recentVersions) == CommunityEmulatorVerdict.Works;
+
+    /// <inheritdoc />
+    public CommunityEmulatorVerdict GetCommunityVerdict(uint appId, IReadOnlyCollection<string> recentVersions)
     {
-        if (appId == 0) return false;
+        if (appId == 0) return CommunityEmulatorVerdict.Unknown;
 
         var recentSet = recentVersions
             .Where(v => !string.IsNullOrWhiteSpace(v))
@@ -365,25 +369,35 @@ public sealed class EmulatorRatingService : IEmulatorRatingService
 
         if (anyVersionedData || recentSet.Count > 0)
         {
-            return (versionedPos + versionedNeg) > 0 && versionedPos > versionedNeg;
+            if ((versionedPos + versionedNeg) == 0) return CommunityEmulatorVerdict.Unknown;
+            if (versionedPos > versionedNeg) return CommunityEmulatorVerdict.Works;
+            if (versionedNeg > versionedPos) return CommunityEmulatorVerdict.DoesNotWork;
+            return CommunityEmulatorVerdict.Unknown;
         }
 
-        return (aggPos + aggNeg) > 0 && aggPos > aggNeg;
+        if ((aggPos + aggNeg) == 0) return CommunityEmulatorVerdict.Unknown;
+        if (aggPos > aggNeg) return CommunityEmulatorVerdict.Works;
+        if (aggNeg > aggPos) return CommunityEmulatorVerdict.DoesNotWork;
+        return CommunityEmulatorVerdict.Unknown;
     }
 
     private readonly System.Collections.Concurrent.ConcurrentDictionary<uint, long> _communityFetchTimestamps = new();
 
     /// <inheritdoc />
     public async Task<bool> IsCommunityTestedAsync(uint appId, IReadOnlyCollection<string> recentVersions, CancellationToken ct = default)
+        => await GetCommunityVerdictAsync(appId, recentVersions, ct).ConfigureAwait(false) == CommunityEmulatorVerdict.Works;
+
+    /// <inheritdoc />
+    public async Task<CommunityEmulatorVerdict> GetCommunityVerdictAsync(uint appId, IReadOnlyCollection<string> recentVersions, CancellationToken ct = default)
     {
-        if (appId == 0) return false;
+        if (appId == 0) return CommunityEmulatorVerdict.Unknown;
         long nowSec = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         if (!_communityFetchTimestamps.TryGetValue(appId, out long lastFetch) || (nowSec - lastFetch) > 900)
         {
             await FetchRemoteRatingsAsync(appId, ct).ConfigureAwait(false);
             _communityFetchTimestamps[appId] = nowSec;
         }
-        return IsCommunityTested(appId, recentVersions);
+        return GetCommunityVerdict(appId, recentVersions);
     }
 
     /// <inheritdoc />

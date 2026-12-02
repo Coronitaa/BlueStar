@@ -5,6 +5,16 @@ using System.Runtime.CompilerServices;
 namespace BlueStar.Core.Models;
 
 /// <summary>
+/// BlueStar community consensus on whether a game works under its emulator versions.
+/// </summary>
+public enum CommunityEmulatorVerdict
+{
+    Unknown = 0,
+    Works = 1,
+    DoesNotWork = 2
+}
+
+/// <summary>
 /// Represents the result of a game search query with rich DepotBox &amp; SteamDB metadata.
 /// </summary>
 public class SearchResult : INotifyPropertyChanged
@@ -47,6 +57,9 @@ public class SearchResult : INotifyPropertyChanged
     private long? _estimatedSizeBytes;
     private bool _isRequirementsEnriched;
     private bool _isCommunityTestedEvaluated;
+    private CommunityEmulatorVerdict _communityVerdict;
+    private bool _isCommunityRecommended;
+    private bool _isCommunityRecommendedEvaluated;
 
     /// <summary>
     /// Gets or sets the application identifier.
@@ -742,11 +755,59 @@ public class SearchResult : INotifyPropertyChanged
         get => _isCommunityTested;
         set
         {
-            if (SetField(ref _isCommunityTested, value) && value)
+            if (SetField(ref _isCommunityTested, value))
             {
-                IsCommunityTestedEvaluated = true;
+                if (value)
+                {
+                    IsCommunityTestedEvaluated = true;
+                    CommunityVerdict = CommunityEmulatorVerdict.Works;
+                }
+                else if (_communityVerdict == CommunityEmulatorVerdict.Works)
+                {
+                    CommunityVerdict = CommunityEmulatorVerdict.Unknown;
+                }
             }
         }
+    }
+
+    public CommunityEmulatorVerdict CommunityVerdict
+    {
+        get => _communityVerdict;
+        set
+        {
+            if (SetField(ref _communityVerdict, value))
+            {
+                IsCommunityTestedEvaluated = true;
+                bool works = value == CommunityEmulatorVerdict.Works;
+                if (_isCommunityTested != works)
+                {
+                    SetField(ref _isCommunityTested, works, nameof(IsCommunityTested));
+                }
+                OnPropertyChanged(nameof(IsCommunityWorks));
+                OnPropertyChanged(nameof(IsCommunityBroken));
+            }
+        }
+    }
+
+    public bool IsCommunityWorks => _communityVerdict == CommunityEmulatorVerdict.Works;
+    public bool IsCommunityBroken => _communityVerdict == CommunityEmulatorVerdict.DoesNotWork;
+
+    public bool IsCommunityRecommended
+    {
+        get => _isCommunityRecommended;
+        set
+        {
+            if (SetField(ref _isCommunityRecommended, value) && value)
+            {
+                IsCommunityRecommendedEvaluated = true;
+            }
+        }
+    }
+
+    public bool IsCommunityRecommendedEvaluated
+    {
+        get => _isCommunityRecommendedEvaluated;
+        set => SetField(ref _isCommunityRecommendedEvaluated, value);
     }
 
     public long? EstimatedSizeBytes

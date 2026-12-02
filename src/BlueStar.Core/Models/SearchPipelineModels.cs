@@ -28,6 +28,7 @@ public sealed record SearchRequest
     public string AppTypes { get; init; } = SteamStoreFacets.AppTypeAll;
     public IReadOnlyCollection<int> IncludedTagIds { get; init; } = [];
     public IReadOnlyCollection<int> ExcludedTagIds { get; init; } = [];
+    public IReadOnlyCollection<int> ReplayabilityTagIds { get; init; } = [];
     public bool? HasWindows { get; init; }
     public bool? HasMac { get; init; }
     public bool? HasLinux { get; init; }

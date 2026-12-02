@@ -367,8 +367,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         // "the whole catalog" have to be expressible. They are otherwise independent: Steam
         // reads filter= and sort_by= together, so neither selector clears the other.
         SortOptions = new ObservableCollection<SortOptionItem>(
-            [new SortOptionItem(string.Empty, Localize("SortNone", "No particular order")),
-                .. SteamStoreFacets.SortOptions.Select(o => new SortOptionItem(o.Value, Localize("Sort_" + o.Value, o.FallbackName)))]);
+            SteamStoreFacets.SortOptions.Select(o => new SortOptionItem(o.Value, Localize("Sort_" + o.Value, o.FallbackName))));
 
         StoreListOptions = new ObservableCollection<SortOptionItem>(
             [new SortOptionItem(string.Empty, Localize("StoreListNone", "Whole catalog")),
@@ -432,9 +431,13 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             LoadingStatusText = Localize("ExploreLoadingFilters", "Loading filters and catalog…");
         });
 
-        var minDisplayTask = autoSearch ? Task.Delay(1300, _cts.Token) : Task.CompletedTask;
         try
         {
+            if (_statsService != null)
+            {
+                _ = _statsService.RefreshCommunityRecommendationsAsync(_cts.Token);
+            }
+
             await LoadUsageAsync().ConfigureAwait(false);
             await BuildFilterGroupsAsync().ConfigureAwait(false);
 
@@ -485,12 +488,6 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             {
                 await RunSearchAsync().ConfigureAwait(true);
             }
-
-            try
-            {
-                await minDisplayTask.ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) { }
         }
         catch (Exception ex)
         {
@@ -969,7 +966,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         System.Windows.Data.BindingOperations.EnableCollectionSynchronization(ActiveFilters, _activeFiltersLock);
         HasActiveFilters = active.Count > 0
             || !string.IsNullOrWhiteSpace(SearchQuery)
-            || SelectedMaxSizeGb > 0
+            || SelectedMaxSizeMb > 0
             || !string.IsNullOrEmpty(ActiveQuickPreset);
 
         _activeTagNames = active
@@ -1023,7 +1020,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
 
     public async Task RunSearchAsync(bool reset = true)
     {
-        if (_catalogSearch is null || _isDisposed) return;
+        if ((_catalogSearch is null && _searchPipeline is null) || _isDisposed) return;
 
         if (reset)
         {
@@ -1097,6 +1094,9 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                 var downloadsRank = SteamStoreFacets.IsDownloadsSort(sortName)
                     ? await GetDownloadsRankAsync(token).ConfigureAwait(true)
                     : null;
+                var replayTagIds = SteamStoreFacets.IsHiddenGemsSort(sortName)
+                    ? await GetReplayabilityTagIdsAsync(token).ConfigureAwait(true)
+                    : [];
                 if (_isDisposed || generation != _searchGeneration) return;
 
                 var pipelineLanded = 0;
@@ -1134,6 +1134,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                         Count = PageSize,
                         IncludedTagIds = rungTagIds,
                         ExcludedTagIds = excludedTags,
+                        ReplayabilityTagIds = replayTagIds,
                         HasWindows = hasWin,
                         HasMac = hasMac,
                         HasLinux = hasLinux,
@@ -1204,7 +1205,11 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
 
                     HasMoreResults = _ladderRung < _ladder.Count && _fetched.Count < MaxMaterialized;
 
-                    await PreFillFromCatalogAsync(fresh, token).ConfigureAwait(true);
+                    if (!res.IsFromLocalCatalog)
+                    {
+                        await PreFillFromCatalogAsync(fresh, token).ConfigureAwait(true);
+                    }
+                    StampCachedCommunityAndRequirements(fresh);
                     _ = ResolveResultTagsAsync(fresh);
                     QueueEnrichment(fresh);
 
@@ -1275,6 +1280,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                     Facets = BuildFacets(rung.Tags)
                 };
 
+                if (_catalogSearch is null) break;
                 var page = await Task.Run(() => _catalogSearch.SearchAsync(query, token), token).ConfigureAwait(true);
 
                 // A newer query started while this one was on the wire: its results are the ones
@@ -1329,6 +1335,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                 HasMoreResults = _ladderRung < _ladder.Count && _fetched.Count < MaxMaterialized;
 
                 await PreFillFromCatalogAsync(fresh, token).ConfigureAwait(true);
+                StampCachedCommunityAndRequirements(fresh);
                 _ = ResolveResultTagsAsync(fresh);
                 QueueEnrichment(fresh);
 
@@ -1844,7 +1851,9 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         public readonly FacetState HasDlc;
         public readonly FacetState HideAdult;
         public readonly FacetState CommunityTested;
-        public readonly int MaxSizeGb;
+        public readonly FacetState CommunityBroken;
+        public readonly FacetState CommunityRecommended;
+        public readonly int MaxSizeMb;
         public readonly bool StrictTagAnd;
         public readonly bool AnyContentFilter;
 
@@ -1852,12 +1861,12 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             bool allowNsfw,
             bool allowDrm,
             IReadOnlyList<FilterGroupViewModel> filterGroups,
-            int maxSizeGb = 0,
+            int maxSizeMb = 0,
             bool strictTagAnd = false)
         {
             AllowNsfw = allowNsfw;
             AllowDrm = allowDrm;
-            MaxSizeGb = maxSizeGb;
+            MaxSizeMb = maxSizeMb;
             StrictTagAnd = strictTagAnd;
 
             FilterGroupViewModel? content = null, rating = null, priceGroup = null, platGroup = null, reqGroup = null;
@@ -1904,6 +1913,8 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             HasDlc = StateOf(content, "has_dlc");
             HideAdult = StateOf(content, "hide_adult");
             CommunityTested = StateOf(content, "community_tested");
+            CommunityBroken = StateOf(content, "community_broken");
+            CommunityRecommended = StateOf(content, "community_recommended");
 
             AnyContentFilter = NoDrm != FacetState.Neutral || NoLauncher != FacetState.Neutral
                 || NoAntiCheat != FacetState.Neutral || NoAccount != FacetState.Neutral
@@ -1936,7 +1947,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             _settingsService?.ShowNsfwContent ?? false,
             _settingsService?.ShowDrmContent ?? true,
             FilterGroups,
-            SelectedMaxSizeGb,
+            SelectedMaxSizeMb,
             IsStrictTagAnd);
 
         var visible = new List<SearchResult>(_fetched.Count);
@@ -2034,7 +2045,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             _settingsService?.ShowNsfwContent ?? false,
             _settingsService?.ShowDrmContent ?? true,
             FilterGroups,
-            SelectedMaxSizeGb,
+            SelectedMaxSizeMb,
             IsStrictTagAnd);
         return PassesLocalFilters(item, in snapshot);
     }
@@ -2114,18 +2125,36 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                 return false;
         }
 
-        if (f.MaxSizeGb > 0)
+        if (f.MaxSizeMb > 0)
         {
-            long limitBytes = (long)f.MaxSizeGb * 1024L * 1024L * 1024L;
+            long limitBytes = (long)f.MaxSizeMb * 1024L * 1024L;
             if (!item.IsRequirementsEnriched || !item.EstimatedSizeBytes.HasValue || item.EstimatedSizeBytes.Value <= 0 || item.EstimatedSizeBytes.Value > limitBytes)
                 return false;
         }
 
         if (f.CommunityTested == FacetState.Include)
         {
-            if (!item.IsCommunityTestedEvaluated || !item.IsCommunityTested) return false;
+            if (!item.IsCommunityTestedEvaluated || item.CommunityVerdict != CommunityEmulatorVerdict.Works) return false;
         }
-        else if (f.CommunityTested == FacetState.Exclude && item.IsCommunityTestedEvaluated && item.IsCommunityTested)
+        else if (f.CommunityTested == FacetState.Exclude && item.IsCommunityTestedEvaluated && item.CommunityVerdict == CommunityEmulatorVerdict.Works)
+        {
+            return false;
+        }
+
+        if (f.CommunityBroken == FacetState.Include)
+        {
+            if (!item.IsCommunityTestedEvaluated || item.CommunityVerdict != CommunityEmulatorVerdict.DoesNotWork) return false;
+        }
+        else if (f.CommunityBroken == FacetState.Exclude && item.IsCommunityTestedEvaluated && item.CommunityVerdict == CommunityEmulatorVerdict.DoesNotWork)
+        {
+            return false;
+        }
+
+        if (f.CommunityRecommended == FacetState.Include)
+        {
+            if (!item.IsCommunityRecommended) return false;
+        }
+        else if (f.CommunityRecommended == FacetState.Exclude && item.IsCommunityRecommended)
         {
             return false;
         }
@@ -2278,23 +2307,81 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     /// <summary>
     /// Turns the tag ids Steam ships with each row into display names for the card bubbles.
     /// </summary>
+    private IReadOnlyCollection<int>? _cachedReplayabilityTagIds;
+
+    private async Task<IReadOnlyCollection<int>> GetReplayabilityTagIdsAsync(CancellationToken ct)
+    {
+        if (_cachedReplayabilityTagIds != null) return _cachedReplayabilityTagIds;
+        if (_tagCatalog == null) return Array.Empty<int>();
+        try
+        {
+            var cat = await _tagCatalog.GetCatalogAsync(ct).ConfigureAwait(false);
+            var ids = cat
+                .Where(kv => SteamStoreFacets.ReplayabilityTagNames.Contains(kv.Value.Name))
+                .Select(kv => kv.Key)
+                .Distinct()
+                .ToList();
+            _cachedReplayabilityTagIds = ids;
+            return ids;
+        }
+        catch
+        {
+            return Array.Empty<int>();
+        }
+    }
+
+    private void StampCachedCommunityAndRequirements(IReadOnlyList<SearchResult> items)
+    {
+        if (items.Count == 0) return;
+        var versions = _recentEmulatorVersions ?? [];
+
+        foreach (var item in items)
+        {
+            if (item.AppId == 0) continue;
+
+            if (_statsService != null && !item.IsCommunityRecommendedEvaluated)
+            {
+                item.IsCommunityRecommended = _statsService.IsCommunityRecommended(item.AppId);
+                item.IsCommunityRecommendedEvaluated = true;
+            }
+
+            if (_emulatorRatingService != null && !item.IsCommunityTestedEvaluated)
+            {
+                var cachedVerdict = _emulatorRatingService.GetCommunityVerdict(item.AppId, versions);
+                if (cachedVerdict != CommunityEmulatorVerdict.Unknown)
+                {
+                    item.CommunityVerdict = cachedVerdict;
+                    item.IsCommunityTestedEvaluated = true;
+                }
+            }
+        }
+    }
+
     private async Task ResolveResultTagsAsync(IReadOnlyList<SearchResult> items)
     {
         if (_tagCatalog is null || items.Count == 0) return;
 
         try
         {
+            var catalog = await _tagCatalog.GetCatalogAsync(_cts.Token).ConfigureAwait(true);
+            if (_isDisposed) return;
+
             foreach (var item in items)
             {
                 if (item.TagIds.Count == 0) continue;
 
-                var names = await _tagCatalog.ResolveNamesAsync(item.TagIds, _cts.Token).ConfigureAwait(true);
-                if (_isDisposed) return;
-
-                item.StoreTags = names
-                    .Take(8)
-                    .Select(n => new StoreTagRef(n, _activeTagNames.Contains(n)))
-                    .ToList();
+                var refs = new List<StoreTagRef>(Math.Min(item.TagIds.Count, 8));
+                for (int i = 0; i < item.TagIds.Count && refs.Count < 8; i++)
+                {
+                    if (catalog.TryGetValue(item.TagIds[i], out var tag) && !string.IsNullOrWhiteSpace(tag.Name))
+                    {
+                        refs.Add(new StoreTagRef(tag.Name, _activeTagNames.Contains(tag.Name)));
+                    }
+                }
+                if (refs.Count > 0)
+                {
+                    item.StoreTags = refs;
+                }
             }
         }
         catch (OperationCanceledException)
@@ -2325,10 +2412,10 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     /// </summary>
     private (bool NeedsHwOrSize, bool NeedsCommunity) GetActiveEnrichmentNeeds()
     {
-        bool needsHwOrSize = SelectedMaxSizeGb > 0
+        bool needsHwOrSize = SelectedMaxSizeMb > 0
             || (FilterGroups.FirstOrDefault(g => g.Key == "requirements")?.ActiveOptions.Any() == true);
         bool needsCommunity = FilterGroups.FirstOrDefault(g => g.Key == "content")
-            ?.ActiveOptions.Any(o => o.Option.Value == "community_tested") == true;
+            ?.ActiveOptions.Any(o => o.Option.Value is "community_tested" or "community_broken" or "community_recommended") == true;
         return (needsHwOrSize, needsCommunity);
     }
 
@@ -2561,8 +2648,14 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                 }
             }
 
-            item.IsCommunityTested = await _emulatorRatingService
-                .IsCommunityTestedAsync(item.AppId, versions ?? Array.Empty<string>(), _cts.Token)
+            if (_statsService != null && !item.IsCommunityRecommendedEvaluated)
+            {
+                item.IsCommunityRecommended = _statsService.IsCommunityRecommended(item.AppId);
+                item.IsCommunityRecommendedEvaluated = true;
+            }
+
+            item.CommunityVerdict = await _emulatorRatingService
+                .GetCommunityVerdictAsync(item.AppId, versions ?? Array.Empty<string>(), _cts.Token)
                 .ConfigureAwait(false);
         }
         catch (Exception ex)
@@ -2578,8 +2671,69 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     [ObservableProperty]
     private bool _isStrictTagAnd;
 
+    private static readonly int[] SizeStepMegabytes =
+    [
+        0,       // 0: Any
+        100,     // 1: < 100 MB
+        500,     // 2: < 500 MB
+        1024,    // 3: < 1 GB
+        5120,    // 4: < 5 GB
+        10240,   // 5: < 10 GB
+        25600,   // 6: < 25 GB
+        51200,   // 7: < 50 GB
+        102400   // 8: < 100 GB
+    ];
+
+    private bool _syncingSizeState;
+
     [ObservableProperty]
     private int _selectedMaxSizeGb;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SizeFilterDisplayLabel))]
+    private int _selectedMaxSizeMb;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SizeFilterDisplayLabel))]
+    private int _sizeSliderStep;
+
+    public string SizeFilterDisplayLabel => SelectedMaxSizeMb switch
+    {
+        <= 0 => Localize("QuickSizeAny", "Any"),
+        < 1024 => $"< {SelectedMaxSizeMb} MB",
+        _ => $"< {SelectedMaxSizeMb / 1024} GB"
+    };
+
+    partial void OnSizeSliderStepChanged(int value)
+    {
+        if (_syncingSizeState) return;
+        int clamped = Math.Clamp(value, 0, SizeStepMegabytes.Length - 1);
+        int mb = SizeStepMegabytes[clamped];
+
+        _syncingSizeState = true;
+        try
+        {
+            SelectedMaxSizeMb = mb;
+            SelectedMaxSizeGb = mb >= 1024 ? mb / 1024 : 0;
+        }
+        finally
+        {
+            _syncingSizeState = false;
+        }
+
+        if (!_suppressSearch)
+        {
+            ActiveQuickPreset = mb switch { 10240 => "small_10", 51200 => "small_50", _ => null };
+            _autoPageCount = 0;
+            RefreshActiveFilters();
+            if (mb > 0) QueueEnrichment(_fetched, priority: 1);
+            RebuildVisible();
+            if (mb > 0 && Results.Count < 12 && HasMoreResults && !IsLoadingMore && !IsSearching)
+            {
+                _ = LoadMoreAsync();
+            }
+        }
+    }
 
     [ObservableProperty]
     private string? _activeQuickPreset;
@@ -2603,13 +2757,42 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         int gb = 0;
         if (param is int iv) gb = iv;
         else if (param is string s && int.TryParse(s, out var parsed)) gb = parsed;
-        SelectedMaxSizeGb = gb;
-        ActiveQuickPreset = gb switch { 10 => "small_10", 50 => "small_50", _ => null };
+        SetMaxSizeMb(gb > 0 ? gb * 1024 : 0, syncPreset: true);
+    }
+
+    private void SetMaxSizeMb(int mb, bool syncPreset)
+    {
+        int step = 0;
+        for (int i = 0; i < SizeStepMegabytes.Length; i++)
+        {
+            if (SizeStepMegabytes[i] == mb)
+            {
+                step = i;
+                break;
+            }
+        }
+
+        _syncingSizeState = true;
+        try
+        {
+            SelectedMaxSizeMb = mb;
+            SelectedMaxSizeGb = mb >= 1024 ? mb / 1024 : 0;
+            SizeSliderStep = step;
+        }
+        finally
+        {
+            _syncingSizeState = false;
+        }
+
+        if (syncPreset)
+        {
+            ActiveQuickPreset = mb switch { 10240 => "small_10", 51200 => "small_50", _ => null };
+        }
         _autoPageCount = 0;
         RefreshActiveFilters();
-        if (gb > 0) QueueEnrichment(_fetched, priority: 1);
+        if (mb > 0) QueueEnrichment(_fetched, priority: 1);
         RebuildVisible();
-        if (gb > 0 && Results.Count < 12 && HasMoreResults && !IsLoadingMore && !IsSearching)
+        if (mb > 0 && Results.Count < 12 && HasMoreResults && !IsLoadingMore && !IsSearching)
         {
             _ = LoadMoreAsync();
         }
@@ -2629,7 +2812,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
 
         _suppressSearch = true;
         foreach (var group in FilterGroups) group.ClearSelection();
-        SelectedMaxSizeGb = 0;
+        SetMaxSizeMb(0, syncPreset: false);
         IsStrictTagAnd = false;
         OnPropertyChanged(nameof(TagMatchModeLabel));
         ActiveQuickPreset = preset;
@@ -2671,11 +2854,11 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                 break;
 
             case "small_10":
-                SelectedMaxSizeGb = 10;
+                SetMaxSizeMb(10240, syncPreset: false);
                 break;
 
             case "small_50":
-                SelectedMaxSizeGb = 50;
+                SetMaxSizeMb(51200, syncPreset: false);
                 break;
         }
 
@@ -2707,7 +2890,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         {
             try
             {
-                await Task.Delay(450, token).ConfigureAwait(false);
+                await Task.Delay(150, token).ConfigureAwait(false);
                 if (token.IsCancellationRequested) return;
 
                 await App.Current!.Dispatcher.InvokeAsync(async () =>
@@ -2962,7 +3145,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
 
         foreach (var group in FilterGroups) group.ClearSelection();
         SearchQuery = string.Empty;
-        SelectedMaxSizeGb = 0;
+        SetMaxSizeMb(0, syncPreset: false);
         IsStrictTagAnd = false;
         ActiveQuickPreset = null;
         OnPropertyChanged(nameof(TagMatchModeLabel));
@@ -3168,7 +3351,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         // Search across the whole catalog without inheriting prior size/preset constraints
         SelectedStoreList = StoreListOptions.FirstOrDefault(o => string.IsNullOrEmpty(o.Value));
         SearchQuery = string.Empty;
-        SelectedMaxSizeGb = 0;
+        SetMaxSizeMb(0, syncPreset: false);
         IsStrictTagAnd = false;
         ActiveQuickPreset = null;
         OnPropertyChanged(nameof(TagMatchModeLabel));

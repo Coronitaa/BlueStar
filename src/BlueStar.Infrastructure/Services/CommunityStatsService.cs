@@ -31,6 +31,15 @@ public class CommunityStatsService : ICommunityStatsService
 
     private readonly ConcurrentDictionary<uint, DateTimeOffset> _reportedInstances = new();
     private readonly ConcurrentDictionary<int, DateTimeOffset> _reportedPlaytime = new();
+    private readonly ConcurrentDictionary<uint, bool> _permanentRecommendedApps = new();
+    private readonly string _recommendedStorePath;
+    private readonly object _recommendedSaveLock = new();
+
+    /// <summary>Community download count at or above which an app permanently earns Recommended.</summary>
+    public const long RecommendedDownloadThreshold = 25;
+
+    /// <summary>Fallback rank cutoff when live stats omits an explicit download count field.</summary>
+    public const int FallbackTopRankThreshold = 10;
 
     // Circuit breaker state for Cloudflare Workers KV quota preservation & graceful backoff
     private static DateTimeOffset? _circuitOpenUntil;
@@ -43,13 +52,86 @@ public class CommunityStatsService : ICommunityStatsService
         ICacheService cacheService,
         AppSettingsService settingsService,
         ILogger<CommunityStatsService> logger,
-        ILocalCatalogRepository? localCatalog = null)
+        ILocalCatalogRepository? localCatalog = null,
+        string? recommendedStorePath = null)
     {
         _httpClient = httpClient;
         _cacheService = cacheService;
         _settingsService = settingsService;
         _logger = logger;
         _localCatalog = localCatalog;
+        _recommendedStorePath = !string.IsNullOrWhiteSpace(recommendedStorePath)
+            ? recommendedStorePath
+            : Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "BlueStar",
+                "community_recommended.json");
+        LoadPermanentRecommended();
+    }
+
+    public bool IsCommunityRecommended(uint appId)
+        => appId > 0 && _permanentRecommendedApps.ContainsKey(appId);
+
+    public void RecordCommunityDownloadCount(uint appId, long downloadCount)
+    {
+        if (appId == 0 || downloadCount < RecommendedDownloadThreshold) return;
+        PromotePermanentRecommended(appId);
+    }
+
+    public async Task RefreshCommunityRecommendationsAsync(CancellationToken ct = default)
+    {
+        await GetMostPlayedBlueStarAsync(ct).ConfigureAwait(false);
+    }
+
+    private void PromotePermanentRecommended(uint appId)
+    {
+        if (appId == 0) return;
+        if (_permanentRecommendedApps.TryAdd(appId, true))
+        {
+            SavePermanentRecommended();
+        }
+    }
+
+    private void LoadPermanentRecommended()
+    {
+        try
+        {
+            if (!File.Exists(_recommendedStorePath)) return;
+            var json = File.ReadAllText(_recommendedStorePath);
+            var ids = JsonSerializer.Deserialize<List<uint>>(json);
+            if (ids != null)
+            {
+                foreach (var id in ids.Where(id => id > 0))
+                {
+                    _permanentRecommendedApps[id] = true;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not load permanent community recommended list");
+        }
+    }
+
+    private void SavePermanentRecommended()
+    {
+        try
+        {
+            lock (_recommendedSaveLock)
+            {
+                var dir = Path.GetDirectoryName(_recommendedStorePath);
+                if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+                var ids = _permanentRecommendedApps.Keys.OrderBy(id => id).ToList();
+                var json = JsonSerializer.Serialize(ids);
+                var tmp = _recommendedStorePath + ".tmp";
+                File.WriteAllText(tmp, json);
+                File.Move(tmp, _recommendedStorePath, overwrite: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not save permanent community recommended list");
+        }
     }
 
     public static bool IsCircuitOpen()
@@ -341,15 +423,30 @@ public class CommunityStatsService : ICommunityStatsService
         if (response?.Results is { Count: > 0 })
         {
             var list = new List<SearchResult>();
-            foreach (var r in response.Results)
+            bool addedRecommended = false;
+            for (int idx = 0; idx < response.Results.Count; idx++)
             {
+                var r = response.Results[idx];
                 var item = r.ToSearchResult();
                 if (item.AppId > 0)
                 {
                     item.Name = await ResolveCanonicalGameNameAsync(item.AppId, item.Name, ct).ConfigureAwait(false);
+                    var observedCount = r.EffectiveDownloadCount;
+                    if ((observedCount.HasValue && observedCount.Value >= RecommendedDownloadThreshold)
+                        || (!observedCount.HasValue && idx < FallbackTopRankThreshold))
+                    {
+                        if (_permanentRecommendedApps.TryAdd(item.AppId, true))
+                            addedRecommended = true;
+                        item.IsCommunityRecommended = true;
+                    }
+                    else if (IsCommunityRecommended(item.AppId))
+                    {
+                        item.IsCommunityRecommended = true;
+                    }
                 }
                 list.Add(item);
             }
+            if (addedRecommended) SavePermanentRecommended();
 
             var distinct = Deduplicate(list);
 
@@ -401,15 +498,30 @@ public class CommunityStatsService : ICommunityStatsService
         if (response?.Results is { Count: > 0 })
         {
             var list = new List<SearchResult>();
-            foreach (var r in response.Results)
+            bool addedRecommended = false;
+            for (int idx = 0; idx < response.Results.Count; idx++)
             {
+                var r = response.Results[idx];
                 var item = r.ToSearchResult();
                 if (item.AppId > 0)
                 {
                     item.Name = await ResolveCanonicalGameNameAsync(item.AppId, item.Name, ct).ConfigureAwait(false);
+                    var observedCount = r.EffectiveDownloadCount;
+                    if ((observedCount.HasValue && observedCount.Value >= RecommendedDownloadThreshold)
+                        || (!observedCount.HasValue && idx < FallbackTopRankThreshold))
+                    {
+                        if (_permanentRecommendedApps.TryAdd(item.AppId, true))
+                            addedRecommended = true;
+                        item.IsCommunityRecommended = true;
+                    }
+                    else if (IsCommunityRecommended(item.AppId))
+                    {
+                        item.IsCommunityRecommended = true;
+                    }
                 }
                 list.Add(item);
             }
+            if (addedRecommended) SavePermanentRecommended();
 
             var distinct = Deduplicate(list);
 
@@ -869,6 +981,24 @@ public class CommunityStatsService : ICommunityStatsService
 
         [JsonPropertyName("headerImageUrl")]
         public string? HeaderImageUrl { get; set; }
+
+        [JsonPropertyName("count")]
+        public long? Count { get; set; }
+
+        [JsonPropertyName("downloads")]
+        public long? Downloads { get; set; }
+
+        [JsonPropertyName("downloadCount")]
+        public long? DownloadCount { get; set; }
+
+        [JsonPropertyName("instances")]
+        public long? Instances { get; set; }
+
+        [JsonPropertyName("total")]
+        public long? Total { get; set; }
+
+        [JsonIgnore]
+        public long? EffectiveDownloadCount => DownloadCount ?? Downloads ?? Instances ?? Count ?? Total;
 
         public SearchResult ToSearchResult()
         {
