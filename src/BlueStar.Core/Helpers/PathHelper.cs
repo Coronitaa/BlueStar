@@ -2,13 +2,15 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
 
 namespace BlueStar.Core.Helpers;
 
 /// <summary>
 /// Helper methods for path manipulation and game folder creation.
 /// </summary>
-public static class PathHelper
+public static partial class PathHelper
 {
     // Windows rules on every OS: the games run under Wine on Linux, where ':' '?' '*' break DOS path mapping.
     private const string WindowsInvalidNameChars = "\"<>|:*?\\/";
@@ -129,5 +131,94 @@ public static class PathHelper
         {
             return false;
         }
+    }
+
+    private const long MaxConfigFileBytes = 256 * 1024;
+
+    private static readonly EnumerationOptions AppIdScanOptions = new()
+    {
+        RecurseSubdirectories = true,
+        MaxRecursionDepth = 4,
+        IgnoreInaccessible = true,
+        AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.System
+    };
+
+    [GeneratedRegex(@"^\s*(?:AppId|SteamAppId|MaskAppId)\s*=\s*(\d+)", RegexOptions.IgnoreCase | RegexOptions.Multiline)]
+    private static partial Regex IniAppIdRegex();
+
+    [GeneratedRegex(@"""(?:appid|app_id|SteamAppId)""\s*:\s*(\d+)", RegexOptions.IgnoreCase)]
+    private static partial Regex SmokeApiAppIdRegex();
+
+    /// <summary>
+    /// Scans an imported game folder in a single depth-bounded pass for a Steam AppId
+    /// (checking <c>steam_appid.txt</c>, emulator <c>.ini</c> files, and <c>*SmokeAPI*.json</c>).
+    /// </summary>
+    public static Task<uint> DetectSteamAppIdFromFolderAsync(string folderPath)
+    {
+        if (string.IsNullOrWhiteSpace(folderPath) || !Directory.Exists(folderPath))
+            return Task.FromResult(0u);
+
+        return Task.Run<uint>(() =>
+        {
+            uint iniCandidate = 0;
+            uint smokeCandidate = 0;
+
+            try
+            {
+                foreach (var f in Directory.EnumerateFiles(folderPath, "*", AppIdScanOptions))
+                {
+                    var name = Path.GetFileName(f);
+                    if (name.Equals("steam_appid.txt", StringComparison.OrdinalIgnoreCase))
+                    {
+                        try
+                        {
+                            var info = new FileInfo(f);
+                            if (info.Length <= 64)
+                            {
+                                var text = File.ReadAllText(f).Trim();
+                                if (uint.TryParse(text, out var id) && id > 0 && id != 480)
+                                    return id;
+                            }
+                        }
+                        catch { }
+                    }
+                    else if (iniCandidate == 0 && name.EndsWith(".ini", StringComparison.OrdinalIgnoreCase))
+                    {
+                        try
+                        {
+                            var info = new FileInfo(f);
+                            if (info.Length <= MaxConfigFileBytes)
+                            {
+                                var text = File.ReadAllText(f);
+                                var match = IniAppIdRegex().Match(text);
+                                if (match.Success && uint.TryParse(match.Groups[1].Value, out var id) && id > 0 && id != 480)
+                                    iniCandidate = id;
+                            }
+                        }
+                        catch { }
+                    }
+                    else if (smokeCandidate == 0
+                             && name.Contains("SmokeAPI", StringComparison.OrdinalIgnoreCase)
+                             && name.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                    {
+                        try
+                        {
+                            var info = new FileInfo(f);
+                            if (info.Length <= MaxConfigFileBytes)
+                            {
+                                var text = File.ReadAllText(f);
+                                var match = SmokeApiAppIdRegex().Match(text);
+                                if (match.Success && uint.TryParse(match.Groups[1].Value, out var id) && id > 0 && id != 480)
+                                    smokeCandidate = id;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch { }
+
+            return iniCandidate != 0 ? iniCandidate : smokeCandidate;
+        });
     }
 }

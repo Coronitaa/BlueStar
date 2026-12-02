@@ -7,6 +7,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using BlueStar.Core.Interfaces;
 using BlueStar.Core.Models;
+using BlueStar.Infrastructure.Mods.Ue4ss;
 using Microsoft.Extensions.Logging;
 
 namespace BlueStar.Infrastructure.Mods;
@@ -44,54 +45,88 @@ public sealed class UnrealModManager : IModManager
         if (string.IsNullOrWhiteSpace(instance.InstallPath) || !Directory.Exists(instance.InstallPath))
             return string.Empty;
 
+        var gameRoot = GameModPathResolver.FindGameRoot(instance.InstallPath, instance.ExecutablePath);
+        var effectiveRoot = !string.IsNullOrWhiteSpace(gameRoot) ? gameRoot : instance.InstallPath;
         var resolution = GameModPathResolver.ResolveModPaths(instance);
-        if (!string.IsNullOrWhiteSpace(resolution.PrimaryDirectory))
+        if (!string.IsNullOrWhiteSpace(resolution.PrimaryDirectory) &&
+            !GenericModManager.IsBaseOrGameRootDirectory(resolution.PrimaryDirectory, instance.InstallPath, gameRoot))
         {
             return resolution.PrimaryDirectory;
         }
 
         // Try to find the Content/Paks directory
-        var paksDirs = Directory.GetDirectories(instance.InstallPath, "Paks", SearchOption.AllDirectories);
+        var paksDirs = Directory.GetDirectories(effectiveRoot, "Paks", SearchOption.AllDirectories);
         if (paksDirs.Length > 0)
         {
             return Path.Combine(paksDirs[0], "~mods");
         }
 
-        return Path.Combine(instance.InstallPath, "Mods");
+        return Path.Combine(effectiveRoot, "Mods");
     }
 
+
+    private static (HashSet<string> CandidateDirs, string? Ue4ssModsDir) ResolveCandidateDirs(GameInstance instance)
+    {
+        var gameRoot = GameModPathResolver.FindGameRoot(instance.InstallPath, instance.ExecutablePath);
+        var candidateDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void AddCandidate(string? dir)
+        {
+            if (!string.IsNullOrWhiteSpace(dir) &&
+                Directory.Exists(dir) &&
+                !GenericModManager.IsBaseOrGameRootDirectory(dir, instance.InstallPath, gameRoot))
+            {
+                candidateDirs.Add(dir);
+            }
+        }
+
+        var resolution = GameModPathResolver.ResolveModPaths(instance);
+        foreach (var dir in resolution.ScanDirectories)
+        {
+            AddCandidate(dir);
+        }
+
+        var roots = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { instance.InstallPath };
+        if (!string.IsNullOrWhiteSpace(gameRoot))
+            roots.Add(gameRoot);
+
+        foreach (var root in roots)
+        {
+            var paksDirs = Directory.GetDirectories(root, "Paks", SearchOption.AllDirectories);
+            foreach (var pDir in paksDirs)
+            {
+                AddCandidate(Path.Combine(pDir, "~mods"));
+            }
+
+            AddCandidate(Path.Combine(root, "Mods"));
+            AddCandidate(Path.Combine(root, "mods"));
+        }
+
+        string? ue4ssModsDir = Ue4ssPaths.ResolveTarget(instance.InstallPath) is { } ueTarget
+            ? Ue4ssPaths.ModsDirectory(ueTarget.Directory)
+            : null;
+        if (!string.IsNullOrWhiteSpace(ue4ssModsDir))
+        {
+            AddCandidate(ue4ssModsDir);
+        }
+
+        return (candidateDirs, ue4ssModsDir);
+    }
 
     public Task<IReadOnlyList<ModItem>> GetInstalledModsAsync(GameInstance instance, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(instance.InstallPath) || !Directory.Exists(instance.InstallPath))
             return Task.FromResult<IReadOnlyList<ModItem>>([]);
 
-        var candidateDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var resolution = GameModPathResolver.ResolveModPaths(instance);
-
-        foreach (var dir in resolution.ScanDirectories)
-        {
-            if (Directory.Exists(dir)) candidateDirs.Add(dir);
-        }
-
-        var paksDirs = Directory.GetDirectories(instance.InstallPath, "Paks", SearchOption.AllDirectories);
-        foreach (var pDir in paksDirs)
-        {
-            var tildeMods = Path.Combine(pDir, "~mods");
-            if (Directory.Exists(tildeMods)) candidateDirs.Add(tildeMods);
-        }
-
-        var modsUpper = Path.Combine(instance.InstallPath, "Mods");
-        if (Directory.Exists(modsUpper)) candidateDirs.Add(modsUpper);
-
-        var modsLower = Path.Combine(instance.InstallPath, "mods");
-        if (Directory.Exists(modsLower)) candidateDirs.Add(modsLower);
-
+        var (candidateDirs, ue4ssModsDir) = ResolveCandidateDirs(instance);
         if (candidateDirs.Count == 0)
         {
             var primary = GetModsDirectory(instance);
-            if (!string.IsNullOrWhiteSpace(primary) && Directory.Exists(primary))
+            if (!string.IsNullOrWhiteSpace(primary) &&
+                Directory.Exists(primary) &&
+                !GenericModManager.IsBaseOrGameRootDirectory(primary, instance.InstallPath, GameModPathResolver.FindGameRoot(instance.InstallPath, instance.ExecutablePath)))
+            {
                 candidateDirs.Add(primary);
+            }
         }
 
         var result = new List<ModItem>();
@@ -102,6 +137,16 @@ public sealed class UnrealModManager : IModManager
             foreach (var modsDir in candidateDirs)
             {
                 if (!Directory.Exists(modsDir)) continue;
+                bool isUe4ssDir = !string.IsNullOrWhiteSpace(ue4ssModsDir) &&
+                                  string.Equals(Path.GetFullPath(modsDir).TrimEnd(Path.DirectorySeparatorChar),
+                                      Path.GetFullPath(ue4ssModsDir).TrimEnd(Path.DirectorySeparatorChar),
+                                      StringComparison.OrdinalIgnoreCase);
+
+                if (isUe4ssDir)
+                {
+                    CollectUe4ssMods(modsDir, result, seenIds);
+                    continue;
+                }
 
                 // 1. Files
                 var files = Directory.GetFiles(modsDir, "*.*", SearchOption.TopDirectoryOnly);
@@ -230,6 +275,42 @@ public sealed class UnrealModManager : IModManager
         return Task.FromResult<IReadOnlyList<ModItem>>(result.AsReadOnly());
     }
 
+    private static void CollectUe4ssMods(string ue4ssModsDir, List<ModItem> result, HashSet<string> seenIds)
+    {
+        foreach (var dir in Directory.GetDirectories(ue4ssModsDir, "*", SearchOption.TopDirectoryOnly))
+        {
+            var dirName = Path.GetFileName(dir);
+            if (dirName.Equals("shared", StringComparison.OrdinalIgnoreCase) ||
+                dirName.Equals("UE4SS", StringComparison.OrdinalIgnoreCase) ||
+                dirName.Equals(".DepotDownloader", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            var isFolderDisabled = dirName.EndsWith(".disabled", StringComparison.OrdinalIgnoreCase);
+            var cleanName = isFolderDisabled ? dirName[..^9] : dirName;
+
+            var hasLua = File.Exists(Path.Combine(dir, "Scripts", "main.lua"));
+            var hasDll = Directory.Exists(Path.Combine(dir, "dlls")) &&
+                         Directory.EnumerateFiles(Path.Combine(dir, "dlls"), "*.dll", SearchOption.TopDirectoryOnly).Any();
+            var hasEnabledMarker = File.Exists(Path.Combine(dir, "enabled.txt"));
+            if (!hasLua && !hasDll && !hasEnabledMarker) continue;
+
+            var isEnabled = !isFolderDisabled && (hasEnabledMarker || !File.Exists(Path.Combine(dir, "disabled.txt")));
+            if (!seenIds.Add($"ue4ss:{cleanName}")) continue;
+
+            result.Add(new ModItem
+            {
+                Id = dirName,
+                Name = CleanModName(cleanName),
+                FilePath = dir,
+                IsEnabled = isEnabled,
+                SizeBytes = CalculateDirectorySize(dir),
+                Category = "UE4SS Plugin"
+            });
+        }
+    }
+
     public async Task<bool> InstallModAsync(GameInstance instance, string sourceFilePath, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(sourceFilePath) || !File.Exists(sourceFilePath))
@@ -277,15 +358,14 @@ public sealed class UnrealModManager : IModManager
 
     public Task<bool> UninstallModAsync(GameInstance instance, string modId, CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(instance.InstallPath)) return Task.FromResult(false);
+        if (string.IsNullOrWhiteSpace(instance.InstallPath) || !Directory.Exists(instance.InstallPath))
+            return Task.FromResult(false);
 
-        var candidateDirs = new List<string> { GetModsDirectory(instance), Path.Combine(instance.InstallPath, "Mods"), Path.Combine(instance.InstallPath, "mods") };
-        var paksDirs = Directory.Exists(instance.InstallPath) ? Directory.GetDirectories(instance.InstallPath, "Paks", SearchOption.AllDirectories) : [];
-        foreach (var p in paksDirs) candidateDirs.Add(Path.Combine(p, "~mods"));
+        var (candidateDirs, _) = ResolveCandidateDirs(instance);
 
         try
         {
-            foreach (var modsDir in candidateDirs.Distinct(StringComparer.OrdinalIgnoreCase))
+            foreach (var modsDir in candidateDirs)
             {
                 if (string.IsNullOrWhiteSpace(modsDir) || !Directory.Exists(modsDir)) continue;
 
@@ -312,15 +392,14 @@ public sealed class UnrealModManager : IModManager
 
     public Task<bool> ToggleModAsync(GameInstance instance, string modId, bool isEnabled, CancellationToken ct = default)
     {
-        if (string.IsNullOrWhiteSpace(instance.InstallPath)) return Task.FromResult(false);
+        if (string.IsNullOrWhiteSpace(instance.InstallPath) || !Directory.Exists(instance.InstallPath))
+            return Task.FromResult(false);
 
-        var candidateDirs = new List<string> { GetModsDirectory(instance), Path.Combine(instance.InstallPath, "Mods"), Path.Combine(instance.InstallPath, "mods") };
-        var paksDirs = Directory.Exists(instance.InstallPath) ? Directory.GetDirectories(instance.InstallPath, "Paks", SearchOption.AllDirectories) : [];
-        foreach (var p in paksDirs) candidateDirs.Add(Path.Combine(p, "~mods"));
+        var (candidateDirs, _) = ResolveCandidateDirs(instance);
 
         try
         {
-            foreach (var modsDir in candidateDirs.Distinct(StringComparer.OrdinalIgnoreCase))
+            foreach (var modsDir in candidateDirs)
             {
                 if (string.IsNullOrWhiteSpace(modsDir) || !Directory.Exists(modsDir)) continue;
 

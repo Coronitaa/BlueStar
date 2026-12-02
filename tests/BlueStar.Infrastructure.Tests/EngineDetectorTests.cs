@@ -253,4 +253,44 @@ public class EngineDetectorTests : IDisposable
         engine.Should().NotBeNull();
         engine.Type.Should().Be(EngineType.Generic);
     }
+
+    [Fact]
+    public async Task DetectEngineAsync_DetectsSourceEngine_NotUnreal_ForCsgo4465480LayoutWithUnrelatedEngineFolder()
+    {
+        var gameDir = Path.Combine(_tempTestDir, "CounterStrikeGlobalOffensive");
+        Directory.CreateDirectory(Path.Combine(gameDir, "csgo", "maps", "workshop"));
+        Directory.CreateDirectory(Path.Combine(gameDir, "bin"));
+        // Even if an unrelated non-UE folder named "Engine" exists (e.g. redist/thirdparty/Engine),
+        // CS:GO must be detected as Source Engine, never Unreal Engine.
+        Directory.CreateDirectory(Path.Combine(gameDir, "thirdparty", "Engine", "docs"));
+
+        File.WriteAllText(Path.Combine(gameDir, "csgo.exe"), "csgo");
+        File.WriteAllText(Path.Combine(gameDir, "csgo", "gameinfo.txt"), "GameInfo {}");
+        File.WriteAllText(Path.Combine(gameDir, "csgo", "pak01_dir.vpk"), "vpk");
+        File.WriteAllText(Path.Combine(gameDir, "bin", "tier0.dll"), "tier0");
+
+        var detector = new EngineDetector(NullLogger<EngineDetector>.Instance);
+        var engine = await detector.DetectEngineAsync(gameDir);
+
+        engine.Should().NotBeNull();
+        engine.Type.Should().Be(EngineType.Source);
+        engine.Name.Should().Be("Source Engine");
+    }
+
+    [Fact]
+    public async Task DetectEngineAsync_DetectsUnityNotSource2_WhenSteamworksTier0S64Present()
+    {
+        var gameDir = Path.Combine(_tempTestDir, "SevenDaysToDie");
+        Directory.CreateDirectory(Path.Combine(gameDir, "7DaysToDie_Data", "Managed"));
+        File.WriteAllText(Path.Combine(gameDir, "7DaysToDie.exe"), "exe");
+        File.WriteAllText(Path.Combine(gameDir, "UnityPlayer.dll"), "unity");
+        File.WriteAllText(Path.Combine(gameDir, "tier0_s64.dll"), "steamworks-redist");
+        File.WriteAllText(Path.Combine(gameDir, "vstdlib_s64.dll"), "steamworks-redist");
+
+        var detector = new EngineDetector(NullLogger<EngineDetector>.Instance);
+        var engine = await detector.DetectEngineAsync(gameDir);
+
+        engine.Should().NotBeNull();
+        engine.Type.Should().Be(EngineType.Unity);
+    }
 }

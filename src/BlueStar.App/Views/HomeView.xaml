@@ -4,16 +4,23 @@
              xmlns:sys="clr-namespace:System;assembly=mscorlib"
              xmlns:vm="clr-namespace:BlueStar.App.ViewModels"
              xmlns:controls="clr-namespace:BlueStar.App.Controls"
+             xmlns:svc="clr-namespace:BlueStar.App.Services"
+             xmlns:conv="clr-namespace:BlueStar.App.Converters"
              xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
              d:DataContext="{d:DesignInstance vm:HomeViewModel}"
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              mc:Ignorable="d"
-             Background="{StaticResource BaseBackgroundBrush}"
+             Background="Transparent"
              Foreground="{StaticResource PrimaryTextBrush}"
-             FontFamily="{StaticResource MainFontFamily}">
+             FontFamily="{DynamicResource MainFontFamily}">
 
 
+
+    <UserControl.Resources>
+        <conv:VariantVisibilityConverter x:Key="VariantVisibility"/>
+        <conv:VariantNumberConverter x:Key="VariantNumber"/>
+    </UserControl.Resources>
 
     <Grid>
         <!-- ═══ MAIN DASHBOARD SCROLLABLE CONTENT ═══ -->
@@ -21,9 +28,7 @@
             <StackPanel Margin="32,24" MaxWidth="1180" HorizontalAlignment="Stretch">
 
                 <!-- ═══ COMPACT GREETING & HERO HEADER ═══ -->
-                <Border Background="{StaticResource SurfaceCardBrush}"
-                        BorderBrush="{StaticResource SubtleBorderBrush}"
-                        BorderThickness="1"
+                <Border Style="{StaticResource SkinnedCard}"
                         CornerRadius="{StaticResource RadiusLg}"
                         Padding="20,14"
                         Margin="0,0,0,16">
@@ -138,7 +143,7 @@
                                             BorderThickness="1"
                                             CornerRadius="{StaticResource RadiusMd}"
                                             Padding="6"
-                                            Width="220"
+                                            Width="248"
                                             SnapsToDevicePixels="True"
                                             UseLayoutRounding="True">
                                         <Border.Effect>
@@ -165,7 +170,7 @@
                                                           Stretch="Uniform" Width="16" Height="16" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                                     <StackPanel Grid.Column="1" Margin="8,0,0,0">
                                                         <TextBlock Text="{DynamicResource String_ImportSteamTitle}" FontWeight="SemiBold" FontSize="13"/>
-                                                        <TextBlock Text="{DynamicResource String_ImportSteamDesc}" FontSize="10" Foreground="{StaticResource SecondaryTextBrush}"/>
+                                                        <TextBlock Text="{DynamicResource String_ImportSteamDesc}" FontSize="10" Foreground="{StaticResource SecondaryTextBrush}" TextWrapping="Wrap"/>
                                                     </StackPanel>
                                                 </Grid>
                                             </Button>
@@ -185,7 +190,7 @@
                                                           Stretch="Uniform" Width="16" Height="16" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                                     <StackPanel Grid.Column="1" Margin="8,0,0,0">
                                                         <TextBlock Text="{DynamicResource String_ImportEpicTitle}" FontWeight="SemiBold" FontSize="13"/>
-                                                        <TextBlock Text="{DynamicResource String_ImportEpicDesc}" FontSize="10" Foreground="{StaticResource SecondaryTextBrush}"/>
+                                                        <TextBlock Text="{DynamicResource String_ImportEpicDesc}" FontSize="10" Foreground="{StaticResource SecondaryTextBrush}" TextWrapping="Wrap"/>
                                                     </StackPanel>
                                                 </Grid>
                                             </Button>
@@ -205,7 +210,7 @@
                                                           Stretch="Uniform" Width="15" Height="15" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                                     <StackPanel Grid.Column="1" Margin="8,0,0,0">
                                                         <TextBlock Text="{DynamicResource String_ImportMicrosoftTitle}" FontWeight="SemiBold" FontSize="13"/>
-                                                        <TextBlock Text="{DynamicResource String_ImportMicrosoftDesc}" FontSize="10" Foreground="{StaticResource SecondaryTextBrush}"/>
+                                                        <TextBlock Text="{DynamicResource String_ImportMicrosoftDesc}" FontSize="10" Foreground="{StaticResource SecondaryTextBrush}" TextWrapping="Wrap"/>
                                                     </StackPanel>
                                                 </Grid>
                                             </Button>
@@ -344,9 +349,7 @@
                 </Grid>
 
                 <!-- Empty State for Instances -->
-                <Border Background="{StaticResource SurfaceCardBrush}"
-                        BorderBrush="{StaticResource SubtleBorderBrush}"
-                        BorderThickness="1"
+                <Border Style="{StaticResource SkinnedCard}"
                         CornerRadius="{StaticResource RadiusLg}"
                         Padding="24"
                         Margin="0,0,0,18"
@@ -359,12 +362,89 @@
                     </StackPanel>
                 </Border>
 
+                <!-- ═══ "Destacado" variant: hero banner of the most recent game ═══ -->
+                <Grid Visibility="{Binding Home, Source={x:Static svc:PageLayoutState.Current}, Converter={StaticResource VariantVisibility}, ConverterParameter=featured}">
+                <Border Margin="0,0,0,18" Height="230"
+                        CornerRadius="{StaticResource RadiusLg}"
+                        Background="{StaticResource SurfaceCardBrush}"
+                        Cursor="Hand" Focusable="True" FocusVisualStyle="{x:Null}"
+                        DataContext="{Binding RecentInstances[0], FallbackValue={x:Null}}">
+                    <Border.InputBindings>
+                        <MouseBinding MouseAction="LeftClick"
+                                      Command="{Binding DataContext.ManageInstanceCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                      CommandParameter="{Binding}"/>
+                        <KeyBinding Key="Enter"
+                                    Command="{Binding DataContext.ManageInstanceCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                    CommandParameter="{Binding}"/>
+                    </Border.InputBindings>
+                    <Border.Style>
+                        <Style TargetType="Border">
+                            <Setter Property="BorderBrush" Value="{StaticResource SubtleBorderBrush}"/>
+                            <Setter Property="BorderThickness" Value="1"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding}" Value="{x:Null}">
+                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                </DataTrigger>
+                                <Trigger Property="IsMouseOver" Value="True">
+                                    <Setter Property="BorderBrush" Value="{StaticResource AccentBrush}"/>
+                                </Trigger>
+                                <Trigger Property="IsKeyboardFocused" Value="True">
+                                    <Setter Property="BorderBrush" Value="{StaticResource AccentBrush}"/>
+                                    <Setter Property="BorderThickness" Value="2"/>
+                                </Trigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Border.Style>
+                    <Grid>
+                        <!-- Background-brush art follows the rounded corners, so it can't overflow them -->
+                        <Border CornerRadius="{StaticResource RadiusLg}">
+                            <Border.Background>
+                                <ImageBrush ImageSource="{Binding FeaturedImageUrl, Converter={StaticResource HeroImageConverter}}"
+                                            Stretch="UniformToFill" AlignmentY="Center"
+                                            RenderOptions.BitmapScalingMode="HighQuality"/>
+                            </Border.Background>
+                        </Border>
+                        <Border CornerRadius="{StaticResource RadiusLg}">
+                            <Border.Background>
+                                <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                                    <GradientStop Color="#E6000000" Offset="0"/>
+                                    <GradientStop Color="#00000000" Offset="0.75"/>
+                                </LinearGradientBrush>
+                            </Border.Background>
+                        </Border>
+                        <StackPanel VerticalAlignment="Bottom" HorizontalAlignment="Left" Margin="28,0,28,24" MaxWidth="560">
+                            <TextBlock Text="{DynamicResource String_PageFeaturedContinue}" Style="{StaticResource CaptionBold}"
+                                       Foreground="{StaticResource AccentBrush}" Margin="0,0,0,4"/>
+                            <TextBlock Text="{Binding Name}" Style="{StaticResource H1}" Foreground="#FFFFFF"
+                                       TextTrimming="CharacterEllipsis" Margin="0,0,0,14"/>
+                            <Button Style="{StaticResource PlayButton}" HorizontalAlignment="Left" Padding="22,9"
+                                    Command="{Binding DataContext.PlayInstanceCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                    CommandParameter="{Binding}">
+                                <StackPanel Orientation="Horizontal">
+                                    <Path Data="{StaticResource IconPlay}" Fill="{StaticResource PlayOnBrush}" Stretch="Uniform" Width="12" Height="12" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                                    <TextBlock Text="{DynamicResource String_Play}" FontWeight="Bold" FontSize="14" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+                    </Grid>
+                </Border>
+                </Grid>
+
                 <!-- Recent Cards Carousel (Uniform 310x290 Size with Lateral Hover Controls & Top-Right Update Badge) -->
-                <Grid x:Name="RecentCarouselContainer" Margin="0,0,0,18">
+                <Grid x:Name="RecentCarouselContainer" Margin="0,0,0,18" RenderTransformOrigin="0,0">
+                    <!-- "Compacto" variant: smaller, denser cards -->
+                    <Grid.LayoutTransform>
+                        <ScaleTransform ScaleX="{Binding Home, Source={x:Static svc:PageLayoutState.Current}, Converter={StaticResource VariantNumber}, ConverterParameter='compact:0.8'}"
+                                        ScaleY="{Binding Home, Source={x:Static svc:PageLayoutState.Current}, Converter={StaticResource VariantNumber}, ConverterParameter='compact:0.8'}"/>
+                    </Grid.LayoutTransform>
                     <ScrollViewer x:Name="RecentInstancesScrollViewer"
                                   HorizontalScrollBarVisibility="Hidden"
                                   VerticalScrollBarVisibility="Disabled"
-                                  Padding="0,0,0,4">
+                                  Padding="0,0,0,4"
+                                  PreviewMouseLeftButtonDown="OnRecentInstancesPreviewMouseLeftButtonDown"
+                                  PreviewMouseMove="OnRecentInstancesPreviewMouseMove"
+                                  PreviewMouseLeftButtonUp="OnRecentInstancesPreviewMouseLeftButtonUp"
+                                  LostMouseCapture="OnRecentInstancesLostMouseCapture">
                         <ItemsControl ItemsSource="{Binding RecentInstances}">
                             <ItemsControl.ItemsPanel>
                                 <ItemsPanelTemplate>
@@ -374,12 +454,11 @@
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate>
                                     <Border Style="{StaticResource InteractiveCard}" Width="340" Margin="0,0,14,0"
-                                            Padding="0" ClipToBounds="True">
-                                        <Border.InputBindings>
-                                            <MouseBinding MouseAction="LeftClick"
-                                                          Command="{Binding DataContext.ManageInstanceCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                                          CommandParameter="{Binding}"/>
-                                        </Border.InputBindings>
+                                            Padding="0" ClipToBounds="True"
+                                            Focusable="True"
+                                            FocusVisualStyle="{StaticResource ModernFocusVisual}"
+                                            AutomationProperties.Name="{Binding Name}"
+                                            KeyDown="OnRecentCardKeyDown">
                                         <Grid>
                                             <Grid.RowDefinitions>
                                                 <RowDefinition Height="145"/>
@@ -395,7 +474,7 @@
                                                     <Path Data="{StaticResource IconGamepad}" Fill="{StaticResource MutedTextBrush}" Stretch="Uniform" Width="36" Height="36" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                                     <Border CornerRadius="11,11,0,0">
                                                         <Border.Background>
-                                                            <ImageBrush ImageSource="{Binding HeaderImageUrl, Converter={StaticResource CachedImageConverter}}"
+                                                            <ImageBrush controls:AsyncImage.Url="{Binding HeaderImageUrl}"
                                                                         Stretch="UniformToFill"
                                                                         RenderOptions.BitmapScalingMode="HighQuality"/>
                                                         </Border.Background>
@@ -404,7 +483,7 @@
                                                     <!-- 🔔 TOP-RIGHT GAME UPDATE BADGE -->
                                                     <Border HorizontalAlignment="Right" VerticalAlignment="Top"
                                                             Margin="0,8,8,0"
-                                                            Background="#EA580C"
+                                                            Background="#C2410C"
                                                             BorderBrush="#F59E0B"
                                                             BorderThickness="1"
                                                             CornerRadius="{StaticResource RadiusSm}"
@@ -431,9 +510,22 @@
 
                                                 <!-- Title, Origin Icons & Play Stats -->
                                                 <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,8,0">
-                                                    <DockPanel LastChildFill="True">
-                                                        <!-- Origin Icons docked right of title -->
-                                                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <Grid HorizontalAlignment="Left">
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="*"/>
+                                                            <ColumnDefinition Width="Auto"/>
+                                                        </Grid.ColumnDefinitions>
+
+                                                        <TextBlock Grid.Column="0"
+                                                                   Text="{Binding Name}"
+                                                                   Style="{StaticResource H3}"
+                                                                   FontSize="14"
+                                                                   TextTrimming="CharacterEllipsis"
+                                                                   ToolTip="{Binding Name}"
+                                                                   VerticalAlignment="Center"/>
+
+                                                        <!-- Origin Icons right next to title -->
+                                                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
                                                             <!-- Steam Game Icon -->
                                                             <Path Data="{StaticResource IconSteam}" Fill="#66C0F4"
                                                                   Stretch="Uniform" Width="13" Height="13"
@@ -463,14 +555,7 @@
                                                                   Visibility="{Binding IsImportedFolder, Converter={StaticResource BoolToVisibilityConverter}}"
                                                                   ToolTip="{DynamicResource String_ImportedFolderTooltip}"/>
                                                         </StackPanel>
-
-                                                        <TextBlock Text="{Binding Name}"
-                                                                   Style="{StaticResource H3}"
-                                                                   FontSize="14"
-                                                                   TextTrimming="CharacterEllipsis"
-                                                                   ToolTip="{Binding Name}"
-                                                                   VerticalAlignment="Center"/>
-                                                    </DockPanel>
+                                                    </Grid>
 
                                                     <!-- Last played and total playtime -->
                                                     <TextBlock Text="{Binding Converter={StaticResource InstancePlayStatsConverter}}"
@@ -481,8 +566,12 @@
 
                                                 <!-- Remaining Action Buttons to the right of the name -->
                                                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                                                    <!-- Update Available Button — only shown when update is available -->
+                                                    <!-- Update Available Button — only shown when update is available; sized to match Play height -->
                                                     <Button Style="{StaticResource UpdateActionButton}"
+                                                            Width="30"
+                                                            Height="30"
+                                                            Padding="6"
+                                                            VerticalAlignment="Center"
                                                             ToolTip="{DynamicResource String_UpdateAvailableDownloadTooltip}"
                                                             Visibility="{Binding HasUpdateAvailable, Converter={StaticResource BoolToVisibilityConverter}}"
                                                             Command="{Binding DataContext.CheckDepotBoxUpdatesCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
@@ -494,7 +583,9 @@
                                                     </Button>
 
                                                     <!-- Play / Install Button in aqua green -->
-                                                    <Button Padding="14,6"
+                                                    <Button Height="30"
+                                                            Padding="14,0"
+                                                            VerticalAlignment="Center"
                                                             FontSize="12"
                                                             Command="{Binding DataContext.PlayInstanceCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
                                                             CommandParameter="{Binding}"
@@ -504,15 +595,16 @@
                                                                 <Setter Property="Content">
                                                                     <Setter.Value>
                                                                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                                                            <Path Data="{StaticResource IconPlay}" Fill="#FFFFFF" Stretch="Uniform" Width="10" Height="10" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                                                            <Path Data="{StaticResource IconPlay}" Fill="{StaticResource PlayOnBrush}" Stretch="Uniform" Width="10" Height="10" Margin="0,0,6,0" VerticalAlignment="Center"/>
                                                                             <TextBlock Text="{DynamicResource String_Play}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"/>
                                                                         </StackPanel>
                                                                     </Setter.Value>
                                                                 </Setter>
                                                                 <Style.Triggers>
                                                                     <DataTrigger Binding="{Binding IsNotInstalled}" Value="True">
-                                                                        <Setter Property="Content" Value="📥 Install"/>
+                                                                        <Setter Property="Content" Value="{DynamicResource String_InstallShort}"/>
                                                                         <Setter Property="Background" Value="{StaticResource AccentHoverBrush}"/>
+                                                                        <Setter Property="Foreground" Value="{StaticResource AccentHoverOnBrush}"/>
                                                                     </DataTrigger>
                                                                 </Style.Triggers>
                                                             </Style>
@@ -597,9 +689,7 @@
                 </Grid>
 
                 <!-- ═══ 2. UNIFIED DISCOVERY & QUICK CATALOG EXPLORER ═══ -->
-                <Border Background="{StaticResource SurfaceCardBrush}"
-                        BorderBrush="{StaticResource SubtleBorderBrush}"
-                        BorderThickness="1"
+                <Border Style="{StaticResource SkinnedCard}"
                         CornerRadius="{StaticResource RadiusLg}"
                         Padding="22,18"
                         Margin="0,0,0,24">
@@ -919,7 +1009,7 @@
                                                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                                             <Border CornerRadius="11,11,0,0">
                                                                 <Border.Background>
-                                                                    <ImageBrush ImageSource="{Binding HeaderImageUrl, Converter={StaticResource CachedImageConverter}}"
+                                                                    <ImageBrush controls:AsyncImage.Url="{Binding HeaderImageUrl}"
                                                                                 Stretch="UniformToFill"
                                                                                 RenderOptions.BitmapScalingMode="HighQuality"/>
                                                                 </Border.Background>
@@ -985,7 +1075,7 @@
                                                     <!-- OS Platforms Tags -->
                                                     <WrapPanel Grid.Row="3" Orientation="Horizontal" Margin="16,2,16,0">
                                                         <Border CornerRadius="{StaticResource RadiusSm}" Padding="6,2" Margin="0,0,5,4"
-                                                                Background="#201B90FF" BorderBrush="#501B90FF" BorderThickness="1"
+                                                                Background="{StaticResource AccentTint20Brush}" BorderBrush="{StaticResource AccentTint50Brush}" BorderThickness="1"
                                                                 Visibility="{Binding HasWindows, Converter={StaticResource BoolToVisibilityConverter}}">
                                                             <TextBlock Text="⊞ Windows" FontSize="10" FontWeight="Normal" Foreground="{StaticResource AccentBrush}"/>
                                                         </Border>

@@ -27,7 +27,6 @@ public static class BlueStarServiceCollectionExtensions
         services.AddSingleton<IBackgroundTaskService, BlueStar.Infrastructure.Services.BackgroundTaskService>();
         services.AddSingleton<ITagsService, BlueStar.Infrastructure.Services.TagsService>();
         services.AddSingleton<IEmulatorLifecycleService, BlueStar.Infrastructure.Services.EmulatorLifecycleService>();
-        services.AddSingleton<ILicenseService, BlueStar.Infrastructure.Services.LicenseService>();
         if (OperatingSystem.IsWindows())
             services.AddSingleton<ISecureStorage, SecureStorage>();
         else
@@ -36,6 +35,14 @@ public static class BlueStarServiceCollectionExtensions
         services.AddSingleton<ICacheService, FileCacheService>();
         services.AddSingleton<IInstanceManager, InstanceManager>();
         services.AddSingleton<GameImportService>();
+        services.AddSingleton<IBluMembership, BlueStar.Infrastructure.Services.BluMembershipService>();
+        // BLU activation: no redirects or cookies; a singleton, so its own writes to the licence are serialised.
+        services.AddHttpClient(BlueStar.Infrastructure.Services.BluActivationService.HttpClientName,
+                client => client.DefaultRequestHeaders.UserAgent.ParseAdd("BlueStar"))
+            .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false });
+        services.AddSingleton<IBluActivation>(sp => new BlueStar.Infrastructure.Services.BluActivationService(
+            sp.GetRequiredService<System.Net.Http.IHttpClientFactory>()
+                .CreateClient(BlueStar.Infrastructure.Services.BluActivationService.HttpClientName)));
         services.AddSingleton<DepotBoxLuaParser>();
         services.AddSingleton<BlueStar.Infrastructure.DepotBox.DepotBoxKeyImporter>();
 
@@ -61,6 +68,13 @@ public static class BlueStarServiceCollectionExtensions
             client.BaseAddress = new Uri("https://depotbox.lol");
             client.Timeout = TimeSpan.FromMinutes(15); // ZIPs are built on-the-fly
             client.DefaultRequestHeaders.UserAgent.ParseAdd("BlueStar/1.2.3");
+        });
+
+        services.AddHttpClient<IHubcapApiClient, BlueStar.Infrastructure.Hubcap.HubcapApiClient>(client =>
+        {
+            client.BaseAddress = new Uri(BlueStar.Infrastructure.Hubcap.HubcapApiClient.DefaultBaseUrl);
+            client.Timeout = TimeSpan.FromMinutes(5);
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("BlueStar/1.7");
         });
 
         services.AddHttpClient<SteamStoreApiClient>(client =>
@@ -120,6 +134,7 @@ public static class BlueStarServiceCollectionExtensions
         // Engine & Modding & Emulator services
         services.AddSingleton<IEngineDetector, BlueStar.Infrastructure.Engine.EngineDetector>();
         services.AddHttpClient<IBepInExService, BlueStar.Infrastructure.Mods.BepInExService>();
+        services.AddHttpClient<IUe4ssService, BlueStar.Infrastructure.Mods.Ue4ss.Ue4ssService>();
         services.AddHttpClient<BlueStar.Infrastructure.Workshop.SteamCmdWorkshopClient>();
         services.AddHttpClient<IWorkshopService, BlueStar.Infrastructure.Workshop.WorkshopService>();
         services.AddSingleton<IModLedgerStore, BlueStar.Infrastructure.Mods.Installation.JsonModLedgerStore>();
@@ -134,6 +149,7 @@ public static class BlueStarServiceCollectionExtensions
             client.Timeout = TimeSpan.FromSeconds(20);
         });
         services.AddSingleton<ISteamStatusService, BlueStar.Infrastructure.Steam.SteamStatusService>();
+        services.AddSingleton<ISteamActiveUserTokenProvider, BlueStar.Infrastructure.Steam.SteamClientSessionTokenProvider>();
         services.AddSingleton<IModManager, BlueStar.Infrastructure.Mods.DescriptorModManager>();
         services.AddSingleton<IModManager, BlueStar.Infrastructure.Mods.UnrealModManager>();
         services.AddSingleton<IModManager, BlueStar.Infrastructure.Mods.UnityModManager>();
@@ -144,7 +160,8 @@ public static class BlueStarServiceCollectionExtensions
         services.AddSingleton<IEmulatorRegistry, BlueStar.Infrastructure.Emulators.EmulatorRegistry>();
         services.AddHttpClient<IEmulatorRatingService, BlueStar.Infrastructure.Emulators.EmulatorRatingService>();
         services.AddHttpClient<IReFixUpdateService, BlueStar.Infrastructure.Emulators.ReFixUpdateService>();
-        services.AddHttpClient<IPrerequisiteService, BlueStar.Infrastructure.Services.PrerequisiteService>();
+        if (OperatingSystem.IsWindows())
+            services.AddHttpClient<IPrerequisiteService, BlueStar.Infrastructure.Services.PrerequisiteService>();
         services.AddSingleton<IGameFixDeployService, BlueStar.Infrastructure.Services.GameFixDeployService>();
         services.AddSingleton<BlueStar.Infrastructure.Emulators.ReFixInstanceService>();
         if (OperatingSystem.IsLinux())
@@ -163,6 +180,7 @@ public static class BlueStarServiceCollectionExtensions
         services.AddSingleton<BlueStar.Infrastructure.Providers.Manifest.LocalCacheManifestProvider>();
         services.AddSingleton<BlueStar.Infrastructure.Providers.Manifest.DepotBoxManifestProvider>();
         services.AddSingleton<BlueStar.Infrastructure.Providers.Manifest.ManifestHubProvider>();
+        services.AddSingleton<BlueStar.Infrastructure.Providers.Manifest.HubcapManifestProvider>();
 
         // Multi-Provider Manifest Registry
         services.AddSingleton<IManifestRegistry>(sp =>
@@ -175,7 +193,8 @@ public static class BlueStarServiceCollectionExtensions
             {
                 sp.GetRequiredService<BlueStar.Infrastructure.Providers.Manifest.LocalCacheManifestProvider>(),
                 sp.GetRequiredService<BlueStar.Infrastructure.Providers.Manifest.DepotBoxManifestProvider>(),
-                sp.GetRequiredService<BlueStar.Infrastructure.Providers.Manifest.ManifestHubProvider>()
+                sp.GetRequiredService<BlueStar.Infrastructure.Providers.Manifest.ManifestHubProvider>(),
+                sp.GetRequiredService<BlueStar.Infrastructure.Providers.Manifest.HubcapManifestProvider>()
             };
             return new BlueStar.Infrastructure.Services.ManifestRegistry(providers, cache, logger, coordinator, metrics);
         });

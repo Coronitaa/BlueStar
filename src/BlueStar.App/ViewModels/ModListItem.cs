@@ -22,8 +22,11 @@ public sealed partial class ModListItem : ObservableObject
 
     public bool IsManaged { get; init; }
 
-    /// <summary>Whether this mod resides in the BepInEx plugins folder or comes from Thunderstore.</summary>
+    /// <summary>Whether this mod resides in the BepInEx plugins folder or UE4SS mods folder, or comes from Thunderstore.</summary>
     public bool IsBepInEx { get; init; }
+
+    /// <summary>Loader kind when managed/detected under a loader folder ("BepInEx", "UE4SS"), or null for native/workshop mods.</summary>
+    public string? LoaderKind { get; init; }
 
     /// <summary>File or folder of an unmanaged mod.</summary>
     public string? LegacyPath { get; init; }
@@ -50,7 +53,7 @@ public sealed partial class ModListItem : ObservableObject
         ? "IconSteam"
         : (SourceLabel.Contains("Thunderstore", System.StringComparison.OrdinalIgnoreCase) || Detail?.Contains("Thunderstore", System.StringComparison.OrdinalIgnoreCase) == true)
             ? "IconBolt"
-            : (IsBepInEx || SourceLabel.Contains("BepInEx", System.StringComparison.OrdinalIgnoreCase) || Detail?.Contains("BepInEx", System.StringComparison.OrdinalIgnoreCase) == true)
+            : (IsBepInEx || !string.IsNullOrWhiteSpace(LoaderKind) || SourceLabel.Contains("BepInEx", System.StringComparison.OrdinalIgnoreCase) || SourceLabel.Contains("UE4SS", System.StringComparison.OrdinalIgnoreCase) || Detail?.Contains("BepInEx", System.StringComparison.OrdinalIgnoreCase) == true)
                 ? "IconEngine"
                 : "IconMod";
 }

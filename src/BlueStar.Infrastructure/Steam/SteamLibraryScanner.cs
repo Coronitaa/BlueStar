@@ -128,6 +128,13 @@ public static class SteamLibraryScanner
         return false;
     }
 
+    /// <summary>Every Steam library (the Steam folder plus each "path" in libraryfolders.vdf), empty when Steam is not installed.</summary>
+    public static IReadOnlyList<string> GetAllLibraryFolders()
+    {
+        var steamPath = ShortcutHelper.GetSteamPath();
+        return string.IsNullOrWhiteSpace(steamPath) ? [] : GetLibraryFolders(steamPath);
+    }
+
     private static List<string> GetLibraryFolders(string mainSteamPath)
     {
         var folders = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { mainSteamPath };

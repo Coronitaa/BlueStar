@@ -12,8 +12,8 @@
         Topmost="True">
 
     <Border CornerRadius="14"
-            Background="#0E0E12"
-            BorderBrush="#24242E"
+            Background="{StaticResource TopBarBackgroundBrush}"
+            BorderBrush="{StaticResource SurfaceCardElevatedBrush}"
             BorderThickness="1">
         <Border.Effect>
             <DropShadowEffect BlurRadius="28" ShadowDepth="0" Opacity="0.55" Color="#000000"/>
@@ -28,7 +28,7 @@
 
             <!-- Mark -->
             <StackPanel Grid.Row="0" Orientation="Horizontal" HorizontalAlignment="Center">
-                <Border Width="34" Height="34" CornerRadius="8" Background="#1B90FF" Margin="0,0,12,0">
+                <Border Width="34" Height="34" CornerRadius="8" Background="{StaticResource AccentBrush}" Margin="0,0,12,0">
                     <TextBlock Text="★" FontSize="19" Foreground="White"
                                HorizontalAlignment="Center" VerticalAlignment="Center"/>
                 </Border>
@@ -38,7 +38,7 @@
             </StackPanel>
 
             <TextBlock Grid.Row="1" x:Name="VersionText"
-                       Text="1.6.6"
+                       Text="1.7.0"
                        FontSize="11" Foreground="#5E5E6C"
                        HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,8,0,0"
                        FontFamily="Consolas, Cascadia Code, monospace"/>
@@ -52,9 +52,9 @@
                            FontFamily="Segoe UI, Inter, Arial, sans-serif"/>
 
                 <!-- Indeterminate sweep: startup has no measurable total -->
-                <Border Height="4" CornerRadius="2" Background="#1B1B22" ClipToBounds="True">
+                <Border Height="4" CornerRadius="2" Background="{StaticResource SurfaceInputBrush}" ClipToBounds="True">
                     <Border x:Name="Sweep" Width="120" Height="4" CornerRadius="2"
-                            HorizontalAlignment="Left" Background="#1B90FF">
+                            HorizontalAlignment="Left" Background="{StaticResource AccentBrush}">
                         <Border.RenderTransform>
                             <TranslateTransform x:Name="SweepTransform" X="-120"/>
                         </Border.RenderTransform>

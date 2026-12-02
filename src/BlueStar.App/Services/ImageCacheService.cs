@@ -119,9 +119,28 @@ public sealed class ImageCacheService
         return false;
     }
 
+    private const int MaxNegativeCacheSize = 512;
+
     private void MarkNegativeCache(string key)
     {
-        _negativeCache[key] = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + NegativeCacheTtlSeconds;
+        var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (_negativeCache.Count >= MaxNegativeCacheSize)
+        {
+            foreach (var kv in _negativeCache)
+            {
+                if (now >= kv.Value)
+                    _negativeCache.TryRemove(kv.Key, out _);
+            }
+            if (_negativeCache.Count >= MaxNegativeCacheSize)
+            {
+                foreach (var kv in _negativeCache)
+                {
+                    _negativeCache.TryRemove(kv.Key, out _);
+                    if (_negativeCache.Count < MaxNegativeCacheSize / 2) break;
+                }
+            }
+        }
+        _negativeCache[key] = now + NegativeCacheTtlSeconds;
     }
 
     /// <summary>
@@ -200,7 +219,7 @@ public sealed class ImageCacheService
 
         if (targetAppId > 0)
         {
-            var localSteamBitmap = TryLoadFromLocalSteamCache(targetAppId, key, diskPath);
+            var localSteamBitmap = TryLoadFromLocalSteamCache(targetAppId, key, diskPath, IsPosterUrl(url));
             if (localSteamBitmap != null)
             {
                 return localSteamBitmap;
@@ -213,7 +232,7 @@ public sealed class ImageCacheService
             return null;
         }
 
-        // 6. Asynchronous WPF Native Image Downloader for ValueConverters (CachedImageConverter)
+        // 6. Asynchronous WPF Native Image Downloader (callers that need a synchronous ImageSource; XAML uses AsyncImage)
         try
         {
             if (Uri.TryCreate(primaryUrl, UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
@@ -376,7 +395,7 @@ public sealed class ImageCacheService
 
         try
         {
-            var task = _inFlightTasks.GetOrAdd(key, k => LoadImageCoreAsync(k, url, appId));
+            var task = _inFlightTasks.GetOrAdd(key, k => Task.Run(() => LoadImageCoreAsync(k, url, appId)));
             return await task.WaitAsync(cancellationToken).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
@@ -449,7 +468,7 @@ public sealed class ImageCacheService
 
             if (targetAppId > 0)
             {
-                var localSteamBitmap = TryLoadFromLocalSteamCache(targetAppId, key, diskPath);
+                var localSteamBitmap = TryLoadFromLocalSteamCache(targetAppId, key, diskPath, IsPosterUrl(url));
                 if (localSteamBitmap != null)
                 {
                     return localSteamBitmap;
@@ -580,7 +599,7 @@ public sealed class ImageCacheService
         return null;
     }
 
-    private BitmapSource? TryLoadFromLocalSteamCache(uint appId, string key, string diskPath)
+    private BitmapSource? TryLoadFromLocalSteamCache(uint appId, string key, string diskPath, bool poster)
     {
         if (appId == 0) return null;
 
@@ -595,6 +614,7 @@ public sealed class ImageCacheService
             var appIdStr = appId.ToString();
 
             string[] candidates = [
+                .. poster ? new[] { Path.Combine(libraryCache, appIdStr, "library_600x900.jpg"), Path.Combine(libraryCache, $"{appIdStr}_library_600x900.jpg") } : [],
                 Path.Combine(libraryCache, appIdStr, "header.jpg"),
                 Path.Combine(libraryCache, $"{appIdStr}_header.jpg"),
                 Path.Combine(libraryCache, appIdStr, "library_hero.jpg"),
@@ -675,6 +695,48 @@ public sealed class ImageCacheService
         });
     }
 
+    private const int HeroDecodeWidth = 1920;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, ImageSource> _heroCache = new();
+    private const int MaxHeroImages = 4;
+
+    /// <summary>
+    /// Full-width banner art. The shared cache decodes (and re-encodes to disk) at 300px, which
+    /// looks blurry when stretched across a hero; this path decodes at <see cref="HeroDecodeWidth"/>.
+    /// Call on the UI thread (BitmapImage download is async and updates the bound brush itself).
+    /// </summary>
+    public ImageSource? GetOrLoadHeroImage(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url)) return null;
+        if (_heroCache.TryGetValue(url, out var cached)) return cached;
+
+        try
+        {
+            var path = url.StartsWith("file:", StringComparison.OrdinalIgnoreCase) && Uri.TryCreate(url, UriKind.Absolute, out var fileUri)
+                ? fileUri.LocalPath : url;
+            var bmp = new BitmapImage();
+            bmp.BeginInit();
+            bmp.CacheOption = BitmapCacheOption.OnLoad;
+            bmp.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
+            bmp.DecodePixelWidth = HeroDecodeWidth;
+            if (File.Exists(path))
+                bmp.UriSource = new Uri(path, UriKind.Absolute);
+            else if (Uri.TryCreate(url, UriKind.Absolute, out var remote) && (remote.Scheme == Uri.UriSchemeHttp || remote.Scheme == Uri.UriSchemeHttps))
+                bmp.UriSource = remote;
+            else
+                return null;
+            bmp.EndInit();
+            if (!bmp.IsDownloading && bmp.CanFreeze) bmp.Freeze();
+            // shortcut: wholesale clear at the cap instead of LRU; ~5 MB per 1920 px hero, only a few are on screen at once.
+            if (_heroCache.Count >= MaxHeroImages) _heroCache.Clear();
+            _heroCache[url] = bmp;
+            return bmp;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     private static BitmapSource? CreateFrozenBitmap(byte[] bytes, int decodePixelWidth = 300)
     {
         if (bytes == null || bytes.Length < 100) return null;
@@ -709,8 +771,10 @@ public sealed class ImageCacheService
             if (IsCanonicalArtworkUrl(trimmed))
             {
                 var match = SteamAppIdRegex.Match(trimmed);
-                if (match.Success) return $"steam_app_{match.Groups["appid"].Value}";
-                if (appId > 0) return $"steam_app_{appId}";
+                // The vertical poster is its own entry: sharing the app's key would hand it the landscape header.
+                var kind = IsPosterUrl(trimmed) ? "_poster" : "";
+                if (match.Success) return $"steam_app_{match.Groups["appid"].Value}{kind}";
+                if (appId > 0) return $"steam_app_{appId}{kind}";
             }
 
             return trimmed;
@@ -757,6 +821,8 @@ public sealed class ImageCacheService
             catch { }
         }
     }
+
+    private static bool IsPosterUrl(string? url) => url?.Contains("library_600x900", StringComparison.OrdinalIgnoreCase) == true;
 
     private static bool IsCanonicalArtworkUrl(string url)
     {

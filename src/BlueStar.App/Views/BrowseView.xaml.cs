@@ -54,8 +54,7 @@ public partial class BrowseView : UserControl
         ResultsScroller.ScrollChanged += OnResultsScrollChanged;
 
         Attach(DataContext as BrowseViewModel);
-
-        UpdateLoadingOverlay(_viewModel?.IsFirstLoad ?? false, immediate: false);
+        if (StorePageView.CoreWebView2 != null) HookStorePageEvents(); // re-attach after OnUnloaded
 
         Dispatcher.InvokeAsync(() =>
         {
@@ -83,6 +82,7 @@ public partial class BrowseView : UserControl
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
         ResultsScroller.ScrollChanged -= OnResultsScrollChanged;
+        UnhookStorePageEvents();
 
         if (_viewModel != null)
         {
@@ -102,7 +102,6 @@ public partial class BrowseView : UserControl
         if (_viewModel != null)
         {
             _viewModel.PropertyChanged += OnViewModelPropertyChanged;
-            UpdateLoadingOverlay(_viewModel.IsFirstLoad, immediate: false);
         }
     }
 
@@ -134,12 +133,6 @@ public partial class BrowseView : UserControl
         if (!Dispatcher.CheckAccess())
         {
             Dispatcher.InvokeAsync(() => OnViewModelPropertyChanged(sender, e));
-            return;
-        }
-
-        if (e.PropertyName == nameof(BrowseViewModel.IsFirstLoad))
-        {
-            UpdateLoadingOverlay(_viewModel?.IsFirstLoad ?? false);
             return;
         }
 
@@ -204,6 +197,7 @@ public partial class BrowseView : UserControl
             }
 
             await EnsureWebViewAsync().ConfigureAwait(true);
+            HookStorePageEvents();
             WebViewFallbackOverlay.Visibility = Visibility.Collapsed;
             StorePageView.Visibility = Visibility.Visible;
 
@@ -280,13 +274,31 @@ public partial class BrowseView : UserControl
                 }
             };
 
-            StorePageView.CoreWebView2.SourceChanged += OnStorePageNavigated;
-            StorePageView.NavigationCompleted += OnStorePageNavigationCompleted;
-
             _ = BlueStar.App.Services.SteamWebSessionHelper.TrySyncSteamCookiesAsync(StorePageView.CoreWebView2);
         }
 
         _webViewReady = true;
+    }
+
+    // Called on every visit: the page is reused, so handlers are detached in OnUnloaded and
+    // re-attached here. Detach-then-attach keeps repeated calls from double-subscribing.
+    private void HookStorePageEvents()
+    {
+        StorePageView.NavigationCompleted -= OnStorePageNavigationCompleted;
+        StorePageView.NavigationCompleted += OnStorePageNavigationCompleted;
+
+        if (StorePageView.CoreWebView2 is { } core)
+        {
+            core.SourceChanged -= OnStorePageNavigated;
+            core.SourceChanged += OnStorePageNavigated;
+        }
+    }
+
+    private void UnhookStorePageEvents()
+    {
+        StorePageView.NavigationCompleted -= OnStorePageNavigationCompleted;
+        if (StorePageView.CoreWebView2 is { } core)
+            core.SourceChanged -= OnStorePageNavigated;
     }
 
     private void OnStorePageNavigated(object? sender, CoreWebView2SourceChangedEventArgs e)
@@ -332,14 +344,6 @@ public partial class BrowseView : UserControl
         }
 
         _ = _viewModel.UpdateDetailTargetFromWebAsync(appId, extractedName, uri);
-    }
-
-    // ── Explore Loading Overlay Control (Disabled in favor of in-place Skeleton cards) ──
-    private void UpdateLoadingOverlay(bool isLoading, bool immediate = false)
-    {
-        if (ExploreLoadingOverlay == null) return;
-        ExploreLoadingOverlay.Visibility = Visibility.Collapsed;
-        ExploreLoadingOverlay.IsHitTestVisible = false;
     }
 
     // ── Random Pick Dice Animations ──────────────────────────────────────

@@ -1671,4 +1671,72 @@ public class BepInExAndWorkshopTests : IDisposable
             try { if (Directory.Exists(tempInstall)) Directory.Delete(tempInstall, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public async Task Csgo4465480_HasWorkshopSupportIsFalse_AndResolvesSourceWorkshopDirectoryWhenPresent()
+    {
+        var csgoDir = Path.Combine(_tempTestDir, "CSGO_4465480");
+        var workshopMapsDir = Path.Combine(csgoDir, "csgo", "maps", "workshop");
+        Directory.CreateDirectory(workshopMapsDir);
+        Directory.CreateDirectory(Path.Combine(csgoDir, "bin"));
+        File.WriteAllText(Path.Combine(csgoDir, "csgo.exe"), "csgo");
+        File.WriteAllText(Path.Combine(csgoDir, "csgo", "gameinfo.txt"), "GameInfo {}");
+        File.WriteAllText(Path.Combine(csgoDir, "bin", "tier0.dll"), "tier0");
+
+        var workshopService = new WorkshopService(new HttpClient(), NullLogger<WorkshopService>.Instance);
+        var hasDirectWorkshop = await workshopService.HasWorkshopSupportAsync(4465480);
+        hasDirectWorkshop.Should().BeFalse();
+
+        var instance = new BlueStar.Core.Models.GameInstance
+        {
+            Id = Guid.NewGuid(),
+            Name = "Counter-Strike: Global Offensive",
+            AppId = 4465480,
+            InstallPath = csgoDir,
+            Engine = new BlueStar.Core.Models.EngineInfo { Id = "source", Name = "Source Engine", Type = BlueStar.Core.Models.EngineType.Source }
+        };
+
+        var resolution = GameModPathResolver.ResolveModPaths(instance);
+        resolution.WorkshopDirectory.Should().Be(workshopMapsDir);
+        resolution.PrimaryDirectory.Should().Be(workshopMapsDir);
+        resolution.ScanDirectories.Should().Contain(workshopMapsDir);
+    }
+
+    [Fact]
+    public async Task NestedUnityDepot_DoesNotReportBaseOrGameRootAsWorkshop_AndFindsNestedBepInEx()
+    {
+        var installRoot = Path.Combine(_tempTestDir, "HowToFishOuter");
+        var nestedRoot = Path.Combine(installRoot, "How to Fish");
+        var dataDir = Path.Combine(nestedRoot, "How to Fish_Data");
+        var bepPlugins = Path.Combine(nestedRoot, "BepInEx", "plugins");
+        Directory.CreateDirectory(Path.Combine(installRoot, ".DepotDownloader"));
+        Directory.CreateDirectory(dataDir);
+        Directory.CreateDirectory(bepPlugins);
+        File.WriteAllText(Path.Combine(nestedRoot, "How to Fish.exe"), "exe");
+        File.WriteAllText(Path.Combine(nestedRoot, "UnityPlayer.dll"), "unity");
+        File.WriteAllText(Path.Combine(bepPlugins, "NestedPlugin.dll"), "mod");
+
+        var instance = new BlueStar.Core.Models.GameInstance
+        {
+            Id = Guid.NewGuid(),
+            Name = "How to Fish",
+            AppId = 4001890,
+            InstallPath = installRoot,
+            Engine = new BlueStar.Core.Models.EngineInfo { Id = "unity", Name = "Unity", Type = BlueStar.Core.Models.EngineType.Unity }
+        };
+
+        GameModPathResolver.FindGameRoot(installRoot, null).Should().Be(nestedRoot);
+
+        var resolution = GameModPathResolver.ResolveModPaths(instance);
+        resolution.WorkshopDirectory.Should().BeNull();
+        resolution.PrimaryDirectory.Should().Be(bepPlugins);
+        resolution.BepInExDirectory.Should().Be(bepPlugins);
+
+        var manager = new UnityModManager(NullLogger<UnityModManager>.Instance);
+        manager.GetModsDirectory(instance).Should().Be(bepPlugins);
+        var mods = await manager.GetInstalledModsAsync(instance);
+        mods.Should().ContainSingle(m => m.Id == "NestedPlugin.dll");
+        mods.Should().OnlyContain(m => !string.Equals(m.FilePath, installRoot, StringComparison.OrdinalIgnoreCase) &&
+                                       !string.Equals(m.FilePath, nestedRoot, StringComparison.OrdinalIgnoreCase));
+    }
 }

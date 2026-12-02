@@ -20,7 +20,6 @@ public class SettingsViewModelTests : IDisposable
     private readonly AppSettingsService _appSettings;
     private readonly Mock<IDepotBoxAuthService> _mockAuth = new();
     private readonly Mock<IDepotBoxApiClient> _mockApi = new();
-    private readonly Mock<ILicenseService> _mockLicense = new();
     private readonly Mock<INotificationService> _mockNotification = new();
     private readonly Mock<ILocalizationService> _mockLocalization = new();
     private readonly Mock<IPrerequisiteService> _mockPrerequisites = new();
@@ -47,7 +46,6 @@ public class SettingsViewModelTests : IDisposable
         return new SettingsViewModel(
             _mockAuth.Object,
             _mockApi.Object,
-            _mockLicense.Object,
             _mockNotification.Object,
             _appSettings,
             _mockLocalization.Object,

@@ -4,6 +4,10 @@ using System.ComponentModel;
 using System.IO;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Media;
+using BlueStar.Core.Models;
 using Microsoft.Web.WebView2.Core;
 
 namespace BlueStar.App.Views;
@@ -29,6 +33,8 @@ public partial class HomeView : UserControl
             _viewModel = vm;
             _viewModel.PropertyChanged += OnViewModelPropertyChanged;
         }
+
+        if (StorePageView.CoreWebView2 != null) HookStorePageEvents(); // re-attach after OnUnloaded
     }
 
     // ── Embedded store page (the same panel Explore opens) ───────────────
@@ -46,6 +52,11 @@ public partial class HomeView : UserControl
     {
         if (_viewModel != null) _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
         _viewModel = null;
+
+        _scrollTimer?.Stop();
+        _scrollTimer = null;
+
+        UnhookStorePageEvents();
 
         if (StorePageView?.CoreWebView2 != null)
         {
@@ -92,6 +103,7 @@ public partial class HomeView : UserControl
             }
 
             await EnsureWebViewAsync().ConfigureAwait(true);
+            HookStorePageEvents();
             WebViewFallbackOverlay.Visibility = Visibility.Collapsed;
             StorePageView.Visibility = Visibility.Visible;
 
@@ -168,13 +180,31 @@ public partial class HomeView : UserControl
                 }
             };
 
-            StorePageView.CoreWebView2.SourceChanged += OnStorePageNavigated;
-            StorePageView.NavigationCompleted += OnStorePageNavigationCompleted;
-
             _ = BlueStar.App.Services.SteamWebSessionHelper.TrySyncSteamCookiesAsync(StorePageView.CoreWebView2);
         }
 
         _webViewReady = true;
+    }
+
+    // Called on every visit: the view is reused, so handlers are detached in OnUnloaded and
+    // re-attached here. Detach-then-attach keeps repeated calls from double-subscribing.
+    private void HookStorePageEvents()
+    {
+        StorePageView.NavigationCompleted -= OnStorePageNavigationCompleted;
+        StorePageView.NavigationCompleted += OnStorePageNavigationCompleted;
+
+        if (StorePageView.CoreWebView2 is { } core)
+        {
+            core.SourceChanged -= OnStorePageNavigated;
+            core.SourceChanged += OnStorePageNavigated;
+        }
+    }
+
+    private void UnhookStorePageEvents()
+    {
+        StorePageView.NavigationCompleted -= OnStorePageNavigationCompleted;
+        if (StorePageView.CoreWebView2 is { } core)
+            core.SourceChanged -= OnStorePageNavigated;
     }
 
     private void OnStorePageNavigated(object? sender, CoreWebView2SourceChangedEventArgs e)
@@ -231,6 +261,7 @@ public partial class HomeView : UserControl
     private void SmoothScrollTo(ScrollViewer scrollViewer, double targetOffset)
     {
         _scrollTimer?.Stop();
+        _scrollTimer = null;
 
         _scrollStart = scrollViewer.HorizontalOffset;
         _scrollTarget = Math.Max(0, Math.Min(scrollViewer.ScrollableWidth, targetOffset));
@@ -285,5 +316,134 @@ public partial class HomeView : UserControl
             var target = RecentInstancesScrollViewer.HorizontalOffset + 330;
             SmoothScrollTo(RecentInstancesScrollViewer, target);
         }
+    }
+
+    private bool _isDraggingRecentPressed;
+    private bool _isDraggingRecent;
+    private Point _recentDragStartPoint;
+    private double _recentDragStartOffset;
+    private GameInstance? _recentPressedInstance;
+
+    private void OnRecentInstancesPreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (RecentInstancesScrollViewer == null || IsInsideButton(e.OriginalSource as DependencyObject))
+            return;
+
+        _scrollTimer?.Stop();
+        _scrollTimer = null;
+
+        _isDraggingRecentPressed = true;
+        _isDraggingRecent = false;
+        _recentDragStartPoint = e.GetPosition(RecentInstancesScrollViewer);
+        _recentDragStartOffset = RecentInstancesScrollViewer.HorizontalOffset;
+        _recentPressedInstance = FindDataContextGameInstance(e.OriginalSource as DependencyObject);
+    }
+
+    private void OnRecentInstancesPreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (!_isDraggingRecentPressed || RecentInstancesScrollViewer == null)
+            return;
+
+        if (e.LeftButton != MouseButtonState.Pressed)
+        {
+            ResetRecentDrag();
+            return;
+        }
+
+        var pos = e.GetPosition(RecentInstancesScrollViewer);
+        var dx = pos.X - _recentDragStartPoint.X;
+        var threshold = Math.Max(6.0, SystemParameters.MinimumHorizontalDragDistance);
+
+        if (!_isDraggingRecent && Math.Abs(dx) >= threshold)
+        {
+            _isDraggingRecent = true;
+            RecentInstancesScrollViewer.CaptureMouse();
+            RecentInstancesScrollViewer.Cursor = Cursors.SizeWE;
+        }
+
+        if (_isDraggingRecent)
+        {
+            var target = Math.Clamp(_recentDragStartOffset - dx, 0, RecentInstancesScrollViewer.ScrollableWidth);
+            RecentInstancesScrollViewer.ScrollToHorizontalOffset(target);
+            e.Handled = true;
+        }
+    }
+
+    private void OnRecentInstancesPreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_isDraggingRecentPressed)
+            return;
+
+        var wasDragging = _isDraggingRecent;
+        var pressedInstance = _recentPressedInstance;
+        ResetRecentDrag();
+
+        if (wasDragging)
+        {
+            e.Handled = true;
+            return;
+        }
+
+        if (pressedInstance != null && !IsInsideButton(e.OriginalSource as DependencyObject))
+        {
+            _viewModel?.ManageInstanceCommand.Execute(pressedInstance);
+            e.Handled = true;
+        }
+    }
+
+    private void OnRecentInstancesLostMouseCapture(object sender, MouseEventArgs e) => ResetRecentDrag();
+
+    private void OnRecentCardKeyDown(object sender, KeyEventArgs e)
+    {
+        if (!ReferenceEquals(e.OriginalSource, sender)) return;
+        if (e.Key is not (Key.Enter or Key.Space)) return;
+
+        if (sender is FrameworkElement { DataContext: GameInstance instance })
+        {
+            _viewModel?.ManageInstanceCommand.Execute(instance);
+            e.Handled = true;
+        }
+    }
+
+    private void ResetRecentDrag()
+    {
+        _isDraggingRecentPressed = false;
+        _isDraggingRecent = false;
+        _recentPressedInstance = null;
+        if (RecentInstancesScrollViewer != null)
+        {
+            if (RecentInstancesScrollViewer.IsMouseCaptured)
+                RecentInstancesScrollViewer.ReleaseMouseCapture();
+            RecentInstancesScrollViewer.ClearValue(CursorProperty);
+        }
+    }
+
+    private static DependencyObject? GetParentElement(DependencyObject? node)
+    {
+        if (node == null) return null;
+        return node is Visual or System.Windows.Media.Media3D.Visual3D
+            ? VisualTreeHelper.GetParent(node)
+            : LogicalTreeHelper.GetParent(node);
+    }
+
+    private static bool IsInsideButton(DependencyObject? node)
+    {
+        while (node != null)
+        {
+            if (node is ButtonBase) return true;
+            node = GetParentElement(node);
+        }
+        return false;
+    }
+
+    private static GameInstance? FindDataContextGameInstance(DependencyObject? node)
+    {
+        while (node != null)
+        {
+            if (node is FrameworkElement fe && fe.DataContext is GameInstance inst)
+                return inst;
+            node = GetParentElement(node);
+        }
+        return null;
     }
 }

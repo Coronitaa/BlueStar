@@ -5,6 +5,7 @@ using System.Net.Http;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using BlueStar.Core.Helpers;
 using BlueStar.Core.Interfaces;
 using BlueStar.Core.Models;
 using Microsoft.Extensions.Logging;
@@ -51,56 +52,13 @@ public sealed class ModLoaderProvisioner : IModLoaderProvisioner
                 instancePath, engine.UnityFlavor, engine.Architecture);
 
             var releases = await _bepInExService.GetAvailableReleasesAsync(includePreReleases: true, ct).ConfigureAwait(false);
-            BepInExRelease? targetRelease = null;
+            var targetRelease = BepInExReleaseSelector.ForEngine(releases, engine, includePreReleases: true).FirstOrDefault()
+                ?? throw new InvalidOperationException(
+                    $"No BepInEx build exists for a {engine.UnityFlavor} {engine.Architecture} Unity game.");
 
-            if (engine.UnityFlavor == UnityFlavor.IL2CPP || engine.RecommendedLoader == RecommendedModLoader.BepInEx6_IL2CPP_x64)
-            {
-                // BepInEx 6.x IL2CPP
-                targetRelease = releases.FirstOrDefault(r => r.TagName.Contains("6.") || r.Version.Contains("6."));
-                if (targetRelease == null)
-                {
-                    targetRelease = new BepInExRelease(
-                        "v6.0.0-pre.2",
-                        "6.0.0-pre.2 (x64 IL2CPP)",
-                        "https://github.com/BepInEx/BepInEx/releases/download/v6.0.0-pre.2/BepInEx_UnityIL2CPP_x64_6.0.0-pre.2.zip",
-                        "x64",
-                        9000000,
-                        DateTimeOffset.UtcNow);
-                }
-            }
-            else
-            {
-                // BepInEx 5.x Mono
-                bool isX86 = engine.Architecture == TargetArchitecture.X86 || engine.RecommendedLoader == RecommendedModLoader.BepInEx5_x86;
-                string archMatch = isX86 ? "x86" : "x64";
-
-                targetRelease = releases.FirstOrDefault(r => r.Architecture.Equals(archMatch, StringComparison.OrdinalIgnoreCase) && !r.TagName.Contains("6."));
-                if (targetRelease == null)
-                {
-                    targetRelease = isX86
-                        ? new BepInExRelease("v5.4.23.2", "5.4.23.2 (x86)", "https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.2/BepInEx_win_x86_5.4.23.2.zip", "x86", 6200000, DateTimeOffset.UtcNow)
-                        : new BepInExRelease("v5.4.23.2", "5.4.23.2 (x64)", "https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.2/BepInEx_win_x64_5.4.23.2.zip", "x64", 6400000, DateTimeOffset.UtcNow);
-                }
-            }
-
+            // The loader ships its own doorstop_config.ini (BepInEx 6 IL2CPP needs a different target than BepInEx 5), so it is left as shipped.
             progress?.Report(30.0);
-            bool installed = await _bepInExService.InstallAsync(instancePath, targetRelease, progress, ct).ConfigureAwait(false);
-
-            // Configure doorstop_config.ini
-            var doorstopConfig = Path.Combine(instancePath, "doorstop_config.ini");
-            var doorstopContent = new StringBuilder();
-            doorstopContent.AppendLine("[UnityDoorstop]");
-            doorstopContent.AppendLine("enabled=true");
-            doorstopContent.AppendLine(@"targetAssembly=BepInEx\core\BepInEx.Preloader.dll");
-            doorstopContent.AppendLine("redirectOutputLog=false");
-            doorstopContent.AppendLine("ignoreDisableSwitch=false");
-            doorstopContent.AppendLine("dllSearchPathOverride=");
-
-            await File.WriteAllTextAsync(doorstopConfig, doorstopContent.ToString(), ct).ConfigureAwait(false);
-
-            // Ensure isolated instance folders
-            Directory.CreateDirectory(Path.Combine(instancePath, "BepInEx", "plugins"));
-            Directory.CreateDirectory(Path.Combine(instancePath, "BepInEx", "config"));
+            var installed = await _bepInExService.InstallAsync(instancePath, targetRelease, progress, ct).ConfigureAwait(false);
 
             progress?.Report(100.0);
             _logger.LogInformation("BepInEx provisioned successfully at {Path}", instancePath);
@@ -201,8 +159,9 @@ public sealed class ModLoaderProvisioner : IModLoaderProvisioner
 
         try
         {
-            // 1. Toggle BepInEx (doorstop_config.ini & winhttp.dll)
-            var doorstop = Path.Combine(instancePath, "doorstop_config.ini");
+            // 1. Toggle BepInEx (doorstop_config.ini & winhttp.dll), which live in the real game folder
+            var bepRoot = BepInExService.ResolveGameRoot(instancePath);
+            var doorstop = Path.Combine(bepRoot, "doorstop_config.ini");
             if (File.Exists(doorstop))
             {
                 var content = await File.ReadAllTextAsync(doorstop, ct).ConfigureAwait(false);
@@ -211,8 +170,8 @@ public sealed class ModLoaderProvisioner : IModLoaderProvisioner
                 await File.WriteAllTextAsync(doorstop, updated, ct).ConfigureAwait(false);
             }
 
-            var winhttp = Path.Combine(instancePath, "winhttp.dll");
-            var winhttpDisabled = Path.Combine(instancePath, "winhttp.dll.disabled");
+            var winhttp = Path.Combine(bepRoot, "winhttp.dll");
+            var winhttpDisabled = Path.Combine(bepRoot, "winhttp.dll.disabled");
 
             if (!enabled && File.Exists(winhttp))
             {
@@ -263,9 +222,10 @@ public sealed class ModLoaderProvisioner : IModLoaderProvisioner
 
         try
         {
-            if (File.Exists(Path.Combine(instancePath, "winhttp.dll")) ||
-                File.Exists(Path.Combine(instancePath, "winhttp.dll.disabled")) ||
-                Directory.Exists(Path.Combine(instancePath, "BepInEx")))
+            var bepRoot = BepInExService.ResolveGameRoot(instancePath);
+            if (File.Exists(Path.Combine(bepRoot, "winhttp.dll")) ||
+                File.Exists(Path.Combine(bepRoot, "winhttp.dll.disabled")) ||
+                Directory.Exists(Path.Combine(bepRoot, "BepInEx")))
             {
                 return "BepInEx";
             }

@@ -298,13 +298,7 @@ public static class MicrosoftStoreLibraryScanner
             var logoRel = shellVisuals?.Attribute("Square150x150Logo")?.Value
                           ?? shellVisuals?.Attribute("StoreLogo")?.Value
                           ?? shellVisuals?.Attribute("SplashScreenImage")?.Value;
-            string? logoPath = null;
-            if (!string.IsNullOrWhiteSpace(logoRel))
-            {
-                var candidate = Path.Combine(installDir, logoRel.Replace('/', Path.DirectorySeparatorChar));
-                if (File.Exists(candidate))
-                    logoPath = candidate;
-            }
+            string? logoPath = ResolveStoreAssetPath(installDir, logoRel);
 
             var exeRel = root.Element("ExecutableList")?
                 .Elements("Executable")
@@ -363,13 +357,57 @@ public static class MicrosoftStoreLibraryScanner
                     exePath = candidate;
             }
 
+            var logoRel = root.Element(ns + "Properties")?.Element(ns + "Logo")?.Value;
+            if (string.IsNullOrWhiteSpace(logoRel) && appEl != null)
+            {
+                logoRel = appEl.Elements()
+                    .FirstOrDefault(e => e.Name.LocalName == "VisualElements")?
+                    .Attribute("Square150x150Logo")?.Value;
+            }
+            var logoPath = ResolveStoreAssetPath(installDir, logoRel);
+
             return new InstalledMicrosoftStoreGame(
                 PackageId: identityName,
                 DisplayName: string.IsNullOrWhiteSpace(displayName) ? identityName : displayName,
                 InstallLocation: installDir,
                 ExecutablePath: exePath,
                 SizeOnDiskBytes: EstimateDirectorySize(installDir),
-                LogoPath: null);
+                LogoPath: logoPath);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string? ResolveStoreAssetPath(string installDir, string? relativePath)
+    {
+        if (string.IsNullOrWhiteSpace(relativePath))
+            return null;
+
+        var normalized = relativePath.Replace('/', Path.DirectorySeparatorChar);
+        var direct = Path.Combine(installDir, normalized);
+        if (File.Exists(direct))
+            return direct;
+
+        var dir = Path.GetDirectoryName(direct);
+        var stem = Path.GetFileNameWithoutExtension(direct);
+        var ext = Path.GetExtension(direct);
+        if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir) || string.IsNullOrWhiteSpace(stem))
+            return null;
+
+        // Microsoft Store assets often exist only with scale qualifiers like Logo.scale-200.png
+        string[] scales = [".scale-200", ".scale-150", ".scale-100", ".scale-400", ".scale-125"];
+        foreach (var scale in scales)
+        {
+            var scaled = Path.Combine(dir, $"{stem}{scale}{ext}");
+            if (File.Exists(scaled))
+                return scaled;
+        }
+
+        try
+        {
+            return Directory.EnumerateFiles(dir, $"{stem}.*{ext}").FirstOrDefault();
         }
         catch
         {

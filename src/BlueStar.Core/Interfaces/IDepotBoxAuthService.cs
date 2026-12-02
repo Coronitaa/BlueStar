@@ -19,11 +19,6 @@ public enum DepotBoxAuthSource
     DefaultBackend,
 
     /// <summary>
-    /// Protected backend API key unlocked via active PRO license.
-    /// </summary>
-    ProBackend,
-
-    /// <summary>
     /// No API key is currently active.
     /// </summary>
     None
@@ -31,7 +26,7 @@ public enum DepotBoxAuthSource
 
 /// <summary>
 /// Service contract for resolving DepotBox authentication credentials.
-/// Handles custom user overrides and protected backend PRO keys.
+/// Handles custom user overrides and protected backend keys.
 /// </summary>
 public interface IDepotBoxAuthService
 {
@@ -39,7 +34,7 @@ public interface IDepotBoxAuthService
     /// Resolves the effective API key to be sent in HTTP requests.
     /// Priority:
     /// 1. User custom API key in Settings (if non-empty, overrides everything).
-    /// 2. Protected backend key (if PRO license is active).
+    /// 2. Default backend key (if configured).
     /// 3. null if unauthenticated.
     /// </summary>
     Task<string?> GetEffectiveApiKeyAsync(CancellationToken ct = default);

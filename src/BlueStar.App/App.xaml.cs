@@ -54,6 +54,7 @@ public partial class App : Application
     /// <inheritdoc />
     protected override void OnStartup(StartupEventArgs e)
     {
+        var startupClock = System.Diagnostics.Stopwatch.StartNew();
         _singleInstanceMutex = new Mutex(true, MutexId, out bool isFirstInstance);
         if (!isFirstInstance)
         {
@@ -182,6 +183,9 @@ public partial class App : Application
         services.AddBlueStar();
 
         // ViewModels
+        services.AddSingleton<BlueStar.App.Services.AppearanceService>();
+        services.AddSingleton<BlueStar.App.Services.PageLayoutService>();
+        services.AddTransient<ViewModels.PageLayoutsViewModel>();
         services.AddTransient<ViewModels.MainViewModel>();
         services.AddTransient<ViewModels.HomeViewModel>();
         services.AddTransient<ViewModels.LibraryViewModel>();
@@ -193,6 +197,15 @@ public partial class App : Application
         services.AddTransient<ViewModels.AboutViewModel>();
         services.AddTransient<ViewModels.DebugConsoleViewModel>();
         Services = services.BuildServiceProvider();
+
+        // Before the first view: styles and views pick the theme brushes up when they are created.
+        Services.GetRequiredService<BlueStar.App.Services.AppearanceService>().Apply(Resources);
+        // Code-driven motion follows the animations setting live.
+        var appearance = Services.GetRequiredService<BlueStar.App.Services.AppearanceService>();
+        BlueStar.App.Helpers.MotionPolicy.SetAppSetting(appearance.AnimationsEnabled);
+        appearance.AnimationsChanged += (_, _) => BlueStar.App.Helpers.MotionPolicy.SetAppSetting(appearance.AnimationsEnabled);
+        // Pages read the live variants from PageLayoutState; the service keeps it current.
+        Services.GetRequiredService<BlueStar.App.Services.PageLayoutService>();
 
         // Games imported before depot keys were collected still have their DepotBox archive on disk; store its keys
         // (including the app-level one that decrypts Workshop content) without slowing down startup.
@@ -260,7 +273,16 @@ public partial class App : Application
             });
         };
 
+        var servicesReadyMs = startupClock.ElapsedMilliseconds;
         base.OnStartup(e);
+        var windowCreatedMs = startupClock.ElapsedMilliseconds;
+        if (MainWindow != null)
+        {
+            var processAgeMs = (long)(DateTime.Now - System.Diagnostics.Process.GetCurrentProcess().StartTime).TotalMilliseconds;
+            MainWindow.ContentRendered += (_, _) => Log.Information(
+                "Startup: services {Services} ms, main window created {Created} ms, first frame {Frame} ms in OnStartup ({Process} ms since process start)",
+                servicesReadyMs, windowCreatedMs, startupClock.ElapsedMilliseconds, processAgeMs);
+        }
 
         // The debug console is its own top-level window. Under the old OnLastWindowClose mode,
         // leaving it open and closing the main window left the app running with no visible UI,
@@ -378,6 +400,24 @@ public partial class App : Application
             });
         }
 
+        // Verify/renew the BLU licence shared with ReFix at startup (without taking another PC slot).
+        _ = Task.Run(async () =>
+        {
+            var activation = Services.GetRequiredService<IBluActivation>();
+            var result = await activation.VerifyWithServerAsync().ConfigureAwait(false);
+            if (result is not null)
+            {
+                await Dispatcher.InvokeAsync(() =>
+                {
+                    var info = Services.GetRequiredService<IBluMembership>().GetCurrent();
+                    var appearance = Services.GetRequiredService<BlueStar.App.Services.AppearanceService>();
+                    appearance.NotifyMembership(info.IsActive);
+                    appearance.ApplyLive(info.IsActive);
+                    appearance.ShowLayout(appearance.Effective(info).Layout.Id);
+                });
+            }
+        });
+
         // Trigger background ReFix update check
         _ = Task.Run(async () =>
         {
@@ -490,6 +530,11 @@ public partial class App : Application
 
         Task.Run(async () =>
         {
+            const int initialRetryDelayMs = 1000;
+            const int maxRetryDelayMs = 30000;
+            var retryDelayMs = initialRetryDelayMs;
+            var isFailing = false;
+
             while (!token.IsCancellationRequested)
             {
                 try
@@ -502,6 +547,8 @@ public partial class App : Application
                         System.IO.Pipes.PipeOptions.Asynchronous);
 
                     await server.WaitForConnectionAsync(token).ConfigureAwait(false);
+                    retryDelayMs = initialRetryDelayMs;
+                    isFailing = false;
                     using var reader = new System.IO.StreamReader(server);
                     var nxmUrl = await reader.ReadLineAsync(token).ConfigureAwait(false);
 
@@ -543,8 +590,20 @@ public partial class App : Application
                 }
                 catch (Exception ex)
                 {
-                    Log.Warning(ex, "Error in NXM IPC server loop");
-                    await Task.Delay(1000, token).ConfigureAwait(false);
+                    if (!isFailing)
+                    {
+                        Log.Warning(ex, "Error in NXM IPC server loop; retrying in {DelayMs} ms", retryDelayMs);
+                        isFailing = true;
+                    }
+
+                    await Task.Delay(retryDelayMs, token).ConfigureAwait(false);
+
+                    var nextDelayMs = Math.Min(retryDelayMs * 2, maxRetryDelayMs);
+                    if (nextDelayMs != retryDelayMs)
+                    {
+                        retryDelayMs = nextDelayMs;
+                        Log.Warning("NXM IPC server still failing; retry delay now {DelayMs} ms", retryDelayMs);
+                    }
                 }
             }
         }, token);

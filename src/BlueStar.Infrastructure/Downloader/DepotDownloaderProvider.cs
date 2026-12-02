@@ -23,6 +23,7 @@ public partial class DepotDownloaderProvider : IDownloadProvider
     private readonly AppSettingsService? _appSettings;
     private readonly IManifestCacheService? _manifestCache;
     private readonly IDepotKeyRepository? _keyRepository;
+    private readonly ISteamActiveUserTokenProvider? _steamTokenProvider;
     private readonly ILogger<DepotDownloaderProvider> _logger;
     private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _activeDownloads = new();
 
@@ -30,12 +31,14 @@ public partial class DepotDownloaderProvider : IDownloadProvider
         ILogger<DepotDownloaderProvider> logger,
         AppSettingsService? appSettings = null,
         IManifestCacheService? manifestCache = null,
-        IDepotKeyRepository? keyRepository = null)
+        IDepotKeyRepository? keyRepository = null,
+        ISteamActiveUserTokenProvider? steamTokenProvider = null)
     {
         _logger = logger;
         _appSettings = appSettings;
         _manifestCache = manifestCache;
         _keyRepository = keyRepository;
+        _steamTokenProvider = steamTokenProvider;
     }
 
     // Overload preserved for backward compatibility with DI registrations that pass executablePath
@@ -44,7 +47,8 @@ public partial class DepotDownloaderProvider : IDownloadProvider
         ILogger<DepotDownloaderProvider> logger,
         AppSettingsService? appSettings = null,
         IManifestCacheService? manifestCache = null,
-        IDepotKeyRepository? keyRepository = null) : this(logger, appSettings, manifestCache, keyRepository)
+        IDepotKeyRepository? keyRepository = null,
+        ISteamActiveUserTokenProvider? steamTokenProvider = null) : this(logger, appSettings, manifestCache, keyRepository, steamTokenProvider)
     {
     }
 
@@ -153,12 +157,7 @@ public partial class DepotDownloaderProvider : IDownloadProvider
                 CellId = _appSettings?.DownloadServerCellId ?? 0,
             };
 
-            // Step 4: Create engine and download via direct library call
-            using var engine = new DepotDownloadEngine(
-                _logger as ILogger<DepotDownloadEngine>
-                ?? LoggerFactory.Create(b => { }).CreateLogger<DepotDownloadEngine>());
-
-            // Map DownloadProgressInfo → DownloadProgress for BlueStar UI with 100ms throttling
+            // Step 4: Map DownloadProgressInfo -> DownloadProgress for BlueStar UI with 100ms throttling
             long lastProgressReportTicks = 0;
             var mappedProgress = progress != null
                 ? new Progress<DownloadProgressInfo>(info =>
@@ -191,7 +190,8 @@ public partial class DepotDownloaderProvider : IDownloadProvider
                 })
                 : null;
 
-            await engine.DownloadAsync(request, mappedProgress, linkedCts.Token).ConfigureAwait(false);
+            await ExecuteWithActiveSteamFallbackAsync(instance, request, mappedProgress, progress, linkedCts.Token)
+                .ConfigureAwait(false);
 
             progress?.Report(new DownloadProgress
             {
@@ -224,6 +224,88 @@ public partial class DepotDownloaderProvider : IDownloadProvider
         finally
         {
             _activeDownloads.TryRemove(instance.Id, out _);
+        }
+    }
+
+    internal static bool IsSteamAuthOrAccessFailure(Exception ex)
+    {
+        for (Exception? cur = ex; cur != null; cur = cur.InnerException)
+        {
+            var msg = cur.Message;
+            if (string.IsNullOrWhiteSpace(msg)) continue;
+            if (msg.Contains("anonymous Steam session", StringComparison.OrdinalIgnoreCase) ||
+                msg.Contains("Steam refused to issue a manifest request code", StringComparison.OrdinalIgnoreCase) ||
+                msg.Contains("AccessDenied", StringComparison.OrdinalIgnoreCase) ||
+                msg.Contains("no valid decryption key", StringComparison.OrdinalIgnoreCase) ||
+                msg.Contains("missing or expired depot key", StringComparison.OrdinalIgnoreCase) ||
+                msg.Contains("No depot could be prepared", StringComparison.OrdinalIgnoreCase) ||
+                msg.Contains("HTTP 401", StringComparison.OrdinalIgnoreCase) ||
+                msg.Contains("HTTP 403", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private async Task ExecuteWithActiveSteamFallbackAsync(
+        GameInstance instance,
+        DepotDownloadRequest request,
+        IProgress<DownloadProgressInfo>? mappedProgress,
+        IProgress<DownloadProgress>? uiProgress,
+        CancellationToken ct)
+    {
+        var engineLogger = _logger as ILogger<DepotDownloadEngine>
+            ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<DepotDownloadEngine>.Instance;
+
+        try
+        {
+            using var engine = new DepotDownloadEngine(engineLogger);
+            await engine.DownloadAsync(request, mappedProgress, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException && IsSteamAuthOrAccessFailure(ex))
+        {
+            var token = _steamTokenProvider != null
+                ? await _steamTokenProvider.TryGetActiveUserTokenAsync(ct).ConfigureAwait(false)
+                : null;
+
+            if (token == null || string.IsNullOrWhiteSpace(token.AccessToken))
+            {
+                throw;
+            }
+
+            _logger.LogInformation(
+                "Anonymous Steam download failed for {GameName} (AppId: {AppId}); retrying as active logged-in Steam user",
+                instance.Name, instance.AppId);
+
+            uiProgress?.Report(new DownloadProgress
+            {
+                TotalBytes = instance.Depots.Sum(d => d.SizeBytes),
+                DownloadedBytes = 0,
+                Percentage = 0,
+                CurrentFile = "Retrying as active Steam user...",
+                Phase = "Initializing"
+            });
+
+            var fallbackRequest = new DepotDownloadRequest
+            {
+                InstanceId = request.InstanceId,
+                AppId = request.AppId,
+                InstallPath = request.InstallPath,
+                Depots = request.Depots,
+                MaxConnections = request.MaxConnections,
+                DepotKeysFilePath = request.DepotKeysFilePath,
+                WorkingDirectory = request.WorkingDirectory,
+                StateFilePath = request.StateFilePath,
+                ValidateExisting = request.ValidateExisting,
+                CellId = request.CellId,
+                SteamUsername = token.AccountName,
+                SteamAccessToken = token.AccessToken,
+            };
+
+            using var fallbackEngine = new DepotDownloadEngine(engineLogger);
+            await fallbackEngine.DownloadAsync(fallbackRequest, mappedProgress, ct).ConfigureAwait(false);
         }
     }
 

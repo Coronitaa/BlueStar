@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using BlueStar.Core.Helpers;
 
@@ -191,9 +191,9 @@ public record GameInstance
     public bool DlcUnlockerInstalled { get; init; } = false;
 
     /// <summary>
-    /// Gets or sets the DLC unlocker method to use for this instance ("CreamAPI" or "SmokeAPI"). Default is "CreamAPI".
+    /// Gets or sets the DLC unlocker method to use for this instance ("SmokeAPI" or "CreamAPI"). Default is "SmokeAPI".
     /// </summary>
-    public string DlcUnlockerMethod { get; init; } = "CreamAPI";
+    public string DlcUnlockerMethod { get; init; } = "SmokeAPI";
 
     /// <summary>
     /// Gets or sets whether to create a Desktop shortcut upon completion of the game download.
@@ -369,6 +369,30 @@ public record GameInstance
             return !string.IsNullOrWhiteSpace(Metadata?.HeaderImageUrl)
                 ? Metadata.HeaderImageUrl
                 : (AppId > 0 ? $"https://cdn.cloudflare.steamstatic.com/steam/apps/{AppId}/capsule_616x353.jpg" : string.Empty);
+        }
+    }
+
+    /// <summary>
+    /// Widest artwork for large banners: the instance banner or hero saved locally, then Steam's library_hero (1920x620),
+    /// then <see cref="HeaderImageUrl"/>.
+    /// </summary>
+    public string FeaturedImageUrl
+    {
+        get
+        {
+            // Hero first (3840x1240 / 1920x620); the 460x215 instance banner only when no hero exists.
+            var hero = BlueStar.Core.Helpers.InstanceArtworkService.GetArtworkFilePath(Id, SteamArtworkType.Hero);
+            if (!string.IsNullOrWhiteSpace(hero) && System.IO.File.Exists(hero))
+                return hero;
+
+            if (AppId > 0)
+                return $"https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/{AppId}/library_hero.jpg";
+
+            if (!string.IsNullOrWhiteSpace(CustomBannerPath) && System.IO.File.Exists(CustomBannerPath))
+                return CustomBannerPath;
+
+            var banner = BlueStar.Core.Helpers.InstanceArtworkService.GetArtworkFilePath(Id, SteamArtworkType.InstanceBanner);
+            return !string.IsNullOrWhiteSpace(banner) && System.IO.File.Exists(banner) ? banner : HeaderImageUrl;
         }
     }
 

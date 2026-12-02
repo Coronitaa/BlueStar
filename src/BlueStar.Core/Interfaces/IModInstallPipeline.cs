@@ -1,4 +1,4 @@
-using System.Collections.Generic;
+﻿using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 using BlueStar.Core.Models;
@@ -46,6 +46,9 @@ public sealed record ModInstallResult
     public ModInstallPlan? Plan { get; init; }
     public IReadOnlyList<ModFileConflict> Conflicts { get; init; } = [];
     public string? Error { get; init; }
+
+    /// <summary>Translatable form of <see cref="Error"/> when the failure has a known cause; <see cref="Error"/> holds its English text.</summary>
+    public LocalizedText? ErrorText { get; init; }
 
     public bool Succeeded => Status == ModInstallStatus.Installed;
 }

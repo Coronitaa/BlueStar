@@ -27,8 +27,10 @@ if (-not (Test-Path $smokeToolsDir)) {
     $smokeToolsDir = Join-Path $PSScriptRoot "tools\SmokeAPI"
 }
 
-$smoke64 = Join-Path $smokeToolsDir "smoke_api64.dll"
-$smoke32 = Join-Path $smokeToolsDir "smoke_api32.dll"
+$smoke64 = Join-Path $smokeToolsDir "smoke64.dll"
+if (-not (Test-Path $smoke64)) { $smoke64 = Join-Path $smokeToolsDir "smoke_api64.dll" }
+$smoke32 = Join-Path $smokeToolsDir "smoke32.dll"
+if (-not (Test-Path $smoke32)) { $smoke32 = Join-Path $smokeToolsDir "smoke_api32.dll" }
 
 # --- 1. Locate all directories with steam_api*.dll ---
 $targetDlls = Get-ChildItem -Path $target -Filter "steam_api*.dll" -Recurse -File -ErrorAction SilentlyContinue |
@@ -63,11 +65,17 @@ if ($Action -eq "status") {
         $has64Bak = (Test-Path (Join-Path $dir "steam_api64_o.dll")) -or (Test-Path (Join-Path $dir "steam_api64_original.dll"))
         $has32Bak = (Test-Path (Join-Path $dir "steam_api_o.dll")) -or (Test-Path (Join-Path $dir "steam_api_original.dll"))
         $hasCreamIni = Test-Path (Join-Path $dir "cream_api.ini")
+        $hasSmokeZon = Test-Path (Join-Path $dir "smoke.config.zon")
         $hasSmokeJson = Test-Path (Join-Path $dir "SmokeAPI.config.json")
-        $isInstalled = [bool]$reFixIni -or (($has64Bak -or $has32Bak) -and ($hasCreamIni -or $hasSmokeJson))
+        $isInstalled = [bool]$reFixIni -or (($has64Bak -or $has32Bak) -and ($hasCreamIni -or $hasSmokeZon -or $hasSmokeJson))
         
         $unlockMode = if ($reFixIni) { "ReFix Native (Steam / XStore / EOS)" } else { "Unknown" }
-        if ($hasCreamIni) {
+        if ($hasSmokeZon) {
+            $zonContent = Get-Content (Join-Path $dir "smoke.config.zon") -Raw -ErrorAction SilentlyContinue
+            if ($zonContent -match "\.default_app_status\s*=\s*\.unlocked") { $unlockMode = "Smoke Unlock All (.unlocked)" }
+            elseif ($zonContent -match "\.default_app_status\s*=\s*\.original") { $unlockMode = "Smoke Specific / Original (.original)" }
+        }
+        elseif ($hasCreamIni) {
             $iniContent = Get-Content (Join-Path $dir "cream_api.ini") -ErrorAction SilentlyContinue
             if ($iniContent -match "unlockall\s*=\s*true") { $unlockMode = "Unlock All (unlock_all=true)" }
             elseif ($iniContent -match "unlockall\s*=\s*false") { $unlockMode = "Specific Unlock or Disabled (unlock_all=false)" }
@@ -77,7 +85,7 @@ if ($Action -eq "status") {
         Write-Host "  - Installed: $isInstalled" -ForegroundColor $(if ($isInstalled) { "Green" } else { "DarkGray" })
         Write-Host "  - Configured Mode: $unlockMode" -ForegroundColor Yellow
         Write-Host "  - Backup x64: $has64Bak | Backup x86: $has32Bak" -ForegroundColor DarkGray
-        Write-Host "  - cream_api.ini: $hasCreamIni | SmokeAPI.config.json: $hasSmokeJson" -ForegroundColor DarkGray
+        Write-Host "  - smoke.config.zon: $hasSmokeZon | cream_api.ini: $hasCreamIni | SmokeAPI.config.json: $hasSmokeJson" -ForegroundColor DarkGray
     }
     exit 0
 }
@@ -105,7 +113,7 @@ if ($Action -eq "uninstall") {
             $restoredCount++
         }
 
-        foreach ($cfg in @("cream_api.ini", "SmokeAPI.config.json", "SmokeAPI.json", "SmokeAPI.log", "SmokeAPI.cache.json")) {
+        foreach ($cfg in @("cream_api.ini", "smoke.config.zon", "smoke.log.jsonl", "SmokeAPI.config.json", "SmokeAPI.json", "SmokeAPI.log", "SmokeAPI.cache.json")) {
             $cfgPath = Join-Path $dir $cfg
             if (Test-Path $cfgPath) {
                 Remove-Item -Path $cfgPath -Force -ErrorAction SilentlyContinue
@@ -332,8 +340,13 @@ foreach ($dir in $targetDirs) {
         }
     }
 
-    # 4. Generate cream_api.ini (BLUESTAR standard)
-    Write-Host "[3/3] Generating cream_api.ini and SmokeAPI.config.json..." -ForegroundColor Cyan
+    # 4. Remove legacy SmokeAPI v4 JSON configs and generate cream_api.ini + smoke.config.zon
+    foreach ($oldCfg in @("SmokeAPI.config.json", "SmokeAPI.json", "SmokeAPI.log", "SmokeAPI.cache.json")) {
+        $oldPath = Join-Path $dir $oldCfg
+        if (Test-Path $oldPath) { Remove-Item -Path $oldPath -Force -ErrorAction SilentlyContinue }
+    }
+
+    Write-Host "[3/3] Generating cream_api.ini and smoke.config.zon..." -ForegroundColor Cyan
     $unlockAllStr = if ($unlockAll) { "true" } else { "false" }
     
     $creamIniLines = @(
@@ -357,35 +370,50 @@ foreach ($dir in $targetDirs) {
         $creamIniLines += "$k = $($dlcList[$k])"
     }
     $creamIniPath = Join-Path $dir "cream_api.ini"
-    [System.IO.File]::WriteAllText($creamIniPath, ($creamIniLines -join "`r`n") + "`r`n", [System.Text.Encoding]::UTF8)
+    [System.IO.File]::WriteAllText($creamIniPath, ($creamIniLines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding $false))
     Write-Host "  [OK] Generated $creamIniPath (unlockall = $unlockAllStr)" -ForegroundColor Green
 
-    # 5. Generate SmokeAPI.config.json
-    $smokeJsonPath = Join-Path $dir "SmokeAPI.config.json"
-    # SmokeAPI 4 config: "all" unlocks every DLC; a list unlocks only those; "none" leaves ownership as it is.
-    # The known DLC list also goes to extra_dlcs, for games whose DLC list Steam does not return in full (Arma 3).
-    $dlcStatus = [ordered]@{}
-    $knownDlcs = [ordered]@{}
-    foreach ($id in ($dlcList.Keys | Sort-Object { [long]$_ })) {
-        $knownDlcs["$id"] = "$($dlcList[$id])"
-        if (-not $unlockAll) { $dlcStatus["$id"] = "unlocked" }
+    # 5. Generate smoke.config.zon (Smoke v5)
+    $smokeZonPath = Join-Path $dir "smoke.config.zon"
+    $defaultStatusZon = if ($unlockAll) { ".unlocked" } else { ".original" }
+    $sortedIds = @($dlcList.Keys | Sort-Object { [long]$_ })
+
+    $zonLines = New-Object System.Collections.Generic.List[string]
+    $zonLines.Add(".{")
+    $zonLines.Add("    .version = 4,")
+    $zonLines.Add("    .logging = false,")
+    $zonLines.Add("    .default_app_status = $defaultStatusZon,")
+    $zonLines.Add("    .auto_inject_inventory = true,")
+    $zonLines.Add("    .override_app_status = .{},")
+
+    if (-not $unlockAll -and $sortedIds.Count -gt 0) {
+        $zonLines.Add("    .override_dlc_status = .{")
+        foreach ($id in $sortedIds) {
+            $zonLines.Add("        .{ .id = $id, .status = .unlocked },")
+        }
+        $zonLines.Add("    },")
+    } else {
+        $zonLines.Add("    .override_dlc_status = .{},")
     }
-    $extraDlcs = [ordered]@{}
-    if ($knownDlcs.Count -gt 0 -and $finalAppId -ne "480") { $extraDlcs["$finalAppId"] = [ordered]@{ dlcs = $knownDlcs } }
-    $smokeConfig = [ordered]@{
-        '$version' = 4
-        logging = $false
-        log_steam_http = $false
-        default_app_status = if ($unlockAll) { "unlocked" } else { "original" }
-        override_app_status = [ordered]@{}
-        override_dlc_status = $dlcStatus
-        auto_inject_inventory = $true
-        extra_inventory_items = @()
-        extra_dlcs = $extraDlcs
+
+    if ($sortedIds.Count -gt 0 -and $finalAppId -ne "480") {
+        $zonLines.Add("    .extra_dlcs = .{")
+        $zonLines.Add("        .{ .app_id = $finalAppId, .dlcs = .{")
+        foreach ($id in $sortedIds) {
+            $safeName = ("$($dlcList[$id])").Replace("\", "\\").Replace('"', '\"')
+            $zonLines.Add("            .{ .id = $id, .name = `"$safeName`" },")
+        }
+        $zonLines.Add("        } },")
+        $zonLines.Add("    },")
+    } else {
+        $zonLines.Add("    .extra_dlcs = .{},")
     }
-    $jsonStr = ConvertTo-Json $smokeConfig -Depth 6
-    [System.IO.File]::WriteAllText($smokeJsonPath, $jsonStr + "`r`n", (New-Object System.Text.UTF8Encoding $false))
-    Write-Host "  [OK] Generated $smokeJsonPath (default_app_status = $($smokeConfig.default_app_status), $($dlcStatus.Count) DLC override(s))" -ForegroundColor Green
+
+    $zonLines.Add("    .extra_inventory_items = .{},")
+    $zonLines.Add("}")
+
+    [System.IO.File]::WriteAllText($smokeZonPath, ($zonLines -join "`r`n") + "`r`n", (New-Object System.Text.UTF8Encoding $false))
+    Write-Host "  [OK] Generated $smokeZonPath (default_app_status = $defaultStatusZon, $($sortedIds.Count) known DLC(s))" -ForegroundColor Green
 }
 
 Write-Host "`n============================================================" -ForegroundColor Green

@@ -5,6 +5,7 @@ using System.Linq;
 using BlueStar.Core.Helpers;
 using BlueStar.Core.Interfaces;
 using BlueStar.Core.Models;
+using BlueStar.Infrastructure.Workshop;
 
 namespace BlueStar.Infrastructure.Mods.Installation;
 
@@ -52,6 +53,12 @@ public sealed class ModPlacementResolver : IModPlacementResolver
 
     private static ModInstallPlan ResolveFiles(GameInstance instance, string stagingDirectory, InstallTree tree, ModPlacementHints hints)
     {
+        if (hints.Layout == ModPackageLayout.Unknown &&
+            BlueStar.Infrastructure.Mods.Unreal.UnrealModPlanner.TryPlan(instance, stagingDirectory, hints) is { } unrealPlan)
+        {
+            return unrealPlan;
+        }
+
         var payloadRoot = UnwrapSingleFolder(stagingDirectory, tree, hints.Layout);
         var files = EnumeratePayload(payloadRoot, hints.Layout);
         if (files.Count == 0)
@@ -60,9 +67,10 @@ public sealed class ModPlacementResolver : IModPlacementResolver
         var modName = PathHelper.SanitizeFolderName(hints.ModName ?? Path.GetFileName(payloadRoot));
         var payload = new Payload(payloadRoot, files, modName);
 
-        return TryProviderLayout(instance, payload, hints.Layout)
+        var unity = UnityPrefix(tree);
+        return TryProviderLayout(instance, payload, hints.Layout, unity)
                ?? TryRootAlignment(payload, tree)
-               ?? TryEngineRules(instance, payload, tree)
+               ?? TryEngineRules(instance, payload, tree, unity)
                ?? TryGameModPathResolver(instance, payload, hints.WorkshopItemId)
                ?? Fallback(payload, tree);
     }
@@ -96,6 +104,19 @@ public sealed class ModPlacementResolver : IModPlacementResolver
         var byFiles = ResolveFiles(instance, stagingDirectory, tree, hints with { Layout = ModPackageLayout.Unknown });
         if (byFiles.Confidence != PlacementConfidence.Low) return byFiles;
 
+        // Games that read Steam's Workshop folder directly: see SteamWorkshopContent for the full deployment order.
+        if (SteamWorkshopContent.OwnContentFolder(instance) is { } workshopFolder)
+        {
+            var itemFolder = Path.Combine(Path.GetRelativePath(instance.InstallPath, workshopFolder), itemId.ToString());
+            return new ModInstallPlan
+            {
+                Strategy = "SteamWorkshopFolder",
+                Confidence = PlacementConfidence.High,
+                Reason = "The game reads Workshop items from steamapps/workshop/content, so the item goes where Steam would put it.",
+                Operations = rawFiles.Select(rel => new ModFileOperation(Path.Combine(stagingDirectory, rel), Path.Combine(itemFolder, rel))).ToList()
+            };
+        }
+
         // If the game has a native Mods folder in the install tree, prefer installing there over steam_settings emulator fallback
         if (tree.HasDirectory("Mods") || tree.HasDirectory("mods"))
         {
@@ -127,12 +148,12 @@ public sealed class ModPlacementResolver : IModPlacementResolver
 
     // ── 1. Provider layout ─────────────────────────────────────────────────
 
-    private static ModInstallPlan? TryProviderLayout(GameInstance instance, Payload payload, ModPackageLayout layout)
+    private static ModInstallPlan? TryProviderLayout(GameInstance instance, Payload payload, ModPackageLayout layout, string? unity)
     {
         var bundlesBepInEx = payload.TopFolders.Contains("BepInEx", StringComparer.OrdinalIgnoreCase);
         if (layout == ModPackageLayout.GameRoot || (layout == ModPackageLayout.BepInExPackage && bundlesBepInEx))
         {
-            return Plan("GameRoot", PlacementConfidence.High, payload, rel => rel,
+            return Plan("GameRoot", PlacementConfidence.High, payload, rel => Path.Combine(unity ?? string.Empty, rel),
                 "The package mirrors the game folder.");
         }
 
@@ -155,11 +176,11 @@ public sealed class ModPlacementResolver : IModPlacementResolver
                 var folder = segments[0].ToLowerInvariant();
                 // config and core are shared folders; the rest get a per-mod subfolder like r2modman does.
                 return folder is "config" or "core"
-                    ? Path.Combine("BepInEx", folder, rest)
-                    : Path.Combine("BepInEx", folder, payload.ModName, rest);
+                    ? Path.Combine(unity ?? string.Empty, "BepInEx", folder, rest)
+                    : Path.Combine(unity ?? string.Empty, "BepInEx", folder, payload.ModName, rest);
             }
 
-            return Path.Combine("BepInEx", "plugins", payload.ModName, rel);
+            return Path.Combine(unity ?? string.Empty, "BepInEx", "plugins", payload.ModName, rel);
         }, "Thunderstore BepInEx package.");
     }
 
@@ -197,11 +218,11 @@ public sealed class ModPlacementResolver : IModPlacementResolver
 
     // ── 3. Engine and file-signature rules ─────────────────────────────────
 
-    private static ModInstallPlan? TryEngineRules(GameInstance instance, Payload payload, InstallTree tree)
+    private static ModInstallPlan? TryEngineRules(GameInstance instance, Payload payload, InstallTree tree, string? unity)
     {
         return TryBethesdaData(payload, tree)
                ?? TryUnrealPaks(instance, payload, tree)
-               ?? TryUnityPlugins(instance, payload, tree)
+               ?? TryUnityPlugins(instance, payload, tree, unity)
                ?? TrySourceAddons(payload, tree);
     }
 
@@ -229,6 +250,14 @@ public sealed class ModPlacementResolver : IModPlacementResolver
                 rel => Path.Combine(paks, "~mods", Path.GetFileName(rel)), "Unreal Engine pak mods load from Paks/~mods.");
         }
 
+        var shipping = BlueStar.Infrastructure.Mods.Ue4ss.Ue4ssPaths.ResolveTarget(instance.InstallPath);
+        if (shipping != null)
+        {
+            var relPaks = Path.GetRelativePath(instance.InstallPath, shipping.PaksDirectory);
+            return Plan("UnrealPaks", PlacementConfidence.High, payload,
+                rel => Path.Combine(relPaks, "~mods", Path.GetFileName(rel)), "Unreal Engine pak mods load from Paks/~mods.");
+        }
+
         if (instance.Engine?.Type == EngineType.UnrealEngine)
         {
             var resolution = GameModPathResolver.ResolveModPaths(instance);
@@ -245,9 +274,10 @@ public sealed class ModPlacementResolver : IModPlacementResolver
         return null;
     }
 
-    private static ModInstallPlan? TryUnityPlugins(GameInstance instance, Payload payload, InstallTree tree)
+    private static ModInstallPlan? TryUnityPlugins(GameInstance instance, Payload payload, InstallTree tree, string? unity)
     {
-        var isUnity = instance.Engine?.Type == EngineType.Unity || tree.HasUnityDataFolder();
+        var isUnity = instance.Engine?.Type == EngineType.Unity || unity != null || tree.HasUnityDataFolder();
+        var root = unity ?? string.Empty;
         if (!isUnity || !payload.Extensions.Contains(".dll", StringComparer.OrdinalIgnoreCase)) return null;
 
         // Games with their own dedicated mod system (e.g. RimWorld) should be handled by TryGameModPathResolver, not BepInEx!
@@ -257,26 +287,26 @@ public sealed class ModPlacementResolver : IModPlacementResolver
             return null;
         }
 
-        if (tree.HasDirectory("BepInEx"))
+        if (tree.HasDirectory(Path.Combine(root, "BepInEx")))
         {
             return Plan("UnityBepInExPlugins", PlacementConfidence.High, payload,
-                rel => Path.Combine("BepInEx", "plugins", payload.ModName, rel), "Unity plugin for BepInEx.");
+                rel => Path.Combine(root, "BepInEx", "plugins", payload.ModName, rel), "Unity plugin for BepInEx.");
         }
 
-        if (tree.HasDirectory("MelonLoader"))
+        if (tree.HasDirectory(Path.Combine(root, "MelonLoader")))
         {
             return Plan("UnityMelonLoaderMods", PlacementConfidence.Medium, payload,
-                rel => Path.Combine("Mods", rel), "Unity mod for MelonLoader.");
+                rel => Path.Combine(root, "Mods", rel), "Unity mod for MelonLoader.");
         }
 
-        if (tree.HasDirectory("Mods"))
+        if (tree.HasDirectory(Path.Combine(root, "Mods")))
         {
             return Plan("UnityNativeMods", PlacementConfidence.High, payload,
-                rel => Path.Combine(tree.ActualName("Mods"), payload.ModName, rel), "Unity game with native Mods folder.");
+                rel => Path.Combine(tree.ActualName(Path.Combine(root, "Mods")), payload.ModName, rel), "Unity game with native Mods folder.");
         }
 
         return Plan("UnityBepInExPlugins", PlacementConfidence.Low, payload,
-            rel => Path.Combine("BepInEx", "plugins", payload.ModName, rel),
+            rel => Path.Combine(root, "BepInEx", "plugins", payload.ModName, rel),
             "Unity plugin, but no mod loader is installed yet. Install BepInEx first.");
     }
 
@@ -334,6 +364,18 @@ public sealed class ModPlacementResolver : IModPlacementResolver
     }
 
     // ── Helpers ────────────────────────────────────────────────────────────
+
+    /// <summary>
+    /// Where the Unity game really lives, relative to the install folder ("" when it is the install folder itself),
+    /// or null when this is not a Unity game. Depots often nest it (install/GameName/Game.exe), and BepInEx must sit next to that exe.
+    /// </summary>
+    private static string? UnityPrefix(InstallTree tree)
+    {
+        var root = GameRootResolver.FindUnityRoot(tree.Root);
+        if (root == null) return null;
+        var relative = Path.GetRelativePath(tree.Root, root);
+        return relative == "." ? string.Empty : relative;
+    }
 
     private static ModInstallPlan Plan(
         string strategy, PlacementConfidence confidence, Payload payload, Func<string, string> map, string reason) => new()

@@ -1,5 +1,6 @@
 using System;
 using System.Windows.Media;
+using BlueStar.App.Services;
 
 namespace BlueStar.App.ViewModels;
 
@@ -21,13 +22,16 @@ public record TrendingChipItem
     public Brush BorderBrush => GetFrozenBrush(BorderHex);
     public Brush TextBrush => GetFrozenBrush(TextHex);
     public Brush RankBadgeBackgroundBrush => GetFrozenBrush(RankBadgeBackgroundHex);
-    public Brush RankBadgeTextBrush => GetFrozenBrush(RankBadgeTextHex);
+    // Ranks 1-3 have an accent badge, so outside blue their number takes the accent's text colour.
+    public Brush RankBadgeTextBrush => Rank <= 3 && AppearanceService.Applied.Primary != AppearanceService.Free.Primary
+        ? GetFrozenBrush(AppearanceService.OnColor(AppearanceService.Applied.Primary.Base).ToString())
+        : GetFrozenBrush(RankBadgeTextHex);
 
     private static Brush GetFrozenBrush(string hex)
     {
         try
         {
-            var color = (Color)ColorConverter.ConvertFromString(hex);
+            var color = AppearanceService.Map((Color)ColorConverter.ConvertFromString(hex));
             var brush = new SolidColorBrush(color);
             brush.Freeze();
             return brush;

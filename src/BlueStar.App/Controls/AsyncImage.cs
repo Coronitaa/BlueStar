@@ -3,6 +3,8 @@ using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
+using BlueStar.App.Helpers;
 using BlueStar.App.Services;
 
 namespace BlueStar.App.Controls;
@@ -84,6 +86,7 @@ public static class AsyncImage
                 string.Equals(GetUrl(target), url, StringComparison.Ordinal))
             {
                 Apply(target, loaded);
+                FadeIn(target);
             }
         }
         catch (OperationCanceledException)
@@ -97,6 +100,29 @@ public static class AsyncImage
                 SetCts(target, null);
                 cts.Dispose();
             }
+        }
+    }
+
+    /// <summary>Images that had to be fetched appear with a short fade instead of popping in; cache hits stay instant.</summary>
+    private static void FadeIn(DependencyObject target)
+    {
+        if (!MotionPolicy.IsEnabled) return;
+
+        var fade = new DoubleAnimation
+        {
+            From = 0,
+            Duration = MotionPolicy.Fast,
+            EasingFunction = MotionPolicy.EaseOut,
+            FillBehavior = FillBehavior.Stop
+        };
+        switch (target)
+        {
+            case Brush { IsFrozen: false } brush:
+                brush.BeginAnimation(Brush.OpacityProperty, fade);
+                break;
+            case UIElement element:
+                element.BeginAnimation(UIElement.OpacityProperty, fade);
+                break;
         }
     }
 

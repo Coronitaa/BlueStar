@@ -91,3 +91,7 @@ depotbox.key
 *.token
 
 graphify-out/
+
+# Secretos locales
+BluKeys/
+Blu-*.zip

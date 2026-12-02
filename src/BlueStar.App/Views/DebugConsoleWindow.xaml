@@ -14,7 +14,7 @@
         WindowStartupLocation="CenterScreen"
         Background="#0E1015"
         Foreground="{StaticResource PrimaryTextBrush}"
-        FontFamily="{StaticResource MainFontFamily}">
+        FontFamily="{DynamicResource MainFontFamily}">
 
     <Grid>
         <Grid.RowDefinitions>
@@ -58,7 +58,7 @@
                 <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                     <Border Width="28" Height="28" CornerRadius="6" Background="{StaticResource AccentBrush}" Margin="0,0,10,0">
                         <TextBlock Text=">_" FontFamily="Consolas, Courier New, monospace" FontWeight="Bold" FontSize="13"
-                                   Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                   Foreground="{StaticResource AccentOnBrush}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                     </Border>
                     <StackPanel VerticalAlignment="Center">
                         <StackPanel Orientation="Horizontal">

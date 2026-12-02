@@ -28,13 +28,15 @@ public class CreamInstallerService : IDlcInstaller
     private const string CreamApi32Url =
         "https://raw.githubusercontent.com/FroggMaster/CreamInstaller/main/CreamInstaller/Resources/CreamAPI/steam_api.dll";
 
-    // SmokeAPI (by acidicoala)
+    // Smoke (by acidicoala, https://github.com/acidicoala/smoke)
     private const string SmokeApiApiUrl =
-        "https://api.github.com/repos/acidicoala/SmokeAPI/releases/latest";
+        "https://api.github.com/repos/acidicoala/smoke/releases/latest";
 
-    // ── ZIP entry names (as of SmokeAPI v4.x) ────────────────────────────────
-    private const string ZipEntry64 = "smoke_api64.dll";
-    private const string ZipEntry32 = "smoke_api32.dll";
+    // ── ZIP entry names (as of smoke v5.x, with v4 fallback) ─────────────────
+    private const string ZipEntry64       = "smoke64.dll";
+    private const string ZipEntry32       = "smoke32.dll";
+    private const string LegacyZipEntry64 = "smoke_api64.dll";
+    private const string LegacyZipEntry32 = "smoke_api32.dll";
 
     // ── Steam API file names ──────────────────────────────────────────────────
     private const string SteamApi64     = "steam_api64.dll";
@@ -42,11 +44,24 @@ public class CreamInstallerService : IDlcInstaller
     private const string SteamApi32     = "steam_api.dll";
     private const string SteamApi32Orig = "steam_api_o.dll";
     private const string CreamApiIni    = "cream_api.ini";
+    private const string SmokeConfigZon = "smoke.config.zon";
     private const string SmokeApiJson   = "SmokeAPI.config.json";
 
     private readonly ILogger<CreamInstallerService> _logger;
     private readonly string _smokeCacheDir;
     private readonly string _creamCacheDir;
+
+    // Shared across downloads so sockets are pooled instead of one HttpClient per call.
+    // Timeout is the longer of the two former per-call values (3 min); the CreamAPI DLL
+    // download previously had 2 min.
+    private static readonly HttpClient SharedHttp = CreateSharedHttpClient();
+
+    private static HttpClient CreateSharedHttpClient()
+    {
+        var client = new HttpClient { Timeout = TimeSpan.FromMinutes(3) };
+        client.DefaultRequestHeaders.UserAgent.ParseAdd("BlueStar-Launcher/1.0");
+        return client;
+    }
 
     public CreamInstallerService(ILogger<CreamInstallerService> logger)
     {
@@ -66,7 +81,7 @@ public class CreamInstallerService : IDlcInstaller
     {
         ArgumentNullException.ThrowIfNull(instance);
 
-        var method = instance.DlcUnlockerMethod ?? "CreamAPI";
+        var method = instance.DlcUnlockerMethod ?? "SmokeAPI";
         _logger.LogInformation(
             "[CreamInstaller] Install started for {Game} (AppId={AppId}, Method={Method}) at '{Path}'",
             instance.Name, instance.AppId, method, instance.InstallPath);
@@ -183,8 +198,8 @@ public class CreamInstallerService : IDlcInstaller
                     _logger.LogInformation("[CreamInstaller] Deployed CreamAPI x86 → {Dll}", origDll);
                 }
 
-                // Clean up conflicting SmokeAPI files if switching from SmokeAPI
-                foreach (var cfg in new[] { SmokeApiJson, "SmokeAPI.json", "SmokeAPI.log", "SmokeAPI.cache.json" })
+                // Clean up conflicting Smoke files if switching from Smoke / SmokeAPI
+                foreach (var cfg in new[] { SmokeConfigZon, "smoke.log.jsonl", SmokeApiJson, "SmokeAPI.json", "SmokeAPI.log", "SmokeAPI.cache.json" })
                 {
                     var p = Path.Combine(gameDir, cfg);
                     if (File.Exists(p)) try { File.Delete(p); } catch { }
@@ -244,8 +259,8 @@ public class CreamInstallerService : IDlcInstaller
                     BackupDll(origDll, bakDll);
 
                     Report(progress, "🔧 Deploying SmokeAPI (64-bit)...");
-                    ExtractEntry(zipPath, ZipEntry64, origDll);
-                    _logger.LogInformation("[CreamInstaller] Deployed smoke_api64 → {Dll}", origDll);
+                    ExtractEntry(zipPath, ZipEntry64, LegacyZipEntry64, origDll);
+                    _logger.LogInformation("[CreamInstaller] Deployed smoke64 → {Dll}", origDll);
                 }
 
                 // Deploy 32-bit DLL
@@ -258,16 +273,23 @@ public class CreamInstallerService : IDlcInstaller
                     BackupDll(origDll, bakDll);
 
                     Report(progress, "🔧 Deploying SmokeAPI (32-bit)...");
-                    ExtractEntry(zipPath, ZipEntry32, origDll);
-                    _logger.LogInformation("[CreamInstaller] Deployed smoke_api32 → {Dll}", origDll);
+                    ExtractEntry(zipPath, ZipEntry32, LegacyZipEntry32, origDll);
+                    _logger.LogInformation("[CreamInstaller] Deployed smoke32 → {Dll}", origDll);
+                }
+
+                // Remove legacy JSON config if upgrading from v4
+                foreach (var oldCfg in new[] { SmokeApiJson, "SmokeAPI.json", "SmokeAPI.log", "SmokeAPI.cache.json" })
+                {
+                    var p = Path.Combine(gameDir, oldCfg);
+                    if (File.Exists(p)) try { File.Delete(p); } catch { }
                 }
 
                 // Write configs
                 Report(progress, "📝 Generating cream_api.ini...");
                 WriteCreamApiIni(gameDir, instance);
 
-                Report(progress, "📝 Generating SmokeAPI.config.json...");
-                WriteSmokeApiConfig(gameDir);
+                Report(progress, "📝 Generating smoke.config.zon...");
+                WriteSmokeZonConfig(gameDir, instance, dlc);
 
                 Report(progress, $"✅ DLC unlocker (SmokeAPI) installed successfully ({instance.Dlcs.Count} DLC(s)).");
                 _logger.LogInformation("[CreamInstaller] Done SmokeAPI — {Game} @ {Dir}", instance.Name, gameDir);
@@ -323,7 +345,8 @@ public class CreamInstallerService : IDlcInstaller
             RestoreDll(gameDir, SteamApi32, SteamApi32Orig, progress, "steam_api.dll");
 
             Report(progress, "🗑 Removing configuration files...");
-            foreach (var cfg in new[] { CreamApiIni, SmokeApiJson, "SmokeAPI.json",
+            foreach (var cfg in new[] { CreamApiIni, SmokeConfigZon, "smoke.log.jsonl",
+                                         SmokeApiJson, "SmokeAPI.json",
                                          "SmokeAPI.log", "SmokeAPI.cache.json" })
             {
                 var p = Path.Combine(gameDir, cfg);
@@ -351,7 +374,8 @@ public class CreamInstallerService : IDlcInstaller
             var hasBak64 = Directory.GetFiles(instance.InstallPath, SteamApi64Orig, SearchOption.AllDirectories).Length > 0;
             var hasBak32 = Directory.GetFiles(instance.InstallPath, SteamApi32Orig, SearchOption.AllDirectories).Length > 0;
             var hasCream = Directory.GetFiles(instance.InstallPath, CreamApiIni, SearchOption.AllDirectories).Length > 0;
-            var hasSmoke = Directory.GetFiles(instance.InstallPath, SmokeApiJson, SearchOption.AllDirectories).Length > 0;
+            var hasSmoke = Directory.GetFiles(instance.InstallPath, SmokeConfigZon, SearchOption.AllDirectories).Length > 0
+                        || Directory.GetFiles(instance.InstallPath, SmokeApiJson, SearchOption.AllDirectories).Length > 0;
 
             return Task.FromResult((hasBak64 || hasBak32) && (hasCream || hasSmoke));
         }
@@ -359,7 +383,9 @@ public class CreamInstallerService : IDlcInstaller
         {
             var gameDir = FindGameDirectory(instance.InstallPath, out _, out _) ?? instance.InstallPath;
             bool hasBak = File.Exists(Path.Combine(gameDir, SteamApi64Orig)) || File.Exists(Path.Combine(gameDir, SteamApi32Orig));
-            bool hasCfg = File.Exists(Path.Combine(gameDir, CreamApiIni)) || File.Exists(Path.Combine(gameDir, SmokeApiJson));
+            bool hasCfg = File.Exists(Path.Combine(gameDir, CreamApiIni))
+                       || File.Exists(Path.Combine(gameDir, SmokeConfigZon))
+                       || File.Exists(Path.Combine(gameDir, SmokeApiJson));
             return Task.FromResult(hasBak && hasCfg);
         }
     }
@@ -413,11 +439,7 @@ public class CreamInstallerService : IDlcInstaller
         Report(progress, $"⬇ Downloading CreamAPI {archLabel} DLL (FroggMaster/CreamInstaller)...");
         _logger.LogInformation("[CreamInstaller] Downloading CreamAPI {Arch} from {Url}", archLabel, downloadUrl);
 
-        using var http = new HttpClient();
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("BlueStar-Launcher/1.0");
-        http.Timeout = TimeSpan.FromMinutes(2);
-
-        var bytes = await http.GetByteArrayAsync(downloadUrl, ct).ConfigureAwait(false);
+        var bytes = await SharedHttp.GetByteArrayAsync(downloadUrl, ct).ConfigureAwait(false);
         await File.WriteAllBytesAsync(cachedPath, bytes, ct).ConfigureAwait(false);
 
         _logger.LogInformation("[CreamInstaller] Cached CreamAPI {Arch} DLL at {Path} ({Kb:F0} KB)",
@@ -433,8 +455,8 @@ public class CreamInstallerService : IDlcInstaller
     {
         Directory.CreateDirectory(_smokeCacheDir);
 
-        // Check for any previously cached ZIP
-        var cached = Directory.GetFiles(_smokeCacheDir, "SmokeAPI-v*.zip").FirstOrDefault();
+        // Check for any previously cached smoke ZIP (smoke-v*.zip)
+        var cached = Directory.GetFiles(_smokeCacheDir, "smoke-v*.zip").FirstOrDefault();
         if (cached is not null && new FileInfo(cached).Length > 0)
         {
             _logger.LogDebug("[CreamInstaller] Using cached ZIP: {Path}", cached);
@@ -443,11 +465,7 @@ public class CreamInstallerService : IDlcInstaller
 
         // Resolve the download URL from the GitHub API
         Report(progress, "🌐 Resolving SmokeAPI download URL...");
-        using var http = new HttpClient();
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("BlueStar-Launcher/1.0");
-        http.Timeout = TimeSpan.FromMinutes(3);
-
-        var apiJson = await http.GetStringAsync(SmokeApiApiUrl, ct).ConfigureAwait(false);
+        var apiJson = await SharedHttp.GetStringAsync(SmokeApiApiUrl, ct).ConfigureAwait(false);
 
         // Parse the browser_download_url for the .zip asset
         using var doc = JsonDocument.Parse(apiJson);
@@ -477,7 +495,7 @@ public class CreamInstallerService : IDlcInstaller
         Report(progress, $"⬇ Downloading SmokeAPI {tagName ?? "latest"} from GitHub...");
         _logger.LogInformation("[CreamInstaller] Downloading SmokeAPI from {Url}", downloadUrl);
 
-        var bytes    = await http.GetByteArrayAsync(downloadUrl, ct).ConfigureAwait(false);
+        var bytes    = await SharedHttp.GetByteArrayAsync(downloadUrl, ct).ConfigureAwait(false);
         var zipName  = Path.GetFileName(downloadUrl);
         var zipPath  = Path.Combine(_smokeCacheDir, zipName);
         await File.WriteAllBytesAsync(zipPath, bytes, ct).ConfigureAwait(false);
@@ -486,12 +504,15 @@ public class CreamInstallerService : IDlcInstaller
         return zipPath;
     }
 
-    private static void ExtractEntry(string zipPath, string entryName, string outputPath)
+    private static void ExtractEntry(string zipPath, string entryName, string fallbackEntryName, string outputPath)
     {
         using var archive = ZipFile.OpenRead(zipPath);
         var entry = archive.GetEntry(entryName)
                  ?? archive.Entries.FirstOrDefault(e =>
-                        string.Equals(e.Name, entryName, StringComparison.OrdinalIgnoreCase));
+                        string.Equals(e.Name, entryName, StringComparison.OrdinalIgnoreCase))
+                 ?? archive.GetEntry(fallbackEntryName)
+                 ?? archive.Entries.FirstOrDefault(e =>
+                        string.Equals(e.Name, fallbackEntryName, StringComparison.OrdinalIgnoreCase));
 
         if (entry is null)
         {
@@ -577,12 +598,72 @@ public class CreamInstallerService : IDlcInstaller
         return activeDlcs.Count;
     }
 
-    private static void WriteSmokeApiConfig(string gameDir)
+    private static void WriteSmokeZonConfig(string gameDir, GameInstance instance, DlcInfo? contextDlc = null)
     {
-        // SmokeAPI.config.json is already bundled in the ZIP; we overwrite it with unlock_all = true
-        var config = new { logging = false, unlock_all = true, dlcs = new Dictionary<string, string>() };
-        var json   = JsonSerializer.Serialize(config, new JsonSerializerOptions { WriteIndented = true });
-        File.WriteAllText(Path.Combine(gameDir, SmokeApiJson), json, Encoding.UTF8);
+        bool unlockAll = instance.ForceInstallAllDlcs || instance.UnlockedDlcIds == null;
+        var activeDlcs = new List<DlcInfo>();
+
+        if (!unlockAll && instance.UnlockedDlcIds != null)
+        {
+            var allowedIds = instance.UnlockedDlcIds.ToHashSet();
+            activeDlcs.AddRange(instance.Dlcs.Where(d => allowedIds.Contains(d.AppId)).OrderBy(d => d.AppId));
+            if (activeDlcs.Count == 0 && contextDlc != null && contextDlc.AppId > 0 && contextDlc.AppId != instance.AppId && allowedIds.Contains(contextDlc.AppId))
+            {
+                activeDlcs.Add(contextDlc);
+            }
+        }
+        else
+        {
+            activeDlcs.AddRange(instance.Dlcs.OrderBy(d => d.AppId));
+            if (activeDlcs.Count == 0 && contextDlc != null && contextDlc.AppId > 0 && contextDlc.AppId != instance.AppId)
+            {
+                activeDlcs.Add(contextDlc);
+            }
+        }
+
+        var sb = new StringBuilder();
+        sb.AppendLine(".{");
+        sb.AppendLine("    .version = 4,");
+        sb.AppendLine("    .logging = false,");
+        sb.AppendLine($"    .default_app_status = {(unlockAll ? ".unlocked" : ".original")},");
+        sb.AppendLine("    .auto_inject_inventory = true,");
+        sb.AppendLine("    .override_app_status = .{},");
+
+        if (!unlockAll && activeDlcs.Count > 0)
+        {
+            sb.AppendLine("    .override_dlc_status = .{");
+            foreach (var d in activeDlcs)
+            {
+                sb.AppendLine($"        .{{ .id = {d.AppId}, .status = .unlocked }},");
+            }
+            sb.AppendLine("    },");
+        }
+        else
+        {
+            sb.AppendLine("    .override_dlc_status = .{},");
+        }
+
+        if (instance.AppId > 0 && instance.AppId != 480 && activeDlcs.Count > 0)
+        {
+            sb.AppendLine("    .extra_dlcs = .{");
+            sb.AppendLine($"        .{{ .app_id = {instance.AppId}, .dlcs = .{{");
+            foreach (var d in activeDlcs)
+            {
+                var safeName = (d.Name ?? $"DLC {d.AppId}").Replace("\\", "\\\\").Replace("\"", "\\\"");
+                sb.AppendLine($"            .{{ .id = {d.AppId}, .name = \"{safeName}\" }},");
+            }
+            sb.AppendLine("        } },");
+            sb.AppendLine("    },");
+        }
+        else
+        {
+            sb.AppendLine("    .extra_dlcs = .{},");
+        }
+
+        sb.AppendLine("    .extra_inventory_items = .{},");
+        sb.AppendLine("}");
+
+        File.WriteAllText(Path.Combine(gameDir, SmokeConfigZon), sb.ToString(), new UTF8Encoding(false));
     }
 
     /// <summary>Thread-safe progress report (Report() is already thread-safe in Progress{T}).</summary>

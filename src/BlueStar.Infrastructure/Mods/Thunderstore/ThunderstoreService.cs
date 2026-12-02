@@ -334,6 +334,10 @@ public sealed class ThunderstoreService : IThunderstoreService
             _cachedCommunityPackages[community] = (packages, DateTimeOffset.UtcNow.Add(PackageCacheExpiry));
             return packages;
         }
+        catch (OperationCanceledException)
+        {
+            return [];
+        }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to load packages for Thunderstore community {Community}", community);

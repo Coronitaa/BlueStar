@@ -239,4 +239,24 @@ public sealed class ModInstallPipelineTests : IDisposable
         ledger.Mods.Should().BeEmpty();
         Directory.EnumerateFiles(dir, "mods.json.corrupt-*").Should().ContainSingle();
     }
+
+    [Fact]
+    public async Task UninstallAsync_WhenReplacedFileParentDirectoryWasDeletedExternally_SucceedsAndRestoresBackup()
+    {
+        _fx.GameFolder("BepInEx/plugins/Bhops");
+        _fx.GameFile("BepInEx/plugins/Bhops/HowToFishBhops.dll", "original");
+        var pkg = _fx.Package("mod", ("BepInEx/plugins/Bhops/HowToFishBhops.dll", "modded"));
+        var inst = _fx.Instance();
+
+        var installed = await _pipeline.InstallAsync(inst, Package(pkg, "bhops"));
+        installed.Status.Should().Be(ModInstallStatus.Installed);
+
+        // Simulate external removal of the BepInEx folder before uninstalling from the ledger.
+        Directory.Delete(Path.Combine(_fx.GameDir, "BepInEx"), recursive: true);
+
+        var ok = await _pipeline.UninstallAsync(inst, "thunderstore:bhops");
+        ok.Should().BeTrue();
+        _fx.ReadGame("BepInEx/plugins/Bhops/HowToFishBhops.dll").Should().Be("original");
+        (await _store.LoadAsync(inst.Id)).Mods.Should().BeEmpty();
+    }
 }

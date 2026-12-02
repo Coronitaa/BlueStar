@@ -1,3 +1,4 @@
+using BlueStar.App.Services;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
@@ -220,6 +221,11 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     private readonly ISteamTagCatalogService? _tagCatalog;
     private readonly ICacheService? _cache;
     private readonly Dictionary<string, int> _facetUsage = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _cachedTagCounts = new(StringComparer.Ordinal);
+    private readonly object _tagCountsLock = new();
+    private bool _tagCountsDirty;
+    private const string TagCountsCacheKey = "explore_tag_counts_v1";
+    private static readonly TimeSpan TagCountsCacheTtl = TimeSpan.FromDays(30);
 
     private CancellationTokenSource? _searchDebounce;
     private bool _suppressSearch;
@@ -341,6 +347,8 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         // Restore the grid-or-list choice before anything can observe it, so switching to
         // Explore does not flash the grid on the way to the list.
         _isGridView = settingsService?.ExploreGridView ?? true;
+        PageLayoutState.Current.PropertyChanged += OnExploreVariantChanged;
+        ApplyExploreVariant(initial: true);
 
         // Both toolbar lists start with an empty entry, because "no particular order" and
         // "the whole catalog" have to be expressible. They are otherwise independent: Steam
@@ -510,6 +518,8 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         }
 
         // The tag groups come from the live catalog, so they are built before being placed.
+        await LoadCachedTagCountsAsync(_cts.Token).ConfigureAwait(true);
+
         var tagGroups = new List<FilterGroupViewModel>();
         var isSpanish = System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "es";
 
@@ -530,7 +540,22 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                         definition.OpenByDefault,
                         _facetUsage, OnFilterChanged, RequestCountsFor);
 
-                    vm.SetOptions(tags.Select(t => new FilterOptionItem(t.ToFacet(), SteamTagTranslations.Translate(t.Name, isSpanish), t.ProductCount)));
+                    vm.SetOptions(tags.Select(t =>
+                    {
+                        var facet = t.ToFacet();
+                        int? initial = t.ProductCount;
+                        if (!initial.HasValue)
+                        {
+                            lock (_tagCountsLock)
+                            {
+                                if (_cachedTagCounts.TryGetValue(facet.Value, out var cachedCount))
+                                {
+                                    initial = cachedCount;
+                                }
+                            }
+                        }
+                        return new FilterOptionItem(facet, SteamTagTranslations.Translate(t.Name, isSpanish), initial);
+                    }));
                     if (_categoryUsage.Counters.TryGetValue(definition.Key, out var count))
                     {
                         _categoryUsage.LastSelected.TryGetValue(definition.Key, out var lastMap);
@@ -692,6 +717,11 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                                 var counts = await _localRepo.GetTagCountsAsync(tagMap.Keys, _cts.Token).ConfigureAwait(false);
                                 if (counts.Count > 0)
                                 {
+                                    foreach (var (tagId, count) in counts)
+                                    {
+                                        RecordCachedTagCount(tagId.ToString(System.Globalization.CultureInfo.InvariantCulture), count);
+                                    }
+                                    _ = PersistTagCountsAsync();
                                     App.Current?.Dispatcher?.Invoke(() =>
                                     {
                                         foreach (var (tagId, count) in counts)
@@ -754,7 +784,12 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         {
             if (!_countQueue.TryDequeue(out var item))
             {
-                // Nothing to do for a while: stand down and let the next Refresh restart us.
+                // Persist resolved tag counts once the queue settles, then stand down after idle rounds.
+                if (_tagCountsDirty)
+                {
+                    await PersistTagCountsAsync().ConfigureAwait(false);
+                }
+
                 if (++idleRounds > 20) break;
 
                 try
@@ -800,6 +835,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
 
                 if (count.HasValue)
                 {
+                    RecordCachedTagCount(item.Option.Value, count.Value);
                     App.Current?.Dispatcher?.Invoke(() => item.ProductCount = count.Value);
                 }
                 else
@@ -836,6 +872,63 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             }
 
             _countWorker = null;
+        }
+    }
+
+    private async Task LoadCachedTagCountsAsync(CancellationToken ct)
+    {
+        if (_cache is null) return;
+        try
+        {
+            var cached = await _cache.GetAsync<Dictionary<string, int>>(TagCountsCacheKey, ct).ConfigureAwait(false);
+            if (cached is { Count: > 0 })
+            {
+                lock (_tagCountsLock)
+                {
+                    foreach (var (k, v) in cached)
+                    {
+                        _cachedTagCounts[k] = v;
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not load cached Explore tag counts");
+        }
+    }
+
+    private void RecordCachedTagCount(string tagValue, int count)
+    {
+        if (string.IsNullOrWhiteSpace(tagValue)) return;
+        lock (_tagCountsLock)
+        {
+            if (_cachedTagCounts.TryGetValue(tagValue, out var existing) && existing == count)
+                return;
+            _cachedTagCounts[tagValue] = count;
+            _tagCountsDirty = true;
+        }
+    }
+
+    private async Task PersistTagCountsAsync()
+    {
+        if (_cache is null) return;
+        Dictionary<string, int>? snapshot = null;
+        lock (_tagCountsLock)
+        {
+            if (!_tagCountsDirty || _cachedTagCounts.Count == 0) return;
+            snapshot = new Dictionary<string, int>(_cachedTagCounts, StringComparer.Ordinal);
+            _tagCountsDirty = false;
+        }
+
+        try
+        {
+            await _cache.SetAsync(TagCountsCacheKey, snapshot, TagCountsCacheTtl, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not persist Explore tag counts cache");
         }
     }
 
@@ -1694,6 +1787,93 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     /// DRM display settings — hide results instead of discarding them, so turning a filter back
     /// off brings its results back without going to Steam again.
     /// </remarks>
+    private readonly struct LocalFilterSnapshot
+    {
+        public readonly bool AllowNsfw;
+        public readonly bool AllowDrm;
+        public readonly string? RatingFilter;
+        public readonly bool HideF2P;
+        public readonly bool SpecialsOnly;
+        public readonly bool VrOnly;
+        public readonly bool WinOnly;
+        public readonly bool MacOnly;
+        public readonly bool LinuxOnly;
+        public readonly FacetState NoDrm;
+        public readonly FacetState NoLauncher;
+        public readonly FacetState NoAntiCheat;
+        public readonly FacetState NoAccount;
+        public readonly FacetState NoEula;
+        public readonly FacetState HasDlc;
+        public readonly FacetState HideAdult;
+        public readonly bool AnyContentFilter;
+
+        public LocalFilterSnapshot(
+            bool allowNsfw,
+            bool allowDrm,
+            IReadOnlyList<FilterGroupViewModel> filterGroups)
+        {
+            AllowNsfw = allowNsfw;
+            AllowDrm = allowDrm;
+
+            FilterGroupViewModel? content = null, rating = null, priceGroup = null, platGroup = null;
+            for (int i = 0; i < filterGroups.Count; i++)
+            {
+                var g = filterGroups[i];
+                switch (g.Key)
+                {
+                    case "content": content = g; break;
+                    case "rating": rating = g; break;
+                    case "price": priceGroup = g; break;
+                    case "platform": platGroup = g; break;
+                }
+            }
+
+            RatingFilter = null;
+            if (rating != null)
+            {
+                for (int i = 0; i < rating.AllOptions.Count; i++)
+                {
+                    if (rating.AllOptions[i].State == FacetState.Include)
+                    {
+                        RatingFilter = rating.AllOptions[i].Option.Value;
+                        break;
+                    }
+                }
+            }
+
+            HideF2P = StateOf(priceGroup, "hidef2p") == FacetState.Include;
+            SpecialsOnly = StateOf(priceGroup, "specials") == FacetState.Include;
+            VrOnly = StateOf(platGroup, "401") == FacetState.Include;
+            WinOnly = StateOf(platGroup, "win") == FacetState.Include;
+            MacOnly = StateOf(platGroup, "mac") == FacetState.Include;
+            LinuxOnly = StateOf(platGroup, "linux") == FacetState.Include;
+
+            NoDrm = StateOf(content, "no_drm");
+            NoLauncher = StateOf(content, "no_launcher");
+            NoAntiCheat = StateOf(content, "no_anticheat");
+            NoAccount = StateOf(content, "no_account");
+            NoEula = StateOf(content, "no_eula");
+            HasDlc = StateOf(content, "has_dlc");
+            HideAdult = StateOf(content, "hide_adult");
+
+            AnyContentFilter = NoDrm != FacetState.Neutral || NoLauncher != FacetState.Neutral
+                || NoAntiCheat != FacetState.Neutral || NoAccount != FacetState.Neutral
+                || NoEula != FacetState.Neutral || HasDlc != FacetState.Neutral
+                || HideAdult != FacetState.Neutral;
+        }
+
+        private static FacetState StateOf(FilterGroupViewModel? group, string value)
+        {
+            if (group == null) return FacetState.Neutral;
+            var options = group.AllOptions;
+            for (int i = 0; i < options.Count; i++)
+            {
+                if (options[i].Option.Value == value) return options[i].State;
+            }
+            return FacetState.Neutral;
+        }
+    }
+
     private void RebuildVisible()
     {
         var dispatcher = App.Current?.Dispatcher;
@@ -1703,19 +1883,33 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             return;
         }
 
-        var kept = _fetched.Where(PassesLocalFilters);
+        var snapshot = new LocalFilterSnapshot(
+            _settingsService?.ShowNsfwContent ?? false,
+            _settingsService?.ShowDrmContent ?? true,
+            FilterGroups);
+
+        var visible = new List<SearchResult>(_fetched.Count);
+        for (int i = 0; i < _fetched.Count; i++)
+        {
+            var item = _fetched[i];
+            if (PassesLocalFilters(item, in snapshot))
+            {
+                visible.Add(item);
+            }
+        }
 
         // Steam's own order is the order, and it is the one the sort selector asked for. The
         // only time it gets rearranged is when the search has had to relax an AND into partial
         // matches: then pages from different rungs are mixed together and the results carrying
         // more of the chosen tags belong above the ones carrying one.
-        var visible = _ladder.Count > 1
-            ? kept.Select((item, index) => (item, index))
+        if (_ladder.Count > 1 && visible.Count > 1)
+        {
+            visible = visible.Select((item, index) => (item, index))
                   .OrderByDescending(p => p.item.MatchedTagCount)
                   .ThenBy(p => p.index)
                   .Select(p => p.item)
-                  .ToList()
-            : kept.ToList();
+                  .ToList();
+        }
 
         HiddenByContentFilters = Math.Max(_fetched.Count - visible.Count, _pipelineHiddenCount);
 
@@ -1767,34 +1961,37 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             return;
         }
 
+        System.Windows.Data.BindingOperations.DisableCollectionSynchronization(target);
         Results = new ObservableCollection<SearchResult>(desired);
         System.Windows.Data.BindingOperations.EnableCollectionSynchronization(Results, _resultsLock);
     }
 
     private bool PassesLocalFilters(SearchResult item)
     {
-        var allowNsfw = _settingsService?.ShowNsfwContent ?? false;
-        var allowDrm = _settingsService?.ShowDrmContent ?? true;
+        var snapshot = new LocalFilterSnapshot(
+            _settingsService?.ShowNsfwContent ?? false,
+            _settingsService?.ShowDrmContent ?? true,
+            FilterGroups);
+        return PassesLocalFilters(item, in snapshot);
+    }
 
-        if (!allowNsfw && item.IsNsfw) return false;
-        if (!allowDrm && item.HasDrm) return false;
+    private bool PassesLocalFilters(SearchResult item, in LocalFilterSnapshot f)
+    {
+        if (!f.AllowNsfw && item.IsNsfw) return false;
+        if (!f.AllowDrm && item.HasDrm) return false;
         if (_adminHidden.Contains(item.AppId)) return false;
 
-        var content = FilterGroups.FirstOrDefault(g => g.Key == "content");
-        var rating = FilterGroups.FirstOrDefault(g => g.Key == "rating");
-        var priceGroup = FilterGroups.FirstOrDefault(g => g.Key == "price");
-        var platGroup = FilterGroups.FirstOrDefault(g => g.Key == "platform");
-
-        FacetState StateOf(FilterGroupViewModel? group, string value) =>
-            group?.AllOptions.FirstOrDefault(o => o.Option.Value == value)?.State ?? FacetState.Neutral;
-
-        if (!PassesRating(item, rating)) return false;
+        if (!PassesRating(item, f.RatingFilter)) return false;
 
         // Hide free to play
-        if (StateOf(priceGroup, "hidef2p") == FacetState.Include)
+        if (f.HideF2P)
         {
-            var price = (item.PriceText ?? string.Empty).Trim().ToLowerInvariant();
-            if (price.Contains("free") || price.Contains("gratis") || price == "$0" || price == "$0.00" || price == "0€"
+            var priceSpan = (item.PriceText ?? string.Empty).AsSpan().Trim();
+            if (priceSpan.Contains("free", StringComparison.OrdinalIgnoreCase)
+                || priceSpan.Contains("gratis", StringComparison.OrdinalIgnoreCase)
+                || priceSpan.Equals("$0", StringComparison.Ordinal)
+                || priceSpan.Equals("$0.00", StringComparison.Ordinal)
+                || priceSpan.Equals("0€", StringComparison.Ordinal)
                 || (item.TagIds != null && item.TagIds.Contains(113)))
             {
                 return false;
@@ -1802,13 +1999,13 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         }
 
         // Discounted only
-        if (StateOf(priceGroup, "specials") == FacetState.Include && item.DiscountPercent <= 0)
+        if (f.SpecialsOnly && item.DiscountPercent <= 0)
         {
             return false;
         }
 
         // VR only
-        if (StateOf(platGroup, "401") == FacetState.Include)
+        if (f.VrOnly)
         {
             if (item.TagIds == null || !item.TagIds.Contains(21978))
             {
@@ -1817,54 +2014,43 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         }
 
         // Platform requirements
-        if (StateOf(platGroup, "win") == FacetState.Include && !item.HasWindows) return false;
-        if (StateOf(platGroup, "mac") == FacetState.Include && !item.HasMac) return false;
-        if (StateOf(platGroup, "linux") == FacetState.Include && !item.HasLinux) return false;
+        if (f.WinOnly && !item.HasWindows) return false;
+        if (f.MacOnly && !item.HasMac) return false;
+        if (f.LinuxOnly && !item.HasLinux) return false;
 
         // Excluded tags
         if (_selectedExcludedTagIds != null && _selectedExcludedTagIds.Count > 0 && item.TagIds != null)
         {
-            if (item.TagIds.Any(t => _selectedExcludedTagIds.Contains(t))) return false;
+            for (int i = 0; i < item.TagIds.Count; i++)
+            {
+                if (_selectedExcludedTagIds.Contains(item.TagIds[i])) return false;
+            }
         }
-
-
-
-        var noDrm = StateOf(content, "no_drm");
-        var noLauncher = StateOf(content, "no_launcher");
-        var noAnticheat = StateOf(content, "no_anticheat");
-        var noAccount = StateOf(content, "no_account");
-        var noEula = StateOf(content, "no_eula");
-        var hasDlc = StateOf(content, "has_dlc");
-        var hideAdult = StateOf(content, "hide_adult");
-
-        var anyContentFilter = noDrm != FacetState.Neutral || noLauncher != FacetState.Neutral
-                               || noAnticheat != FacetState.Neutral || noAccount != FacetState.Neutral || noEula != FacetState.Neutral
-                               || hasDlc != FacetState.Neutral || hideAdult != FacetState.Neutral;
 
         // These answers only exist once appdetails has been read for this result. Until then the
         // result stays visible and carries its pending badge rather than being judged blind.
-        if (anyContentFilter && !item.IsEnriched) return true;
+        if (f.AnyContentFilter && !item.IsEnriched) return true;
 
-        if (noDrm == FacetState.Include && item.HasDrm) return false;
-        if (noDrm == FacetState.Exclude && !item.HasDrm) return false;
+        if (f.NoDrm == FacetState.Include && item.HasDrm) return false;
+        if (f.NoDrm == FacetState.Exclude && !item.HasDrm) return false;
 
-        if (noLauncher == FacetState.Include && item.HasExternalLauncher) return false;
-        if (noLauncher == FacetState.Exclude && !item.HasExternalLauncher) return false;
+        if (f.NoLauncher == FacetState.Include && item.HasExternalLauncher) return false;
+        if (f.NoLauncher == FacetState.Exclude && !item.HasExternalLauncher) return false;
 
-        if (noAnticheat == FacetState.Include && item.HasAntiCheat) return false;
-        if (noAnticheat == FacetState.Exclude && !item.HasAntiCheat) return false;
+        if (f.NoAntiCheat == FacetState.Include && item.HasAntiCheat) return false;
+        if (f.NoAntiCheat == FacetState.Exclude && !item.HasAntiCheat) return false;
 
-        if (noAccount == FacetState.Include && item.HasAccount) return false;
-        if (noAccount == FacetState.Exclude && !item.HasAccount) return false;
+        if (f.NoAccount == FacetState.Include && item.HasAccount) return false;
+        if (f.NoAccount == FacetState.Exclude && !item.HasAccount) return false;
 
-        if (noEula == FacetState.Include && item.HasEula) return false;
-        if (noEula == FacetState.Exclude && !item.HasEula) return false;
+        if (f.NoEula == FacetState.Include && item.HasEula) return false;
+        if (f.NoEula == FacetState.Exclude && !item.HasEula) return false;
 
         var carriesDlc = item.DlcCount is > 0;
-        if (hasDlc == FacetState.Include && !carriesDlc) return false;
-        if (hasDlc == FacetState.Exclude && carriesDlc) return false;
+        if (f.HasDlc == FacetState.Include && !carriesDlc) return false;
+        if (f.HasDlc == FacetState.Exclude && carriesDlc) return false;
 
-        if (hideAdult == FacetState.Include && item.IsNsfw) return false;
+        if (f.HideAdult == FacetState.Include && item.IsNsfw) return false;
 
         return true;
     }
@@ -1878,14 +2064,13 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     /// someone browses in Spanish. A product Steam gives no percentage for has no standing to
     /// judge, so it steps aside while a band is active.
     /// </remarks>
-    private static bool PassesRating(SearchResult item, FilterGroupViewModel? rating)
+    private static bool PassesRating(SearchResult item, string? chosenValue)
     {
-        var chosen = rating?.AllOptions.FirstOrDefault(o => o.State == FacetState.Include);
-        if (chosen is null) return true;
+        if (chosenValue is null) return true;
 
         if (item.ReviewPercent is not { } percent) return false;
 
-        return chosen.Option.Value switch
+        return chosenValue switch
         {
             "rating_min_95" => percent >= 95,
             "rating_min_80" => percent >= 80,
@@ -2080,6 +2265,10 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     {
         var idle = 0;
 
+        var pendingRebuild = false;
+        var lastRebuildTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+        var rebuildIntervalTicks = (long)(0.35 * System.Diagnostics.Stopwatch.Frequency);
+
         while (!_isDisposed && !_cts.IsCancellationRequested)
         {
             SearchResult? item = null;
@@ -2094,9 +2283,17 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
 
             if (item is null)
             {
+                var flushRebuild = pendingRebuild;
+                pendingRebuild = false;
                 App.Current?.Dispatcher?.Invoke(() =>
                 {
-                    if (!_isDisposed) IsEnriching = false;
+                    if (_isDisposed) return;
+                    if (flushRebuild)
+                    {
+                        EnrichedCount = _fetched.Count(f => f.IsEnriched);
+                        RebuildVisible();
+                    }
+                    if (IsEnriching) IsEnriching = false;
                 });
 
                 if (++idle > 20) break;
@@ -2114,13 +2311,16 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             }
 
             idle = 0;
-            App.Current?.Dispatcher?.Invoke(() =>
+            if (!IsEnriching && EnrichTotal > 0 && EnrichedCount < EnrichTotal)
             {
-                if (!_isDisposed && EnrichTotal > 0 && EnrichedCount < EnrichTotal)
+                App.Current?.Dispatcher?.Invoke(() =>
                 {
-                    IsEnriching = true;
-                }
-            });
+                    if (!_isDisposed && EnrichTotal > 0 && EnrichedCount < EnrichTotal)
+                    {
+                        IsEnriching = true;
+                    }
+                });
+            }
 
             try
             {
@@ -2135,19 +2335,29 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                 _logger.LogDebug(ex, "Enrichment failed for AppId={AppId}", item.AppId);
             }
 
-            App.Current?.Dispatcher?.Invoke(() =>
+            item.IsEnriched = true;
+            pendingRebuild = true;
+
+            var nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            int remaining;
+            lock (_enrichLock)
             {
-                if (_isDisposed) return;
+                remaining = _priorityEnrichQueue.Count;
+            }
 
-                item.IsEnriched = true;
-                EnrichedCount = _fetched.Count(f => f.IsEnriched);
-                lock (_enrichLock)
+            if (remaining == 0 || (nowTicks - lastRebuildTicks) >= rebuildIntervalTicks)
+            {
+                lastRebuildTicks = nowTicks;
+                pendingRebuild = false;
+                App.Current?.Dispatcher?.Invoke(() =>
                 {
-                    IsEnriching = _priorityEnrichQueue.Count > 0 && EnrichedCount < EnrichTotal;
-                }
+                    if (_isDisposed) return;
 
-                RebuildVisible();
-            });
+                    EnrichedCount = _fetched.Count(f => f.IsEnriched);
+                    IsEnriching = remaining > 0 && EnrichedCount < EnrichTotal;
+                    RebuildVisible();
+                });
+            }
         }
 
         lock (_enrichLock)
@@ -2626,8 +2836,8 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         if (contentCandidates.Count == 0)
         {
             _notificationService?.ShowInfo(
-                "No tags to match",
-                $"Steam lists no store tags for {target.Name}, so there is nothing to find similar games by.");
+                Localize("NoTagsToMatchTitle", "No tags to match"),
+                string.Format(Localize("NoTagsToMatchDescFormat", "Steam lists no store tags for {0}, so there is nothing to find similar games by."), target.Name));
             return;
         }
 
@@ -2693,8 +2903,8 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         if (applied.Count == 0)
         {
             _notificationService?.ShowInfo(
-                "No matching filters",
-                $"None of the tags on {target.Name} are in the filter panel, so Explore has nothing to narrow by.");
+                Localize("NoMatchingFiltersTitle", "No matching filters"),
+                string.Format(Localize("NoMatchingFiltersDescFormat", "None of the tags on {0} are in the filter panel, so Explore has nothing to narrow by."), target.Name));
             return;
         }
 
@@ -2905,11 +3115,13 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         if (result == null) return;
 
         result.IsCreating = true;
-        result.CreationStatus = "Preparando...";
+        result.CreationStatus = Localize("PreparingShort", "Preparing...");
         IsCreatingInstance = true;
         ErrorMessage = null;
 
-        _notificationService?.ShowInfo("Preparing Instance", $"Fetching manifests and preparing {result.Name}...");
+        _notificationService?.ShowInfo(
+            Localize("PreparingInstanceTitle", "Preparing Instance"),
+            string.Format(Localize("FetchingManifestsPrepareFormat", "Fetching manifests and preparing {0}..."), result.Name));
 
         if (_backgroundTaskService != null)
         {
@@ -2998,7 +3210,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
 
             App.Current?.Dispatcher?.Invoke(() =>
             {
-                result.CreationStatus = $"Downloading ({p.Percentage:F0}%)...";
+                result.CreationStatus = string.Format(Localize("DownloadingPercentFormat", "Downloading ({0:F0}%)..."), p.Percentage);
             });
         });
 
@@ -3132,14 +3344,16 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         }
 
         _logger.LogInformation("Created new instance: {Id} ({Name})", created.Id, created.Name);
-        _notificationService?.ShowSuccess("Instance Created", $"Configured {newInstance.Name} with {newInstance.Depots.Count} available depot(s).");
+        _notificationService?.ShowSuccess(
+            Localize("InstanceCreatedTitle", "Instance Created"),
+            string.Format(Localize("InstanceCreatedAvailableConfiguredFormat", "Configured {0} with {1} available depot(s)."), newInstance.Name, newInstance.Depots.Count));
         _ = _statsService?.ReportInstanceAddedAsync(created.AppId, created.Name);
 
         progress.Report(new BackgroundTaskProgress(100, $"Ready ({newInstance.Depots.Count} depots configured)", "Complete"));
 
         App.Current?.Dispatcher?.Invoke(() =>
         {
-            result.CreationStatus = "Instance ready";
+            result.CreationStatus = Localize("InstanceReadyShort", "Instance ready");
             OnManageInstanceRequested?.Invoke(created);
         });
     }
@@ -3189,6 +3403,12 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     {
         if (_isDisposed) return;
         _isDisposed = true;
+        PageLayoutState.Current.PropertyChanged -= OnExploreVariantChanged;
+
+        if (_tagCountsDirty)
+        {
+            _ = PersistTagCountsAsync();
+        }
 
         try
         {
@@ -3200,6 +3420,22 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         if (_settingsService != null && _settingsChangedHandler != null)
         {
             _settingsService.SettingsChanged -= _settingsChangedHandler;
+        }
+    }
+
+    private void OnExploreVariantChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(PageLayoutState.Explore)) return;
+        if (System.Windows.Application.Current?.Dispatcher is { } d && !d.CheckAccess()) d.BeginInvoke(() => ApplyExploreVariant(false));
+        else ApplyExploreVariant(false);
+    }
+
+    private void ApplyExploreVariant(bool initial)
+    {
+        switch (PageLayoutState.Current.Explore)
+        {
+            case "grid" when !initial: IsGridView = true; break;
+            case "compact": IsGridView = false; break; // dense rows
         }
     }
 }

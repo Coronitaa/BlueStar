@@ -6,17 +6,15 @@
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              mc:Ignorable="d"
-             Background="{StaticResource BaseBackgroundBrush}"
+             Background="Transparent"
              Foreground="{StaticResource PrimaryTextBrush}"
-             FontFamily="{StaticResource MainFontFamily}">
+             FontFamily="{DynamicResource MainFontFamily}">
 
     <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel Margin="32,24" MaxWidth="1100" HorizontalAlignment="Stretch">
 
             <!-- ═══ HEADER BANNER ═══ -->
-            <Border Background="{StaticResource SurfaceCardBrush}"
-                    BorderBrush="{StaticResource SubtleBorderBrush}"
-                    BorderThickness="1"
+            <Border Style="{StaticResource SkinnedCard}"
                     CornerRadius="{StaticResource RadiusLg}"
                     Padding="24"
                     Margin="0,0,0,24">
@@ -85,9 +83,7 @@
 
                 <ItemsControl.ItemTemplate>
                     <DataTemplate>
-                        <Border Background="{StaticResource SurfaceCardBrush}"
-                                BorderBrush="{StaticResource SubtleBorderBrush}"
-                                BorderThickness="1"
+                        <Border Style="{StaticResource SkinnedCard}"
                                 CornerRadius="{StaticResource RadiusMd}"
                                 Padding="18"
                                 Width="520"

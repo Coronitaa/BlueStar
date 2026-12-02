@@ -98,4 +98,11 @@ public static class StaTestHelper
             _dispatcher.Invoke(action);
         }
     }
+
+    public static System.Threading.Tasks.Task RunAsync(Func<System.Threading.Tasks.Task> action)
+    {
+        return _dispatcher.CheckAccess()
+            ? action()
+            : _dispatcher.InvokeAsync(action).Task.Unwrap();
+    }
 }

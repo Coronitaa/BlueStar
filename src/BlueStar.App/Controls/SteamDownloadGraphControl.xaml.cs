@@ -13,8 +13,14 @@ namespace BlueStar.App.Controls;
 public partial class SteamDownloadGraphControl : UserControl
 {
     private const int MaxSamples = 60; // 60 seconds of history
-    private readonly List<(double net, double disk)> _samples = new(MaxSamples);
+    private readonly (double net, double disk)[] _samples = new (double net, double disk)[MaxSamples];
+    private readonly Point[] _netPoints = new Point[MaxSamples];
+    private readonly Point[] _diskPoints = new Point[MaxSamples];
     private readonly DispatcherTimer _renderTimer;
+    private int _sampleHead;
+    private int _nonZeroSamples;
+    private Window? _hostWindow;
+    private double _lastMaxScale = -1;
 
     private double _peakNetSpeed;
     private double _peakDiskSpeed;
@@ -25,12 +31,6 @@ public partial class SteamDownloadGraphControl : UserControl
     {
         InitializeComponent();
 
-        // Pre-fill samples with zeros
-        for (int i = 0; i < MaxSamples; i++)
-        {
-            _samples.Add((0, 0));
-        }
-
         _renderTimer = new DispatcherTimer(DispatcherPriority.Render)
         {
             Interval = TimeSpan.FromMilliseconds(500)
@@ -40,19 +40,26 @@ public partial class SteamDownloadGraphControl : UserControl
         Loaded += (s, e) =>
         {
             HookTelemetry();
-            _renderTimer.Start();
+            HookWindowState();
+            UpdateTextMetrics();
+            RedrawGraph();
+            EvaluateTimerState();
         };
 
         Unloaded += (s, e) =>
         {
             _renderTimer.Stop();
+            UnhookWindowState();
             UnhookTelemetry();
         };
+
+        IsVisibleChanged += (s, e) => EvaluateTimerState();
 
         DataContextChanged += (s, e) =>
         {
             UnhookTelemetry();
             HookTelemetry();
+            EvaluateTimerState();
         };
 
         SizeChanged += (s, e) => RedrawGraph();
@@ -61,12 +68,35 @@ public partial class SteamDownloadGraphControl : UserControl
     private DownloadsViewModel? ViewModel => DataContext as DownloadsViewModel;
     private DownloadQueueManager? _hookedQueueManager;
 
+    private void HookWindowState()
+    {
+        var win = Window.GetWindow(this);
+        if (!ReferenceEquals(win, _hostWindow))
+        {
+            UnhookWindowState();
+            _hostWindow = win;
+            if (_hostWindow != null) _hostWindow.StateChanged += OnHostWindowStateChanged;
+        }
+    }
+
+    private void UnhookWindowState()
+    {
+        if (_hostWindow != null)
+        {
+            _hostWindow.StateChanged -= OnHostWindowStateChanged;
+            _hostWindow = null;
+        }
+    }
+
+    private void OnHostWindowStateChanged(object? sender, EventArgs e) => EvaluateTimerState();
+
     private void HookTelemetry()
     {
         if (ViewModel?.QueueManager is { } qm)
         {
             _hookedQueueManager = qm;
             qm.SpeedSampleReceived += OnSpeedSampleReceived;
+            qm.QueueChanged += OnQueueChanged;
         }
     }
 
@@ -75,7 +105,20 @@ public partial class SteamDownloadGraphControl : UserControl
         if (_hookedQueueManager != null)
         {
             _hookedQueueManager.SpeedSampleReceived -= OnSpeedSampleReceived;
+            _hookedQueueManager.QueueChanged -= OnQueueChanged;
             _hookedQueueManager = null;
+        }
+    }
+
+    private void OnQueueChanged(object? sender, EventArgs e)
+    {
+        if (Dispatcher.CheckAccess())
+        {
+            EvaluateTimerState();
+        }
+        else
+        {
+            Dispatcher.BeginInvoke(EvaluateTimerState);
         }
     }
 
@@ -86,6 +129,50 @@ public partial class SteamDownloadGraphControl : UserControl
 
         if (netSpeed > _peakNetSpeed) _peakNetSpeed = netSpeed;
         if (writeSpeed > _peakDiskSpeed) _peakDiskSpeed = writeSpeed;
+
+        if ((netSpeed > 0 || writeSpeed > 0) && !_renderTimer.IsEnabled && IsLoaded && IsVisible)
+        {
+            if (Dispatcher.CheckAccess())
+            {
+                EvaluateTimerState();
+            }
+            else
+            {
+                Dispatcher.BeginInvoke(EvaluateTimerState);
+            }
+        }
+    }
+
+    private bool HasActiveDownloads()
+    {
+        if (_currentNetSpeed > 0 || _currentDiskSpeed > 0 || _nonZeroSamples > 0) return true;
+        if (ViewModel?.QueueManager is { } qm)
+        {
+            if (qm.TotalDownloadSpeed > 0 || qm.TotalWriteSpeed > 0) return true;
+            foreach (var job in qm.Queue)
+            {
+                if (job.IsActive) return true;
+            }
+        }
+        return false;
+    }
+
+    private void EvaluateTimerState()
+    {
+        if (!IsLoaded || !IsVisible || (_hostWindow?.WindowState == WindowState.Minimized))
+        {
+            if (_renderTimer.IsEnabled) _renderTimer.Stop();
+            return;
+        }
+
+        if (HasActiveDownloads())
+        {
+            if (!_renderTimer.IsEnabled) _renderTimer.Start();
+        }
+        else if (_renderTimer.IsEnabled)
+        {
+            _renderTimer.Stop();
+        }
     }
 
     private void OnRenderTick(object? sender, EventArgs e)
@@ -99,15 +186,22 @@ public partial class SteamDownloadGraphControl : UserControl
             if (qm.PeakWriteSpeed > _peakDiskSpeed) _peakDiskSpeed = qm.PeakWriteSpeed;
         }
 
-        // Push new sample and pop oldest
-        _samples.Add((_currentNetSpeed, _currentDiskSpeed));
-        while (_samples.Count > MaxSamples)
-        {
-            _samples.RemoveAt(0);
-        }
+        // Overwrite oldest slot in the ring buffer (O(1), zero allocations)
+        var evicted = _samples[_sampleHead];
+        if (evicted.net > 0 || evicted.disk > 0) _nonZeroSamples--;
+
+        _samples[_sampleHead] = (_currentNetSpeed, _currentDiskSpeed);
+        if (_currentNetSpeed > 0 || _currentDiskSpeed > 0) _nonZeroSamples++;
+
+        _sampleHead = (_sampleHead + 1) % MaxSamples;
 
         UpdateTextMetrics();
         RedrawGraph();
+
+        if (!HasActiveDownloads())
+        {
+            _renderTimer.Stop();
+        }
     }
 
     private void UpdateTextMetrics()
@@ -140,37 +234,43 @@ public partial class SteamDownloadGraphControl : UserControl
         if (width <= 10 || height <= 10) return;
 
         // Find max scale (minimum 5 MB/s to prevent tiny spikes taking up full height)
-        double maxSample = _samples.Max(s => Math.Max(s.net, s.disk));
+        double maxSample = 0;
+        for (int i = 0; i < MaxSamples; i++)
+        {
+            var s = _samples[i];
+            if (s.net > maxSample) maxSample = s.net;
+            if (s.disk > maxSample) maxSample = s.disk;
+        }
         double maxScale = Math.Max(5.0 * 1024 * 1024, maxSample * 1.15);
 
-        // Update Scale Labels
-        TxtScaleMax.Text = FormatSpeed(maxScale);
-        TxtScaleMid.Text = FormatSpeed(maxScale / 2.0);
-
-        int count = _samples.Count;
-        if (count < 2) return;
-
-        double stepX = width / (count - 1);
-
-        var netPoints = new Point[count];
-        var diskPoints = new Point[count];
-
-        for (int i = 0; i < count; i++)
+        // Update Scale Labels only when scale changes
+        if (Math.Abs(maxScale - _lastMaxScale) > 1.0)
         {
-            double x = i * stepX;
-            double yNet = height - (Math.Clamp(_samples[i].net / maxScale, 0.0, 1.0) * (height - 4)) - 2;
-            double yDisk = height - (Math.Clamp(_samples[i].disk / maxScale, 0.0, 1.0) * (height - 4)) - 2;
+            _lastMaxScale = maxScale;
+            TxtScaleMax.Text = FormatSpeed(maxScale);
+            TxtScaleMid.Text = FormatSpeed(maxScale / 2.0);
+        }
 
-            netPoints[i] = new Point(x, yNet);
-            diskPoints[i] = new Point(x, yDisk);
+        double stepX = width / (MaxSamples - 1);
+        double usableHeight = height - 4;
+
+        for (int i = 0; i < MaxSamples; i++)
+        {
+            var sample = _samples[(_sampleHead + i) % MaxSamples];
+            double x = i * stepX;
+            double yNet = height - (Math.Clamp(sample.net / maxScale, 0.0, 1.0) * usableHeight) - 2;
+            double yDisk = height - (Math.Clamp(sample.disk / maxScale, 0.0, 1.0) * usableHeight) - 2;
+
+            _netPoints[i] = new Point(x, yNet);
+            _diskPoints[i] = new Point(x, yDisk);
         }
 
         // 1. Build Disk Line & Area
         var diskLineGeom = new StreamGeometry();
         using (var ctx = diskLineGeom.Open())
         {
-            ctx.BeginFigure(diskPoints[0], isFilled: false, isClosed: false);
-            ctx.PolyLineTo(diskPoints.Skip(1).ToList(), isStroked: true, isSmoothJoin: true);
+            ctx.BeginFigure(_diskPoints[0], isFilled: false, isClosed: false);
+            for (int i = 1; i < MaxSamples; i++) ctx.LineTo(_diskPoints[i], isStroked: true, isSmoothJoin: true);
         }
         diskLineGeom.Freeze();
         DiskLinePath.Data = diskLineGeom;
@@ -179,8 +279,7 @@ public partial class SteamDownloadGraphControl : UserControl
         using (var ctx = diskAreaGeom.Open())
         {
             ctx.BeginFigure(new Point(0, height), isFilled: true, isClosed: true);
-            ctx.LineTo(diskPoints[0], isStroked: false, isSmoothJoin: false);
-            ctx.PolyLineTo(diskPoints.Skip(1).ToList(), isStroked: false, isSmoothJoin: true);
+            for (int i = 0; i < MaxSamples; i++) ctx.LineTo(_diskPoints[i], isStroked: false, isSmoothJoin: i > 0);
             ctx.LineTo(new Point(width, height), isStroked: false, isSmoothJoin: false);
         }
         diskAreaGeom.Freeze();
@@ -190,8 +289,8 @@ public partial class SteamDownloadGraphControl : UserControl
         var netLineGeom = new StreamGeometry();
         using (var ctx = netLineGeom.Open())
         {
-            ctx.BeginFigure(netPoints[0], isFilled: false, isClosed: false);
-            ctx.PolyLineTo(netPoints.Skip(1).ToList(), isStroked: true, isSmoothJoin: true);
+            ctx.BeginFigure(_netPoints[0], isFilled: false, isClosed: false);
+            for (int i = 1; i < MaxSamples; i++) ctx.LineTo(_netPoints[i], isStroked: true, isSmoothJoin: true);
         }
         netLineGeom.Freeze();
         NetLinePath.Data = netLineGeom;
@@ -200,8 +299,7 @@ public partial class SteamDownloadGraphControl : UserControl
         using (var ctx = netAreaGeom.Open())
         {
             ctx.BeginFigure(new Point(0, height), isFilled: true, isClosed: true);
-            ctx.LineTo(netPoints[0], isStroked: false, isSmoothJoin: false);
-            ctx.PolyLineTo(netPoints.Skip(1).ToList(), isStroked: false, isSmoothJoin: true);
+            for (int i = 0; i < MaxSamples; i++) ctx.LineTo(_netPoints[i], isStroked: false, isSmoothJoin: i > 0);
             ctx.LineTo(new Point(width, height), isStroked: false, isSmoothJoin: false);
         }
         netAreaGeom.Freeze();

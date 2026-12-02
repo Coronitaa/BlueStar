@@ -3,6 +3,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using BlueStar.App.Helpers;
 
 namespace BlueStar.App.Controls;
 
@@ -39,7 +40,7 @@ public class TransitioningContentControl : ContentControl
             nameof(TransitionDuration),
             typeof(TimeSpan),
             typeof(TransitioningContentControl),
-            new PropertyMetadata(TimeSpan.FromMilliseconds(200)));
+            new PropertyMetadata(TimeSpan.FromMilliseconds(170)));
 
     public TimeSpan TransitionDuration
     {
@@ -52,7 +53,7 @@ public class TransitioningContentControl : ContentControl
             nameof(TransitionOffset),
             typeof(double),
             typeof(TransitioningContentControl),
-            new PropertyMetadata(8.0));
+            new PropertyMetadata(6.0));
 
     public double TransitionOffset
     {
@@ -93,8 +94,8 @@ public class TransitioningContentControl : ContentControl
             return;
         }
 
-        // If not loaded yet, snap directly to avoid invisible initial render
-        if (!IsLoaded)
+        // Not loaded yet (avoids an invisible first render) or motion is off: snap straight to the end state
+        if (!IsLoaded || !MotionPolicy.IsEnabled)
         {
             _contentPresenter.BeginAnimation(OpacityProperty, null);
             _contentPresenter.Opacity = 1.0;
@@ -137,7 +138,7 @@ public class TransitioningContentControl : ContentControl
                 return;
             }
 
-            var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
+            var ease = MotionPolicy.EaseOut;
             var opacityAnim = new DoubleAnimation(0.0, 1.0, TransitionDuration)
             {
                 EasingFunction = ease

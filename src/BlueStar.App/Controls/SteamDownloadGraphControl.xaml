@@ -5,7 +5,7 @@
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008" 
              mc:Ignorable="d" 
              d:DesignHeight="230" d:DesignWidth="850"
-             FontFamily="{StaticResource MainFontFamily}">
+             FontFamily="{DynamicResource MainFontFamily}">
 
     <Border Background="{StaticResource SurfaceCardBrush}"
             BorderBrush="{StaticResource SubtleBorderBrush}"

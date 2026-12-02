@@ -20,6 +20,7 @@ public sealed class DepotBoxApiClient : IDepotBoxApiClient
     private readonly ILogger<DepotBoxApiClient> _logger;
     private readonly IRequestCoordinator _coordinator;
     private readonly INetworkMetricsObserver? _metrics;
+    private readonly IHubcapApiClient? _hubcap;
 
     private IReadOnlyList<GameFixInfo>? _cachedFixesCatalog;
     private DateTimeOffset _catalogExpiresAt = DateTimeOffset.MinValue;
@@ -70,8 +71,10 @@ public sealed class DepotBoxApiClient : IDepotBoxApiClient
         BlueStar.Infrastructure.Storage.AppSettingsService? appSettings = null,
         ICacheService? cacheService = null,
         IRequestCoordinator? coordinator = null,
-        INetworkMetricsObserver? metrics = null)
+        INetworkMetricsObserver? metrics = null,
+        IHubcapApiClient? hubcap = null)
     {
+        _hubcap = hubcap;
         _http = http ?? throw new ArgumentNullException(nameof(http));
         _authService = authService ?? throw new ArgumentNullException(nameof(authService));
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -426,7 +429,42 @@ public sealed class DepotBoxApiClient : IDepotBoxApiClient
     }
 
     /// <inheritdoc />
+    /// <remarks>
+    /// Every install and repair flow downloads its archive here, so this is where Hubcap steps in: when DepotBox
+    /// has no archive, rejects the key or fails, and the user has a Hubcap key, the Hubcap zip is returned instead
+    /// (same layout: manifests plus lua). Without a Hubcap key, or when Hubcap has nothing either, DepotBox's error is thrown.
+    /// </remarks>
     public async Task<string> DownloadArchiveAsync(uint appId, string targetPath, IProgress<DownloadProgress>? progress, CancellationToken ct)
+    {
+        try
+        {
+            return await DownloadDepotBoxArchiveAsync(appId, targetPath, progress, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (_hubcap is not null && !ct.IsCancellationRequested)
+        {
+            var hubcapPath = await TryDownloadHubcapArchiveAsync(appId, targetPath, ex, ct).ConfigureAwait(false);
+            if (hubcapPath is null) throw;
+            return hubcapPath;
+        }
+    }
+
+    private async Task<string?> TryDownloadHubcapArchiveAsync(uint appId, string targetPath, Exception depotBoxError, CancellationToken ct)
+    {
+        try
+        {
+            if (await _hubcap!.GetKeyAsync(ct).ConfigureAwait(false) is null) return null;
+
+            _logger.LogInformation("DepotBox has no archive for AppId={AppId} ({Reason}); trying Hubcap", appId, depotBoxError.Message);
+            return await _hubcap.DownloadArchiveAsync(appId, targetPath, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            _logger.LogDebug(ex, "Hubcap archive fallback failed for AppId={AppId}", appId);
+            return null;
+        }
+    }
+
+    private async Task<string> DownloadDepotBoxArchiveAsync(uint appId, string targetPath, IProgress<DownloadProgress>? progress, CancellationToken ct)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(targetPath);
 
@@ -1694,6 +1732,9 @@ public sealed class DepotBoxApiClient : IDepotBoxApiClient
         return response;
     }
 
+    private static readonly object _authWarnLock = new();
+    private static string? _lastAuthWarnSignature;
+
     private async Task EnsureSuccessAsync(HttpResponseMessage response, CancellationToken ct)
     {
         if (response.IsSuccessStatusCode) return;
@@ -1707,7 +1748,19 @@ public sealed class DepotBoxApiClient : IDepotBoxApiClient
         }
         else if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
         {
-            _logger.LogWarning("DepotBox API authentication failed: {StatusCode} {Body}", statusCode, body);
+            var effectiveKey = await _authService.GetEffectiveApiKeyAsync(ct).ConfigureAwait(false) ?? string.Empty;
+            var keyTag = effectiveKey.Length >= 4 ? effectiveKey[..4] : "none";
+            var warnSig = $"{statusCode}:{keyTag}";
+            bool shouldWarn;
+            lock (_authWarnLock)
+            {
+                shouldWarn = !string.Equals(_lastAuthWarnSignature, warnSig, StringComparison.Ordinal);
+                if (shouldWarn) _lastAuthWarnSignature = warnSig;
+            }
+            if (shouldWarn)
+                _logger.LogWarning("DepotBox API authentication failed: {StatusCode} {Body}", statusCode, body);
+            else
+                _logger.LogDebug("DepotBox API authentication failed (suppressed duplicate): {StatusCode}", statusCode);
         }
         else if (response.StatusCode == (System.Net.HttpStatusCode)429)
         {

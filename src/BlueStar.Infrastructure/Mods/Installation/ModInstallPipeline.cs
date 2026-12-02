@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
@@ -9,6 +9,7 @@ using BlueStar.Core.Helpers;
 using BlueStar.Core.Interfaces;
 using BlueStar.Core.Models;
 using BlueStar.Infrastructure.Common;
+using BlueStar.Infrastructure.Workshop;
 using Microsoft.Extensions.Logging;
 
 namespace BlueStar.Infrastructure.Mods.Installation;
@@ -71,6 +72,9 @@ public sealed class ModInstallPipeline : IModInstallPipeline
             {
                 return new ModInstallResult { Status = ModInstallStatus.NeedsConfirmation, Plan = plan };
             }
+
+            if (WriteBlocker(instance, plan) is { } blocked)
+                return new ModInstallResult { Status = ModInstallStatus.Failed, Plan = plan, Error = blocked.ToString(), ErrorText = blocked };
 
             var ledger = await _ledgerStore.LoadAsync(instance.Id, ct).ConfigureAwait(false);
             var modId = package.Source.LedgerId;
@@ -361,7 +365,8 @@ public sealed class ModInstallPipeline : IModInstallPipeline
     private ModFileTransaction BeginTransaction(GameInstance instance, string modId) =>
         new(instance.InstallPath,
             BackupDirectory(instance, modId),
-            Path.Combine(_ledgerStore.GetInstanceDataDirectory(instance.Id), "mod-journal", Guid.NewGuid().ToString("N")));
+            Path.Combine(_ledgerStore.GetInstanceDataDirectory(instance.Id), "mod-journal", Guid.NewGuid().ToString("N")),
+            SteamWorkshopContent.OwnContentFolder(instance) is { } workshop ? [workshop] : null);
 
     private string BackupDirectory(GameInstance instance, string modId) =>
         Path.Combine(_ledgerStore.GetInstanceDataDirectory(instance.Id), "mod-backups", SafeId(modId));
@@ -377,6 +382,21 @@ public sealed class ModInstallPipeline : IModInstallPipeline
         Layout = package.Layout,
         WorkshopItemId = package.WorkshopItemId
     };
+
+    /// <summary>
+    /// Explains up front when a destination cannot be written (WindowsApps, Xbox "Content" without advanced management, read-only
+    /// folders) instead of failing half way through the copy. Probes the nearest existing folder of each destination.
+    /// </summary>
+    private static LocalizedText? WriteBlocker(GameInstance instance, ModInstallPlan plan)
+    {
+        var folders = plan.Operations
+            .Select(op => Path.GetDirectoryName(Path.GetFullPath(Path.Combine(instance.InstallPath, op.RelativeDestination))))
+            .Select(d => d == null ? null : GameInstallAccess.NearestExistingDirectory(d))
+            .Where(d => d != null)
+            .Distinct(StringComparer.OrdinalIgnoreCase);
+
+        return folders.Select(GameInstallAccess.Diagnose).FirstOrDefault(message => message != null);
+    }
 
     private static ModInstallResult Failed(ModInstallPlan? plan, string error) =>
         new() { Status = ModInstallStatus.Failed, Plan = plan, Error = error };

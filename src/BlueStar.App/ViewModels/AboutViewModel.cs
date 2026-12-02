@@ -13,7 +13,7 @@ namespace BlueStar.App.ViewModels;
 public partial class AboutViewModel : ObservableObject, ISharedViewModel
 {
     [ObservableProperty]
-    private string _appVersion = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.6.6";
+    private string _appVersion = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.7.0";
 
     [ObservableProperty]
     private ObservableCollection<ProjectCredit> _projects = [];
@@ -33,7 +33,7 @@ public partial class AboutViewModel : ObservableObject, ISharedViewModel
                 Role = "Core Application & Instance Manager",
                 Description = "Universal Steam game instance manager, depot staging, manifest resolver, multi-layer fix pipeline, and multi-engine launcher.",
                 Author = "Corøna & Contributors",
-                License = "CC BY-NC-SA 4.0",
+                License = "GPL-3.0-or-later",
                 GitHubUrl = "https://github.com/Coronitaa/BlueStar",
                 CategoryBadge = "Core App",
                 IsCore = true
@@ -44,7 +44,7 @@ public partial class AboutViewModel : ObservableObject, ISharedViewModel
                 Role = "Multi-Engine Steam Online & LAN Multiplayer Fix",
                 Description = "High-performance modular Steamworks proxy, Steam Spacewar 480 online lobbies, and Goldberg offline LAN multiplayer fix.",
                 Author = "Coronitaa",
-                License = "MIT",
+                License = "GPL-3.0-or-later",
                 GitHubUrl = "https://github.com/Coronitaa/ReFix",
                 CategoryBadge = "Emulation",
                 IsCore = true
@@ -103,7 +103,7 @@ public partial class AboutViewModel : ObservableObject, ISharedViewModel
                 Description = "Universal Steamworks API emulator designed for automated DLC entitlement verification and unlocking.",
                 Author = "acidicoala",
                 License = "GPL-3.0",
-                GitHubUrl = "https://github.com/acidicoala/SmokeAPI",
+                GitHubUrl = "https://github.com/acidicoala/smoke",
                 CategoryBadge = "DLC Unlocker",
                 IsCore = true
             },

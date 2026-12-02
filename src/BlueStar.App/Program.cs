@@ -30,6 +30,8 @@ public static class Program
             return RunHeadlessLaunch(args[1]);
         }
 
+        // Before the first XAML dictionary is parsed: Motion.xaml durations depend on it.
+        BlueStar.App.Helpers.MotionPolicy.SeedFromSettingsFile();
         var app = new App();
         app.InitializeComponent();
         return app.Run();

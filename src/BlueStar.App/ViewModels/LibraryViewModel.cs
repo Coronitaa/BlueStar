@@ -1,3 +1,4 @@
+using BlueStar.App.Services;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
@@ -5,7 +6,6 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -45,16 +45,34 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     private bool _isDisposed;
 
     [ObservableProperty]
-    private int _columnCount = 3;
+    private int _columnCount = -1;
 
     [ObservableProperty]
     private int _responsiveColumnCount = 5;
 
-    public int EffectiveColumnCount => ColumnCount == -1 ? ResponsiveColumnCount : (ColumnCount > 0 ? ColumnCount : 1);
+    [ObservableProperty]
+    private int _largeColumnCount = 3;
+
+    // Three modes: 3 = large cards, -1 = compact grid, 0 = list. Older files may hold 4 or 5 (large cards).
+    public int EffectiveColumnCount => ColumnCount switch { -1 => ResponsiveColumnCount, 0 => 1, _ => LargeColumnCount };
+
+    private static int NormalizeMode(int saved) => saved is -1 or 0 ? saved : 3;
+
+    private static int ModeOf(string? variant) => variant switch { "compact" => -1, "list" => 0, "large" => 3, _ => int.MinValue };
+
+    private void OnPageLayoutChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(PageLayoutState.Library)) return;
+        var mode = ModeOf(PageLayoutState.Current.Library);
+        if (mode == int.MinValue || mode == ColumnCount) return;
+        _uiContext.Post(_ => { ColumnCount = mode; _ = _appSettingsService?.SetInstancesColumnCountAsync(mode); }, null);
+    }
 
     partial void OnColumnCountChanged(int value)
     {
+        foreach (var card in FilteredInstances) card.LayoutMode = value;
         OnPropertyChanged(nameof(EffectiveColumnCount));
+        OnPropertyChanged(nameof(IsCompactGrid));
     }
 
     [ObservableProperty]
@@ -93,18 +111,25 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
 
     public string SelectedSortDisplayName => SelectedSort switch
     {
-        "Alphabetical" => "Name",
-        "Recent" => "Last played",
-        "PlayTime" => "Hours played",
-        "Oldest" => "Date created",
-        "AlphabeticalDesc" => "Date modified",
-        "Loader" => "Loader",
-        "GameVersion" => "Game version",
-        _ => "Name"
+        "Alphabetical" => Res("SortName", "Name"),
+        "Recent" => Res("SortLastPlayed", "Last played"),
+        "PlayTime" => Res("SortHoursPlayed", "Hours played"),
+        "Oldest" => Res("SortDateCreated", "Date created"),
+        "AlphabeticalDesc" => Res("SortDateModified", "Date modified"),
+        "Loader" => Res("SortLoader", "Loader"),
+        "GameVersion" => Res("SortGameVersion", "Game version"),
+        _ => Res("SortName", "Name")
     };
 
+    private static string Res(string key, string fallback) =>
+        Application.Current?.TryFindResource("String_" + key) is string { Length: > 0 } text ? text : fallback;
+
+    partial void OnFilteredInstancesChanged(ObservableCollection<InstanceCardItem> value) => OnPropertyChanged(nameof(GamesCountText));
+
+    public string GamesCountText => string.Format(Res("GamesCount", "{0} games"), FilteredInstances.Count);
+
     public string SelectedGroupDisplayName => string.IsNullOrWhiteSpace(SelectedGroupFilter) || SelectedGroupFilter == "All"
-        ? "Custom group"
+        ? Res("CustomGroup", "Custom group")
         : SelectedGroupFilter;
 
     public bool HasActiveFilter => SelectedEngineFilter != "All" || SelectedStatusFilter != "All";
@@ -392,8 +417,9 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
 
         if (_appSettingsService != null)
         {
-            ColumnCount = _appSettingsService.InstancesColumnCount;
+            ColumnCount = NormalizeMode(_appSettingsService.InstancesColumnCount);
         }
+        PageLayoutState.Current.PropertyChanged += OnPageLayoutChanged;
 
         if (_localizationService != null)
         {
@@ -469,6 +495,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
             if (_isDisposed) return;
             OnPropertyChanged(nameof(SelectedSortDisplayName));
             OnPropertyChanged(nameof(SelectedGroupDisplayName));
+            OnPropertyChanged(nameof(GamesCountText));
             OnPropertyChanged(nameof(SelectedInstancesCountText));
             OnPropertyChanged(nameof(BulkDeleteModalSubtitle));
         };
@@ -618,7 +645,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
                 ? _tagsService.GetInstanceTags(inst, inst.HasUpdateAvailable)
                 : [];
             bool isSelected = _selectedInstanceIds.Contains(inst.Id);
-            return new InstanceCardItem(inst, tags, isSelected);
+            return new InstanceCardItem(inst, tags, isSelected) { LayoutMode = ColumnCount };
         }).ToList();
 
         FilteredInstances = new ObservableCollection<InstanceCardItem>(cardItems);
@@ -650,6 +677,10 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
                         status = InstanceStatus.Ready;
                         _ = _instanceManager.UpdateAsync(i with { Status = InstanceStatus.Ready }, CancellationToken.None);
                     }
+                }
+                else if (_gameLauncher.IsRunning(i.Id))
+                {
+                    status = InstanceStatus.Running;
                 }
 
                 return i with
@@ -706,7 +737,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to load instances");
-            ErrorMessage = $"Failed to load instances: {ex.Message}";
+            ErrorMessage = string.Format(Res("LoadInstancesFailedFormat", "Failed to load instances: {0}"), ex.Message);
         }
         finally
         {
@@ -984,13 +1015,13 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
             IsBulkDeleteModalOpen = false;
 
             _notificationService?.ShowSuccess(
-                "Instances Deleted",
-                $"{countDeleted} instance(s) removed successfully.");
+                Res("InstancesDeletedTitle", "Instances Deleted"),
+                string.Format(Res("InstancesDeletedCountFormat", "{0} instance(s) removed successfully."), countDeleted));
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed during bulk deletion of instances");
-            ErrorMessage = $"Bulk delete failed: {ex.Message}";
+            ErrorMessage = string.Format(Res("BulkDeleteFailedFormat", "Bulk delete failed: {0}"), ex.Message);
         }
         finally
         {
@@ -1120,7 +1151,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
             var games = await SteamLibraryScanner.ScanInstalledGamesAsync(CancellationToken.None).ConfigureAwait(true);
             if (games.Count == 0)
             {
-                SteamScanError = "No installed Steam games detected in local library folders.";
+                SteamScanError = Res("SteamNoGamesFound", "No installed Steam games detected in local library folders.");
             }
             else
             {
@@ -1131,7 +1162,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to scan Steam games");
-            SteamScanError = $"Error scanning Steam library: {ex.Message}";
+            SteamScanError = string.Format(Res("SteamScanErrorFormat", "Error scanning Steam library: {0}"), ex.Message);
         }
         finally
         {
@@ -1191,7 +1222,9 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
                 ImportedSteamAppIds.Add(steamGame.AppId);
             }
 
-            _notificationService?.ShowSuccess("Steam Game Imported", $"{steamGame.Name} is now ready in your library!");
+            _notificationService?.ShowSuccess(
+                Res("SteamGameImportedTitle", "Steam Game Imported"),
+                string.Format(Res("GameReadyInLibraryFormat", "{0} is now ready in your library!"), steamGame.Name));
 
             IsAddInstanceModalOpen = false;
             OnManageInstanceRequested?.Invoke(created);
@@ -1253,12 +1286,17 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
                 var games = await EpicGamesLibraryScanner.ScanInstalledGamesAsync(CancellationToken.None).ConfigureAwait(true);
                 if (games.Count == 0)
                 {
-                    PlatformScanError = "No installed Epic Games titles detected on this PC.";
+                    PlatformScanError = Res("EpicNoGamesFound", "No installed Epic Games titles detected on this PC.");
                 }
                 else
                 {
-                    _allDetectedPlatformGames.AddRange(games.Select(g => new PlatformImportGameItem(
-                        InstanceOrigin.EpicGames, g.AppName, g.DisplayName, g.InstallLocation, g.ExecutableFullPath, g.FormattedSize, null, EpicGame: g)));
+                    var items = await Task.Run(() => games.Select(g =>
+                    {
+                        var icon = Helpers.ExeIconExtractor.TryExtractCachedIconPng(g.ExecutableFullPath, g.InstallLocation, g.DisplayName);
+                        return new PlatformImportGameItem(
+                            InstanceOrigin.EpicGames, g.AppName, g.DisplayName, g.InstallLocation, g.ExecutableFullPath, g.FormattedSize, icon, EpicGame: g);
+                    }).ToList()).ConfigureAwait(true);
+                    _allDetectedPlatformGames.AddRange(items);
                     ApplyPlatformFilter();
                 }
             }
@@ -1267,12 +1305,19 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
                 var games = await MicrosoftStoreLibraryScanner.ScanInstalledGamesAsync(CancellationToken.None).ConfigureAwait(true);
                 if (games.Count == 0)
                 {
-                    PlatformScanError = "No installed Microsoft Store / Xbox games detected on this PC.";
+                    PlatformScanError = Res("MicrosoftNoGamesFound", "No installed Microsoft Store / Xbox games detected on this PC.");
                 }
                 else
                 {
-                    _allDetectedPlatformGames.AddRange(games.Select(g => new PlatformImportGameItem(
-                        InstanceOrigin.MicrosoftStore, g.PackageId, g.DisplayName, g.InstallLocation, g.ExecutablePath, g.FormattedSize, g.LogoPath, MicrosoftGame: g)));
+                    var items = await Task.Run(() => games.Select(g =>
+                    {
+                        var icon = !string.IsNullOrWhiteSpace(g.LogoPath) && File.Exists(g.LogoPath)
+                            ? g.LogoPath
+                            : Helpers.ExeIconExtractor.TryExtractCachedIconPng(g.ExecutablePath, g.InstallLocation, g.DisplayName);
+                        return new PlatformImportGameItem(
+                            InstanceOrigin.MicrosoftStore, g.PackageId, g.DisplayName, g.InstallLocation, g.ExecutablePath, g.FormattedSize, icon, MicrosoftGame: g);
+                    }).ToList()).ConfigureAwait(true);
+                    _allDetectedPlatformGames.AddRange(items);
                     ApplyPlatformFilter();
                 }
             }
@@ -1280,7 +1325,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to scan {Origin} games", origin);
-            PlatformScanError = $"Error scanning library: {ex.Message}";
+            PlatformScanError = string.Format(Res("PlatformScanErrorFormat", "Error scanning library: {0}"), ex.Message);
         }
         finally
         {
@@ -1334,11 +1379,38 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
                 ? await Importer.ImportEpicGameAsync(game.EpicGame, CancellationToken.None).ConfigureAwait(true)
                 : await Importer.ImportMicrosoftStoreGameAsync(game.MicrosoftGame!, CancellationToken.None).ConfigureAwait(true);
 
+            if (string.IsNullOrWhiteSpace(created.CustomIconPath) && !string.IsNullOrWhiteSpace(game.LogoPath) && File.Exists(game.LogoPath))
+            {
+                created = created with { CustomIconPath = game.LogoPath };
+                await _instanceManager.UpdateAsync(created, CancellationToken.None).ConfigureAwait(true);
+            }
+
+            if (created.AppId > 0)
+            {
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        await InstanceArtworkService.DownloadArtworkForInstanceAsync(
+                            created.Id,
+                            created.AppId,
+                            created.HeaderImageUrl,
+                            created.Metadata?.CapsuleImageUrl,
+                            created.ExecutablePath,
+                            created.Name,
+                            CancellationToken.None).ConfigureAwait(false);
+                    }
+                    catch { }
+                });
+            }
+
             Instances.Add(created);
             ApplyFilters();
 
             var platformLabel = game.Origin == InstanceOrigin.EpicGames ? "Epic Games" : "Microsoft Store";
-            _notificationService?.ShowSuccess($"{platformLabel} Game Imported", $"{created.Name} is now ready in your library!");
+            _notificationService?.ShowSuccess(
+                string.Format(Res("PlatformGameImportedTitleFormat", "{0} Game Imported"), platformLabel),
+                string.Format(Res("GameReadyInLibraryFormat", "{0} is now ready in your library!"), created.Name));
 
             IsAddInstanceModalOpen = false;
             OnManageInstanceRequested?.Invoke(created);
@@ -1392,7 +1464,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     {
         var dialog = new OpenFileDialog
         {
-            Title = "Import DepotBox Archive",
+            Title = Res("ImportDepotArchiveDialogTitle", "Import DepotBox Archive"),
             Filter = "ZIP Archives (*.zip)|*.zip|All Files (*.*)|*.*",
             Multiselect = false
         };
@@ -1414,7 +1486,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
             var archive = await _archiveParser.ParseAsync(zipPath, CancellationToken.None).ConfigureAwait(true);
             if (archive.Games.Count == 0)
             {
-                ZipErrorMessage = "No games found inside the selected ZIP archive.";
+                ZipErrorMessage = Res("ZipNoGamesFound", "No games found inside the selected ZIP archive.");
                 return;
             }
 
@@ -1477,7 +1549,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to parse ZIP archive");
-            ZipErrorMessage = $"Error reading ZIP: {ex.Message}";
+            ZipErrorMessage = string.Format(Res("ZipReadErrorFormat", "Error reading ZIP archive: {0}"), ex.Message);
         }
         finally
         {
@@ -1490,7 +1562,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     {
         var dialog = new OpenFolderDialog
         {
-            Title = "Select Installation Directory",
+            Title = Res("SelectInstallDirDialogTitle", "Select Installation Directory"),
             InitialDirectory = Directory.Exists(PreviewInstallPath) ? PreviewInstallPath : null
         };
 
@@ -1509,7 +1581,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     {
         if (_pendingArchive == null || string.IsNullOrWhiteSpace(PendingZipPath))
         {
-            ZipErrorMessage = "Please select a valid ZIP archive first.";
+            ZipErrorMessage = Res("ZipSelectValidFirst", "Please select a valid ZIP archive first.");
             return;
         }
 
@@ -1529,7 +1601,9 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
             Instances.Add(created);
             ApplyFilters();
 
-            _notificationService?.ShowSuccess("Depot Instance Imported", $"{created.Name} is ready in your library.");
+            _notificationService?.ShowSuccess(
+                Res("DepotInstanceImportedTitle", "Depot Instance Imported"),
+                string.Format(Res("DepotInstanceReadyInLibraryFormat", "{0} is ready in your library."), created.Name));
             _logger.LogInformation("Successfully imported instance: {Name} ({AppId})", created.Name, created.AppId);
             _ = FetchMissingMetadataAsync(new List<GameInstance> { created });
 
@@ -1540,7 +1614,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to confirm ZIP import");
-            ZipErrorMessage = $"Import failed: {ex.Message}";
+            ZipErrorMessage = string.Format(Res("ImportFailedFormat", "Import failed: {0}"), ex.Message);
         }
         finally
         {
@@ -1568,7 +1642,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     {
         var dialog = new OpenFolderDialog
         {
-            Title = "Select Game Installation Folder"
+            Title = Res("SelectGameInstallFolderDialogTitle", "Select Game Installation Folder")
         };
 
         if (dialog.ShowDialog() != true) return;
@@ -1594,7 +1668,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
             var exe = _engineDetector.FindPrimaryExecutable(folder, folderName);
             FolderExecutablePath = exe ?? string.Empty;
 
-            var detectedAppId = await DetectAppIdFromFolderAsync(folder).ConfigureAwait(true);
+            var detectedAppId = await PathHelper.DetectSteamAppIdFromFolderAsync(folder).ConfigureAwait(true);
             if (detectedAppId == 0 || detectedAppId == 480)
             {
                 // Auto-search Steam by folder name
@@ -1637,7 +1711,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     {
         var dialog = new OpenFileDialog
         {
-            Title = "Select Game Executable",
+            Title = Res("SelectGameExecutableDialogTitle", "Select Game Executable"),
             Filter = "Executable Files (*.exe)|*.exe|All Files (*.*)|*.*",
             InitialDirectory = Directory.Exists(FolderPath) ? FolderPath : null
         };
@@ -1711,61 +1785,12 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
         }
     }
 
-    private static async Task<uint> DetectAppIdFromFolderAsync(string folderPath)
-    {
-        return await Task.Run<uint>(() =>
-        {
-            try
-            {
-                // 1. steam_appid.txt
-                foreach (var f in Directory.EnumerateFiles(folderPath, "steam_appid.txt", SearchOption.AllDirectories))
-                {
-                    try
-                    {
-                        var text = File.ReadAllText(f).Trim();
-                        if (uint.TryParse(text, out var id) && id > 0 && id != 480)
-                            return id;
-                    }
-                    catch { }
-                }
-
-                // 2. ReFix.ini, steam_emu.ini, etc.
-                foreach (var f in Directory.EnumerateFiles(folderPath, "*.ini", SearchOption.AllDirectories))
-                {
-                    try
-                    {
-                        var text = File.ReadAllText(f);
-                        var match = Regex.Match(text, @"(?i)^\s*(?:AppId|SteamAppId|MaskAppId)\s*=\s*(\d+)", RegexOptions.Multiline);
-                        if (match.Success && uint.TryParse(match.Groups[1].Value, out var id) && id > 0 && id != 480)
-                            return id;
-                    }
-                    catch { }
-                }
-
-                // 3. SmokeAPI.config.json, SmokeAPI.json
-                foreach (var f in Directory.EnumerateFiles(folderPath, "*SmokeAPI*.json", SearchOption.AllDirectories))
-                {
-                    try
-                    {
-                        var text = File.ReadAllText(f);
-                        var match = Regex.Match(text, @"(?i)""(?:appid|app_id|SteamAppId)""\s*:\s*(\d+)");
-                        if (match.Success && uint.TryParse(match.Groups[1].Value, out var id) && id > 0 && id != 480)
-                            return id;
-                    }
-                    catch { }
-                }
-            }
-            catch { }
-            return 0u;
-        }).ConfigureAwait(false);
-    }
-
     [RelayCommand]
     public async Task ConfirmFolderImportAsync()
     {
         if (string.IsNullOrWhiteSpace(FolderPath) || !Directory.Exists(FolderPath))
         {
-            FolderErrorMessage = "Please select a valid game folder first.";
+            FolderErrorMessage = Res("FolderSelectValidFirst", "Please select a valid game folder first.");
             return;
         }
 
@@ -1777,7 +1802,9 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
             Instances.Add(created);
             ApplyFilters();
 
-            _notificationService?.ShowSuccess("Game Folder Imported", $"{created.Name} is now added to your library!");
+            _notificationService?.ShowSuccess(
+                Res("GameFolderImportedTitle", "Game Folder Imported"),
+                string.Format(Res("GameAddedToLibraryFormat", "{0} is now added to your library!"), created.Name));
 
             IsAddInstanceModalOpen = false;
             OnManageInstanceRequested?.Invoke(created);
@@ -2105,13 +2132,11 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     [RelayCommand]
     private async Task CycleColumnCountAsync()
     {
-        // Cycles: 3 -> 4 -> 5 -> 0 (list view) -> -1 (poster capsule view) -> 3
+        // Cycles: large cards (3) -> compact grid (-1) -> list (0) -> large cards
         ColumnCount = ColumnCount switch
         {
-            3 => 4,
-            4 => 5,
-            5 => 0,
-            0 => -1,
+            3 => -1,
+            -1 => 0,
             _ => 3
         };
 
@@ -2125,17 +2150,20 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     /// </summary>
     public void UpdateResponsiveColumns(double availableWidth)
     {
-        if (availableWidth <= 0) return;
-        int cols = Math.Clamp((int)(availableWidth / 220), 2, 12);
-        if (cols != ResponsiveColumnCount)
-        {
-            ResponsiveColumnCount = cols;
-            if (ColumnCount == -1)
-            {
-                OnPropertyChanged(nameof(EffectiveColumnCount));
-            }
-        }
+        var width = availableWidth - ContentMargin;
+        if (width <= 0) return;
+        // Cards stretch to fill the row, so the count only has to keep them between these widths (~20% larger cards).
+        var compact = AdaptiveColumns.Compute(width, 204, 288, 2, 12);
+        var large = AdaptiveColumns.Compute(width, 408, 552, 1, 6);
+        if (compact != ResponsiveColumnCount) ResponsiveColumnCount = compact;
+        if (large != LargeColumnCount) LargeColumnCount = large;
+        OnPropertyChanged(nameof(EffectiveColumnCount));
     }
+
+    private const double ContentMargin = 48;
+
+    /// <summary>True in the compact grid mode (cover-only tiles).</summary>
+    public bool IsCompactGrid => ColumnCount == -1;
 
     /// <summary>
     /// Releases all event subscriptions and cancels active operations.
@@ -2144,6 +2172,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     {
         if (_isDisposed) return;
         _isDisposed = true;
+        PageLayoutState.Current.PropertyChanged -= OnPageLayoutChanged;
 
         try
         {

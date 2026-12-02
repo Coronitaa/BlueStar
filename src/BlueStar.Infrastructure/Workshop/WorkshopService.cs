@@ -1,7 +1,8 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Net.Http;
 using System.Text;
 using System.Text.Json;
@@ -41,6 +42,15 @@ public sealed class WorkshopService : IWorkshopService
     }
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<uint, bool> WorkshopSupportCache = new();
+
+    /// <summary>
+    /// Legacy or split-off Steam AppIDs that no longer expose direct Steam Workshop browsing
+    /// (for example standalone CS:GO 4465480 after CS2 took 730). Local/native mods still work.
+    /// </summary>
+    private static readonly HashSet<uint> KnownUnsupportedWorkshopAppIds = new()
+    {
+        4465480, // Counter-Strike: Global Offensive (Legacy post-CS2 standalone AppID without Workshop)
+    };
 
     private static readonly HashSet<uint> KnownWorkshopAppIds = new()
     {
@@ -98,6 +108,12 @@ public sealed class WorkshopService : IWorkshopService
 
         if (WorkshopSupportCache.TryGetValue(appId, out var cached))
             return cached;
+
+        if (KnownUnsupportedWorkshopAppIds.Contains(appId))
+        {
+            WorkshopSupportCache[appId] = false;
+            return false;
+        }
 
         if (KnownWorkshopAppIds.Contains(appId))
         {
@@ -182,6 +198,53 @@ public sealed class WorkshopService : IWorkshopService
             return genId;
 
         return null;
+    }
+
+    private const int SummaryBatchSize = 100; // GetPublishedFileDetails accepts up to 100 ids per call
+    private const int MaxSummaryCacheSize = 2000;
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<ulong, WorkshopItemSummary> SummaryCache = new();
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyDictionary<ulong, WorkshopItemSummary>> GetItemSummariesAsync(IReadOnlyCollection<ulong> publishedFileIds, CancellationToken ct = default)
+    {
+        var missing = publishedFileIds.Where(id => id != 0 && !SummaryCache.ContainsKey(id)).Distinct().ToList();
+        foreach (var batch in missing.Chunk(SummaryBatchSize))
+        {
+            try
+            {
+                var form = new FormUrlEncodedContent(batch
+                    .Select((id, i) => new KeyValuePair<string, string>($"publishedfileids[{i}]", id.ToString()))
+                    .Prepend(new KeyValuePair<string, string>("itemcount", batch.Length.ToString())));
+                using var resp = await _http.PostAsync("https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/", form, ct).ConfigureAwait(false);
+                resp.EnsureSuccessStatusCode();
+                using var doc = await JsonDocument.ParseAsync(await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false), cancellationToken: ct).ConfigureAwait(false);
+
+                if (!doc.RootElement.TryGetProperty("response", out var response) ||
+                    !response.TryGetProperty("publishedfiledetails", out var details)) continue;
+
+                foreach (var item in details.EnumerateArray())
+                {
+                    var title = item.TryGetProperty("title", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
+                    if (string.IsNullOrWhiteSpace(title) || !ulong.TryParse(item.TryGetProperty("publishedfileid", out var idProp) ? idProp.GetString() : null, out var id)) continue;
+                    var preview = item.TryGetProperty("preview_url", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null;
+                    if (SummaryCache.Count >= MaxSummaryCacheSize)
+                    {
+                        foreach (var oldKey in SummaryCache.Keys)
+                        {
+                            SummaryCache.TryRemove(oldKey, out _);
+                            if (SummaryCache.Count < MaxSummaryCacheSize / 2) break;
+                        }
+                    }
+                    SummaryCache[id] = new WorkshopItemSummary(title, string.IsNullOrWhiteSpace(preview) ? null : preview);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogWarning(ex, "Could not read Workshop item titles; the list falls back to item ids");
+            }
+        }
+
+        return publishedFileIds.Where(SummaryCache.ContainsKey).Distinct().ToDictionary(id => id, id => SummaryCache[id]);
     }
 
     /// <inheritdoc />
@@ -369,8 +432,9 @@ public sealed class WorkshopService : IWorkshopService
                             bool isHtml = false;
                             try
                             {
-                                var headBytes = new byte[Math.Min(256, (int)new FileInfo(tempFile).Length)];
-                                using (var fs = File.OpenRead(tempFile)) { fs.Read(headBytes, 0, headBytes.Length); }
+                                using var fs = File.OpenRead(tempFile);
+                                var headBytes = new byte[Math.Min(256, (int)fs.Length)];
+                                fs.ReadExactly(headBytes);
                                 var headStr = Encoding.UTF8.GetString(headBytes).TrimStart();
                                 if (headStr.StartsWith("<!DOCTYPE", StringComparison.OrdinalIgnoreCase) ||
                                     headStr.StartsWith("<html", StringComparison.OrdinalIgnoreCase))
@@ -485,8 +549,9 @@ public sealed class WorkshopService : IWorkshopService
                                 bool isHtml = false;
                                 try
                                 {
-                                    var headBytes = new byte[Math.Min(512, (int)new FileInfo(tempZip).Length)];
-                                    using (var fsCheck = File.OpenRead(tempZip)) { fsCheck.Read(headBytes, 0, headBytes.Length); }
+                                    using var fsCheck = File.OpenRead(tempZip);
+                                    var headBytes = new byte[Math.Min(512, (int)fsCheck.Length)];
+                                    fsCheck.ReadExactly(headBytes);
                                     var headStr = Encoding.UTF8.GetString(headBytes).TrimStart();
                                     if (headStr.StartsWith("<!DOCTYPE", StringComparison.OrdinalIgnoreCase) ||
                                         headStr.StartsWith("<html", StringComparison.OrdinalIgnoreCase) ||
@@ -555,8 +620,12 @@ public sealed class WorkshopService : IWorkshopService
                     var fi = new FileInfo(file);
                     if (fi.Length < 10) continue; // Too small to be meaningful
 
-                    var headBytes = new byte[Math.Min(512, (int)fi.Length)];
-                    using (var fs = File.OpenRead(file)) { fs.Read(headBytes, 0, headBytes.Length); }
+                    byte[] headBytes;
+                    using (var fs = File.OpenRead(file))
+                    {
+                        headBytes = new byte[Math.Min(512, (int)fs.Length)];
+                        fs.ReadExactly(headBytes);
+                    }
                     var headStr = Encoding.UTF8.GetString(headBytes).TrimStart();
 
                     // Reject HTML error pages

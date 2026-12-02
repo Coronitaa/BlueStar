@@ -116,11 +116,20 @@ public sealed class ModsTabViewModelTests : IDisposable
 
 
 
+    private static readonly IBluMembership ActiveMembership = CreateActiveMembership();
+
+    private static IBluMembership CreateActiveMembership()
+    {
+        var m = new Mock<IBluMembership>();
+        m.Setup(x => x.GetCurrent()).Returns(new BluMembershipInfo(BluMembershipState.Active, null));
+        return m.Object;
+    }
+
     private ModsTabViewModel CreateTab(string? pickedFile = null)
 
     {
 
-        var tab = new ModsTabViewModel(_pipeline, _registry.Object, null, NullLogger.Instance)
+        var tab = new ModsTabViewModel(_pipeline, _registry.Object, null, NullLogger.Instance, bluMembership: ActiveMembership)
 
         {
 
@@ -688,7 +697,7 @@ public sealed class ModsTabViewModelTests : IDisposable
 
         };
 
-        mockBepInEx.Setup(b => b.GetAvailableReleasesAsync(false, It.IsAny<CancellationToken>()))
+        mockBepInEx.Setup(b => b.GetAvailableReleasesAsync(It.IsAny<bool>(), It.IsAny<CancellationToken>()))
 
             .ReturnsAsync(releases);
 
@@ -748,7 +757,9 @@ public sealed class ModsTabViewModelTests : IDisposable
 
             null,
 
-            mockBepInEx.Object);
+            mockBepInEx.Object,
+
+            bluMembership: ActiveMembership);
 
 
 
@@ -2116,7 +2127,8 @@ public sealed class ModsTabViewModelTests : IDisposable
 
 
 
-        tab.IsEngineSupported.Should().BeFalse();
+        tab.IsEngineSupported.Should().BeTrue(); // Unreal exposes UE4SS, never BepInEx
+        tab.EngineName.Should().Be("UE4SS");
 
         tab.BepInExDirectoryPath.Should().BeNull();
 
@@ -2154,7 +2166,7 @@ public sealed class ModsTabViewModelTests : IDisposable
         tab.BepInExDirectoryPath = null;
 
         tab.IsWorkshopCardVisible.Should().BeTrue();
-        tab.WorkshopCardTitle.Should().Be("Mods Nativos");
+        tab.WorkshopCardTitle.Should().Be("Native Mods");
         tab.IsBepInExCardVisible.Should().BeFalse();
         tab.HasAnyModLoaderCard.Should().BeTrue();
         tab.HasBothModLoaderCards.Should().BeFalse();

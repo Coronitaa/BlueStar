@@ -475,12 +475,28 @@ public sealed class InstanceManager : IInstanceManager
             if (!Directory.Exists(instanceDir))
                 throw new InvalidOperationException($"Instance {instance.Id} not found.");
 
-            var updatedInstance = instance.UpdatedAt > DateTimeOffset.MinValue 
-                ? instance 
+            var instanceFile = Path.Combine(instanceDir, "instance.json");
+            var updatedInstance = instance.UpdatedAt > DateTimeOffset.MinValue
+                ? instance
                 : instance with { UpdatedAt = DateTimeOffset.UtcNow };
+
+            // Never let a stale UI snapshot overwrite accumulated playtime already persisted on disk.
+            if (File.Exists(instanceFile))
+            {
+                try
+                {
+                    var existingJson = await File.ReadAllTextAsync(instanceFile, ct).ConfigureAwait(false);
+                    var existing = JsonSerializer.Deserialize<GameInstance>(existingJson, JsonOptions);
+                    if (existing != null && existing.TotalPlayTime > updatedInstance.TotalPlayTime)
+                    {
+                        updatedInstance = updatedInstance with { TotalPlayTime = existing.TotalPlayTime };
+                    }
+                }
+                catch { }
+            }
+
             var json = JsonSerializer.Serialize(updatedInstance, JsonOptions);
-            await File.WriteAllTextAsync(
-                Path.Combine(instanceDir, "instance.json"), json, ct).ConfigureAwait(false);
+            await File.WriteAllTextAsync(instanceFile, json, ct).ConfigureAwait(false);
 
             _logger.LogInformation("Updated instance {Id}: {Name}", instance.Id, instance.Name);
 

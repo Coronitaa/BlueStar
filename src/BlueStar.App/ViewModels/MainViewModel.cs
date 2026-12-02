@@ -14,6 +14,7 @@ using BlueStar.Infrastructure.Downloader;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 
 namespace BlueStar.App.ViewModels;
 
@@ -223,6 +224,39 @@ public partial class MainViewModel : ObservableObject, IDisposable
     }
 
     private readonly ILocalizationService? _localizationService;
+    private readonly BlueStar.App.Services.AppearanceService? _appearance;
+
+    /// <summary>Where the navigation sits: "classic", "right", "wide" or "top". Changes live from the BLU card.</summary>
+    public string ShellLayout => _appearance?.LayoutId ?? BlueStar.App.Services.AppearanceService.Free.Layout.Id;
+
+    /// <summary>Nav is a bar along the top or bottom (top, bottom, bigpicture): items flow horizontally.</summary>
+    public bool IsShellHorizontal => ShellLayout is "top" or "bottom" or "bigpicture";
+
+    /// <summary>Nav is a column on the left (classic, wide, floating, compact); the title-bar brand sits above it.</summary>
+    public bool HasLeftNav => !(IsShellHorizontal || ShellLayout == "right");
+
+    [ObservableProperty] private bool _isBluMember;
+
+    private void OnLayoutChanged(object? sender, EventArgs e)
+    {
+        OnPropertyChanged(nameof(ShellLayout));
+        OnPropertyChanged(nameof(IsShellHorizontal));
+        OnPropertyChanged(nameof(HasLeftNav));
+    }
+
+    private void OnMembershipChanged(bool isActive) => _uiContext.Post(_ => IsBluMember = isActive, null);
+
+    /// <summary>What the shell backdrop paints now; it follows the live appearance.</summary>
+    public BlueStar.App.Services.Appearance Backdrop => BlueStar.App.Services.AppearanceService.Applied;
+
+    /// <summary>The backdrop animates unless the user turned animations off (free for everyone).</summary>
+    public bool BackdropAnimated => _appearance?.AnimationsEnabled ?? true;
+
+    private void OnAppliedChanged(object? sender, EventArgs e) =>
+        _uiContext.Post(_ => OnPropertyChanged(nameof(Backdrop)), null);
+
+    private void OnAnimationsChanged(object? sender, EventArgs e) =>
+        _uiContext.Post(_ => OnPropertyChanged(nameof(BackdropAnimated)), null);
 
     public MainViewModel(
         DownloadQueueManager downloadQueueManager,
@@ -238,7 +272,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
         BlueStar.Infrastructure.Storage.AppSettingsService? appSettings = null,
         ICommunityStatsService? statsService = null,
         INexusModsService? nexusModsService = null,
-        ILocalizationService? localizationService = null)
+        ILocalizationService? localizationService = null,
+        BlueStar.App.Services.AppearanceService? appearance = null,
+        BlueStar.Core.Interfaces.IBluMembership? membership = null)
     {
         _downloadQueueManager = downloadQueueManager;
         _steamStatusService = steamStatusService;
@@ -254,7 +290,23 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _statsService = statsService;
         _nexusModsService = nexusModsService;
         _localizationService = localizationService;
+        _appearance = appearance;
         _uiContext = SynchronizationContext.Current ?? new SynchronizationContext();
+        if (_appearance != null)
+        {
+            _appearance.LayoutChanged += OnLayoutChanged;
+            _appearance.MembershipChanged += OnMembershipChanged;
+            _appearance.AnimationsChanged += OnAnimationsChanged;
+            BlueStar.App.Services.AppearanceService.AppliedChanged += OnAppliedChanged;
+        }
+        try { IsBluMember = membership?.GetCurrent().IsActive ?? false; }
+        catch (Exception ex)
+        {
+            App.Services.GetService<ILogger<MainViewModel>>()?.LogWarning(ex, "Could not read the BLU membership");
+            IsBluMember = false;
+        }
+        // The baseline of the change events: otherwise the first "lapsed" after startup would look like no change.
+        _appearance?.NotifyMembership(IsBluMember);
 
         if (_appSettings != null)
         {
@@ -954,13 +1006,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 CurrentInstanceTitle = inst.Name;
                 _currentlyLoadedPage = "InstanceDetail";
                 var (view, vm) = GetInstanceDetailView();
-                vm.ResetForNewInstance(inst);
-                _ = vm.LoadInstanceAsync(inst, autoCheckDepotUpdates: false);
+                CurrentView = view;
                 if (!string.IsNullOrWhiteSpace(entry.Tab))
                 {
-                    vm.SelectedTab = entry.Tab;
+                    vm.BeginLoadInstance(inst, autoCheckDepotUpdates: false, initialTab: entry.Tab);
                 }
-                CurrentView = view;
+                else
+                {
+                    vm.BeginLoadInstance(inst, autoCheckDepotUpdates: false);
+                }
             }
         }
         else if (entry.Page == "ExploreCategory" && !string.IsNullOrWhiteSpace(entry.CategoryId))
@@ -1103,6 +1157,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 if (CanGoBack) GoBack();
                 else Navigate("Library");
             };
+            _instanceDetailViewModel.OnOpenBluRequested = NavigateToSettingsBlu;
             _instanceDetailViewModel.OnFindSimilarRequested = OpenSimilarInExplore;
             _instanceDetailViewModel.OnOpenTagRequested = OpenTagInExplore;
             _instanceDetailView = new InstanceDetailView { DataContext = _instanceDetailViewModel };
@@ -1203,6 +1258,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             if (string.Equals(currentDomain, link.GameDomain, StringComparison.OrdinalIgnoreCase))
             {
                 targetInstance = currentIdvm.Instance;
+                if (!currentIdvm.ModsTab.RefreshMembership()) { NavigateToSettingsBlu(); return; }
                 currentIdvm.SelectedTab = "Mods";
                 _ = currentIdvm.InstallNxmUrlAsync(nxmUrl);
                 return;
@@ -1228,6 +1284,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         OpenInstanceDetail(targetInstance);
         if (CurrentView is InstanceDetailView detailView && detailView.DataContext is InstanceDetailViewModel idvm)
         {
+            if (!idvm.ModsTab.RefreshMembership()) { NavigateToSettingsBlu(); return; }
             idvm.SelectedTab = "Mods";
             _ = idvm.InstallNxmUrlAsync(nxmUrl);
         }
@@ -1247,9 +1304,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         SelectedNavigation = null;
         _currentlyLoadedPage = "InstanceDetail";
         var (view, vm) = GetInstanceDetailView();
-        vm.ResetForNewInstance(instance);
-        _ = vm.LoadInstanceAsync(instance, autoCheckDepotUpdates: autoCheckUpdates);
         CurrentView = view;
+        vm.BeginLoadInstance(instance, autoCheckDepotUpdates: autoCheckUpdates);
     }
 
     public void SearchInExplore(string query)
@@ -1340,6 +1396,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
     [RelayCommand]
     public void CloseSidebarImportMenu() => IsSidebarImportMenuOpen = false;
 
+    public void NavigateToSettingsBlu()
+    {
+        Navigate("Settings");
+        if (CurrentView?.DataContext is SettingsViewModel { Blu: { } blu }) blu.IsExpanded = true;
+    }
+
     public void NavigateToSettingsContentFilters()
     {
         Navigate("Settings");
@@ -1364,6 +1426,20 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         IsSidebarImportMenuOpen = false;
         await HomeViewModel.OpenSteamImportModalAsync();
+    }
+
+    [RelayCommand]
+    public async Task SidebarImportEpicAsync()
+    {
+        IsSidebarImportMenuOpen = false;
+        await HomeViewModel.OpenEpicImportModalAsync();
+    }
+
+    [RelayCommand]
+    public async Task SidebarImportMicrosoftAsync()
+    {
+        IsSidebarImportMenuOpen = false;
+        await HomeViewModel.OpenMicrosoftImportModalAsync();
     }
 
     [RelayCommand]
@@ -1649,6 +1725,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         if (_isDisposed) return;
         _isDisposed = true;
+        if (_appearance != null)
+        {
+            _appearance.LayoutChanged -= OnLayoutChanged;
+            _appearance.MembershipChanged -= OnMembershipChanged;
+            _appearance.AnimationsChanged -= OnAnimationsChanged;
+            BlueStar.App.Services.AppearanceService.AppliedChanged -= OnAppliedChanged;
+        }
 
         try
         {
@@ -1675,6 +1758,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _subscribedJobs.Clear();
 
         _homeViewModel?.Dispose();
+        _settingsViewModel?.Blu?.Dispose(); // saves a colour edit still waiting in its debounce
         (_libraryViewModel as IDisposable)?.Dispose();
         (_exploreView?.DataContext as IDisposable)?.Dispose();
         (_downloadsViewModel as IDisposable)?.Dispose();

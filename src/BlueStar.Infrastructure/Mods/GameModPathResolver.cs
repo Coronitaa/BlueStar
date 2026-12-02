@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 
 using System.Collections.Generic;
 
@@ -608,19 +608,36 @@ public static class GameModPathResolver
 
 
 
-        // A. Source Engine (gameinfo.txt o subcarpeta con addons/)
+        // A. Source Engine (gameinfo.txt / gameinfo.gi / addons / maps/workshop)
 
         try
 
         {
 
-            var gameInfoFiles = Directory.GetFiles(installPath, "gameinfo.txt", ShallowSearch);
+            var searchOpts = new EnumerationOptions
+            {
+                MaxRecursionDepth = 3,
+                RecurseSubdirectories = true,
+                IgnoreInaccessible = true
+            };
+
+            var gameInfoFiles = Directory.GetFiles(gameRoot, "gameinfo.txt", searchOpts);
+            if (gameInfoFiles.Length == 0)
+                gameInfoFiles = Directory.GetFiles(gameRoot, "gameinfo.gi", searchOpts);
+            if (gameInfoFiles.Length == 0 && !string.Equals(gameRoot, installPath, StringComparison.OrdinalIgnoreCase))
+            {
+                gameInfoFiles = Directory.GetFiles(installPath, "gameinfo.txt", searchOpts);
+                if (gameInfoFiles.Length == 0)
+                    gameInfoFiles = Directory.GetFiles(installPath, "gameinfo.gi", searchOpts);
+            }
 
             if (gameInfoFiles.Length > 0)
 
             {
 
-                var sourceSubDir = Path.GetDirectoryName(gameInfoFiles[0]) ?? installPath;
+                var sourceSubDir = Path.GetDirectoryName(gameInfoFiles[0]) ?? gameRoot;
+
+                var sourceMapsWorkshop = Path.Combine(sourceSubDir, "maps", "workshop");
 
                 var sourceAddonsWorkshop = Path.Combine(sourceSubDir, "addons", "workshop");
 
@@ -628,25 +645,55 @@ public static class GameModPathResolver
 
                 var sourceCustom = Path.Combine(sourceSubDir, "custom");
 
+                var sourceMaps = Path.Combine(sourceSubDir, "maps");
 
+                if (Directory.Exists(sourceMapsWorkshop)) scanDirs.Add(sourceMapsWorkshop);
 
-                scanDirs.Add(sourceAddonsWorkshop);
+                if (Directory.Exists(sourceAddonsWorkshop)) scanDirs.Add(sourceAddonsWorkshop);
 
                 if (Directory.Exists(sourceAddons)) scanDirs.Add(sourceAddons);
 
                 if (Directory.Exists(sourceCustom)) scanDirs.Add(sourceCustom);
 
+                if (Directory.Exists(sourceMaps) &&
+                    (instance.AppId is 730 or 4465480 || string.Equals(Path.GetFileName(sourceSubDir), "csgo", StringComparison.OrdinalIgnoreCase)))
+                {
+                    scanDirs.Add(sourceMaps);
+                }
 
+                var steamContent = GetSteamWorkshopContentPath(gameRoot, instance.AppId);
+                if (!string.IsNullOrEmpty(steamContent) && Directory.Exists(steamContent))
+                    scanDirs.Add(steamContent);
+
+                if (instance.AppId == 4465480)
+                {
+                    var legacyCsgoWs = GetSteamWorkshopContentPath(gameRoot, 730);
+                    if (!string.IsNullOrEmpty(legacyCsgoWs) && Directory.Exists(legacyCsgoWs))
+                        scanDirs.Add(legacyCsgoWs);
+                }
+
+                string? existingSourceWorkshop =
+                    Directory.Exists(sourceMapsWorkshop) ? sourceMapsWorkshop :
+                    Directory.Exists(sourceAddonsWorkshop) ? sourceAddonsWorkshop :
+                    Directory.Exists(sourceAddons) ? sourceAddons :
+                    Directory.Exists(sourceCustom) ? sourceCustom :
+                    (!string.IsNullOrEmpty(steamContent) && Directory.Exists(steamContent) ? steamContent : null);
+
+                var primarySource = existingSourceWorkshop ?? sourceAddonsWorkshop;
+
+                if (scanDirs.Count == 0) scanDirs.Add(primarySource);
 
                 return new ModPathResolution(
 
-                    PrimaryDirectory: sourceAddonsWorkshop,
+                    PrimaryDirectory: primarySource,
 
                     ScanDirectories: scanDirs.ToList().AsReadOnly(),
 
                     GameCategory: "SourceEngine",
 
-                    RequiresSpecialDeployment: true
+                    RequiresSpecialDeployment: true,
+
+                    WorkshopDirectory: existingSourceWorkshop
 
                 );
 
@@ -750,7 +797,9 @@ public static class GameModPathResolver
 
         {
 
-            var bepDir = Path.Combine(installPath, "BepInEx");
+            var unityRoot = GameRootResolver.FindUnityRoot(installPath) ?? gameRoot;
+
+            var bepDir = Path.Combine(unityRoot, "BepInEx");
 
             var bepPlugins = Path.Combine(bepDir, "plugins");
 
@@ -766,9 +815,9 @@ public static class GameModPathResolver
 
             string? nativeModsDir = null;
 
-            var modsLower = Path.Combine(installPath, "mods");
+            var modsLower = Path.Combine(unityRoot, "mods");
 
-            var modsUpper = Path.Combine(installPath, "Mods");
+            var modsUpper = Path.Combine(unityRoot, "Mods");
 
 
 
@@ -776,7 +825,7 @@ public static class GameModPathResolver
 
             {
 
-                var streamingAssets = Directory.GetDirectories(installPath, "StreamingAssets", SearchOption.AllDirectories);
+                var streamingAssets = Directory.GetDirectories(unityRoot, "StreamingAssets", SearchOption.AllDirectories);
 
                 if (streamingAssets.Length > 0)
 
@@ -830,13 +879,15 @@ public static class GameModPathResolver
 
 
 
-            var steamContent = GetSteamWorkshopContentPath(gameRoot, instance.AppId);
+            var steamContent = GetSteamWorkshopContentPath(unityRoot, instance.AppId);
 
-            if (!string.IsNullOrEmpty(steamContent) && Directory.Exists(steamContent))
+            bool hasSteamWorkshopContent = !string.IsNullOrEmpty(steamContent) && Directory.Exists(steamContent);
+
+            if (hasSteamWorkshopContent)
 
             {
 
-                scanDirs.Add(steamContent);
+                scanDirs.Add(steamContent!);
 
             }
 
@@ -860,11 +911,9 @@ public static class GameModPathResolver
 
 
 
-            bool hasWorkshop = instance.AppId > 0 && (instance.Engine?.Supports(EngineCapabilities.WorkshopSupported) == true || !string.IsNullOrEmpty(steamContent));
+            string? workshopDir = nativeModsDir ?? (hasSteamWorkshopContent ? steamContent : null);
 
-            string? workshopDir = hasWorkshop ? (nativeModsDir ?? (!string.IsNullOrEmpty(steamContent) ? steamContent : null)) : null;
-
-            string unityPrimary = (hasWorkshop && workshopDir != null) ? workshopDir : bepPlugins;
+            string unityPrimary = workshopDir ?? bepPlugins;
 
 
 
@@ -874,7 +923,7 @@ public static class GameModPathResolver
 
                 ScanDirectories: scanDirs.ToList().AsReadOnly(),
 
-                GameCategory: Directory.Exists(bepDir) && !hasWorkshop ? "UnityBepInEx" : "Unity",
+                GameCategory: Directory.Exists(bepDir) && workshopDir == null ? "UnityBepInEx" : "Unity",
 
                 RequiresSpecialDeployment: false,
 
@@ -930,27 +979,37 @@ public static class GameModPathResolver
 
         var candidateNames = new[] { "Mods", "mods", "Addons", "addons", "Plugins", "plugins" };
 
-        foreach (var cName in candidateNames)
+        var probeRoots = string.Equals(gameRoot, installPath, StringComparison.OrdinalIgnoreCase)
+            ? new[] { gameRoot }
+            : new[] { gameRoot, installPath };
+
+        foreach (var probeRoot in probeRoots)
 
         {
 
-            var p = Path.Combine(installPath, cName);
-
-            if (Directory.Exists(p))
+            foreach (var cName in candidateNames)
 
             {
 
-                scanDirs.Add(p);
+                var p = Path.Combine(probeRoot, cName);
 
-                return new ModPathResolution(
+                if (Directory.Exists(p))
 
-                    PrimaryDirectory: p,
+                {
 
-                    ScanDirectories: scanDirs.ToList().AsReadOnly(),
+                    scanDirs.Add(p);
 
-                    GameCategory: "Generic"
+                    return new ModPathResolution(
 
-                );
+                        PrimaryDirectory: p,
+
+                        ScanDirectories: scanDirs.ToList().AsReadOnly(),
+
+                        GameCategory: "Generic"
+
+                    );
+
+                }
 
             }
 
@@ -964,13 +1023,13 @@ public static class GameModPathResolver
 
         // ═════════════════════════════════════════════════════════════════════
 
-        var defaultModsDir = Path.Combine(installPath, "mods");
+        var defaultModsDir = Path.Combine(gameRoot, "mods");
 
         if (Directory.Exists(defaultModsDir)) scanDirs.Add(defaultModsDir);
 
 
 
-        var steamContentFallback = GetSteamWorkshopContentPath(installPath, instance.AppId);
+        var steamContentFallback = GetSteamWorkshopContentPath(gameRoot, instance.AppId);
 
         if (!string.IsNullOrEmpty(steamContentFallback) && Directory.Exists(steamContentFallback))
 
@@ -1900,9 +1959,13 @@ public static class GameModPathResolver
 
                         // Check if it is an HTML error page
 
-                        var headBytes = new byte[Math.Min(512, (int)fi.Length)];
+                        byte[] headBytes;
 
-                        using (var fs = File.OpenRead(file)) { fs.Read(headBytes, 0, headBytes.Length); }
+                        using (var fs = File.OpenRead(file))
+                        {
+                            headBytes = new byte[Math.Min(512, (int)fs.Length)];
+                            fs.ReadExactly(headBytes);
+                        }
 
                         var headStr = System.Text.Encoding.UTF8.GetString(headBytes).TrimStart();
 
@@ -2488,7 +2551,7 @@ public static class GameModPathResolver
 
 
 
-    private static string? GetSteamWorkshopContentPath(string installPath, uint appId)
+    internal static string? GetSteamWorkshopContentPath(string installPath, uint appId)
 
     {
 
@@ -2607,6 +2670,68 @@ public static class GameModPathResolver
 
 
         var foundRoot = InspectHierarchyForGameRoot(current);
+
+        if (!string.IsNullOrEmpty(foundRoot) && !string.Equals(foundRoot, current, StringComparison.OrdinalIgnoreCase))
+            return foundRoot;
+
+        // If the depot extracted into a nested game subfolder (e.g. D:\Games\How to Fish\How to Fish),
+        // descend to the real game root when the outer folder holds no top-level game executable.
+        try
+        {
+            if (Directory.Exists(current) && !Directory.EnumerateFiles(current, "*.exe").Any())
+            {
+                if (GameRootResolver.FindUnityRoot(current) is { } unityRoot)
+                    return unityRoot;
+
+                if (Ue4ss.Ue4ssPaths.ResolveTarget(current) is { } unrealTarget)
+                    return unrealTarget.ProjectDirectory;
+
+                var gameInfo = Directory.GetFiles(current, "gameinfo.txt", ShallowSearch).FirstOrDefault()
+                               ?? Directory.GetFiles(current, "gameinfo.gi", ShallowSearch).FirstOrDefault();
+                if (gameInfo != null)
+                {
+                    var gameInfoDir = Path.GetDirectoryName(gameInfo);
+                    var parent = gameInfoDir != null ? Path.GetDirectoryName(gameInfoDir) : null;
+                    if (!string.IsNullOrEmpty(parent) && parent.Length >= current.Length)
+                        return parent;
+                }
+
+                var subDirs = Directory.GetDirectories(current)
+                    .Where(d =>
+                    {
+                        var n = Path.GetFileName(d);
+                        if (n.StartsWith('.') ||
+                            n.StartsWith("_refix_backup", StringComparison.OrdinalIgnoreCase) ||
+                            n.Equals("mods", StringComparison.OrdinalIgnoreCase) ||
+                            n.Equals("mod", StringComparison.OrdinalIgnoreCase) ||
+                            n.Equals("plugins", StringComparison.OrdinalIgnoreCase) ||
+                            n.Equals("workshop", StringComparison.OrdinalIgnoreCase) ||
+                            n.Equals("addons", StringComparison.OrdinalIgnoreCase) ||
+                            n.Equals("custom", StringComparison.OrdinalIgnoreCase) ||
+                            n.Equals("bepinex", StringComparison.OrdinalIgnoreCase) ||
+                            n.Equals("ue4ss", StringComparison.OrdinalIgnoreCase) ||
+                            n.Equals("steam_settings", StringComparison.OrdinalIgnoreCase) ||
+                            n.Equals("engine", StringComparison.OrdinalIgnoreCase) ||
+                            n.Equals("content", StringComparison.OrdinalIgnoreCase) ||
+                            n.Equals("binaries", StringComparison.OrdinalIgnoreCase) ||
+                            n.Equals("bin", StringComparison.OrdinalIgnoreCase) ||
+                            n.Equals("data", StringComparison.OrdinalIgnoreCase) ||
+                            n.Equals("game", StringComparison.OrdinalIgnoreCase) ||
+                            n.Equals("maps", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return false;
+                        }
+
+                        return Directory.EnumerateFiles(d, "*.exe", SearchOption.TopDirectoryOnly).Any() ||
+                               Directory.EnumerateDirectories(d, "*_Data", SearchOption.TopDirectoryOnly).Any() ||
+                               Directory.Exists(Path.Combine(d, "Engine", "Binaries"));
+                    })
+                    .ToList();
+                if (subDirs.Count == 1)
+                    return subDirs[0];
+            }
+        }
+        catch { }
 
         return !string.IsNullOrEmpty(foundRoot) ? foundRoot : current;
 

@@ -98,7 +98,6 @@ public class SidebarAndNavigationInteractionTests
         services.AddTransient<SettingsViewModel>(_ => new SettingsViewModel(
             new Mock<IDepotBoxAuthService>().Object,
             mockApiClient.Object,
-            new Mock<ILicenseService>().Object,
             mockNotifications.Object,
             new BlueStar.Infrastructure.Storage.AppSettingsService(NullLogger<BlueStar.Infrastructure.Storage.AppSettingsService>.Instance),
             mockLocalization.Object,

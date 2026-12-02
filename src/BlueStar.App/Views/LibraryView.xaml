@@ -8,9 +8,9 @@
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
              mc:Ignorable="d"
-             Background="{StaticResource BaseBackgroundBrush}"
+             Background="Transparent"
              Foreground="{StaticResource PrimaryTextBrush}"
-             FontFamily="{StaticResource MainFontFamily}">
+             FontFamily="{DynamicResource MainFontFamily}">
 
 
 
@@ -27,7 +27,7 @@
                                 CornerRadius="{StaticResource RadiusSm}"
                                 Padding="8,3"
                                 VerticalAlignment="Center">
-                            <TextBlock Text="{Binding FilteredInstances.Count, StringFormat='{}{0} games'}"
+                            <TextBlock Text="{Binding GamesCountText}"
                                        Style="{StaticResource Caption}" FontWeight="Medium" Foreground="{StaticResource AccentBrush}"/>
                         </Border>
                     </StackPanel>
@@ -173,12 +173,6 @@
                                     <Style TargetType="Path">
                                         <Setter Property="Data" Value="{StaticResource IconGridView3x3}"/>
                                         <Style.Triggers>
-                                            <DataTrigger Binding="{Binding ColumnCount}" Value="4">
-                                                <Setter Property="Data" Value="{StaticResource IconGridView4x4}"/>
-                                            </DataTrigger>
-                                            <DataTrigger Binding="{Binding ColumnCount}" Value="5">
-                                                <Setter Property="Data" Value="{StaticResource IconGridView5x5}"/>
-                                            </DataTrigger>
                                             <DataTrigger Binding="{Binding ColumnCount}" Value="0">
                                                 <Setter Property="Data" Value="{StaticResource IconListView}"/>
                                             </DataTrigger>
@@ -577,9 +571,7 @@
                 <!-- ── LOADED STATE CONTAINER (Hidden while loading) ── -->
                 <StackPanel Visibility="{Binding IsLoading, Converter={StaticResource InverseBoolToVisibilityConverter}}">
                     <!-- ── EMPTY STATE ── -->
-                    <Border Background="{StaticResource SurfaceCardBrush}"
-                            BorderBrush="{StaticResource SubtleBorderBrush}"
-                            BorderThickness="1"
+                    <Border Style="{StaticResource SkinnedCard}"
                             CornerRadius="{StaticResource RadiusLg}"
                             Padding="48,36"
                             Visibility="{Binding FilteredInstances.Count, Converter={StaticResource ZeroToVisibilityConverter}}">
@@ -645,7 +637,7 @@
                                     
                                     <Border Grid.Column="0" CornerRadius="8,0,0,8" ClipToBounds="True">
                                         <Border.Background>
-                                            <ImageBrush ImageSource="{Binding HeaderImageUrl, Converter={StaticResource CachedImageConverter}}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                            <ImageBrush controls:AsyncImage.Url="{Binding HeaderImageUrl}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
                                         </Border.Background>
                                     </Border>
 
@@ -744,8 +736,9 @@
                                                     </Setter>
                                                     <Style.Triggers>
                                                         <DataTrigger Binding="{Binding IsNotInstalled}" Value="True">
-                                                            <Setter Property="Content" Value="📥 Install"/>
+                                                            <Setter Property="Content" Value="{DynamicResource String_InstallShort}"/>
                                                             <Setter Property="Background" Value="{StaticResource AccentHoverBrush}"/>
+                                                            <Setter Property="Foreground" Value="{StaticResource AccentHoverOnBrush}"/>
                                                         </DataTrigger>
                                                     </Style.Triggers>
                                                 </Style>
@@ -910,7 +903,7 @@
                                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                             <Border CornerRadius="11,11,0,0">
                                                 <Border.Background>
-                                                    <ImageBrush ImageSource="{Binding HeaderImageUrl, Converter={StaticResource CachedImageConverter}}"
+                                                    <ImageBrush controls:AsyncImage.Url="{Binding HeaderImageUrl}"
                                                                 Stretch="UniformToFill"
                                                                 RenderOptions.BitmapScalingMode="HighQuality"/>
                                                 </Border.Background>
@@ -919,7 +912,7 @@
                                             <!-- 🔔 TOP-RIGHT GAME UPDATE BADGE -->
                                             <Border HorizontalAlignment="Right" VerticalAlignment="Top"
                                                     Margin="0,8,8,0"
-                                                    Background="#EA580C"
+                                                    Background="#C2410C"
                                                     BorderBrush="#F59E0B"
                                                     BorderThickness="1"
                                                     CornerRadius="{StaticResource RadiusSm}"
@@ -1013,11 +1006,12 @@
                                                 ToolTip="{DynamicResource String_PlayTooltip}">
                                             <Button.Style>
                                                 <Style TargetType="Button" BasedOn="{StaticResource PlayButton}">
-                                                    <Setter Property="Content" Value="▶ Play"/>
+                                                    <Setter Property="Content" Value="{DynamicResource String_PlayShort}"/>
                                                     <Style.Triggers>
                                                         <DataTrigger Binding="{Binding IsNotInstalled}" Value="True">
-                                                            <Setter Property="Content" Value="📥 Install"/>
+                                                            <Setter Property="Content" Value="{DynamicResource String_InstallShort}"/>
                                                             <Setter Property="Background" Value="{StaticResource AccentHoverBrush}"/>
+                                                            <Setter Property="Foreground" Value="{StaticResource AccentHoverOnBrush}"/>
                                                         </DataTrigger>
                                                     </Style.Triggers>
                                                 </Style>
@@ -1128,7 +1122,7 @@
                                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                             <Border CornerRadius="{StaticResource RadiusMd}">
                                                 <Border.Background>
-                                                    <ImageBrush ImageSource="{Binding CapsuleImageUrl, Converter={StaticResource CachedImageConverter}}"
+                                                    <ImageBrush controls:AsyncImage.Url="{Binding CapsuleImageUrl}"
                                                                 Stretch="UniformToFill"
                                                                 RenderOptions.BitmapScalingMode="HighQuality"/>
                                                 </Border.Background>
@@ -1190,7 +1184,7 @@
                                                 <DockPanel Grid.Row="0" Margin="10,10,10,0" LastChildFill="False">
                                                     <!-- Update Available Badge -->
                                                     <Border DockPanel.Dock="Right"
-                                                            Background="#EA580C"
+                                                            Background="#C2410C"
                                                             BorderBrush="#F59E0B"
                                                             BorderThickness="1"
                                                             CornerRadius="{StaticResource RadiusSm}"
@@ -1255,12 +1249,13 @@
                                                             ToolTip="{DynamicResource String_PlayTooltip}">
                                                         <Button.Style>
                                                             <Style TargetType="Button" BasedOn="{StaticResource PlayButton}">
-                                                                <Setter Property="Content" Value="▶ Play"/>
+                                                                <Setter Property="Content" Value="{DynamicResource String_PlayShort}"/>
                                                                 <Setter Property="FontSize" Value="11"/>
                                                                 <Style.Triggers>
                                                                     <DataTrigger Binding="{Binding IsNotInstalled}" Value="True">
-                                                                        <Setter Property="Content" Value="📥 Install"/>
+                                                                        <Setter Property="Content" Value="{DynamicResource String_InstallShort}"/>
                                                                         <Setter Property="Background" Value="{StaticResource AccentHoverBrush}"/>
+                                                                        <Setter Property="Foreground" Value="{StaticResource AccentHoverOnBrush}"/>
                                                                     </DataTrigger>
                                                                 </Style.Triggers>
                                                             </Style>
@@ -1300,28 +1295,12 @@
                             </Viewbox>
                         </DataTemplate>
                     </ItemsControl.Resources>
-                    <ItemsControl.Style>
-                        <Style TargetType="ItemsControl">
-                            <Setter Property="ItemsPanel">
-                                <Setter.Value>
-                                    <ItemsPanelTemplate>
-                                        <UniformGrid Columns="{Binding EffectiveColumnCount}" HorizontalAlignment="Stretch" VerticalAlignment="Top"/>
-                                    </ItemsPanelTemplate>
-                                </Setter.Value>
-                            </Setter>
-                            <Style.Triggers>
-                                <DataTrigger Binding="{Binding ColumnCount}" Value="0">
-                                    <Setter Property="ItemsPanel">
-                                        <Setter.Value>
-                                            <ItemsPanelTemplate>
-                                                <VirtualizingStackPanel Orientation="Vertical"/>
-                                            </ItemsPanelTemplate>
-                                        </Setter.Value>
-                                    </Setter>
-                                </DataTrigger>
-                            </Style.Triggers>
-                        </Style>
-                    </ItemsControl.Style>
+                    <!-- Windowed: only the rows in view exist. Columns fill the width like the UniformGrid did; list mode is one column. -->
+                    <ItemsControl.ItemsPanel>
+                        <ItemsPanelTemplate>
+                            <controls:VirtualizingWrapPanel Columns="{Binding EffectiveColumnCount}"/>
+                        </ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
 
                     <ItemsControl.ItemTemplate>
                         <DataTemplate>
@@ -1330,10 +1309,10 @@
                                     <Style TargetType="ContentControl">
                                         <Setter Property="ContentTemplate" Value="{DynamicResource InstanceCardTemplate}"/>
                                         <Style.Triggers>
-                                            <DataTrigger Binding="{Binding DataContext.ColumnCount, RelativeSource={RelativeSource AncestorType=ItemsControl}}" Value="0">
+                                            <DataTrigger Binding="{Binding LayoutMode}" Value="0">
                                                 <Setter Property="ContentTemplate" Value="{DynamicResource InstanceListRowTemplate}"/>
                                             </DataTrigger>
-                                            <DataTrigger Binding="{Binding DataContext.ColumnCount, RelativeSource={RelativeSource AncestorType=ItemsControl}}" Value="-1">
+                                            <DataTrigger Binding="{Binding LayoutMode}" Value="-1">
                                                 <Setter Property="ContentTemplate" Value="{DynamicResource InstancePosterCardTemplate}"/>
                                             </DataTrigger>
                                         </Style.Triggers>
@@ -1411,16 +1390,16 @@
                                     <Style TargetType="TextBlock" BasedOn="{StaticResource H2}">
                                         <Style.Triggers>
                                             <DataTrigger Binding="{Binding AddModalStep}" Value="Steam">
-                                                <Setter Property="Text" Value="Import from Steam"/>
+                                                <Setter Property="Text" Value="{DynamicResource String_ImportHeadingSteam}"/>
                                             </DataTrigger>
                                             <DataTrigger Binding="{Binding AddModalStep}" Value="Platform">
-                                                <Setter Property="Text" Value="Import Platform Game"/>
+                                                <Setter Property="Text" Value="{DynamicResource String_ImportHeadingPlatform}"/>
                                             </DataTrigger>
                                             <DataTrigger Binding="{Binding AddModalStep}" Value="Zip">
-                                                <Setter Property="Text" Value="Import Depot ZIP Archive"/>
+                                                <Setter Property="Text" Value="{DynamicResource String_ImportHeadingZip}"/>
                                             </DataTrigger>
                                             <DataTrigger Binding="{Binding AddModalStep}" Value="Folder">
-                                                <Setter Property="Text" Value="Import Game Folder"/>
+                                                <Setter Property="Text" Value="{DynamicResource String_ImportHeadingFolder}"/>
                                             </DataTrigger>
                                         </Style.Triggers>
                                     </Style>
@@ -1742,7 +1721,7 @@
                                                     <Border Grid.Column="0" Width="80" Height="36" CornerRadius="4" Background="#161822" ClipToBounds="True">
                                                         <Grid>
                                                             <TextBlock Text="🎮" FontSize="12" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                                            <Image Source="{Binding HeaderImageUrlFormatted, Converter={StaticResource CachedImageConverter}}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                            <Image controls:AsyncImage.Url="{Binding HeaderImageUrlFormatted}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
                                                         </Grid>
                                                     </Border>
 
@@ -1868,7 +1847,7 @@
                                                         <ColumnDefinition Width="10"/>
                                                         <ColumnDefinition Width="Auto"/>
                                                     </Grid.ColumnDefinitions>
-                                                    <Border Grid.Column="0" CornerRadius="4" Height="36" Background="{StaticResource SurfaceCardBrush}">
+                                                    <Border Grid.Column="0" CornerRadius="4" Width="36" Height="36" ClipToBounds="True" Background="{StaticResource SurfaceCardBrush}">
                                                         <Grid>
                                                             <Path Data="{StaticResource IconEpicGames}" Fill="#E2E8F0" Stretch="Uniform" Width="18" Height="18"
                                                                   HorizontalAlignment="Center" VerticalAlignment="Center"
@@ -1876,6 +1855,10 @@
                                                             <Path Data="{StaticResource IconMicrosoftStore}" Fill="#00A4EF" Stretch="Uniform" Width="16" Height="16"
                                                                   HorizontalAlignment="Center" VerticalAlignment="Center"
                                                                   Visibility="{Binding IsMicrosoftStore, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                                            <Image controls:AsyncImage.Url="{Binding LogoPath}"
+                                                                   Stretch="UniformToFill"
+                                                                   RenderOptions.BitmapScalingMode="HighQuality"
+                                                                   Visibility="{Binding HasLogo, Converter={StaticResource BoolToVisibilityConverter}}"/>
                                                         </Grid>
                                                     </Border>
                                                     <StackPanel Grid.Column="2" VerticalAlignment="Center">
@@ -1979,7 +1962,7 @@
                                 <Grid>
                                     <Path Data="{StaticResource IconGamepad}" Fill="{StaticResource MutedTextBrush}"
                                           Stretch="Uniform" Width="36" Height="36" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    <Image Source="{Binding PreviewHeaderImageUrl, Converter={StaticResource CachedImageConverter}}" Stretch="UniformToFill" VerticalAlignment="Center"
+                                    <Image controls:AsyncImage.Url="{Binding PreviewHeaderImageUrl}" Stretch="UniformToFill" VerticalAlignment="Center"
                                            RenderOptions.BitmapScalingMode="HighQuality"/>
                                 </Grid>
                             </Border>
@@ -2226,9 +2209,7 @@
                                     </Border>
 
                                     <!-- Artwork & Engine Row -->
-                                    <Border Background="{StaticResource SurfaceCardBrush}"
-                                            BorderBrush="{StaticResource SubtleBorderBrush}"
-                                            BorderThickness="1"
+                                    <Border Style="{StaticResource SkinnedCard}"
                                             CornerRadius="{StaticResource RadiusMd}"
                                             Padding="12"
                                             Margin="0,0,0,12">
@@ -2242,7 +2223,7 @@
                                             <Border Grid.Column="0" CornerRadius="6" ClipToBounds="True" Height="48" Background="{StaticResource SurfaceInputBrush}">
                                                 <Grid>
                                                     <TextBlock Text="🎮" FontSize="12" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                                    <Image Source="{Binding FolderHeaderImageUrl, Converter={StaticResource CachedImageConverter}}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                    <Image controls:AsyncImage.Url="{Binding FolderHeaderImageUrl}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
                                                 </Grid>
                                             </Border>
 
@@ -2412,7 +2393,7 @@
                                                         <ColumnDefinition Width="Auto"/>
                                                     </Grid.ColumnDefinitions>
                                                     <Border Grid.Column="0" Height="28" CornerRadius="3" ClipToBounds="True" Background="#121218">
-                                                        <Image Source="{Binding FormattedThumbnail, Converter={StaticResource CachedImageConverter}}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                        <Image controls:AsyncImage.Url="{Binding FormattedThumbnail}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
                                                     </Border>
                                                     <StackPanel Grid.Column="2" VerticalAlignment="Center">
                                                         <TextBlock Text="{Binding Name}" Style="{StaticResource BodySmall}" FontWeight="Bold" TextTrimming="CharacterEllipsis"/>
@@ -2494,7 +2475,7 @@
                                                 <Border Grid.Column="0" Width="44" Height="26" CornerRadius="4" Background="#161822" ClipToBounds="True">
                                                     <Grid>
                                                         <TextBlock Text="🎮" FontSize="10" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                                        <Image Source="{Binding Instance.HeaderImageUrl, Converter={StaticResource CachedImageConverter}}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                        <Image controls:AsyncImage.Url="{Binding Instance.HeaderImageUrl}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
                                                     </Grid>
                                                 </Border>
 
@@ -2505,11 +2486,11 @@
                                                         CommandParameter="{Binding}">
                                                     <Button.Style>
                                                         <Style TargetType="Button" BasedOn="{StaticResource GhostButton}">
-                                                            <Setter Property="Content" Value="+ Add"/>
+                                                            <Setter Property="Content" Value="{DynamicResource String_AddToGroup}"/>
                                                             <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}"/>
                                                             <Style.Triggers>
                                                                 <DataTrigger Binding="{Binding IsSelected}" Value="True">
-                                                                    <Setter Property="Content" Value="✓ Added"/>
+                                                                    <Setter Property="Content" Value="{DynamicResource String_AddedToGroup}"/>
                                                                     <Setter Property="Foreground" Value="#10B981"/>
                                                                     <Setter Property="Background" Value="#2610B981"/>
                                                                     <Setter Property="BorderBrush" Value="#10B981"/>
@@ -2598,9 +2579,7 @@
                                CloseCommand="{Binding CloseBulkDeleteModalCommand}"
                                CloseOnEscape="True"
                                Panel.ZIndex="1000">
-            <Border Background="{StaticResource SurfaceCardBrush}"
-                    BorderBrush="{StaticResource SubtleBorderBrush}"
-                    BorderThickness="1"
+            <Border Style="{StaticResource SkinnedCard}"
                     CornerRadius="{StaticResource RadiusLg}"
                     Padding="28"
                     MaxWidth="540"

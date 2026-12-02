@@ -27,17 +27,14 @@ public class NewFeaturesTests
     // ═════════════════════════════════════════════════════════════════════════
 
     [Fact]
-    public async Task DepotBoxAuthService_WhenCustomKeyExists_AlwaysOverridesProAndBackendKey()
+    public async Task DepotBoxAuthService_WhenCustomKeyExists_AlwaysOverridesBackendKey()
     {
         // Arrange
         var mockStorage = new Mock<ISecureStorage>();
         mockStorage.Setup(s => s.GetAsync("depotbox_api_key", It.IsAny<CancellationToken>()))
             .ReturnsAsync("user_custom_key_12345");
 
-        var mockLicense = new Mock<ILicenseService>();
-        mockLicense.Setup(l => l.IsProLicenseActive).Returns(true); // PRO is active, but custom key must take priority
-
-        var authService = new DepotBoxAuthService(mockStorage.Object, mockLicense.Object, NullLogger<DepotBoxAuthService>.Instance);
+        var authService = new DepotBoxAuthService(mockStorage.Object, NullLogger<DepotBoxAuthService>.Instance);
 
         // Act
         var effectiveKey = await authService.GetEffectiveApiKeyAsync();
@@ -56,10 +53,7 @@ public class NewFeaturesTests
         mockStorage.Setup(s => s.GetAsync("depotbox_api_key", It.IsAny<CancellationToken>()))
             .ReturnsAsync((string?)null);
 
-        var mockLicense = new Mock<ILicenseService>();
-        mockLicense.Setup(l => l.IsProLicenseActive).Returns(false);
-
-        var authService = new DepotBoxAuthService(mockStorage.Object, mockLicense.Object, NullLogger<DepotBoxAuthService>.Instance);
+        var authService = new DepotBoxAuthService(mockStorage.Object, NullLogger<DepotBoxAuthService>.Instance);
 
         // Act
         var effectiveKey = await authService.GetEffectiveApiKeyAsync();
@@ -78,12 +72,11 @@ public class NewFeaturesTests
         mockStorage.Setup(s => s.GetAsync("depotbox_api_key", It.IsAny<CancellationToken>()))
             .ReturnsAsync((string?)null);
 
-        var mockLicense = new Mock<ILicenseService>();
         var tempSettingsPath = Path.Combine(Path.GetTempPath(), $"settings_{Guid.NewGuid():N}.json");
         var appSettings = new AppSettingsService(NullLogger<AppSettingsService>.Instance, tempSettingsPath);
         await appSettings.SetDefaultApiKeyAsync("backend_configured_api_key");
 
-        var authService = new DepotBoxAuthService(mockStorage.Object, mockLicense.Object, NullLogger<DepotBoxAuthService>.Instance, appSettings);
+        var authService = new DepotBoxAuthService(mockStorage.Object, NullLogger<DepotBoxAuthService>.Instance, appSettings);
 
         // Act
         var effectiveKey = await authService.GetEffectiveApiKeyAsync();
@@ -102,8 +95,7 @@ public class NewFeaturesTests
     {
         // Arrange
         var mockStorage = new Mock<ISecureStorage>();
-        var mockLicense = new Mock<ILicenseService>();
-        var authService = new DepotBoxAuthService(mockStorage.Object, mockLicense.Object, NullLogger<DepotBoxAuthService>.Instance);
+        var authService = new DepotBoxAuthService(mockStorage.Object, NullLogger<DepotBoxAuthService>.Instance);
 
         // Act & Assert Set
         await authService.SetCustomApiKeyAsync("my_new_key");
