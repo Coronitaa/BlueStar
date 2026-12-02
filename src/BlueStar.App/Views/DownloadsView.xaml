@@ -31,7 +31,7 @@
                                     CornerRadius="{StaticResource RadiusSm}"
                                     Padding="8,3" VerticalAlignment="Center"
                                     Visibility="{Binding DownloadQueue.Count, Converter={StaticResource NullToVisibilityConverter}}">
-                                <TextBlock Text="{Binding DownloadQueue.Count, StringFormat='{}{0} in queue'}"
+                                <TextBlock Text="{Binding QueueCountBadgeText}"
                                            Style="{StaticResource Caption}" FontWeight="Medium" Foreground="{StaticResource AccentBrush}"/>
                             </Border>
                         </StackPanel>
@@ -100,39 +100,101 @@
                     <!-- ═══ LEFT COLUMN: HERO ACTIVE DOWNLOAD + QUEUE + HISTORY ═══ -->
                     <StackPanel Grid.Column="0">
 
-                        <!-- Active Hero Card with blurred cover art + 3-stage bar -->
-                        <Border Style="{StaticResource Card}" Padding="0" ClipToBounds="True" Margin="0,0,0,16"
+                        <!-- Active Hero Card: AnkerGames-inspired bounded height, cover scrim, quick controls, and 3-stage bar -->
+                        <Border Style="{StaticResource Card}" Padding="0" Height="174" ClipToBounds="True" Margin="0,0,0,16"
                                 Visibility="{Binding HasHeroJob, Converter={StaticResource BoolToVisibilityConverter}}">
-                            <Grid MinHeight="148">
-                                <Image controls:AsyncImage.Url="{Binding HeroJob.Instance.HeaderImageUrl}" Stretch="UniformToFill" Opacity="0.22">
-                                    <Image.Effect>
-                                        <BlurEffect Radius="18"/>
-                                    </Image.Effect>
-                                </Image>
-                                <Border Background="#960B0E14"/>
+                            <Grid>
+                                <Border CornerRadius="{StaticResource RadiusLg}" Opacity="0.34">
+                                    <Border.Background>
+                                        <ImageBrush controls:AsyncImage.Url="{Binding HeroJob.Instance.HeaderImageUrl}" Stretch="UniformToFill"/>
+                                    </Border.Background>
+                                    <Border.Effect>
+                                        <BlurEffect Radius="10"/>
+                                    </Border.Effect>
+                                </Border>
+                                <Border>
+                                    <Border.Background>
+                                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0.5">
+                                            <GradientStop Color="#CC07090D" Offset="0"/>
+                                            <GradientStop Color="#960B0E14" Offset="0.5"/>
+                                            <GradientStop Color="#DF07090D" Offset="1"/>
+                                        </LinearGradientBrush>
+                                    </Border.Background>
+                                </Border>
 
-                                <StackPanel Margin="20,18">
-                                    <Grid Margin="0,0,0,12">
+                                <Grid Margin="20,16">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="*"/>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
+
+                                    <Grid Grid.Row="0" VerticalAlignment="Top">
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="*"/>
                                             <ColumnDefinition Width="Auto"/>
                                         </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0">
-                                            <TextBlock Text="{Binding HeroJob.Instance.Name}" Style="{StaticResource H2}" TextTrimming="CharacterEllipsis"/>
-                                            <TextBlock Text="{Binding HeroJob.StatusMessage}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" Margin="0,2,0,0"/>
+
+                                        <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,14,0">
+                                            <Button Style="{StaticResource GhostButton}" Padding="0" HorizontalContentAlignment="Left" Cursor="Hand"
+                                                    Command="{Binding OpenInstanceCommand}" CommandParameter="{Binding HeroJob.Instance}">
+                                                <TextBlock Text="{Binding HeroJob.Instance.Name}" Style="{StaticResource H2}" TextTrimming="CharacterEllipsis"/>
+                                            </Button>
+                                            <TextBlock Text="{Binding HeroActiveStageSummary}" FontSize="12" FontWeight="SemiBold"
+                                                       Foreground="{StaticResource AccentBrush}" Margin="0,4,0,0"/>
+                                            <TextBlock Text="{Binding HeroDetailLine}" Style="{StaticResource Caption}"
+                                                       Foreground="{StaticResource SecondaryTextBrush}" Margin="0,2,0,0"
+                                                       TextTrimming="CharacterEllipsis"/>
                                         </StackPanel>
-                                        <TextBlock Grid.Column="1" Text="{Binding HeroJob.Percentage, StringFormat='{}{0:F0}%'}"
-                                                   FontSize="26" FontWeight="Bold" Foreground="{StaticResource PrimaryTextBrush}" VerticalAlignment="Center"/>
+
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">
+                                            <TextBlock Text="{Binding HeroJob.Percentage, StringFormat='{}{0:F0}%'}"
+                                                       FontSize="26" FontWeight="Bold" Foreground="{StaticResource PrimaryTextBrush}"
+                                                       VerticalAlignment="Center" Margin="0,0,12,0"/>
+                                            <Button Style="{StaticResource SecondaryButton}" Padding="7" Width="32" Height="32" Margin="0,0,6,0"
+                                                    ToolTip="{DynamicResource String_Pause}"
+                                                    Visibility="{Binding HeroJob.CanPause, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                    Command="{Binding PauseDownloadCommand}" CommandParameter="{Binding HeroJob.Instance.Id}">
+                                                <Path Data="{StaticResource IconPause}" Fill="{StaticResource PrimaryTextBrush}" Width="11" Height="11" Stretch="Uniform"/>
+                                            </Button>
+                                            <Button Style="{StaticResource PrimaryButton}" Padding="7" Width="32" Height="32" Margin="0,0,6,0"
+                                                    ToolTip="{DynamicResource String_Resume}"
+                                                    Visibility="{Binding HeroJob.CanResume, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                    Command="{Binding ResumeDownloadCommand}" CommandParameter="{Binding HeroJob.Instance.Id}">
+                                                <Path Data="{StaticResource IconPlay}" Fill="{StaticResource AccentOnBrush}" Width="11" Height="11" Stretch="Uniform" Margin="1,0,0,0"/>
+                                            </Button>
+                                            <Button Style="{StaticResource DangerButton}" Padding="7" Width="32" Height="32"
+                                                    ToolTip="{DynamicResource String_CancelAction}"
+                                                    Visibility="{Binding HeroJob.CanCancel, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                    Command="{Binding CancelDownloadCommand}" CommandParameter="{Binding HeroJob.Instance.Id}">
+                                                <Path Data="{StaticResource IconStop}" Fill="{StaticResource DangerBrush}" Width="10" Height="10" Stretch="Uniform"/>
+                                            </Button>
+                                        </StackPanel>
                                     </Grid>
 
-                                    <ProgressBar Value="{Binding HeroJob.Percentage, FallbackValue=0}" Maximum="100" Height="8"
-                                                 Style="{StaticResource DownloadProgressBar}" Margin="0,0,0,10"/>
-
-                                    <!-- 3-Stage Progress Indicators -->
-                                    <Grid>
+                                    <!-- 3-Stage Segmented Bar (Download -> Verify -> Install) -->
+                                    <Grid Grid.Row="1" Margin="0,12,0,6">
                                         <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="2*"/>
+                                            <ColumnDefinition Width="4"/>
                                             <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="4"/>
                                             <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <ProgressBar Grid.Column="0" Value="{Binding DownloadStagePercent, FallbackValue=0}" Maximum="100" Height="6"
+                                                     Style="{StaticResource DownloadProgressBar}"/>
+                                        <ProgressBar Grid.Column="2" Value="{Binding VerifyStagePercent, FallbackValue=0}" Maximum="100" Height="6"
+                                                     Style="{StaticResource DownloadProgressBar}"/>
+                                        <ProgressBar Grid.Column="4" Value="{Binding InstallStagePercent, FallbackValue=0}" Maximum="100" Height="6"
+                                                     Style="{StaticResource DownloadProgressBar}"/>
+                                    </Grid>
+
+                                    <Grid Grid.Row="2">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="2*"/>
+                                            <ColumnDefinition Width="4"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="4"/>
                                             <ColumnDefinition Width="*"/>
                                         </Grid.ColumnDefinitions>
                                         <TextBlock Grid.Column="0" Text="{DynamicResource String_DlStageDownloading}" FontSize="11" FontWeight="SemiBold">
@@ -147,7 +209,7 @@
                                                 </Style>
                                             </TextBlock.Style>
                                         </TextBlock>
-                                        <TextBlock Grid.Column="1" Text="{DynamicResource String_DlStageVerifying}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center">
+                                        <TextBlock Grid.Column="2" Text="{DynamicResource String_DlStageVerifying}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Left">
                                             <TextBlock.Style>
                                                 <Style TargetType="TextBlock">
                                                     <Setter Property="Foreground" Value="{StaticResource MutedTextBrush}"/>
@@ -159,7 +221,7 @@
                                                 </Style>
                                             </TextBlock.Style>
                                         </TextBlock>
-                                        <TextBlock Grid.Column="2" Text="{DynamicResource String_DlStageInstalling}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Right">
+                                        <TextBlock Grid.Column="4" Text="{DynamicResource String_DlStageInstalling}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Left">
                                             <TextBlock.Style>
                                                 <Style TargetType="TextBlock">
                                                     <Setter Property="Foreground" Value="{StaticResource MutedTextBrush}"/>
@@ -172,7 +234,7 @@
                                             </TextBlock.Style>
                                         </TextBlock>
                                     </Grid>
-                                </StackPanel>
+                                </Grid>
                             </Grid>
                         </Border>
 
@@ -189,8 +251,8 @@
                             </StackPanel>
                         </Border>
 
-                        <!-- Active Queue Cards -->
-                        <ItemsControl ItemsSource="{Binding DownloadQueue}">
+                        <!-- Waiting Queue Cards (excludes HeroJob to avoid duplicate card right below hero) -->
+                        <ItemsControl ItemsSource="{Binding QueuedWaitingJobs}">
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate>
                                     <Border Style="{StaticResource Card}" Margin="0,0,0,14">
@@ -396,7 +458,7 @@
 
                     <!-- ═══ RIGHT RAIL: PERFORMANCE, STORAGE FORECAST, LIMITS ═══ -->
                     <StackPanel Grid.Column="2">
-                        <!-- 1. Performance Card -->
+                        <!-- 1. Performance Card (compact graph, zero right-rail clipping) -->
                         <Border Style="{StaticResource Card}" Margin="0,0,0,14">
                             <StackPanel>
                                 <Grid Margin="0,0,0,8">
@@ -405,10 +467,23 @@
                                         <ColumnDefinition Width="Auto"/>
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Grid.Column="0" Text="{DynamicResource String_DlPerformanceTitle}" Style="{StaticResource H3}"/>
-                                    <TextBlock Grid.Column="1" Text="{Binding PeakSpeedSummary, StringFormat='Peak {0}'}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center"/>
+                                    <TextBlock Grid.Column="1" Text="{Binding PeakSpeedSummaryText}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center"/>
                                 </Grid>
-                                <TextBlock Text="{Binding LiveSpeedSummary}" FontSize="22" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" Margin="0,0,0,10"/>
-                                <controls:SteamDownloadGraphControl/>
+                                <Grid Margin="0,0,0,10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0">
+                                        <TextBlock Text="{DynamicResource String_GraphNetwork}" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource MutedTextBrush}"/>
+                                        <TextBlock Text="{Binding LiveSpeedSummary}" FontSize="18" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1">
+                                        <TextBlock Text="{DynamicResource String_GraphDiskUsage}" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource MutedTextBrush}"/>
+                                        <TextBlock Text="{Binding LiveDiskSpeedSummary}" FontSize="18" FontWeight="Bold" Foreground="{StaticResource SuccessBrush}" TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+                                </Grid>
+                                <controls:SteamDownloadGraphControl IsCompact="True"/>
                             </StackPanel>
                         </Border>
 

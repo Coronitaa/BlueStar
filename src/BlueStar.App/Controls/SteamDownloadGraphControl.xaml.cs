@@ -27,6 +27,19 @@ public partial class SteamDownloadGraphControl : UserControl
     private double _currentNetSpeed;
     private double _currentDiskSpeed;
 
+    public static readonly DependencyProperty IsCompactProperty =
+        DependencyProperty.Register(
+            nameof(IsCompact),
+            typeof(bool),
+            typeof(SteamDownloadGraphControl),
+            new PropertyMetadata(false));
+
+    public bool IsCompact
+    {
+        get => (bool)GetValue(IsCompactProperty);
+        set => SetValue(IsCompactProperty, value);
+    }
+
     public SteamDownloadGraphControl()
     {
         InitializeComponent();

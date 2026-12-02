@@ -25,6 +25,7 @@ public partial class DownloadsViewModel : ObservableObject, ISharedViewModel
 
     public DownloadQueueManager QueueManager => _queueManager;
     public ObservableCollection<DownloadJobItem> DownloadQueue => _queueManager.Queue;
+    public ObservableCollection<DownloadJobItem> QueuedWaitingJobs { get; } = [];
     public ObservableCollection<DownloadLogEntry> HistoryLog => _queueManager.HistoryLog;
 
     public Action<GameInstance>? OnOpenInstanceRequested { get; set; }
@@ -121,7 +122,48 @@ public partial class DownloadsViewModel : ObservableObject, ISharedViewModel
     private string _liveSpeedSummary = "0 MB/s";
 
     [ObservableProperty]
+    private string _liveDiskSpeedSummary = "0 MB/s";
+
+    [ObservableProperty]
     private string _peakSpeedSummary = "0 MB/s";
+
+    [ObservableProperty]
+    private double _downloadStagePercent;
+
+    [ObservableProperty]
+    private double _verifyStagePercent;
+
+    [ObservableProperty]
+    private double _installStagePercent;
+
+    [ObservableProperty]
+    private string _heroActiveStageSummary = string.Empty;
+
+    [ObservableProperty]
+    private string _heroDetailLine = string.Empty;
+
+    [ObservableProperty]
+    private string _queueCountBadgeText = string.Empty;
+
+    [ObservableProperty]
+    private string _peakSpeedSummaryText = string.Empty;
+
+    partial void OnHeroJobChanged(DownloadJobItem? oldValue, DownloadJobItem? newValue)
+    {
+        if (oldValue != null) oldValue.PropertyChanged -= OnHeroJobPropertyChanged;
+        if (newValue != null) newValue.PropertyChanged += OnHeroJobPropertyChanged;
+    }
+
+    private void OnHeroJobPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        var disp = App.Current?.Dispatcher;
+        if (disp != null && !disp.CheckAccess())
+        {
+            disp.BeginInvoke(new Action(RefreshLiveHeroMetrics));
+            return;
+        }
+        RefreshLiveHeroMetrics();
+    }
 
     private void RefreshAllOnUi()
     {
@@ -142,24 +184,70 @@ public partial class DownloadsViewModel : ObservableObject, ISharedViewModel
                   ?? DownloadQueue.FirstOrDefault(q => q.IsActive)
                   ?? DownloadQueue.FirstOrDefault(q => q.IsPaused);
 
+        // Keep waiting queue distinct from the Hero card so active download isn't duplicated right below.
+        var desiredWaiting = DownloadQueue.Where(q => !ReferenceEquals(q, HeroJob)).ToList();
+        if (QueuedWaitingJobs.Count != desiredWaiting.Count || !QueuedWaitingJobs.SequenceEqual(desiredWaiting))
+        {
+            QueuedWaitingJobs.Clear();
+            foreach (var item in desiredWaiting) QueuedWaitingJobs.Add(item);
+        }
+
+        QueueCountBadgeText = string.Format(
+            GetLoc("String_DlInQueueFormat", "{0} in queue"),
+            DownloadQueue.Count);
+
         var phase = HeroJob?.Phase ?? string.Empty;
+        double pct = Math.Clamp(HeroJob?.Percentage ?? 0, 0, 100);
         if (phase.Contains("Install", StringComparison.OrdinalIgnoreCase)
-            || phase.Contains("Extract", StringComparison.OrdinalIgnoreCase))
+            || phase.Contains("Extract", StringComparison.OrdinalIgnoreCase)
+            || phase.Contains("Completed", StringComparison.OrdinalIgnoreCase))
         {
             ActiveStageIndex = 2;
+            DownloadStagePercent = 100;
+            VerifyStagePercent = 100;
+            InstallStagePercent = pct;
+            HeroActiveStageSummary = string.Format(GetLoc("String_DlStageProgressFmt", "{0} {1:F0}%"), GetLoc("String_DlStageInstalling", "Installing"), InstallStagePercent);
         }
         else if (phase.Contains("Verif", StringComparison.OrdinalIgnoreCase)
                  || phase.Contains("Valid", StringComparison.OrdinalIgnoreCase))
         {
             ActiveStageIndex = 1;
+            DownloadStagePercent = 100;
+            VerifyStagePercent = pct;
+            InstallStagePercent = 0;
+            HeroActiveStageSummary = string.Format(GetLoc("String_DlStageProgressFmt", "{0} {1:F0}%"), GetLoc("String_DlStageVerifying", "Verifying"), VerifyStagePercent);
         }
         else
         {
             ActiveStageIndex = 0;
+            DownloadStagePercent = pct;
+            VerifyStagePercent = 0;
+            InstallStagePercent = 0;
+            HeroActiveStageSummary = HeroJob?.IsPaused == true
+                ? GetLoc("String_Paused", "Paused")
+                : string.Format(GetLoc("String_DlStageProgressFmt", "{0} {1:F0}%"), GetLoc("String_DlStageDownloading", "Downloading"), DownloadStagePercent);
+        }
+
+        if (HeroJob != null)
+        {
+            var parts = new System.Collections.Generic.List<string>();
+            if (HeroJob.TotalBytes > 0)
+                parts.Add($"{FormatBytes(HeroJob.DownloadedBytes)} / {FormatBytes(HeroJob.TotalBytes)}");
+            if (HeroJob.SpeedBytesPerSec > 0)
+                parts.Add(FormatSpeed(HeroJob.SpeedBytesPerSec));
+            if (HeroJob.IsDownloading && HeroJob.EstimatedTimeRemaining.HasValue)
+                parts.Add(HeroJob.FormattedEta);
+            HeroDetailLine = string.Join(" · ", parts);
+        }
+        else
+        {
+            HeroDetailLine = string.Empty;
         }
 
         LiveSpeedSummary = FormatSpeed(_queueManager.TotalDownloadSpeed);
+        LiveDiskSpeedSummary = FormatSpeed(_queueManager.TotalWriteSpeed);
         PeakSpeedSummary = FormatSpeed(_queueManager.PeakDownloadSpeed);
+        PeakSpeedSummaryText = string.Format(GetLoc("String_DlPeakFormat", "Peak {0}"), PeakSpeedSummary);
     }
 
     private void RefreshLimitsAndStorage()
@@ -226,11 +314,18 @@ public partial class DownloadsViewModel : ObservableObject, ISharedViewModel
             return;
         }
 
+        var localizedAction = (_powerService.ActiveAction ?? string.Empty).ToLowerInvariant() switch
+        {
+            "sleep" => GetLoc("String_PowerActionSleepShort", "Sleep"),
+            "shutdown" => GetLoc("String_PowerActionShutdownShort", "Shut down"),
+            _ => _powerService.ActiveAction
+        };
+
         IsPowerCountdownActive = _powerService.IsCountdownActive;
         AfterQueueCountdownText = _powerService.IsCountdownActive
             ? string.Format(
                 GetLoc("String_AfterQueueCountdownFormat", "Action '{0}' in {1}s..."),
-                _powerService.ActiveAction,
+                localizedAction,
                 _powerService.RemainingSeconds)
             : string.Empty;
     }

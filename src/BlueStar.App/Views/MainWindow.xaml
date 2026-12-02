@@ -40,9 +40,6 @@
                 <DataTrigger Binding="{Binding ShellLayout}" Value="modern">
                     <Setter Property="Width" Value="220"/>
                 </DataTrigger>
-                <DataTrigger Binding="{Binding ShellLayout}" Value="modern">
-                    <Setter Property="Width" Value="220"/>
-                </DataTrigger>
                 <DataTrigger Binding="{Binding ShellLayout}" Value="top">
                     <Setter Property="Grid.Row" Value="0"/>
                     <Setter Property="Grid.ColumnSpan" Value="5"/>
@@ -133,9 +130,6 @@
                 </DataTrigger>
                 <DataTrigger Binding="{Binding ShellLayout}" Value="wide">
                     <Setter Property="Width" Value="200"/>
-                </DataTrigger>
-                <DataTrigger Binding="{Binding ShellLayout}" Value="modern">
-                    <Setter Property="Width" Value="220"/>
                 </DataTrigger>
                 <DataTrigger Binding="{Binding ShellLayout}" Value="modern">
                     <Setter Property="Width" Value="220"/>
