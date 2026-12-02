@@ -1732,6 +1732,9 @@ public sealed class DepotBoxApiClient : IDepotBoxApiClient
         return response;
     }
 
+    private static readonly object _authWarnLock = new();
+    private static string? _lastAuthWarnSignature;
+
     private async Task EnsureSuccessAsync(HttpResponseMessage response, CancellationToken ct)
     {
         if (response.IsSuccessStatusCode) return;
@@ -1745,7 +1748,19 @@ public sealed class DepotBoxApiClient : IDepotBoxApiClient
         }
         else if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
         {
-            _logger.LogWarning("DepotBox API authentication failed: {StatusCode} {Body}", statusCode, body);
+            var effectiveKey = await _authService.GetEffectiveApiKeyAsync(ct).ConfigureAwait(false) ?? string.Empty;
+            var keyTag = effectiveKey.Length >= 4 ? effectiveKey[..4] : "none";
+            var warnSig = $"{statusCode}:{keyTag}";
+            bool shouldWarn;
+            lock (_authWarnLock)
+            {
+                shouldWarn = !string.Equals(_lastAuthWarnSignature, warnSig, StringComparison.Ordinal);
+                if (shouldWarn) _lastAuthWarnSignature = warnSig;
+            }
+            if (shouldWarn)
+                _logger.LogWarning("DepotBox API authentication failed: {StatusCode} {Body}", statusCode, body);
+            else
+                _logger.LogDebug("DepotBox API authentication failed (suppressed duplicate): {StatusCode}", statusCode);
         }
         else if (response.StatusCode == (System.Net.HttpStatusCode)429)
         {

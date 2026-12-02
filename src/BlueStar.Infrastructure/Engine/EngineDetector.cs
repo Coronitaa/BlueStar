@@ -603,14 +603,11 @@ public sealed class EngineDetector : IEngineDetector
     {
         try
         {
-            var hasTier0 = Directory.GetFiles(path, "tier0.dll", SafeEnumOptions).Length > 0 ||
-                           Directory.GetFiles(path, "tier0_s.dll", SafeEnumOptions).Length > 0;
+            var hasTier0 = Directory.GetFiles(path, "tier0.dll", SafeEnumOptions).Length > 0;
             var hasGameInfoTxt = Directory.GetFiles(path, "gameinfo.txt", SafeEnumOptions).Length > 0;
             var hasGameInfoGi = Directory.GetFiles(path, "gameinfo.gi", SafeEnumOptions).Length > 0;
-            var hasEngine2Dll = Directory.GetFiles(path, "engine2.dll", SafeEnumOptions).Length > 0 ||
-                                Directory.GetFiles(path, "tier0_s64.dll", SafeEnumOptions).Length > 0;
+            var hasEngine2Dll = Directory.GetFiles(path, "engine2.dll", SafeEnumOptions).Length > 0;
             var hasEngineDll = Directory.GetFiles(path, "engine.dll", SafeEnumOptions).Length > 0;
-            var hasVstdlib = Directory.GetFiles(path, "vstdlib*.dll", SafeEnumOptions).Length > 0;
             var hasVpk = Directory.GetFiles(path, "*.vpk", SafeEnumOptions).Length > 0;
             var hasMaterials = Directory.Exists(Path.Combine(path, "materials")) ||
                                Directory.GetDirectories(path, "materials", SafeEnumOptions).Length > 0;
@@ -647,7 +644,8 @@ public sealed class EngineDetector : IEngineDetector
                 };
             }
 
-            if (hasTier0 || hasGameInfoTxt || hasEngineDll || hasVstdlib || (hasVpk && (hasMaterials || hasSourceSubdir)))
+            // Steamworks SDK redists ship tier0_s/vstdlib_s in non-Source games (e.g. Unity); require true Source engine markers.
+            if (hasGameInfoTxt || hasEngineDll || (hasTier0 && (hasMaterials || hasSourceSubdir)) || (hasVpk && (hasMaterials || hasSourceSubdir)))
             {
                 return new EngineInfo
                 {

@@ -81,6 +81,11 @@ public sealed class DepotBoxManifestProvider : IManifestProvider
 
             return results.AsReadOnly();
         }
+        catch (UnauthorizedAccessException ex)
+        {
+            _logger.LogDebug(ex, "DepotBox manifest discovery skipped for AppId {AppId} (missing/invalid API key)", appId);
+            return [];
+        }
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to discover manifests from DepotBox for AppId {AppId}", appId);

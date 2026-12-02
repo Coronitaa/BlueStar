@@ -393,6 +393,18 @@ public partial class HomeView : UserControl
 
     private void OnRecentInstancesLostMouseCapture(object sender, MouseEventArgs e) => ResetRecentDrag();
 
+    private void OnRecentCardKeyDown(object sender, KeyEventArgs e)
+    {
+        if (!ReferenceEquals(e.OriginalSource, sender)) return;
+        if (e.Key is not (Key.Enter or Key.Space)) return;
+
+        if (sender is FrameworkElement { DataContext: GameInstance instance })
+        {
+            _viewModel?.ManageInstanceCommand.Execute(instance);
+            e.Handled = true;
+        }
+    }
+
     private void ResetRecentDrag()
     {
         _isDraggingRecentPressed = false;

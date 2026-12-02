@@ -3592,9 +3592,9 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
             if (_isDisposed || token.IsCancellationRequested || Instance?.Id != targetId) return;
 
-            // Engine detection if missing, generic, or previously misdetected (e.g. legacy Unreal false-positives on Source/Unity games)
+            // Engine detection if missing, generic, or previously misdetected (e.g. legacy Unreal or tier0_s64 Source2 false-positives)
             var engine = instance.Engine;
-            if ((engine == null || engine.Type == EngineType.Generic || engine.Type == EngineType.UnrealEngine) &&
+            if ((engine == null || engine.Type == EngineType.Generic || engine.Type == EngineType.UnrealEngine || engine.Type == EngineType.Source2) &&
                 !string.IsNullOrWhiteSpace(installPath) &&
                 await Task.Run(() => Directory.Exists(installPath) && Directory.EnumerateFileSystemEntries(installPath).Any(), token).ConfigureAwait(true))
             {
@@ -3933,6 +3933,10 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                     catch { }
                 }, null);
             }
+        }
+        catch (OperationCanceledException)
+        {
+            // Instance switched or disposed before DLC metadata completed
         }
         catch (Exception ex)
         {
@@ -6407,7 +6411,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     {
         if (Instance == null || !CanLaunchAdditionalInstance) return;
 
-        StatusMessage = "🚀 Launching additional instance...";
+        StatusMessage = "Launching additional instance...";
         ConsoleLogs.Add($"[{DateTime.Now:HH:mm:ss}] Launching additional instance of {Instance.Name}...");
 
         var result = await _gameLauncher.LaunchAsync(Instance, allowMultipleInstances: true, log =>
@@ -6417,12 +6421,12 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
         if (!result.Success)
         {
-            StatusMessage = $"❌ {result.Message}";
+            StatusMessage = result.Message;
             ConsoleLogs.Add($"[{DateTime.Now:HH:mm:ss}] Additional launch error: {result.Message}");
         }
         else
         {
-            StatusMessage = "🎮 Additional instance launched.";
+            StatusMessage = "Additional instance launched.";
         }
     }
 
@@ -8250,7 +8254,15 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             else depotsMissingManifest.Add(d.DepotId);
         }
 
-        if (usableDepots == 0)
+        var hasActiveSteamUser = false;
+        if (_steamStatusService != null)
+        {
+            _steamStatusService.CheckStatusNow();
+            var st = _steamStatusService.CurrentStatus;
+            hasActiveSteamUser = st.IsRunning && !string.IsNullOrWhiteSpace(st.AccountName);
+        }
+
+        if (usableDepots == 0 && !hasActiveSteamUser)
         {
             var depotList = string.Join(", ", depotsMissingManifest.Take(6));
             var detail =
@@ -8268,7 +8280,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             return;
         }
 
-        if (depotsMissingManifest.Count > 0)
+        if (depotsMissingManifest.Count > 0 && usableDepots > 0)
         {
             _logger.LogWarning("{Count} depot(s) of {Game} have neither a manifest nor a key and will be skipped: {Depots}",
                 depotsMissingManifest.Count, Instance.Name, string.Join(", ", depotsMissingManifest));
@@ -10646,7 +10658,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                 IconArtwork?.LoadFromFile(iconPath);
                 InstanceBannerArtwork?.LoadFromFile(instanceBannerPath);
                 InstanceLogoArtwork?.LoadFromFile(instanceLogoPath);
-                if (hasAny || Instance.AppId == 0)
+                if (hasAny || Instance.AppId == 0 || IsDownloadingArtworks)
                 {
                     IsLoadingCover = false;
                 }

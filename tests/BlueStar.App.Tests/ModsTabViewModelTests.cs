@@ -2166,7 +2166,7 @@ public sealed class ModsTabViewModelTests : IDisposable
         tab.BepInExDirectoryPath = null;
 
         tab.IsWorkshopCardVisible.Should().BeTrue();
-        tab.WorkshopCardTitle.Should().Be("Mods Nativos");
+        tab.WorkshopCardTitle.Should().Be("Native Mods");
         tab.IsBepInExCardVisible.Should().BeFalse();
         tab.HasAnyModLoaderCard.Should().BeTrue();
         tab.HasBothModLoaderCards.Should().BeFalse();

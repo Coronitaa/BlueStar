@@ -40,7 +40,7 @@ public static class GameInstallAccess
     public static bool IsXboxGamesPath(string path) => ContainsSegment(path, "XboxGames");
 
     private static bool ContainsSegment(string path, string segment) =>
-        path.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.RemoveEmptyEntries)
+        path.Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries)
             .Any(s => s.Equals(segment, StringComparison.OrdinalIgnoreCase));
 
     /// <summary>The path itself or its closest existing parent folder.</summary>

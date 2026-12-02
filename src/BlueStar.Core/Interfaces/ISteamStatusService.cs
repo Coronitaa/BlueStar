@@ -1,4 +1,6 @@
 using System;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace BlueStar.Core.Interfaces;
 
@@ -25,6 +27,20 @@ public record SteamStatus(
     public string StatusText => IsRunning
         ? $"Steam: {DisplayName}"
         : "Steam: Not Running";
+}
+
+/// <summary>
+/// Ephemeral refresh token credentials resolved from an actively running local Steam client session.
+/// Never persisted or logged.
+/// </summary>
+public sealed record SteamActiveUserToken(string AccountName, string AccessToken);
+
+/// <summary>
+/// Resolves credentials for the currently active logged-in desktop Steam client as a last-resort download fallback.
+/// </summary>
+public interface ISteamActiveUserTokenProvider
+{
+    Task<SteamActiveUserToken?> TryGetActiveUserTokenAsync(CancellationToken ct = default);
 }
 
 /// <summary>

@@ -221,6 +221,11 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     private readonly ISteamTagCatalogService? _tagCatalog;
     private readonly ICacheService? _cache;
     private readonly Dictionary<string, int> _facetUsage = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _cachedTagCounts = new(StringComparer.Ordinal);
+    private readonly object _tagCountsLock = new();
+    private bool _tagCountsDirty;
+    private const string TagCountsCacheKey = "explore_tag_counts_v1";
+    private static readonly TimeSpan TagCountsCacheTtl = TimeSpan.FromDays(30);
 
     private CancellationTokenSource? _searchDebounce;
     private bool _suppressSearch;
@@ -513,6 +518,8 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         }
 
         // The tag groups come from the live catalog, so they are built before being placed.
+        await LoadCachedTagCountsAsync(_cts.Token).ConfigureAwait(true);
+
         var tagGroups = new List<FilterGroupViewModel>();
         var isSpanish = System.Globalization.CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "es";
 
@@ -533,7 +540,22 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                         definition.OpenByDefault,
                         _facetUsage, OnFilterChanged, RequestCountsFor);
 
-                    vm.SetOptions(tags.Select(t => new FilterOptionItem(t.ToFacet(), SteamTagTranslations.Translate(t.Name, isSpanish), t.ProductCount)));
+                    vm.SetOptions(tags.Select(t =>
+                    {
+                        var facet = t.ToFacet();
+                        int? initial = t.ProductCount;
+                        if (!initial.HasValue)
+                        {
+                            lock (_tagCountsLock)
+                            {
+                                if (_cachedTagCounts.TryGetValue(facet.Value, out var cachedCount))
+                                {
+                                    initial = cachedCount;
+                                }
+                            }
+                        }
+                        return new FilterOptionItem(facet, SteamTagTranslations.Translate(t.Name, isSpanish), initial);
+                    }));
                     if (_categoryUsage.Counters.TryGetValue(definition.Key, out var count))
                     {
                         _categoryUsage.LastSelected.TryGetValue(definition.Key, out var lastMap);
@@ -695,6 +717,11 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                                 var counts = await _localRepo.GetTagCountsAsync(tagMap.Keys, _cts.Token).ConfigureAwait(false);
                                 if (counts.Count > 0)
                                 {
+                                    foreach (var (tagId, count) in counts)
+                                    {
+                                        RecordCachedTagCount(tagId.ToString(System.Globalization.CultureInfo.InvariantCulture), count);
+                                    }
+                                    _ = PersistTagCountsAsync();
                                     App.Current?.Dispatcher?.Invoke(() =>
                                     {
                                         foreach (var (tagId, count) in counts)
@@ -757,7 +784,12 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         {
             if (!_countQueue.TryDequeue(out var item))
             {
-                // Nothing to do for a while: stand down and let the next Refresh restart us.
+                // Persist resolved tag counts once the queue settles, then stand down after idle rounds.
+                if (_tagCountsDirty)
+                {
+                    await PersistTagCountsAsync().ConfigureAwait(false);
+                }
+
                 if (++idleRounds > 20) break;
 
                 try
@@ -803,6 +835,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
 
                 if (count.HasValue)
                 {
+                    RecordCachedTagCount(item.Option.Value, count.Value);
                     App.Current?.Dispatcher?.Invoke(() => item.ProductCount = count.Value);
                 }
                 else
@@ -839,6 +872,63 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             }
 
             _countWorker = null;
+        }
+    }
+
+    private async Task LoadCachedTagCountsAsync(CancellationToken ct)
+    {
+        if (_cache is null) return;
+        try
+        {
+            var cached = await _cache.GetAsync<Dictionary<string, int>>(TagCountsCacheKey, ct).ConfigureAwait(false);
+            if (cached is { Count: > 0 })
+            {
+                lock (_tagCountsLock)
+                {
+                    foreach (var (k, v) in cached)
+                    {
+                        _cachedTagCounts[k] = v;
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not load cached Explore tag counts");
+        }
+    }
+
+    private void RecordCachedTagCount(string tagValue, int count)
+    {
+        if (string.IsNullOrWhiteSpace(tagValue)) return;
+        lock (_tagCountsLock)
+        {
+            if (_cachedTagCounts.TryGetValue(tagValue, out var existing) && existing == count)
+                return;
+            _cachedTagCounts[tagValue] = count;
+            _tagCountsDirty = true;
+        }
+    }
+
+    private async Task PersistTagCountsAsync()
+    {
+        if (_cache is null) return;
+        Dictionary<string, int>? snapshot = null;
+        lock (_tagCountsLock)
+        {
+            if (!_tagCountsDirty || _cachedTagCounts.Count == 0) return;
+            snapshot = new Dictionary<string, int>(_cachedTagCounts, StringComparer.Ordinal);
+            _tagCountsDirty = false;
+        }
+
+        try
+        {
+            await _cache.SetAsync(TagCountsCacheKey, snapshot, TagCountsCacheTtl, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not persist Explore tag counts cache");
         }
     }
 
@@ -3314,6 +3404,11 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         if (_isDisposed) return;
         _isDisposed = true;
         PageLayoutState.Current.PropertyChanged -= OnExploreVariantChanged;
+
+        if (_tagCountsDirty)
+        {
+            _ = PersistTagCountsAsync();
+        }
 
         try
         {

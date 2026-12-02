@@ -91,6 +91,8 @@ internal sealed class ModFileTransaction : IDisposable
         var backup = BackupPath(relativePath);
         if (restoreBackup && File.Exists(backup))
         {
+            if (Path.GetDirectoryName(destination) is { } parent)
+                Directory.CreateDirectory(parent);
             File.Copy(backup, destination);
         }
     }
@@ -112,7 +114,12 @@ internal sealed class ModFileTransaction : IDisposable
         {
             var destination = FullPath(relativePath);
             if (File.Exists(destination)) File.Delete(destination);
-            if (preImage != null) File.Copy(preImage, destination);
+            if (preImage != null && File.Exists(preImage))
+            {
+                if (Path.GetDirectoryName(destination) is { } parent)
+                    Directory.CreateDirectory(parent);
+                File.Copy(preImage, destination);
+            }
         }
 
         foreach (var backup in _newBackups.Where(File.Exists))

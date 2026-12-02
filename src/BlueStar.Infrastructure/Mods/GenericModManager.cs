@@ -102,270 +102,9 @@ public sealed class GenericModManager : IModManager
 
 
         var result = new List<ModItem>();
-        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
         try
         {
-            // If Tabletop Simulator, perform automatic cleanup of broken metadata files
-            if (resolution.GameCategory == "TabletopSimulator")
-            {
-                foreach (var dir in candidateDirs)
-                {
-                    if (Directory.Exists(dir))
-                    {
-                        GameModPathResolver.CleanUpBrokenTabletopSimulatorFiles(dir);
-                    }
-                }
-            }
-
-            foreach (var modsDir in candidateDirs)
-            {
-                if (!Directory.Exists(modsDir)) continue;
-
-                // 1. Files
-                var allFilesInDir = Directory.GetFiles(modsDir, "*.*", SearchOption.TopDirectoryOnly);
-
-                // Pre-scan: collect base names of non-image files in this directory.
-                // If a .png or .jpg has the same base name as a non-image mod (e.g. 2705675320.png alongside 2705675320.json),
-                // the image is considered a companion preview/thumbnail and NOT a standalone mod.
-                var nonImageBaseNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                foreach (var f in allFilesInDir)
-                {
-                    var fn = Path.GetFileName(f);
-                    if (GameModPathResolver.IsExcludedSystemOrMetadataFile(fn)) continue;
-                    var ext = Path.GetExtension(f).ToLowerInvariant();
-                    if (ext is not (".png" or ".jpg" or ".jpeg" or ".webp" or ".bmp"))
-                    {
-                        var bn = ext.Equals(".disabled", StringComparison.OrdinalIgnoreCase)
-                            ? Path.GetFileNameWithoutExtension(fn[..^9])
-                            : Path.GetFileNameWithoutExtension(f);
-                        if (!string.IsNullOrWhiteSpace(bn))
-                            nonImageBaseNames.Add(bn);
-                    }
-                }
-
-                // Load Tabletop Simulator WorkshopFileInfos.json index map if present
-                var ttsIndexMap = GameModPathResolver.LoadTabletopSimulatorIndexMap(modsDir);
-
-                foreach (var file in allFilesInDir)
-                {
-                    var fileName = Path.GetFileName(file);
-                    if (GameModPathResolver.IsExcludedSystemOrMetadataFile(fileName)) continue;
-
-                    var ext = Path.GetExtension(file).ToLowerInvariant();
-                    bool isEnabled = !ext.Equals(".disabled", StringComparison.OrdinalIgnoreCase);
-                    string baseName = isEnabled
-                        ? Path.GetFileNameWithoutExtension(file)
-                        : Path.GetFileNameWithoutExtension(fileName.Substring(0, fileName.Length - 9));
-
-                    // If it is an image and there is another mod file with the same base name,
-                    // skip this image because it serves as the preview thumbnail of that mod.
-                    bool isImageExt = ext is ".png" or ".jpg" or ".jpeg" or ".webp" or ".bmp" ||
-                                      (ext == ".disabled" && (fileName.Contains(".png") || fileName.Contains(".jpg") || fileName.Contains(".jpeg")));
-                    if (isImageExt && nonImageBaseNames.Contains(baseName))
-                    {
-                        continue;
-                    }
-
-                    var fi = new FileInfo(file);
-                    var modId = fileName;
-                    string displayName = baseName;
-                    string? author = null;
-                    string? description = null;
-                    string? iconPath = null;
-
-                    bool isInsideBepInEx = modsDir.IndexOf(Path.Combine("BepInEx", "plugins"), StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                           modsDir.IndexOf("BepInEx", StringComparison.OrdinalIgnoreCase) >= 0;
-                    bool isInsideWorkshop = !isInsideBepInEx && (
-                        modsDir.IndexOf("Workshop", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                        (!string.IsNullOrWhiteSpace(resolution.WorkshopDirectory) && modsDir.StartsWith(resolution.WorkshopDirectory, StringComparison.OrdinalIgnoreCase)) ||
-                        resolution.GameCategory == "TabletopSimulator");
-
-                    string category = isInsideBepInEx
-                        ? "BepInEx Plugin"
-                        : (isInsideWorkshop ? "Steam Workshop" : (ext.Contains("dll", StringComparison.OrdinalIgnoreCase) ? "Plugin (.dll)" : "Mod Nativo"));
-
-                    // Determine icon path
-                    if (isImageExt)
-                    {
-                        iconPath = file;
-                    }
-                    else
-                    {
-                        var siblingPng = Path.ChangeExtension(file, ".png");
-                        if (File.Exists(siblingPng)) iconPath = siblingPng;
-                        else
-                        {
-                            var siblingJpg = Path.ChangeExtension(file, ".jpg");
-                            if (File.Exists(siblingJpg)) iconPath = siblingJpg;
-                        }
-                    }
-
-                    // A. Tabletop Simulator .json Save Game metadata
-                    if (ext == ".json" || (ext == ".disabled" && fileName.Contains(".json")))
-                    {
-                        var saveInfo = GameModPathResolver.ParseTabletopSimulatorSave(file);
-                        if (saveInfo.IsValidSave)
-                        {
-                            category = "Tabletop Simulator Mod";
-                            if (!string.IsNullOrWhiteSpace(saveInfo.SaveName))
-                                displayName = saveInfo.SaveName;
-                            if (!string.IsNullOrWhiteSpace(saveInfo.GameMode))
-                                description = saveInfo.GameMode;
-                            if (!string.IsNullOrWhiteSpace(saveInfo.Date) && string.IsNullOrEmpty(description))
-                                description = $"Created: {saveInfo.Date}";
-                        }
-                    }
-
-                    // B. Query Tabletop Simulator WorkshopFileInfos.json index
-                    if (ttsIndexMap.Count > 0 && (displayName == baseName || string.IsNullOrWhiteSpace(displayName)))
-                    {
-                        if (ttsIndexMap.TryGetValue(baseName, out var idxName) ||
-                            ttsIndexMap.TryGetValue(fileName, out idxName))
-                        {
-                            displayName = idxName;
-                            category = "Tabletop Simulator Mod";
-                        }
-                    }
-
-                    // C. Check companion _info.json
-                    var companionJson = Path.Combine(modsDir, $"{baseName}_info.json");
-                    if (File.Exists(companionJson))
-                    {
-                        try
-                        {
-                            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(companionJson));
-                            if (doc.RootElement.TryGetProperty("Title", out var t) && !string.IsNullOrWhiteSpace(t.GetString()))
-                                displayName = t.GetString()!;
-                            if (doc.RootElement.TryGetProperty("Author", out var a) && !string.IsNullOrWhiteSpace(a.GetString()))
-                                author = a.GetString();
-                            if (doc.RootElement.TryGetProperty("Description", out var d) && !string.IsNullOrWhiteSpace(d.GetString()))
-                                description = d.GetString();
-
-                            category = "Steam Workshop";
-                        }
-                        catch { }
-                    }
-
-                    // D. Fallback for Workshop files where baseName is a Workshop published file ID
-                    var normalizedFileKey = baseName.StartsWith("workshop-", StringComparison.OrdinalIgnoreCase)
-                        ? baseName.Substring(9)
-                        : baseName;
-
-                    if (ulong.TryParse(normalizedFileKey, out var wsId) && wsId > 1000)
-                    {
-                        category = "Steam Workshop";
-                        author ??= $"Steam Workshop #{wsId}";
-                        if (displayName == baseName)
-                        {
-                            displayName = $"Workshop Item #{wsId}";
-                        }
-                    }
-
-                    bool isFileDuplicate = !seenIds.Add(normalizedFileKey) ||
-                                           (!string.IsNullOrWhiteSpace(displayName) && !seenNames.Add(displayName.Trim()));
-
-                    if (!isFileDuplicate)
-                    {
-                        result.Add(new ModItem
-                        {
-                            Id = modId,
-                            Name = displayName,
-                            Author = author,
-                            Description = description,
-                            FilePath = file,
-                            IsEnabled = isEnabled,
-                            SizeBytes = fi.Length,
-                            Category = category,
-                            IconPath = iconPath
-                        });
-                    }
-                }
-
-                // 2. Directories
-                var dirs = Directory.GetDirectories(modsDir, "*", SearchOption.TopDirectoryOnly);
-                foreach (var dir in dirs)
-                {
-                    var dirName = Path.GetFileName(dir);
-                    if (dirName.Equals(".DepotDownloader", StringComparison.OrdinalIgnoreCase) || dirName.Equals("Workshop", StringComparison.OrdinalIgnoreCase) || dirName.Equals("plugins", StringComparison.OrdinalIgnoreCase)) continue;
-
-                    bool isEnabled = !dirName.EndsWith(".disabled", StringComparison.OrdinalIgnoreCase);
-                    string cleanDirName = isEnabled ? dirName : dirName.Substring(0, dirName.Length - 9);
-
-                    string displayName = cleanDirName;
-                    string? author = null;
-                    string? description = null;
-                    string category = "Mod Package";
-                    long sizeBytes = CalculateDirectorySize(dir);
-
-                    // A. Check for workshop_info.json metadata
-                    var workshopJsonPath = Path.Combine(dir, "workshop_info.json");
-                    if (File.Exists(workshopJsonPath))
-                    {
-                        try
-                        {
-                            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(workshopJsonPath));
-                            if (doc.RootElement.TryGetProperty("Title", out var t) && !string.IsNullOrWhiteSpace(t.GetString()))
-                                displayName = t.GetString()!;
-                            if (doc.RootElement.TryGetProperty("Author", out var a) && !string.IsNullOrWhiteSpace(a.GetString()))
-                                author = a.GetString();
-                            if (doc.RootElement.TryGetProperty("Description", out var d) && !string.IsNullOrWhiteSpace(d.GetString()))
-                                description = d.GetString();
-
-                            category = "Steam Workshop";
-                        }
-                        catch { }
-                    }
-
-                    // B. Check for Klei modinfo.lua metadata
-                    var modInfoLua = Path.Combine(dir, "modinfo.lua");
-                    if (File.Exists(modInfoLua))
-                    {
-                        try
-                        {
-                            var luaText = File.ReadAllText(modInfoLua);
-                            var nameMatch = System.Text.RegularExpressions.Regex.Match(luaText, @"name\s*=\s*[""']([^""']+)[""']");
-                            if (nameMatch.Success && !string.IsNullOrWhiteSpace(nameMatch.Groups[1].Value))
-                                displayName = nameMatch.Groups[1].Value;
-
-                            var authorMatch = System.Text.RegularExpressions.Regex.Match(luaText, @"author\s*=\s*[""']([^""']+)[""']");
-                            if (authorMatch.Success && !string.IsNullOrWhiteSpace(authorMatch.Groups[1].Value))
-                                author = authorMatch.Groups[1].Value;
-
-                            var descMatch = System.Text.RegularExpressions.Regex.Match(luaText, @"description\s*=\s*[""']([^""']+)[""']");
-                            if (descMatch.Success && !string.IsNullOrWhiteSpace(descMatch.Groups[1].Value))
-                                description = descMatch.Groups[1].Value;
-
-                            category = "Klei Workshop Mod";
-                        }
-                        catch { }
-                    }
-
-                    var modId = dirName;
-                    var normalizedKey = cleanDirName.StartsWith("workshop-", StringComparison.OrdinalIgnoreCase)
-                        ? cleanDirName.Substring(9)
-                        : cleanDirName;
-
-                    bool isDirDuplicate = !seenIds.Add(normalizedKey) ||
-                                          (!string.IsNullOrWhiteSpace(displayName) && !seenNames.Add(displayName.Trim()));
-
-                    if (!isDirDuplicate)
-                    {
-                        result.Add(new ModItem
-                        {
-                            Id = modId,
-                            Name = displayName,
-                            Author = author,
-                            Description = description,
-                            FilePath = dir,
-                            IsEnabled = isEnabled,
-                            SizeBytes = sizeBytes,
-                            Category = category
-                        });
-                    }
-                }
-            }
+            result = ScanCandidateDirectories(candidateDirs, resolution);
         }
         catch (Exception ex)
         {
@@ -373,6 +112,268 @@ public sealed class GenericModManager : IModManager
         }
 
         return Task.FromResult<IReadOnlyList<ModItem>>(result.AsReadOnly());
+    }
+
+    internal static List<ModItem> ScanCandidateDirectories(HashSet<string> candidateDirs, ModPathResolution resolution)
+    {
+        var result = new List<ModItem>();
+        var seenIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (resolution.GameCategory == "TabletopSimulator")
+        {
+            foreach (var dir in candidateDirs)
+            {
+                if (Directory.Exists(dir))
+                {
+                    GameModPathResolver.CleanUpBrokenTabletopSimulatorFiles(dir);
+                }
+            }
+        }
+
+        foreach (var modsDir in candidateDirs)
+        {
+            if (!Directory.Exists(modsDir)) continue;
+
+            // 1. Files
+            var allFilesInDir = Directory.GetFiles(modsDir, "*.*", SearchOption.TopDirectoryOnly);
+
+            var nonImageBaseNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var f in allFilesInDir)
+            {
+                var fn = Path.GetFileName(f);
+                if (GameModPathResolver.IsExcludedSystemOrMetadataFile(fn)) continue;
+                var ext = Path.GetExtension(f).ToLowerInvariant();
+                if (ext is not (".png" or ".jpg" or ".jpeg" or ".webp" or ".bmp"))
+                {
+                    var bn = ext.Equals(".disabled", StringComparison.OrdinalIgnoreCase)
+                        ? Path.GetFileNameWithoutExtension(fn[..^9])
+                        : Path.GetFileNameWithoutExtension(f);
+                    if (!string.IsNullOrWhiteSpace(bn))
+                        nonImageBaseNames.Add(bn);
+                }
+            }
+
+            var ttsIndexMap = GameModPathResolver.LoadTabletopSimulatorIndexMap(modsDir);
+
+            foreach (var file in allFilesInDir)
+            {
+                var fileName = Path.GetFileName(file);
+                if (GameModPathResolver.IsExcludedSystemOrMetadataFile(fileName)) continue;
+
+                var ext = Path.GetExtension(file).ToLowerInvariant();
+                bool isEnabled = !ext.Equals(".disabled", StringComparison.OrdinalIgnoreCase);
+                string baseName = isEnabled
+                    ? Path.GetFileNameWithoutExtension(file)
+                    : Path.GetFileNameWithoutExtension(fileName.Substring(0, fileName.Length - 9));
+
+                bool isImageExt = ext is ".png" or ".jpg" or ".jpeg" or ".webp" or ".bmp" ||
+                                  (ext == ".disabled" && (fileName.Contains(".png") || fileName.Contains(".jpg") || fileName.Contains(".jpeg")));
+                if (isImageExt && nonImageBaseNames.Contains(baseName))
+                {
+                    continue;
+                }
+
+                var fi = new FileInfo(file);
+                var modId = fileName;
+                string displayName = baseName;
+                string? author = null;
+                string? description = null;
+                string? iconPath = null;
+
+                bool isInsideBepInEx = modsDir.IndexOf(Path.Combine("BepInEx", "plugins"), StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                       modsDir.IndexOf("BepInEx", StringComparison.OrdinalIgnoreCase) >= 0;
+                bool isInsideWorkshop = !isInsideBepInEx && (
+                    modsDir.IndexOf("Workshop", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    (!string.IsNullOrWhiteSpace(resolution.WorkshopDirectory) && modsDir.StartsWith(resolution.WorkshopDirectory, StringComparison.OrdinalIgnoreCase)) ||
+                    resolution.GameCategory == "TabletopSimulator");
+
+                string category = isInsideBepInEx
+                    ? "BepInEx Plugin"
+                    : (isInsideWorkshop ? "Steam Workshop" : (ext.Contains("dll", StringComparison.OrdinalIgnoreCase) ? "Plugin (.dll)" : "Native Mod"));
+
+                if (isImageExt)
+                {
+                    iconPath = file;
+                }
+                else
+                {
+                    var siblingPng = Path.ChangeExtension(file, ".png");
+                    if (File.Exists(siblingPng)) iconPath = siblingPng;
+                    else
+                    {
+                        var siblingJpg = Path.ChangeExtension(file, ".jpg");
+                        if (File.Exists(siblingJpg)) iconPath = siblingJpg;
+                    }
+                }
+
+                if (ext == ".json" || (ext == ".disabled" && fileName.Contains(".json")))
+                {
+                    var saveInfo = GameModPathResolver.ParseTabletopSimulatorSave(file);
+                    if (saveInfo.IsValidSave)
+                    {
+                        category = "Tabletop Simulator Mod";
+                        if (!string.IsNullOrWhiteSpace(saveInfo.SaveName))
+                            displayName = saveInfo.SaveName;
+                        if (!string.IsNullOrWhiteSpace(saveInfo.GameMode))
+                            description = saveInfo.GameMode;
+                        if (!string.IsNullOrWhiteSpace(saveInfo.Date) && string.IsNullOrEmpty(description))
+                            description = $"Created: {saveInfo.Date}";
+                    }
+                }
+
+                if (ttsIndexMap.Count > 0 && (displayName == baseName || string.IsNullOrWhiteSpace(displayName)))
+                {
+                    if (ttsIndexMap.TryGetValue(baseName, out var idxName) ||
+                        ttsIndexMap.TryGetValue(fileName, out idxName))
+                    {
+                        displayName = idxName;
+                        category = "Tabletop Simulator Mod";
+                    }
+                }
+
+                var companionJson = Path.Combine(modsDir, $"{baseName}_info.json");
+                if (File.Exists(companionJson))
+                {
+                    try
+                    {
+                        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(companionJson));
+                        if (doc.RootElement.TryGetProperty("Title", out var t) && !string.IsNullOrWhiteSpace(t.GetString()))
+                            displayName = t.GetString()!;
+                        if (doc.RootElement.TryGetProperty("Author", out var a) && !string.IsNullOrWhiteSpace(a.GetString()))
+                            author = a.GetString();
+                        if (doc.RootElement.TryGetProperty("Description", out var d) && !string.IsNullOrWhiteSpace(d.GetString()))
+                            description = d.GetString();
+
+                        category = "Steam Workshop";
+                    }
+                    catch { }
+                }
+
+                var normalizedFileKey = baseName.StartsWith("workshop-", StringComparison.OrdinalIgnoreCase)
+                    ? baseName.Substring(9)
+                    : baseName;
+
+                if (ulong.TryParse(normalizedFileKey, out var wsId) && wsId > 1000)
+                {
+                    category = "Steam Workshop";
+                    author ??= $"Steam Workshop #{wsId}";
+                    if (displayName == baseName)
+                    {
+                        displayName = $"Workshop Item #{wsId}";
+                    }
+                }
+
+                bool isFileDuplicate = !seenIds.Add(normalizedFileKey) ||
+                                       (!string.IsNullOrWhiteSpace(displayName) && !seenNames.Add(displayName.Trim()));
+
+                if (!isFileDuplicate)
+                {
+                    result.Add(new ModItem
+                    {
+                        Id = modId,
+                        Name = displayName,
+                        Author = author,
+                        Description = description,
+                        FilePath = file,
+                        IsEnabled = isEnabled,
+                        SizeBytes = fi.Length,
+                        Category = category,
+                        IconPath = iconPath
+                    });
+                }
+            }
+
+            // 2. Directories
+            var dirs = Directory.GetDirectories(modsDir, "*", SearchOption.TopDirectoryOnly);
+            foreach (var dir in dirs)
+            {
+                var dirName = Path.GetFileName(dir);
+                if (dirName.Equals(".DepotDownloader", StringComparison.OrdinalIgnoreCase) ||
+                    dirName.Equals("Workshop", StringComparison.OrdinalIgnoreCase) ||
+                    dirName.Equals("plugins", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                bool isEnabled = !dirName.EndsWith(".disabled", StringComparison.OrdinalIgnoreCase);
+                string cleanDirName = isEnabled ? dirName : dirName.Substring(0, dirName.Length - 9);
+
+                string displayName = cleanDirName;
+                string? author = null;
+                string? description = null;
+                bool isInsideBepInExDir = modsDir.IndexOf(Path.Combine("BepInEx", "plugins"), StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                          modsDir.IndexOf("BepInEx", StringComparison.OrdinalIgnoreCase) >= 0;
+                string category = isInsideBepInExDir ? "BepInEx Plugin" : "Mod Package";
+                long sizeBytes = CalculateDirectorySize(dir);
+
+                var workshopJsonPath = Path.Combine(dir, "workshop_info.json");
+                if (File.Exists(workshopJsonPath))
+                {
+                    try
+                    {
+                        using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(workshopJsonPath));
+                        if (doc.RootElement.TryGetProperty("Title", out var t) && !string.IsNullOrWhiteSpace(t.GetString()))
+                            displayName = t.GetString()!;
+                        if (doc.RootElement.TryGetProperty("Author", out var a) && !string.IsNullOrWhiteSpace(a.GetString()))
+                            author = a.GetString();
+                        if (doc.RootElement.TryGetProperty("Description", out var d) && !string.IsNullOrWhiteSpace(d.GetString()))
+                            description = d.GetString();
+
+                        category = "Steam Workshop";
+                    }
+                    catch { }
+                }
+
+                var modInfoLua = Path.Combine(dir, "modinfo.lua");
+                if (File.Exists(modInfoLua))
+                {
+                    try
+                    {
+                        var luaText = File.ReadAllText(modInfoLua);
+                        var nameMatch = System.Text.RegularExpressions.Regex.Match(luaText, @"name\s*=\s*[""']([^""']+)[""']");
+                        if (nameMatch.Success && !string.IsNullOrWhiteSpace(nameMatch.Groups[1].Value))
+                            displayName = nameMatch.Groups[1].Value;
+
+                        var authorMatch = System.Text.RegularExpressions.Regex.Match(luaText, @"author\s*=\s*[""']([^""']+)[""']");
+                        if (authorMatch.Success && !string.IsNullOrWhiteSpace(authorMatch.Groups[1].Value))
+                            author = authorMatch.Groups[1].Value;
+
+                        var descMatch = System.Text.RegularExpressions.Regex.Match(luaText, @"description\s*=\s*[""']([^""']+)[""']");
+                        if (descMatch.Success && !string.IsNullOrWhiteSpace(descMatch.Groups[1].Value))
+                            description = descMatch.Groups[1].Value;
+
+                        category = "Klei Workshop Mod";
+                    }
+                    catch { }
+                }
+
+                var modId = dirName;
+                var normalizedKey = cleanDirName.StartsWith("workshop-", StringComparison.OrdinalIgnoreCase)
+                    ? cleanDirName.Substring(9)
+                    : cleanDirName;
+
+                bool isDirDuplicate = !seenIds.Add(normalizedKey) ||
+                                      (!string.IsNullOrWhiteSpace(displayName) && !seenNames.Add(displayName.Trim()));
+
+                if (!isDirDuplicate)
+                {
+                    result.Add(new ModItem
+                    {
+                        Id = modId,
+                        Name = displayName,
+                        Author = author,
+                        Description = description,
+                        FilePath = dir,
+                        IsEnabled = isEnabled,
+                        SizeBytes = sizeBytes,
+                        Category = category
+                    });
+                }
+            }
+        }
+
+        return result;
     }
 
     public async Task<bool> InstallModAsync(GameInstance instance, string sourceFilePath, CancellationToken ct = default)

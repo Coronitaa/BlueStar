@@ -34,6 +34,8 @@
         <Style x:Key="FilterBubble" TargetType="Button">
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Margin" Value="0,0,4,4"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource ModernFocusVisualSm}"/>
+            <Setter Property="AutomationProperties.Name" Value="{Binding DisplayName}"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
@@ -151,6 +153,8 @@
         <Style x:Key="CardTagBubble" TargetType="Button">
             <Setter Property="Cursor" Value="Hand"/>
             <Setter Property="Margin" Value="0,0,4,4"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource ModernFocusVisualSm}"/>
+            <Setter Property="AutomationProperties.Name" Value="{Binding DisplayName}"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
@@ -309,6 +313,8 @@
                             </Border>
                             <Button Grid.Column="2" Width="28" Height="28" Cursor="Hand"
                                     Background="Transparent" BorderThickness="0"
+                                    FocusVisualStyle="{StaticResource ModernFocusVisualSm}"
+                                    AutomationProperties.Name="{DynamicResource String_FilterRandomTooltip}"
                                     ToolTip="{DynamicResource String_FilterRandomTooltip}"
                                     Click="OnDiceButtonClick"
                                     MouseEnter="OnDiceButtonMouseEnter"
@@ -735,11 +741,20 @@
         <!-- ═══ RESULT CARD — GRID ═══ -->
         <DataTemplate x:Key="ResultCardTemplate">
             <Border Style="{StaticResource InteractiveCard}" Padding="0" Width="288" MinHeight="330"
-                    Margin="0,0,12,12" Cursor="Hand">
+                    Margin="0,0,12,12" Cursor="Hand"
+                    Focusable="True"
+                    FocusVisualStyle="{StaticResource ModernFocusVisual}"
+                    AutomationProperties.Name="{Binding Name}">
                 <Border.InputBindings>
                     <MouseBinding MouseAction="LeftClick"
                                   Command="{Binding DataContext.OpenDetailCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                   CommandParameter="{Binding}"/>
+                    <KeyBinding Key="Return"
+                                Command="{Binding DataContext.OpenDetailCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                CommandParameter="{Binding}"/>
+                    <KeyBinding Key="Space"
+                                Command="{Binding DataContext.OpenDetailCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                CommandParameter="{Binding}"/>
                 </Border.InputBindings>
                 <Grid>
                     <Grid.RowDefinitions>
@@ -775,11 +790,20 @@
 
         <!-- ═══ RESULT ROW — LIST ═══ -->
         <DataTemplate x:Key="ResultRowTemplate">
-            <Border Style="{StaticResource InteractiveCard}" Padding="0" Margin="0,0,12,8" Cursor="Hand">
+            <Border Style="{StaticResource InteractiveCard}" Padding="0" Margin="0,0,12,8" Cursor="Hand"
+                    Focusable="True"
+                    FocusVisualStyle="{StaticResource ModernFocusVisual}"
+                    AutomationProperties.Name="{Binding Name}">
                 <Border.InputBindings>
                     <MouseBinding MouseAction="LeftClick"
                                   Command="{Binding DataContext.OpenDetailCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                   CommandParameter="{Binding}"/>
+                    <KeyBinding Key="Return"
+                                Command="{Binding DataContext.OpenDetailCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                CommandParameter="{Binding}"/>
+                    <KeyBinding Key="Space"
+                                Command="{Binding DataContext.OpenDetailCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                CommandParameter="{Binding}"/>
                 </Border.InputBindings>
                 <Grid Height="128">
                     <Grid.ColumnDefinitions>
@@ -1064,6 +1088,8 @@
                                                    FontWeight="SemiBold" Foreground="#4ADE9F" VerticalAlignment="Center"
                                                    MaxWidth="180" TextTrimming="CharacterEllipsis"/>
                                         <Button Style="{StaticResource GhostButton}" Padding="4,0" Margin="5,0,0,0"
+                                                ToolTip="{DynamicResource String_Close}"
+                                                AutomationProperties.Name="{Binding DisplayName}"
                                                 Command="{Binding DataContext.RemoveFilterCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                 CommandParameter="{Binding}">
                                             <Path x:Name="ChipClose" Data="{StaticResource IconClose}" Fill="#4ADE9F"
@@ -1381,6 +1407,8 @@
                                            TextTrimming="CharacterEllipsis"/>
                             </StackPanel>
                             <Button Grid.Column="1" Style="{StaticResource ModalCloseButton}"
+                                    ToolTip="{DynamicResource String_Close}"
+                                    AutomationProperties.Name="{DynamicResource String_Close}"
                                     Command="{Binding CloseDetailCommand}">
                                 <Path Data="{StaticResource IconClose}" Fill="{StaticResource SecondaryTextBrush}"
                                       Stretch="Uniform" Width="11" Height="11"/>
@@ -1425,6 +1453,7 @@
                             </Button>
                             <Button Style="{StaticResource SecondaryButton}" Padding="12,8" Margin="0,0,8,0"
                                     ToolTip="{DynamicResource String_ViewOnSteamDb}"
+                                    AutomationProperties.Name="{DynamicResource String_ViewOnSteamDb}"
                                     Command="{Binding OpenSteamDbCommand}"
                                     CommandParameter="{Binding DetailTarget}">
                                 <Path Data="{StaticResource IconSteamDb}" Fill="{StaticResource SecondaryTextBrush}"
@@ -1444,85 +1473,5 @@
                 </Grid>
             </Border>
         </ctrl:ModalOverlay>
-
-        <!-- ═══ EXPLORE FIRST LOAD OVERLAY SCREEN (Replaced by In-Place Skeleton Cards) ═══ -->
-        <Grid ctrl:VisibleStoryboard.Key="ExploreStarSpinStoryboard" x:Name="ExploreLoadingOverlay"
-              Grid.Row="0"
-              Grid.RowSpan="3"
-              Background="{StaticResource BaseBackgroundBrush}"
-              Panel.ZIndex="200"
-              Opacity="0"
-              Visibility="Collapsed"
-              IsHitTestVisible="False">
-
-            <Grid.Resources>
-                <!-- Continuous Smooth Spin in place -->
-                <Storyboard x:Key="ExploreStarSpinStoryboard" RepeatBehavior="Forever">
-                    <DoubleAnimation Storyboard.TargetName="ExploreStarRotate"
-                                     Storyboard.TargetProperty="Angle"
-                                     From="0" To="360"
-                                     Duration="0:0:2.0"/>
-                    <!-- Subtle Glow Breathing Pulse -->
-                    <DoubleAnimationUsingKeyFrames Storyboard.TargetName="ExploreStarGlow"
-                                                   Storyboard.TargetProperty="Opacity">
-                        <SplineDoubleKeyFrame KeyTime="0:0:0.0" Value="0.5"/>
-                        <SplineDoubleKeyFrame KeyTime="0:0:1.0" Value="0.95" KeySpline="0.4, 0.0, 0.6, 1.0"/>
-                        <SplineDoubleKeyFrame KeyTime="0:0:2.0" Value="0.5" KeySpline="0.4, 0.0, 0.6, 1.0"/>
-                    </DoubleAnimationUsingKeyFrames>
-                </Storyboard>
-            </Grid.Resources>
-
-
-            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
-                <!-- Spin & Glow Container -->
-                <Grid Width="100" Height="100" HorizontalAlignment="Center" Margin="0,0,0,24">
-                    <!-- Subtle Radial Glow behind Star -->
-                    <Ellipse x:Name="ExploreStarGlow" Width="76" Height="76"
-                             VerticalAlignment="Center" HorizontalAlignment="Center"
-                             Fill="{StaticResource AccentTranslucentBrush}">
-                        <Ellipse.Effect>
-                            <BlurEffect Radius="28"/>
-                        </Ellipse.Effect>
-                    </Ellipse>
-
-                    <!-- Animated Star Vector Graphic -->
-                    <Viewbox Width="56" Height="56"
-                             HorizontalAlignment="Center" VerticalAlignment="Center"
-                             RenderTransformOrigin="0.5,0.5">
-                        <Viewbox.RenderTransform>
-                            <RotateTransform x:Name="ExploreStarRotate"/>
-                        </Viewbox.RenderTransform>
-                        <Path Data="{StaticResource IconStar}"
-                              Fill="{StaticResource AccentBrush}">
-                            <Path.Effect>
-                                <DropShadowEffect Color="{DynamicResource AccentColor}" BlurRadius="18" ShadowDepth="0" Opacity="0.9"/>
-                            </Path.Effect>
-                        </Path>
-                    </Viewbox>
-                </Grid>
-
-                <!-- Brand Name & Explore Tag -->
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,0,0,8">
-                    <TextBlock Text="BlueStar"
-                               FontSize="26" FontWeight="Bold"
-                               Foreground="{StaticResource PrimaryTextBrush}"
-                               FontFamily="{DynamicResource MainFontFamily}"
-                               VerticalAlignment="Center"/>
-                    <Border Background="{StaticResource AccentTranslucentBrush}"
-                            CornerRadius="{StaticResource RadiusXs}"
-                            Padding="6,2" Margin="10,0,0,0"
-                            VerticalAlignment="Center">
-                        <TextBlock Text="{DynamicResource String_UiExploreCaps}" FontSize="10" FontWeight="Bold"
-                                   Foreground="{StaticResource AccentBrush}"/>
-                    </Border>
-                </StackPanel>
-
-                <!-- Dynamic Status Text -->
-                <TextBlock Text="{Binding LoadingStatusText}"
-                           FontSize="13"
-                           Foreground="{StaticResource SecondaryTextBrush}"
-                           HorizontalAlignment="Center"/>
-            </StackPanel>
-        </Grid>
     </Grid>
 </UserControl>

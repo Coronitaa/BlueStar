@@ -912,7 +912,7 @@
                                             <!-- 🔔 TOP-RIGHT GAME UPDATE BADGE -->
                                             <Border HorizontalAlignment="Right" VerticalAlignment="Top"
                                                     Margin="0,8,8,0"
-                                                    Background="#EA580C"
+                                                    Background="#C2410C"
                                                     BorderBrush="#F59E0B"
                                                     BorderThickness="1"
                                                     CornerRadius="{StaticResource RadiusSm}"
@@ -1184,7 +1184,7 @@
                                                 <DockPanel Grid.Row="0" Margin="10,10,10,0" LastChildFill="False">
                                                     <!-- Update Available Badge -->
                                                     <Border DockPanel.Dock="Right"
-                                                            Background="#EA580C"
+                                                            Background="#C2410C"
                                                             BorderBrush="#F59E0B"
                                                             BorderThickness="1"
                                                             CornerRadius="{StaticResource RadiusSm}"

@@ -2,7 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
+using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using BlueStar.App;
 using BlueStar.App.ViewModels;
 using BlueStar.App.Views;
@@ -201,4 +203,46 @@ public class BrowseSearchInteractionTests : IDisposable
             settingsVm.IsContentFiltersExpanded.Should().BeTrue();
         });
     }
+
+    [Fact]
+    public Task BuildFilterGroups_HydratesTagCountsFromPersistentCacheWithoutRemoteProbe() => StaTestHelper.RunAsync(async () =>
+    {
+        var mockCache = new Mock<ICacheService>();
+        mockCache.Setup(c => c.GetAsync<Dictionary<string, int>>("explore_tag_counts_v1", It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Dictionary<string, int> { ["19"] = 43210 });
+        mockCache.Setup(c => c.GetAsync<BrowseViewModel.CategoryUsageSnapshot>(It.IsAny<string>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((BrowseViewModel.CategoryUsageSnapshot?)null);
+        mockCache.Setup(c => c.GetAsync<Dictionary<string, int>>(It.Is<string>(k => k != "explore_tag_counts_v1"), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((Dictionary<string, int>?)null);
+
+        var mockTagCatalog = new Mock<ISteamTagCatalogService>();
+        mockTagCatalog.Setup(t => t.GetGroupAsync("genre", It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new SteamTag { TagId = 19, Name = "Action", CanonicalName = "Action", ProductCount = null }]);
+        mockTagCatalog.Setup(t => t.GetGroupAsync(It.Is<string>(k => k != "genre"), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+
+        var mockSearch = new Mock<ISteamCatalogSearchService>();
+
+        using var browseVm = new BrowseViewModel(
+            _mockApiClient.Object,
+            _mockInstanceManager.Object,
+            _mockArchiveParser.Object,
+            _mockEngineDetector.Object,
+            NullLogger<BrowseViewModel>.Instance,
+            settingsService: _appSettings,
+            catalogSearch: mockSearch.Object,
+            tagCatalog: mockTagCatalog.Object,
+            cache: mockCache.Object,
+            autoSearch: false);
+
+        // Let constructor BuildFilterGroupsAsync finish
+        await Task.Delay(150);
+
+        var genreGroup = browseVm.FilterGroups.FirstOrDefault(g => g.Key == "genre");
+        genreGroup.Should().NotBeNull();
+        var actionTag = genreGroup!.Items.FirstOrDefault(i => i.Option.Value == "19");
+        actionTag.Should().NotBeNull();
+        actionTag!.ProductCount.Should().Be(43210);
+        mockSearch.Verify(s => s.GetMatchCountAsync(It.IsAny<SteamSearchQuery>(), It.IsAny<CancellationToken>()), Times.Never);
+    });
 }

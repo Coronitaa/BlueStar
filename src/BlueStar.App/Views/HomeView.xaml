@@ -143,7 +143,7 @@
                                             BorderThickness="1"
                                             CornerRadius="{StaticResource RadiusMd}"
                                             Padding="6"
-                                            Width="220"
+                                            Width="248"
                                             SnapsToDevicePixels="True"
                                             UseLayoutRounding="True">
                                         <Border.Effect>
@@ -170,7 +170,7 @@
                                                           Stretch="Uniform" Width="16" Height="16" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                                     <StackPanel Grid.Column="1" Margin="8,0,0,0">
                                                         <TextBlock Text="{DynamicResource String_ImportSteamTitle}" FontWeight="SemiBold" FontSize="13"/>
-                                                        <TextBlock Text="{DynamicResource String_ImportSteamDesc}" FontSize="10" Foreground="{StaticResource SecondaryTextBrush}"/>
+                                                        <TextBlock Text="{DynamicResource String_ImportSteamDesc}" FontSize="10" Foreground="{StaticResource SecondaryTextBrush}" TextWrapping="Wrap"/>
                                                     </StackPanel>
                                                 </Grid>
                                             </Button>
@@ -190,7 +190,7 @@
                                                           Stretch="Uniform" Width="16" Height="16" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                                     <StackPanel Grid.Column="1" Margin="8,0,0,0">
                                                         <TextBlock Text="{DynamicResource String_ImportEpicTitle}" FontWeight="SemiBold" FontSize="13"/>
-                                                        <TextBlock Text="{DynamicResource String_ImportEpicDesc}" FontSize="10" Foreground="{StaticResource SecondaryTextBrush}"/>
+                                                        <TextBlock Text="{DynamicResource String_ImportEpicDesc}" FontSize="10" Foreground="{StaticResource SecondaryTextBrush}" TextWrapping="Wrap"/>
                                                     </StackPanel>
                                                 </Grid>
                                             </Button>
@@ -210,7 +210,7 @@
                                                           Stretch="Uniform" Width="15" Height="15" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                                     <StackPanel Grid.Column="1" Margin="8,0,0,0">
                                                         <TextBlock Text="{DynamicResource String_ImportMicrosoftTitle}" FontWeight="SemiBold" FontSize="13"/>
-                                                        <TextBlock Text="{DynamicResource String_ImportMicrosoftDesc}" FontSize="10" Foreground="{StaticResource SecondaryTextBrush}"/>
+                                                        <TextBlock Text="{DynamicResource String_ImportMicrosoftDesc}" FontSize="10" Foreground="{StaticResource SecondaryTextBrush}" TextWrapping="Wrap"/>
                                                     </StackPanel>
                                                 </Grid>
                                             </Button>
@@ -454,7 +454,11 @@
                             <ItemsControl.ItemTemplate>
                                 <DataTemplate>
                                     <Border Style="{StaticResource InteractiveCard}" Width="340" Margin="0,0,14,0"
-                                            Padding="0" ClipToBounds="True">
+                                            Padding="0" ClipToBounds="True"
+                                            Focusable="True"
+                                            FocusVisualStyle="{StaticResource ModernFocusVisual}"
+                                            AutomationProperties.Name="{Binding Name}"
+                                            KeyDown="OnRecentCardKeyDown">
                                         <Grid>
                                             <Grid.RowDefinitions>
                                                 <RowDefinition Height="145"/>
@@ -479,7 +483,7 @@
                                                     <!-- 🔔 TOP-RIGHT GAME UPDATE BADGE -->
                                                     <Border HorizontalAlignment="Right" VerticalAlignment="Top"
                                                             Margin="0,8,8,0"
-                                                            Background="#EA580C"
+                                                            Background="#C2410C"
                                                             BorderBrush="#F59E0B"
                                                             BorderThickness="1"
                                                             CornerRadius="{StaticResource RadiusSm}"
@@ -591,7 +595,7 @@
                                                                 <Setter Property="Content">
                                                                     <Setter.Value>
                                                                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                                                            <Path Data="{StaticResource IconPlay}" Fill="#FFFFFF" Stretch="Uniform" Width="10" Height="10" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                                                            <Path Data="{StaticResource IconPlay}" Fill="{StaticResource PlayOnBrush}" Stretch="Uniform" Width="10" Height="10" Margin="0,0,6,0" VerticalAlignment="Center"/>
                                                                             <TextBlock Text="{DynamicResource String_Play}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"/>
                                                                         </StackPanel>
                                                                     </Setter.Value>

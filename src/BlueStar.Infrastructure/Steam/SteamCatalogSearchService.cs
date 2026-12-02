@@ -36,8 +36,8 @@ public sealed partial class SteamCatalogSearchService : ISteamCatalogSearchServi
     /// <summary>Search pages change often enough that a short cache is all that is safe.</summary>
     private static readonly TimeSpan PageCacheTtl = TimeSpan.FromMinutes(10);
 
-    /// <summary>Match counts move slowly; a day is plenty and keeps the bubbles instant.</summary>
-    private static readonly TimeSpan CountCacheTtl = TimeSpan.FromHours(24);
+    /// <summary>Match counts move slowly; caching for two weeks keeps Explore tag badges instant across launches.</summary>
+    private static readonly TimeSpan CountCacheTtl = TimeSpan.FromDays(14);
 
     private static readonly TimeSpan EventsCacheTtl = TimeSpan.FromMinutes(30);
 
@@ -499,6 +499,13 @@ public sealed partial class SteamCatalogSearchService : ISteamCatalogSearchServi
             }
 
             var payload = await response.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(payload) || payload.TrimStart().StartsWith('<'))
+            {
+                _logger.LogDebug("Steam store search returned HTML/empty response instead of JSON; treating as temporary rate limit.");
+                SteamRequestGate.ReportBlocked(HttpStatusCode.TooManyRequests);
+                return null;
+            }
+
             SteamRequestGate.ReportSuccess();
 
             using var doc = JsonDocument.Parse(payload);

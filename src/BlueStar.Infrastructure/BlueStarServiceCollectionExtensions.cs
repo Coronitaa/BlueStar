@@ -149,6 +149,7 @@ public static class BlueStarServiceCollectionExtensions
             client.Timeout = TimeSpan.FromSeconds(20);
         });
         services.AddSingleton<ISteamStatusService, BlueStar.Infrastructure.Steam.SteamStatusService>();
+        services.AddSingleton<ISteamActiveUserTokenProvider, BlueStar.Infrastructure.Steam.SteamClientSessionTokenProvider>();
         services.AddSingleton<IModManager, BlueStar.Infrastructure.Mods.DescriptorModManager>();
         services.AddSingleton<IModManager, BlueStar.Infrastructure.Mods.UnrealModManager>();
         services.AddSingleton<IModManager, BlueStar.Infrastructure.Mods.UnityModManager>();

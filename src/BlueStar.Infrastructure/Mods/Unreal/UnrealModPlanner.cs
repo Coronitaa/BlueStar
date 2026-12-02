@@ -49,8 +49,9 @@ internal static class UnrealModPlanner
                 var hasEnabled = false;
                 foreach (var (source, dest) in mod.Files)
                 {
-                    ops.Add(new ModFileOperation(Path.Combine(stagingDirectory, source), Path.Combine(modsRel, mod.Name, dest)));
-                    hasEnabled |= dest.Equals("enabled.txt", StringComparison.OrdinalIgnoreCase);
+                    var platformDest = dest.Replace('\\', Path.DirectorySeparatorChar);
+                    ops.Add(new ModFileOperation(Path.Combine(stagingDirectory, source), Path.Combine(modsRel, mod.Name, platformDest)));
+                    hasEnabled |= platformDest.Equals("enabled.txt", StringComparison.OrdinalIgnoreCase);
                 }
                 if (mod.HasRuntime && !hasEnabled)
                     ops.Add(new ModFileOperation(enabledSource, Path.Combine(modsRel, mod.Name, "enabled.txt")));

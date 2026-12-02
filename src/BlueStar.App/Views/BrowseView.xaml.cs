@@ -56,8 +56,6 @@ public partial class BrowseView : UserControl
         Attach(DataContext as BrowseViewModel);
         if (StorePageView.CoreWebView2 != null) HookStorePageEvents(); // re-attach after OnUnloaded
 
-        UpdateLoadingOverlay(_viewModel?.IsFirstLoad ?? false, immediate: false);
-
         Dispatcher.InvokeAsync(() =>
         {
             var panel = FindVisualChild<BlueStar.App.Controls.VirtualizingWrapPanel>(ResultsScroller);
@@ -104,7 +102,6 @@ public partial class BrowseView : UserControl
         if (_viewModel != null)
         {
             _viewModel.PropertyChanged += OnViewModelPropertyChanged;
-            UpdateLoadingOverlay(_viewModel.IsFirstLoad, immediate: false);
         }
     }
 
@@ -136,12 +133,6 @@ public partial class BrowseView : UserControl
         if (!Dispatcher.CheckAccess())
         {
             Dispatcher.InvokeAsync(() => OnViewModelPropertyChanged(sender, e));
-            return;
-        }
-
-        if (e.PropertyName == nameof(BrowseViewModel.IsFirstLoad))
-        {
-            UpdateLoadingOverlay(_viewModel?.IsFirstLoad ?? false);
             return;
         }
 
@@ -353,14 +344,6 @@ public partial class BrowseView : UserControl
         }
 
         _ = _viewModel.UpdateDetailTargetFromWebAsync(appId, extractedName, uri);
-    }
-
-    // ── Explore Loading Overlay Control (Disabled in favor of in-place Skeleton cards) ──
-    private void UpdateLoadingOverlay(bool isLoading, bool immediate = false)
-    {
-        if (ExploreLoadingOverlay == null) return;
-        ExploreLoadingOverlay.Visibility = Visibility.Collapsed;
-        ExploreLoadingOverlay.IsHitTestVisible = false;
     }
 
     // ── Random Pick Dice Animations ──────────────────────────────────────

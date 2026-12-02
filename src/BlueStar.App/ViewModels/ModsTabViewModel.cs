@@ -375,18 +375,6 @@ public sealed partial class ModsTabViewModel : ObservableObject
     {
         IsSortDescending = !IsSortDescending;
         RefreshFilteredItems();
-                OnPropertyChanged(nameof(WorkshopModsCount));
-                OnPropertyChanged(nameof(BepInExModsCount));
-                OnPropertyChanged(nameof(WorkshopModsStatsSummary));
-                OnPropertyChanged(nameof(BepInExModsStatsSummary));
-                OnPropertyChanged(nameof(WorkshopCardTitle));
-                OnPropertyChanged(nameof(IsWorkshopCardVisible));
-                OnPropertyChanged(nameof(IsBepInExCardVisible));
-                OnPropertyChanged(nameof(HasAnyModLoaderCard));
-                OnPropertyChanged(nameof(HasBothModLoaderCards));
-                OnPropertyChanged(nameof(NativeModsCount));
-                OnPropertyChanged(nameof(NativeModsStatsSummary));
-                OnPropertyChanged(nameof(NativeModsBlockTitle));
     }
 
     [RelayCommand]
@@ -988,7 +976,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
         }
     }
 
-    public string SelectedModpackDisplayName => SelectedModpack?.Name ?? (Modpacks.Count > 0 ? Modpacks[0].Name : "Por defecto");
+    public string SelectedModpackDisplayName => SelectedModpack?.Name ?? (Modpacks.Count > 0 ? Modpacks[0].Name : T("String_ModpackDefaultName", "Default"));
 
     private string GetModpacksDirectory()
     {
@@ -2035,8 +2023,8 @@ public sealed partial class ModsTabViewModel : ObservableObject
     [NotifyPropertyChangedFor(nameof(HasBothModLoaderCards))]
     private string? _bepInExDirectoryPath;
 
-    public string WorkshopCardTitle => T("String_NativeModsTitle", "Mods Nativos");
-    public string NativeModsBlockTitle => T("String_NativeModsTitle", "Mods Nativos");
+    public string WorkshopCardTitle => T("String_NativeModsTitle", "Native Mods");
+    public string NativeModsBlockTitle => T("String_NativeModsTitle", "Native Mods");
 
     public bool HasWorkshopDirectory => !string.IsNullOrWhiteSpace(WorkshopDirectoryPath);
 
@@ -2067,8 +2055,6 @@ public sealed partial class ModsTabViewModel : ObservableObject
     public bool IsNativeModsCardVisible =>
         HasWorkshopSupport ||
         (Instance?.Engine?.Type == EngineType.UnrealEngine && !string.IsNullOrWhiteSpace(WorkshopDirectoryPath)) ||
-        (!string.IsNullOrWhiteSpace(WorkshopDirectoryPath) && (NativeModsCount > 0 || (Directory.Exists(WorkshopDirectoryPath) && Instance?.Engine?.Type != EngineType.Unity && NativeModsCount > 0))) ||
-        (!string.IsNullOrWhiteSpace(_fallbackNativeModsDir) && Directory.Exists(_fallbackNativeModsDir) && Instance?.Engine?.Type != EngineType.Unity && NativeModsCount > 0) ||
         NativeModsCount > 0;
 
     public bool IsWorkshopCardVisible => IsNativeModsCardVisible;
@@ -2496,7 +2482,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
                 {
                     var store = new BlueStar.Infrastructure.Mods.Installation.JsonModLedgerStore(
                         Microsoft.Extensions.Logging.Abstractions.NullLogger<BlueStar.Infrastructure.Mods.Installation.JsonModLedgerStore>.Instance,
-                        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BlueStar", "instances", instance.Id.ToString()));
+                        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BlueStar", "instances"));
                     await store.SaveAsync(instance.Id, ledger with { Mods = updatedMods }, CancellationToken.None).ConfigureAwait(true);
                 }
             }
