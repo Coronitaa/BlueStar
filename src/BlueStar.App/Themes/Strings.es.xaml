@@ -1402,7 +1402,7 @@
     <sys:String x:Key="String_LoadingMore">Cargando más juegos…</sys:String>
     <sys:String x:Key="String_InvertOrder">Invertir el orden</sys:String>
     <sys:String x:Key="String_ShowList">Mostrar</sys:String>
-    <sys:String x:Key="String_SortNone">Sin orden concreto</sys:String>
+    <sys:String x:Key="String_SortNone">Orden automático</sys:String>
     <sys:String x:Key="String_StoreListNone">Todo el catálogo</sys:String>
     <sys:String x:Key="String_ExactThenRelated">exactos, luego relacionados</sys:String>
     <sys:String x:Key="String_InstallModalExtraFixesTitle">Fixes adicionales</sys:String>

@@ -1444,7 +1444,7 @@
                                         </StackPanel>
                                     </Grid>
 
-                                    <ProgressBar Height="6" Minimum="0" Maximum="100" Value="{Binding ReFixAchievementProgressPercent}"
+                                    <ProgressBar Height="6" Minimum="0" Maximum="100" Value="{Binding ReFixAchievementProgressPercent, Mode=OneWay}"
                                                  Foreground="{StaticResource AccentBrush}" Background="{StaticResource SurfaceInputBrush}"
                                                  BorderThickness="0" Margin="0,0,0,10"
                                                  Visibility="{Binding HasReFixAchievements, Converter={StaticResource BoolToVisibilityConverter}}"/>

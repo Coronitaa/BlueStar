@@ -367,7 +367,8 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         // "the whole catalog" have to be expressible. They are otherwise independent: Steam
         // reads filter= and sort_by= together, so neither selector clears the other.
         SortOptions = new ObservableCollection<SortOptionItem>(
-            SteamStoreFacets.SortOptions.Select(o => new SortOptionItem(o.Value, Localize("Sort_" + o.Value, o.FallbackName))));
+            [.. SteamStoreFacets.SortOptions.Select(o => new SortOptionItem(o.Value, Localize("Sort_" + o.Value, o.FallbackName))),
+                new SortOptionItem(string.Empty, Localize("SortNone", "Default order"))]);
 
         StoreListOptions = new ObservableCollection<SortOptionItem>(
             [new SortOptionItem(string.Empty, Localize("StoreListNone", "Whole catalog")),
