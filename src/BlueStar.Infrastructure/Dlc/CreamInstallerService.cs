@@ -86,22 +86,24 @@ public class CreamInstallerService : IDlcInstaller
             "[CreamInstaller] Install started for {Game} (AppId={AppId}, Method={Method}) at '{Path}'",
             instance.Name, instance.AppId, method, instance.InstallPath);
 
-        // If CreamAPI is selected, bypass ReFix_deploy dlc_unlocker.ps1 because that script deploys SmokeAPI with unlockall=true.
+        // If CreamAPI is selected, bypass ReFix_deploy import_dlcs.ps1 because that script deploys SmokeAPI with unlockall=true.
         // We use our native CreamAPI installer with exact DLC mapping.
         if (string.Equals(method, "CreamAPI", StringComparison.OrdinalIgnoreCase))
         {
             return await InstallCreamApiAsync(instance, dlc, ct, progress).ConfigureAwait(false);
         }
 
-        // 1. Check if ReFix_deploy dlc_unlocker.ps1 script is available (Windows PowerShell)
+        // 1. Check if ReFix_deploy import_dlcs.ps1 script is available (Windows PowerShell)
         var deployPath = OperatingSystem.IsWindows() ? Emulators.ReFixEmulator.GetReFixDeployPath(instance) : null;
         if (!string.IsNullOrEmpty(deployPath))
         {
             var binDir = Directory.Exists(Path.Combine(deployPath, "bin")) ? Path.Combine(deployPath, "bin") : deployPath;
-            var dlcScript = Path.Combine(binDir, "dlc_unlocker.ps1");
+            var dlcScript = Path.Combine(binDir, "import_dlcs.ps1");
+            if (!File.Exists(dlcScript))
+                dlcScript = Path.Combine(binDir, "import_dlcs.ps1"); // pre-2.7.3 suites
             if (File.Exists(dlcScript))
             {
-                Report(progress, "🚀 Executing ReFix Suite dlc_unlocker.ps1...");
+                Report(progress, "🚀 Executing ReFix Suite import_dlcs.ps1...");
                 var appIdStr = instance.AppId > 0 ? instance.AppId.ToString() : "480";
                 var gameName = !string.IsNullOrWhiteSpace(instance.Name) ? instance.Name : Path.GetFileName(instance.InstallPath);
                 var args = $"-NoProfile -ExecutionPolicy Bypass -File \"{dlcScript}\" -TargetDir \"{Emulators.ReFixEmulator.EscapePsArg(instance.InstallPath)}\" -BinDir \"{Emulators.ReFixEmulator.EscapePsArg(binDir)}\" -Action \"install\" -AppId \"{Emulators.ReFixEmulator.EscapePsArg(appIdStr)}\" -GameName \"{Emulators.ReFixEmulator.EscapePsArg(gameName)}\" -DLCMode \"all\"";
@@ -120,7 +122,7 @@ public class CreamInstallerService : IDlcInstaller
                     binDir,
                     line =>
                     {
-                        _logger.LogInformation("[dlc_unlocker] {Line}", line);
+                        _logger.LogInformation("[import_dlcs] {Line}", line);
                         Report(progress, line);
                     },
                     ct,
@@ -128,10 +130,10 @@ public class CreamInstallerService : IDlcInstaller
 
                 if (exitCode == 0)
                 {
-                    Report(progress, $"✅ DLC unlocker installed successfully via ReFix Suite ({instance.Dlcs.Count} DLC(s)).");
+                    Report(progress, $"✅ Import DLCs installed successfully via ReFix Suite ({instance.Dlcs.Count} DLC(s)).");
                     return true;
                 }
-                _logger.LogWarning("[CreamInstaller] dlc_unlocker.ps1 exited with code {Code}. Falling back to internal installer.", exitCode);
+                _logger.LogWarning("[CreamInstaller] import_dlcs.ps1 exited with code {Code}. Falling back to internal installer.", exitCode);
             }
         }
 
@@ -317,10 +319,12 @@ public class CreamInstallerService : IDlcInstaller
             if (!string.IsNullOrEmpty(deployPath))
             {
                 var binDir = Directory.Exists(Path.Combine(deployPath, "bin")) ? Path.Combine(deployPath, "bin") : deployPath;
-                var dlcScript = Path.Combine(binDir, "dlc_unlocker.ps1");
+                var dlcScript = Path.Combine(binDir, "import_dlcs.ps1");
+            if (!File.Exists(dlcScript))
+                dlcScript = Path.Combine(binDir, "import_dlcs.ps1"); // pre-2.7.3 suites
                 if (File.Exists(dlcScript))
                 {
-                    Report(progress, "🗑 Restoring files via ReFix Suite dlc_unlocker.ps1...");
+                    Report(progress, "🗑 Restoring files via ReFix Suite import_dlcs.ps1...");
                     var args = $"-NoProfile -ExecutionPolicy Bypass -File \"{dlcScript}\" -TargetDir \"{Emulators.ReFixEmulator.EscapePsArg(instance.InstallPath)}\" -BinDir \"{Emulators.ReFixEmulator.EscapePsArg(binDir)}\" -Action \"uninstall\"";
 
                     var env = new Dictionary<string, string>
@@ -333,7 +337,7 @@ public class CreamInstallerService : IDlcInstaller
                         "powershell.exe",
                         args,
                         binDir,
-                        line => _logger.LogInformation("[dlc_unlocker] {Line}", line),
+                        line => _logger.LogInformation("[import_dlcs] {Line}", line),
                         ct,
                         env).ConfigureAwait(false);
                 }

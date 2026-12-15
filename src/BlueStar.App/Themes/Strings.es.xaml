@@ -157,7 +157,7 @@
     <sys:String x:Key="String_UiAddGameInstance">Añadir instancia de juego</sys:String>
     <sys:String x:Key="String_UiAddInstancesToGroup">Añadir instancias al grupo</sys:String>
     <sys:String x:Key="String_UiAutoScroll">Desplazamiento automático</sys:String>
-    <sys:String x:Key="String_UiCreditCreamInstaller">Desbloqueador automático de DLC, analizador y utilidad para instalar emuladores en varias plataformas.</sys:String>
+    <sys:String x:Key="String_UiCreditCreamInstaller">Importador automático de DLC, analizador y utilidad para instalar emuladores en varias plataformas.</sys:String>
     <sys:String x:Key="String_UiBack">Volver</sys:String>
     <sys:String x:Key="String_UiWebView2Missing">BlueStar usa el runtime Microsoft Edge WebView2 para mostrar las páginas de la tienda de Steam. Falta en este equipo o no se pudo iniciar.</sys:String>
     <sys:String x:Key="String_UiImportAutoDetect">BlueStar detectará el ejecutable, el motor y el AppID de Steam</sys:String>
@@ -546,12 +546,12 @@
     <sys:String x:Key="String_CsRinRuThreadBtn">Buscar Hilo y Depots en cs.rin.ru</sys:String>
     <sys:String x:Key="String_DepotBoxHubBtn">DepotBox Hub</sys:String>
     <sys:String x:Key="String_OpenManifestsFolderBtn">Abrir Carpeta de Manifiestos</sys:String>
-    <sys:String x:Key="String_DlcsHeaderTitle">Contenido Descargable (DLC) y Desbloqueador</sys:String>
+    <sys:String x:Key="String_DlcsHeaderTitle">Contenido Descargable (DLC) e Importar DLCs</sys:String>
     <sys:String x:Key="String_DlcsHeaderDesc">Desbloquea licencias de DLC e instala depots descargables de DLC mediante SmokeAPI / CreamAPI.</sys:String>
     <sys:String x:Key="String_DownloadAndInstallDlcs">Descargar e instalar DLCs</sys:String>
     <sys:String x:Key="String_InstallDlcs">Instalar DLCs</sys:String>
     <sys:String x:Key="String_Uninstall">Desinstalar</sys:String>
-    <sys:String x:Key="String_UninstallDlcUnlockerBtn">Desinstalar Unlocker</sys:String>
+    <sys:String x:Key="String_UninstallDlcUnlockerBtn">Desinstalar Importar DLCs</sys:String>
     <sys:String x:Key="String_SelectAllDlcs">Seleccionar todo</sys:String>
     <sys:String x:Key="String_DeselectAllDlcs">Deseleccionar todo</sys:String>
     <sys:String x:Key="String_DlcsBottomNotice">Descarga archivos de contenido DLC (si son necesarios) y registra los emuladores/SmokeAPI automáticamente.</sys:String>
@@ -852,7 +852,8 @@
     <sys:String x:Key="String_SelectBtn">Seleccionar</sys:String>
     <sys:String x:Key="String_ConfirmAssociationBtn">Confirmar Asociación</sys:String>
     <sys:String x:Key="String_AssociateBtn">Asociar</sys:String>
-    <sys:String x:Key="String_DlcWarningModalTitle">Confirmar Desbloqueador de DLCs</sys:String>
+    <sys:String x:Key="String_DlcWarningModalTitle">Confirmar Importar DLCs</sys:String>
+    <sys:String x:Key="String_ImportDlcsDisclaimer">Importá solo los DLC que tengas adquiridos; los desarrolladores de BlueStar no se hacen responsables del mal uso de esta herramienta.</sys:String>
     <sys:String x:Key="String_NoDlcsInDatabaseTitle">No hay DLCs registrados en la base de datos</sys:String>
     <sys:String x:Key="String_NoDlcsRegisteredTitle">No hay DLCs registrados en la base de datos</sys:String>
     <sys:String x:Key="String_NoDlcsInDatabaseDesc">No se encontraron DLCs específicos registrados para este juego. Instalar el desbloqueador (SmokeAPI / CreamAPI) integrará el wrapper genérico en la carpeta del juego para desbloquear cualquier DLC existente. ¿Deseas continuar?</sys:String>
@@ -1112,7 +1113,7 @@
     <sys:String x:Key="String_OverviewStatusDesc">Lo que esta instancia tiene instalado ahora mismo.</sys:String>
     <sys:String x:Key="String_OverviewUpdateBadge">ACTUALIZACIÓN</sys:String>
     <sys:String x:Key="String_OverviewActiveBadge">ACTIVO</sys:String>
-    <sys:String x:Key="String_OverviewUnlockerLabel">DLC unlocker</sys:String>
+    <sys:String x:Key="String_OverviewUnlockerLabel">Importar DLCs</sys:String>
     <sys:String x:Key="String_OverviewNoEmulator">Ninguno instalado</sys:String>
     <sys:String x:Key="String_OverviewNoUnlocker">No instalado</sys:String>
     <sys:String x:Key="String_OverviewNoMods">Ninguno instalado</sys:String>
@@ -1178,7 +1179,7 @@
     <sys:String x:Key="String_InstallModalSelectAllDlcs">Seleccionar todos los DLCs</sys:String>
     <sys:String x:Key="String_InstallModalNoDlcs">Este juego no posee DLCs adicionales registrados.</sys:String>
     <sys:String x:Key="String_InstallModalDlcsCountFormat">{0} DLC(s) disponibles</sys:String>
-    <sys:String x:Key="String_InstallModalEmulatorTitle">Emulador y Desbloqueador de DLCs</sys:String>
+    <sys:String x:Key="String_InstallModalEmulatorTitle">Emulador e Importar DLCs</sys:String>
     <sys:String x:Key="String_InstallModalDlcMethodLabel">Método de desbloqueo de DLC:</sys:String>
     <sys:String x:Key="String_InstallModalCreamApiDesc">CreamAPI (Por defecto / Recomendado)</sys:String>
     <sys:String x:Key="String_InstallModalSmokeApiDesc">SmokeAPI (Emulación moderna Steam)</sys:String>
@@ -1199,7 +1200,7 @@
     <sys:String x:Key="String_InstallModalForceDlcTitle">¿Forzar el desbloqueador de DLCs?</sys:String>
     <sys:String x:Key="String_InstallModalForceDlcDesc">No se detectaron ni seleccionaron DLCs para este juego. El desbloqueador se instalará igualmente e intentará desbloquear cualquier DLC presente o no listado de este título. ¿Deseas forzar la instalación?</sys:String>
     <sys:String x:Key="String_InstallModalForceDlcConfirm">Forzar instalación</sys:String>
-    <sys:String x:Key="String_DlcMethodSettingTitle">Método Desbloqueador de DLCs</sys:String>
+    <sys:String x:Key="String_DlcMethodSettingTitle">Método Importar DLCs</sys:String>
     <sys:String x:Key="String_DlcMethodSettingDesc">Selecciona si prefieres usar CreamAPI o SmokeAPI para desbloquear contenidos DLC en este juego.</sys:String>
     <sys:String x:Key="String_SteamStartingAndWaiting">Iniciando Steam y esperando a que cargue por completo...</sys:String>
     <sys:String x:Key="String_InstallModalVersionRecommended">Recomendada</sys:String>

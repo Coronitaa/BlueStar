@@ -339,10 +339,12 @@ public static class ShortcutHelper
     /// <summary>
     /// Builds a binary VDF entry for Steam's shortcuts.vdf file.
     /// </summary>
-    public static byte[] BuildVdfEntry(int index, string appName, string exePath, string startDir, string? iconPath = null, string? launchOptions = null)
+    public static byte[] BuildVdfEntry(int index, string appName, string exePath, string startDir, string? iconPath = null, string? launchOptions = null, uint? shortcutAppId = null)
     {
-        uint crc = ComputeCrc32(exePath + appName);
-        uint appId = crc | 0x80000000;
+        // Steam keys a non-Steam shortcut's local playtime and grid artwork by this id. Callers that
+        // retarget an existing shortcut (game exe -> BlueStar --launch) pass the original id so the
+        // entry keeps its accumulated playtime instead of starting over as a new shortcut.
+        uint appId = shortcutAppId ?? (ComputeCrc32(exePath + appName) | 0x80000000);
 
         using var ms = new MemoryStream();
         using var bw = new BinaryWriter(ms);
@@ -372,8 +374,7 @@ public static class ShortcutHelper
         WriteInt("appid", appId);
         WriteString("AppName", appName);
         WriteString("Exe", $"\"{exePath}\"");
-        var cleanDir = startDir.TrimEnd('\\', '/');
-        WriteString("StartDir", $"\"{cleanDir}\\\"");
+        WriteString("StartDir", $"\"{FormatStartDir(startDir)}\"");
         WriteString("icon", iconPath ?? "");
         WriteString("ShortcutPath", "");
         WriteString("LaunchOptions", launchOptions ?? "");
@@ -400,10 +401,263 @@ public static class ShortcutHelper
         return ms.ToArray();
     }
 
+    private static string FormatStartDir(string startDir)
+    {
+        var cleanDir = startDir.TrimEnd('\\', '/');
+        if (cleanDir.Length == 0) return cleanDir;
+        // Steam expects a trailing separator; keep the style of the path it was given
+        // (a Linux launcher path must not gain a Windows backslash).
+        var separator = cleanDir.Contains('/') && !cleanDir.Contains('\\') ? "/" : "\\";
+        return cleanDir + separator;
+    }
+
+    /// <summary>
+    /// The BlueStar executable a Steam shortcut should start so the game runs inside the process
+    /// tree Steam launched: Steam then credits playtime to the shortcut itself, even when the game
+    /// (or a fix layer inside it) presents a different AppID. Null when this process is not the
+    /// installed BlueStar binary (tests, dotnet host), so callers fall back to the game exe.
+    /// </summary>
+    public static string? ResolveBlueStarLauncherPath()
+    {
+        // Inside an AppImage, ProcessPath points into a temporary mount that is gone after exit.
+        var appImage = Environment.GetEnvironmentVariable("APPIMAGE");
+        if (!string.IsNullOrWhiteSpace(appImage) && File.Exists(appImage))
+            return appImage;
+
+        var processPath = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(processPath) || !File.Exists(processPath))
+            return null;
+
+        var fileName = Path.GetFileNameWithoutExtension(processPath);
+        return fileName.StartsWith("BlueStar", StringComparison.OrdinalIgnoreCase) ? processPath : null;
+    }
+
+    // ── Binary shortcuts.vdf editing ─────────────────────────────────────────
+    // Steam rewrites shortcuts.vdf itself, so entries can carry fields BlueStar never wrote
+    // (LastPlayTime, tags, user edits). Updating an entry therefore rewrites only the fields
+    // BlueStar owns and copies every other field through byte for byte.
+
+    private sealed class VdfField
+    {
+        public required byte Type { get; init; }
+        public required string Key { get; init; }
+        public string? StringValue { get; set; }
+        public uint IntValue { get; set; }
+        public List<VdfField>? Children { get; set; }
+        public byte[]? RawBytes { get; init; }
+    }
+
+    private static string ReadVdfCString(byte[] raw, ref int pos)
+    {
+        var start = pos;
+        while (pos < raw.Length && raw[pos] != 0) pos++;
+        if (pos >= raw.Length) throw new InvalidDataException("Unterminated VDF string");
+        var value = Encoding.UTF8.GetString(raw, start, pos - start);
+        pos++; // NUL terminator
+        return value;
+    }
+
+    private static List<VdfField> ReadVdfFields(byte[] raw, ref int pos)
+    {
+        var fields = new List<VdfField>();
+        while (true)
+        {
+            if (pos >= raw.Length) throw new InvalidDataException("Truncated VDF object");
+            var fieldStart = pos;
+            var type = raw[pos++];
+            if (type == 8) return fields; // end of object
+
+            var key = ReadVdfCString(raw, ref pos);
+            var field = new VdfField { Type = type, Key = key };
+            switch (type)
+            {
+                case 0: // nested object
+                    field.Children = ReadVdfFields(raw, ref pos);
+                    break;
+                case 1: // string
+                    field.StringValue = ReadVdfCString(raw, ref pos);
+                    break;
+                case 2: // int32
+                case 3: // float32 (kept raw)
+                case 4: // pointer (kept raw)
+                case 6: // color (kept raw)
+                    if (pos + 4 > raw.Length) throw new InvalidDataException("Truncated VDF number");
+                    field.IntValue = BitConverter.ToUInt32(raw, pos);
+                    pos += 4;
+                    break;
+                case 5: // wide string, double-NUL terminated (kept raw)
+                    while (pos + 1 < raw.Length && (raw[pos] != 0 || raw[pos + 1] != 0)) pos += 2;
+                    if (pos + 1 >= raw.Length) throw new InvalidDataException("Unterminated VDF wide string");
+                    pos += 2;
+                    break;
+                case 7: // uint64 (kept raw)
+                case 9: // int64 (kept raw)
+                    if (pos + 8 > raw.Length) throw new InvalidDataException("Truncated VDF number");
+                    pos += 8;
+                    break;
+                default:
+                    throw new InvalidDataException($"Unsupported VDF field type {type}");
+            }
+
+            field = new VdfField
+            {
+                Type = field.Type,
+                Key = field.Key,
+                StringValue = field.StringValue,
+                IntValue = field.IntValue,
+                Children = field.Children,
+                RawBytes = raw[fieldStart..pos],
+            };
+            fields.Add(field);
+        }
+    }
+
+    private static void WriteVdfField(BinaryWriter bw, VdfField field, bool modified)
+    {
+        if (!modified && field.RawBytes != null)
+        {
+            bw.Write(field.RawBytes);
+            return;
+        }
+
+        bw.Write(field.Type);
+        bw.Write(Encoding.UTF8.GetBytes(field.Key));
+        bw.Write((byte)0);
+        switch (field.Type)
+        {
+            case 0:
+                foreach (var child in field.Children ?? [])
+                    WriteVdfField(bw, child, modified: false);
+                bw.Write((byte)8);
+                break;
+            case 1:
+                bw.Write(Encoding.UTF8.GetBytes(field.StringValue ?? ""));
+                bw.Write((byte)0);
+                break;
+            default:
+                bw.Write(field.IntValue);
+                break;
+        }
+    }
+
+    private static VdfField StringField(string key, string value)
+        => new() { Type = 1, Key = key, StringValue = value };
+
+    /// <summary>
+    /// Rewrites the entry for <paramref name="appName"/>/<paramref name="shortcutAppId"/> in place,
+    /// or appends a new entry when none matches. Matching by appid is what lets a shortcut created
+    /// against the game exe be retargeted at BlueStar without duplicating it or losing its playtime.
+    /// Returns null when the existing file cannot be parsed, so the caller leaves it untouched.
+    /// </summary>
+    private static byte[]? UpsertSteamShortcutEntry(
+        byte[] raw, string appName, string exePath, string startDir,
+        string? iconPath, string? launchOptions, uint shortcutAppId)
+    {
+        try
+        {
+            var pos = 0;
+            if (raw.Length == 0 || raw[pos++] != 0) return null;
+            if (!string.Equals(ReadVdfCString(raw, ref pos), "shortcuts", StringComparison.OrdinalIgnoreCase))
+                return null;
+            var entries = ReadVdfFields(raw, ref pos);
+
+            VdfField? match = null;
+            foreach (var entry in entries)
+            {
+                var fields = entry.Children ?? [];
+                var entryAppId = fields.FirstOrDefault(f => f.Type == 2 &&
+                    string.Equals(f.Key, "appid", StringComparison.OrdinalIgnoreCase))?.IntValue;
+                var entryName = fields.FirstOrDefault(f => f.Type == 1 &&
+                    string.Equals(f.Key, "AppName", StringComparison.OrdinalIgnoreCase))?.StringValue;
+                var entryExe = fields.FirstOrDefault(f => f.Type == 1 &&
+                    string.Equals(f.Key, "Exe", StringComparison.OrdinalIgnoreCase))?.StringValue;
+                var entryLaunchOptions = fields.FirstOrDefault(f => f.Type == 1 &&
+                    string.Equals(f.Key, "LaunchOptions", StringComparison.OrdinalIgnoreCase))?.StringValue;
+
+                if (entryAppId == shortcutAppId
+                    || (string.Equals(entryName, appName, StringComparison.OrdinalIgnoreCase)
+                        && (string.Equals(entryExe?.Trim('"'), exePath, StringComparison.OrdinalIgnoreCase)
+                            || (!string.IsNullOrWhiteSpace(launchOptions)
+                                && string.Equals(entryLaunchOptions, launchOptions, StringComparison.Ordinal)))))
+                {
+                    match = entry;
+                    break;
+                }
+            }
+
+            if (match == null)
+            {
+                // Append before the root terminator, leaving every existing entry byte-identical.
+                var nextIndex = entries
+                    .Select(e => int.TryParse(e.Key, out var n) ? n + 1 : 0)
+                    .DefaultIfEmpty(0)
+                    .Max();
+                var entryBytes = BuildVdfEntry(nextIndex, appName, exePath, startDir, iconPath, launchOptions, shortcutAppId);
+                // The file ends with two terminators: one closes "shortcuts", one closes the root.
+                // The new entry goes before both, inside the shortcuts object.
+                if (raw.Length < 2 || raw[^1] != 8 || raw[^2] != 8) return null;
+                return [.. raw[..^2], .. entryBytes, 8, 8];
+            }
+            else
+            {
+                var fields = match.Children ??= [];
+                var owned = new Dictionary<string, VdfField>(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["appid"] = new() { Type = 2, Key = "appid", IntValue = shortcutAppId },
+                    ["AppName"] = StringField("AppName", appName),
+                    ["Exe"] = StringField("Exe", $"\"{exePath}\""),
+                    ["StartDir"] = StringField("StartDir", $"\"{FormatStartDir(startDir)}\""),
+                    ["LaunchOptions"] = StringField("LaunchOptions", launchOptions ?? ""),
+                };
+                if (!string.IsNullOrWhiteSpace(iconPath))
+                    owned["icon"] = StringField("icon", iconPath);
+
+                for (var i = 0; i < fields.Count; i++)
+                {
+                    if (owned.TryGetValue(fields[i].Key, out var replacement))
+                    {
+                        fields[i] = replacement;
+                        owned.Remove(fields[i].Key);
+                    }
+                }
+                // Fields Steam dropped (or never wrote) go before the tags object, where Steam puts them.
+                var insertAt = fields.FindIndex(f => f.Type == 0);
+                if (insertAt < 0) insertAt = fields.Count;
+                foreach (var missing in owned.Values)
+                    fields.Insert(insertAt++, missing);
+            }
+
+            using var ms = new MemoryStream();
+            using var bw = new BinaryWriter(ms);
+            bw.Write((byte)0);
+            bw.Write(Encoding.UTF8.GetBytes("shortcuts"));
+            bw.Write((byte)0);
+            foreach (var entry in entries)
+            {
+                // Only the matched entry is rewritten; every other entry keeps its exact bytes.
+                var isMatch = ReferenceEquals(entry, match);
+                bw.Write(entry.Type);
+                bw.Write(Encoding.UTF8.GetBytes(entry.Key));
+                bw.Write((byte)0);
+                foreach (var field in entry.Children ?? [])
+                    WriteVdfField(bw, field, modified: isMatch && field.RawBytes == null);
+                bw.Write((byte)8);
+            }
+            bw.Write((byte)8); // end of "shortcuts"
+            bw.Write((byte)8); // end of root
+            bw.Flush();
+            return ms.ToArray();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     /// <summary>
     /// Adds or updates a non-Steam game shortcut in a specific user's shortcuts.vdf.
     /// </summary>
-    public static bool AddSteamShortcutToUser(string vdfPath, string appName, string exePath, string startDir, string? iconPath = null, string? launchOptions = null)
+    public static bool AddSteamShortcutToUser(string vdfPath, string appName, string exePath, string startDir, string? iconPath = null, string? launchOptions = null, uint? shortcutAppId = null)
     {
         try
         {
@@ -429,39 +683,13 @@ public static class ShortcutHelper
                 raw = [0x00, 0x73, 0x68, 0x6f, 0x72, 0x74, 0x63, 0x75, 0x74, 0x73, 0x00, 0x08, 0x08];
             }
 
-            var appNameBytes = Encoding.UTF8.GetBytes(appName);
-            var exeBytes = Encoding.UTF8.GetBytes(exePath);
+            var appId = shortcutAppId ?? (ComputeCrc32(exePath + appName) | 0x80000000);
+            var updated = UpsertSteamShortcutEntry(raw, appName, exePath, startDir, iconPath, launchOptions, appId);
+            if (updated == null)
+                return false; // Unparseable shortcuts.vdf: leave Steam's file exactly as it was.
 
-            // Check if already added
-            if (ContainsSequence(raw, appNameBytes) && ContainsSequence(raw, exeBytes))
-            {
-                return true; // Already registered
-            }
-
-            // Count existing entries by counting \x01AppName\x00 headers
-            var appNameHeader = Encoding.UTF8.GetBytes("\x01AppName\x00");
-            int index = CountSequenceOccurrences(raw, appNameHeader);
-
-            var entryBytes = BuildVdfEntry(index, appName, exePath, startDir, iconPath, launchOptions);
-
-            // Strip the trailing 2-byte VDF footer (\x08\x08)
-            int endPos = raw.Length;
-            if (endPos >= 2 && raw[endPos - 1] == 0x08 && raw[endPos - 2] == 0x08)
-            {
-                endPos -= 2;
-            }
-            else if (endPos >= 1 && raw[endPos - 1] == 0x08)
-            {
-                endPos -= 1;
-            }
-
-            var newRaw = new byte[endPos + entryBytes.Length + 2];
-            Buffer.BlockCopy(raw, 0, newRaw, 0, endPos);
-            Buffer.BlockCopy(entryBytes, 0, newRaw, endPos, entryBytes.Length);
-            newRaw[^2] = 0x08;
-            newRaw[^1] = 0x08;
-
-            File.WriteAllBytes(vdfPath, newRaw);
+            if (!updated.AsSpan().SequenceEqual(raw))
+                File.WriteAllBytes(vdfPath, updated);
             return true;
         }
         catch
@@ -769,8 +997,46 @@ public static class ShortcutHelper
         }
     }
 
+    /// <summary>What a Steam shortcut entry should point at, and the id Steam keys its playtime by.</summary>
+    public sealed record SteamShortcutTarget(
+        string ExePath, string StartDir, string? LaunchOptions, uint ShortcutAppId, bool ViaBlueStar);
+
     /// <summary>
-    /// Adds a shortcut for the game executable across all local Steam user profiles, along with downloaded artwork and icon.
+    /// Decides the target of a Steam shortcut. With an instance id, the shortcut starts BlueStar
+    /// headless (<c>--launch &lt;instanceId&gt; --via-steam-shortcut</c>) instead of the game exe: BlueStar stays alive for
+    /// the whole session (including launcher handoffs), so Steam credits playtime to the shortcut
+    /// rather than to a temporary entry for the game's real AppID. The shortcut id is still derived
+    /// from the game exe and name, preserving playtime/artwork of shortcuts created the old way.
+    /// Custom launch options are arguments for the game exe, so they keep the direct target.
+    /// </summary>
+    public static SteamShortcutTarget ResolveSteamShortcutTarget(
+        string targetExePath, string shortcutName, string? launchOptions, Guid? instanceId, string? blueStarLauncherPath)
+    {
+        var shortcutAppId = ComputeCrc32(targetExePath + shortcutName) | 0x80000000;
+        if (instanceId.HasValue
+            && string.IsNullOrWhiteSpace(launchOptions)
+            && !string.IsNullOrWhiteSpace(blueStarLauncherPath)
+            && File.Exists(blueStarLauncherPath))
+        {
+            return new SteamShortcutTarget(
+                blueStarLauncherPath,
+                Path.GetDirectoryName(blueStarLauncherPath) ?? "",
+                $"--launch {instanceId.Value} --via-steam-shortcut",
+                shortcutAppId,
+                ViaBlueStar: true);
+        }
+
+        return new SteamShortcutTarget(
+            targetExePath,
+            Path.GetDirectoryName(targetExePath) ?? "",
+            launchOptions,
+            shortcutAppId,
+            ViaBlueStar: false);
+    }
+
+    /// <summary>
+    /// Adds a shortcut for the game across all local Steam user profiles, along with downloaded artwork and icon.
+    /// When the instance is known, the shortcut launches through BlueStar (see ResolveSteamShortcutTarget).
     /// </summary>
     public static async Task<(bool Success, int UpdatedUsers, string Message)> AddSteamShortcutsAsync(
         string targetExePath,
@@ -805,8 +1071,9 @@ public static class ShortcutHelper
             return (false, 0, "No Steam user profiles found in userdata.");
         }
 
-        var startDir = Path.GetDirectoryName(targetExePath) ?? "";
-        uint shortcutAppId32 = ComputeCrc32(targetExePath + shortcutName) | 0x80000000;
+        var target = ResolveSteamShortcutTarget(
+            targetExePath, shortcutName, launchOptions, instanceId, ResolveBlueStarLauncherPath());
+        uint shortcutAppId32 = target.ShortcutAppId;
         int successCount = 0;
 
         // If an instanceId is provided, first check / deploy from instance artwork directory
@@ -882,7 +1149,7 @@ public static class ShortcutHelper
             }
 
             // 3. Add to shortcuts.vdf with effectiveIconPath
-            if (AddSteamShortcutToUser(vdfPath, shortcutName, targetExePath, startDir, effectiveIconPath, launchOptions))
+            if (AddSteamShortcutToUser(vdfPath, shortcutName, target.ExePath, target.StartDir, effectiveIconPath, target.LaunchOptions, target.ShortcutAppId))
             {
                 successCount++;
             }
@@ -950,45 +1217,6 @@ public static class ShortcutHelper
         {
             return false;
         }
-    }
-
-    private static bool ContainsSequence(byte[] source, byte[] pattern)
-    {
-        if (source.Length < pattern.Length || pattern.Length == 0) return false;
-        for (int i = 0; i <= source.Length - pattern.Length; i++)
-        {
-            bool match = true;
-            for (int j = 0; j < pattern.Length; j++)
-            {
-                if (source[i + j] != pattern[j])
-                {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) return true;
-        }
-        return false;
-    }
-
-    private static int CountSequenceOccurrences(byte[] source, byte[] pattern)
-    {
-        if (source.Length < pattern.Length || pattern.Length == 0) return 0;
-        int count = 0;
-        for (int i = 0; i <= source.Length - pattern.Length; i++)
-        {
-            bool match = true;
-            for (int j = 0; j < pattern.Length; j++)
-            {
-                if (source[i + j] != pattern[j])
-                {
-                    match = false;
-                    break;
-                }
-            }
-            if (match) count++;
-        }
-        return count;
     }
 
     /// <summary>

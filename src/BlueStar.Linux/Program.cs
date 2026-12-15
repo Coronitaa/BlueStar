@@ -1,6 +1,7 @@
 using Avalonia;
 using BlueStar.Core.Interfaces;
 using BlueStar.Infrastructure;
+using BlueStar.Infrastructure.Cli;
 using BlueStar.Infrastructure.Launcher;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -15,9 +16,19 @@ public static class Program
     [STAThread]
     public static int Main(string[] args)
     {
-        Services = BuildServices(console: args.Contains(HeadlessLaunch.Switch) || args.Contains(SelfTest.Switch));
+        // CLI mode keeps stdout clean for --json: logs go to the file only.
+        Services = BuildServices(console: !BlueStarCli.IsCliInvocation(args)
+            && (args.Contains(HeadlessLaunch.Switch) || args.Contains(SelfTest.Switch)));
         try
         {
+            if (BlueStarCli.IsCliInvocation(args))
+            {
+                return Services.GetRequiredService<BlueStarCli>()
+                    .RunAsync(args[1..], Console.Out, Console.Error, Console.In,
+                        interactive: !Console.IsInputRedirected)
+                    .GetAwaiter().GetResult();
+            }
+
             var launchAt = Array.IndexOf(args, HeadlessLaunch.Switch);
             if (launchAt >= 0)
             {
@@ -30,7 +41,8 @@ public static class Program
                     Services.GetRequiredService<IInstanceManager>(),
                     Services.GetRequiredService<IGameLauncher>(),
                     args[launchAt + 1],
-                    Console.Out).GetAwaiter().GetResult();
+                    Console.Out,
+                    viaSteamShortcut: args.Contains(HeadlessLaunch.ViaSteamShortcutSwitch)).GetAwaiter().GetResult();
             }
 
             var selfTestAt = Array.IndexOf(args, SelfTest.Switch);

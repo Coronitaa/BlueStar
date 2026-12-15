@@ -190,6 +190,108 @@ public class ShortcutHelperTests
     }
 
     [Fact]
+    public void ResolveSteamShortcutTarget_WithInstance_RoutesThroughBlueStarAndPreservesShortcutId()
+    {
+        var launcher = Path.Combine(Path.GetTempPath(), "BlueStar_" + Guid.NewGuid().ToString("N") + ".exe");
+        File.WriteAllText(launcher, "dummy");
+        try
+        {
+            var instanceId = Guid.NewGuid();
+            var target = ShortcutHelper.ResolveSteamShortcutTarget(
+                @"C:\Games\Game\game.exe", "Game", launchOptions: null, instanceId, launcher);
+
+            target.ViaBlueStar.Should().BeTrue();
+            target.ExePath.Should().Be(launcher);
+            target.StartDir.Should().Be(Path.GetDirectoryName(launcher));
+            target.LaunchOptions.Should().Be($"--launch {instanceId} --via-steam-shortcut");
+            // Same id the direct shortcut had, so Steam keeps its local playtime and artwork.
+            target.ShortcutAppId.Should().Be(
+                ShortcutHelper.ComputeCrc32(@"C:\Games\Game\game.exe" + "Game") | 0x80000000);
+        }
+        finally
+        {
+            File.Delete(launcher);
+        }
+    }
+
+    [Fact]
+    public void ResolveSteamShortcutTarget_WithCustomLaunchOptions_KeepsDirectTarget()
+    {
+        var target = ShortcutHelper.ResolveSteamShortcutTarget(
+            @"C:\Games\Game\game.exe", "Game", "-windowed", Guid.NewGuid(), @"C:\BlueStar\BlueStar.exe");
+
+        target.ViaBlueStar.Should().BeFalse();
+        target.ExePath.Should().Be(@"C:\Games\Game\game.exe");
+        target.LaunchOptions.Should().Be("-windowed");
+    }
+
+    [Fact]
+    public void AddSteamShortcutToUser_RetargetsExistingEntry_PreservingAppIdAndLastPlayTime()
+    {
+        var tempVdf = Path.Combine(Path.GetTempPath(), "shortcuts_retarget_" + Guid.NewGuid() + ".vdf");
+        try
+        {
+            // Existing direct shortcut, as older BlueStar versions wrote it, with playtime recorded.
+            ShortcutHelper.AddSteamShortcutToUser(tempVdf, "Game One", @"C:\Games\Game1\game.exe", @"C:\Games\Game1")
+                .Should().BeTrue();
+            ShortcutHelper.AddSteamShortcutToUser(tempVdf, "Game Two", @"C:\Games\Game2\game.exe", @"C:\Games\Game2")
+                .Should().BeTrue();
+
+            var raw = File.ReadAllBytes(tempVdf);
+            var marker = System.Text.Encoding.UTF8.GetBytes("LastPlayTime\0");
+            var at = -1;
+            for (var i = 0; i + marker.Length <= raw.Length; i++)
+            {
+                if (raw.AsSpan(i, marker.Length).SequenceEqual(marker)) { at = i + marker.Length; break; }
+            }
+            at.Should().BeGreaterThan(0);
+            BitConverter.GetBytes(123456u).CopyTo(raw, at);
+            File.WriteAllBytes(tempVdf, raw);
+
+            var instanceId = Guid.NewGuid();
+            var target = ShortcutHelper.ResolveSteamShortcutTarget(
+                @"C:\Games\Game1\game.exe", "Game One", null, instanceId, @"C:\BlueStar\BlueStar.exe");
+            // Resolve only routes when the launcher exists; pass its fields explicitly here.
+            ShortcutHelper.AddSteamShortcutToUser(
+                    tempVdf, "Game One", @"C:\BlueStar\BlueStar.exe", @"C:\BlueStar",
+                    iconPath: @"C:\Games\Game1\game.exe",
+                    launchOptions: $"--launch {instanceId} --via-steam-shortcut",
+                    shortcutAppId: target.ShortcutAppId)
+                .Should().BeTrue();
+
+            var updated = File.ReadAllBytes(tempVdf);
+            var text = System.Text.Encoding.UTF8.GetString(updated);
+            text.Should().Contain("Game Two", "other shortcuts are left alone");
+            text.Split("Game One").Length.Should().Be(2, "the entry is updated, not duplicated");
+            text.Should().Contain(@"C:\BlueStar\BlueStar.exe");
+            text.Should().Contain($"--launch {instanceId} --via-steam-shortcut");
+            text.Should().NotContain(@"""C:\Games\Game1\game.exe""", "the Exe field no longer points at the game");
+            var updatedAt = -1;
+            for (var i = 0; i + marker.Length <= updated.Length; i++)
+            {
+                if (updated.AsSpan(i, marker.Length).SequenceEqual(marker)) { updatedAt = i + marker.Length; break; }
+            }
+            updatedAt.Should().BeGreaterThan(0);
+            BitConverter.ToUInt32(updated, updatedAt).Should().Be(123456u, "Steam's LastPlayTime survives the retarget");
+            updated[^1].Should().Be(0x08);
+
+            // Repeating the same update is a no-op.
+            ShortcutHelper.AddSteamShortcutToUser(
+                    tempVdf, "Game One", @"C:\BlueStar\BlueStar.exe", @"C:\BlueStar",
+                    iconPath: @"C:\Games\Game1\game.exe",
+                    launchOptions: $"--launch {instanceId} --via-steam-shortcut",
+                    shortcutAppId: target.ShortcutAppId)
+                .Should().BeTrue();
+            File.ReadAllBytes(tempVdf).Should().Equal(updated);
+        }
+        finally
+        {
+            if (File.Exists(tempVdf)) File.Delete(tempVdf);
+            if (File.Exists($"{tempVdf}.bak")) File.Delete($"{tempVdf}.bak");
+        }
+    }
+
+    [Fact]
     public async Task InstallSteamGridArtworkAsync_WithValidAppId_CreatesGridFolder()
     {
         // Arrange

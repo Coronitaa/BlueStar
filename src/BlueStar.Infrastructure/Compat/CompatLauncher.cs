@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using BlueStar.Core.Helpers;
 using BlueStar.Core.Models;
+using BlueStar.Infrastructure.Launcher;
 using BlueStar.Infrastructure.Storage;
 using Microsoft.Extensions.Logging;
 
@@ -42,7 +43,8 @@ public sealed class CompatLauncher
         var umu = CompatRunnerLocator.FindUmuRun(_home, path);
         var health = CompatHealth.Check(umu, path, CompatHealth.ReadProcFile);
         var protons = CompatRunnerLocator.FindProtons(_home, steamRoot);
-        return Plan(settings, instance, exePath, CompatPrefix.For(instance, _home, steamRoot), steamRoot ?? Path.Combine(_home, ".steam", "steam"), umu, health, protons);
+        var viaSteamShortcut = Environment.GetEnvironmentVariable(HeadlessLaunch.ViaSteamShortcutEnv) == "1";
+        return Plan(settings, instance, exePath, CompatPrefix.For(instance, _home, steamRoot), steamRoot ?? Path.Combine(_home, ".steam", "steam"), umu, health, protons, viaSteamShortcut);
     }
 
     /// <summary>Decision logic without touching the machine, for tests.</summary>
@@ -54,9 +56,13 @@ public sealed class CompatLauncher
         string steamRoot,
         string? umuRun,
         CompatHealth health,
-        IReadOnlyList<ProtonInstall> protons)
+        IReadOnlyList<ProtonInstall> protons,
+        bool viaSteamShortcut = false)
     {
-        if (settings.Strategy == CompatLaunchStrategy.ThroughSteam)
+        // Steam already started us through the shortcut: handing the launch back to Steam would
+        // restart the same shortcut forever, so run the game under Proton/umu ourselves. Steam
+        // still tracks this process tree, which is the point of routing the shortcut via BlueStar.
+        if (settings.Strategy == CompatLaunchStrategy.ThroughSteam && !viaSteamShortcut)
             return ThroughSteam(instance, exePath);
 
         var exeDir = Path.GetDirectoryName(exePath)!;
@@ -65,7 +71,7 @@ public sealed class CompatLauncher
         var args = new List<string> { exePath };
         args.AddRange(SplitArguments(instance.LaunchArguments));
 
-        if (settings.Strategy == CompatLaunchStrategy.Umu && health.CanUseUmu)
+        if (settings.Strategy != CompatLaunchStrategy.ProtonDirect && health.CanUseUmu)
         {
             var env = CompatEnvironmentBuilder.ForUmu(settings, instance, prefix, overrides);
             return new CompatCommand(CompatLaunchStrategy.Umu, umuRun!, args, env, prefix, chosenProton?.WineServer);
@@ -73,7 +79,9 @@ public sealed class CompatLauncher
 
         var notice = settings.Strategy == CompatLaunchStrategy.Umu
             ? $"Started with Proton directly because {health.FallbackReason}."
-            : null;
+            : settings.Strategy == CompatLaunchStrategy.ThroughSteam
+                ? "Started from the Steam shortcut, so BlueStar runs the game under Proton itself."
+                : null;
         if (chosenProton == null)
             throw new InvalidOperationException("No Proton found. Install Proton from Steam (Library > Tools) or GE-Proton into compatibilitytools.d.");
 
@@ -99,8 +107,9 @@ public sealed class CompatLauncher
     }
 
     /// <summary>
-    /// Steam-owned games start by AppId. Anything else must already be a Steam shortcut ("Add to Steam") with the same
-    /// exe and name: Steam derives the shortcut id from them, as <see cref="ShortcutHelper"/> does when writing it.
+    /// Steam-owned games start by AppId. Anything else must already be a Steam shortcut ("Add to Steam"):
+    /// its id is derived from the game exe and name and preserved even though the shortcut now points
+    /// at BlueStar --launch, as <see cref="ShortcutHelper"/> writes it.
     /// </summary>
     private static CompatCommand ThroughSteam(GameInstance instance, string exePath)
     {

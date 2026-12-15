@@ -316,7 +316,17 @@
                         <ProgressBar Grid.Row="2"
                                      Value="{Binding CurrentActiveDownload.Percentage}"
                                      Maximum="100"
-                                     Style="{StaticResource DownloadProgressBar}"/>
+                                     Style="{StaticResource DownloadProgressBar}">
+                            <ProgressBar.Style>
+                                <Style TargetType="ProgressBar" BasedOn="{StaticResource DownloadProgressBar}">
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding CurrentActiveDownload.IsNonDownloadOperation}" Value="True">
+                                            <Setter Property="Foreground" Value="{StaticResource InfoBrush}"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </ProgressBar.Style>
+                        </ProgressBar>
 
                         <Grid Grid.Row="4">
                             <Grid.ColumnDefinitions>
@@ -324,7 +334,7 @@
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
                             <TextBlock Grid.Column="0" Text="{Binding CurrentActiveDownload.FormattedProgress}" Style="{StaticResource Caption}"/>
-                            <TextBlock Grid.Column="1" Text="{Binding CurrentActiveDownload.FormattedSpeed}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource AccentBrush}"/>
+                            <TextBlock Grid.Column="1" Text="{Binding CurrentActiveDownload.OperationLabel}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource AccentBrush}"/>
                         </Grid>
                     </Grid>
                 </Border>

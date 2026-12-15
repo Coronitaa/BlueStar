@@ -480,7 +480,7 @@
     <sys:String x:Key="String_DownloadingGame">📥 Downloading {0}</sys:String>
     <sys:String x:Key="String_TabOverview">Overview</sys:String>
     <sys:String x:Key="String_TabFilesDepots">Files &amp; Depots</sys:String>
-    <sys:String x:Key="String_TabDlcs">DLCs &amp; Unlocker</sys:String>
+    <sys:String x:Key="String_TabDlcs">DLCs &amp; Import DLCs</sys:String>
     <sys:String x:Key="String_TabMods">Mods</sys:String>
     <sys:String x:Key="String_TabEmulator">Emulator</sys:String>
     <sys:String x:Key="String_TabPrerequisites">Prerequisites</sys:String>
@@ -546,12 +546,12 @@
     <sys:String x:Key="String_CsRinRuThreadBtn">cs.rin.ru Thread &amp; Depots Search</sys:String>
     <sys:String x:Key="String_DepotBoxHubBtn">DepotBox Hub</sys:String>
     <sys:String x:Key="String_OpenManifestsFolderBtn">Open Instance Manifests Folder</sys:String>
-    <sys:String x:Key="String_DlcsHeaderTitle">Downloadable Content &amp; SmokeAPI Unlocker</sys:String>
+    <sys:String x:Key="String_DlcsHeaderTitle">Downloadable Content &amp; Import DLCs</sys:String>
     <sys:String x:Key="String_DlcsHeaderDesc">Unlock DLC entitlements and install downloadable DLC depots via SmokeAPI / CreamAPI.</sys:String>
     <sys:String x:Key="String_DownloadAndInstallDlcs">Download &amp; Install DLCs</sys:String>
     <sys:String x:Key="String_InstallDlcs">Install DLCs</sys:String>
     <sys:String x:Key="String_Uninstall">Uninstall</sys:String>
-    <sys:String x:Key="String_UninstallDlcUnlockerBtn">Uninstall Unlocker</sys:String>
+    <sys:String x:Key="String_UninstallDlcUnlockerBtn">Uninstall Import DLCs</sys:String>
     <sys:String x:Key="String_SelectAllDlcs">Select All</sys:String>
     <sys:String x:Key="String_DeselectAllDlcs">Deselect All</sys:String>
     <sys:String x:Key="String_DlcsBottomNotice">Downloads DLC content files (if required) and registers emulator/SmokeAPI hooks automatically.</sys:String>
@@ -852,11 +852,12 @@
     <sys:String x:Key="String_SelectBtn">Select</sys:String>
     <sys:String x:Key="String_ConfirmAssociationBtn">Confirm Association</sys:String>
     <sys:String x:Key="String_AssociateBtn">Associate</sys:String>
-    <sys:String x:Key="String_DlcWarningModalTitle">Confirm DLC Unlocker Setup</sys:String>
+    <sys:String x:Key="String_DlcWarningModalTitle">Confirm Import DLCs Setup</sys:String>
+    <sys:String x:Key="String_ImportDlcsDisclaimer">Import only DLCs you own; BlueStar's developers are not responsible for misuse of this tool.</sys:String>
     <sys:String x:Key="String_NoDlcsInDatabaseTitle">No DLCs registered in database</sys:String>
     <sys:String x:Key="String_NoDlcsRegisteredTitle">No DLCs registered in database</sys:String>
-    <sys:String x:Key="String_NoDlcsInDatabaseDesc">No specific DLC entries were found for this game in the database. Installing the DLC Unlocker (SmokeAPI / CreamAPI) will integrate the generic wrapper into the game directory to unlock any present or unlisted DLCs. Do you want to proceed?</sys:String>
-    <sys:String x:Key="String_NoDlcsRegisteredDesc">No specific DLC entries were found for this game in the database. Installing the DLC Unlocker (SmokeAPI / CreamAPI) will integrate the generic wrapper into the game directory to unlock any present or unlisted DLCs. Do you want to proceed?</sys:String>
+    <sys:String x:Key="String_NoDlcsInDatabaseDesc">No specific DLC entries were found for this game in the database. Installing Import DLCs (SmokeAPI / CreamAPI) will integrate the generic wrapper into the game directory to import any present or unlisted DLCs you own. Import only DLCs you own; BlueStar's developers are not responsible for misuse of this tool. Do you want to proceed?</sys:String>
+    <sys:String x:Key="String_NoDlcsRegisteredDesc">No specific DLC entries were found for this game in the database. Installing Import DLCs (SmokeAPI / CreamAPI) will integrate the generic wrapper into the game directory to import any present or unlisted DLCs you own. Import only DLCs you own; BlueStar's developers are not responsible for misuse of this tool. Do you want to proceed?</sys:String>
     <sys:String x:Key="String_InstallAnywayBtn">Install Anyway</sys:String>
     <sys:String x:Key="String_SteamRequiredModalTitle">Steam Required for Online Features</sys:String>
     <sys:String x:Key="String_SteamRequiredModalDesc">Steam is currently not running in the background. To access online multiplayer lobbies and invitations via Spacewar (AppID 480), Steam must be running.</sys:String>
@@ -1112,7 +1113,7 @@
     <sys:String x:Key="String_OverviewStatusDesc">What this instance has installed right now.</sys:String>
     <sys:String x:Key="String_OverviewUpdateBadge">UPDATE</sys:String>
     <sys:String x:Key="String_OverviewActiveBadge">ACTIVE</sys:String>
-    <sys:String x:Key="String_OverviewUnlockerLabel">DLC unlocker</sys:String>
+    <sys:String x:Key="String_OverviewUnlockerLabel">Import DLCs</sys:String>
     <sys:String x:Key="String_OverviewNoEmulator">None installed</sys:String>
     <sys:String x:Key="String_OverviewNoUnlocker">Not installed</sys:String>
     <sys:String x:Key="String_OverviewNoMods">None installed</sys:String>
@@ -1178,7 +1179,7 @@
     <sys:String x:Key="String_InstallModalSelectAllDlcs">Select all DLCs</sys:String>
     <sys:String x:Key="String_InstallModalNoDlcs">No additional DLCs found for this title.</sys:String>
     <sys:String x:Key="String_InstallModalDlcsCountFormat">{0} DLC(s) available</sys:String>
-    <sys:String x:Key="String_InstallModalEmulatorTitle">Emulator &amp; DLC Unlocker</sys:String>
+    <sys:String x:Key="String_InstallModalEmulatorTitle">Emulator &amp; Import DLCs</sys:String>
     <sys:String x:Key="String_InstallModalDlcMethodLabel">DLC unlocker method:</sys:String>
     <sys:String x:Key="String_InstallModalCreamApiDesc">CreamAPI (Default / Recommended)</sys:String>
     <sys:String x:Key="String_InstallModalSmokeApiDesc">SmokeAPI (Modern Steam emulation)</sys:String>
@@ -1199,7 +1200,7 @@
     <sys:String x:Key="String_InstallModalForceDlcTitle">Force DLC unlocker?</sys:String>
     <sys:String x:Key="String_InstallModalForceDlcDesc">No DLCs were detected or selected for this game. The unlocker will still be installed and will try to unlock any DLC present or unlisted for this title. Do you want to force it?</sys:String>
     <sys:String x:Key="String_InstallModalForceDlcConfirm">Force installation</sys:String>
-    <sys:String x:Key="String_DlcMethodSettingTitle">DLC Unlocker Method</sys:String>
+    <sys:String x:Key="String_DlcMethodSettingTitle">Import DLCs Method</sys:String>
     <sys:String x:Key="String_DlcMethodSettingDesc">Choose whether to use CreamAPI or SmokeAPI to unlock DLC content for this game.</sys:String>
     <sys:String x:Key="String_SteamStartingAndWaiting">Starting Steam and waiting for it to finish loading...</sys:String>
     <sys:String x:Key="String_InstallModalVersionRecommended">Recommended</sys:String>

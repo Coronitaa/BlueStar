@@ -8047,7 +8047,10 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
     private void RecalculateSelectedSize()
     {
-        long depotSum = Depots.Where(d => d.IsSelected).Sum(d => d.Depot.SizeBytes);
+        // Download size is the compressed size when known; SizeBytes is the installed size.
+        // Mixing them is what promised 15 GB and then downloaded 33 GB.
+        long depotSum = Depots.Where(d => d.IsSelected)
+            .Sum(d => d.Depot.DownloadSizeBytes > 0 ? d.Depot.DownloadSizeBytes : d.Depot.SizeBytes);
 
         TotalSelectedSizeBytes = depotSum;
         TotalSelectedSizeFormatted = FormatFileSize(depotSum);
@@ -8636,7 +8639,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                     item.IsUnlocked = false;
                 }
 
-                _notificationService?.ShowInfo("DLC Unlocker Uninstalled", $"DLC wrapper was successfully removed for {Instance.Name}.");
+                _notificationService?.ShowInfo("Import DLCs Uninstalled", $"Import DLCs wrapper was successfully removed for {Instance.Name}.");
                 StatusMessage = "✅ DLC unlocker uninstalled successfully.";
             }
         }
@@ -8668,7 +8671,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     public void CancelUnlockDlcs()
     {
         IsDlcWarningModalOpen = false;
-        StatusMessage = "ℹ DLC Unlocker installation cancelled.";
+        StatusMessage = "ℹ Import DLCs installation cancelled.";
     }
 
     [RelayCommand]

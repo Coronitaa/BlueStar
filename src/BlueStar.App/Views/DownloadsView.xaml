@@ -185,7 +185,17 @@
                                 </Grid>
 
                                 <!-- Progress Bar -->
-                                <ProgressBar Grid.Row="2" Value="{Binding Percentage}" Maximum="100" Style="{StaticResource DownloadProgressBar}"/>
+                                <ProgressBar Grid.Row="2" Value="{Binding Percentage}" Maximum="100">
+                                    <ProgressBar.Style>
+                                        <Style TargetType="ProgressBar" BasedOn="{StaticResource DownloadProgressBar}">
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsNonDownloadOperation}" Value="True">
+                                                    <Setter Property="Foreground" Value="{StaticResource InfoBrush}"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </ProgressBar.Style>
+                                </ProgressBar>
 
                                 <!-- Metrics Row -->
                                 <Grid Grid.Row="4">
@@ -207,7 +217,7 @@
                                                Margin="12,0,0,0" Foreground="{StaticResource SecondaryTextBrush}"
                                                Visibility="{Binding IsDownloading, Converter={StaticResource BoolToVisibilityConverter}}"/>
 
-                                    <TextBlock Grid.Column="3" Text="{Binding FormattedSpeed, StringFormat='⬇ {0}'}" Style="{StaticResource CaptionBold}"
+                                    <TextBlock Grid.Column="3" Text="{Binding OperationLabel}" Style="{StaticResource CaptionBold}"
                                                Margin="12,0,0,0" Foreground="{StaticResource AccentBrush}"/>
                                 </Grid>
 

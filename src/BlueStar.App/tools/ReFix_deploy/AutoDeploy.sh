@@ -110,6 +110,95 @@ uninstall_mods() {
     done < <(find "$GAME_DIR" -type f -name '*.refix_orig' 2>/dev/null)
 }
 
+# ---------------------------------------------------------------- DLC tools updater
+# Keeps SmokeAPI (acidicoala/smoke), XStoreUnlocker (Zephkek/XStoreUnlocker),
+# and ScreamAPI (JustinCredible1369/ScreamAPI) updated in bin/tools/<Tool>.
+ensure_dlc_tool() {   # ensure_dlc_tool <smoke|xstore|scream>
+    [ "${REFIX_SKIP_TOOL_UPDATE:-0}" = "1" ] && return 0
+    local tool="$1" repo="" subdir="" label="" ext="zip"
+    case "$tool" in
+        smoke)  repo="acidicoala/smoke"; subdir="tools/SmokeAPI"; label="SmokeAPI"; ext="zip" ;;
+        xstore) repo="Zephkek/XStoreUnlocker"; subdir="tools/XStoreUnlocker"; label="XStoreUnlocker"; ext="zip" ;;
+        scream) repo="JustinCredible1369/ScreamAPI"; subdir="tools/ScreamAPI"; label="ScreamAPI"; ext="rar" ;;
+        *) return 0 ;;
+    esac
+
+    local tool_dir="$BIN/$subdir"
+    local ver_file="$tool_dir/version.txt"
+    local cached_ver=""
+    [ -f "$ver_file" ] && cached_ver="$(tr -d '\r\n' < "$ver_file" 2>/dev/null || true)"
+
+    local meta_tmp tag="" dl_url="" asset_name=""
+    meta_tmp="$(mktemp)"
+    if fetch "https://api.github.com/repos/$repo/releases/latest" "$meta_tmp"; then
+        tag="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$meta_tmp" | head -n 1)"
+        dl_url="$(grep -oE "https://github\.com/$repo/releases/download/[^\"]+\.(${ext}|zip|rar)" "$meta_tmp" | head -n 1 || true)"
+    fi
+    rm -f "$meta_tmp"
+
+    if [ -z "$tag" ] && command -v curl >/dev/null 2>&1; then
+        local loc
+        loc="$(curl -fsSI -o /dev/null -w '%{redirect_url}' "https://github.com/$repo/releases/latest" 2>/dev/null || true)"
+        tag="${loc##*/}"
+        if [ -n "$tag" ] && [ "$tag" != "latest" ]; then
+            case "$tool" in
+                smoke)  asset_name="smoke-$tag.zip" ;;
+                scream) asset_name="Unofficial.Hotfix.for.v4.0.0-rc01.rar" ;;
+                xstore) asset_name="XGameRuntime.zip" ;;
+            esac
+            dl_url="https://github.com/$repo/releases/download/$tag/$asset_name"
+        fi
+    fi
+
+    [ -n "$tag" ] && [ -n "$dl_url" ] || { [ -n "$cached_ver" ] && info "Using cached $label ($cached_ver)"; return 0; }
+    if [ -n "$cached_ver" ] && [ "$cached_ver" = "$tag" ]; then
+        ok "$label is up to date ($cached_ver)"
+        return 0
+    fi
+
+    info "Downloading $label ($tag) from GitHub..."
+    local tmp_dir archive extract_dir
+    tmp_dir="$(mktemp -d)"
+    archive="$tmp_dir/${dl_url##*/}"
+    extract_dir="$tmp_dir/extracted"
+    mkdir -p "$extract_dir" "$tool_dir"
+
+    if fetch "$dl_url" "$archive"; then
+        local extracted=0
+        case "$archive" in
+            *.zip)
+                if command -v unzip >/dev/null 2>&1; then unzip -oq "$archive" -d "$extract_dir" && extracted=1
+                elif command -v bsdtar >/dev/null 2>&1; then bsdtar -xf "$archive" -C "$extract_dir" && extracted=1
+                elif command -v python3 >/dev/null 2>&1; then python3 -m zipfile -e "$archive" "$extract_dir" && extracted=1
+                fi ;;
+            *.rar)
+                if command -v unrar >/dev/null 2>&1; then unrar x -o+ -inul "$archive" "$extract_dir/" && extracted=1
+                elif command -v bsdtar >/dev/null 2>&1; then bsdtar -xf "$archive" -C "$extract_dir" && extracted=1
+                elif command -v 7z >/dev/null 2>&1; then 7z x -y -o"$extract_dir" "$archive" >/dev/null && extracted=1
+                elif tar -xf "$archive" -C "$extract_dir" 2>/dev/null; then extracted=1
+                fi ;;
+        esac
+
+        if [ "$extracted" = 1 ]; then
+            local copied=0 f
+            while IFS= read -r f; do
+                cp -f "$f" "$tool_dir/$(basename "$f")"
+                copied=$((copied + 1))
+            done < <(find "$extract_dir" -type f \( -iname '*.dll' -o -iname '*.zon' -o -iname '*.ini' -o -iname '*.txt' -o -iname '*.json' \) 2>/dev/null)
+            if [ "$copied" -gt 0 ]; then
+                printf '%s' "$tag" > "$ver_file"
+                ok "$label $tag installed into $tool_dir"
+            fi
+        else
+            warn "Could not extract $label ($tag); install unzip/unrar/7z or bsdtar"
+        fi
+    else
+        warn "Could not download $label ($tag) from GitHub"
+    fi
+    rm -rf "$tmp_dir"
+    return 0
+}
+
 # ---------------------------------------------------------------- uninstall
 restore_one() {   # restore_one <dir> <backup name> <live name>
     local dir="$1" backup="$2" live="$3"
@@ -223,15 +312,26 @@ uninstall() {
     done < <({ dirs_with steam_api_original.dll; dirs_with steam_api_valve.dll; dirs_with steam_api_o.dll; } | sort -u)
     while IFS= read -r d; do
         restore_one "$d" EOSSDK_original.dll EOSSDK-Win64-Shipping.dll
-        rm -f "$d/RedboneEOS.dll"
-    done < <({ dirs_with EOSSDK_original.dll; dirs_with RedboneEOS.dll; } | sort -u)
+        restore_one "$d" EOSSDK-Win64-Shipping_o.dll EOSSDK-Win64-Shipping.dll
+        restore_one "$d" EOSSDK-Win32-Shipping_o.dll EOSSDK-Win32-Shipping.dll
+        rm -f "$d/RedboneEOS.dll" "$d/ScreamAPI.config.json" "$d/ScreamAPI.log"
+    done < <({ dirs_with EOSSDK_original.dll; dirs_with EOSSDK-Win64-Shipping_o.dll; dirs_with EOSSDK-Win32-Shipping_o.dll; dirs_with RedboneEOS.dll; } | sort -u)
     while IFS= read -r d; do restore_one "$d" winmm_o.dll winmm.dll; done < <(dirs_with winmm_o.dll)
     while IFS= read -r d; do restore_one "$d" winhttp_original.dll winhttp.dll; done < <(dirs_with winhttp_original.dll)
+    while IFS= read -r d; do
+        if [ -f "$d/.refix_xstore_sys32" ]; then
+            rm -f "$d/XGameRuntime.dll" "$d/XGameRuntime_o.dll" "$d/.refix_xstore_sys32"
+            ok "Removed XStoreUnlocker runtime from $d"
+        else
+            restore_one "$d" XGameRuntime_o.dll XGameRuntime.dll
+        fi
+        rm -f "$d/xstore_unlocker.ini" "$d/xstore_unlocker.log"
+    done < <(dirs_with XGameRuntime_o.dll)
     # ReFix loader proxies and dropped steam_api/EOS DLLs with no original behind them.
     while IFS= read -r f; do
         is_refix "$f" && rm -f "$f" && ok "Removed ReFix $(basename "$f") from $(dirname "$f")"
     done < <(find "$GAME_DIR" -type f \( -iname winmm.dll -o -iname winhttp.dll -o -iname steam_api64.dll -o -iname steam_api.dll -o -iname EOSSDK-Win64-Shipping.dll \) 2>/dev/null)
-    find "$GAME_DIR" -type f \( -name "steam_appid.txt" -o -name "ReFix.ini" -o -name "ReFix.log" -o -name "local_save.txt" -o -name "steam_interfaces.txt" -o -name "refix_steamlink64.dll" -o -name "refix_steamlink.dll" -o -name "refix_steamhost64.exe" -o -name "refix_steamhost.exe" -o -name "refixmod.exe" -o -name "ReFixFusionShared.log" -o -name ".refix_launch_options.txt" \) -delete 2>/dev/null || true
+    find "$GAME_DIR" -type f \( -name "steam_appid.txt" -o -name "ReFix.ini" -o -name "ReFix.log" -o -name "local_save.txt" -o -name "steam_interfaces.txt" -o -name "refix_steamlink64.dll" -o -name "refix_steamlink.dll" -o -name "refix_steamhost64.exe" -o -name "refix_steamhost.exe" -o -name "refixmod.exe" -o -name "ReFixFusionShared.log" -o -name ".refix_launch_options.txt" -o -name "cream_api.ini" -o -name "SmokeAPI.config.json" -o -name "SmokeAPI.json" -o -name "SmokeAPI.log" -o -name "SmokeAPI.cache.json" -o -name "smoke.config.zon" -o -name "smoke.log.jsonl" -o -name "xstore_unlocker.ini" -o -name "xstore_unlocker.log" -o -name "ScreamAPI.config.json" -o -name "ScreamAPI.log" \) -delete 2>/dev/null || true
     find "$GAME_DIR" -type d \( -name "refix_mods" -o -name "steam_settings" -o -name "saves" \) -exec rm -rf {} + 2>/dev/null || true
     # ReFix support tools (Photon Fusion Shared server): only the folder holding ReFix's own server, then its
     # ReFix parent if nothing else is left in it.
@@ -328,10 +428,22 @@ deploy_winhttp_loader() {
 }
 
 deploy_eac() {
-    local eac eos_present=0
+    local eac eos_present=0 bypass="$PRODUCT_BIN/refix_eac_bypass.exe" launcher
+    [ -f "$bypass" ] || bypass="$BIN/refix_eac_bypass.exe"
     eac="$(find "$GAME_DIR" -type f \( -iname '*easyanticheat*' -o -iname '*start_protected_game*' \) -print -quit 2>/dev/null)"
     [ -n "$(dirs_with EOSSDK-Win64-Shipping.dll; dirs_with EOSSDK_original.dll)" ] && eos_present=1
     if [ -n "$eac" ]; then
+        if [ -f "$bypass" ]; then
+            while IFS= read -r launcher; do
+                [ -n "$launcher" ] || continue
+                if ! grep -qa "REFIX_EAC_BYPASS" "$launcher" 2>/dev/null && [ ! -f "${launcher}.refix_orig" ]; then
+                    cp -f "$launcher" "${launcher}.refix_orig"
+                    ok "Backed up EAC launcher -> $(basename "$launcher").refix_orig"
+                fi
+                cp -f "$bypass" "$launcher"
+                ok "Deployed ReFix EAC bypass shim to $launcher"
+            done < <(find "$GAME_DIR" -type f \( -iname 'start_protected_game.exe' -o -iname 'EasyAntiCheat_EOS.exe' \) 2>/dev/null)
+        fi
         if [ "$HAS_NATIVE_STEAM" = 1 ] || [ "$eos_present" = 1 ]; then
             return 0
         fi
@@ -435,8 +547,8 @@ Mode = $emu
 MaskAppId = $mask
 RealAppId = $APP_ID
 Language = english
-BypassLicenseCheck = true
-DLCs = all
+BypassLicenseCheck = $BYPASS_LICENSE
+DLCs = $DLCS_VALUE
 
 [User]
 IdentityMode = auto
@@ -470,7 +582,8 @@ WindowHeight = 1080
 
 [EOS]
 Mode = $eos
-UnlockDLCs = true
+DeviceIdAuth = true
+UnlockDLCs = $BYPASS_LICENSE
 
 [Paths]
 AutoLoadSteamApi = $AUTO_LOAD_STEAM
@@ -601,6 +714,9 @@ if [ -z "$APP_ID" ]; then
     read -r -p "Steam AppID of the game (Enter = 480): " APP_ID
 fi
 APP_ID="${APP_ID:-480}"
+# No DLC prompt: none declared by default; callers may pass REFIX_DLCS=all.
+DLCS_VALUE=""; BYPASS_LICENSE=false
+[ "${REFIX_DLCS:-}" = "all" ] && { DLCS_VALUE=all; BYPASS_LICENSE=true; }
 case "$APP_ID" in *[!0-9]*) die "AppID must be a number: $APP_ID" ;; esac
 USER_NAME="${REFIX_USERNAME:-${USER:-Player}}"
 
@@ -671,6 +787,13 @@ clean_online_winmm
 deploy_online_winmm
 write_ini
 install_mods
+if [ "$STORE_TYPE" = msstore ]; then
+    ensure_dlc_tool xstore || true
+elif [ "$STORE_TYPE" = epic ] || [ -n "$(dirs_with EOSSDK-Win64-Shipping.dll; dirs_with EOSSDK-Win32-Shipping.dll; dirs_with EOSSDK_original.dll)" ]; then
+    ensure_dlc_tool scream || true
+else
+    ensure_dlc_tool smoke || true
+fi
 # ReFix Online + LAN: the Photon Fusion Shared server it starts next to the game (shipped with the Online product)
 # Only for Photon Fusion games; an older ReFix put it in every game, so it is removed elsewhere.
 if [ "$PRODUCT_DIR" = lan ] && [ -d "$BIN/online/ReFix" ] && uses_fusion; then

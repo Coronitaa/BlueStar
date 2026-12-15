@@ -798,6 +798,12 @@
                                     <Setter Property="BorderBrush" Value="{StaticResource WarningBrush}"/>
                                     <Setter Property="Foreground" Value="{StaticResource WarningBrush}"/>
                                 </DataTrigger>
+                                <!-- Validating/installing: blue, distinct from download green and paused orange -->
+                                <DataTrigger Binding="{Binding HasNonDownloadOperation}" Value="True">
+                                    <Setter Property="Background" Value="{StaticResource InfoBgBrush}"/>
+                                    <Setter Property="BorderBrush" Value="{StaticResource InfoBrush}"/>
+                                    <Setter Property="Foreground" Value="{StaticResource InfoBrush}"/>
+                                </DataTrigger>
                                 <Trigger Property="IsMouseOver" Value="True">
                                     <Setter Property="Background" Value="{StaticResource SurfaceCardHoverBrush}"/>
                                 </Trigger>
@@ -820,6 +826,9 @@
                                             </DataTrigger>
                                             <DataTrigger Binding="{Binding HasPausedDownloads}" Value="True">
                                                 <Setter Property="Fill" Value="{StaticResource WarningBrush}"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding HasNonDownloadOperation}" Value="True">
+                                                <Setter Property="Fill" Value="{StaticResource InfoBrush}"/>
                                             </DataTrigger>
                                         </Style.Triggers>
                                     </Style>

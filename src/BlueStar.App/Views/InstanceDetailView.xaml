@@ -321,7 +321,7 @@
                                            FontWeight="SemiBold" FontSize="13"
                                            Foreground="{StaticResource PrimaryTextBrush}"
                                            VerticalAlignment="Center"/>
-                                <TextBlock Text="{Binding ActiveJob.FormattedSpeed, StringFormat='  •  {0}'}"
+                                <TextBlock Text="{Binding ActiveJob.OperationLabel, StringFormat='  •  {0}'}"
                                            Style="{StaticResource Caption}"
                                            Foreground="{StaticResource AccentBrush}"
                                            FontWeight="SemiBold"
@@ -397,9 +397,19 @@
                         <!-- Indeterminate until a real total is known, so "0%" never reads as a hang -->
                         <ProgressBar Value="{Binding ActiveJob.Percentage}" Maximum="100" Height="8"
                                      IsIndeterminate="{Binding ActiveJob.IsIndeterminate}"
-                                     Foreground="{StaticResource AccentBrush}"
                                      Background="{StaticResource SubtleBorderBrush}"
-                                     BorderThickness="0"/>
+                                     BorderThickness="0">
+                            <ProgressBar.Style>
+                                <Style TargetType="ProgressBar">
+                                    <Setter Property="Foreground" Value="{StaticResource AccentBrush}"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding ActiveJob.IsNonDownloadOperation}" Value="True">
+                                            <Setter Property="Foreground" Value="{StaticResource InfoBrush}"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </ProgressBar.Style>
+                        </ProgressBar>
 
                         <!-- Active Operation Text & Progress Details -->
                         <Grid Margin="0,8,0,0">
@@ -1983,7 +1993,7 @@
                                 </StackPanel>
                             </Grid>
 
-                            <!-- DLC Unlocker Method Selector -->
+                            <!-- Import DLCs Method Selector -->
                             <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusMd}"
                                     Padding="14,10" Margin="0,0,0,16" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1">
                                 <Grid>
@@ -5974,7 +5984,7 @@
 
                             <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
 
-                            <!-- 5. DLC Unlocker Method -->
+                            <!-- 5. Import DLCs Method -->
                             <TextBlock Text="{DynamicResource String_DlcMethodSettingTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,8"/>
                             <Grid Margin="0,0,0,14">
                                 <Grid.ColumnDefinitions>

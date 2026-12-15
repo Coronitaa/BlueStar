@@ -112,6 +112,9 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private bool _hasPausedDownloads;
 
     [ObservableProperty]
+    private bool _hasNonDownloadOperation;
+
+    [ObservableProperty]
     private int _totalPendingDownloadsCount;
 
     [ObservableProperty]
@@ -731,7 +734,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             {
                 System.ComponentModel.PropertyChangedEventHandler handler = (s, e) =>
                 {
-                    if (e.PropertyName is nameof(DownloadJobItem.Percentage) or nameof(DownloadJobItem.SpeedBytesPerSec) or nameof(DownloadJobItem.JobStatus))
+                    if (e.PropertyName is nameof(DownloadJobItem.Percentage) or nameof(DownloadJobItem.SpeedBytesPerSec) or nameof(DownloadJobItem.JobStatus) or nameof(DownloadJobItem.Phase) or nameof(DownloadJobItem.OperationPhase))
                     {
                         _uiContext.Post(_ => UpdateDownloadStats(), null);
                     }
@@ -759,6 +762,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         HasActiveDownloads = activeCount > 0;
         HasPausedDownloads = pausedCount > 0 && activeCount == 0;
+        HasNonDownloadOperation = activeDownloadingJobs.Any(j => j.IsNonDownloadOperation);
         HasPendingOrActiveDownloads = totalPendingCount > 0;
         HasMultipleActiveDownloads = activeCount > 1;
 
@@ -772,9 +776,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
             var singleJob = activeDownloadingJobs[0];
             var gameName = singleJob.Instance?.Name ?? "Game";
             var pct = singleJob.Percentage;
-            var speed = singleJob.FormattedSpeed;
-            DownloadsButtonText = $"Downloads: {gameName} ({pct:F0}%) • {speed}";
-            StatusText = $"Downloading {gameName} ({pct:F0}%) • {speed}";
+            // Outside the download phase the speed slot shows the operation instead
+            // (Validando / Instalando), and the % tracks that operation.
+            var detail = singleJob.OperationLabel;
+            DownloadsButtonText = $"Downloads: {gameName} ({pct:F0}%) • {detail}";
+            StatusText = $"{singleJob.FriendlyPhase} {gameName} ({pct:F0}%) • {detail}";
         }
         else if (activeCount > 1)
         {

@@ -103,4 +103,60 @@ public sealed class GameLauncherMultiProcessTests : IDisposable
         // Wall-clock duration for a ~0.5s session must never double-count into multiple seconds.
         (current.TotalPlayTime - baseTime).Should().BeLessThan(TimeSpan.FromSeconds(5));
     }
+    [Fact]
+    public async Task LaunchAsync_LauncherStubExits_SessionSurvivesUntilSuccessorGameExits()
+    {
+        if (OperatingSystem.IsWindows())
+            return; // Shell-script launcher stub; the handoff logic itself is platform-neutral.
+
+        // A launcher that spawns the real game (here: sleep, outside the install root and not a
+        // child we track) and immediately exits, like a Microsoft Store gamelaunchhelper handoff.
+        var launcherExe = Path.Combine(_root, "launcher");
+        File.WriteAllText(launcherExe, "#!/bin/sh\n/bin/sleep 3 &\nexit 0\n");
+        File.SetUnixFileMode(launcherExe, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        // The known game executable name BlueStar should adopt when it appears.
+        File.WriteAllText(Path.Combine(_root, "sleep.exe"), "dummy");
+
+        var current = new GameInstance
+        {
+            Id = Guid.NewGuid(),
+            Name = "LauncherGame",
+            InstallPath = _root,
+            ExecutablePath = launcherExe,
+            Status = InstanceStatus.Ready
+        };
+
+        var mockManager = new Mock<IInstanceManager>();
+        mockManager.Setup(m => m.GetByIdAsync(current.Id, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(() => current);
+        mockManager.Setup(m => m.UpdateAsync(It.IsAny<GameInstance>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((GameInstance updated, CancellationToken _) =>
+            {
+                current = updated;
+                return updated;
+            });
+
+        using var launcher = new GameLauncherService(NullLogger<GameLauncherService>.Instance, mockManager.Object);
+        var exitedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        launcher.RunningStateChanged += (_, e) =>
+        {
+            if (e.InstanceId == current.Id && !e.IsRunning)
+                exitedTcs.TrySetResult();
+        };
+
+        var started = DateTimeOffset.UtcNow;
+        var result = await launcher.LaunchAsync(current);
+        result.Success.Should().BeTrue(result.Message);
+
+        // The stub exits almost immediately; the session must still be running (this is what keeps
+        // a headless Steam shortcut alive) and must not end until the successor game exits.
+        await Task.Delay(1200);
+        launcher.IsRunning(current.Id).Should().BeTrue("the successor game is still running");
+        exitedTcs.Task.IsCompleted.Should().BeFalse();
+
+        await exitedTcs.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        launcher.IsRunning(current.Id).Should().BeFalse();
+        (DateTimeOffset.UtcNow - started).Should().BeGreaterThan(TimeSpan.FromSeconds(2.5));
+        current.TotalPlayTime.Should().BeGreaterThan(TimeSpan.FromSeconds(2));
+    }
 }

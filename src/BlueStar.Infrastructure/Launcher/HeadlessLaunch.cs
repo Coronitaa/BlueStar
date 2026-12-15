@@ -11,6 +11,13 @@ public static class HeadlessLaunch
 {
     public const string Switch = "--launch";
 
+    /// <summary>Extra argument Steam shortcuts pass, so a ThroughSteam instance does not hand the
+    /// launch back to Steam (which would start this same shortcut again) but runs the game itself.</summary>
+    public const string ViaSteamShortcutSwitch = "--via-steam-shortcut";
+
+    /// <summary>Environment marker mirroring <see cref="ViaSteamShortcutSwitch"/> for the compat planner.</summary>
+    public const string ViaSteamShortcutEnv = "BLUESTAR_VIA_STEAM_SHORTCUT";
+
     /// <summary>Pipe message a running BlueStar UI receives after a headless session, so it reloads that instance.</summary>
     public const string InstanceChangedMessage = "bluestar:instance-changed:";
 
@@ -25,7 +32,8 @@ public static class HeadlessLaunch
         string idArg,
         TextWriter log,
         Action<Guid>? notifyUi = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        bool viaSteamShortcut = false)
     {
         if (!Guid.TryParse(idArg, out var id))
         {
@@ -39,6 +47,9 @@ public static class HeadlessLaunch
             await log.WriteLineAsync($"No instance with id {id}");
             return ExitNotFound;
         }
+
+        if (viaSteamShortcut)
+            Environment.SetEnvironmentVariable(ViaSteamShortcutEnv, "1");
 
         var exited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         void OnState(object? sender, (Guid InstanceId, bool IsRunning) e)

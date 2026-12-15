@@ -703,6 +703,42 @@ public sealed partial class ReFixEmulator : IEmulator
         }
     }
 
+    /// <summary>
+    /// BlueStar manages Steam shortcuts itself and never requests elevation, so downloaded ReFix
+    /// suites are patched on arrival: shortcut scripts are not deployed into game folders and
+    /// firewall helpers warn instead of self-elevating with -Verb RunAs.
+    /// </summary>
+    internal static void SanitizeDeployScripts(string deployPath)
+    {
+        if (string.IsNullOrWhiteSpace(deployPath) || !Directory.Exists(deployPath))
+            return;
+
+        try
+        {
+            foreach (var relative in new[]
+                     {
+                         "AutoDeploy.bat",
+                         Path.Combine("bin", "deploy_helper.ps1"),
+                         Path.Combine("bin", "apply_firewall.ps1"),
+                     })
+            {
+                var path = Path.Combine(deployPath, relative);
+                if (!File.Exists(path)) continue;
+                var content = File.ReadAllText(path, Encoding.UTF8);
+                var sanitized = content
+                    .Replace("add_steam_shortcut.ps1", "add_steam_shortcut.ps1.disabled-by-bluestar", StringComparison.OrdinalIgnoreCase)
+                    .Replace("Install_ReFix_Steam_Shortcut.bat", "Install_ReFix_Steam_Shortcut.bat.disabled-by-bluestar", StringComparison.OrdinalIgnoreCase)
+                    .Replace("-Verb RunAs", "-Verb RunAsDisabledByBlueStar", StringComparison.OrdinalIgnoreCase);
+                if (!string.Equals(content, sanitized, StringComparison.Ordinal))
+                    File.WriteAllText(path, sanitized, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            }
+        }
+        catch
+        {
+            // Best-effort guard; bundled scripts are already patched in source.
+        }
+    }
+
     public Task<bool> EnableAsync(GameInstance instance, CancellationToken ct = default)
     {
         return DeployOptionAsync(instance, instance.EmulatorId ?? "refix_valve", ct);

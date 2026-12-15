@@ -99,18 +99,18 @@ public partial class AboutViewModel : ObservableObject, ISharedViewModel
             new ProjectCredit
             {
                 Name = "SmokeAPI",
-                Role = "Universal Steamworks DLC Unlocker",
+                Role = "Universal Steamworks DLC Importer",
                 Description = "Universal Steamworks API emulator designed for automated DLC entitlement verification and unlocking.",
                 Author = "acidicoala",
                 License = "GPL-3.0",
                 GitHubUrl = "https://github.com/acidicoala/smoke",
-                CategoryBadge = "DLC Unlocker",
+                CategoryBadge = "Import DLCs",
                 IsCore = true
             },
             new ProjectCredit
             {
                 Name = "CreamInstaller",
-                Role = "Automatic DLC Unlocker Installer",
+                Role = "Automatic DLC Importer",
                 Description = "Automated DLC unlocker installer for Steam, Epic Games, and Ubisoft Connect titles.",
                 Author = "pointfeev",
                 License = "GPL-3.0",

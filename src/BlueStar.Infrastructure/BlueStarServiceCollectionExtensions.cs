@@ -234,6 +234,30 @@ public static class BlueStarServiceCollectionExtensions
 
         services.AddSingleton<DownloadQueueManager>();
 
+        // Agent-native CLI (`BlueStar cli ...`): same services as the GUI, no UI.
+        services.AddSingleton(sp => new BlueStar.Infrastructure.Cli.BlueStarCli(
+            sp.GetRequiredService<IInstanceManager>(),
+            sp.GetRequiredService<IGameLauncher>(),
+            sp.GetService<ISteamCatalogSearchService>(),
+            sp.GetService<IReFixManager>(),
+            sp.GetService<BlueStar.Infrastructure.Storage.AppSettingsService>(),
+            sp.GetService<DownloadQueueManager>(),
+            sp.GetService<GameImportService>(),
+            sp.GetService<IEmulatorLifecycleService>(),
+            sp.GetService<IEmulatorRatingService>(),
+            sp.GetService<IReFixUpdateService>(),
+            sp.GetService<IUpdateService>(),
+            sp.GetService<IMetadataProvider>(),
+            sp.GetService<ISteamTagCatalogService>(),
+            sp.GetService<IModManagerRegistry>(),
+            sp.GetService<IWorkshopService>(),
+            sp.GetService<IEngineDetector>(),
+            sp.GetService<IBluMembership>(),
+            sp.GetService<IPrerequisiteService>(),
+            sp.GetService<IBluActivation>(),
+            sp.GetService<IDlcInstaller>(),
+            sp.GetService<IThunderstoreService>()));
+
         return services;
     }
 }
