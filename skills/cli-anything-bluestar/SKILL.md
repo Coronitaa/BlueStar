@@ -1,0 +1,108 @@
+---
+name: "cli-anything-bluestar"
+description: "Command-line interface for BlueStar, the Steam game launcher with ReFix multiplayer. List, inspect, launch, clone and delete game instances, search the Steam catalog, inspect ReFix config and create shortcuts — all with --json output for agents, no GUI needed."
+---
+
+# cli-anything-bluestar
+
+BlueStar ships a native agent CLI: the same binary as the GUI, started with the
+`cli` verb. It calls the same services as the GUI (instance manager, launcher,
+Steam catalog, ReFix manager), so results always match what the user sees.
+Built following the CLI-Anything harness principles
+(https://github.com/HKUDS/CLI-Anything).
+
+## Prerequisites
+
+- BlueStar installed (Windows `BlueStar.exe`, Linux `BlueStar` / AppImage).
+  No extra runtime, no Python package.
+- A library with instances for instance commands; network only for `catalog`.
+
+## Usage
+
+```bash
+BlueStar cli help                      # command list
+BlueStar cli                           # interactive REPL (help / json on / exit)
+BlueStar cli doctor --json             # environment, Steam, library summary
+BlueStar cli instances list --json
+BlueStar cli instances show hades --json
+BlueStar cli instances launch hades --wait --json
+BlueStar cli catalog search "hades" --limit 5 --json
+```
+
+On Windows use `BlueStar.exe cli ...`. stdout carries only command output;
+logs go to `%AppData%\BlueStar\logs\` (Linux: `~/.config/BlueStar/logs/`).
+
+## Agent guidance
+
+- **Always pass `--json`.** Success: `{"ok": true, "command": "...", "data": {...}}`
+  on stdout. Failure: `{"ok": false, "command": "...", "error": {"code", "message",
+  "details"}}` on stderr, with a non-zero exit code.
+- **Exit codes:** `0` ok · `1` error · `2` usage or confirmation required ·
+  `3` not found / ambiguous.
+- **Instance refs:** an instance id (GUID), an exact name, or a unique
+  case-insensitive name substring. Ambiguous refs fail with
+  `ambiguous_instance` and list `details.candidates` — pick an id and retry.
+- **Inspect before mutating:** `doctor` → `instances list` → `instances show`.
+- **Preview mutations with `--dry-run`** (launch, clone, delete, shortcuts):
+  returns what would happen and changes nothing.
+- **Delete needs `--yes`.** Without it the command fails with
+  `confirmation_required` and deletes nothing. Deletion removes the instance
+  from the library and keeps the game files.
+- **Launch tracking:** `instances launch` returns as soon as the game starts;
+  add `--wait` to stay attached until it exits (required for playtime tracking
+  and for Steam "playing" status when launched through a shortcut).
+
+## Command groups
+
+### Meta
+
+| Command | Description |
+|---|---|
+| `help` | Command list |
+| `version` | BlueStar and CLI version |
+| `doctor` | OS, app-data path, Steam detection, instance counts |
+| *(no command)* | REPL; `json on/off`, `help`, `exit` inside |
+
+### Instances
+
+| Command | Description |
+|---|---|
+| `instances list [--search <text>] [--status <status>]` | Library, optionally filtered. Statuses: NotInstalled, Downloading, Ready, Error, Updating, Running |
+| `instances show <ref>` | Full detail incl. install path, emulator, playtime, running state |
+| `instances launch <ref> [--wait] [--dry-run]` | Launch a game |
+| `instances clone <ref> --name <new name> [--dry-run]` | Zero-copy clone with its own SteamID/ports |
+| `instances delete <ref> --yes [--dry-run]` | Remove from library, keep files |
+
+### Catalog (Steam store, needs network)
+
+| Command | Description |
+|---|---|
+| `catalog search <query...> [--limit <1-50>]` | Faceted store search |
+| `catalog suggest <term...>` | Title autocomplete (prefix matching) |
+
+### ReFix, shortcuts, settings
+
+| Command | Description |
+|---|---|
+| `refix show <ref>` | Per-instance ReFix config (appId, account, port, overlay) |
+| `shortcuts add <ref> [--steam] [--desktop] [--start-menu] [--dry-run]` | Create shortcuts; Steam is the default destination |
+| `settings show` | Settings whitelist; secrets are never printed, only `apiKeyConfigured` |
+
+## Examples
+
+Audit the library and launch a game safely:
+
+```bash
+BlueStar cli doctor --json
+BlueStar cli instances list --status Ready --json
+BlueStar cli instances launch "Hades" --dry-run --json   # preview
+BlueStar cli instances launch "Hades" --wait --json      # real launch, tracked
+```
+
+Clean up with the confirmation guard:
+
+```bash
+BlueStar cli instances delete "Old Game" --json
+# -> exit 2, error.code = "confirmation_required", nothing deleted
+BlueStar cli instances delete "Old Game" --yes --json
+```

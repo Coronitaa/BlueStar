@@ -51,6 +51,20 @@ BlueStar never asks for administrator rights while deploying ReFix. Each game pa
 
 **Languages.** English and Spanish. BlueStar starts in Spanish if Windows is in Spanish, and in English otherwise. You can change it in Settings.
 
+## Command line (for agents and scripts)
+
+BlueStar is agent-native: the same binary runs a CLI with the `cli` verb, following the [CLI-Anything](https://github.com/HKUDS/CLI-Anything) harness principles. Every command accepts `--json`, mutations accept `--dry-run`, and no command needs the GUI.
+
+```bash
+BlueStar cli doctor --json
+BlueStar cli instances list --json
+BlueStar cli instances launch "Hades" --wait --json
+BlueStar cli catalog search "hades" --limit 5 --json
+BlueStar cli            # interactive REPL
+```
+
+See [`skills/cli-anything-bluestar/SKILL.md`](skills/cli-anything-bluestar/SKILL.md) for the full contract and [`agent-harness/`](agent-harness/README.md) for the design.
+
 ## Requirements
 
 - Windows 10 (64-bit, build 19041 or later) or Windows 11
