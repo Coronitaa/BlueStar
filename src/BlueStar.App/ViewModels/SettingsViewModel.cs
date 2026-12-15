@@ -66,6 +66,9 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
     private bool _isContentFiltersExpanded;
 
     [ObservableProperty]
+    private bool _isDownloadsCleanupExpanded;
+
+    [ObservableProperty]
     private string? _availableUpdateVersion;
 
     [ObservableProperty]
@@ -130,7 +133,7 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
     }
 
     [ObservableProperty]
-    private string _appVersion = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.8.0";
+    private string _appVersion = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.8.1";
 
     [ObservableProperty]
     private string _defaultApiUrl = "https://depotbox.lol";
@@ -412,14 +415,6 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
     }
 
     [ObservableProperty]
-    private bool _enableRequirementsComparison;
-
-    partial void OnEnableRequirementsComparisonChanged(bool value)
-    {
-        _ = _appSettings.SetEnableRequirementsComparisonAsync(value);
-    }
-
-    [ObservableProperty]
     private bool _enableCommunityTelemetry;
 
     partial void OnEnableCommunityTelemetryChanged(bool value)
@@ -582,7 +577,6 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
         ShowDrmContent = _appSettings.ShowDrmContent;
         EnableDebugSystem = _appSettings.EnableDebugSystem;
         EnableBigPicture = _appSettings.EnableBigPicture;
-        EnableRequirementsComparison = _appSettings.EnableRequirementsComparison;
         EnableCommunityTelemetry = _appSettings.EnableCommunityTelemetry;
         CheckSystemRequirementsOnStartup = _appSettings.CheckSystemRequirementsOnStartup;
 
@@ -1249,6 +1243,177 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
         {
             IsClearingCache = false;
             IsClearCacheModalOpen = false;
+        }
+    }
+
+    // ── Wipe User Data / Wipe All BlueStar Data (Clean Reset) ───────────────
+
+    [ObservableProperty]
+    private bool _isWipeDataModalOpen;
+
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(ConfirmWipeDataCommand))]
+    private bool _isWipingData;
+
+    [ObservableProperty]
+    private string _wipeModalTitle = string.Empty;
+
+    [ObservableProperty]
+    private string _wipeModalDescription = string.Empty;
+
+    private bool _wipeAllBlueStarDataMode;
+
+    private bool CanConfirmWipeData() => !IsWipingData;
+
+    [RelayCommand]
+    public void OpenWipeUserDataModal()
+    {
+        _wipeAllBlueStarDataMode = false;
+        WipeModalTitle = L("String_WipeUserDataTitle", "Delete All User Data");
+        WipeModalDescription = L("String_WipeUserDataConfirmDesc",
+            "This will permanently remove your BlueStar user settings, library database, download history, API keys, and save backups. Game folders installed outside AppData will NOT be deleted. Restart BlueStar afterwards to start fresh.");
+        IsWipeDataModalOpen = true;
+    }
+
+    [RelayCommand]
+    public void OpenWipeBlueStarDataModal()
+    {
+        _wipeAllBlueStarDataMode = true;
+        WipeModalTitle = L("String_WipeBlueStarDataTitle", "Wipe All BlueStar Data (Clean Reset)");
+        WipeModalDescription = L("String_WipeBlueStarDataConfirmDesc",
+            "This will wipe all BlueStar data in AppData and LocalAppData (depotkeys, manifests, catalog cache, deprecated configs, tools, logs, and user settings) to ensure a 100% clean installation with no leftovers from older versions. Your game folders will NOT be deleted. Restart BlueStar afterwards.");
+        IsWipeDataModalOpen = true;
+    }
+
+    [RelayCommand]
+    public void CloseWipeDataModal()
+    {
+        if (!IsWipingData)
+            IsWipeDataModalOpen = false;
+    }
+
+    [RelayCommand(CanExecute = nameof(CanConfirmWipeData))]
+    public async Task ConfirmWipeDataAsync()
+    {
+        IsWipingData = true;
+        ClearCacheResult = null;
+
+        try
+        {
+            var wipeAll = _wipeAllBlueStarDataMode;
+            await Task.Run(() =>
+            {
+                try { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); } catch { }
+
+                var appDataRoot = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BlueStar");
+                var localAppDataRoot = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BlueStar");
+
+                if (!wipeAll)
+                {
+                    // Delete user-specific data only (preserve caches, tools, catalog, and games folder)
+                    string[] userFiles =
+                    [
+                        "settings.json",
+                        "bluestar.db", "bluestar.db-wal", "bluestar.db-shm",
+                        "download_history.json",
+                        "user_votes.json",
+                        "contributor_id.txt",
+                        "startup-state.json"
+                    ];
+                    string[] userDirs = ["instances", "save-backups", "secure", "fix_backups"];
+
+                    foreach (var f in userFiles)
+                    {
+                        var p = Path.Combine(appDataRoot, f);
+                        TryDeleteFile(p);
+                    }
+                    foreach (var d in userDirs)
+                    {
+                        var p = Path.Combine(appDataRoot, d);
+                        TryDeleteDirectory(p);
+                    }
+                }
+                else
+                {
+                    // Full clean reset of all BlueStar data (depotkeys, manifests, deprecated configs, tools, catalog, caches, user data)
+                    // Never delete "games" subfolder in case the user placed game installations there.
+                    if (Directory.Exists(appDataRoot))
+                    {
+                        foreach (var file in Directory.GetFiles(appDataRoot))
+                            TryDeleteFile(file);
+
+                        foreach (var dir in Directory.GetDirectories(appDataRoot))
+                        {
+                            if (string.Equals(Path.GetFileName(dir), "games", StringComparison.OrdinalIgnoreCase))
+                                continue;
+                            TryDeleteDirectory(dir);
+                        }
+                    }
+
+                    if (Directory.Exists(localAppDataRoot))
+                    {
+                        foreach (var file in Directory.GetFiles(localAppDataRoot))
+                            TryDeleteFile(file);
+
+                        foreach (var dir in Directory.GetDirectories(localAppDataRoot))
+                            TryDeleteDirectory(dir);
+                    }
+                }
+            }).ConfigureAwait(true);
+
+            if (_cacheService != null)
+            {
+                try { await _cacheService.ClearAsync(CancellationToken.None).ConfigureAwait(true); } catch { }
+            }
+
+            ClearCacheResult = wipeAll
+                ? L("String_WipeBlueStarDataDone", "✅ All BlueStar data wiped. Please restart BlueStar to initialize cleanly.")
+                : L("String_WipeUserDataDone", "✅ User data deleted. Please restart BlueStar to apply a clean session.");
+
+            _notificationService.ShowSuccess(
+                WipeModalTitle,
+                ClearCacheResult);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to wipe BlueStar data (wipeAll={WipeAll})", _wipeAllBlueStarDataMode);
+            ClearCacheResult = $"❌ Error: {ex.Message}";
+        }
+        finally
+        {
+            IsWipingData = false;
+            IsWipeDataModalOpen = false;
+        }
+    }
+
+    private static void TryDeleteFile(string path)
+    {
+        try
+        {
+            if (File.Exists(path))
+                File.Delete(path);
+        }
+        catch { }
+    }
+
+    private static void TryDeleteDirectory(string path)
+    {
+        if (!Directory.Exists(path)) return;
+        try
+        {
+            Directory.Delete(path, recursive: true);
+        }
+        catch
+        {
+            // Best-effort file-by-file cleanup if a log/lock file is held open by the current process
+            try
+            {
+                foreach (var f in Directory.GetFiles(path, "*", SearchOption.AllDirectories))
+                    TryDeleteFile(f);
+            }
+            catch { }
         }
     }
 

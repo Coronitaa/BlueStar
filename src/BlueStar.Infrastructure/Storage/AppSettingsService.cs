@@ -509,15 +509,11 @@ public sealed class AppSettingsService
         await SaveAsync().ConfigureAwait(false);
     }
 
-    /// <summary>Whether hardware requirements comparison filters in Explore are enabled (default false).</summary>
-    public bool EnableRequirementsComparison => _current.EnableRequirementsComparison;
+    /// <summary>Hardware requirements comparison in Explore is natively enabled.</summary>
+    public bool EnableRequirementsComparison => true;
 
-    /// <summary>Sets and persists whether hardware requirements comparison filters in Explore are enabled.</summary>
-    public async Task SetEnableRequirementsComparisonAsync(bool enabled)
-    {
-        lock (_updateGate) _current = _current with { EnableRequirementsComparison = enabled };
-        await SaveAsync().ConfigureAwait(false);
-    }
+    /// <summary>Kept for compatibility; hardware requirements comparison is natively enabled.</summary>
+    public Task SetEnableRequirementsComparisonAsync(bool enabled) => Task.CompletedTask;
 
     /// <summary>Remote manifest URL for catalog snapshot updates.</summary>
     public string? CatalogManifestUrl => _current.CatalogManifestUrl ?? "https://github.com/Coronitaa/BlueStar-Catalog/releases/latest/download/catalog-manifest.json";
@@ -735,7 +731,7 @@ public sealed class AppSettingsService
         public bool EnableAdvancedBuildOptions { get; init; } = false;
         public bool EnableDebugSystem { get; init; } = false;
         public bool EnableBigPicture { get; init; } = false;
-        public bool EnableRequirementsComparison { get; init; } = false;
+        public bool EnableRequirementsComparison { get; init; } = true;
         public bool EnableCommunityTelemetry { get; init; } = false;
         public string? CatalogManifestUrl { get; init; }
         public DateTimeOffset? LastCommunitySyncUtc { get; init; }

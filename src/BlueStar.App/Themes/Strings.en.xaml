@@ -2082,4 +2082,23 @@
     <sys:String x:Key="String_LastWeekMajorityTooltip">Majority vote percentage from last week</sys:String>
     <sys:String x:Key="String_DirectInstall">Direct Install</sys:String>
     <sys:String x:Key="String_DirectInstallTipSuffix">for direct download</sys:String>
+    <!-- Multi-Drive Storage Forecast Legend -->
+    <sys:String x:Key="String_StorageLegendAvailable">Available:</sys:String>
+    <sys:String x:Key="String_StorageLegendRemaining">Remaining:</sys:String>
+    <sys:String x:Key="String_StorageLegendBlueStar">BlueStar:</sys:String>
+    <sys:String x:Key="String_StorageLegendReserved">Reserved:</sys:String>
+    <sys:String x:Key="String_StorageLegendOther">Other files</sys:String>
+
+    <!-- User Data & Clean BlueStar Data Reset -->
+    <sys:String x:Key="String_WipeUserDataTitle">Delete All User Data</sys:String>
+    <sys:String x:Key="String_WipeUserDataDesc">Removes your library records, settings, download history, saved API keys, and backups. Your installed game folders on disk are not deleted.</sys:String>
+    <sys:String x:Key="String_WipeUserDataBtn">Delete User Data</sys:String>
+    <sys:String x:Key="String_WipeUserDataConfirmDesc">This will permanently remove your BlueStar user settings, library database, download history, API keys, and save backups. Game folders installed outside AppData will NOT be deleted. Restart BlueStar afterwards to start fresh.</sys:String>
+    <sys:String x:Key="String_WipeBlueStarDataTitle">Wipe All BlueStar Data (Clean Reset)</sys:String>
+    <sys:String x:Key="String_WipeBlueStarDataDesc">Deletes all BlueStar application data (old depotkeys, cached manifests, deprecated configs, catalog DB, ReFix copies, WebView cache, and user data) so the current version runs 100% clean.</sys:String>
+    <sys:String x:Key="String_WipeBlueStarDataBtn">Wipe All Data</sys:String>
+    <sys:String x:Key="String_WipeBlueStarDataConfirmDesc">This will wipe all BlueStar data in AppData and LocalAppData (depotkeys, manifests, catalog cache, deprecated configs, tools, logs, and user settings) to ensure a 100% clean installation with no leftovers from older versions. Your game folders will NOT be deleted. Restart BlueStar afterwards.</sys:String>
+    <sys:String x:Key="String_WipeConfirmBtn">Confirm Wipe</sys:String>
+    <sys:String x:Key="String_WipeUserDataDone">✅ User data deleted. Please restart BlueStar to apply a clean session.</sys:String>
+    <sys:String x:Key="String_WipeBlueStarDataDone">✅ All BlueStar data wiped. Please restart BlueStar to initialize cleanly.</sys:String>
 </ResourceDictionary>

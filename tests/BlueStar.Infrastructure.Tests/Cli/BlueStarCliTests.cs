@@ -61,6 +61,13 @@ public sealed class BlueStarCliTests
             return Task.FromResult(Items.RemoveAll(i => i.Id == id) > 0);
         }
 
+        public Task<GameInstance> MoveInstanceAsync(
+            Guid id, string newInstallPath, IProgress<double>? progress = null, CancellationToken ct = default)
+        {
+            var inst = Items.First(i => i.Id == id) with { InstallPath = newInstallPath };
+            return Task.FromResult(inst);
+        }
+
         public Task<GameInstance> CreateInstanceFromDepotAsync(
             uint appId, string instanceName, string depotPath,
             string? customInstancePath = null, InstanceDeployOptions? deployOptions = null,

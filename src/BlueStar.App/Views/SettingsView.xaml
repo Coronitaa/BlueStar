@@ -801,7 +801,7 @@
                                         </Expander>
 
                         <!-- ═══ DOWNLOADS & CLEANUP SECTION ═══ -->
-                                        <Expander Style="{StaticResource SettingsExpanderCard}">
+                                        <Expander Style="{StaticResource SettingsExpanderCard}" IsExpanded="{Binding IsDownloadsCleanupExpanded, Mode=TwoWay}">
                                             <Expander.Header>
                                                 <Grid Margin="0,0,12,0">
                                                     <Grid.ColumnDefinitions>
@@ -1370,7 +1370,7 @@
                                             </Border>
 
                                             <!-- Big Picture Mode Toggle -->
-                                            <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}" Padding="14,12" Margin="0,0,0,10">
+                                            <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}" Padding="14,12" Margin="0,0,0,4">
                                                 <DockPanel LastChildFill="True">
                                                     <CheckBox DockPanel.Dock="Right"
                                                               Style="{StaticResource ToggleSwitch}"
@@ -1380,21 +1380,6 @@
                                                     <StackPanel VerticalAlignment="Center">
                                                         <TextBlock Text="{DynamicResource String_ExperimentalBigPictureLabel}" FontWeight="SemiBold" FontSize="13" Foreground="{StaticResource PrimaryTextBrush}" Margin="0,0,0,2"/>
                                                         <TextBlock Text="{DynamicResource String_ExperimentalBigPictureDesc}" Style="{StaticResource Muted}" TextWrapping="Wrap"/>
-                                                    </StackPanel>
-                                                </DockPanel>
-                                            </Border>
-
-                                            <!-- Hardware Requirements Comparison Filter Toggle -->
-                                            <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}" Padding="14,12" Margin="0,0,0,4">
-                                                <DockPanel LastChildFill="True">
-                                                    <CheckBox DockPanel.Dock="Right"
-                                                              Style="{StaticResource ToggleSwitch}"
-                                                              IsChecked="{Binding EnableRequirementsComparison, Mode=TwoWay}"
-                                                              VerticalAlignment="Center"
-                                                              Margin="12,0,0,0"/>
-                                                    <StackPanel VerticalAlignment="Center">
-                                                        <TextBlock Text="{DynamicResource String_ExperimentalRequirementsLabel}" FontWeight="SemiBold" FontSize="13" Foreground="{StaticResource PrimaryTextBrush}" Margin="0,0,0,2"/>
-                                                        <TextBlock Text="{DynamicResource String_ExperimentalRequirementsDesc}" Style="{StaticResource Muted}" TextWrapping="Wrap"/>
                                                     </StackPanel>
                                                 </DockPanel>
                                             </Border>
@@ -1449,6 +1434,56 @@
                                                 Padding="14,8"
                                                 VerticalAlignment="Center"
                                                 Command="{Binding OpenClearCacheModalCommand}"/>
+                                    </Grid>
+                                </Border>
+
+                                <!-- Delete All User Data -->
+                                <Border Background="{StaticResource SurfaceInputBrush}"
+                                        BorderBrush="{StaticResource SubtleBorderBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="{StaticResource RadiusSm}"
+                                        Padding="14,12" Margin="0,10,0,0">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Margin="0,0,14,0" VerticalAlignment="Center">
+                                            <TextBlock Text="{DynamicResource String_WipeUserDataTitle}" FontWeight="SemiBold" FontSize="13" Foreground="{StaticResource PrimaryTextBrush}" Margin="0,0,0,2"/>
+                                            <TextBlock Text="{DynamicResource String_WipeUserDataDesc}"
+                                                       Style="{StaticResource Muted}" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                        <Button Grid.Column="1"
+                                                Content="{DynamicResource String_WipeUserDataBtn}"
+                                                Style="{StaticResource DangerButton}"
+                                                Padding="14,8"
+                                                VerticalAlignment="Center"
+                                                Command="{Binding OpenWipeUserDataModalCommand}"/>
+                                    </Grid>
+                                </Border>
+
+                                <!-- Wipe All BlueStar Data (Clean Reset) -->
+                                <Border Background="{StaticResource SurfaceInputBrush}"
+                                        BorderBrush="{StaticResource DangerBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="{StaticResource RadiusSm}"
+                                        Padding="14,12" Margin="0,10,0,0">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Margin="0,0,14,0" VerticalAlignment="Center">
+                                            <TextBlock Text="{DynamicResource String_WipeBlueStarDataTitle}" FontWeight="SemiBold" FontSize="13" Foreground="{StaticResource DangerBrush}" Margin="0,0,0,2"/>
+                                            <TextBlock Text="{DynamicResource String_WipeBlueStarDataDesc}"
+                                                       Style="{StaticResource Muted}" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                        <Button Grid.Column="1"
+                                                Content="{DynamicResource String_WipeBlueStarDataBtn}"
+                                                Style="{StaticResource DangerButton}"
+                                                Padding="14,8"
+                                                VerticalAlignment="Center"
+                                                Command="{Binding OpenWipeBlueStarDataModalCommand}"/>
                                     </Grid>
                                 </Border>
 
@@ -1934,6 +1969,61 @@
                             Padding="16,10"
                             IsEnabled="{Binding IsClearingCache, Converter={StaticResource InverseBoolConverter}}"
                             Command="{Binding ConfirmClearCacheCommand}"/>
+                </Grid>
+            </StackPanel>
+        </Border>
+    </ctrl:ModalOverlay>
+
+    <!-- ═══ WIPE USER / BLUESTAR DATA CONFIRMATION MODAL ═══ -->
+    <ctrl:ModalOverlay IsOpen="{Binding IsWipeDataModalOpen}"
+                       CloseCommand="{Binding CloseWipeDataModalCommand}"
+                       CloseOnEscape="True"
+                       Panel.ZIndex="1001">
+        <Border Background="{StaticResource SurfaceCardElevatedBrush}"
+                BorderBrush="{StaticResource DangerBrush}"
+                BorderThickness="1"
+                CornerRadius="{StaticResource RadiusLg}"
+                Padding="28" Width="480"
+                HorizontalAlignment="Center" VerticalAlignment="Center">
+            <StackPanel>
+                <Grid Margin="0,0,0,16">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Grid.Column="0" Text="{Binding WipeModalTitle}" Style="{StaticResource H2}" Foreground="{StaticResource DangerBrush}"/>
+                    <Button Grid.Column="1" Content="✕" Style="{StaticResource GhostButton}" Width="24" Height="24" Padding="0"
+                            IsEnabled="{Binding IsWipingData, Converter={StaticResource InverseBoolConverter}}"
+                            Command="{Binding CloseWipeDataModalCommand}"/>
+                </Grid>
+
+                <TextBlock Text="{Binding WipeModalDescription}"
+                           Style="{StaticResource BodyMedium}"
+                           Foreground="{StaticResource SecondaryTextBrush}"
+                           TextWrapping="Wrap"
+                           Margin="0,0,0,20"/>
+
+                <ProgressBar IsIndeterminate="True" Height="4" Margin="0,0,0,16"
+                             Visibility="{Binding IsWipingData, Converter={StaticResource BoolToVisibilityConverter}}"/>
+
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="12"/>
+                        <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+
+                    <Button Grid.Column="0" Content="{DynamicResource String_Cancel}"
+                            Style="{StaticResource SecondaryButton}"
+                            Padding="16,10"
+                            IsEnabled="{Binding IsWipingData, Converter={StaticResource InverseBoolConverter}}"
+                            Command="{Binding CloseWipeDataModalCommand}"/>
+
+                    <Button Grid.Column="2" Content="{DynamicResource String_WipeConfirmBtn}"
+                            Style="{StaticResource DangerButton}"
+                            Padding="16,10"
+                            IsEnabled="{Binding IsWipingData, Converter={StaticResource InverseBoolConverter}}"
+                            Command="{Binding ConfirmWipeDataCommand}"/>
                 </Grid>
             </StackPanel>
         </Border>

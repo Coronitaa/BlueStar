@@ -43,7 +43,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     [ObservableProperty]
     private bool _isCtrlHeld;
 
-    public bool IsRequirementsComparisonEnabled => _settingsService?.EnableRequirementsComparison ?? false;
+    public bool IsRequirementsComparisonEnabled => true;
     private readonly ILogger<BrowseViewModel> _logger;
     private IReadOnlyList<string>? _recentEmulatorVersions;
     private readonly SemaphoreSlim _recentVersionsLock = new(1, 1);
@@ -419,7 +419,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                     var reqGroup = FilterGroups.FirstOrDefault(g => g.Key == "requirements");
                     if (reqGroup != null)
                     {
-                        bool reqEnabled = _settingsService?.EnableRequirementsComparison ?? false;
+                        bool reqEnabled = true;
                         reqGroup.IsVisible = reqEnabled;
                         if (!reqEnabled && reqGroup.ActiveOptions.Any())
                         {
@@ -715,7 +715,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         // 1. Hardware fit, Player mode, Core Genres, Mood & Pace, Review Rating, Trust/Community Tested (open)
         // 2. Platform, Price, Settings, Gameplay, Visual style, Technical facets (collapsed, searchable)
         var reqGroup = Group("requirements", "My PC", "IconCpu", 2, true, SteamStoreFacets.LocalHardware, exclude: false);
-        reqGroup.IsVisible = _settingsService?.EnableRequirementsComparison ?? false;
+        reqGroup.IsVisible = true;
         groups.Add(reqGroup);
         OnPropertyChanged(nameof(IsRequirementsComparisonEnabled));
         groups.Add(Group("mode", "Game mode", "IconTarget", 10, true, SteamStoreFacets.PlayerSupport, exclude: false));
@@ -1250,7 +1250,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                     var queryStart = _rungStart;
 
                     var hwGroup = FilterGroups.FirstOrDefault(g => g.Key == "requirements");
-                    bool reqEnabled = _settingsService?.EnableRequirementsComparison ?? false;
+                    bool reqEnabled = true;
                     bool reqMin = reqEnabled && hwGroup?.ActiveOptions.Any(o => o.Option.Value == "minimum") == true;
                     bool reqRec = reqEnabled && hwGroup?.ActiveOptions.Any(o => o.Option.Value == "recommended") == true;
                     var localHw = (reqMin || reqRec) && _hardwareProfileService != null

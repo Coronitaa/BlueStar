@@ -27,6 +27,10 @@ public partial class DownloadsViewModel : ObservableObject, ISharedViewModel
     public ObservableCollection<DownloadJobItem> DownloadQueue => _queueManager.Queue;
     public ObservableCollection<DownloadJobItem> QueuedWaitingJobs { get; } = [];
     public ObservableCollection<DownloadLogEntry> HistoryLog => _queueManager.HistoryLog;
+    public ObservableCollection<DriveStorageForecast> DriveForecasts { get; } = [];
+
+    private IReadOnlyList<GameInstance> _cachedInstances = [];
+    private DateTimeOffset _lastInstancesFetchUtc = DateTimeOffset.MinValue;
 
     public Action<GameInstance>? OnOpenInstanceRequested { get; set; }
     public Action? OnOpenSettingsRequested { get; set; }
@@ -262,26 +266,25 @@ public partial class DownloadsViewModel : ObservableObject, ISharedViewModel
     {
         try
         {
-            string targetDir = _appSettings?.DefaultDownloadDirectory
-                               ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Games");
-            var root = Path.GetPathRoot(Path.GetFullPath(targetDir)) ?? "C:\\";
-            DriveLabel = targetDir;
+            // Refresh cached instances asynchronously at most every 15s so BlueStar-occupied bytes stay current without blocking UI
+            if (_instanceManager != null && (DateTimeOffset.UtcNow - _lastInstancesFetchUtc).TotalSeconds > 15)
+            {
+                _lastInstancesFetchUtc = DateTimeOffset.UtcNow;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        var all = await _instanceManager.GetAllAsync().ConfigureAwait(false);
+                        _cachedInstances = all;
+                        var disp = App.Current?.Dispatcher;
+                        if (disp != null)
+                            _ = disp.BeginInvoke(new Action(RebuildDriveForecasts));
+                    }
+                    catch { }
+                });
+            }
 
-            long freeBytes = 0;
-            try { freeBytes = new DriveInfo(root).AvailableFreeSpace; } catch { }
-
-            long neededBytes = DownloadQueue
-                .Where(q => q.JobStatus is DownloadJobStatus.Downloading or DownloadJobStatus.Queued or DownloadJobStatus.Paused)
-                .Sum(q => Math.Max(0, q.TotalBytes - q.DownloadedBytes));
-
-            QueueFitsOnDrive = freeBytes >= neededBytes;
-            StorageForecastText = neededBytes > 0
-                ? string.Format(GetLoc("String_StorageForecastNeedFormat", "{0} remaining in queue · {1} free"), FormatBytes(neededBytes), FormatBytes(freeBytes))
-                : string.Format(GetLoc("String_StorageForecastIdleFormat", "{0} free on drive"), FormatBytes(freeBytes));
-
-            RemainingAfterQueueText = QueueFitsOnDrive
-                ? string.Format(GetLoc("String_StorageFitsFormat", "Fits, {0} will remain free"), FormatBytes(Math.Max(0, freeBytes - neededBytes)))
-                : GetLoc("String_StorageTightWarning", "Low disk space for queued downloads");
+            RebuildDriveForecasts();
 
             long tempBytes = _queueManager.CalculateTempDownloadBytes();
             HasTempDownloadBytes = tempBytes > 0;
@@ -311,6 +314,138 @@ public partial class DownloadsViewModel : ObservableObject, ISharedViewModel
         catch
         {
         }
+    }
+
+    private void RebuildDriveForecasts()
+    {
+        try
+        {
+            string defaultDir = _appSettings?.DefaultDownloadDirectory
+                                ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Games");
+            var defaultRoot = NormalizeDriveRoot(defaultDir);
+            DriveLabel = defaultDir;
+
+            var activeJobs = DownloadQueue
+                .Where(q => q.JobStatus is DownloadJobStatus.Downloading or DownloadJobStatus.Queued or DownloadJobStatus.Paused)
+                .ToList();
+
+            // Group reserved bytes per target drive
+            var reservedByDrive = new System.Collections.Generic.Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            foreach (var job in activeJobs)
+            {
+                var jobPath = !string.IsNullOrWhiteSpace(job.Instance?.InstallPath) ? job.Instance.InstallPath : defaultDir;
+                var jobRoot = NormalizeDriveRoot(jobPath);
+                var needed = Math.Max(0, job.TotalBytes - job.DownloadedBytes);
+                reservedByDrive[jobRoot] = reservedByDrive.GetValueOrDefault(jobRoot) + needed;
+            }
+
+            // Group BlueStar-occupied bytes per drive from installed instances
+            var blueStarByDrive = new System.Collections.Generic.Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            foreach (var inst in _cachedInstances)
+            {
+                if (inst.Status == InstanceStatus.NotInstalled || string.IsNullOrWhiteSpace(inst.InstallPath))
+                    continue;
+                var instRoot = NormalizeDriveRoot(inst.InstallPath);
+                long instBytes = inst.Depots.Where(d => d.IsDownloaded || inst.Status == InstanceStatus.Ready).Sum(d => Math.Max(0, d.SizeBytes));
+                blueStarByDrive[instRoot] = blueStarByDrive.GetValueOrDefault(instRoot) + instBytes;
+            }
+
+            // Collect all relevant ready drives (all fixed drives + any referenced drive)
+            var driveRoots = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase) { defaultRoot };
+            foreach (var r in reservedByDrive.Keys) driveRoots.Add(r);
+            foreach (var r in blueStarByDrive.Keys) driveRoots.Add(r);
+            try
+            {
+                foreach (var d in DriveInfo.GetDrives())
+                {
+                    if (d.DriveType == DriveType.Fixed && d.IsReady && d.TotalSize > 0)
+                        driveRoots.Add(NormalizeDriveRoot(d.Name));
+                }
+            }
+            catch { }
+
+            var items = new System.Collections.Generic.List<DriveStorageForecast>();
+            foreach (var root in driveRoots)
+            {
+                try
+                {
+                    var di = new DriveInfo(root);
+                    if (!di.IsReady || di.TotalSize <= 0) continue;
+
+                    long total = di.TotalSize;
+                    long free = Math.Max(0, di.AvailableFreeSpace);
+                    long blueStar = Math.Min(total - free, blueStarByDrive.GetValueOrDefault(root));
+                    long reserved = reservedByDrive.GetValueOrDefault(root);
+                    long otherUsed = Math.Max(0, total - free - blueStar);
+                    long remaining = Math.Max(0, free - reserved);
+                    bool fits = free >= reserved;
+
+                    string label = string.IsNullOrWhiteSpace(di.VolumeLabel)
+                        ? root.TrimEnd('\\')
+                        : $"{root.TrimEnd('\\')} ({di.VolumeLabel})";
+
+                    items.Add(new DriveStorageForecast(
+                        DriveRoot: root,
+                        DriveTitle: label,
+                        TotalBytes: total,
+                        AvailableBytes: free,
+                        RemainingBytes: remaining,
+                        BlueStarBytes: blueStar,
+                        ReservedBytes: reserved,
+                        OtherUsedBytes: otherUsed,
+                        FitsQueue: fits,
+                        IsDefaultDrive: string.Equals(root, defaultRoot, StringComparison.OrdinalIgnoreCase),
+                        TotalText: FormatBytes(total),
+                        AvailableText: FormatBytes(free),
+                        RemainingText: FormatBytes(remaining),
+                        BlueStarText: FormatBytes(blueStar),
+                        ReservedText: FormatBytes(reserved),
+                        OtherUsedTooltip: $"{GetLoc("String_StorageLegendOther", "Other files")}: {FormatBytes(otherUsed)}",
+                        BlueStarTooltip: $"{GetLoc("String_StorageLegendBlueStar", "BlueStar")}: {FormatBytes(blueStar)}",
+                        ReservedTooltip: $"{GetLoc("String_StorageLegendReserved", "Reserved")}: {FormatBytes(reserved)}",
+                        RemainingTooltip: $"{GetLoc("String_StorageLegendRemaining", "Remaining")}: {FormatBytes(remaining)}"
+                    ));
+                }
+                catch { }
+            }
+
+            // Order: drives with active reserved downloads first, then default drive, then drives with BlueStar games, then alphabetical
+            var ordered = items
+                .OrderByDescending(x => x.ReservedBytes > 0)
+                .ThenByDescending(x => x.IsDefaultDrive)
+                .ThenByDescending(x => x.BlueStarBytes > 0)
+                .ThenBy(x => x.DriveRoot, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            DriveForecasts.Clear();
+            foreach (var item in ordered)
+                DriveForecasts.Add(item);
+
+            // Keep legacy scalar properties updated for any external/test consumers
+            var primary = ordered.FirstOrDefault(x => x.IsDefaultDrive) ?? ordered.FirstOrDefault();
+            if (primary != null)
+            {
+                QueueFitsOnDrive = ordered.All(x => x.FitsQueue);
+                StorageForecastText = primary.ReservedBytes > 0
+                    ? string.Format(GetLoc("String_StorageForecastNeedFormat", "{0} remaining in queue · {1} free"), primary.ReservedText, primary.AvailableText)
+                    : string.Format(GetLoc("String_StorageForecastIdleFormat", "{0} free on drive"), primary.AvailableText);
+                RemainingAfterQueueText = QueueFitsOnDrive
+                    ? string.Format(GetLoc("String_StorageFitsFormat", "Fits, {0} will remain free"), primary.RemainingText)
+                    : GetLoc("String_StorageTightWarning", "Low disk space for queued downloads");
+            }
+        }
+        catch { }
+    }
+
+    private static string NormalizeDriveRoot(string path)
+    {
+        try
+        {
+            var root = Path.GetPathRoot(Path.GetFullPath(path));
+            if (!string.IsNullOrWhiteSpace(root)) return root.ToUpperInvariant();
+        }
+        catch { }
+        return "C:\\";
     }
 
     private void RefreshPowerCountdown()
@@ -493,5 +628,39 @@ public partial class DownloadsViewModel : ObservableObject, ISharedViewModel
                 : entry.Instance;
             OnOpenInstanceRequested?.Invoke(target);
         }
+    }
+}
+
+public sealed record DriveStorageForecast(
+    string DriveRoot,
+    string DriveTitle,
+    long TotalBytes,
+    long AvailableBytes,
+    long RemainingBytes,
+    long BlueStarBytes,
+    long ReservedBytes,
+    long OtherUsedBytes,
+    bool FitsQueue,
+    bool IsDefaultDrive,
+    string TotalText,
+    string AvailableText,
+    string RemainingText,
+    string BlueStarText,
+    string ReservedText,
+    string OtherUsedTooltip,
+    string BlueStarTooltip,
+    string ReservedTooltip,
+    string RemainingTooltip)
+{
+    public System.Windows.GridLength OtherUsedWidth => ToStar(OtherUsedBytes);
+    public System.Windows.GridLength BlueStarWidth => ToStar(BlueStarBytes);
+    public System.Windows.GridLength ReservedWidth => ToStar(Math.Min(AvailableBytes, ReservedBytes));
+    public System.Windows.GridLength RemainingFreeWidth => ToStar(RemainingBytes);
+
+    private System.Windows.GridLength ToStar(long bytes)
+    {
+        if (TotalBytes <= 0 || bytes <= 0)
+            return new System.Windows.GridLength(0, System.Windows.GridUnitType.Star);
+        return new System.Windows.GridLength(Math.Max(0.005, (double)bytes / TotalBytes), System.Windows.GridUnitType.Star);
     }
 }

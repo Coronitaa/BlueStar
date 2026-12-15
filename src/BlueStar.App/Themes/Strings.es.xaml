@@ -2081,4 +2081,23 @@
     <sys:String x:Key="String_LastWeekMajorityTooltip">Porcentaje de votación mayoritaria de la semana pasada</sys:String>
     <sys:String x:Key="String_DirectInstall">Descarga directa</sys:String>
     <sys:String x:Key="String_DirectInstallTipSuffix">para descarga directa</sys:String>
+    <!-- Multi-Drive Storage Forecast Legend -->
+    <sys:String x:Key="String_StorageLegendAvailable">Disponible:</sys:String>
+    <sys:String x:Key="String_StorageLegendRemaining">Restante:</sys:String>
+    <sys:String x:Key="String_StorageLegendBlueStar">BlueStar:</sys:String>
+    <sys:String x:Key="String_StorageLegendReserved">Reservado:</sys:String>
+    <sys:String x:Key="String_StorageLegendOther">Otros archivos</sys:String>
+
+    <!-- User Data & Clean BlueStar Data Reset -->
+    <sys:String x:Key="String_WipeUserDataTitle">Borrar todos los datos del usuario</sys:String>
+    <sys:String x:Key="String_WipeUserDataDesc">Elimina tu biblioteca registrada, configuración, historial de descargas, claves API guardadas y respaldos. Las carpetas de tus juegos instalados en disco no se borran.</sys:String>
+    <sys:String x:Key="String_WipeUserDataBtn">Borrar datos de usuario</sys:String>
+    <sys:String x:Key="String_WipeUserDataConfirmDesc">Esto eliminará permanentemente tu configuración, base de datos de biblioteca, historial de descargas, claves API y respaldos de usuario. Las carpetas de juegos instaladas fuera de AppData NO se borrarán. Reinicia BlueStar al finalizar.</sys:String>
+    <sys:String x:Key="String_WipeBlueStarDataTitle">Borrar todos los datos de BlueStar (Restablecimiento limpio)</sys:String>
+    <sys:String x:Key="String_WipeBlueStarDataDesc">Elimina todos los datos internos de BlueStar (depotkeys antiguas, manifests en caché, configs deprecadas, catálogo, copias de ReFix, caché WebView y datos de usuario) para dejar la instalación actual 100% limpia.</sys:String>
+    <sys:String x:Key="String_WipeBlueStarDataBtn">Borrar todo BlueStar</sys:String>
+    <sys:String x:Key="String_WipeBlueStarDataConfirmDesc">Esto limpiará todos los datos de BlueStar en AppData y LocalAppData (depotkeys, manifests, caché del catálogo, configs deprecadas, herramientas, logs y datos de usuario) para garantizar una instalación 100% limpia sin restos de versiones anteriores. Tus carpetas de juegos NO se borrarán. Reinicia BlueStar al finalizar.</sys:String>
+    <sys:String x:Key="String_WipeConfirmBtn">Confirmar borrado</sys:String>
+    <sys:String x:Key="String_WipeUserDataDone">✅ Datos del usuario borrados. Reinicia BlueStar para iniciar una sesión limpia.</sys:String>
+    <sys:String x:Key="String_WipeBlueStarDataDone">✅ Todos los datos de BlueStar fueron borrados. Reinicia BlueStar para inicializar todo limpio.</sys:String>
 </ResourceDictionary>

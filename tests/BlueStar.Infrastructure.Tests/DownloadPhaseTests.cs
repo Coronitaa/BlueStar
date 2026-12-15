@@ -16,13 +16,13 @@ public class DownloadPhaseTests
     };
 
     [Fact]
-    public void OperationLabel_Validating() => AssertPhase("Validating", "Validando", true);
+    public void OperationLabel_Validating() => AssertPhase("Validating", "Verifying", true);
 
     [Fact]
-    public void OperationLabel_Installing() => AssertPhase("Installing", "Instalando", true);
+    public void OperationLabel_Installing() => AssertPhase("Installing", "Installing", true);
 
     [Fact]
-    public void OperationLabel_Manifests() => AssertPhase("Manifests", "Manifests", true);
+    public void OperationLabel_Manifests() => AssertPhase("Manifests", "Fetching manifests", true);
 
     [Fact]
     public void OperationLabel_DownloadingShowsSpeed() => AssertPhase("Downloading", "2.0 MB/s", false);

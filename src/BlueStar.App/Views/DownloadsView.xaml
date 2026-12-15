@@ -102,36 +102,24 @@
 
                         <!-- Active Hero Card: AnkerGames-inspired bounded height, cover scrim, quick controls, and 3-stage bar -->
                         <Border Style="{StaticResource Card}" Padding="0" Height="174" Margin="0,0,0,16"
+                                ClipToBounds="True"
                                 Visibility="{Binding HasHeroJob, Converter={StaticResource BoolToVisibilityConverter}}">
                             <Grid>
-                                <Grid x:Name="HeroBgHost" Margin="1" ClipToBounds="True">
-                                    <Grid.OpacityMask>
-                                        <VisualBrush>
-                                            <VisualBrush.Visual>
-                                                <Border CornerRadius="9" Background="White"
-                                                        Width="{Binding ActualWidth, ElementName=HeroBgHost}"
-                                                        Height="{Binding ActualHeight, ElementName=HeroBgHost}"/>
-                                            </VisualBrush.Visual>
-                                        </VisualBrush>
-                                    </Grid.OpacityMask>
-                                    <Border Margin="-12" Opacity="0.34">
-                                        <Border.Background>
-                                            <ImageBrush controls:AsyncImage.Url="{Binding HeroJob.Instance.HeaderImageUrl}" Stretch="UniformToFill"/>
-                                        </Border.Background>
-                                        <Border.Effect>
-                                            <BlurEffect Radius="10"/>
-                                        </Border.Effect>
-                                    </Border>
-                                    <Border>
-                                        <Border.Background>
-                                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,0.5">
-                                                <GradientStop Color="#CC07090D" Offset="0"/>
-                                                <GradientStop Color="#960B0E14" Offset="0.5"/>
-                                                <GradientStop Color="#DF07090D" Offset="1"/>
-                                            </LinearGradientBrush>
-                                        </Border.Background>
-                                    </Border>
-                                </Grid>
+                                <!-- Native Border.Background clipping keeps rounded corners crisp with zero bleed -->
+                                <Border CornerRadius="11" Margin="0" Opacity="0.32" IsHitTestVisible="False">
+                                    <Border.Background>
+                                        <ImageBrush controls:AsyncImage.Url="{Binding HeroJob.Instance.HeaderImageUrl}" Stretch="UniformToFill"/>
+                                    </Border.Background>
+                                </Border>
+                                <Border CornerRadius="11" Margin="0" IsHitTestVisible="False">
+                                    <Border.Background>
+                                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0.5">
+                                            <GradientStop Color="#CC07090D" Offset="0"/>
+                                            <GradientStop Color="#960B0E14" Offset="0.5"/>
+                                            <GradientStop Color="#DF07090D" Offset="1"/>
+                                        </LinearGradientBrush>
+                                    </Border.Background>
+                                </Border>
 
                                 <Grid Margin="20,16">
                                     <Grid.RowDefinitions>
@@ -522,24 +510,137 @@
                             </StackPanel>
                         </Border>
 
-                        <!-- 2. Storage Forecast Card -->
+                        <!-- 2. Multi-Drive Visual Storage Forecast Card -->
                         <Border Style="{StaticResource Card}" Margin="0,0,0,14">
                             <StackPanel>
-                                <TextBlock Text="{DynamicResource String_DlStorageTitle}" Style="{StaticResource H3}" Margin="0,0,0,8"/>
-                                <TextBlock Text="{Binding DriveLabel}" Style="{StaticResource CaptionBold}" TextTrimming="CharacterEllipsis" Margin="0,0,0,4"/>
-                                <TextBlock Text="{Binding StorageForecastText}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" TextWrapping="Wrap" Margin="0,0,0,6"/>
-                                <TextBlock Text="{Binding RemainingAfterQueueText}" Margin="0,0,0,12">
-                                    <TextBlock.Style>
-                                        <Style TargetType="TextBlock" BasedOn="{StaticResource CaptionBold}">
-                                            <Setter Property="Foreground" Value="{StaticResource SuccessBrush}"/>
-                                            <Style.Triggers>
-                                                <DataTrigger Binding="{Binding QueueFitsOnDrive}" Value="False">
-                                                    <Setter Property="Foreground" Value="{StaticResource WarningBrush}"/>
-                                                </DataTrigger>
-                                            </Style.Triggers>
-                                        </Style>
-                                    </TextBlock.Style>
-                                </TextBlock>
+                                <TextBlock Text="{DynamicResource String_DlStorageTitle}" Style="{StaticResource H3}" Margin="0,0,0,10"/>
+
+                                <ItemsControl ItemsSource="{Binding DriveForecasts}" Margin="0,0,0,10">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border Background="{StaticResource SurfaceInputBrush}"
+                                                    BorderBrush="{StaticResource SubtleBorderBrush}"
+                                                    BorderThickness="1"
+                                                    CornerRadius="{StaticResource RadiusMd}"
+                                                    Padding="10,9" Margin="0,0,0,8">
+                                                <StackPanel>
+                                                    <!-- Drive Header -->
+                                                    <Grid Margin="0,0,0,6">
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="*"/>
+                                                            <ColumnDefinition Width="Auto"/>
+                                                        </Grid.ColumnDefinitions>
+                                                        <TextBlock Grid.Column="0" Text="{Binding DriveTitle}" Style="{StaticResource CaptionBold}" TextTrimming="CharacterEllipsis"/>
+                                                        <TextBlock Grid.Column="1" Text="{Binding TotalText}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" Margin="8,0,0,0"/>
+                                                    </Grid>
+
+                                                    <!-- 4-Segment Stacked Usage Bar -->
+                                                    <Border Background="#1E232E" CornerRadius="4" Height="8" ClipToBounds="True" Margin="0,0,0,8">
+                                                        <Grid>
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="{Binding OtherUsedWidth}"/>
+                                                                <ColumnDefinition Width="{Binding BlueStarWidth}"/>
+                                                                <ColumnDefinition Width="{Binding ReservedWidth}"/>
+                                                                <ColumnDefinition Width="{Binding RemainingFreeWidth}"/>
+                                                            </Grid.ColumnDefinitions>
+                                                            <Border Grid.Column="0" Background="#4B5563" ToolTip="{Binding OtherUsedTooltip}"/>
+                                                            <Border Grid.Column="1" Background="{StaticResource AccentBrush}" ToolTip="{Binding BlueStarTooltip}"/>
+                                                            <Border Grid.Column="2" ToolTip="{Binding ReservedTooltip}">
+                                                                <Border.Style>
+                                                                    <Style TargetType="Border">
+                                                                        <Setter Property="Background" Value="{StaticResource InfoBrush}"/>
+                                                                        <Style.Triggers>
+                                                                            <DataTrigger Binding="{Binding FitsQueue}" Value="False">
+                                                                                <Setter Property="Background" Value="{StaticResource WarningBrush}"/>
+                                                                            </DataTrigger>
+                                                                        </Style.Triggers>
+                                                                    </Style>
+                                                                </Border.Style>
+                                                            </Border>
+                                                            <Border Grid.Column="3" Background="Transparent" ToolTip="{Binding RemainingTooltip}"/>
+                                                        </Grid>
+                                                    </Border>
+
+                                                    <!-- 2x2 Visual Legend -->
+                                                    <Grid>
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="*"/>
+                                                            <ColumnDefinition Width="8"/>
+                                                            <ColumnDefinition Width="*"/>
+                                                        </Grid.ColumnDefinitions>
+                                                        <Grid.RowDefinitions>
+                                                            <RowDefinition Height="Auto"/>
+                                                            <RowDefinition Height="4"/>
+                                                            <RowDefinition Height="Auto"/>
+                                                        </Grid.RowDefinitions>
+
+                                                        <!-- Available -->
+                                                        <StackPanel Grid.Row="0" Grid.Column="0" Orientation="Horizontal">
+                                                            <Ellipse Width="7" Height="7" Fill="{StaticResource SuccessBrush}" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                                                            <TextBlock Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" TextTrimming="CharacterEllipsis">
+                                                                <Run Text="{DynamicResource String_StorageLegendAvailable}"/>
+                                                                <Run Text=" "/>
+                                                                <Run Text="{Binding AvailableText, Mode=OneWay}" FontWeight="SemiBold" Foreground="{StaticResource PrimaryTextBrush}"/>
+                                                            </TextBlock>
+                                                        </StackPanel>
+
+                                                        <!-- Remaining after active -->
+                                                        <StackPanel Grid.Row="0" Grid.Column="2" Orientation="Horizontal">
+                                                            <Ellipse Width="7" Height="7" VerticalAlignment="Center" Margin="0,0,5,0">
+                                                                <Ellipse.Style>
+                                                                    <Style TargetType="Ellipse">
+                                                                        <Setter Property="Fill" Value="{StaticResource SuccessBrush}"/>
+                                                                        <Style.Triggers>
+                                                                            <DataTrigger Binding="{Binding FitsQueue}" Value="False">
+                                                                                <Setter Property="Fill" Value="{StaticResource WarningBrush}"/>
+                                                                            </DataTrigger>
+                                                                        </Style.Triggers>
+                                                                    </Style>
+                                                                </Ellipse.Style>
+                                                            </Ellipse>
+                                                            <TextBlock Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" TextTrimming="CharacterEllipsis">
+                                                                <Run Text="{DynamicResource String_StorageLegendRemaining}"/>
+                                                                <Run Text=" "/>
+                                                                <Run Text="{Binding RemainingText, Mode=OneWay}" FontWeight="SemiBold" Foreground="{StaticResource PrimaryTextBrush}"/>
+                                                            </TextBlock>
+                                                        </StackPanel>
+
+                                                        <!-- Occupied by BlueStar -->
+                                                        <StackPanel Grid.Row="2" Grid.Column="0" Orientation="Horizontal">
+                                                            <Ellipse Width="7" Height="7" Fill="{StaticResource AccentBrush}" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                                                            <TextBlock Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" TextTrimming="CharacterEllipsis">
+                                                                <Run Text="{DynamicResource String_StorageLegendBlueStar}"/>
+                                                                <Run Text=" "/>
+                                                                <Run Text="{Binding BlueStarText, Mode=OneWay}" FontWeight="SemiBold" Foreground="{StaticResource PrimaryTextBrush}"/>
+                                                            </TextBlock>
+                                                        </StackPanel>
+
+                                                        <!-- Reserved for active games -->
+                                                        <StackPanel Grid.Row="2" Grid.Column="2" Orientation="Horizontal">
+                                                            <Ellipse Width="7" Height="7" VerticalAlignment="Center" Margin="0,0,5,0">
+                                                                <Ellipse.Style>
+                                                                    <Style TargetType="Ellipse">
+                                                                        <Setter Property="Fill" Value="{StaticResource InfoBrush}"/>
+                                                                        <Style.Triggers>
+                                                                            <DataTrigger Binding="{Binding FitsQueue}" Value="False">
+                                                                                <Setter Property="Fill" Value="{StaticResource WarningBrush}"/>
+                                                                            </DataTrigger>
+                                                                        </Style.Triggers>
+                                                                    </Style>
+                                                                </Ellipse.Style>
+                                                            </Ellipse>
+                                                            <TextBlock Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" TextTrimming="CharacterEllipsis">
+                                                                <Run Text="{DynamicResource String_StorageLegendReserved}"/>
+                                                                <Run Text=" "/>
+                                                                <Run Text="{Binding ReservedText, Mode=OneWay}" FontWeight="SemiBold" Foreground="{StaticResource PrimaryTextBrush}"/>
+                                                            </TextBlock>
+                                                        </StackPanel>
+                                                    </Grid>
+                                                </StackPanel>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
 
                                 <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusMd}" Padding="10,8">
                                     <Grid>

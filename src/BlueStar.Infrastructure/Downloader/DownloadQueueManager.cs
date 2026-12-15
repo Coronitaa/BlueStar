@@ -168,19 +168,19 @@ public partial class DownloadJobItem : ObservableObject
         },
     };
 
-    public bool IsValidating => OperationPhase == "Validating";
+    public bool IsValidating => OperationPhase is "Validating" or "Verifying";
     public bool IsInstalling => OperationPhase == "Installing";
     public bool IsDownloadingPhase => OperationPhase == "Downloading";
     /// <summary>True when the current operation is not the download itself (bars use a different color).</summary>
-    public bool IsNonDownloadOperation => OperationPhase is "Preparing" or "Manifests" or "Validating" or "Installing";
+    public bool IsNonDownloadOperation => OperationPhase is "Preparing" or "Manifests" or "Validating" or "Verifying" or "Installing";
 
     /// <summary>What replaces the download speed outside the download phase.</summary>
     public string OperationLabel => OperationPhase switch
     {
-        "Validating" => "Validando",
-        "Installing" => "Instalando",
-        "Manifests" => "Manifests",
-        "Preparing" => "Preparando",
+        "Validating" or "Verifying" => L("String_DlStageVerifying", "Verifying"),
+        "Installing" => L("String_DlStageInstalling", "Installing"),
+        "Manifests" => L("String_DlPhaseManifests", "Fetching manifests"),
+        "Preparing" => L("String_DlPhasePreparing", "Preparing"),
         _ => FormattedSpeed,
     };
 

@@ -29,7 +29,10 @@ BlueStar cli instances launch hades --wait --json
 BlueStar cli catalog search "hades" --limit 5 --json
 ```
 
-On Windows use `BlueStar.exe cli ...`. stdout carries only command output;
+On Windows use `BlueStar.exe cli ...` (pipe stdout in PowerShell, e.g.
+`BlueStar.exe cli doctor --json | Out-String`, so PowerShell waits for the
+`WinExe` process and sets `$LASTEXITCODE`). stdout carries only command output
+(download engine logs are isolated from stdout so `--json` stays parseable);
 logs go to `%AppData%\BlueStar\logs\` (Linux: `~/.config/BlueStar/logs/`).
 
 ## Agent guidance

@@ -1187,7 +1187,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             _downloadsViewModel = App.Services.GetRequiredService<DownloadsViewModel>();
             _downloadsViewModel.OnOpenInstanceRequested = OpenInstanceDetail;
-            _downloadsViewModel.OnOpenSettingsRequested = () => Navigate("Settings");
+            _downloadsViewModel.OnOpenSettingsRequested = NavigateToSettingsDownloads;
             _downloadsView = new DownloadsView { DataContext = _downloadsViewModel };
         }
         return (_downloadsView, _downloadsViewModel!);
@@ -1456,6 +1456,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         Navigate("Settings");
         if (CurrentView?.DataContext is SettingsViewModel { Blu: { } blu }) blu.IsExpanded = true;
+    }
+
+    public void NavigateToSettingsDownloads()
+    {
+        Navigate("Settings");
+        if (CurrentView?.DataContext is SettingsViewModel settingsVm)
+        {
+            settingsVm.IsDownloadsCleanupExpanded = true;
+        }
     }
 
     public void NavigateToSettingsContentFilters()

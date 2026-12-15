@@ -11,8 +11,13 @@ BlueStar --cli ...           same as `cli`
 ```
 
 On Windows, run it from a terminal; the GUI executable attaches to the
-parent console in CLI mode. Logs go to the log file, never to stdout, so
-stdout is safe to pipe.
+parent console in CLI mode. Because `BlueStar.exe` is a Windows GUI-subsystem
+binary (`WinExe`), pipe stdout in PowerShell (for example
+`BlueStar.exe cli doctor --json | Out-String` or `| ConvertFrom-Json`) so the
+shell waits for the command to finish and captures `$LASTEXITCODE`. Internal
+download engine output and logs are isolated from stdout, so `--json` remains
+100% machine-parseable even during `downloads start --wait --progress --json`
+(progress lines go to stderr).
 
 ## Output and exit codes
 
