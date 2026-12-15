@@ -78,4 +78,19 @@ and stdout contains only the command output (logs go to the log file, never stdo
 
 ## Part 2 — Results
 
-_To be appended after running the suite (`dotnet test tests/BlueStar.Infrastructure.Tests --filter BlueStarCli`)._
+Run 2026-12-14 in a Linux VM with .NET SDK 10.0.405. `dotnet test`'s vstest
+testhost socket handshake hangs in that VM, so the compiled test assembly was
+executed with a small reflection runner invoking the same [Fact] methods.
+
+- `BlueStar.Infrastructure.Tests` builds: 0 errors (18 pre-existing CA1416 warnings).
+- `BlueStarCliTests`: **20 passed, 0 failed** (16 core + mods guard, update
+  dry-run, settings whitelist, unavailable-service error).
+- `DependencyInjectionTests.ServiceProvider_ResolvesAllInstanceDetailDependencies`: passed
+  (the CLI registration resolves with all optional services).
+- Linux head builds; real binary smoke test with a throwaway HOME:
+  `cli doctor --json`, `cli instances list --json`, REPL via stdin,
+  `cli downloads list --json`, `cli settings set language es --json` +
+  `settings show --json` all returned the documented envelope, exit 0.
+- Not covered here: Windows WPF head build (needs Windows), network commands
+  (catalog/updates/workshop) against live Steam/GitHub, and a real game
+  launch/download. Those remain the manual E2E above.

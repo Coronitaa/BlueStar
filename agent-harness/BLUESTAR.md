@@ -77,8 +77,16 @@ prerequisites, envelope, exit codes, command tables, workflows).
 Not applicable as a PyPI package: the CLI ships inside BlueStar. Discovery is
 via the SKILL.md above and the README's CLI section.
 
-## Not in v1 (candidates for follow-ups)
+## v2 — the rest of the surface
 
-Downloads/installs (`DownloadQueueManager`), mods (install/list), workshop,
-emulator deploy/update, settings writes, and a `preview` group (library
-artwork export) — each maps to an existing service the same way.
+Added after v1 tested clean: downloads (list/history/start/pause/resume/
+retry/cancel/clear-completed), instance import/update/kill, emulator
+options/deploy/uninstall, ReFix check-update/releases/update-outdated, app
+updates check, catalog metadata/dlc/events/tags, mods list/install/
+uninstall/toggle, workshop info/support, engine detect, dlc list, and
+whitelisted settings writes. Same guards throughout: `--dry-run` previews,
+`--yes` for destructive actions, secrets never accepted or printed.
+
+Still not exposed: a `preview` group (library artwork export), workshop
+download/install, DLC unlocker install, and account/licence actions — the
+last group is deliberately GUI-only.

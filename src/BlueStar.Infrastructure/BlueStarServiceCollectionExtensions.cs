@@ -240,7 +240,18 @@ public static class BlueStarServiceCollectionExtensions
             sp.GetRequiredService<IGameLauncher>(),
             sp.GetService<ISteamCatalogSearchService>(),
             sp.GetService<IReFixManager>(),
-            sp.GetService<BlueStar.Infrastructure.Storage.AppSettingsService>()));
+            sp.GetService<BlueStar.Infrastructure.Storage.AppSettingsService>(),
+            sp.GetService<DownloadQueueManager>(),
+            sp.GetService<GameImportService>(),
+            sp.GetService<IEmulatorLifecycleService>(),
+            sp.GetService<IEmulatorRatingService>(),
+            sp.GetService<IReFixUpdateService>(),
+            sp.GetService<IUpdateService>(),
+            sp.GetService<IMetadataProvider>(),
+            sp.GetService<ISteamTagCatalogService>(),
+            sp.GetService<IModManagerRegistry>(),
+            sp.GetService<IWorkshopService>(),
+            sp.GetService<IEngineDetector>()));
 
         return services;
     }

@@ -72,6 +72,21 @@ logs go to `%AppData%\BlueStar\logs\` (Linux: `~/.config/BlueStar/logs/`).
 | `instances launch <ref> [--wait] [--dry-run]` | Launch a game |
 | `instances clone <ref> --name <new name> [--dry-run]` | Zero-copy clone with its own SteamID/ports |
 | `instances delete <ref> --yes [--dry-run]` | Remove from library, keep files |
+| `instances import <folder> [--name <n>] [--app-id <id>] [--exe <path>] [--dry-run]` | Import a game folder |
+| `instances update <ref> [--name <n>] [--launch-args <args>] [--exe <path>] [--dry-run]` | Edit instance fields |
+| `instances kill <ref>` | Stop a game this process launched |
+
+### Downloads
+
+Downloads run inside the CLI process: use `--wait` on `start` for long jobs,
+or the GUI queue. `pause/resume/retry/cancel` act on jobs in this process's queue.
+
+| Command | Description |
+|---|---|
+| `downloads list` / `downloads history` | Queue and history |
+| `downloads start <ref> [--wait] [--dry-run]` | Start (or update) a download |
+| `downloads pause\|resume\|retry\|cancel <ref> [--dry-run]` | Control a job |
+| `downloads clear-completed [--dry-run]` | Clear finished jobs |
 
 ### Catalog (Steam store, needs network)
 
@@ -79,6 +94,10 @@ logs go to `%AppData%\BlueStar\logs\` (Linux: `~/.config/BlueStar/logs/`).
 |---|---|
 | `catalog search <query...> [--limit <1-50>]` | Faceted store search |
 | `catalog suggest <term...>` | Title autocomplete (prefix matching) |
+| `catalog metadata <appId>` | Store metadata for a game |
+| `catalog dlc <appId>` | DLC list for a game |
+| `catalog events` | Store events/sales running now |
+| `catalog tags [--group <key>]` | Steam tag catalog |
 
 ### ReFix, shortcuts, settings
 
@@ -87,6 +106,21 @@ logs go to `%AppData%\BlueStar\logs\` (Linux: `~/.config/BlueStar/logs/`).
 | `refix show <ref>` | Per-instance ReFix config (appId, account, port, overlay) |
 | `shortcuts add <ref> [--steam] [--desktop] [--start-menu] [--dry-run]` | Create shortcuts; Steam is the default destination |
 | `settings show` | Settings whitelist; secrets are never printed, only `apiKeyConfigured` |
+| `settings set <key> <value>` | Whitelisted keys only: language, download-dir, delete-depots-after-install, show-nsfw, show-drm, explore-grid-view. Secrets are GUI-only |
+| `emulator options <ref>` | Ranked emulator options (ReFix modes etc.) with community scores |
+| `emulator deploy <ref> --option <id> [--dry-run]` | Deploy/update an emulator option |
+| `emulator uninstall <ref> --yes [--dry-run]` | Remove the emulator, preserving DLC unlocker |
+| `refix check-update` / `refix releases` | Installed vs latest ReFix |
+| `refix update-outdated --yes [--dry-run]` | Update ReFix on outdated instances |
+| `updates check` | BlueStar app update check |
+| `mods list <ref>` | Installed mods + manager info |
+| `mods install <ref> <file> [--dry-run]` | Install a mod archive/file |
+| `mods uninstall <ref> <modId> --yes [--dry-run]` | Remove a mod |
+| `mods toggle <ref> <modId> --on\|--off` | Enable/disable a mod |
+| `workshop info <publishedFileId>` | Workshop item details |
+| `workshop support <appId>` | Whether a game has Workshop support |
+| `engine detect <ref>` | Detected engine + primary executable |
+| `dlc list <ref>` | DLC recorded on the instance + unlocker state |
 
 ## Examples
 

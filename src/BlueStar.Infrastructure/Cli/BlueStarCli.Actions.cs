@@ -1,0 +1,723 @@
+using BlueStar.Core.Interfaces;
+using BlueStar.Core.Models;
+using BlueStar.Infrastructure.Downloader;
+
+namespace BlueStar.Infrastructure.Cli;
+
+/// <summary>
+/// The rest of BlueStar's surface, exposed the same way as the core commands:
+/// downloads, import, emulator/ReFix lifecycle, catalog metadata, mods, workshop,
+/// engine detection, DLC, app updates and settings writes. Every handler calls the
+/// same service the GUI calls; destructive ones keep the --yes / --dry-run guards.
+/// </summary>
+public sealed partial class BlueStarCli
+{
+    private static CliException Unavailable(string what)
+        => new("unavailable", $"{what} is not available in this host.", ExitError);
+
+    private static CliException Confirmation(string what)
+        => new("confirmation_required",
+            $"Refusing to {what} without --yes. Re-run with --yes, or --dry-run to preview.",
+            ExitUsage);
+
+    private static uint ParseAppId(string text, string what = "appId")
+        => uint.TryParse(text, out var appId) && appId > 0
+            ? appId
+            : throw new CliException("invalid_argument", $"'{text}' is not a valid {what}.", ExitUsage);
+
+    // ------------------------------------------------------------- instances
+
+    private async Task<CliResult> InstancesImportAsync(string[] args, CancellationToken ct)
+    {
+        var options = Options.Parse(args);
+        var folder = options.RequirePositional("folder");
+        var name = options.Get("name");
+        var appId = options.Get("app-id") is { } appIdText ? ParseAppId(appIdText) : 0;
+        var exe = options.Get("exe");
+
+        if (!Directory.Exists(folder))
+            throw new CliException("folder_not_found", $"Folder '{folder}' does not exist.", ExitNotFound);
+
+        if (options.Has("dry-run"))
+        {
+            return new CliResult("instances import",
+                new Dictionary<string, object?>
+                {
+                    ["dryRun"] = true, ["imported"] = false,
+                    ["folder"] = folder, ["name"] = name, ["appId"] = appId, ["executable"] = exe,
+                },
+                $"Dry run: would import '{folder}' as a new instance.");
+        }
+
+        var import = _import ?? throw Unavailable("Game import");
+        var instance = await import.ImportFolderAsync(folder, name, appId, exe, ct).ConfigureAwait(false);
+        return new CliResult("instances import",
+            new Dictionary<string, object?> { ["imported"] = true, ["instance"] = InstanceDetail(instance) },
+            $"Imported {instance.Name} ({instance.Id}).");
+    }
+
+    private async Task<CliResult> InstancesUpdateAsync(string[] args, CancellationToken ct)
+    {
+        var options = Options.Parse(args);
+        var instance = await ResolveInstanceAsync(options.RequirePositional("instance ref"), ct)
+            .ConfigureAwait(false);
+
+        var updated = instance with
+        {
+            Name = options.Get("name") ?? instance.Name,
+            LaunchArguments = options.Get("launch-args") ?? instance.LaunchArguments,
+            ExecutablePath = options.Get("exe") ?? instance.ExecutablePath,
+        };
+        if (updated == instance)
+            throw new CliException("missing_option",
+                "instances update needs --name, --launch-args or --exe.", ExitUsage);
+
+        if (options.Has("dry-run"))
+        {
+            return new CliResult("instances update",
+                new Dictionary<string, object?>
+                {
+                    ["dryRun"] = true, ["updated"] = false, ["instance"] = InstanceDetail(updated),
+                },
+                $"Dry run: would update {instance.Name}.");
+        }
+
+        var saved = await _instances.UpdateAsync(updated, ct).ConfigureAwait(false);
+        return new CliResult("instances update",
+            new Dictionary<string, object?> { ["updated"] = true, ["instance"] = InstanceDetail(saved) },
+            $"Updated {saved.Name}.");
+    }
+
+    private async Task<CliResult> InstancesKillAsync(string[] args, CancellationToken ct)
+    {
+        var instance = await ResolveInstanceAsync(Options.Parse(args).RequirePositional("instance ref"), ct)
+            .ConfigureAwait(false);
+        var killed = await _launcher.KillAsync(instance.Id).ConfigureAwait(false);
+        return new CliResult("instances kill",
+            new Dictionary<string, object?>
+            {
+                ["killed"] = killed, ["instance"] = InstanceSummary(instance),
+                ["note"] = killed ? null
+                    : "No process for this instance is tracked by this BlueStar process; " +
+                      "games launched from the GUI or a Steam shortcut are tracked by that process.",
+            },
+            killed ? $"Stopped {instance.Name}." : $"{instance.Name} is not running under this process.");
+    }
+
+    // ------------------------------------------------------------- downloads
+
+    private DownloadQueueManager Downloads => _downloads ?? throw Unavailable("Downloads");
+
+    private static Dictionary<string, object?> JobSummary(DownloadJobItem job) => new()
+    {
+        ["instanceId"] = job.Instance?.Id.ToString(),
+        ["name"] = job.Instance?.Name,
+        ["status"] = job.JobStatus.ToString(),
+        ["percentage"] = Math.Round(job.Percentage, 1),
+        ["downloadedBytes"] = job.DownloadedBytes,
+        ["totalBytes"] = job.TotalBytes,
+        ["speedBytesPerSec"] = (long)job.SpeedBytesPerSec,
+        ["statusMessage"] = job.StatusMessage,
+        ["error"] = job.ErrorDetail,
+    };
+
+    private CliResult DownloadsList()
+    {
+        var jobs = Downloads.Queue.Select(JobSummary).ToList();
+        return new CliResult("downloads list",
+            new Dictionary<string, object?> { ["count"] = jobs.Count, ["jobs"] = jobs },
+            jobs.Count == 0 ? "No downloads in the queue."
+                : string.Join('\n', Downloads.Queue.Select(j =>
+                    $"{j.Instance?.Name}  {j.JobStatus}  {j.Percentage:0.0}%  {j.StatusMessage}")));
+    }
+
+    private CliResult DownloadsHistory()
+    {
+        var entries = Downloads.HistoryLog.Select(e => new Dictionary<string, object?>
+        {
+            ["gameName"] = e.GameName,
+            ["status"] = e.Status.ToString(),
+            ["message"] = e.Message,
+            ["timestamp"] = e.Timestamp.ToString("o"),
+            ["instanceId"] = e.InstanceId?.ToString(),
+        }).ToList();
+        return new CliResult("downloads history",
+            new Dictionary<string, object?> { ["count"] = entries.Count, ["history"] = entries },
+            entries.Count == 0 ? "No download history."
+                : string.Join('\n', Downloads.HistoryLog.Select(e =>
+                    $"{e.FormattedTime}  {e.GameName}  {e.Status}  {e.Message}")));
+    }
+
+    private async Task<CliResult> DownloadsStartAsync(string[] args, CancellationToken ct)
+    {
+        var options = Options.Parse(args);
+        var instance = await ResolveInstanceAsync(options.RequirePositional("instance ref"), ct)
+            .ConfigureAwait(false);
+
+        if (options.Has("dry-run"))
+        {
+            return new CliResult("downloads start",
+                new Dictionary<string, object?>
+                {
+                    ["dryRun"] = true, ["started"] = false, ["instance"] = InstanceSummary(instance),
+                },
+                $"Dry run: would start downloading {instance.Name}.");
+        }
+
+        await Downloads.StartDownloadAsync(instance).ConfigureAwait(false);
+
+        var waited = false;
+        string? finalStatus = null;
+        if (options.Has("wait"))
+        {
+            // The queue lives in this process; --wait keeps it alive until the job settles.
+            while (!ct.IsCancellationRequested)
+            {
+                var job = Downloads.Queue.FirstOrDefault(j => j.Instance?.Id == instance.Id);
+                if (job == null || job.JobStatus is DownloadJobStatus.Completed
+                        or DownloadJobStatus.Failed or DownloadJobStatus.Canceled)
+                {
+                    finalStatus = job?.JobStatus.ToString();
+                    break;
+                }
+                await Task.Delay(1000, ct).ConfigureAwait(false);
+            }
+            waited = true;
+        }
+
+        return new CliResult("downloads start",
+            new Dictionary<string, object?>
+            {
+                ["started"] = true, ["instance"] = InstanceSummary(instance),
+                ["waitedForCompletion"] = waited, ["finalStatus"] = finalStatus,
+                ["note"] = waited ? null
+                    : "Downloads run inside this process; without --wait, exiting may stop the job. " +
+                      "Use the GUI queue or --wait for long downloads.",
+            },
+            waited ? $"Download of {instance.Name} finished: {finalStatus ?? "done"}."
+                : $"Started downloading {instance.Name}.");
+    }
+
+    private async Task<CliResult> DownloadsControlAsync(string action, string[] args, CancellationToken ct)
+    {
+        var options = Options.Parse(args);
+        var instance = await ResolveInstanceAsync(options.RequirePositional("instance ref"), ct)
+            .ConfigureAwait(false);
+
+        if (options.Has("dry-run"))
+        {
+            return new CliResult($"downloads {action}",
+                new Dictionary<string, object?>
+                {
+                    ["dryRun"] = true, ["instance"] = InstanceSummary(instance),
+                },
+                $"Dry run: would {action} the download of {instance.Name}.");
+        }
+
+        switch (action)
+        {
+            case "pause": await Downloads.PauseAsync(instance.Id).ConfigureAwait(false); break;
+            case "resume": await Downloads.ResumeAsync(instance.Id).ConfigureAwait(false); break;
+            case "retry": await Downloads.RetryAsync(instance.Id).ConfigureAwait(false); break;
+            case "cancel": await Downloads.CancelAsync(instance.Id).ConfigureAwait(false); break;
+        }
+
+        var job = Downloads.Queue.FirstOrDefault(j => j.Instance?.Id == instance.Id);
+        return new CliResult($"downloads {action}",
+            new Dictionary<string, object?>
+            {
+                ["instance"] = InstanceSummary(instance),
+                ["job"] = job == null ? null : JobSummary(job),
+            },
+            $"{action} applied to {instance.Name}{(job == null ? "" : $" ({job.JobStatus})")}.");
+    }
+
+    private CliResult DownloadsClearCompleted(string[] args)
+    {
+        var options = Options.Parse(args);
+        var completed = Downloads.Queue.Count(j => j.JobStatus == DownloadJobStatus.Completed);
+        if (!options.Has("dry-run"))
+            Downloads.ClearCompleted();
+        return new CliResult("downloads clear-completed",
+            new Dictionary<string, object?>
+            {
+                ["dryRun"] = options.Has("dry-run"), ["cleared"] = completed,
+            },
+            $"Cleared {completed} completed download(s).");
+    }
+
+    // ---------------------------------------------------- emulator / ReFix
+
+    private async Task<CliResult> EmulatorOptionsAsync(string[] args, CancellationToken ct)
+    {
+        var instance = await ResolveInstanceAsync(Options.Parse(args).RequirePositional("instance ref"), ct)
+            .ConfigureAwait(false);
+        var optionsService = _emulatorOptions ?? throw Unavailable("Emulator options");
+        var options = await optionsService.GetOptionsForInstanceAsync(instance, ct).ConfigureAwait(false);
+        var items = options.Select(o => new Dictionary<string, object?>
+        {
+            ["id"] = o.Id, ["emulatorId"] = o.EmulatorId, ["name"] = o.Name, ["mode"] = o.Mode,
+            ["description"] = o.Description, ["isActive"] = o.IsActive,
+            ["isRecommended"] = o.IsRecommended, ["scorePercentage"] = Math.Round(o.ScorePercentage, 1),
+            ["totalVotes"] = o.TotalVotes,
+        }).ToList();
+        return new CliResult("emulator options",
+            new Dictionary<string, object?> { ["instance"] = InstanceSummary(instance), ["options"] = items },
+            string.Join('\n', options.Select(o =>
+                $"{o.Id}  {o.Name}{(o.IsActive ? "  (active)" : "")}{(o.IsRecommended ? "  (recommended)" : "")}")));
+    }
+
+    private async Task<CliResult> EmulatorDeployAsync(string[] args, CancellationToken ct)
+    {
+        var options = Options.Parse(args);
+        var instance = await ResolveInstanceAsync(options.RequirePositional("instance ref"), ct)
+            .ConfigureAwait(false);
+        var optionId = options.Get("option")
+            ?? throw new CliException("missing_option",
+                "emulator deploy needs --option <id> (see 'emulator options <ref>').", ExitUsage);
+
+        if (options.Has("dry-run"))
+        {
+            return new CliResult("emulator deploy",
+                new Dictionary<string, object?>
+                {
+                    ["dryRun"] = true, ["deployed"] = false,
+                    ["instance"] = InstanceSummary(instance), ["option"] = optionId,
+                },
+                $"Dry run: would deploy '{optionId}' on {instance.Name}.");
+        }
+
+        var lifecycle = _emulatorLifecycle ?? throw Unavailable("Emulator lifecycle");
+        var ok = await lifecycle.DeployOrUpdateEmulatorWithDlcPreservationAsync(instance, optionId, null, ct)
+            .ConfigureAwait(false);
+        if (!ok)
+            throw new CliException("deploy_failed", $"Could not deploy '{optionId}' on {instance.Name}.", ExitError);
+        return new CliResult("emulator deploy",
+            new Dictionary<string, object?>
+            {
+                ["deployed"] = true, ["instance"] = InstanceSummary(instance), ["option"] = optionId,
+            },
+            $"Deployed '{optionId}' on {instance.Name}.");
+    }
+
+    private async Task<CliResult> EmulatorUninstallAsync(string[] args, CancellationToken ct)
+    {
+        var options = Options.Parse(args);
+        var instance = await ResolveInstanceAsync(options.RequirePositional("instance ref"), ct)
+            .ConfigureAwait(false);
+
+        if (options.Has("dry-run"))
+        {
+            return new CliResult("emulator uninstall",
+                new Dictionary<string, object?>
+                {
+                    ["dryRun"] = true, ["uninstalled"] = false, ["instance"] = InstanceSummary(instance),
+                },
+                $"Dry run: would uninstall the emulator from {instance.Name}.");
+        }
+        if (!options.Has("yes"))
+            throw Confirmation($"uninstall the emulator from '{instance.Name}'");
+
+        var lifecycle = _emulatorLifecycle ?? throw Unavailable("Emulator lifecycle");
+        var ok = await lifecycle.UninstallEmulatorWithDlcPreservationAsync(instance, null, ct)
+            .ConfigureAwait(false);
+        if (!ok)
+            throw new CliException("uninstall_failed", $"Could not uninstall the emulator from {instance.Name}.", ExitError);
+        return new CliResult("emulator uninstall",
+            new Dictionary<string, object?> { ["uninstalled"] = true, ["instance"] = InstanceSummary(instance) },
+            $"Uninstalled the emulator from {instance.Name}.");
+    }
+
+    private async Task<CliResult> ReFixCheckUpdateAsync(CancellationToken ct)
+    {
+        var updates = _refixUpdates ?? throw Unavailable("ReFix updates");
+        var current = updates.GetCurrentInstalledVersion();
+        var update = await updates.CheckForUpdatesAsync(ct).ConfigureAwait(false);
+        return new CliResult("refix check-update",
+            new Dictionary<string, object?>
+            {
+                ["currentVersion"] = current,
+                ["updateAvailable"] = update != null,
+                ["latest"] = update == null ? null : ReleaseSummary(update),
+            },
+            update == null ? $"ReFix {current} is up to date."
+                : $"ReFix update available: {current} -> {update.Version}.");
+    }
+
+    private async Task<CliResult> ReFixReleasesAsync(CancellationToken ct)
+    {
+        var updates = _refixUpdates ?? throw Unavailable("ReFix updates");
+        var releases = await updates.GetAvailableReleasesAsync(ct).ConfigureAwait(false);
+        return new CliResult("refix releases",
+            new Dictionary<string, object?>
+            {
+                ["currentVersion"] = updates.GetCurrentInstalledVersion(),
+                ["releases"] = releases.Select(ReleaseSummary).ToList(),
+            },
+            string.Join('\n', releases.Select(r => $"{r.Version}  {r.PublishedAt:yyyy-MM-dd}  {r.FileSize} bytes")));
+    }
+
+    private static Dictionary<string, object?> ReleaseSummary(ReFixVersionInfo r) => new()
+    {
+        ["version"] = r.Version, ["tagName"] = r.TagName,
+        ["publishedAt"] = r.PublishedAt.ToString("o"), ["fileSize"] = r.FileSize,
+        ["releaseNotes"] = r.ReleaseNotes,
+    };
+
+    private async Task<CliResult> ReFixUpdateOutdatedAsync(string[] args, CancellationToken ct)
+    {
+        var options = Options.Parse(args);
+        var updates = _refixUpdates ?? throw Unavailable("ReFix updates");
+        var all = await _instances.GetAllAsync(ct).ConfigureAwait(false);
+        var outdated = all.Where(updates.IsInstanceReFixOutdated).ToList();
+
+        if (options.Has("dry-run") || !options.Has("yes"))
+        {
+            if (!options.Has("dry-run") && outdated.Count > 0)
+                throw Confirmation($"update ReFix on {outdated.Count} outdated instance(s)");
+            return new CliResult("refix update-outdated",
+                new Dictionary<string, object?>
+                {
+                    ["dryRun"] = true, ["updated"] = 0,
+                    ["outdated"] = outdated.Select(InstanceSummary).ToList(),
+                },
+                outdated.Count == 0 ? "No instances have an outdated ReFix."
+                    : $"Dry run: would update ReFix on {outdated.Count} instance(s).");
+        }
+
+        var updated = await updates.UpdateAllOutdatedInstancesAsync(outdated, ct).ConfigureAwait(false);
+        return new CliResult("refix update-outdated",
+            new Dictionary<string, object?>
+            {
+                ["updated"] = updated, ["outdated"] = outdated.Select(InstanceSummary).ToList(),
+            },
+            $"Updated ReFix on {updated} instance(s).");
+    }
+
+    private async Task<CliResult> UpdatesCheckAsync(CancellationToken ct)
+    {
+        var updates = _appUpdates ?? throw Unavailable("App updates");
+        var update = await updates.CheckForUpdatesAsync(ct).ConfigureAwait(false);
+        return new CliResult("updates check",
+            new Dictionary<string, object?>
+            {
+                ["updateAvailable"] = update != null,
+                ["isPackaged"] = updates.IsPackaged,
+                ["latest"] = update == null ? null : new Dictionary<string, object?>
+                {
+                    ["version"] = update.Version,
+                    ["publishedAt"] = update.PublishedAt.ToString("o"),
+                    ["fileSize"] = update.FileSize,
+                    ["releaseNotes"] = update.ReleaseNotes,
+                },
+            },
+            update == null ? "BlueStar is up to date." : $"BlueStar update available: {update.Version}.");
+    }
+
+    // --------------------------------------------------------------- catalog
+
+    private async Task<CliResult> CatalogMetadataAsync(string[] args, CancellationToken ct)
+    {
+        var appId = ParseAppId(Options.Parse(args).RequirePositional("appId"));
+        var metadata = _metadata ?? throw Unavailable("Metadata");
+        var game = await metadata.GetMetadataAsync(appId, ct).ConfigureAwait(false)
+            ?? throw new CliException("not_found", $"No metadata for app {appId}.", ExitNotFound);
+        return new CliResult("catalog metadata",
+            new Dictionary<string, object?>
+            {
+                ["appId"] = game.AppId, ["name"] = game.Name, ["developer"] = game.Developer,
+                ["publisher"] = game.Publisher, ["description"] = game.Description,
+                ["releaseDate"] = game.ReleaseDate, ["genres"] = game.Genres,
+                ["categories"] = game.Categories, ["platforms"] = game.Platforms,
+                ["metacriticScore"] = game.MetacriticScore, ["website"] = game.Website,
+                ["headerImageUrl"] = game.HeaderImageUrl,
+            },
+            $"{game.Name} ({game.AppId}) — {game.Developer}, {game.ReleaseDate}\n{game.Description}");
+    }
+
+    private async Task<CliResult> CatalogDlcAsync(string[] args, CancellationToken ct)
+    {
+        var appId = ParseAppId(Options.Parse(args).RequirePositional("appId"));
+        var metadata = _metadata ?? throw Unavailable("Metadata");
+        var dlcs = await metadata.GetDlcListAsync(appId, ct).ConfigureAwait(false);
+        return new CliResult("catalog dlc",
+            new Dictionary<string, object?> { ["appId"] = appId, ["dlc"] = dlcs.Select(DlcSummary).ToList() },
+            dlcs.Count == 0 ? $"No DLC listed for app {appId}."
+                : string.Join('\n', dlcs.Select(d => $"{d.AppId}  {d.Name}")));
+    }
+
+    private static Dictionary<string, object?> DlcSummary(DlcInfo d) => new()
+    {
+        ["appId"] = d.AppId, ["name"] = d.Name, ["isInstalled"] = d.IsInstalled,
+        ["category"] = d.Category, ["platform"] = d.Platform,
+    };
+
+    private async Task<CliResult> CatalogEventsAsync(CancellationToken ct)
+    {
+        var catalog = _catalog ?? throw Unavailable("Catalog search");
+        var events = await catalog.GetStoreEventsAsync(ct).ConfigureAwait(false);
+        var items = events.Select(e => new Dictionary<string, object?>
+        {
+            ["id"] = e.Id, ["title"] = e.Title, ["subtitle"] = e.Subtitle, ["url"] = e.Url,
+        }).ToList();
+        return new CliResult("catalog events",
+            new Dictionary<string, object?> { ["count"] = items.Count, ["events"] = items },
+            items.Count == 0 ? "No store events running."
+                : string.Join('\n', events.Select(e => $"{e.Title} — {e.Subtitle}")));
+    }
+
+    private async Task<CliResult> CatalogTagsAsync(string[] args, CancellationToken ct)
+    {
+        var options = Options.Parse(args);
+        var tags = _tagCatalog ?? throw Unavailable("Tag catalog");
+        var group = options.Get("group");
+        var list = group == null
+            ? (await tags.GetCatalogAsync(ct).ConfigureAwait(false)).Values.ToList()
+            : (await tags.GetGroupAsync(group, ct).ConfigureAwait(false)).ToList();
+        var items = list.OrderBy(t => t.Name).Select(t => new Dictionary<string, object?>
+        {
+            ["tagId"] = t.TagId, ["name"] = t.Name, ["productCount"] = t.ProductCount,
+        }).ToList();
+        return new CliResult("catalog tags",
+            new Dictionary<string, object?> { ["group"] = group, ["count"] = items.Count, ["tags"] = items },
+            string.Join('\n', list.OrderBy(t => t.Name).Select(t => $"{t.TagId}  {t.Name}")));
+    }
+
+    // ------------------------------------------------------------------ mods
+
+    private async Task<(GameInstance Instance, IModManager Manager)> ResolveModManagerAsync(
+        Options options, CancellationToken ct)
+    {
+        var instance = await ResolveInstanceAsync(options.RequirePositional("instance ref"), ct)
+            .ConfigureAwait(false);
+        var registry = _modManagers ?? throw Unavailable("Mod managers");
+        var manager = registry.GetManagerForInstance(instance)
+            ?? throw new CliException("unsupported", $"No mod manager supports '{instance.Name}'.", ExitError);
+        return (instance, manager);
+    }
+
+    private async Task<CliResult> ModsListAsync(string[] args, CancellationToken ct)
+    {
+        var (instance, manager) = await ResolveModManagerAsync(Options.Parse(args), ct).ConfigureAwait(false);
+        var mods = await manager.GetInstalledModsAsync(instance, ct).ConfigureAwait(false);
+        var items = mods.Select(m => new Dictionary<string, object?>
+        {
+            ["id"] = m.Id, ["name"] = m.Name, ["version"] = m.Version, ["author"] = m.Author,
+            ["isEnabled"] = m.IsEnabled, ["filePath"] = m.FilePath, ["sizeBytes"] = m.SizeBytes,
+        }).ToList();
+        return new CliResult("mods list",
+            new Dictionary<string, object?>
+            {
+                ["instance"] = InstanceSummary(instance),
+                ["manager"] = new Dictionary<string, object?>
+                {
+                    ["id"] = manager.Id, ["displayName"] = manager.DisplayName,
+                    ["modsDirectory"] = manager.GetModsDirectory(instance),
+                },
+                ["count"] = items.Count, ["mods"] = items,
+            },
+            mods.Count == 0 ? $"No mods installed for {instance.Name}."
+                : string.Join('\n', mods.Select(m => $"{m.Id}  {m.Name}{(m.IsEnabled ? "" : "  (disabled)")}")));
+    }
+
+    private async Task<CliResult> ModsInstallAsync(string[] args, CancellationToken ct)
+    {
+        var options = Options.Parse(args);
+        if (options.Positional.Count < 2)
+            throw new CliException("missing_argument", "mods install needs <ref> and a mod file.", ExitUsage);
+        var file = options.Positional[^1];
+        var refOptions = Options.Parse(options.Positional.Take(options.Positional.Count - 1).ToArray());
+        var (instance, manager) = await ResolveModManagerAsync(refOptions, ct).ConfigureAwait(false);
+
+        if (!File.Exists(file) && !Directory.Exists(file))
+            throw new CliException("file_not_found", $"Mod file '{file}' does not exist.", ExitNotFound);
+
+        if (options.Has("dry-run"))
+        {
+            return new CliResult("mods install",
+                new Dictionary<string, object?>
+                {
+                    ["dryRun"] = true, ["installed"] = false,
+                    ["instance"] = InstanceSummary(instance), ["file"] = file, ["manager"] = manager.Id,
+                },
+                $"Dry run: would install '{file}' on {instance.Name} via {manager.DisplayName}.");
+        }
+
+        var ok = await manager.InstallModAsync(instance, file, ct).ConfigureAwait(false);
+        if (!ok)
+            throw new CliException("install_failed", $"Could not install '{file}' on {instance.Name}.", ExitError);
+        return new CliResult("mods install",
+            new Dictionary<string, object?>
+            {
+                ["installed"] = true, ["instance"] = InstanceSummary(instance), ["file"] = file,
+            },
+            $"Installed '{Path.GetFileName(file)}' on {instance.Name}.");
+    }
+
+    private async Task<CliResult> ModsUninstallAsync(string[] args, CancellationToken ct)
+    {
+        var options = Options.Parse(args);
+        if (options.Positional.Count < 2)
+            throw new CliException("missing_argument", "mods uninstall needs <ref> and a mod id.", ExitUsage);
+        var modId = options.Positional[^1];
+        var refOptions = Options.Parse(options.Positional.Take(options.Positional.Count - 1).ToArray());
+        var (instance, manager) = await ResolveModManagerAsync(refOptions, ct).ConfigureAwait(false);
+
+        if (options.Has("dry-run"))
+        {
+            return new CliResult("mods uninstall",
+                new Dictionary<string, object?>
+                {
+                    ["dryRun"] = true, ["uninstalled"] = false,
+                    ["instance"] = InstanceSummary(instance), ["modId"] = modId,
+                },
+                $"Dry run: would uninstall mod '{modId}' from {instance.Name}.");
+        }
+        if (!options.Has("yes"))
+            throw Confirmation($"uninstall mod '{modId}' from '{instance.Name}'");
+
+        var ok = await manager.UninstallModAsync(instance, modId, ct).ConfigureAwait(false);
+        if (!ok)
+            throw new CliException("uninstall_failed", $"Could not uninstall mod '{modId}'.", ExitError);
+        return new CliResult("mods uninstall",
+            new Dictionary<string, object?>
+            {
+                ["uninstalled"] = true, ["instance"] = InstanceSummary(instance), ["modId"] = modId,
+            },
+            $"Uninstalled mod '{modId}' from {instance.Name}.");
+    }
+
+    private async Task<CliResult> ModsToggleAsync(string[] args, CancellationToken ct)
+    {
+        var options = Options.Parse(args);
+        if (options.Positional.Count < 2)
+            throw new CliException("missing_argument", "mods toggle needs <ref> and a mod id.", ExitUsage);
+        if (options.Has("on") == options.Has("off"))
+            throw new CliException("missing_option", "mods toggle needs exactly one of --on / --off.", ExitUsage);
+        var modId = options.Positional[^1];
+        var refOptions = Options.Parse(options.Positional.Take(options.Positional.Count - 1).ToArray());
+        var (instance, manager) = await ResolveModManagerAsync(refOptions, ct).ConfigureAwait(false);
+
+        var enabled = options.Has("on");
+        var ok = await manager.ToggleModAsync(instance, modId, enabled, ct).ConfigureAwait(false);
+        if (!ok)
+            throw new CliException("toggle_failed", $"Could not toggle mod '{modId}'.", ExitError);
+        return new CliResult("mods toggle",
+            new Dictionary<string, object?>
+            {
+                ["instance"] = InstanceSummary(instance), ["modId"] = modId, ["isEnabled"] = enabled,
+            },
+            $"Mod '{modId}' is now {(enabled ? "enabled" : "disabled")} on {instance.Name}.");
+    }
+
+    // ---------------------------------------------- workshop / engine / dlc
+
+    private async Task<CliResult> WorkshopInfoAsync(string[] args, CancellationToken ct)
+    {
+        var text = Options.Parse(args).RequirePositional("publishedFileId");
+        if (!ulong.TryParse(text, out var id))
+            throw new CliException("invalid_argument", $"'{text}' is not a published file id.", ExitUsage);
+        var workshop = _workshop ?? throw Unavailable("Workshop");
+        var item = await workshop.GetItemDetailsAsync(id, ct).ConfigureAwait(false)
+            ?? throw new CliException("not_found", $"No workshop item {id}.", ExitNotFound);
+        return new CliResult("workshop info",
+            new Dictionary<string, object?>
+            {
+                ["publishedFileId"] = item.PublishedFileId.ToString(), ["appId"] = item.AppId,
+                ["title"] = item.Title, ["description"] = item.Description,
+                ["author"] = item.Author, ["fileSizeBytes"] = item.FileSizeBytes,
+                ["updatedAt"] = item.UpdatedAt?.ToString("o"), ["previewUrl"] = item.PreviewUrl,
+            },
+            $"{item.Title} ({item.PublishedFileId}) for app {item.AppId}");
+    }
+
+    private async Task<CliResult> WorkshopSupportAsync(string[] args, CancellationToken ct)
+    {
+        var appId = ParseAppId(Options.Parse(args).RequirePositional("appId"));
+        var workshop = _workshop ?? throw Unavailable("Workshop");
+        var supported = await workshop.HasWorkshopSupportAsync(appId, ct).ConfigureAwait(false);
+        return new CliResult("workshop support",
+            new Dictionary<string, object?> { ["appId"] = appId, ["workshopSupported"] = supported },
+            $"App {appId} {(supported ? "has" : "does not have")} Workshop support.");
+    }
+
+    private async Task<CliResult> EngineDetectAsync(string[] args, CancellationToken ct)
+    {
+        var instance = await ResolveInstanceAsync(Options.Parse(args).RequirePositional("instance ref"), ct)
+            .ConfigureAwait(false);
+        var engines = _engines ?? throw Unavailable("Engine detection");
+        var engine = await engines.DetectEngineAsync(instance.InstallPath, ct).ConfigureAwait(false);
+        return new CliResult("engine detect",
+            new Dictionary<string, object?>
+            {
+                ["instance"] = InstanceSummary(instance),
+                ["engine"] = new Dictionary<string, object?>
+                {
+                    ["id"] = engine.Id, ["name"] = engine.Name, ["type"] = engine.Type.ToString(),
+                    ["version"] = engine.Version, ["architecture"] = engine.Architecture.ToString(),
+                    ["recommendedLoader"] = engine.RecommendedLoader.ToString(),
+                },
+                ["primaryExecutable"] = engines.FindPrimaryExecutable(instance.InstallPath, instance.Name),
+            },
+            $"{instance.Name}: {engine.Name} ({engine.Type}){engine.Version ?? ""}");
+    }
+
+    private async Task<CliResult> DlcListAsync(string[] args, CancellationToken ct)
+    {
+        var instance = await ResolveInstanceAsync(Options.Parse(args).RequirePositional("instance ref"), ct)
+            .ConfigureAwait(false);
+        return new CliResult("dlc list",
+            new Dictionary<string, object?>
+            {
+                ["instance"] = InstanceSummary(instance),
+                ["dlc"] = instance.Dlcs.Select(DlcSummary).ToList(),
+                ["dlcUnlockerInstalled"] = instance.DlcUnlockerInstalled,
+                ["dlcUnlockerMethod"] = instance.DlcUnlockerMethod,
+            },
+            instance.Dlcs.Count == 0 ? $"No DLC recorded for {instance.Name}."
+                : string.Join('\n', instance.Dlcs.Select(d =>
+                    $"{d.AppId}  {d.Name}{(d.IsInstalled ? "  (installed)" : "")}")));
+    }
+
+    // -------------------------------------------------------------- settings
+
+    private async Task<CliResult> SettingsSetAsync(string[] args, CancellationToken ct)
+    {
+        var options = Options.Parse(args);
+        if (options.Positional.Count < 2)
+            throw new CliException("missing_argument", "settings set needs <key> and <value>.", ExitUsage);
+        var key = options.Positional[0].ToLowerInvariant();
+        var value = string.Join(' ', options.Positional.Skip(1));
+        var settings = _settings ?? throw Unavailable("Settings");
+
+        bool ParseBool() => value.ToLowerInvariant() switch
+        {
+            "true" or "on" or "yes" or "1" => true,
+            "false" or "off" or "no" or "0" => false,
+            _ => throw new CliException("invalid_argument",
+                $"'{value}' is not a boolean (true/false).", ExitUsage),
+        };
+
+        // Whitelist only: secrets (API keys) are set in the GUI, never via CLI argv,
+        // where they would land in shell history and process listings.
+        switch (key)
+        {
+            case "language": await settings.SetLanguageAsync(value).ConfigureAwait(false); break;
+            case "download-dir": await settings.SetDefaultDownloadDirectoryAsync(value).ConfigureAwait(false); break;
+            case "delete-depots-after-install":
+                await settings.SetDeleteDepotsAfterInstallAsync(ParseBool()).ConfigureAwait(false); break;
+            case "show-nsfw": await settings.SetShowNsfwContentAsync(ParseBool()).ConfigureAwait(false); break;
+            case "show-drm": await settings.SetShowDrmContentAsync(ParseBool()).ConfigureAwait(false); break;
+            case "explore-grid-view":
+                await settings.SetExploreGridViewAsync(ParseBool()).ConfigureAwait(false); break;
+            default:
+                throw new CliException("unknown_setting",
+                    $"Unknown setting '{key}'. Valid: language, download-dir, delete-depots-after-install, " +
+                    "show-nsfw, show-drm, explore-grid-view.", ExitUsage);
+        }
+
+        return new CliResult("settings set",
+            new Dictionary<string, object?> { ["key"] = key, ["value"] = value },
+            $"Set {key} = {value}.");
+    }
+}

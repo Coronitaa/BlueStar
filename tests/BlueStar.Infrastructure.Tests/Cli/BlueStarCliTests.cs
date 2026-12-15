@@ -343,4 +343,108 @@ public sealed class BlueStarCliTests
         BlueStarCli.Tokenize("instances show \"Hades II\" --json")
             .Should().Equal("instances", "show", "Hades II", "--json");
     }
+
+    private sealed class FakeModManager : IModManager
+    {
+        public string Id => "generic";
+        public string DisplayName => "Generic";
+        public List<string> Uninstalled { get; } = [];
+        public bool IsSupported(GameInstance instance) => true;
+        public Task<IReadOnlyList<ModItem>> GetInstalledModsAsync(GameInstance instance, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<ModItem>>(
+                [new ModItem { Id = "mod1", Name = "Cool Mod", FilePath = "/mods/mod1.zip" }]);
+        public Task<bool> InstallModAsync(GameInstance instance, string sourceFilePath, CancellationToken ct = default)
+            => Task.FromResult(true);
+        public Task<bool> UninstallModAsync(GameInstance instance, string modId, CancellationToken ct = default)
+        {
+            Uninstalled.Add(modId);
+            return Task.FromResult(true);
+        }
+        public Task<bool> ToggleModAsync(GameInstance instance, string modId, bool isEnabled, CancellationToken ct = default)
+            => Task.FromResult(true);
+        public string GetModsDirectory(GameInstance instance) => "/mods";
+    }
+
+    private sealed class FakeModRegistry(IModManager manager) : IModManagerRegistry
+    {
+        public IModManager? GetManagerForInstance(GameInstance instance) => manager;
+        public IReadOnlyList<IModManager> GetAllManagers() => [manager];
+    }
+
+    [Fact]
+    public async Task ModsList_AndUninstallGuard()
+    {
+        var manager = new FakeModManager();
+        var cli = new BlueStarCli(new FakeInstances(Instance("Hades")), new FakeLauncher(),
+            modManagers: new FakeModRegistry(manager));
+
+        var (exit, stdout, _) = await Run(cli, "mods", "list", "Hades", "--json");
+        exit.Should().Be(0);
+        Json(stdout).GetProperty("data").GetProperty("mods")[0]
+            .GetProperty("id").GetString().Should().Be("mod1");
+
+        var (guardExit, _, stderr) = await Run(cli, "mods", "uninstall", "Hades", "mod1", "--json");
+        guardExit.Should().Be(BlueStarCli.ExitUsage);
+        Json(stderr).GetProperty("error").GetProperty("code").GetString()
+            .Should().Be("confirmation_required");
+        manager.Uninstalled.Should().BeEmpty();
+
+        var (okExit, _, _) = await Run(cli, "mods", "uninstall", "Hades", "mod1", "--yes", "--json");
+        okExit.Should().Be(0);
+        manager.Uninstalled.Should().Equal("mod1");
+    }
+
+    [Fact]
+    public async Task InstancesUpdate_DryRun_ChangesNothing()
+    {
+        var instances = new FakeInstances(Instance("Hades"));
+        var cli = new BlueStarCli(instances, new FakeLauncher());
+
+        var (exit, stdout, _) = await Run(
+            cli, "instances", "update", "Hades", "--name", "Hades GOTY", "--dry-run", "--json");
+
+        exit.Should().Be(0);
+        Json(stdout).GetProperty("data").GetProperty("dryRun").GetBoolean().Should().BeTrue();
+        instances.Items[0].Name.Should().Be("Hades");
+    }
+
+    [Fact]
+    public async Task SettingsSet_WhitelistOnly_SecretsRejected()
+    {
+        var dir = Directory.CreateDirectory(
+            Path.Combine(Path.GetTempPath(), "bluestar_cli_test_" + Guid.NewGuid().ToString("N")));
+        try
+        {
+            var settings = new AppSettingsService(
+                NullLogger<AppSettingsService>.Instance,
+                Path.Combine(dir.FullName, "settings.json"));
+            var cli = new BlueStarCli(new FakeInstances(), new FakeLauncher(), settings: settings);
+
+            var (exit, _, _) = await Run(cli, "settings", "set", "language", "es", "--json");
+            exit.Should().Be(0);
+            settings.Language.Should().Be("es");
+
+            var (badExit, _, stderr) = await Run(
+                cli, "settings", "set", "api-key", "sk-whatever", "--json");
+            badExit.Should().Be(BlueStarCli.ExitUsage);
+            Json(stderr).GetProperty("error").GetProperty("code").GetString()
+                .Should().Be("unknown_setting");
+        }
+        finally
+        {
+            try { dir.Delete(recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public async Task DownloadsList_WithoutService_StructuredUnavailable()
+    {
+        var cli = new BlueStarCli(new FakeInstances(), new FakeLauncher());
+
+        var (exit, _, stderr) = await Run(cli, "downloads", "list", "--json");
+
+        exit.Should().Be(BlueStarCli.ExitError);
+        Json(stderr).GetProperty("error").GetProperty("code").GetString()
+            .Should().Be("unavailable");
+    }
 }

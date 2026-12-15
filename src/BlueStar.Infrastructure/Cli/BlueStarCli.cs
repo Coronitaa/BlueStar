@@ -5,6 +5,8 @@ using System.Text.Json;
 using BlueStar.Core.Helpers;
 using BlueStar.Core.Interfaces;
 using BlueStar.Core.Models;
+using BlueStar.Infrastructure.Downloader;
+using BlueStar.Infrastructure.Instance;
 using BlueStar.Infrastructure.Storage;
 
 namespace BlueStar.Infrastructure.Cli;
@@ -22,7 +24,7 @@ namespace BlueStar.Infrastructure.Cli;
 /// head (WPF on Windows, Avalonia on Linux). stdout carries only command output;
 /// logging stays in the log file so JSON is never corrupted.
 /// </summary>
-public sealed class BlueStarCli
+public sealed partial class BlueStarCli
 {
     public const string Switch = "cli";
     public const string AltSwitch = "--cli";
@@ -39,19 +41,52 @@ public sealed class BlueStarCli
     private readonly ISteamCatalogSearchService? _catalog;
     private readonly IReFixManager? _refix;
     private readonly AppSettingsService? _settings;
+    private readonly DownloadQueueManager? _downloads;
+    private readonly GameImportService? _import;
+    private readonly IEmulatorLifecycleService? _emulatorLifecycle;
+    private readonly IEmulatorRatingService? _emulatorOptions;
+    private readonly IReFixUpdateService? _refixUpdates;
+    private readonly IUpdateService? _appUpdates;
+    private readonly IMetadataProvider? _metadata;
+    private readonly ISteamTagCatalogService? _tagCatalog;
+    private readonly IModManagerRegistry? _modManagers;
+    private readonly IWorkshopService? _workshop;
+    private readonly IEngineDetector? _engines;
 
     public BlueStarCli(
         IInstanceManager instances,
         IGameLauncher launcher,
         ISteamCatalogSearchService? catalog = null,
         IReFixManager? refix = null,
-        AppSettingsService? settings = null)
+        AppSettingsService? settings = null,
+        DownloadQueueManager? downloads = null,
+        GameImportService? import = null,
+        IEmulatorLifecycleService? emulatorLifecycle = null,
+        IEmulatorRatingService? emulatorOptions = null,
+        IReFixUpdateService? refixUpdates = null,
+        IUpdateService? appUpdates = null,
+        IMetadataProvider? metadata = null,
+        ISteamTagCatalogService? tagCatalog = null,
+        IModManagerRegistry? modManagers = null,
+        IWorkshopService? workshop = null,
+        IEngineDetector? engines = null)
     {
         _instances = instances;
         _launcher = launcher;
         _catalog = catalog;
         _refix = refix;
         _settings = settings;
+        _downloads = downloads;
+        _import = import;
+        _emulatorLifecycle = emulatorLifecycle;
+        _emulatorOptions = emulatorOptions;
+        _refixUpdates = refixUpdates;
+        _appUpdates = appUpdates;
+        _metadata = metadata;
+        _tagCatalog = tagCatalog;
+        _modManagers = modManagers;
+        _workshop = workshop;
+        _engines = engines;
     }
 
     public static bool IsCliInvocation(string[] args)
@@ -208,6 +243,37 @@ public sealed class BlueStarCli
             ("refix", "show") => await ReFixShowAsync(tail, ct).ConfigureAwait(false),
             ("shortcuts", "add") or ("shortcut", "add") => await ShortcutsAddAsync(tail, ct).ConfigureAwait(false),
             ("settings", "show") => SettingsShow(),
+            ("settings", "set") => await SettingsSetAsync(tail, ct).ConfigureAwait(false),
+            ("instances", "import") => await InstancesImportAsync(tail, ct).ConfigureAwait(false),
+            ("instances", "update") => await InstancesUpdateAsync(tail, ct).ConfigureAwait(false),
+            ("instances", "kill") => await InstancesKillAsync(tail, ct).ConfigureAwait(false),
+            ("downloads", "list") => DownloadsList(),
+            ("downloads", "history") => DownloadsHistory(),
+            ("downloads", "start") => await DownloadsStartAsync(tail, ct).ConfigureAwait(false),
+            ("downloads", "pause") => await DownloadsControlAsync("pause", tail, ct).ConfigureAwait(false),
+            ("downloads", "resume") => await DownloadsControlAsync("resume", tail, ct).ConfigureAwait(false),
+            ("downloads", "retry") => await DownloadsControlAsync("retry", tail, ct).ConfigureAwait(false),
+            ("downloads", "cancel") => await DownloadsControlAsync("cancel", tail, ct).ConfigureAwait(false),
+            ("downloads", "clear-completed") => DownloadsClearCompleted(tail),
+            ("emulator", "options") => await EmulatorOptionsAsync(tail, ct).ConfigureAwait(false),
+            ("emulator", "deploy") => await EmulatorDeployAsync(tail, ct).ConfigureAwait(false),
+            ("emulator", "uninstall") => await EmulatorUninstallAsync(tail, ct).ConfigureAwait(false),
+            ("refix", "check-update") => await ReFixCheckUpdateAsync(ct).ConfigureAwait(false),
+            ("refix", "releases") => await ReFixReleasesAsync(ct).ConfigureAwait(false),
+            ("refix", "update-outdated") => await ReFixUpdateOutdatedAsync(tail, ct).ConfigureAwait(false),
+            ("updates", "check") => await UpdatesCheckAsync(ct).ConfigureAwait(false),
+            ("catalog", "metadata") => await CatalogMetadataAsync(tail, ct).ConfigureAwait(false),
+            ("catalog", "dlc") => await CatalogDlcAsync(tail, ct).ConfigureAwait(false),
+            ("catalog", "events") => await CatalogEventsAsync(ct).ConfigureAwait(false),
+            ("catalog", "tags") => await CatalogTagsAsync(tail, ct).ConfigureAwait(false),
+            ("mods", "list") => await ModsListAsync(tail, ct).ConfigureAwait(false),
+            ("mods", "install") => await ModsInstallAsync(tail, ct).ConfigureAwait(false),
+            ("mods", "uninstall") => await ModsUninstallAsync(tail, ct).ConfigureAwait(false),
+            ("mods", "toggle") => await ModsToggleAsync(tail, ct).ConfigureAwait(false),
+            ("workshop", "info") => await WorkshopInfoAsync(tail, ct).ConfigureAwait(false),
+            ("workshop", "support") => await WorkshopSupportAsync(tail, ct).ConfigureAwait(false),
+            ("engine", "detect") => await EngineDetectAsync(tail, ct).ConfigureAwait(false),
+            ("dlc", "list") => await DlcListAsync(tail, ct).ConfigureAwait(false),
             _ => throw new CliException("unknown_command",
                 $"Unknown command '{string.Join(' ', args.Take(2))}'. Run 'BlueStar cli help' for the command list.",
                 ExitUsage),
@@ -238,15 +304,39 @@ public sealed class BlueStarCli
         "  instances launch <ref> [--wait] [--dry-run]",
         "  instances clone <ref> --name <new name> [--dry-run]",
         "  instances delete <ref> --yes [--dry-run]   removes from library, keeps files",
+        "  instances import <folder> [--name <n>] [--app-id <id>] [--exe <path>] [--dry-run]",
+        "  instances update <ref> [--name <n>] [--launch-args <args>] [--exe <path>] [--dry-run]",
+        "  instances kill <ref>                   stop a game this process launched",
+        "",
+        "Downloads:",
+        "  downloads list | history",
+        "  downloads start <ref> [--wait] [--dry-run]",
+        "  downloads pause|resume|retry|cancel <ref> [--dry-run]",
+        "  downloads clear-completed [--dry-run]",
         "",
         "Catalog (Steam store):",
-        "  catalog search <query...> [--limit <n>]",
-        "  catalog suggest <term...>",
+        "  catalog search <query...> [--limit <n>] | catalog suggest <term...>",
+        "  catalog metadata <appId> | catalog dlc <appId> | catalog events | catalog tags [--group <key>]",
         "",
-        "ReFix / shortcuts / settings:",
-        "  refix show <ref>                       per-instance ReFix configuration",
+        "Emulator / ReFix:",
+        "  emulator options <ref>                 ranked emulator options for the instance",
+        "  emulator deploy <ref> --option <id> [--dry-run]",
+        "  emulator uninstall <ref> --yes [--dry-run]",
+        "  refix show <ref> | refix check-update | refix releases",
+        "  refix update-outdated --yes [--dry-run]",
+        "",
+        "Mods / workshop / engine / dlc:",
+        "  mods list <ref> | mods install <ref> <file> [--dry-run]",
+        "  mods uninstall <ref> <modId> --yes [--dry-run] | mods toggle <ref> <modId> --on|--off",
+        "  workshop info <publishedFileId> | workshop support <appId>",
+        "  engine detect <ref> | dlc list <ref>",
+        "",
+        "App / shortcuts / settings:",
+        "  updates check                          BlueStar update check",
         "  shortcuts add <ref> [--steam] [--desktop] [--start-menu] [--dry-run]",
         "  settings show                          settings (secrets redacted)",
+        "  settings set <key> <value>             language, download-dir, show-nsfw, show-drm,",
+        "                                         delete-depots-after-install, explore-grid-view",
         "",
         "Exit codes: 0 ok, 1 error, 2 usage/confirmation required, 3 not found/ambiguous.",
         "Mutations accept --dry-run to preview without changing anything.",
@@ -784,7 +874,8 @@ public sealed class BlueStarCli
         // Boolean switches must not swallow the positional that follows them
         // (e.g. `instances delete --yes hades`).
         private static bool TakesValue(string name) => name.ToLowerInvariant() is
-            "search" or "status" or "name" or "limit";
+            "search" or "status" or "name" or "limit" or "app-id" or "exe"
+            or "launch-args" or "option" or "group";
 
         public bool Has(string name) => _flags.ContainsKey(name);
         public string? Get(string name) => _flags.GetValueOrDefault(name);
