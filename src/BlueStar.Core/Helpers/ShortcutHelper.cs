@@ -593,8 +593,10 @@ public static class ShortcutHelper
                     .DefaultIfEmpty(0)
                     .Max();
                 var entryBytes = BuildVdfEntry(nextIndex, appName, exePath, startDir, iconPath, launchOptions, shortcutAppId);
-                if (raw.Length == 0 || raw[^1] != 8) return null;
-                return [.. raw[..^1], .. entryBytes, 8];
+                // The file ends with two terminators: one closes "shortcuts", one closes the root.
+                // The new entry goes before both, inside the shortcuts object.
+                if (raw.Length < 2 || raw[^1] != 8 || raw[^2] != 8) return null;
+                return [.. raw[..^2], .. entryBytes, 8, 8];
             }
             else
             {
@@ -641,7 +643,8 @@ public static class ShortcutHelper
                     WriteVdfField(bw, field, modified: isMatch && field.RawBytes == null);
                 bw.Write((byte)8);
             }
-            bw.Write((byte)8);
+            bw.Write((byte)8); // end of "shortcuts"
+            bw.Write((byte)8); // end of root
             bw.Flush();
             return ms.ToArray();
         }
