@@ -1,4 +1,4 @@
-﻿ReFix 2.6.5 - LAN / Online
+﻿ReFix 2.7.3 - LAN / Online
 ========================
 
 1. Run AutoDeploy.bat.

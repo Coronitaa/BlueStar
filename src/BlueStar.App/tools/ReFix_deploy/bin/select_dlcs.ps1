@@ -168,10 +168,12 @@ if ($PreselectedMode -eq "all") {
         }
     } else {
         Write-Host "`n============================================================" -ForegroundColor Cyan
-        Write-Host " Manual DLC Entry" -ForegroundColor Cyan
+        Write-Host " Manual DLC Entry (Import DLCs)" -ForegroundColor Cyan
         Write-Host "============================================================" -ForegroundColor Cyan
+        Write-Host " [NOTE] Only declare DLCs that you have legally purchased and own." -ForegroundColor Yellow
+        Write-Host " [DISCLAIMER] Cor$([char]0x00F8)na's Studios takes no responsibility for unauthorized declarations." -ForegroundColor DarkGray
         Write-Host " Enter DLC AppIDs separated by comma (e.g. 12345,67890)," -ForegroundColor DarkGray
-        Write-Host " or type 'all' for universal unlock, or 'none' for none." -ForegroundColor DarkGray
+        Write-Host " or type 'all' to import all, or 'none' for none." -ForegroundColor DarkGray
         Write-Host ""
         $manualInput = Read-Host "Enter DLC AppIDs [Default: all]"
         $manualInput = $manualInput.Trim()
@@ -203,11 +205,11 @@ if ($PreselectedMode -eq "all") {
 Write-Host "`n[SELECTION SUMMARY]" -ForegroundColor Green
 Write-Host "  - Mode: $selectionMode" -ForegroundColor White
 if ($selectionMode -eq "none") {
-    Write-Host "  - DLCs to unlock: NONE (Locked completely)" -ForegroundColor Yellow
+    Write-Host "  - DLCs to import: NONE" -ForegroundColor Yellow
 } elseif ($selectionMode -eq "all") {
-    Write-Host "  - DLCs to unlock: ALL ($($selectedIds.Count) selected)" -ForegroundColor Green
+    Write-Host "  - DLCs to import: ALL ($($selectedIds.Count) selected)" -ForegroundColor Green
 } else {
-    Write-Host "  - Selected DLCs ($($selectedIds.Count)): $($selectedIds -join ', ')" -ForegroundColor Green
+    Write-Host "  - Selected DLCs to import ($($selectedIds.Count)): $($selectedIds -join ', ')" -ForegroundColor Green
 }
 
 if ($OutputFile) {

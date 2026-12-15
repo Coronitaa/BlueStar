@@ -1983,7 +1983,7 @@
                                 </StackPanel>
                             </Grid>
 
-                            <!-- DLC Unlocker Method Selector -->
+                            <!-- Import DLCs Method Selector -->
                             <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusMd}"
                                     Padding="14,10" Margin="0,0,0,16" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1">
                                 <Grid>
@@ -5974,7 +5974,7 @@
 
                             <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
 
-                            <!-- 5. DLC Unlocker Method -->
+                            <!-- 5. Import DLCs Method -->
                             <TextBlock Text="{DynamicResource String_DlcMethodSettingTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,8"/>
                             <Grid Margin="0,0,0,14">
                                 <Grid.ColumnDefinitions>

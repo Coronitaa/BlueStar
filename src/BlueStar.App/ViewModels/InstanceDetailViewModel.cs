@@ -8636,7 +8636,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                     item.IsUnlocked = false;
                 }
 
-                _notificationService?.ShowInfo("DLC Unlocker Uninstalled", $"DLC wrapper was successfully removed for {Instance.Name}.");
+                _notificationService?.ShowInfo("Import DLCs Uninstalled", $"Import DLCs wrapper was successfully removed for {Instance.Name}.");
                 StatusMessage = "✅ DLC unlocker uninstalled successfully.";
             }
         }
@@ -8668,7 +8668,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     public void CancelUnlockDlcs()
     {
         IsDlcWarningModalOpen = false;
-        StatusMessage = "ℹ DLC Unlocker installation cancelled.";
+        StatusMessage = "ℹ Import DLCs installation cancelled.";
     }
 
     [RelayCommand]

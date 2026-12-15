@@ -2,7 +2,7 @@ param(
     [string]$TargetDir = "",
     [string]$BinDir = "",
     [string]$ExeDir = "",
-    [string]$EngineType = "Unity",
+    [string]$EngineType = "",
     [string]$OnlineMode = "goldberg",
     [string]$PhotonAppId = "",
     [string]$PhotonRegion = "",
@@ -13,7 +13,7 @@ param(
     [string]$MaskAppId = "480",
     [string]$Language = "english",
     [string]$DLCs = "",
-    [string]$DLCMode = "all",
+    [string]$DLCMode = "none",
     [string]$ListenPort = "47584",
     [string]$CustomBroadcasts = "",
     [string]$AppIdRealtime = "",
@@ -51,6 +51,9 @@ if ($BinDir -and (Test-Path -LiteralPath $BinDir)) { $BinDir = (Resolve-Path -Li
 if ($TargetDir -and (Test-Path -LiteralPath $TargetDir)) { $TargetDir = (Resolve-Path -LiteralPath $TargetDir).Path }
 if ($ExeDir -and (Test-Path -LiteralPath $ExeDir)) { $ExeDir = (Resolve-Path -LiteralPath $ExeDir).Path }
 
+$ensureDlcToolsScript = Join-Path $PSScriptRoot "ensure_dlc_tools.ps1"
+if (Test-Path -LiteralPath $ensureDlcToolsScript) { . $ensureDlcToolsScript }
+
 # Smart game detection fallback: if EngineType, RealAppId, ExeDir or GameName were omitted or default, detect them dynamically
 if ($TargetDir -and (Test-Path -LiteralPath $TargetDir)) {
     $detectorScript = Join-Path $BinDir "detect_game.ps1"
@@ -66,7 +69,7 @@ if ($TargetDir -and (Test-Path -LiteralPath $TargetDir)) {
             }
         }
         $script:storeType = if ($detectedProps.ContainsKey("STORE_TYPE")) { $detectedProps["STORE_TYPE"] } else { "steam" }
-        if ((-not $EngineType -or $EngineType -eq "Unity") -and $detectedProps["ENGINE_TYPE"]) {
+        if (-not $EngineType -and $detectedProps["ENGINE_TYPE"]) {
             $EngineType = $detectedProps["ENGINE_TYPE"]
             Write-Host "[AutoDetect] Engine Type: $EngineType"
         }
@@ -84,6 +87,7 @@ if ($TargetDir -and (Test-Path -LiteralPath $TargetDir)) {
         }
     }
 }
+if (-not $EngineType) { $EngineType = "Native" }
 
 # Free-to-play games (Brawlhalla) are in every Steam library and their own backend checks a Steam ticket for the
 # real AppID, so ReFix Online keeps the real AppID instead of masking it as 480. Offline lookup keeps 480.
@@ -261,14 +265,16 @@ function Detect-UNAE-Topology {
     param([string]$TargetDir)
 
     # ReFix's own Fusion Shared server (ReFix\FusionShared) carries Fusion/NanoSockets DLLs: never count it as the game's.
-    $hasPhotonRealtime = (Get-ChildItem -LiteralPath $TargetDir -Filter "PhotonRealtime.dll" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\ReFix\\FusionShared\\' } | Measure-Object).Count -gt 0
-    $hasPhoton3Unity   = (Get-ChildItem -LiteralPath $TargetDir -Filter "Photon3Unity3D.dll" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\ReFix\\FusionShared\\' } | Measure-Object).Count -gt 0
-    $hasPhotonVoice    = (Get-ChildItem -LiteralPath $TargetDir -Filter "PhotonVoice.dll" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\ReFix\\FusionShared\\' } | Measure-Object).Count -gt 0
-    $hasPhotonFusion   = (Get-ChildItem -LiteralPath $TargetDir -Filter "Fusion.Runtime.dll" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\ReFix\\FusionShared\\' } | Measure-Object).Count -gt 0
-    $hasNanosockets    = (Get-ChildItem -LiteralPath $TargetDir -Filter "nanosockets.dll" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\ReFix\\FusionShared\\' } | Measure-Object).Count -gt 0
-    $hasMirror         = (Get-ChildItem -LiteralPath $TargetDir -Filter "Mirror.dll" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\ReFix\\FusionShared\\' } | Measure-Object).Count -gt 0
-    $hasKcp            = (Get-ChildItem -LiteralPath $TargetDir -Filter "kcp2k.dll" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\ReFix\\FusionShared\\' } | Measure-Object).Count -gt 0
-    $hasEOS            = (Get-ChildItem -LiteralPath $TargetDir -Filter "*EOSSDK*.dll" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\ReFix\\FusionShared\\' } | Measure-Object).Count -gt 0
+    $photonDlls = @(Get-ChildItem -LiteralPath $TargetDir -Filter "*.dll" -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.FullName -notmatch '\\ReFix\\FusionShared\\' })
+    $hasPhotonRealtime = ($photonDlls | Where-Object { $_.Name -in @("PhotonRealtime.dll","Photon.Realtime.dll","PhotonClient.dll") } | Measure-Object).Count -gt 0
+    $hasPhoton3Unity   = ($photonDlls | Where-Object { $_.Name -eq "Photon3Unity3D.dll" } | Measure-Object).Count -gt 0
+    $hasPhotonVoice    = ($photonDlls | Where-Object { $_.Name -eq "PhotonVoice.dll" } | Measure-Object).Count -gt 0
+    $hasPhotonFusion   = ($photonDlls | Where-Object { $_.Name -eq "Fusion.Runtime.dll" } | Measure-Object).Count -gt 0
+    $hasNanosockets    = ($photonDlls | Where-Object { $_.Name -eq "nanosockets.dll" } | Measure-Object).Count -gt 0
+    $hasMirror         = ($photonDlls | Where-Object { $_.Name -eq "Mirror.dll" } | Measure-Object).Count -gt 0
+    $hasKcp            = ($photonDlls | Where-Object { $_.Name -eq "kcp2k.dll" } | Measure-Object).Count -gt 0
+    $hasEOS            = ($photonDlls | Where-Object { $_.Name -like "*EOSSDK*.dll" } | Measure-Object).Count -gt 0
+    $hasPlayFab        = ($photonDlls | Where-Object { $_.Name -in @("PlayFabMultiplayerWin.dll","PartyWin.dll") } | Measure-Object).Count -gt 0
 
     $il2cppMeta = Get-ChildItem -LiteralPath $TargetDir -Filter "global-metadata.dat" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
     $il2cppPUN = $false
@@ -301,6 +307,7 @@ function Detect-UNAE-Topology {
             DirectP2PAllowed = $true
             P2PPort = $port
             UsesPhoton = $usesPhoton
+            UsesPlayFab = $hasPlayFab
         }
     } elseif ($hasPhotonRealtime -or $hasPhoton3Unity -or $il2cppPUN -or $hasPhotonVoice) {
         return @{
@@ -311,6 +318,7 @@ function Detect-UNAE-Topology {
             DirectP2PAllowed = $false
             P2PPort = "7777"
             UsesPhoton = $usesPhoton
+            UsesPlayFab = $hasPlayFab
         }
     } else {
         $defaultP2PPort = if ($EngineType -eq "Source") { "27015" } else { "7777" }
@@ -322,6 +330,7 @@ function Detect-UNAE-Topology {
             DirectP2PAllowed = $true
             P2PPort = $defaultP2PPort
             UsesPhoton = $usesPhoton
+            UsesPlayFab = $hasPlayFab
         }
     }
 }
@@ -378,6 +387,10 @@ function Generate-UNAE-ReFixIni {
     # choice: re-decide it. Without this a redeploy keeps the emulator off on one PC while the other uses it,
     # and the joining player hits real Photon Cloud with a Spacewar ticket ("Custom Authentication Failed").
     if ($photonBackend -eq "OfficialPhoton") { $photonBackend = $photonDefault }
+    $playFabDefault = if ($P.UsesPlayFab) { "ReFixPlayFab" } else { "auto" }
+    $playFabBackend = & $Pick "PlayFab" "Backend" $playFabDefault
+    if ($P.UsesPlayFab -and $playFabBackend -eq "auto") { $playFabBackend = "ReFixPlayFab" }
+    if (-not $P.UsesPlayFab -and $playFabBackend -eq "ReFixPlayFab") { $playFabBackend = "auto" }
     # Server list: searched under the game's real AppID when it is known and masked (Spacewar), so the game's public
     # dedicated / community servers show up; as 480 they never did. An existing "false" is what older templates
     # always wrote, not a choice: re-decided like the Photon backend above. "true" set by hand is kept.
@@ -510,6 +523,17 @@ PreserveGameUiRegion = true
 
 
 ; =============================================================================
+; PlayFab HTTP / Multiplayer / Party Networking
+; =============================================================================
+[PlayFab]
+; PlayFab backend:
+;   auto            - Auto-detects PlayFabMultiplayerWin.dll / PartyWin.dll.
+;   ReFixPlayFab    - ReFix's local+SteamLink LAN/WAN PlayFab + Party emulator.
+;   OfficialPlayFab - Real Microsoft Azure PlayFab servers (requires valid auth).
+Backend = $playFabBackend
+
+
+; =============================================================================
 ; Positional Audio & Voice Communications Subsystem
 ; =============================================================================
 [Voice]
@@ -542,7 +566,7 @@ MaskAppId = $($P.MaskAppId)
 RealAppId = $($P.RealAppId)
 Language = $($P.Language)
 BypassLicenseCheck = $bypassVal
-DLCs = $($P.DLCs)
+DLCs = $(if ($P.DLCs -eq "none") { "" } else { $P.DLCs })
 
 [User]
 ; IdentityMode = auto  -> SteamID is derived from each PC (MachineGuid + instance slot). The patched game
@@ -707,42 +731,6 @@ function Test-HasSteamApi([string]$Dir, [string]$Pattern) {
     return [bool](Get-ChildItem -LiteralPath $Dir -Filter $Pattern -File -ErrorAction SilentlyContinue | Select-Object -First 1)
 }
 
-# For Unity games, discover dedicated Plugins folders (e.g. *_Data\Plugins\x86_64 or *_Data\Plugins)
-$unityPluginDirs = @()
-$unityDataDirs = Get-ChildItem -LiteralPath $TargetDir -Directory -Filter "*_Data" -Recurse -ErrorAction SilentlyContinue
-foreach ($uData in $unityDataDirs) {
-    $p64 = Join-Path $uData.FullName "Plugins\x86_64"
-    $pRoot = Join-Path $uData.FullName "Plugins"
-    if (Test-HasSteamApi $p64 "steam_api64*.dll") { $unityPluginDirs += $p64 }
-    elseif (Test-HasSteamApi $pRoot "steam_api64*.dll") { $unityPluginDirs += $pRoot }
-}
-
-$steamDlls = Get-ChildItem -LiteralPath $TargetDir -Filter "steam_api64.dll" -Recurse -ErrorAction SilentlyContinue
-foreach ($dll in $steamDlls) {
-    if ($pluginDirs -notcontains $dll.DirectoryName) { $pluginDirs += $dll.DirectoryName }
-}
-
-$valveDlls = Get-ChildItem -LiteralPath $TargetDir -Filter "steam_api64_valve.dll" -Recurse -ErrorAction SilentlyContinue
-foreach ($v in $valveDlls) {
-    if ($pluginDirs -notcontains $v.DirectoryName) { $pluginDirs += $v.DirectoryName }
-}
-
-# If Unity plugins directory was found, prioritize it and purge any stray proxy in the root folder ($ExeDir)
-if ($unityPluginDirs.Count -gt 0) {
-    foreach ($up in $unityPluginDirs) {
-        if ($pluginDirs -notcontains $up) { $pluginDirs += $up }
-    }
-    if ($pluginDirs.Count -gt 1 -and ($pluginDirs -contains $ExeDir)) {
-        $pluginDirs = @($pluginDirs | Where-Object { $_ -ne $ExeDir })
-        $straySteam = Join-Path $ExeDir "steam_api64.dll"
-        $strayValve = Join-Path $ExeDir "steam_api64_valve.dll"
-        if (Test-Path -LiteralPath $straySteam) { Remove-Item -LiteralPath $straySteam -Force -ErrorAction SilentlyContinue }
-        if (Test-Path -LiteralPath $strayValve) { Remove-Item -LiteralPath $strayValve -Force -ErrorAction SilentlyContinue }
-        Write-Host "  [OK] Cleaned stray steam_api64 DLLs from Unity root folder to prevent DLL shadowing" -ForegroundColor Green
-    }
-}
-
-# For Unreal Engine, also ensure ExeDir is in pluginDirs so steam_api64.dll is deployed beside the shipping executable
 # Track native Steam DLL presence before adding ExeDir fallbacks, ignoring ReFix's own dropped DLLs on re-deploys.
 function Test-HasNativeSteamInDir {
     param([string]$Dir, [string]$LiveName, [string]$OrigName)
@@ -761,6 +749,107 @@ function Test-HasNativeSteamInDir {
         }
         return $true
     } catch { return $true }
+}
+
+# Inspect PE import table so we don't confuse .rdata LoadLibrary strings with static IAT imports.
+function Test-PeImportsDll {
+    param([string]$ExePath, [string]$DllName)
+    if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath)) { return $false }
+    try {
+        $bytes = [System.IO.File]::ReadAllBytes($ExePath)
+        if ($bytes.Length -lt 0x100) { return $false }
+        $peOff = [System.BitConverter]::ToInt32($bytes, 0x3C)
+        if ($peOff -lt 0 -or $peOff + 0x18 -gt $bytes.Length) { return $false }
+        if ([System.BitConverter]::ToUInt32($bytes, $peOff) -ne 0x00004550) { return $false }
+        $numSec = [System.BitConverter]::ToUInt16($bytes, $peOff + 6)
+        $optSize = [System.BitConverter]::ToUInt16($bytes, $peOff + 20)
+        $optOff = $peOff + 24
+        if ($optOff + $optSize -gt $bytes.Length) { return $false }
+        $magic = [System.BitConverter]::ToUInt16($bytes, $optOff)
+        $impDirOff = if ($magic -eq 0x20B) { $optOff + 112 + 8 } elseif ($magic -eq 0x10B) { $optOff + 96 + 8 } else { return $false }
+        if ($impDirOff + 8 -gt $optOff + $optSize) { return $false }
+        $impRva = [System.BitConverter]::ToUInt32($bytes, $impDirOff)
+        if ($impRva -eq 0) { return $false }
+        $secOff = $optOff + $optSize
+        $rvaToOff = {
+            param([uint32]$rva)
+            for ($s = 0; $s -lt $numSec; $s++) {
+                $o = $secOff + ($s * 40)
+                if ($o + 40 -gt $bytes.Length) { break }
+                $vSize = [System.BitConverter]::ToUInt32($bytes, $o + 8)
+                $vAddr = [System.BitConverter]::ToUInt32($bytes, $o + 12)
+                $rSize = [System.BitConverter]::ToUInt32($bytes, $o + 16)
+                $rPtr  = [System.BitConverter]::ToUInt32($bytes, $o + 20)
+                $span = [Math]::Max($vSize, $rSize)
+                if ($rva -ge $vAddr -and $rva -lt ($vAddr + $span)) {
+                    $filePos = $rPtr + ($rva - $vAddr)
+                    if ($filePos -lt $bytes.Length) { return [int]$filePos }
+                }
+            }
+            return -1
+        }
+        $descPos = & $rvaToOff $impRva
+        if ($descPos -lt 0) { return $false }
+        while ($descPos + 20 -le $bytes.Length) {
+            $nameRva = [System.BitConverter]::ToUInt32($bytes, $descPos + 12)
+            $ftRva   = [System.BitConverter]::ToUInt32($bytes, $descPos + 16)
+            if ($nameRva -eq 0 -and $ftRva -eq 0) { break }
+            if ($nameRva -ne 0) {
+                $namePos = & $rvaToOff $nameRva
+                if ($namePos -ge 0) {
+                    $endPos = $namePos
+                    while ($endPos -lt $bytes.Length -and $bytes[$endPos] -ne 0 -and ($endPos - $namePos) -lt 260) { $endPos++ }
+                    $impName = [System.Text.Encoding]::ASCII.GetString($bytes, $namePos, $endPos - $namePos)
+                    if ($impName -ieq $DllName) { return $true }
+                }
+            }
+            $descPos += 20
+        }
+    } catch {}
+    return $false
+}
+
+# Validate *_Data folders so unrelated *_Data directories in non-Unity games aren't treated as Unity plugins.
+$unityPluginDirs = @()
+$unityDataDirs = @(Get-ChildItem -LiteralPath $TargetDir -Directory -Filter "*_Data" -Recurse -ErrorAction SilentlyContinue | Where-Object {
+    (Test-Path -LiteralPath (Join-Path $_.FullName "globalgamemanagers")) -or
+    (Test-Path -LiteralPath (Join-Path $_.FullName "data.unity3d")) -or
+    (Test-Path -LiteralPath (Join-Path $_.FullName "Managed")) -or
+    (Test-Path -LiteralPath (Join-Path $_.FullName "il2cpp_data")) -or
+    (Test-Path -LiteralPath (Join-Path $_.Parent.FullName "UnityPlayer.dll"))
+})
+foreach ($uData in $unityDataDirs) {
+    $p64 = Join-Path $uData.FullName "Plugins\x86_64"
+    $pRoot = Join-Path $uData.FullName "Plugins"
+    if (Test-HasSteamApi $p64 "steam_api64*.dll") { $unityPluginDirs += $p64 }
+    elseif (Test-HasSteamApi $pRoot "steam_api64*.dll") { $unityPluginDirs += $pRoot }
+}
+
+$steamDlls = Get-ChildItem -LiteralPath $TargetDir -Filter "steam_api64.dll" -Recurse -ErrorAction SilentlyContinue
+foreach ($dll in $steamDlls) {
+    if ($pluginDirs -notcontains $dll.DirectoryName) { $pluginDirs += $dll.DirectoryName }
+}
+
+$valveDlls = Get-ChildItem -LiteralPath $TargetDir -Filter "steam_api64_valve.dll" -Recurse -ErrorAction SilentlyContinue
+foreach ($v in $valveDlls) {
+    if ($pluginDirs -notcontains $v.DirectoryName) { $pluginDirs += $v.DirectoryName }
+}
+
+# Only clean stray ReFix proxies from $ExeDir when this is genuinely Unity; preserve original DLLs if unbacked.
+if ($EngineType -eq "Unity" -and $unityPluginDirs.Count -gt 0) {
+    foreach ($up in $unityPluginDirs) {
+        if ($pluginDirs -notcontains $up) { $pluginDirs += $up }
+    }
+    if ($pluginDirs.Count -gt 1 -and ($pluginDirs -contains $ExeDir)) {
+        if (-not (Test-HasNativeSteamInDir $ExeDir "steam_api64.dll" "steam_api64_original.dll")) {
+            $pluginDirs = @($pluginDirs | Where-Object { $_ -ne $ExeDir })
+            $straySteam = Join-Path $ExeDir "steam_api64.dll"
+            $strayValve = Join-Path $ExeDir "steam_api64_valve.dll"
+            if (Test-Path -LiteralPath $straySteam) { Remove-Item -LiteralPath $straySteam -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $strayValve) { Remove-Item -LiteralPath $strayValve -Force -ErrorAction SilentlyContinue }
+            Write-Host "  [OK] Cleaned stray steam_api64 DLLs from Unity root folder to prevent DLL shadowing" -ForegroundColor Green
+        }
+    }
 }
 
 # x86 discovery: detect steam_api.dll (32-bit) locations
@@ -837,8 +926,13 @@ if ($isX86Game -eq $null) {
     $isX86Game = ($pluginDirs32.Count -gt 0 -and $pluginDirs.Count -eq 0)
 }
 
-if ($EngineType -eq "Unreal" -and (-not $isX86Game) -and ($pluginDirs -notcontains $ExeDir)) {
-    $pluginDirs += $ExeDir
+if ($EngineType -eq "Unreal" -and (-not $isX86Game)) {
+    $hasEngineSteamworks = ($pluginDirs | Where-Object { $_ -match '(?i)\\Engine\\Binaries\\ThirdParty\\Steamworks\\' } | Measure-Object).Count -gt 0
+    $primaryExe = if ($detectedProps -and $detectedProps["GAME_EXE_PATH"]) { $detectedProps["GAME_EXE_PATH"] } elseif ($candidateExes.Count -gt 0) { $candidateExes[0].FullName } else { "" }
+    $exeImportsSteam = $primaryExe -and (Test-PeImportsDll -ExePath $primaryExe -DllName "steam_api64.dll")
+    if (($pluginDirs -notcontains $ExeDir) -and ((-not $hasEngineSteamworks) -or $exeImportsSteam)) {
+        $pluginDirs += $ExeDir
+    }
 }
 if ($pluginDirs.Count -eq 0 -and $pluginDirs32.Count -eq 0) {
     if ($isX86Game) { $pluginDirs32 += $ExeDir } else { $pluginDirs += $ExeDir }
@@ -1039,6 +1133,7 @@ switch ($OnlineMode) {
             PhotonRegion        = $PhotonRegion
             P2PPort             = $p2pPortVal
             UsesPhoton          = $(if ($unaeTopology) { $unaeTopology.UsesPhoton } else { $false })
+            UsesPlayFab         = $(if ($unaeTopology) { $unaeTopology.UsesPlayFab } else { $false })
         }
         Write-Host "  [OK] Configured unified ReFix.ini in $ExeDir" -ForegroundColor Green
     }
@@ -1107,6 +1202,7 @@ switch ($OnlineMode) {
             PhotonRegion        = $PhotonRegion
             P2PPort             = $p2pPortVal
             UsesPhoton          = $(if ($unaeTopology) { $unaeTopology.UsesPhoton } else { $false })
+            UsesPlayFab         = $(if ($unaeTopology) { $unaeTopology.UsesPlayFab } else { $false })
         }
         Write-Host "  [OK] Configured unified ReFix.ini in $ExeDir" -ForegroundColor Green
     }
@@ -1315,6 +1411,44 @@ switch ($OnlineMode) {
     }
 }
 
+# Deploy legacy Steam2 x86 steam.dll emulator when a 32-bit binary references Steam.dll
+if ($isX86Game) {
+    $steam2Src = Join-Path $ProductBinDir "x86\steam.dll"
+    if (-not (Test-Path -LiteralPath $steam2Src)) {
+        $steam2Src = Join-Path $BinDir "lan\x86\steam.dll"
+    }
+    if (Test-Path -LiteralPath $steam2Src) {
+        $needsSteam2 = (Test-Path -LiteralPath (Join-Path $ExeDir "steam.dll")) -or
+                       (Test-Path -LiteralPath (Join-Path $ExeDir "steam_original.dll"))
+        if (-not $needsSteam2) {
+            $latin1 = [System.Text.Encoding]::GetEncoding("iso-8859-1")
+            foreach ($ge in $candidateExes) {
+                try {
+                    if ($ge.Length -le 64MB) {
+                        $txt = $latin1.GetString([System.IO.File]::ReadAllBytes($ge.FullName))
+                        if ($txt -match '(?i)(?:^|[\x00/\\''"\s])steam\.dll\x00') {
+                            $needsSteam2 = $true
+                            break
+                        }
+                    }
+                } catch {}
+            }
+        }
+        if ($needsSteam2) {
+            $dstSteam2 = Join-Path $ExeDir "steam.dll"
+            $bakSteam2 = Join-Path $ExeDir "steam_original.dll"
+            $srcLen = (Get-Item -LiteralPath $steam2Src).Length
+            if ((Test-Path -LiteralPath $dstSteam2) -and (-not (Test-Path -LiteralPath $bakSteam2))) {
+                if ((Get-Item -LiteralPath $dstSteam2).Length -ne $srcLen) {
+                    Copy-Item -LiteralPath $dstSteam2 -Destination $bakSteam2 -Force -ErrorAction SilentlyContinue
+                }
+            }
+            Copy-Item -LiteralPath $steam2Src -Destination $dstSteam2 -Force -ErrorAction Stop
+            Write-Host "  [OK] Deployed legacy Steam2 x86 steam.dll emulator to $ExeDir" -ForegroundColor Green
+        }
+    }
+}
+
 # ============================================================
 # Step 3: Engine-specific patches + Mode-specific deployment
 # ============================================================
@@ -1426,7 +1560,7 @@ disable_lan_only=false
         [System.IO.File]::WriteAllText((Join-Path $settingsDir "configs.main.ini"), $configsMain)
 
         # Determine effective DLC configuration
-        $effectiveDlcMode = if ($DLCMode) { $DLCMode.ToLower() } else { "all" }
+        $effectiveDlcMode = if ($DLCMode) { $DLCMode.ToLower() } else { "none" }
         if ($DLCs -eq "none") { $effectiveDlcMode = "none" }
         elseif ($DLCs -eq "all") { $effectiveDlcMode = "all" }
         elseif ($DLCs -and $DLCs -ne "all" -and $DLCs -ne "none") { $effectiveDlcMode = "custom" }
@@ -1440,7 +1574,9 @@ disable_lan_only=false
 ; =============================================================================
 [app::general]
 appid=$finalRealAppId
-unlock_all_dlc=$unlockAllDlcStr
+
+[app::dlcs]
+unlock_all=$unlockAllDlcStr
 "@
         [System.IO.File]::WriteAllText((Join-Path $settingsDir "configs.app.ini"), $configsApp)
 
@@ -1522,56 +1658,47 @@ unlock_all_dlc=$unlockAllDlcStr
         PhotonRegion        = $PhotonRegion
         P2PPort             = $p2pPortVal
         UsesPhoton          = $(if ($unaeTopology) { $unaeTopology.UsesPhoton } else { $false })
+        UsesPlayFab         = $(if ($unaeTopology) { $unaeTopology.UsesPlayFab } else { $false })
     }
     Write-Host "  [OK] Written unified ReFix.ini in $ExeDir" -ForegroundColor Green
 
-    # Generate portable 1-click LAN Firewall helper for USB / other PCs
-    $fwHelperBat = Join-Path $ExeDir "Configure_LAN_Firewall.bat"
+    # Remove any legacy firewall batch files inside the game directory (can trip anti-tamper directory scans)
+    foreach ($fwDir in @($ExeDir, $TargetDir) | Select-Object -Unique) {
+        if ($fwDir -and (Test-Path $fwDir)) {
+            Get-ChildItem -Path $fwDir -Filter "Configure_LAN_Firewall*.bat" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    # Generate LAN Firewall helper outside the game folder in %APPDATA%\ReFix
+    $refixFwDir = Join-Path $env:APPDATA "ReFix"
+    if (-not (Test-Path $refixFwDir)) { New-Item -ItemType Directory -Path $refixFwDir -Force | Out-Null }
+    $fwHelperBat = Join-Path $refixFwDir "Configure_LAN_Firewall.bat"
+    $fwGameExe = ""
+    $exeLeafCandidate = Get-ChildItem -Path $ExeDir -Filter "*.exe" -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -notmatch "(?i)(UnityCrash|crashpad|crash_handler|CrashReport|F10\.exe|EOSBootstrapper|gamelaunchhelper)" } |
+        Sort-Object Length -Descending | Select-Object -First 1
+    if ($exeLeafCandidate) { $fwGameExe = $exeLeafCandidate.FullName }
     $fwBatLines = @(
         '@echo off',
         'setlocal enabledelayedexpansion',
         'title ReFix - LAN Firewall Configuration Tool',
         '',
-        'set "SCRIPT_DIR=%~dp0"',
-        'if "!SCRIPT_DIR:~-1!"=="\" set "SCRIPT_DIR=!SCRIPT_DIR:~0,-1!"',
+        "set `"GAME_EXE=$fwGameExe`"",
+        "set `"LAN_PORT=$finalListenPort`"",
         '',
         'echo ====================================================================',
         'echo             ReFix - LAN Firewall Configuration Tool',
         'echo ====================================================================',
         'echo:',
         'echo This script authorizes the game and UDP LAN port in Windows Firewall',
-        'echo to enable local multiplayer across LAN / Flash Drives without warnings.',
+        'echo to enable local multiplayer across LAN without warnings.',
         'echo:',
         '',
         'net session >nul 2>&1',
         'if !errorlevel! neq 0 (',
-        '    echo [NOTICE] Windows Firewall rules need administrator rights: right-click this file and choose Run as administrator to apply them.',
-        '    echo [NOTICE] Players on the LAN usually find each other without them.',
-        '    pause',
-        '    exit /b',
-        ')',
-        '',
-        'set "GAME_EXE="',
-        'for %%F in ("!SCRIPT_DIR!\*.exe") do (',
-        '    if /i not "%%~nxF"=="UnityCrashHandler64.exe" (',
-        '        if /i not "%%~nxF"=="crashpad_handler.exe" (',
-        '            if /i not "%%~nxF"=="F10.exe" (',
-        '                if /i not "%%~nxF"=="EOSBootstrapper.exe" (',
-        '                    if /i not "%%~nxF"=="gamelaunchhelper.exe" (',
-        '                        if "!GAME_EXE!"=="" set "GAME_EXE=%%~dpnxF"',
-        '                    )',
-        '                )',
-        '            )',
-        '        )',
-        '    )',
-        ')',
-        '',
-        "set `"LAN_PORT=$finalListenPort`"",
-        'if exist "!SCRIPT_DIR!\ReFix.ini" (',
-        '    for /f "tokens=1,* delims== " %%A in (''type "!SCRIPT_DIR!\ReFix.ini"'') do (',
-        '        if /i "%%A"=="DiscoveryPort" set "LAN_PORT=%%B"',
-        '        if /i "%%A"=="ListenPort" set "LAN_PORT=%%B"',
-        '    )',
+        '    echo [WARNING] Not running as Administrator: firewall rules cannot be applied.',
+        '    echo [INFO] Re-run this tool as Administrator yourself if LAN discovery is blocked.',
+        '    exit /b 1',
         ')',
         '',
         'echo Configuring Windows Firewall rules...',
@@ -1604,7 +1731,7 @@ unlock_all_dlc=$unlockAllDlcStr
         'exit /b 0'
     )
     [System.IO.File]::WriteAllText($fwHelperBat, ($fwBatLines -join "`r`n") + "`r`n")
-    Write-Host "  [OK] Generated portable LAN Firewall helper: $fwHelperBat" -ForegroundColor Green
+    Write-Host "  [OK] Generated LAN Firewall helper outside game dir: $fwHelperBat" -ForegroundColor Green
 
     # Audit log
     $auditLogPath = Join-Path $ExeDir "ReFix.log"
@@ -1763,13 +1890,31 @@ if ($EngineType -eq "Unity") {
     $managedFolders = Get-Item -Path $managedDir -ErrorAction SilentlyContinue
 
     $cecilPath = Join-Path $BinDir "bepinex\core\Mono.Cecil.dll"
-    if (-not (Test-Path $cecilPath)) {
-        $cecilItem = Get-ChildItem -Path $BinDir -Filter "Mono.Cecil.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not (Test-Path -LiteralPath $cecilPath)) {
+        $cecilItem = Get-ChildItem -LiteralPath $BinDir -Filter "Mono.Cecil.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
         if ($cecilItem) { $cecilPath = $cecilItem.FullName }
     }
 
-    if (Test-Path $cecilPath) {
-        try { Add-Type -Path $cecilPath -ErrorAction SilentlyContinue } catch {}
+    if ($managedFolders -and (Test-Path -LiteralPath $cecilPath)) {
+        if (-not ("Mono.Cecil.DefaultAssemblyResolver" -as [type])) {
+            try { Unblock-File -LiteralPath $cecilPath -ErrorAction SilentlyContinue } catch {}
+            try {
+                Add-Type -Path $cecilPath -ErrorAction Stop
+            } catch {
+                # Fallback to in-memory byte load: bypasses Mark-of-the-Web (Zone.Identifier) sandboxing
+                # when ReFix was extracted from a browser-downloaded zip archive.
+                try {
+                    [void][System.Reflection.Assembly]::Load([System.IO.File]::ReadAllBytes($cecilPath))
+                } catch {
+                    Write-Host "  [WARN] Could not load Mono.Cecil.dll from $cecilPath : $_" -ForegroundColor Yellow
+                }
+            }
+        }
+    }
+
+    if ($managedFolders -and (-not ("Mono.Cecil.DefaultAssemblyResolver" -as [type]))) {
+        Write-Host "  [WARN] Mono.Cecil.dll could not be loaded; skipping managed assembly IL patches." -ForegroundColor Yellow
+        $managedFolders = @()
     }
 
     foreach ($mFolder in $managedFolders) {
@@ -2373,6 +2518,8 @@ FixedRegion=$effectiveRegion
     }
 }
 
+# Steam shortcuts are managed by BlueStar; no shortcut scripts are deployed into the game folder.
+
 # ============================================================
 # Step 5: Universal Epic Online Services (EOS) & Redpoint Deployment
 # (Applies to all engines: Unity, Unreal, Godot, Custom)
@@ -2466,6 +2613,31 @@ if ($isEacPresent) {
         $proxyWinhttpSize = (Get-Item -LiteralPath $winhttpProxy).Length
     }
 
+    # Replace EAC launchers (start_protected_game.exe / EasyAntiCheat_EOS.exe) with ReFix's shim so the game launches directly
+    $eacBypassExe = Join-Path $ProductBinDir "refix_eac_bypass.exe"
+    if (-not (Test-Path -LiteralPath $eacBypassExe)) {
+        $eacBypassExe = Join-Path $BinDir "refix_eac_bypass.exe"
+    }
+    $eacLaunchers = @(Get-ChildItem -LiteralPath $TargetDir -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -in @("start_protected_game.exe", "EasyAntiCheat_EOS.exe") })
+    if ($eacLaunchers.Count -gt 0 -and (Test-Path -LiteralPath $eacBypassExe)) {
+        foreach ($eacExe in $eacLaunchers) {
+            $origBackup = "$($eacExe.FullName).refix_orig"
+            $isAlreadyBypass = $false
+            try {
+                $bBytes = [System.IO.File]::ReadAllBytes($eacExe.FullName)
+                $bText = [System.Text.Encoding]::ASCII.GetString($bBytes)
+                if ($bText.Contains("REFIX_EAC_BYPASS")) { $isAlreadyBypass = $true }
+            } catch {}
+            if ((-not $isAlreadyBypass) -and (-not (Test-Path -LiteralPath $origBackup))) {
+                Copy-Item -LiteralPath $eacExe.FullName -Destination $origBackup -Force
+                Write-Host "  [OK] Backed up EAC launcher -> $($eacExe.Name).refix_orig" -ForegroundColor Green
+            }
+            Copy-Item -LiteralPath $eacBypassExe -Destination $eacExe.FullName -Force -ErrorAction Stop
+            Write-Host "  [OK] Deployed ReFix EAC bypass shim to $($eacExe.FullName)" -ForegroundColor Green
+        }
+    }
+
     # Check if ReFix is already hooked through a native Steam or EOS SDK import
     $hasNativeHook = ($script:hasRealSteamDll -or $eosDirs.Count -gt 0)
     if ($hasNativeHook) {
@@ -2525,6 +2697,11 @@ if ($isEacPresent) {
     }
     Copy-Item -LiteralPath $winhttpProxy -Destination $targetWinhttp -Force -ErrorAction Stop
     Write-Host "  [OK] Deployed ReFix winhttp.dll bootstrapper to $ExeDir (AutoLoadSteamApi=true)" -ForegroundColor Green
+    if ($script:storeType -eq "msstore" -and $TargetDir -ne $ExeDir -and (Test-Path -LiteralPath (Join-Path $TargetDir "gamelaunchhelper.exe"))) {
+        $rootWinhttp = Join-Path $TargetDir "winhttp.dll"
+        Copy-Item -LiteralPath $winhttpProxy -Destination $rootWinhttp -Force -ErrorAction SilentlyContinue
+        Write-Host "  [OK] Deployed ReFix winhttp.dll watchdog alongside gamelaunchhelper.exe in $TargetDir" -ForegroundColor Green
+    }
 } else {
     Write-Host "  [INFO] No EasyAntiCheat (EAC) detected. winhttp proxy not required." -ForegroundColor Gray
 }
@@ -2854,6 +3031,27 @@ if ("$PortableRuntime".Trim() -match '^(?i:n|no|false|0|off)$') {
 }
 
 Install-GameMods
+
+# Keep SmokeAPI / ScreamAPI updated from GitHub, or deploy XStoreUnlocker for Microsoft Store / XGameRuntime games.
+try {
+    $isXGame = ($script:storeType -eq "msstore") -or ((Get-Command Test-UsesXGameRuntime -ErrorAction SilentlyContinue) -and (Test-UsesXGameRuntime -TargetDir $TargetDir))
+    $isEpic = ($script:storeType -eq "epic") -or ((Get-Command Test-UsesEOS -ErrorAction SilentlyContinue) -and (Test-UsesEOS -TargetDir $TargetDir))
+    if ($isXGame -and (Get-Command Install-XStoreUnlocker -ErrorAction SilentlyContinue)) {
+        if ("$DLCMode".ToLower() -ne "none") {
+            $xDirs = @($ExeDir)
+            if ($TargetDir -and $TargetDir -ne $ExeDir -and (Test-Path -LiteralPath (Join-Path $TargetDir "XGameRuntime.dll"))) {
+                $xDirs += $TargetDir
+            }
+            Install-XStoreUnlocker -TargetDirs $xDirs -BinDir $BinDir -DLCMode $DLCMode | Out-Null
+        }
+    } elseif ($isEpic -and (Get-Command Ensure-DlcTool -ErrorAction SilentlyContinue)) {
+        Ensure-DlcTool -Tool "scream" -BinDir $BinDir | Out-Null
+    } elseif (Get-Command Ensure-DlcTool -ErrorAction SilentlyContinue) {
+        Ensure-DlcTool -Tool "smoke" -BinDir $BinDir | Out-Null
+    }
+} catch {
+    Write-Host "  [NOTICE] DLC runtime update skipped: $_" -ForegroundColor Yellow
+}
 
 $verifySuccess = Verify-ReFixDeployment `
     -TargetDir $TargetDir `
