@@ -166,17 +166,17 @@ public class EmulatorRatingServiceTests : IDisposable
 
         service.HasUserVoted(instance, optionId).Should().BeTrue();
 
-        // Reset ratings after update of refix
+        // Votes stay fixed across emulator updates
         await service.ResetRatingsForEmulatorAsync("refix");
 
         var options = await service.GetOptionsForInstanceAsync(instance);
         var valve = options.First(o => o.Id == optionId);
 
-        valve.TotalVotes.Should().Be(0);
-        valve.PositiveVotes.Should().Be(0);
-        valve.HasEnoughVotesForScore.Should().BeFalse();
-        valve.IsRecommended.Should().BeFalse();
-        service.HasUserVoted(instance, optionId).Should().BeFalse();
+        valve.TotalVotes.Should().Be(12);
+        valve.PositiveVotes.Should().Be(12);
+        valve.HasEnoughVotesForScore.Should().BeTrue();
+        valve.IsRecommended.Should().BeTrue();
+        service.HasUserVoted(instance, optionId).Should().BeTrue();
     }
 
     [Fact]
@@ -233,7 +233,7 @@ public class EmulatorRatingServiceTests : IDisposable
         gameValvePos.Should().Be(1);
         otherValvePos.Should().Be(1);
 
-        // Reset game on update
+        // Votes stay fixed across game updates
         await service.ResetRatingsForGameAsync(gameAppId);
 
         var (resetValvePos, _) = service.GetRatings(gameAppId, "refix_valve");
@@ -241,9 +241,9 @@ public class EmulatorRatingServiceTests : IDisposable
         var (resetFixPos, _) = service.GetRatings(gameAppId, "fix_123");
         var (intactOtherPos, _) = service.GetRatings(otherAppId, "refix_valve");
 
-        resetValvePos.Should().Be(0);
-        resetGoldbergPos.Should().Be(0);
-        resetFixPos.Should().Be(0);
+        resetValvePos.Should().Be(1);
+        resetGoldbergPos.Should().Be(1);
+        resetFixPos.Should().Be(1);
         intactOtherPos.Should().Be(1);
     }
 }

@@ -522,13 +522,17 @@ public sealed class WorkshopService : IWorkshopService
             // 3. Multi-tier web download fallbacks
             if (!downloaded)
             {
-                var candidateUrls = new[]
+                var candidateUrls = new List<string>
                 {
                     $"https://steamcommunity.com/sharedfiles/filedetails/?id={publishedFileId}&raw=file",
                     $"https://backend-02-download.steamworkshop.download/download/{publishedFileId}",
-                    $"https://steamworkshop.download/download/{publishedFileId}",
-                    $"https://steamworkshopdownload.infamous.workers.dev/?id={publishedFileId}"
+                    $"https://steamworkshop.download/download/{publishedFileId}"
                 };
+                var extraWorker = Storage.BundledSecrets.Load()?.WorkshopWorkerUrl;
+                if (!string.IsNullOrWhiteSpace(extraWorker))
+                {
+                    candidateUrls.Add($"{extraWorker.TrimEnd('/')}/?id={publishedFileId}");
+                }
 
                 foreach (var directDownloadUrl in candidateUrls)
                 {

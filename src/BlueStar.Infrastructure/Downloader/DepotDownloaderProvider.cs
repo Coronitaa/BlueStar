@@ -24,9 +24,13 @@ public partial class DepotDownloaderProvider : IDownloadProvider
     private readonly IManifestCacheService? _manifestCache;
     private readonly IDepotKeyRepository? _keyRepository;
     private readonly ISteamActiveUserTokenProvider? _steamTokenProvider;
+    private readonly IDepotBoxApiClient? _apiClient;
+    private readonly IDepotBoxArchiveParser? _archiveParser;
     private readonly IManifestRegistry? _manifestRegistry;
+    private readonly IInstanceManager? _instanceManager;
     private readonly ILogger<DepotDownloaderProvider> _logger;
     private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _activeDownloads = new();
+    private readonly ConcurrentDictionary<string, byte> _rejectedSessionTokens = new(StringComparer.Ordinal);
 
     public DepotDownloaderProvider(
         ILogger<DepotDownloaderProvider> logger,
@@ -34,14 +38,20 @@ public partial class DepotDownloaderProvider : IDownloadProvider
         IManifestCacheService? manifestCache = null,
         IDepotKeyRepository? keyRepository = null,
         ISteamActiveUserTokenProvider? steamTokenProvider = null,
-        IManifestRegistry? manifestRegistry = null)
+        IDepotBoxApiClient? apiClient = null,
+        IDepotBoxArchiveParser? archiveParser = null,
+        IManifestRegistry? manifestRegistry = null,
+        IInstanceManager? instanceManager = null)
     {
         _logger = logger;
         _appSettings = appSettings;
         _manifestCache = manifestCache;
         _keyRepository = keyRepository;
         _steamTokenProvider = steamTokenProvider;
+        _apiClient = apiClient;
+        _archiveParser = archiveParser;
         _manifestRegistry = manifestRegistry;
+        _instanceManager = instanceManager;
     }
 
     // Overload preserved for backward compatibility with DI registrations that pass executablePath
@@ -51,7 +61,11 @@ public partial class DepotDownloaderProvider : IDownloadProvider
         AppSettingsService? appSettings = null,
         IManifestCacheService? manifestCache = null,
         IDepotKeyRepository? keyRepository = null,
-        ISteamActiveUserTokenProvider? steamTokenProvider = null) : this(logger, appSettings, manifestCache, keyRepository, steamTokenProvider)
+        ISteamActiveUserTokenProvider? steamTokenProvider = null,
+        IDepotBoxApiClient? apiClient = null,
+        IDepotBoxArchiveParser? archiveParser = null,
+        IManifestRegistry? manifestRegistry = null,
+        IInstanceManager? instanceManager = null) : this(logger, appSettings, manifestCache, keyRepository, steamTokenProvider, apiClient, archiveParser, manifestRegistry, instanceManager)
     {
     }
 
@@ -96,7 +110,7 @@ public partial class DepotDownloaderProvider : IDownloadProvider
             // Step 1: Ensure manifests are extracted and valid
             await EnsureValidManifestsAsync(instance, instanceManifestDir, workingDir, linkedCts.Token).ConfigureAwait(false);
 
-            // Step 2: Write the depot keys file (resolving missing keys from repository if needed)
+            // Step 2: Resolve depot keys (and self-heal missing DepotBox archives/manifests if instance was queued without them)
             var depotsWithKeys = new List<DepotInfo>();
             foreach (var depot in instance.Depots)
             {
@@ -106,6 +120,17 @@ public partial class DepotDownloaderProvider : IDownloadProvider
                     key = await _keyRepository.GetKeyAsync(depot.DepotId, linkedCts.Token).ConfigureAwait(false);
                 }
                 depotsWithKeys.Add(depot with { DepotKey = key });
+            }
+
+            bool needsArchiveRecovery = instance.AppId > 0 &&
+                depotsWithKeys.Any(d =>
+                    string.IsNullOrWhiteSpace(d.DepotKey) ||
+                    FindValidManifestFile(workingDir, instanceManifestDir, d.DepotId, d.ManifestId, _manifestCache) == null);
+
+            if (needsArchiveRecovery)
+            {
+                depotsWithKeys = await TryRecoverMissingManifestsAndKeysAsync(
+                    instance, depotsWithKeys, instanceManifestDir, workingDir, progress, linkedCts.Token).ConfigureAwait(false);
             }
 
             var keyFilePath = Path.Combine(workingDir, "depotkeys.txt");
@@ -283,10 +308,11 @@ public partial class DepotDownloaderProvider : IDownloadProvider
 
             _logger.LogInformation("Completed download for {GameName}", instance.Name);
 
-            // Step 5: Clean up
+            // Step 5: Prune .DepotDownloader staging safely while keeping workingDir intact for
+            // DownloadQueueManager.CommitStagedManifests (DownloadQueueManager cleans workingDir afterward).
             if (_appSettings is null || _appSettings.DeleteDepotsAfterInstall)
             {
-                CleanUpDownloadedDepots(instance, workingDir);
+                PruneDepotStagingDirectory(instance);
             }
         }
         catch (OperationCanceledException)
@@ -348,7 +374,8 @@ public partial class DepotDownloaderProvider : IDownloadProvider
                 ? await _steamTokenProvider.TryGetActiveUserTokenAsync(ct).ConfigureAwait(false)
                 : null;
 
-            if (token == null || string.IsNullOrWhiteSpace(token.AccessToken))
+            if (token == null || string.IsNullOrWhiteSpace(token.AccessToken) ||
+                _rejectedSessionTokens.ContainsKey(token.AccessToken))
             {
                 throw;
             }
@@ -382,9 +409,277 @@ public partial class DepotDownloaderProvider : IDownloadProvider
                 SteamAccessToken = token.AccessToken,
             };
 
-            using var fallbackEngine = new DepotDownloadEngine(engineLogger);
-            await fallbackEngine.DownloadAsync(fallbackRequest, mappedProgress, ct).ConfigureAwait(false);
+            try
+            {
+                using var fallbackEngine = new DepotDownloadEngine(engineLogger);
+                await fallbackEngine.DownloadAsync(fallbackRequest, mappedProgress, ct).ConfigureAwait(false);
+            }
+            catch (Exception fallbackEx) when (fallbackEx is not OperationCanceledException)
+            {
+                if (fallbackEx.Message.Contains("Failed to establish authenticated Steam3 session", StringComparison.OrdinalIgnoreCase))
+                {
+                    _rejectedSessionTokens.TryAdd(token.AccessToken, 1);
+                }
+
+                _logger.LogWarning(
+                    fallbackEx,
+                    "Active Steam user fallback could not fulfill download for {GameName} (AppId: {AppId}); surfacing original error.",
+                    instance.Name, instance.AppId);
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex).Throw();
+            }
+            finally
+            {
+                // Always release the ephemeral user Steam3 session so subsequent anonymous downloads start clean.
+                ContentDownloader.ShutdownSteam3();
+            }
         }
+    }
+
+    private async Task<List<DepotInfo>> TryRecoverMissingManifestsAndKeysAsync(
+        GameInstance instance,
+        List<DepotInfo> currentDepots,
+        string instanceManifestDir,
+        string workingDir,
+        IProgress<DownloadProgress>? uiProgress,
+        CancellationToken ct)
+    {
+        var updated = new List<DepotInfo>(currentDepots);
+
+        uiProgress?.Report(new DownloadProgress
+        {
+            TotalBytes = updated.Sum(d => d.SizeBytes),
+            DownloadedBytes = 0,
+            Percentage = 0,
+            CurrentFile = "Resolving depot manifests and keys...",
+            Phase = "Initializing"
+        });
+
+        // 1. Query ManifestRegistry first (ManifestHub Priority 400 + LocalCache + DepotBox + Hubcap):
+        //    DiscoverManifestsAsync populates _keyRepository from JSON/Lua and returns available manifest GIDs.
+        if (_manifestRegistry != null && instance.AppId > 0)
+        {
+            try
+            {
+                var discovered = await _manifestRegistry.DiscoverManifestsAsync(instance.AppId, ct).ConfigureAwait(false);
+                var discoveredByDepot = discovered
+                    .Where(a => a.ManifestId > 0)
+                    .GroupBy(a => a.DepotId)
+                    .ToDictionary(g => g.Key, g => g.ToList());
+
+                for (int i = 0; i < updated.Count; i++)
+                {
+                    var cur = updated[i];
+                    var key = cur.DepotKey;
+                    if (string.IsNullOrWhiteSpace(key) && _keyRepository != null)
+                    {
+                        key = await _keyRepository.GetKeyAsync(cur.DepotId, ct).ConfigureAwait(false);
+                    }
+
+                    var manifestId = cur.ManifestId;
+                    var sizeBytes = cur.SizeBytes;
+                    var hasLocal = manifestId > 0 &&
+                        FindValidManifestFile(workingDir, instanceManifestDir, cur.DepotId, manifestId, _manifestCache) != null;
+
+                    if (!hasLocal)
+                    {
+                        // Try acquiring the requested manifestId first if > 0
+                        string? acquired = null;
+                        if (manifestId > 0)
+                        {
+                            try
+                            {
+                                acquired = await _manifestRegistry.AcquireManifestAsync(cur.DepotId, manifestId, instance.AppId, ct: ct).ConfigureAwait(false);
+                            }
+                            catch (Exception ex) when (ex is not OperationCanceledException)
+                            {
+                                _logger.LogDebug(ex, "Could not acquire exact manifest {DepotId}_{ManifestId}", cur.DepotId, manifestId);
+                            }
+                        }
+
+                        // Fallback to a discovered manifest artifact for this depot when exact GID wasn't cached
+                        if ((string.IsNullOrWhiteSpace(acquired) || !File.Exists(acquired)) &&
+                            discoveredByDepot.TryGetValue(cur.DepotId, out var candidates))
+                        {
+                            foreach (var cand in candidates)
+                            {
+                                try
+                                {
+                                    acquired = await _manifestRegistry.AcquireManifestAsync(cur.DepotId, cand.ManifestId, instance.AppId, ct: ct).ConfigureAwait(false);
+                                    if (!string.IsNullOrWhiteSpace(acquired) && File.Exists(acquired))
+                                    {
+                                        manifestId = cand.ManifestId;
+                                        if (sizeBytes <= 0 && cand.SizeBytes > 0)
+                                            sizeBytes = cand.SizeBytes;
+                                        break;
+                                    }
+                                }
+                                catch (Exception ex) when (ex is not OperationCanceledException)
+                                {
+                                    _logger.LogDebug(ex, "Could not acquire candidate manifest {DepotId}_{ManifestId}", cur.DepotId, cand.ManifestId);
+                                }
+                            }
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(acquired) && File.Exists(acquired) && manifestId > 0)
+                        {
+                            var exactName = $"{cur.DepotId}_{manifestId}.manifest";
+                            File.Copy(acquired, Path.Combine(workingDir, exactName), overwrite: true);
+                            File.Copy(acquired, Path.Combine(instanceManifestDir, exactName), overwrite: true);
+                        }
+                    }
+
+                    if (string.IsNullOrWhiteSpace(key) && _keyRepository != null)
+                    {
+                        key = await _keyRepository.GetKeyAsync(cur.DepotId, ct).ConfigureAwait(false);
+                    }
+
+                    updated[i] = cur with
+                    {
+                        DepotKey = key,
+                        ManifestId = manifestId,
+                        SizeBytes = sizeBytes,
+                    };
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogDebug(ex, "ManifestRegistry recovery failed for AppId {AppId}", instance.AppId);
+            }
+        }
+
+        // 2. If any depot STILL lacks a key or manifest, attempt fetching the DepotBox / Hubcap archive for this AppId.
+        bool stillMissing = updated.Any(d =>
+            string.IsNullOrWhiteSpace(d.DepotKey) ||
+            d.ManifestId == 0 ||
+            FindValidManifestFile(workingDir, instanceManifestDir, d.DepotId, d.ManifestId, _manifestCache) == null);
+
+        if (stillMissing && _apiClient != null && _archiveParser != null && instance.AppId > 0)
+        {
+            try
+            {
+                var archivesDir = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                    "BlueStar", "archives");
+                Directory.CreateDirectory(archivesDir);
+
+                var archivePath = await _apiClient.DownloadArchiveAsync(instance.AppId, archivesDir, null, ct).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(archivePath) && File.Exists(archivePath))
+                {
+                    var archive = await _archiveParser.ParseAsync(archivePath, ct).ConfigureAwait(false);
+                    await ExtractManifestsFromZip(archivePath, instanceManifestDir, ct).ConfigureAwait(false);
+                    await ExtractManifestsFromZip(archivePath, workingDir, ct).ConfigureAwait(false);
+
+                    if (_manifestCache != null && Directory.Exists(workingDir))
+                    {
+                        foreach (var mf in Directory.GetFiles(workingDir, "*.manifest"))
+                        {
+                            var stem = Path.GetFileNameWithoutExtension(mf).Split('_');
+                            if (stem.Length >= 2 && uint.TryParse(stem[0], out var mDepot) && ulong.TryParse(stem[1], out var mGid))
+                            {
+                                try { await _manifestCache.StoreManifestFileAsync(mDepot, mGid, mf, ct).ConfigureAwait(false); } catch { }
+                            }
+                        }
+                    }
+
+                    var keysById = new Dictionary<uint, string>();
+                    var manifestsByDepot = new Dictionary<uint, (ulong ManifestId, long SizeBytes)>();
+                    foreach (var g in archive.Games)
+                    {
+                        if (!string.IsNullOrWhiteSpace(g.DepotKey))
+                        {
+                            keysById[g.AppId] = g.DepotKey;
+                            if (_keyRepository != null)
+                            {
+                                await _keyRepository.RegisterKeyAsync(g.AppId, g.DepotKey, "DepotBoxArchive", ct).ConfigureAwait(false);
+                            }
+                        }
+
+                        foreach (var d in g.Depots)
+                        {
+                            if (!string.IsNullOrWhiteSpace(g.DepotKey))
+                            {
+                                keysById[d.DepotId] = g.DepotKey;
+                                if (_keyRepository != null)
+                                {
+                                    await _keyRepository.RegisterKeyAsync(d.DepotId, g.DepotKey, "DepotBoxArchive", ct).ConfigureAwait(false);
+                                }
+                            }
+                            if (d.ManifestId > 0)
+                            {
+                                manifestsByDepot[d.DepotId] = (d.ManifestId, d.SizeBytes);
+                            }
+                        }
+                    }
+
+                    for (int i = 0; i < updated.Count; i++)
+                    {
+                        var cur = updated[i];
+                        var key = !string.IsNullOrWhiteSpace(cur.DepotKey)
+                            ? cur.DepotKey
+                            : (keysById.TryGetValue(cur.DepotId, out var foundKey) ? foundKey : null);
+                        if (string.IsNullOrWhiteSpace(key) && _keyRepository != null)
+                        {
+                            key = await _keyRepository.GetKeyAsync(cur.DepotId, ct).ConfigureAwait(false);
+                        }
+
+                        var manifestId = cur.ManifestId;
+                        var sizeBytes = cur.SizeBytes;
+                        var hasExactLocal = manifestId > 0 && FindValidManifestFile(workingDir, instanceManifestDir, cur.DepotId, manifestId, _manifestCache) != null;
+                        if (!hasExactLocal && manifestsByDepot.TryGetValue(cur.DepotId, out var archiveManifest))
+                        {
+                            if (FindValidManifestFile(workingDir, instanceManifestDir, cur.DepotId, archiveManifest.ManifestId, _manifestCache) != null)
+                            {
+                                manifestId = archiveManifest.ManifestId;
+                                if (sizeBytes <= 0 && archiveManifest.SizeBytes > 0)
+                                    sizeBytes = archiveManifest.SizeBytes;
+                            }
+                        }
+
+                        updated[i] = cur with
+                        {
+                            DepotKey = key,
+                            ManifestId = manifestId,
+                            SizeBytes = sizeBytes,
+                        };
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogDebug(ex, "Automatic DepotBox archive recovery did not succeed for AppId {AppId}", instance.AppId);
+            }
+        }
+
+        // Persist recovered keys/manifestIds onto stored GameInstance so future launches/updates already have them
+        if (_instanceManager != null)
+        {
+            try
+            {
+                var stored = await _instanceManager.GetByIdAsync(instance.Id, ct).ConfigureAwait(false);
+                if (stored != null)
+                {
+                    var byId = updated.ToDictionary(x => x.DepotId);
+                    var mergedDepots = stored.Depots
+                        .Select(sd => byId.TryGetValue(sd.DepotId, out var upd)
+                            ? sd with
+                            {
+                                DepotKey = !string.IsNullOrWhiteSpace(upd.DepotKey) ? upd.DepotKey : sd.DepotKey,
+                                ManifestId = upd.ManifestId > 0 ? upd.ManifestId : sd.ManifestId,
+                                SizeBytes = upd.SizeBytes > 0 ? upd.SizeBytes : sd.SizeBytes,
+                            }
+                            : sd)
+                        .ToList()
+                        .AsReadOnly();
+                    await _instanceManager.UpdateAsync(stored with { Depots = mergedDepots }, ct).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger.LogDebug(ex, "Could not persist recovered depot metadata on instance {InstanceId}", instance.Id);
+            }
+        }
+
+        return updated;
     }
 
     /// <summary>
@@ -416,32 +711,8 @@ public partial class DepotDownloaderProvider : IDownloadProvider
         }
     }
 
-    /// <summary>
-    /// Deletes temporary depot working directory, .DepotDownloader staging folder, and source ZIP archive after installation completes.
-    /// </summary>
-    private void CleanUpDownloadedDepots(GameInstance instance, string workingDir)
+    private void PruneDepotStagingDirectory(GameInstance instance)
     {
-        _logger.LogInformation("Cleaning up downloaded depots and temporary working files for {GameName}", instance.Name);
-
-        try
-        {
-            if (Directory.Exists(workingDir))
-            {
-                Directory.Delete(workingDir, recursive: true);
-                _logger.LogInformation("Deleted depot working directory: {Dir}", workingDir);
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to delete depot working directory {Dir}", workingDir);
-        }
-
-        // The .DepotDownloader folder is NOT disposable: it holds the installed .manifest files,
-        // their .sha checksums and depot.config, which is exactly what DepotDownloader diffs
-        // against to download only the changed chunks on the next update. Deleting it turned every
-        // subsequent update into a full re-download, and also removed one of the sources
-        // GameUpdateDetectionHelper.GetInstalledManifestDate() scans to date the installed build.
-        // So prune it instead of deleting it: keep the small state files, drop everything else.
         try
         {
             var stagingDir = Path.Combine(instance.InstallPath, ".DepotDownloader");
@@ -514,6 +785,46 @@ public partial class DepotDownloaderProvider : IDownloadProvider
         catch (Exception ex)
         {
             _logger.LogWarning(ex, "Failed to delete source archive {Path}", instance.SourceArchivePath);
+        }
+    }
+
+    private void CleanUpDownloadedDepots(GameInstance instance, string workingDir)
+    {
+        try
+        {
+            if (Directory.Exists(workingDir))
+            {
+                Directory.Delete(workingDir, recursive: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to delete working directory {Dir}", workingDir);
+        }
+
+        try
+        {
+            var stagingDir = Path.Combine(instance.InstallPath, ".DepotDownloader");
+            if (Directory.Exists(stagingDir))
+            {
+                Directory.Delete(stagingDir, recursive: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to delete .DepotDownloader staging directory in {Path}", instance.InstallPath);
+        }
+
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(instance.SourceArchivePath) && File.Exists(instance.SourceArchivePath))
+            {
+                File.Delete(instance.SourceArchivePath);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Failed to delete source archive {Path}", instance.SourceArchivePath);
         }
     }
 
@@ -617,20 +928,14 @@ public partial class DepotDownloaderProvider : IDownloadProvider
     {
         var exactName = $"{depotId}_{manifestId}.manifest";
 
-        // 1. Check working directory
+        // 1. Check working directory (exact manifest ID only)
         if (Directory.Exists(workingDir))
         {
             var exactPath = Path.Combine(workingDir, exactName);
             if (File.Exists(exactPath) && new FileInfo(exactPath).Length > 32) return exactPath;
-
-            var candidates = Directory.GetFiles(workingDir, $"{depotId}_*.manifest");
-            foreach (var candidate in candidates)
-            {
-                if (new FileInfo(candidate).Length > 32) return candidate;
-            }
         }
 
-        // 2. Check persistent instance manifests directory
+        // 2. Check persistent instance manifests directory (exact manifest ID only)
         if (Directory.Exists(instanceManifestDir))
         {
             var persistentExact = Path.Combine(instanceManifestDir, exactName);
@@ -639,17 +944,6 @@ public partial class DepotDownloaderProvider : IDownloadProvider
                 var copyDest = Path.Combine(workingDir, exactName);
                 File.Copy(persistentExact, copyDest, overwrite: true);
                 return copyDest;
-            }
-
-            var candidates = Directory.GetFiles(instanceManifestDir, $"{depotId}_*.manifest");
-            foreach (var candidate in candidates)
-            {
-                if (new FileInfo(candidate).Length > 32)
-                {
-                    var copyDest = Path.Combine(workingDir, Path.GetFileName(candidate));
-                    File.Copy(candidate, copyDest, overwrite: true);
-                    return copyDest;
-                }
             }
         }
 

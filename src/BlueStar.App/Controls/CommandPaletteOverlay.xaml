@@ -1,0 +1,159 @@
+<UserControl x:Class="BlueStar.App.Controls.CommandPaletteOverlay"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="clr-namespace:BlueStar.App.ViewModels"
+             xmlns:ctrl="clr-namespace:BlueStar.App.Controls"
+             d:DataContext="{d:DesignInstance vm:CommandPaletteViewModel}"
+             xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+             xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+             mc:Ignorable="d"
+             Visibility="{Binding IsOpen, Converter={StaticResource BoolToVisibilityConverter}}"
+             IsVisibleChanged="OnOverlayIsVisibleChanged"
+             Panel.ZIndex="2500">
+    <Grid x:Name="BackdropGrid" Background="{StaticResource ModalOverlayBrush}" MouseLeftButtonDown="OnBackdropMouseDown">
+        <!-- Subtle outer LED halo so the modal detaches crisply from the backdrop -->
+        <Grid x:Name="PaletteCard" Width="622" MaxHeight="522" VerticalAlignment="Top" Margin="0,68,0,0" HorizontalAlignment="Center"
+              RenderTransformOrigin="0.5,0.2">
+            <Grid.RenderTransform>
+                <TransformGroup>
+                    <ScaleTransform x:Name="CardScale" ScaleX="1" ScaleY="1"/>
+                    <TranslateTransform x:Name="CardTranslate" Y="0"/>
+                </TransformGroup>
+            </Grid.RenderTransform>
+            <Border CornerRadius="13" BorderThickness="1.5" Background="{StaticResource BaseBackgroundBrush}" BorderBrush="{StaticResource StrongBorderBrush}" MouseLeftButtonDown="OnCardMouseDown">
+                <Border.Effect>
+                    <DropShadowEffect Color="#000000" BlurRadius="26" ShadowDepth="0" Opacity="0.45"/>
+                </Border.Effect>
+                <Border Background="{StaticResource BaseBackgroundBrush}" CornerRadius="11.5" ClipToBounds="True">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <!-- Search Box -->
+                <Border Grid.Row="0" Background="{StaticResource SidebarBackgroundBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="0,0,0,1" CornerRadius="11,11,0,0" Padding="16,13">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <Border Grid.Column="0" Width="28" Height="28" CornerRadius="7" Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1" Margin="0,0,12,0" VerticalAlignment="Center">
+                            <Path Data="{StaticResource IconSearch}" Fill="{StaticResource AccentBrush}"
+                                  Width="14" Height="14" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <Grid Grid.Column="1" VerticalAlignment="Center">
+                            <TextBlock Text="{DynamicResource String_CommandPalettePlaceholder}"
+                                       Foreground="{StaticResource MutedTextBrush}" FontSize="14.5"
+                                       VerticalAlignment="Center" IsHitTestVisible="False"
+                                       Visibility="{Binding Query, Converter={StaticResource InverseNullToVisibilityConverter}}"/>
+                            <TextBox x:Name="SearchInput"
+                                     Text="{Binding Query, UpdateSourceTrigger=PropertyChanged}"
+                                     PreviewKeyDown="OnSearchPreviewKeyDown"
+                                     Background="Transparent" BorderThickness="0"
+                                     Foreground="{StaticResource PrimaryTextBrush}"
+                                     CaretBrush="{StaticResource AccentBrush}"
+                                     FontSize="14.5" Padding="0,2"/>
+                        </Grid>
+                        <Border Grid.Column="2" Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1" CornerRadius="{StaticResource RadiusXs}" Padding="8,3" VerticalAlignment="Center">
+                            <TextBlock Text="Esc" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource SecondaryTextBrush}"/>
+                        </Border>
+                    </Grid>
+                </Border>
+
+                <!-- Results List -->
+                <ListBox x:Name="ResultsList" Grid.Row="1"
+                         ItemsSource="{Binding Results}"
+                         SelectedIndex="{Binding SelectedIndex, Mode=TwoWay}"
+                         VirtualizingStackPanel.IsVirtualizing="True"
+                         VirtualizingStackPanel.VirtualizationMode="Recycling"
+                         Background="Transparent" BorderThickness="0"
+                         ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                         MaxHeight="380" Padding="8,8">
+                    <ListBox.ItemContainerStyle>
+                        <Style TargetType="ListBoxItem">
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+                            <Setter Property="Padding" Value="0"/>
+                            <Setter Property="Margin" Value="0,2"/>
+                            <Setter Property="Cursor" Value="Hand"/>
+                            <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+                            <Setter Property="Template">
+                                <Setter.Value>
+                                    <ControlTemplate TargetType="ListBoxItem">
+                                        <Border x:Name="bg" CornerRadius="8" Padding="10,8" Background="Transparent" BorderBrush="Transparent" BorderThickness="1">
+                                            <Grid>
+                                                <Border x:Name="stripe" Width="3" CornerRadius="2" HorizontalAlignment="Left" Margin="-4,2,0,2"
+                                                        Background="{StaticResource AccentBrush}" Visibility="Collapsed"/>
+                                                <ContentPresenter Margin="4,0,0,0"/>
+                                            </Grid>
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsSelected" Value="True">
+                                                <Setter TargetName="bg" Property="Background" Value="{StaticResource AccentTranslucentBrush}"/>
+                                                <Setter TargetName="bg" Property="BorderBrush" Value="{StaticResource AccentHoverTint40Brush}"/>
+                                                <Setter TargetName="stripe" Property="Visibility" Value="Visible"/>
+                                            </Trigger>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="bg" Property="Background" Value="{StaticResource SurfaceCardHoverBrush}"/>
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </Setter.Value>
+                            </Setter>
+                        </Style>
+                    </ListBox.ItemContainerStyle>
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <Grid MouseLeftButtonUp="OnItemClick">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto"/>
+                                    <ColumnDefinition Width="12"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+
+                                <!-- Adaptive visual: real instance artwork when HasImage=True, matching vector icon with distinctive command tint otherwise -->
+                                <Border Grid.Column="0" Width="34" Height="34" CornerRadius="7"
+                                        Background="{Binding IconBgHex}" BorderBrush="{Binding IconColorHex}" BorderThickness="1"
+                                        ClipToBounds="True" VerticalAlignment="Center">
+                                    <Grid>
+                                        <Path Data="{Binding IconKey, Converter={StaticResource ResourceKeyConverter}}"
+                                              Fill="{Binding IconColorHex}"
+                                              Width="15" Height="15" Stretch="Uniform"
+                                              HorizontalAlignment="Center" VerticalAlignment="Center"
+                                              Visibility="{Binding HasImage, Converter={StaticResource InverseBoolToVisibilityConverter}}"/>
+                                        <Border CornerRadius="6" ClipToBounds="True" Background="{StaticResource SurfaceCardBrush}"
+                                                Visibility="{Binding HasImage, Converter={StaticResource BoolToVisibilityConverter}}">
+                                            <Image ctrl:AsyncImage.Url="{Binding ImageUrl}" Stretch="UniformToFill"
+                                                   RenderOptions.BitmapScalingMode="HighQuality"/>
+                                        </Border>
+                                    </Grid>
+                                </Border>
+
+                                <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                                    <TextBlock Text="{Binding Title}" Style="{StaticResource BodyMedium}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
+                                    <TextBlock Text="{Binding Subtitle}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
+                                </StackPanel>
+
+                                <Border Grid.Column="4" Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
+                                        CornerRadius="{StaticResource RadiusXs}" Padding="8,3" VerticalAlignment="Center">
+                                    <TextBlock Text="{Binding Category}" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource SecondaryTextBrush}"/>
+                                </Border>
+                            </Grid>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+
+                <!-- Hints Footer -->
+                <Border Grid.Row="2" Background="{StaticResource SidebarBackgroundBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="0,1,0,0" CornerRadius="0,0,11,11" Padding="16,9">
+                    <TextBlock Text="{DynamicResource String_CommandPaletteHints}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}"/>
+                </Border>
+            </Grid>
+                </Border>
+            </Border>
+        </Grid>
+    </Grid>
+</UserControl>

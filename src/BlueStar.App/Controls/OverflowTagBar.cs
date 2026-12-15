@@ -371,8 +371,13 @@ public class OverflowTagBar : Panel
 
         _lastFittedWidth = limitWidth;
 
+        // Reserve tiny horizontal safety slack so rightmost bubble borders never clip on sub-pixel layout.
+        double effectiveLimit = (!double.IsInfinity(limitWidth) && !double.IsNaN(limitWidth) && limitWidth > 12.0)
+            ? limitWidth - 2.0
+            : limitWidth;
+
         // If available width is unbounded, show all tags without badge
-        if (double.IsInfinity(limitWidth) || double.IsNaN(limitWidth) || limitWidth <= 0)
+        if (double.IsInfinity(effectiveLimit) || double.IsNaN(effectiveLimit) || effectiveLimit <= 0)
         {
             double sum = 0;
             for (int i = 0; i < tagCount; i++)
@@ -392,7 +397,7 @@ public class OverflowTagBar : Panel
             totalTagsWidth += _cachedTagWidths[i];
         }
 
-        if (totalTagsWidth <= limitWidth)
+        if (totalTagsWidth <= effectiveLimit)
         {
             for (int i = 0; i < tagCount; i++)
                 Children[i].Visibility = Visibility.Visible;
@@ -414,7 +419,7 @@ public class OverflowTagBar : Panel
         }
 
         // Find the maximum visible count k (from tagCount - 1 down to 0) such that
-        // prefixSums[k] + badgeWidth <= limitWidth
+        // prefixSums[k] + badgeWidth <= effectiveLimit
         int bestVisibleCount = 0;
         double bestBadgeWidth = 0;
 
@@ -425,7 +430,7 @@ public class OverflowTagBar : Panel
             _overflowBadge.Measure(new Size(double.PositiveInfinity, measureHeight));
             double badgeW = _overflowBadge.DesiredSize.Width;
 
-            if (prefixSums[k] + badgeW <= limitWidth)
+            if (prefixSums[k] + badgeW <= effectiveLimit)
             {
                 bestVisibleCount = k;
                 bestBadgeWidth = badgeW;
@@ -474,10 +479,8 @@ public class OverflowTagBar : Panel
         {
             if (ActualWidth > 0)
                 limitWidth = ActualWidth;
-        }
-        else if (ActualWidth > 0 && ActualWidth < limitWidth - 1.0)
-        {
-            limitWidth = ActualWidth;
+            else if (Parent is FrameworkElement fe && fe.ActualWidth > 0)
+                limitWidth = fe.ActualWidth;
         }
 
         return ApplyTagFit(limitWidth, availableSize.Height);
@@ -503,6 +506,10 @@ public class OverflowTagBar : Panel
             }
 
             double w = child.DesiredSize.Width;
+            if (finalSize.Width > 0 && !double.IsInfinity(finalSize.Width) && x + w > finalSize.Width)
+            {
+                w = Math.Max(0, finalSize.Width - x);
+            }
             double h = child.DesiredSize.Height;
             if (h > finalSize.Height) h = finalSize.Height;
             double y = (finalSize.Height - h) / 2.0;

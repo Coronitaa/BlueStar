@@ -172,6 +172,16 @@ public sealed class SteamStoreApiClient : IMetadataProvider
             if (!appElement.TryGetProperty("data", out var data))
                 return null;
 
+            string? minReqHtml = null;
+            string? recReqHtml = null;
+            if (data.TryGetProperty("pc_requirements", out var pcReqs) && pcReqs.ValueKind == JsonValueKind.Object)
+            {
+                if (pcReqs.TryGetProperty("minimum", out var minEl) && minEl.ValueKind == JsonValueKind.String)
+                    minReqHtml = minEl.GetString();
+                if (pcReqs.TryGetProperty("recommended", out var recEl) && recEl.ValueKind == JsonValueKind.String)
+                    recReqHtml = recEl.GetString();
+            }
+
             var meta = new GameMetadata
             {
                 AppId = appId,
@@ -189,6 +199,8 @@ public sealed class SteamStoreApiClient : IMetadataProvider
                 Website = data.TryGetProperty("website", out var site) ? site.GetString() : null,
                 MetacriticScore = GetMetacriticScore(data),
                 Platforms = GetPlatforms(data),
+                MinimumRequirementsHtml = minReqHtml,
+                RecommendedRequirementsHtml = recReqHtml,
                 LastUpdated = DateTimeOffset.UtcNow
             };
 
@@ -305,7 +317,9 @@ public sealed class SteamStoreApiClient : IMetadataProvider
         string? EulaNotice = null,
         string? PriceText = null,
         int? PriceCents = null,
-        int DiscountPercent = 0
+        int DiscountPercent = 0,
+        string? MinimumRequirementsHtml = null,
+        string? RecommendedRequirementsHtml = null
     );
 
     /// <inheritdoc />
@@ -347,6 +361,8 @@ public sealed class SteamStoreApiClient : IMetadataProvider
                     if (cached.PriceCents.HasValue) result.PriceCents = cached.PriceCents;
                     result.DiscountPercent = cached.DiscountPercent;
                     if (!string.IsNullOrWhiteSpace(cached.Version)) result.Version = cached.Version;
+                    result.MinimumRequirementsHtml = cached.MinimumRequirementsHtml;
+                    result.RecommendedRequirementsHtml = cached.RecommendedRequirementsHtml;
                     result.IsEnriched = true;
                     return;
                 }
@@ -778,6 +794,15 @@ public sealed class SteamStoreApiClient : IMetadataProvider
                     result.HasEula = !string.IsNullOrWhiteSpace(eulaName);
                     result.EulaName = eulaName;
                     result.EulaNotice = eulaNotice;
+
+                    if (data.TryGetProperty("pc_requirements", out var pcReqsEl) && pcReqsEl.ValueKind == JsonValueKind.Object)
+                    {
+                        if (pcReqsEl.TryGetProperty("minimum", out var minEl) && minEl.ValueKind == JsonValueKind.String)
+                            result.MinimumRequirementsHtml = minEl.GetString();
+                        if (pcReqsEl.TryGetProperty("recommended", out var recEl) && recEl.ValueKind == JsonValueKind.String)
+                            result.RecommendedRequirementsHtml = recEl.GetString();
+                    }
+
                     result.IsEnriched = true;
 
                     // Also persist into local repo if available
@@ -824,7 +849,9 @@ public sealed class SteamStoreApiClient : IMetadataProvider
                             result.EulaNotice,
                             result.PriceText,
                             result.PriceCents,
-                            result.DiscountPercent
+                            result.DiscountPercent,
+                            result.MinimumRequirementsHtml,
+                            result.RecommendedRequirementsHtml
                         );
                         try { await _cache.SetAsync(cacheKey, item, TimeSpan.FromDays(7), ct).ConfigureAwait(false); } catch { }
                     }
@@ -853,6 +880,78 @@ public sealed class SteamStoreApiClient : IMetadataProvider
     /// <summary>
     /// Consolidated model holding SteamCMD depots, builds, and per-depot enrichment metadata.
     /// </summary>
+    private static DateTimeOffset _recentReviewRateLimitUntilUtc = DateTimeOffset.MinValue;
+
+    /// <inheritdoc />
+    public async Task<int?> GetRecentReviewPercentAsync(uint appId, CancellationToken ct = default)
+    {
+        if (appId == 0) return null;
+
+        var cacheKey = $"steam_recent_rev_{appId}_v2";
+        if (_cache != null)
+        {
+            try
+            {
+                var cached = await _cache.GetAsync<int?>(cacheKey, ct).ConfigureAwait(false);
+                if (cached.HasValue && cached.Value >= -1)
+                {
+                    return cached.Value < 0 ? null : cached.Value;
+                }
+            }
+            catch { }
+        }
+
+        if (DateTimeOffset.UtcNow < _recentReviewRateLimitUntilUtc)
+        {
+            return null;
+        }
+
+        try
+        {
+            var url = $"https://store.steampowered.com/appreviews/{appId}?json=1&language=all&purchase_type=all&day_range=30&num_per_page=0";
+            using var response = await _http.GetAsync(url, ct).ConfigureAwait(false);
+            if (response.StatusCode is System.Net.HttpStatusCode.TooManyRequests or System.Net.HttpStatusCode.Forbidden)
+            {
+                _recentReviewRateLimitUntilUtc = DateTimeOffset.UtcNow.AddMinutes(5);
+                return null;
+            }
+            if (!response.IsSuccessStatusCode) return null;
+
+            var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(json) || !json.TrimStart().StartsWith('{'))
+            {
+                _recentReviewRateLimitUntilUtc = DateTimeOffset.UtcNow.AddMinutes(5);
+                return null;
+            }
+
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("query_summary", out var summary) &&
+                summary.TryGetProperty("total_reviews", out var totalProp) &&
+                summary.TryGetProperty("total_positive", out var posProp) &&
+                totalProp.TryGetInt32(out var total) && total > 0 &&
+                posProp.TryGetInt32(out var pos))
+            {
+                var pct = Math.Clamp((int)Math.Round(pos * 100.0 / total), 0, 100);
+                if (_cache != null)
+                {
+                    try { await _cache.SetAsync<int?>(cacheKey, pct, TimeSpan.FromHours(24), ct).ConfigureAwait(false); } catch { }
+                }
+                return pct;
+            }
+
+            if (_cache != null)
+            {
+                try { await _cache.SetAsync<int?>(cacheKey, -1, TimeSpan.FromHours(12), ct).ConfigureAwait(false); } catch { }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Recent review fetch failed for AppId={AppId}", appId);
+        }
+
+        return null;
+    }
+
     public sealed record SteamCmdUnifiedInfo(
         SteamAppDepotInfo? DepotInfo,
         IReadOnlyList<GameBuildInfo> Builds,
@@ -866,7 +965,7 @@ public sealed class SteamStoreApiClient : IMetadataProvider
     {
         if (appId == 0) return null;
 
-        var cacheKey = $"steamcmd_unified_{appId}_v3";
+        var cacheKey = $"steamcmd_unified_{appId}_v4";
         if (_cache != null)
         {
             try
@@ -1020,6 +1119,7 @@ public sealed class SteamStoreApiClient : IMetadataProvider
                             }
 
                             var depotManifests = new Dictionary<uint, ulong>();
+                            var depotSizes = new Dictionary<uint, long>();
                             foreach (var depotProp in depotsEl.EnumerateObject())
                             {
                                 if (uint.TryParse(depotProp.Name, out var dId) &&
@@ -1032,6 +1132,12 @@ public sealed class SteamStoreApiClient : IMetadataProvider
                                     {
                                         depotManifests[dId] = gid;
                                     }
+
+                                    long sz = TryParseSteamJsonLong(pManEl, "size", "download");
+                                    if (sz <= 0)
+                                        sz = TryParseSteamJsonLong(depotProp.Value, "maxsize");
+                                    if (sz > 0)
+                                        depotSizes[dId] = sz;
                                 }
                             }
 
@@ -1053,7 +1159,9 @@ public sealed class SteamStoreApiClient : IMetadataProvider
                                 Description = desc,
                                 IsCurrentBuild = false,
                                 Source = "Steam",
-                                DepotManifests = depotManifests
+                                DepotManifests = depotManifests,
+                                DepotSizes = depotSizes,
+                                TotalSizeBytes = depotSizes.Values.Sum()
                             });
                         }
                     }
@@ -1091,7 +1199,11 @@ public sealed class SteamStoreApiClient : IMetadataProvider
                         if (!isShared && depotEl.TryGetProperty("sharedinstall", out var si))
                             isShared = si.GetString() == "1" || (si.ValueKind == JsonValueKind.Number && si.GetInt32() == 1);
 
-                        depotEnrichment[depotId] = new SteamDepotMeta(depotId, name, osList, isOptional, isShared, osArch);
+                        long maxSize = TryParseSteamJsonLong(depotEl, "maxsize");
+                        if (maxSize <= 0 && depotEl.TryGetProperty("manifests", out var mObj) && mObj.TryGetProperty("public", out var pubObj))
+                            maxSize = TryParseSteamJsonLong(pubObj, "size", "download");
+
+                        depotEnrichment[depotId] = new SteamDepotMeta(depotId, name, osList, isOptional, isShared, osArch, maxSize);
                     }
                 }
                 else if (!string.IsNullOrWhiteSpace(appType))
@@ -1113,7 +1225,7 @@ public sealed class SteamStoreApiClient : IMetadataProvider
                         if (depotInfo != null)
                             await _cache.SetAsync($"steamcmd_depotinfo_{appId}_v3", depotInfo, TimeSpan.FromDays(7), innerCt).ConfigureAwait(false);
                         if (depotEnrichment.Count > 0)
-                            await _cache.SetAsync($"steamcmd_depot_enrich_{appId}_v3", depotEnrichment, TimeSpan.FromDays(7), innerCt).ConfigureAwait(false);
+                            await _cache.SetAsync($"steamcmd_depot_enrich_{appId}_v4", depotEnrichment, TimeSpan.FromDays(7), innerCt).ConfigureAwait(false);
                     }
                     catch { }
                 }
@@ -1353,8 +1465,20 @@ public sealed class SteamStoreApiClient : IMetadataProvider
         bool IsOptional,
         /// <summary>True when config.SharedInstall = "1" — shared depot, not game-specific content.</summary>
         bool IsShared,
-        string? OsArch = null
+        string? OsArch = null,
+        long MaxSizeBytes = 0
     );
+
+    private static long TryParseSteamJsonLong(JsonElement parent, params string[] keys)
+    {
+        foreach (var k in keys)
+        {
+            if (!parent.TryGetProperty(k, out var el)) continue;
+            if (el.ValueKind == JsonValueKind.Number && el.TryGetInt64(out var n) && n > 0) return n;
+            if (el.ValueKind == JsonValueKind.String && long.TryParse(el.GetString(), out var s) && s > 0) return s;
+        }
+        return 0;
+    }
 
     /// <summary>
     /// Fetches per-depot enrichment data (names, OS lists, optional flags) for <paramref name="appId"/>
@@ -1365,7 +1489,7 @@ public sealed class SteamStoreApiClient : IMetadataProvider
     {
         if (appId == 0) return new Dictionary<uint, SteamDepotMeta>();
 
-        var cacheKey = $"steamcmd_depot_enrich_{appId}_v3";
+        var cacheKey = $"steamcmd_depot_enrich_{appId}_v4";
         if (_cache != null)
         {
             try

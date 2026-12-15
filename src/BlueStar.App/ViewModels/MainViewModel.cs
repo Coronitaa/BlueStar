@@ -159,7 +159,30 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
     // ── App Update Available State ──
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsUpdateBannerVisible))]
     private bool _isAppUpdateAvailable;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsUpdateBannerVisible))]
+    private bool _isUpdateBannerDismissed;
+
+    [ObservableProperty]
+    private bool _installUpdateAfterDownloadsPending;
+
+    public bool IsUpdateBannerVisible => IsAppUpdateAvailable && !IsUpdateBannerDismissed;
+
+    [ObservableProperty]
+    private string _activeSpeedPillText = string.Empty;
+
+    [ObservableProperty]
+    private bool _isActiveSpeedPillVisible;
+
+    public System.Collections.ObjectModel.ObservableCollection<GameInstance> InstalledQuickList { get; } = [];
+
+    [ObservableProperty]
+    private string _installedCountBadgeText = "0";
+
+    public CommandPaletteViewModel CommandPalette { get; } = new();
 
     [ObservableProperty]
     private string _appUpdateVersion = string.Empty;
@@ -232,13 +255,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
     /// <summary>Where the navigation sits: "classic", "right", "wide" or "top". Changes live from the BLU card.</summary>
     public string ShellLayout => _appearance?.LayoutId ?? BlueStar.App.Services.AppearanceService.Free.Layout.Id;
 
-    /// <summary>Nav is a bar along the top or bottom (top, bottom, bigpicture): items flow horizontally.</summary>
-    public bool IsShellHorizontal => ShellLayout is "top" or "bottom" or "bigpicture";
+    /// <summary>Nav is a bar along the top or bottom (top, bottom, theater): items flow horizontally.</summary>
+    public bool IsShellHorizontal => ShellLayout is "top" or "bottom" or "theater";
 
     /// <summary>Nav is a column on the left (classic, wide, floating, compact); the title-bar brand sits above it.</summary>
     public bool HasLeftNav => !(IsShellHorizontal || ShellLayout == "right");
 
     [ObservableProperty] private bool _isBluMember;
+    [ObservableProperty] private bool _isBigPictureEnabled;
+    private IReadOnlyList<GameInstance> _cachedPaletteInstances = [];
 
     private void OnLayoutChanged(object? sender, EventArgs e)
     {
@@ -314,6 +339,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (_appSettings != null)
         {
             CheckRequirementsOnStartup = _appSettings.CheckSystemRequirementsOnStartup;
+            IsBigPictureEnabled = _appSettings.EnableBigPicture;
+            _appSettings.SettingsChanged += (_, _) => _uiContext.Post(_ =>
+            {
+                IsBigPictureEnabled = _appSettings.EnableBigPicture;
+            }, null);
         }
 
         if (_localizationService != null)
@@ -353,6 +383,16 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         // Default navigation landing page is Home Dashboard
         Navigate("Home");
+
+        CommandPalette.Configure(
+            BuildCommandPaletteItems,
+            q =>
+            {
+                Navigate("Explore");
+                var (_, bvm) = GetExploreView();
+                bvm.SearchQuery = q;
+            },
+            L);
 
         // Handle initial startup loading & update check
         _ = InitializeStartupAsync();
@@ -769,7 +809,14 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (totalPendingCount == 0)
         {
             DownloadsButtonText = "Downloads";
+            ActiveSpeedPillText = string.Empty;
+            IsActiveSpeedPillVisible = false;
             StatusText = totalJobs > 0 && completedJobs == totalJobs ? "All downloads completed" : "Ready";
+            if (InstallUpdateAfterDownloadsPending && AvailableAppUpdate != null)
+            {
+                InstallUpdateAfterDownloadsPending = false;
+                _ = DownloadAndPromptUpdateAsync(AvailableAppUpdate);
+            }
         }
         else if (activeCount == 1)
         {
@@ -779,23 +826,31 @@ public partial class MainViewModel : ObservableObject, IDisposable
             // Outside the download phase the speed slot shows the operation instead
             // (Validando / Instalando), and the % tracks that operation.
             var detail = singleJob.OperationLabel;
-            DownloadsButtonText = $"Downloads: {gameName} ({pct:F0}%) • {detail}";
+            ActiveSpeedPillText = detail;
+            IsActiveSpeedPillVisible = true;
+            DownloadsButtonText = $"{gameName} ({pct:F0}%) • {detail}";
             StatusText = $"{singleJob.FriendlyPhase} {gameName} ({pct:F0}%) • {detail}";
         }
         else if (activeCount > 1)
         {
             var totalSpeed = activeDownloadingJobs.Sum(j => j.SpeedBytesPerSec);
             var formattedSpeed = FormatSpeed(totalSpeed);
+            ActiveSpeedPillText = formattedSpeed;
+            IsActiveSpeedPillVisible = true;
             DownloadsButtonText = $"Downloads ({completedJobs}/{totalJobs}) • {formattedSpeed}";
             StatusText = $"{activeCount} downloads active ({completedJobs}/{totalJobs} completed) • {formattedSpeed}";
         }
         else if (pausedCount > 0)
         {
+            ActiveSpeedPillText = string.Empty;
+            IsActiveSpeedPillVisible = false;
             DownloadsButtonText = "Downloads: Paused";
             StatusText = pausedCount == 1 ? "1 download paused in queue" : $"{pausedCount} downloads paused in queue";
         }
         else
         {
+            ActiveSpeedPillText = string.Empty;
+            IsActiveSpeedPillVisible = false;
             DownloadsButtonText = "Downloads: Queued";
             StatusText = queuedJobs.Count == 1 ? "1 download queued" : $"{queuedJobs.Count} downloads queued";
         }
@@ -1047,7 +1102,6 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 "Browse" or "Explore" => GetExploreView().View,
                 "Downloads" => GetDownloadsView().View,
                 "Settings" => GetSettingsView(),
-                "About" => GetAboutView(),
                 _ => null
             };
 
@@ -1109,6 +1163,17 @@ public partial class MainViewModel : ObservableObject, IDisposable
             _libraryViewModel.OnManageInstanceRequested = OpenInstanceDetail;
             _libraryViewModel.OnManageInstanceRequestedWithUpdate = (inst, autoCheck) => OpenInstanceDetail(inst, autoCheckUpdates: autoCheck);
             _libraryViewModel.OnNavigateRequested = Navigate;
+            _libraryViewModel.OnDelegateImportStep = step =>
+            {
+                switch (step)
+                {
+                    case "Steam": _ = HomeViewModel.OpenSteamImportModalAsync(); break;
+                    case "Epic": _ = HomeViewModel.OpenEpicImportModalAsync(); break;
+                    case "Microsoft": _ = HomeViewModel.OpenMicrosoftImportModalAsync(); break;
+                    case "Zip": HomeViewModel.OpenZipImportModal(); break;
+                    case "Folder": HomeViewModel.OpenFolderImportModal(); break;
+                }
+            };
             _libraryView = new LibraryView { DataContext = _libraryViewModel };
         }
         return (_libraryView, _libraryViewModel!);
@@ -1122,6 +1187,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             _downloadsViewModel = App.Services.GetRequiredService<DownloadsViewModel>();
             _downloadsViewModel.OnOpenInstanceRequested = OpenInstanceDetail;
+            _downloadsViewModel.OnOpenSettingsRequested = () => Navigate("Settings");
             _downloadsView = new DownloadsView { DataContext = _downloadsViewModel };
         }
         return (_downloadsView, _downloadsViewModel!);
@@ -1137,18 +1203,6 @@ public partial class MainViewModel : ObservableObject, IDisposable
             _settingsView = new SettingsView { DataContext = _settingsViewModel };
         }
         return _settingsView;
-    }
-
-    private AboutView? _aboutView;
-    private AboutViewModel? _aboutViewModel;
-    private AboutView GetAboutView()
-    {
-        if (_aboutView == null)
-        {
-            _aboutViewModel = App.Services.GetRequiredService<AboutViewModel>();
-            _aboutView = new AboutView { DataContext = _aboutViewModel };
-        }
-        return _aboutView;
     }
 
     private InstanceDetailView? _instanceDetailView;
@@ -1216,12 +1270,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (page == "Settings")
         {
             CurrentView = GetSettingsView();
-            return;
-        }
-
-        if (page == "About")
-        {
-            CurrentView = GetAboutView();
+            if (CurrentView?.DataContext is SettingsViewModel { Blu: { } blu })
+                blu.IsExpanded = false;
             return;
         }
 
@@ -1558,9 +1608,140 @@ public partial class MainViewModel : ObservableObject, IDisposable
                 {
                     RecentShortcuts.Add(inst);
                 }
+
+                InstalledQuickList.Clear();
+                var ready = instances.Where(i => i.Status == InstanceStatus.Ready || i.Status == InstanceStatus.Running)
+                    .OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                foreach (var inst in ready.Take(12))
+                {
+                    InstalledQuickList.Add(inst);
+                }
+                InstalledCountBadgeText = ready.Count.ToString(CultureInfo.InvariantCulture);
             }, null);
         }
         catch { }
+    }
+
+    [RelayCommand]
+    public void OpenCommandPalette()
+    {
+        CommandPalette.Open();
+        _ = RefreshCommandPaletteInstancesAsync();
+    }
+
+    private async Task RefreshCommandPaletteInstancesAsync()
+    {
+        try
+        {
+            var instances = await _instanceManager.GetAllAsync(CancellationToken.None).ConfigureAwait(false);
+            _cachedPaletteInstances = instances;
+            _uiContext.Post(_ =>
+            {
+                if (CommandPalette.IsOpen)
+                {
+                    CommandPalette.UpdateItems(BuildCommandPaletteItems());
+                }
+            }, null);
+        }
+        catch { }
+    }
+
+    [RelayCommand]
+    public void OpenBigPicture()
+    {
+        if (!IsBigPictureEnabled) return;
+        try
+        {
+            var vm = App.Services.GetRequiredService<BigPictureViewModel>();
+            var win = new BigPictureWindow(vm);
+            if (Application.Current?.MainWindow != null) win.Owner = Application.Current.MainWindow;
+            win.Show();
+        }
+        catch (Exception ex)
+        {
+            App.Services.GetService<ILogger<MainViewModel>>()?.LogError(ex, "Could not launch Big Picture window");
+        }
+    }
+
+    [RelayCommand]
+    public void InstallUpdateNow()
+    {
+        if (AvailableAppUpdate != null)
+        {
+            _ = DownloadAndPromptUpdateAsync(AvailableAppUpdate);
+        }
+    }
+
+    [RelayCommand]
+    public void InstallUpdateAfterDownloads()
+    {
+        if (!HasPendingOrActiveDownloads)
+        {
+            InstallUpdateNow();
+            return;
+        }
+        InstallUpdateAfterDownloadsPending = true;
+        IsUpdateBannerDismissed = true;
+    }
+
+    [RelayCommand]
+    public void DismissUpdateBanner() => IsUpdateBannerDismissed = true;
+
+    private System.Collections.Generic.IReadOnlyList<CommandPaletteItem> BuildCommandPaletteItems()
+    {
+        var catNav = L("String_PaletteCatNavigate", "Navigate");
+        var catAction = L("String_PaletteCatAction", "Action");
+        var catLibrary = L("String_TitleLibrary", "Library");
+        var list = new System.Collections.Generic.List<CommandPaletteItem>
+        {
+            new("nav_home", L("String_NavDashboard", "Home"), L("String_TitleDashboard", "Dashboard"), catNav, "IconHome", () => Navigate("Home"), IconColorHex: "#38BDF8"),
+            new("nav_explore", L("String_NavExplore", "Explore"), L("String_TitleExplore", "Catalog & Search"), catNav, "IconExplore", () => Navigate("Explore"), IconColorHex: "#A78BFA"),
+            new("nav_library", catLibrary, L("String_PaletteNavLibraryDesc", "Installed games & instances"), catNav, "IconGamepad", () => Navigate("Library"), IconColorHex: "#34D399"),
+            new("nav_downloads", L("String_TitleDownloads", "Downloads"), L("String_DownloadsSubtitle", "Queue & speed monitor"), catNav, "IconDownload", () => Navigate("Downloads"), IconColorHex: "#2DD4BF"),
+            new("nav_settings", L("String_NavSettings", "Settings"), L("String_TitleSettings", "Preferences & BLU"), catNav, "IconSettings", () => Navigate("Settings"), IconColorHex: "#F59E0B"),
+        };
+
+        if (IsBigPictureEnabled)
+        {
+            list.Add(new("act_bigpicture", L("String_PaletteBigPictureTitle", "Big Picture Mode"), L("String_PaletteFullscreenDesc", "Fullscreen controller mode"), catAction, "IconMonitor", OpenBigPicture, IconColorHex: "#F472B6"));
+        }
+
+        list.Add(new("act_pause", L("String_PauseAllDownloadsBtn", "Pause all downloads"), L("String_TitleDownloads", "Downloads"), catAction, "IconPause", () =>
+        {
+            foreach (var j in _downloadQueueManager.Queue.Where(q => q.CanPause).ToList())
+                _ = _downloadQueueManager.PauseAsync(j.Instance.Id);
+        }, IconColorHex: "#FB7185"));
+
+        try
+        {
+            var instances = _cachedPaletteInstances;
+            foreach (var inst in instances.OrderByDescending(i => i.LastPlayedAt ?? i.CreatedAt))
+            {
+                var captured = inst;
+                var statusLabel = captured.Status switch
+                {
+                    InstanceStatus.Ready => L("String_ReadyToPlay", "Installed"),
+                    InstanceStatus.Downloading => L("String_StatusDownloading", "Downloading"),
+                    InstanceStatus.Updating => L("String_StatusUpdating", "Updating"),
+                    InstanceStatus.Error => L("String_StatusError", "Error"),
+                    _ => L("String_StatusNotInstalled", "Not installed")
+                };
+                list.Add(new CommandPaletteItem(
+                    $"inst_{captured.Id}",
+                    captured.Name,
+                    statusLabel,
+                    catLibrary,
+                    "IconGamepad",
+                    () => OpenInstanceDetail(captured),
+                    ImageUrl: !string.IsNullOrWhiteSpace(captured.NavLogoUrl)
+                        ? captured.NavLogoUrl
+                        : captured.HeaderImageUrl));
+            }
+        }
+        catch { }
+
+        return list;
     }
 
     #region System Requirements Management

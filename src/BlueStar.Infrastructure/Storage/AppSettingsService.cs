@@ -92,6 +92,26 @@ public sealed class AppSettingsService
     /// <summary>Whether to delete downloaded depot files and archives after installation completes.</summary>
     public bool DeleteDepotsAfterInstall => _current.DeleteDepotsAfterInstall;
 
+    /// <summary>Global download bandwidth ceiling in KB/s (0 = unlimited).</summary>
+    public int MaxDownloadSpeedKbps => Math.Max(0, _current.MaxDownloadSpeedKbps);
+
+    /// <summary>Whether scheduled downloads window is enforced.</summary>
+    public bool DownloadScheduleEnabled => _current.DownloadScheduleEnabled;
+
+    /// <summary>Minutes from midnight [0..1439] when the allowed download window starts.</summary>
+    public int DownloadScheduleStartMinute => Math.Clamp(_current.DownloadScheduleStartMinute, 0, 1439);
+
+    /// <summary>Minutes from midnight [0..1439] when the allowed download window ends.</summary>
+    public int DownloadScheduleEndMinute => Math.Clamp(_current.DownloadScheduleEndMinute, 0, 1439);
+
+    /// <summary>Pause active downloads automatically while a game session is running.</summary>
+    public bool PauseDownloadsWhilePlaying => _current.PauseDownloadsWhilePlaying;
+
+    /// <summary>Power action after queue finishes cleanly: "none", "sleep", or "shutdown".</summary>
+    public string PostDownloadPowerAction => string.IsNullOrWhiteSpace(_current.PostDownloadPowerAction)
+        ? "none"
+        : _current.PostDownloadPowerAction;
+
     /// <summary>Default backend API base URL.</summary>
     public string DefaultApiUrl
     {
@@ -170,6 +190,44 @@ public sealed class AppSettingsService
     public async Task SetDeleteDepotsAfterInstallAsync(bool delete)
     {
         lock (_updateGate) _current = _current with { DeleteDepotsAfterInstall = delete };
+        await SaveAsync().ConfigureAwait(false);
+    }
+
+    public async Task SetMaxDownloadSpeedKbpsAsync(int kbps)
+    {
+        lock (_updateGate) _current = _current with { MaxDownloadSpeedKbps = Math.Max(0, kbps) };
+        await SaveAsync().ConfigureAwait(false);
+    }
+
+    public async Task SetDownloadScheduleAsync(bool enabled, int startMinute, int endMinute)
+    {
+        lock (_updateGate)
+        {
+            _current = _current with
+            {
+                DownloadScheduleEnabled = enabled,
+                DownloadScheduleStartMinute = Math.Clamp(startMinute, 0, 1439),
+                DownloadScheduleEndMinute = Math.Clamp(endMinute, 0, 1439)
+            };
+        }
+        await SaveAsync().ConfigureAwait(false);
+    }
+
+    public async Task SetPauseDownloadsWhilePlayingAsync(bool pause)
+    {
+        lock (_updateGate) _current = _current with { PauseDownloadsWhilePlaying = pause };
+        await SaveAsync().ConfigureAwait(false);
+    }
+
+    public async Task SetPostDownloadPowerActionAsync(string? action)
+    {
+        var normalized = action?.Trim().ToLowerInvariant() switch
+        {
+            "sleep" => "sleep",
+            "shutdown" => "shutdown",
+            _ => "none"
+        };
+        lock (_updateGate) _current = _current with { PostDownloadPowerAction = normalized };
         await SaveAsync().ConfigureAwait(false);
     }
 
@@ -346,6 +404,26 @@ public sealed class AppSettingsService
                 _logger.LogInformation("Removed the built-in DepotBox API key from the user's settings file");
             }
 
+            if (string.Equals(_current.LayoutId, "bigpicture", StringComparison.OrdinalIgnoreCase))
+            {
+                _current = _current with { LayoutId = "theater" };
+                dirty = true;
+            }
+
+            if (_current.PageLayouts is { Count: > 0 } pl && pl.Keys.Any(k => k.StartsWith("bigpicture/", StringComparison.OrdinalIgnoreCase)))
+            {
+                var migrated = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (k, v) in pl)
+                {
+                    var key = k.StartsWith("bigpicture/", StringComparison.OrdinalIgnoreCase)
+                        ? "theater/" + k["bigpicture/".Length..]
+                        : k;
+                    migrated[key] = v;
+                }
+                _current = _current with { PageLayouts = migrated };
+                dirty = true;
+            }
+
             if (dirty)
             {
                 File.WriteAllText(_settingsPath, JsonSerializer.Serialize(_current, JsonOptions));
@@ -418,6 +496,26 @@ public sealed class AppSettingsService
     public async Task SetEnableDebugSystemAsync(bool enabled)
     {
         lock (_updateGate) _current = _current with { EnableDebugSystem = enabled };
+        await SaveAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>Whether Big Picture controller mode is enabled (default false).</summary>
+    public bool EnableBigPicture => _current.EnableBigPicture;
+
+    /// <summary>Sets and persists whether Big Picture controller mode is enabled.</summary>
+    public async Task SetEnableBigPictureAsync(bool enabled)
+    {
+        lock (_updateGate) _current = _current with { EnableBigPicture = enabled };
+        await SaveAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>Whether hardware requirements comparison filters in Explore are enabled (default false).</summary>
+    public bool EnableRequirementsComparison => _current.EnableRequirementsComparison;
+
+    /// <summary>Sets and persists whether hardware requirements comparison filters in Explore are enabled.</summary>
+    public async Task SetEnableRequirementsComparisonAsync(bool enabled)
+    {
+        lock (_updateGate) _current = _current with { EnableRequirementsComparison = enabled };
         await SaveAsync().ConfigureAwait(false);
     }
 
@@ -594,6 +692,15 @@ public sealed class AppSettingsService
         await SaveAsync().ConfigureAwait(false);
     }
 
+    /// <summary>Whether anonymous community library/playtime statistics are shared with the community worker (opt-in, default false).</summary>
+    public bool EnableCommunityTelemetry => _current.EnableCommunityTelemetry;
+
+    public async Task SetEnableCommunityTelemetryAsync(bool enabled)
+    {
+        lock (_updateGate) _current = _current with { EnableCommunityTelemetry = enabled };
+        await SaveAsync().ConfigureAwait(false);
+    }
+
     public DateTimeOffset? LastCommunitySyncUtc => _current.LastCommunitySyncUtc;
 
     public async Task SetLastCommunitySyncUtcAsync(DateTimeOffset timestamp)
@@ -615,12 +722,21 @@ public sealed class AppSettingsService
         public string? LastInstallDirectory { get; init; }
         public string? DefaultDownloadDirectory { get; init; }
         public bool DeleteDepotsAfterInstall { get; init; } = true;
+        public int MaxDownloadSpeedKbps { get; init; } = 0;
+        public bool DownloadScheduleEnabled { get; init; } = false;
+        public int DownloadScheduleStartMinute { get; init; } = 0;
+        public int DownloadScheduleEndMinute { get; init; } = 360;
+        public bool PauseDownloadsWhilePlaying { get; init; } = true;
+        public string? PostDownloadPowerAction { get; init; } = "none";
         public bool ShowNsfwContent { get; init; } = false;
         public bool ShowDrmContent { get; init; } = true;
         public bool ExploreGridView { get; init; } = true;
         public bool CheckSystemRequirementsOnStartup { get; init; } = true;
         public bool EnableAdvancedBuildOptions { get; init; } = false;
         public bool EnableDebugSystem { get; init; } = false;
+        public bool EnableBigPicture { get; init; } = false;
+        public bool EnableRequirementsComparison { get; init; } = false;
+        public bool EnableCommunityTelemetry { get; init; } = false;
         public string? CatalogManifestUrl { get; init; }
         public DateTimeOffset? LastCommunitySyncUtc { get; init; }
         public BlueStar.Core.Models.CompatSettings? Compat { get; init; }

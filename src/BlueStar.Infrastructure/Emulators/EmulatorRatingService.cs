@@ -27,7 +27,7 @@ public sealed class EmulatorRatingService : IEmulatorRatingService
     private readonly ConcurrentDictionary<string, bool> _resetEmulators = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _fileLock = new(1, 1);
 
-    private class RatingData
+    private class VersionVoteData
     {
         [System.Text.Json.Serialization.JsonPropertyName("positive")]
         public int Positive { get; set; }
@@ -36,12 +36,32 @@ public sealed class EmulatorRatingService : IEmulatorRatingService
         public int Negative { get; set; }
     }
 
+    private class RatingData
+    {
+        [System.Text.Json.Serialization.JsonPropertyName("positive")]
+        public int Positive { get; set; }
+
+        [System.Text.Json.Serialization.JsonPropertyName("negative")]
+        public int Negative { get; set; }
+
+        [System.Text.Json.Serialization.JsonPropertyName("lastWeekPositive")]
+        public int LastWeekPositive { get; set; }
+
+        [System.Text.Json.Serialization.JsonPropertyName("lastWeekNegative")]
+        public int LastWeekNegative { get; set; }
+
+        [System.Text.Json.Serialization.JsonPropertyName("versions")]
+        public Dictionary<string, VersionVoteData>? Versions { get; set; }
+    }
+
     public EmulatorRatingService(ILogger<EmulatorRatingService> logger, HttpClient? http = null, string? dataDirectory = null)
     {
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _http = http ?? new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
 
-        _workerBaseUrl = Environment.GetEnvironmentVariable("BLUESTAR_RATINGS_URL") ?? "https://bluestar-emulator-ratings.blustar.workers.dev";
+        _workerBaseUrl = (Environment.GetEnvironmentVariable("BLUESTAR_RATINGS_URL")
+            ?? Storage.BundledSecrets.Load()?.EmulatorRatingsUrl
+            ?? string.Empty).Trim().TrimEnd('/');
 
         var appData = dataDirectory ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -157,6 +177,8 @@ public sealed class EmulatorRatingService : IEmulatorRatingService
             BadgeText = "Mixed",
             PositiveVotes = goldbergStats.Positive,
             NegativeVotes = goldbergStats.Negative,
+            LastWeekPositiveVotes = goldbergStats.LastWeekPositive,
+            LastWeekNegativeVotes = goldbergStats.LastWeekNegative,
             IsActive = isGoldbergActive
         });
 
@@ -174,17 +196,20 @@ public sealed class EmulatorRatingService : IEmulatorRatingService
             BadgeText = "LAN Offline",
             PositiveVotes = lanOfflineStats.Positive,
             NegativeVotes = lanOfflineStats.Negative,
+            LastWeekPositiveVotes = lanOfflineStats.LastWeekPositive,
+            LastWeekNegativeVotes = lanOfflineStats.LastWeekNegative,
             IsActive = ReFixEmulator.IsLanOfflineOption(instance.EmulatorId)
         });
 
-        // Rank by ScorePercentage (descending), then PositiveVotes (descending), then TotalVotes (descending)
+        // Rank by ScorePercentage (descending), then PositiveVotes, then TotalVotes, preferring ReFix Mixed on ties.
         var sorted = available
             .OrderByDescending(o => o.ScorePercentage)
             .ThenByDescending(o => o.PositiveVotes)
             .ThenByDescending(o => o.TotalVotes)
+            .ThenByDescending(o => string.Equals(o.Id, "refix_goldberg", StringComparison.OrdinalIgnoreCase))
             .ToList();
 
-        // Mark the top one as recommended ONLY if it reaches the minimum threshold of 10 total votes
+        // Mark the top one as recommended ONLY if it reaches the minimum threshold of 10 total votes.
         if (sorted.Count > 0 && sorted[0].TotalVotes >= 10)
         {
             sorted[0] = sorted[0] with { IsRecommended = true };
@@ -197,67 +222,106 @@ public sealed class EmulatorRatingService : IEmulatorRatingService
     {
         if (appId == 0) return;
 
+        // Read from the weekly GitHub community-stats snapshot instead of querying Cloudflare on every game open.
         try
         {
-            var url = $"{_workerBaseUrl.TrimEnd('/')}/ratings?appId={appId}";
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromSeconds(2.5));
+            var appData = Path.GetDirectoryName(_ratingsFilePath)!;
+            var snapshotPath = Path.Combine(appData, "community_stats.json");
+            if (!File.Exists(snapshotPath)) return;
 
-            using var resp = await _http.GetAsync(url, cts.Token).ConfigureAwait(false);
-            if (resp.IsSuccessStatusCode)
+            var json = await File.ReadAllTextAsync(snapshotPath, ct).ConfigureAwait(false);
+            var snapshot = JsonSerializer.Deserialize<CommunityStatsSnapshot>(json);
+            if (snapshot?.EmulatorRatings == null || snapshot.EmulatorRatings.Count == 0) return;
+
+            var prefix = $"{appId}_";
+            foreach (var kvp in snapshot.EmulatorRatings)
             {
-                var json = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
-                var dict = JsonSerializer.Deserialize<Dictionary<string, RatingData>>(json);
-                if (dict != null)
-                {
-                    foreach (var kvp in dict)
-                    {
-                        var key = $"{appId}_{kvp.Key}";
-                        // If this emulator option was reset, don't re-apply old remote votes
-                        var isReset = _resetEmulators.Keys.Any(emu => key.Contains(emu, StringComparison.OrdinalIgnoreCase));
-                        if (isReset) continue;
+                if (!kvp.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
 
-                        _ratings.AddOrUpdate(key, kvp.Value, (_, existing) => new RatingData
-                        {
-                            Positive = Math.Max(existing.Positive, kvp.Value.Positive),
-                            Negative = Math.Max(existing.Negative, kvp.Value.Negative)
-                        });
-                    }
-                }
+                _ratings.AddOrUpdate(kvp.Key, new RatingData
+                {
+                    Positive = kvp.Value.Positive,
+                    Negative = kvp.Value.Negative,
+                    LastWeekPositive = kvp.Value.LastWeekPositive,
+                    LastWeekNegative = kvp.Value.LastWeekNegative
+                }, (_, existing) => new RatingData
+                {
+                    Positive = Math.Max(existing.Positive, kvp.Value.Positive),
+                    Negative = Math.Max(existing.Negative, kvp.Value.Negative),
+                    LastWeekPositive = kvp.Value.LastWeekPositive,
+                    LastWeekNegative = kvp.Value.LastWeekNegative
+                });
             }
         }
         catch (Exception ex)
         {
-            _logger.LogDebug("Cloudflare ratings sync skipped or timed out: {Message}", ex.Message);
+            _logger.LogDebug("Weekly community ratings snapshot read skipped: {Message}", ex.Message);
         }
     }
 
     /// <inheritdoc />
-    public async Task<bool> SubmitVoteAsync(uint appId, string optionId, bool isPositive, CancellationToken ct = default)
+    public Task<bool> SubmitVoteAsync(uint appId, string optionId, bool isPositive, CancellationToken ct = default)
+        => SubmitVoteAsync(appId, optionId, isPositive, emulatorVersion: null, ct);
+
+    /// <inheritdoc />
+    public async Task<bool> SubmitVoteAsync(uint appId, string optionId, bool isPositive, string? emulatorVersion, CancellationToken ct = default)
     {
         var key = $"{appId}_{optionId}";
+        var normVer = string.IsNullOrWhiteSpace(emulatorVersion) ? null : emulatorVersion.Trim().TrimStart('v', 'V');
+
         var stats = _ratings.AddOrUpdate(
             key,
-            _ => new RatingData { Positive = isPositive ? 1 : 0, Negative = isPositive ? 0 : 1 },
-            (_, existing) => new RatingData
+            _ =>
             {
-                Positive = isPositive ? existing.Positive + 1 : existing.Positive,
-                Negative = isPositive ? existing.Negative : existing.Negative + 1
+                var created = new RatingData { Positive = isPositive ? 1 : 0, Negative = isPositive ? 0 : 1 };
+                if (normVer != null)
+                {
+                    created.Versions = new Dictionary<string, VersionVoteData>(StringComparer.OrdinalIgnoreCase)
+                    {
+                        [normVer] = new VersionVoteData { Positive = isPositive ? 1 : 0, Negative = isPositive ? 0 : 1 }
+                    };
+                }
+                return created;
+            },
+            (_, existing) =>
+            {
+                var updatedVersions = existing.Versions != null
+                    ? new Dictionary<string, VersionVoteData>(existing.Versions, StringComparer.OrdinalIgnoreCase)
+                    : new Dictionary<string, VersionVoteData>(StringComparer.OrdinalIgnoreCase);
+
+                if (normVer != null)
+                {
+                    var cur = updatedVersions.TryGetValue(normVer, out var ev) ? ev : new VersionVoteData();
+                    updatedVersions[normVer] = new VersionVoteData
+                    {
+                        Positive = isPositive ? cur.Positive + 1 : cur.Positive,
+                        Negative = isPositive ? cur.Negative : cur.Negative + 1
+                    };
+                }
+
+                return new RatingData
+                {
+                    Positive = isPositive ? existing.Positive + 1 : existing.Positive,
+                    Negative = isPositive ? existing.Negative : existing.Negative + 1,
+                    Versions = updatedVersions.Count > 0 ? updatedVersions : null
+                };
             });
 
         await SaveDataAsync(ct).ConfigureAwait(false);
-        _logger.LogInformation("Voted locally for {Key}: Positive={Pos}, Negative={Neg}", key, stats.Positive, stats.Negative);
+        _logger.LogInformation("Voted locally for {Key}: Positive={Pos}, Negative={Neg} (Ver={Ver})", key, stats.Positive, stats.Negative, normVer ?? "n/a");
 
         // Asynchronously post to Cloudflare Worker
         _ = Task.Run(async () =>
         {
+            if (string.IsNullOrWhiteSpace(_workerBaseUrl)) return;
             try
             {
                 var payload = new
                 {
                     appId = appId,
                     optionId = optionId,
-                    isPositive = isPositive
+                    isPositive = isPositive,
+                    emulatorVersion = normVer
                 };
                 var json = JsonSerializer.Serialize(payload);
                 using var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
@@ -275,6 +339,80 @@ public sealed class EmulatorRatingService : IEmulatorRatingService
         });
 
         return true;
+    }
+
+    /// <inheritdoc />
+    public bool IsCommunityTested(uint appId, IReadOnlyCollection<string> recentVersions)
+        => GetCommunityVerdict(appId, recentVersions) == CommunityEmulatorVerdict.Works;
+
+    /// <inheritdoc />
+    public CommunityEmulatorVerdict GetCommunityVerdict(uint appId, IReadOnlyCollection<string> recentVersions)
+    {
+        if (appId == 0) return CommunityEmulatorVerdict.Unknown;
+
+        var recentSet = recentVersions
+            .Where(v => !string.IsNullOrWhiteSpace(v))
+            .Select(v => v.Trim().TrimStart('v', 'V'))
+            .Take(5)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        string prefix = $"{appId}_";
+        bool anyVersionedData = false;
+        int versionedPos = 0, versionedNeg = 0;
+        int aggPos = 0, aggNeg = 0;
+
+        foreach (var (key, data) in _ratings)
+        {
+            if (!key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
+            aggPos += data.Positive;
+            aggNeg += data.Negative;
+
+            if (data.Versions != null && data.Versions.Count > 0)
+            {
+                anyVersionedData = true;
+                foreach (var (ver, counts) in data.Versions)
+                {
+                    var norm = ver.Trim().TrimStart('v', 'V');
+                    if (recentSet.Count == 0 || recentSet.Contains(norm))
+                    {
+                        versionedPos += counts.Positive;
+                        versionedNeg += counts.Negative;
+                    }
+                }
+            }
+        }
+
+        if (anyVersionedData || recentSet.Count > 0)
+        {
+            if ((versionedPos + versionedNeg) == 0) return CommunityEmulatorVerdict.Unknown;
+            if (versionedPos > versionedNeg) return CommunityEmulatorVerdict.Works;
+            if (versionedNeg > versionedPos) return CommunityEmulatorVerdict.DoesNotWork;
+            return CommunityEmulatorVerdict.Unknown;
+        }
+
+        if ((aggPos + aggNeg) == 0) return CommunityEmulatorVerdict.Unknown;
+        if (aggPos > aggNeg) return CommunityEmulatorVerdict.Works;
+        if (aggNeg > aggPos) return CommunityEmulatorVerdict.DoesNotWork;
+        return CommunityEmulatorVerdict.Unknown;
+    }
+
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<uint, long> _communityFetchTimestamps = new();
+
+    /// <inheritdoc />
+    public async Task<bool> IsCommunityTestedAsync(uint appId, IReadOnlyCollection<string> recentVersions, CancellationToken ct = default)
+        => await GetCommunityVerdictAsync(appId, recentVersions, ct).ConfigureAwait(false) == CommunityEmulatorVerdict.Works;
+
+    /// <inheritdoc />
+    public async Task<CommunityEmulatorVerdict> GetCommunityVerdictAsync(uint appId, IReadOnlyCollection<string> recentVersions, CancellationToken ct = default)
+    {
+        if (appId == 0) return CommunityEmulatorVerdict.Unknown;
+        long nowSec = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        if (!_communityFetchTimestamps.TryGetValue(appId, out long lastFetch) || (nowSec - lastFetch) > 900)
+        {
+            await FetchRemoteRatingsAsync(appId, ct).ConfigureAwait(false);
+            _communityFetchTimestamps[appId] = nowSec;
+        }
+        return GetCommunityVerdict(appId, recentVersions);
     }
 
     /// <inheritdoc />
@@ -335,90 +473,14 @@ public sealed class EmulatorRatingService : IEmulatorRatingService
     }
 
     /// <inheritdoc />
-    public async Task ResetRatingsForEmulatorAsync(string emulatorId, CancellationToken ct = default)
-    {
-        if (string.IsNullOrWhiteSpace(emulatorId)) return;
-
-        _logger.LogInformation("Resetting community votes and ratings to 0 for emulator {EmulatorId}...", emulatorId);
-        _resetEmulators[emulatorId] = true;
-
-        // Reset ratings keys related to this emulator
-        var keysToReset = _ratings.Keys
-            .Where(k => k.Contains($"_{emulatorId}", StringComparison.OrdinalIgnoreCase) ||
-                        k.Contains(emulatorId, StringComparison.OrdinalIgnoreCase))
-            .ToList();
-
-        foreach (var key in keysToReset)
-        {
-            _ratings[key] = new RatingData { Positive = 0, Negative = 0 };
-        }
-
-        // Clear user vote flags for this emulator
-        var userVoteKeysToRemove = _userVotes.Keys
-            .Where(k => k.Contains($"_{emulatorId}", StringComparison.OrdinalIgnoreCase) ||
-                        k.Contains(emulatorId, StringComparison.OrdinalIgnoreCase))
-            .ToList();
-
-        foreach (var voteKey in userVoteKeysToRemove)
-        {
-            _userVotes.TryRemove(voteKey, out _);
-        }
-
-        await SaveDataAsync(ct).ConfigureAwait(false);
-    }
+    public Task ResetRatingsForEmulatorAsync(string emulatorId, CancellationToken ct = default)
+        => Task.CompletedTask;
 
     /// <inheritdoc />
-    public async Task ResetRatingsForGameAsync(uint appId, CancellationToken ct = default)
-    {
-        if (appId == 0) return;
-
-        _logger.LogInformation("Resetting all emulator ratings and community votes to 0 for game AppId {AppId} due to game update...", appId);
-
-        var prefix = $"{appId}_";
-
-        var ratingsToReset = _ratings.Keys
-            .Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-            .ToList();
-
-        foreach (var key in ratingsToReset)
-        {
-            _ratings[key] = new RatingData { Positive = 0, Negative = 0 };
-        }
-
-        var votesToRemove = _userVotes.Keys
-            .Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-            .ToList();
-
-        foreach (var key in votesToRemove)
-        {
-            _userVotes.TryRemove(key, out _);
-        }
-
-        await SaveDataAsync(ct).ConfigureAwait(false);
-    }
+    public Task ResetRatingsForGameAsync(uint appId, CancellationToken ct = default)
+        => Task.CompletedTask;
 
     /// <inheritdoc />
-    public async Task ResetRatingsForFixAsync(uint appId, string fixId, CancellationToken ct = default)
-    {
-        if (appId == 0 || string.IsNullOrWhiteSpace(fixId)) return;
-
-        _logger.LogInformation("Resetting ratings for specific fix {FixId} on AppId {AppId}...", fixId, appId);
-
-        var key = $"{appId}_{fixId}";
-        if (_ratings.ContainsKey(key))
-        {
-            _ratings[key] = new RatingData { Positive = 0, Negative = 0 };
-        }
-
-        var votesToRemove = _userVotes.Keys
-            .Where(k => k.StartsWith($"{appId}_", StringComparison.OrdinalIgnoreCase) && k.Contains(fixId, StringComparison.OrdinalIgnoreCase))
-            .ToList();
-
-        foreach (var vKey in votesToRemove)
-        {
-            _userVotes.TryRemove(vKey, out _);
-        }
-
-        await SaveDataAsync(ct).ConfigureAwait(false);
-    }
+    public Task ResetRatingsForFixAsync(uint appId, string fixId, CancellationToken ct = default)
+        => Task.CompletedTask;
 }

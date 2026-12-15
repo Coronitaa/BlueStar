@@ -130,7 +130,7 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
     }
 
     [ObservableProperty]
-    private string _appVersion = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.7.0";
+    private string _appVersion = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.8.0";
 
     [ObservableProperty]
     private string _defaultApiUrl = "https://depotbox.lol";
@@ -287,6 +287,91 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
     }
 
     [ObservableProperty]
+    private int _maxDownloadSpeedKbps;
+
+    partial void OnMaxDownloadSpeedKbpsChanged(int value)
+    {
+        if (_isInitializingDownloadPrefs) return;
+        _ = _appSettings.SetMaxDownloadSpeedKbpsAsync(Math.Max(0, value));
+    }
+
+    [ObservableProperty]
+    private bool _downloadScheduleEnabled;
+
+    partial void OnDownloadScheduleEnabledChanged(bool value)
+    {
+        if (_isInitializingDownloadPrefs) return;
+        _ = _appSettings.SetDownloadScheduleAsync(value, DownloadScheduleStartHour * 60, DownloadScheduleEndHour * 60);
+    }
+
+    [ObservableProperty]
+    private int _downloadScheduleStartHour;
+
+    partial void OnDownloadScheduleStartHourChanged(int value)
+    {
+        if (_isInitializingDownloadPrefs) return;
+        _ = _appSettings.SetDownloadScheduleAsync(DownloadScheduleEnabled, Math.Clamp(value, 0, 23) * 60, Math.Clamp(DownloadScheduleEndHour, 0, 23) * 60);
+    }
+
+    [ObservableProperty]
+    private int _downloadScheduleEndHour = 6;
+
+    partial void OnDownloadScheduleEndHourChanged(int value)
+    {
+        if (_isInitializingDownloadPrefs) return;
+        _ = _appSettings.SetDownloadScheduleAsync(DownloadScheduleEnabled, Math.Clamp(DownloadScheduleStartHour, 0, 23) * 60, Math.Clamp(value, 0, 23) * 60);
+    }
+
+    [ObservableProperty]
+    private bool _pauseDownloadsWhilePlaying = true;
+
+    partial void OnPauseDownloadsWhilePlayingChanged(bool value)
+    {
+        if (_isInitializingDownloadPrefs) return;
+        _ = _appSettings.SetPauseDownloadsWhilePlayingAsync(value);
+    }
+
+    public sealed record PowerActionOption(string Value, string DisplayName);
+
+    public System.Collections.ObjectModel.ObservableCollection<PowerActionOption> PostDownloadPowerOptions { get; } = [];
+
+    [ObservableProperty]
+    private PowerActionOption? _selectedPostDownloadPowerOption;
+
+    partial void OnSelectedPostDownloadPowerOptionChanged(PowerActionOption? value)
+    {
+        if (_isInitializingDownloadPrefs || value == null) return;
+        _ = _appSettings.SetPostDownloadPowerActionAsync(value.Value);
+    }
+
+    private bool _isInitializingDownloadPrefs;
+
+    private void InitializeDownloadSchedulerAndLimits()
+    {
+        _isInitializingDownloadPrefs = true;
+        try
+        {
+            MaxDownloadSpeedKbps = _appSettings.MaxDownloadSpeedKbps;
+            DownloadScheduleEnabled = _appSettings.DownloadScheduleEnabled;
+            DownloadScheduleStartHour = _appSettings.DownloadScheduleStartMinute / 60;
+            DownloadScheduleEndHour = _appSettings.DownloadScheduleEndMinute / 60;
+            PauseDownloadsWhilePlaying = _appSettings.PauseDownloadsWhilePlaying;
+
+            PostDownloadPowerOptions.Clear();
+            PostDownloadPowerOptions.Add(new("none", L("String_PowerActionNone", "Do nothing")));
+            PostDownloadPowerOptions.Add(new("sleep", L("String_PowerActionSleep", "Put PC to sleep (60s countdown)")));
+            PostDownloadPowerOptions.Add(new("shutdown", L("String_PowerActionShutdown", "Shut down PC (60s countdown)")));
+            SelectedPostDownloadPowerOption = PostDownloadPowerOptions.FirstOrDefault(o =>
+                string.Equals(o.Value, _appSettings.PostDownloadPowerAction, StringComparison.OrdinalIgnoreCase))
+                ?? PostDownloadPowerOptions[0];
+        }
+        finally
+        {
+            _isInitializingDownloadPrefs = false;
+        }
+    }
+
+    [ObservableProperty]
     private bool _showNsfwContent;
 
     partial void OnShowNsfwContentChanged(bool value)
@@ -316,6 +401,30 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
     partial void OnEnableDebugSystemChanged(bool value)
     {
         _ = _appSettings.SetEnableDebugSystemAsync(value);
+    }
+
+    [ObservableProperty]
+    private bool _enableBigPicture;
+
+    partial void OnEnableBigPictureChanged(bool value)
+    {
+        _ = _appSettings.SetEnableBigPictureAsync(value);
+    }
+
+    [ObservableProperty]
+    private bool _enableRequirementsComparison;
+
+    partial void OnEnableRequirementsComparisonChanged(bool value)
+    {
+        _ = _appSettings.SetEnableRequirementsComparisonAsync(value);
+    }
+
+    [ObservableProperty]
+    private bool _enableCommunityTelemetry;
+
+    partial void OnEnableCommunityTelemetryChanged(bool value)
+    {
+        _ = _appSettings.SetEnableCommunityTelemetryAsync(value);
     }
 
     public ObservableCollection<SortOptionItem> ExploreStoreListOptions { get; } = [];
@@ -468,9 +577,13 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
 
         DeleteDepotsAfterInstall = _appSettings.DeleteDepotsAfterInstall;
         InitializeDownloadServerOptions();
+        InitializeDownloadSchedulerAndLimits();
         ShowNsfwContent = _appSettings.ShowNsfwContent;
         ShowDrmContent = _appSettings.ShowDrmContent;
         EnableDebugSystem = _appSettings.EnableDebugSystem;
+        EnableBigPicture = _appSettings.EnableBigPicture;
+        EnableRequirementsComparison = _appSettings.EnableRequirementsComparison;
+        EnableCommunityTelemetry = _appSettings.EnableCommunityTelemetry;
         CheckSystemRequirementsOnStartup = _appSettings.CheckSystemRequirementsOnStartup;
 
         DefaultApiUrl = _appSettings.DefaultApiUrl;

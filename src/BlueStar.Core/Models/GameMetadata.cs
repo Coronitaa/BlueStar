@@ -92,8 +92,12 @@ public record GameMetadata
     /// </summary>
     public IReadOnlyList<string> StoreTags { get; init; } = [];
 
-    /// <summary>
-    /// Gets or sets the date and time when the metadata was last updated.
-    /// </summary>
+    /// <summary>Raw HTML/text minimum PC requirements from Steam <c>pc_requirements.minimum</c>.</summary>
+    public string? MinimumRequirementsHtml { get; init; }
+
+    /// <summary>Raw HTML/text recommended PC requirements from Steam <c>pc_requirements.recommended</c>.</summary>
+    public string? RecommendedRequirementsHtml { get; init; }
+
+    /// <summary>Gets or sets the date and time when the metadata was last updated.</summary>
     public DateTimeOffset LastUpdated { get; init; }
 }

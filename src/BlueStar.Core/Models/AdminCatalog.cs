@@ -57,11 +57,32 @@ public sealed record AdminCatalogGame
     };
 }
 
+/// <summary>Where a preset's game files come from.</summary>
+public enum AdminSourceKind
+{
+    SteamDepot,
+    DirectArchive
+}
+
+/// <summary>Direct HTTPS game archive hosted outside Steam depots (hybrid admin mode).</summary>
+public sealed record AdminDirectSource
+{
+    public Uri Url { get; init; } = new("https://invalid.invalid/");
+    public string? Sha256 { get; init; }
+    public string? Version { get; init; }
+    public long? SizeBytes { get; init; }
+    public string ArchiveFormat { get; init; } = "zip";
+    public string? ExecutableRelativePath { get; init; }
+    public IReadOnlyList<Uri> Mirrors { get; init; } = [];
+}
+
 /// <summary>A recommended way to install a game: a pinned build, an emulator, mods and a note.</summary>
 public sealed record AdminInstallPreset
 {
     public string Id { get; init; } = string.Empty;
     public string Name { get; init; } = string.Empty;
+    public AdminSourceKind SourceKind { get; init; } = AdminSourceKind.SteamDepot;
+    public AdminDirectSource? DirectSource { get; init; }
     public string Branch { get; init; } = "public";
     public string? BuildId { get; init; }
     public IReadOnlyDictionary<uint, ulong> Manifests { get; init; } = new Dictionary<uint, ulong>();

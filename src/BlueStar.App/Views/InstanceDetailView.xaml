@@ -20,8 +20,6 @@
     <UserControl.Resources>
         <conv:VariantVisibilityConverter x:Key="VariantVisibility"/>
         <conv:VariantNumberConverter x:Key="VariantNumber"/>
-        <sys:String x:Key="String_InstallModalDiskWarning">⚠️ Warning: Free space on the selected drive is less than required ({0}).</sys:String>
-        <sys:String x:Key="String_InstallModalSpecificFixInfo">Applies custom fix: {0}</sys:String>
     </UserControl.Resources>
 
     <Grid>
@@ -97,6 +95,14 @@
                                 </LinearGradientBrush>
                             </Border.Background>
                         </Border>
+                        <Border CornerRadius="{StaticResource RadiusLg}" IsHitTestVisible="False">
+                            <Border.Background>
+                                <RadialGradientBrush GradientOrigin="0.2,0.5" Center="0.2,0.5" RadiusX="0.8" RadiusY="0.9">
+                                    <GradientStop Color="{Binding HeroAdaptiveTintColor}" Offset="0"/>
+                                    <GradientStop Color="#00000000" Offset="1"/>
+                                </RadialGradientBrush>
+                            </Border.Background>
+                        </Border>
                     </Grid>
                 </Border>
 
@@ -151,7 +157,7 @@
                             <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
                                 <TextBlock Text="{Binding Instance.AppId, StringFormat='Steam AppID: {0}'}"
                                            Style="{StaticResource Caption}" Margin="0,0,14,0"/>
-                                <TextBlock Text="{Binding Instance.TotalPlayTime, Converter={StaticResource PlayTimeToFormattedConverter}, StringFormat='Playtime: {0}'}"
+                                <TextBlock Text="{Binding Instance.TotalPlayTime, Converter={StaticResource PlayTimeToFormattedConverter}, StringFormat={StaticResource String_PlaytimePrefixFormat}}"
                                            Style="{StaticResource Caption}"/>
                             </StackPanel>
 
@@ -216,11 +222,61 @@
                                       Stretch="Uniform" Width="15" Height="15"/>
                             </Button>
 
-                            <Button Style="{StaticResource IconButton}" Margin="0,0,12,0"
+                            <Button Style="{StaticResource IconButton}" Margin="0,0,10,0"
                                     ToolTip="{DynamicResource String_CreateShortcutsTooltip}" Command="{Binding OpenShortcutModalCommand}">
                                 <Path Data="{StaticResource IconLink}" Fill="{StaticResource SecondaryTextBrush}"
                                       Stretch="Uniform" Width="15" Height="15"/>
                             </Button>
+
+                            <!-- Per-Game ReFix Mixed/LAN Profile Dropdown (always visible for ReFix LAN/Mixed; shows Default Profile when empty + New Profile action at bottom) -->
+                            <ComboBox Style="{StaticResource DarkComboBox}"
+                                      Width="{Binding HeaderReFixProfilePickerWidth}" MinWidth="168" MaxWidth="340" Height="38" Margin="0,0,10,0"
+                                      VerticalAlignment="Center"
+                                      ToolTip="{DynamicResource String_ReFixProfileManagerTitle}"
+                                      Visibility="{Binding ShowHeaderReFixProfilePicker, Converter={StaticResource BoolToVisibilityConverter}}"
+                                      ItemsSource="{Binding HeaderReFixProfileItems}"
+                                      SelectedItem="{Binding SelectedHeaderReFixProfile, Mode=TwoWay}">
+                                <ComboBox.ItemTemplate>
+                                    <DataTemplate>
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Grid Width="22" Height="22" Margin="0,0,8,0" VerticalAlignment="Center">
+                                                <Grid.Style>
+                                                    <Style TargetType="Grid">
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding Id}" Value="__new_profile_action__">
+                                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Grid.Style>
+                                                <Border CornerRadius="11" Background="{Binding AvatarColorHex}">
+                                                    <TextBlock Text="{Binding AvatarInitial}" FontSize="11" FontWeight="Bold" Foreground="#FFFFFF"
+                                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                </Border>
+                                                <Border CornerRadius="11" ClipToBounds="True"
+                                                        Visibility="{Binding HasAvatarImage, Converter={StaticResource BoolToVisibilityConverter}}">
+                                                    <Image controls:AsyncImage.Url="{Binding AvatarImagePath}" Stretch="UniformToFill"
+                                                           RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                </Border>
+                                            </Grid>
+                                            <TextBlock Text="{Binding Name}" FontSize="12" FontWeight="SemiBold"
+                                                       VerticalAlignment="Center" TextTrimming="CharacterEllipsis">
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock">
+                                                        <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding Id}" Value="__new_profile_action__">
+                                                                <Setter Property="Foreground" Value="{StaticResource AccentBrush}"/>
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
+                                        </StackPanel>
+                                    </DataTemplate>
+                                </ComboBox.ItemTemplate>
+                            </ComboBox>
 
                             <!-- Play / Install / Stop Button -->
                             <Button Command="{Binding LaunchGameCommand}">
@@ -243,7 +299,7 @@
                                                 <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
                                             </MultiDataTrigger>
                                             <DataTrigger Binding="{Binding HasActiveJob}" Value="True">
-                                                <Setter Property="Content" Value="{Binding InstanceDownloadLabel, StringFormat='Downloading {0}'}"/>
+                                                <Setter Property="Content" Value="{Binding InstanceDownloadLabel, StringFormat={StaticResource String_DownloadingProgressFormat}}"/>
                                                 <Setter Property="IsEnabled" Value="False"/>
                                             </DataTrigger>
                                             <DataTrigger Binding="{Binding IsGameRunning}" Value="True">
@@ -317,17 +373,17 @@
 
                             <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                                 <TextBlock Text="{Binding ActiveJob.PhaseGlyph}" FontSize="14" VerticalAlignment="Center" Margin="0,0,7,0"/>
-                                <TextBlock Text="{Binding ActiveJob.FriendlyPhase, FallbackValue='Working'}"
+                                <TextBlock Text="{Binding ActiveJob.FriendlyPhase}"
                                            FontWeight="SemiBold" FontSize="13"
                                            Foreground="{StaticResource PrimaryTextBrush}"
                                            VerticalAlignment="Center"/>
-                                <TextBlock Text="{Binding ActiveJob.OperationLabel, StringFormat='  •  {0}'}"
+                                <TextBlock Text="{Binding ActiveJob.OperationLabel, StringFormat='  ·  {0}'}"
                                            Style="{StaticResource Caption}"
                                            Foreground="{StaticResource AccentBrush}"
                                            FontWeight="SemiBold"
                                            VerticalAlignment="Center"
                                            Visibility="{Binding ActiveJob.IsDownloading, Converter={StaticResource BoolToVisibilityConverter}}"/>
-                                <TextBlock Text="{Binding ActiveJob.FormattedEta, StringFormat='  •  {0} left'}"
+                                <TextBlock Text="{Binding ActiveJob.FormattedEta, StringFormat='  ·  {0}'}"
                                            Style="{StaticResource Caption}"
                                            Foreground="{StaticResource SecondaryTextBrush}"
                                            VerticalAlignment="Center"
@@ -394,22 +450,70 @@
                             </StackPanel>
                         </Grid>
 
-                        <!-- Indeterminate until a real total is known, so "0%" never reads as a hang -->
-                        <ProgressBar Value="{Binding ActiveJob.Percentage}" Maximum="100" Height="8"
-                                     IsIndeterminate="{Binding ActiveJob.IsIndeterminate}"
-                                     Background="{StaticResource SubtleBorderBrush}"
-                                     BorderThickness="0">
-                            <ProgressBar.Style>
-                                <Style TargetType="ProgressBar">
-                                    <Setter Property="Foreground" Value="{StaticResource AccentBrush}"/>
-                                    <Style.Triggers>
-                                        <DataTrigger Binding="{Binding ActiveJob.IsNonDownloadOperation}" Value="True">
-                                            <Setter Property="Foreground" Value="{StaticResource InfoBrush}"/>
-                                        </DataTrigger>
-                                    </Style.Triggers>
-                                </Style>
-                            </ProgressBar.Style>
-                        </ProgressBar>
+                        <!-- 3-Stage Segmented Bar (Download -> Verify -> Install) -->
+                        <StackPanel>
+                            <Grid Margin="0,0,0,6">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="2*"/>
+                                    <ColumnDefinition Width="4"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="4"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <ProgressBar Grid.Column="0" Value="{Binding ActiveJob.DownloadStagePercent, FallbackValue=0}" Maximum="100" Height="6"
+                                             IsIndeterminate="{Binding ActiveJob.IsIndeterminate}"
+                                             Style="{StaticResource DownloadProgressBar}"/>
+                                <ProgressBar Grid.Column="2" Value="{Binding ActiveJob.VerifyStagePercent, FallbackValue=0}" Maximum="100" Height="6"
+                                             Style="{StaticResource DownloadProgressBar}" Foreground="{StaticResource InfoBrush}"/>
+                                <ProgressBar Grid.Column="4" Value="{Binding ActiveJob.InstallStagePercent, FallbackValue=0}" Maximum="100" Height="6"
+                                             Style="{StaticResource DownloadProgressBar}" Foreground="{StaticResource InfoBrush}"/>
+                            </Grid>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="2*"/>
+                                    <ColumnDefinition Width="4"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="4"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="{DynamicResource String_DlStageDownloading}" FontSize="11" FontWeight="SemiBold">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Foreground" Value="{StaticResource MutedTextBrush}"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding ActiveJob.IsStageDownloading}" Value="True">
+                                                    <Setter Property="Foreground" Value="{StaticResource AccentBrush}"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                                <TextBlock Grid.Column="2" Text="{DynamicResource String_DlStageVerifying}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Left">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Foreground" Value="{StaticResource MutedTextBrush}"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding ActiveJob.IsStageVerifying}" Value="True">
+                                                    <Setter Property="Foreground" Value="{StaticResource InfoBrush}"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                                <TextBlock Grid.Column="4" Text="{DynamicResource String_DlStageInstalling}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Left">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Foreground" Value="{StaticResource MutedTextBrush}"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding ActiveJob.IsStageInstalling}" Value="True">
+                                                    <Setter Property="Foreground" Value="{StaticResource InfoBrush}"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                            </Grid>
+                        </StackPanel>
 
                         <!-- Active Operation Text & Progress Details -->
                         <Grid Margin="0,8,0,0">
@@ -867,6 +971,112 @@
                                 </StackPanel>
                             </Border>
 
+                            <!-- Local PC vs Steam system requirements comparison -->
+                            <Border Style="{StaticResource Card}" Margin="0,0,0,18"
+                                    Visibility="{Binding HasHardwareRequirements, Converter={StaticResource BoolToVisibilityConverter}}">
+                                <StackPanel>
+                                    <Grid Margin="0,0,0,10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Path Data="{StaticResource IconCpu}" Fill="{StaticResource AccentBrush}"
+                                                  Stretch="Uniform" Width="15" Height="15" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                                            <TextBlock Text="{DynamicResource String_HwCardTitle}" Style="{StaticResource H2}" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                        <Border Grid.Column="1" CornerRadius="{StaticResource RadiusXs}" Padding="8,3" VerticalAlignment="Center">
+                                            <Border.Style>
+                                                <Style TargetType="Border">
+                                                    <Setter Property="Background" Value="{StaticResource InfoBgBrush}"/>
+                                                    <Setter Property="BorderBrush" Value="{StaticResource InfoBorderBrush}"/>
+                                                    <Setter Property="BorderThickness" Value="1"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding HardwareVerdict}" Value="MeetsRecommended">
+                                                            <Setter Property="Background" Value="{StaticResource SuccessBgBrush}"/>
+                                                            <Setter Property="BorderBrush" Value="{StaticResource SuccessBorderBrush}"/>
+                                                        </DataTrigger>
+                                                        <DataTrigger Binding="{Binding HardwareVerdict}" Value="BelowMinimum">
+                                                            <Setter Property="Background" Value="{StaticResource WarningBgBrush}"/>
+                                                            <Setter Property="BorderBrush" Value="{StaticResource WarningBorderBrush}"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Border.Style>
+                                            <TextBlock Text="{Binding HardwareVerdictText}" FontSize="11" FontWeight="SemiBold">
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock">
+                                                        <Setter Property="Foreground" Value="{StaticResource InfoBrush}"/>
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding HardwareVerdict}" Value="MeetsRecommended">
+                                                                <Setter Property="Foreground" Value="{StaticResource SuccessBrush}"/>
+                                                            </DataTrigger>
+                                                            <DataTrigger Binding="{Binding HardwareVerdict}" Value="BelowMinimum">
+                                                                <Setter Property="Foreground" Value="{StaticResource WarningBrush}"/>
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
+                                        </Border>
+                                    </Grid>
+
+                                    <TextBlock Text="{Binding LocalHardwareSummary}" Style="{StaticResource Caption}"
+                                               Foreground="{StaticResource MutedTextBrush}" TextWrapping="Wrap" Margin="0,0,0,12"/>
+
+                                    <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusMd}" Padding="12,10">
+                                        <StackPanel>
+                                            <Grid Margin="0,0,0,8">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="88"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <TextBlock Grid.Column="0" Text="{DynamicResource String_HwComponentColumn}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource MutedTextBrush}"/>
+                                                <TextBlock Grid.Column="1" Text="{DynamicResource String_HwYourPcColumn}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource MutedTextBrush}" Margin="6,0,0,0"/>
+                                                <TextBlock Grid.Column="2" Text="{DynamicResource String_HwMinimumColumn}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource MutedTextBrush}" Margin="6,0,0,0"/>
+                                                <TextBlock Grid.Column="3" Text="{DynamicResource String_HwRecommendedColumn}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource MutedTextBrush}" Margin="6,0,0,0"/>
+                                            </Grid>
+                                            <ItemsControl ItemsSource="{Binding HardwareComparisons}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Border BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="0,1,0,0" Padding="0,7">
+                                                            <Grid>
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="88"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                </Grid.ColumnDefinitions>
+                                                                <TextBlock Grid.Column="0" Text="{Binding Component}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource SecondaryTextBrush}" VerticalAlignment="Top"/>
+                                                                <TextBlock Grid.Column="1" Text="{Binding LocalValue}" TextWrapping="Wrap" Margin="6,0,0,0">
+                                                                    <TextBlock.Style>
+                                                                        <Style TargetType="TextBlock" BasedOn="{StaticResource Caption}">
+                                                                            <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
+                                                                            <Style.Triggers>
+                                                                                <DataTrigger Binding="{Binding MeetsRecommended}" Value="True">
+                                                                                    <Setter Property="Foreground" Value="{StaticResource SuccessBrush}"/>
+                                                                                </DataTrigger>
+                                                                                <DataTrigger Binding="{Binding MeetsMinimum}" Value="False">
+                                                                                    <Setter Property="Foreground" Value="{StaticResource WarningBrush}"/>
+                                                                                </DataTrigger>
+                                                                            </Style.Triggers>
+                                                                        </Style>
+                                                                    </TextBlock.Style>
+                                                                </TextBlock>
+                                                                <TextBlock Grid.Column="2" Text="{Binding MinimumValue}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" TextWrapping="Wrap" Margin="6,0,0,0"/>
+                                                                <TextBlock Grid.Column="3" Text="{Binding RecommendedValue}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" TextWrapping="Wrap" Margin="6,0,0,0"/>
+                                                            </Grid>
+                                                        </Border>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </StackPanel>
+                                    </Border>
+                                </StackPanel>
+                            </Border>
+
                             <!-- Screenshots loading skeleton while Steam showcase metadata loads -->
                             <Border Style="{StaticResource Card}" Margin="0,0,0,18"
                                     Visibility="{Binding ShowMediaSkeleton, Converter={StaticResource BoolToVisibilityConverter}}">
@@ -1136,7 +1346,259 @@
                                 </StackPanel>
                             </Border>
 
-                            <!-- Current state: one card, hairline-separated rows -->
+                            <!-- Quick prompt when this game has no ReFix profile yet, allowing 1-click import -->
+                            <Border Style="{StaticResource Card}" Margin="0,0,0,18"
+                                    BorderBrush="{StaticResource SubtleBorderBrush}"
+                                    Visibility="{Binding ShowOverviewImportPromptCard, Converter={StaticResource BoolToVisibilityConverter}}">
+                                <StackPanel>
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                        <Path Data="{StaticResource IconUsers}" Fill="{StaticResource AccentBrush}" Width="14" Height="14" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                        <TextBlock Text="{DynamicResource String_ReFixImportSectionLabel}" Style="{StaticResource H3}" TextWrapping="Wrap"/>
+                                    </StackPanel>
+                                    <TextBlock Text="{DynamicResource String_ReFixNoGameProfilesHint}" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,0,0,10"/>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="8"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <ComboBox Grid.Column="0" Style="{StaticResource DarkComboBox}" Height="34"
+                                                  ItemsSource="{Binding ImportableReFixProfiles}"
+                                                  SelectedItem="{Binding SelectedImportableReFixProfile, Mode=TwoWay}">
+                                            <ComboBox.ItemTemplate>
+                                                <DataTemplate>
+                                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                        <Grid Width="18" Height="18" Margin="0,0,6,0" VerticalAlignment="Center">
+                                                            <Border CornerRadius="9" Background="{Binding AvatarColorHex}">
+                                                                <TextBlock Text="{Binding AvatarInitial}" FontSize="10" FontWeight="Bold" Foreground="#FFFFFF"
+                                                                           HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                            </Border>
+                                                            <Border CornerRadius="9" ClipToBounds="True"
+                                                                    Visibility="{Binding HasAvatarImage, Converter={StaticResource BoolToVisibilityConverter}}">
+                                                                <Image controls:AsyncImage.Url="{Binding AvatarImagePath}" Stretch="UniformToFill"
+                                                                       RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                            </Border>
+                                                        </Grid>
+                                                        <TextBlock Text="{Binding Name}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                                                        <TextBlock Text="{Binding GameHintLabel, StringFormat=' · {0}'}" FontSize="11"
+                                                                   Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center"
+                                                                   Visibility="{Binding HasGameHint, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                                    </StackPanel>
+                                                </DataTemplate>
+                                            </ComboBox.ItemTemplate>
+                                        </ComboBox>
+                                        <Button Grid.Column="2" Style="{StaticResource PrimaryButton}" Padding="12,0" Height="34"
+                                                Command="{Binding ImportReFixProfileCommand}"
+                                                Content="{DynamicResource String_ReFixImportProfileBtn}"/>
+                                    </Grid>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Active ReFix Profile Progress & Achievements -->
+                            <Border Style="{StaticResource Card}" Margin="0,0,0,18"
+                                    Visibility="{Binding HasReFixProgressCard, Converter={StaticResource BoolToVisibilityConverter}}">
+                                <StackPanel>
+                                    <Grid Margin="0,0,0,10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <Grid Grid.Column="0" Margin="0,0,10,0" VerticalAlignment="Center">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <Grid Grid.Column="0" Width="24" Height="24" Margin="0,0,8,0" VerticalAlignment="Center">
+                                                <Border CornerRadius="12" Background="{Binding SelectedReFixProfile.AvatarColorHex, FallbackValue=#38BDF8}">
+                                                    <TextBlock Text="{Binding SelectedReFixProfile.AvatarInitial, FallbackValue=?}" FontSize="11" FontWeight="Bold" Foreground="#FFFFFF"
+                                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                </Border>
+                                                <Border CornerRadius="12" ClipToBounds="True"
+                                                        Visibility="{Binding SelectedReFixProfile.HasAvatarImage, Converter={StaticResource BoolToVisibilityConverter}, FallbackValue=Collapsed}">
+                                                    <Image controls:AsyncImage.Url="{Binding SelectedReFixProfile.AvatarImagePath}" Stretch="UniformToFill"
+                                                           RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                </Border>
+                                            </Grid>
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                                <TextBlock Text="{DynamicResource String_ReFixProgressTitle}" Style="{StaticResource H3}" TextTrimming="CharacterEllipsis"/>
+                                                <TextBlock Text="{Binding SelectedReFixProfile.Name}" Style="{StaticResource Caption}" Foreground="{StaticResource AccentBrush}" TextTrimming="CharacterEllipsis"/>
+                                            </StackPanel>
+                                        </Grid>
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">
+                                            <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
+                                                    CornerRadius="{StaticResource RadiusSm}" Padding="7,3" Margin="0,0,6,0"
+                                                    Visibility="{Binding HasReFixPlaytime, Converter={StaticResource BoolToVisibilityConverter}}">
+                                                <TextBlock Text="{Binding ReFixPlaytimeText}" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource SecondaryTextBrush}"/>
+                                            </Border>
+                                            <Border Background="{StaticResource AccentBgBrush}" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1"
+                                                    CornerRadius="{StaticResource RadiusSm}" Padding="8,3"
+                                                    Visibility="{Binding HasReFixAchievements, Converter={StaticResource BoolToVisibilityConverter}}">
+                                                <TextBlock Text="{Binding ReFixAchievementSummaryText}" FontSize="10" FontWeight="Bold" Foreground="{StaticResource AccentBrush}"/>
+                                            </Border>
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <ProgressBar Height="6" Minimum="0" Maximum="100" Value="{Binding ReFixAchievementProgressPercent, Mode=OneWay}"
+                                                 Foreground="{StaticResource AccentBrush}" Background="{StaticResource SurfaceInputBrush}"
+                                                 BorderThickness="0" Margin="0,0,0,10"
+                                                 Visibility="{Binding HasReFixAchievements, Converter={StaticResource BoolToVisibilityConverter}}"/>
+
+                                    <TextBlock Text="{Binding ReFixStatsSummaryText}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}"
+                                               Margin="0,0,0,8" Visibility="{Binding HasReFixStatsSummary, Converter={StaticResource BoolToVisibilityConverter}}"/>
+
+                                    <TextBlock Text="{DynamicResource String_ReFixNoAchievementsYet}" Style="{StaticResource Caption}" TextWrapping="Wrap"
+                                               Visibility="{Binding HasReFixAchievements, Converter={StaticResource InverseBoolToVisibilityConverter}}"/>
+
+                                    <!-- Obtained achievements -->
+                                    <StackPanel Visibility="{Binding HasUnlockedReFixAchievements, Converter={StaticResource BoolToVisibilityConverter}}" Margin="0,2,0,10">
+                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                            <TextBlock Text="{DynamicResource String_ReFixUnlockedLabel}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource SuccessBrush}"/>
+                                            <TextBlock Text="{Binding ReFixUnlockedCountText, StringFormat=' ({0})'}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource SuccessBrush}"/>
+                                        </StackPanel>
+                                        <ScrollViewer MaxHeight="190" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                            <ItemsControl ItemsSource="{Binding ReFixUnlockedAchievements}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SuccessBorderBrush}" BorderThickness="1"
+                                                                CornerRadius="{StaticResource RadiusSm}" Padding="8,6" Margin="0,0,4,6">
+                                                            <Grid>
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="32"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                </Grid.ColumnDefinitions>
+                                                                <Border Grid.Column="0" Width="28" Height="28" CornerRadius="4" Background="#162231" ClipToBounds="True" VerticalAlignment="Top">
+                                                                    <Grid>
+                                                                        <TextBlock Text="🏆" FontSize="13" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                                        <Image controls:AsyncImage.Url="{Binding DisplayIconPath}" Stretch="UniformToFill"
+                                                                               Visibility="{Binding HasIcon, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                                                    </Grid>
+                                                                </Border>
+                                                                <StackPanel Grid.Column="1" Margin="8,0,0,0" VerticalAlignment="Center">
+                                                                    <TextBlock Text="{Binding Name}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource PrimaryTextBrush}" TextTrimming="CharacterEllipsis"/>
+                                                                    <TextBlock Text="{Binding Description}" FontSize="11" Foreground="{StaticResource SecondaryTextBrush}" TextWrapping="Wrap"
+                                                                               Visibility="{Binding Description, Converter={StaticResource NullToVisibilityConverter}}"/>
+                                                                </StackPanel>
+                                                            </Grid>
+                                                        </Border>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </ScrollViewer>
+                                    </StackPanel>
+
+                                    <!-- Remaining / Locked achievements -->
+                                    <StackPanel Visibility="{Binding HasLockedReFixAchievements, Converter={StaticResource BoolToVisibilityConverter}}">
+                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                            <TextBlock Text="{DynamicResource String_ReFixLockedLabel}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource MutedTextBrush}"/>
+                                            <TextBlock Text="{Binding ReFixLockedCountText, StringFormat=' ({0})'}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource MutedTextBrush}"/>
+                                        </StackPanel>
+                                        <ScrollViewer MaxHeight="190" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                            <ItemsControl ItemsSource="{Binding ReFixLockedAchievements}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}"
+                                                                Padding="8,6" Margin="0,0,4,6" Opacity="0.72">
+                                                            <Grid>
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="32"/>
+                                                                    <ColumnDefinition Width="*"/>
+                                                                </Grid.ColumnDefinitions>
+                                                                <Border Grid.Column="0" Width="28" Height="28" CornerRadius="4" Background="#121822" ClipToBounds="True" VerticalAlignment="Top">
+                                                                    <Grid>
+                                                                        <TextBlock Text="🔒" FontSize="12" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                                        <Image controls:AsyncImage.Url="{Binding DisplayIconPath}" Stretch="UniformToFill"
+                                                                               Visibility="{Binding HasIcon, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                                                    </Grid>
+                                                                </Border>
+                                                                <StackPanel Grid.Column="1" Margin="8,0,0,0" VerticalAlignment="Center">
+                                                                    <TextBlock Text="{Binding Name}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource SecondaryTextBrush}" TextTrimming="CharacterEllipsis"/>
+                                                                    <TextBlock Text="{Binding Description}" FontSize="11" Foreground="{StaticResource MutedTextBrush}" TextWrapping="Wrap"
+                                                                               Visibility="{Binding Description, Converter={StaticResource NullToVisibilityConverter}}"/>
+                                                                    <TextBlock Text="{Binding ProgressText}" FontSize="10" Foreground="{StaticResource AccentBrush}" Margin="0,2,0,0"
+                                                                               Visibility="{Binding ProgressText, Converter={StaticResource NullToVisibilityConverter}}"/>
+                                                                </StackPanel>
+                                                            </Grid>
+                                                        </Border>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </ScrollViewer>
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Storage -->
+                            <Border Style="{StaticResource Card}" Margin="0,0,0,18">
+                                <StackPanel>
+                                    <TextBlock Text="{DynamicResource String_OverviewStorageTitle}" Style="{StaticResource H3}" Margin="0,0,0,14"/>
+
+                                    <Grid Margin="0,0,0,10">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="{DynamicResource String_OverviewSizeLabel}" Style="{StaticResource CaptionBold}"
+                                                   Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Bottom"
+                                                   TextTrimming="CharacterEllipsis" Margin="0,0,10,0"/>
+                                        <TextBlock Grid.Column="1" Text="{Binding InstalledSizeText}" Style="{StaticResource H3}"
+                                                   Foreground="{StaticResource AccentBrush}" VerticalAlignment="Bottom"/>
+                                    </Grid>
+
+                                    <!-- Drive meter: this game / everything else / free -->
+                                    <StackPanel Visibility="{Binding HasStorageMeter, Converter={StaticResource BoolToVisibilityConverter}}">
+                                        <Border CornerRadius="{StaticResource RadiusXs}" Height="10" ClipToBounds="True"
+                                                Background="{StaticResource SurfaceInputBrush}" Margin="0,0,0,9">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="{Binding GameSharePercent, Converter={StaticResource PercentToStarLengthConverter}}"/>
+                                                    <ColumnDefinition Width="{Binding DriveOtherPercent, Converter={StaticResource PercentToStarLengthConverter}}"/>
+                                                    <ColumnDefinition Width="{Binding DriveFreePercent, Converter={StaticResource PercentToStarLengthConverter}}"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Border Grid.Column="0" Background="{StaticResource AccentBrush}" MinWidth="3"/>
+                                                <Border Grid.Column="1" Background="{StaticResource StrongBorderBrush}"/>
+                                                <Border Grid.Column="2" Background="Transparent"/>
+                                            </Grid>
+                                        </Border>
+
+                                        <WrapPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,14,4">
+                                                <Ellipse Width="7" Height="7" Fill="{StaticResource AccentBrush}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                                <TextBlock Text="{DynamicResource String_OverviewMeterThisGame}" Style="{StaticResource Caption}" VerticalAlignment="Center"/>
+                                            </StackPanel>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,14,4">
+                                                <Ellipse Width="7" Height="7" Fill="{StaticResource StrongBorderBrush}" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                                <TextBlock Text="{DynamicResource String_OverviewMeterOther}" Style="{StaticResource Caption}" VerticalAlignment="Center"/>
+                                            </StackPanel>
+                                        </WrapPanel>
+
+                                        <TextBlock Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,0,0,14"
+                                                   Foreground="{StaticResource MutedTextBrush}">
+                                            <Run Text="{Binding DriveLabel, Mode=OneWay}"/>
+                                            <Run Text=" · "/>
+                                            <Run Text="{Binding DriveFreeText, Mode=OneWay}"/>
+                                        </TextBlock>
+                                    </StackPanel>
+
+                                    <TextBlock Text="{DynamicResource String_InstallationDirLabel}" Style="{StaticResource CaptionBold}"
+                                               Foreground="{StaticResource MutedTextBrush}" Margin="0,0,0,6"/>
+                                    <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}" Padding="11,8" Margin="0,0,0,12">
+                                        <TextBlock Text="{Binding Instance.InstallPath}" Style="{StaticResource Caption}"
+                                                   TextTrimming="CharacterEllipsis" ToolTip="{Binding Instance.InstallPath}"/>
+                                    </Border>
+
+                                    <TextBlock Text="{DynamicResource String_PrimaryExecutableLabel}" Style="{StaticResource CaptionBold}"
+                                               Foreground="{StaticResource MutedTextBrush}" Margin="0,0,0,6"/>
+                                    <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}" Padding="11,8" Margin="0,0,0,14">
+                                        <TextBlock Text="{Binding ConfiguredExecutablePath}" Style="{StaticResource Caption}"
+                                                   TextTrimming="CharacterEllipsis" ToolTip="{Binding ConfiguredExecutablePath}"/>
+                                    </Border>
+
+                                    <Button Content="{DynamicResource String_ChangeDirBtn}" Style="{StaticResource SecondaryButton}"
+                                            Padding="14,9" Command="{Binding ChangeInstallPathCommand}"/>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Current state: one card, hairline-separated rows (below Storage) -->
                             <Border Style="{StaticResource Card}" Margin="0,0,0,18" Padding="0">
                                 <StackPanel>
                                     <StackPanel Margin="18,16,18,12">
@@ -1215,85 +1677,14 @@
                                 </StackPanel>
                             </Border>
 
-                            <!-- Storage -->
-                            <Border Style="{StaticResource Card}" Margin="0,0,0,18">
-                                <StackPanel>
-                                    <TextBlock Text="{DynamicResource String_OverviewStorageTitle}" Style="{StaticResource H3}" Margin="0,0,0,14"/>
-
-                                    <Grid Margin="0,0,0,10">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-                                        <TextBlock Grid.Column="0" Text="{DynamicResource String_OverviewSizeLabel}" Style="{StaticResource CaptionBold}"
-                                                   Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Bottom"
-                                                   TextTrimming="CharacterEllipsis" Margin="0,0,10,0"/>
-                                        <TextBlock Grid.Column="1" Text="{Binding InstalledSizeText}" Style="{StaticResource H3}"
-                                                   Foreground="{StaticResource AccentBrush}" VerticalAlignment="Bottom"/>
-                                    </Grid>
-
-                                    <!-- Drive meter: this game / everything else / free -->
-                                    <StackPanel Visibility="{Binding HasStorageMeter, Converter={StaticResource BoolToVisibilityConverter}}">
-                                        <Border CornerRadius="{StaticResource RadiusXs}" Height="10" ClipToBounds="True"
-                                                Background="{StaticResource SurfaceInputBrush}" Margin="0,0,0,9">
-                                            <Grid>
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="{Binding GameSharePercent, Converter={StaticResource PercentToStarLengthConverter}}"/>
-                                                    <ColumnDefinition Width="{Binding DriveOtherPercent, Converter={StaticResource PercentToStarLengthConverter}}"/>
-                                                    <ColumnDefinition Width="{Binding DriveFreePercent, Converter={StaticResource PercentToStarLengthConverter}}"/>
-                                                </Grid.ColumnDefinitions>
-                                                <Border Grid.Column="0" Background="{StaticResource AccentBrush}" MinWidth="3"/>
-                                                <Border Grid.Column="1" Background="{StaticResource StrongBorderBrush}"/>
-                                                <Border Grid.Column="2" Background="Transparent"/>
-                                            </Grid>
-                                        </Border>
-
-                                        <WrapPanel Orientation="Horizontal" Margin="0,0,0,4">
-                                            <StackPanel Orientation="Horizontal" Margin="0,0,14,4">
-                                                <Ellipse Width="7" Height="7" Fill="{StaticResource AccentBrush}" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                                <TextBlock Text="{DynamicResource String_OverviewMeterThisGame}" Style="{StaticResource Caption}" VerticalAlignment="Center"/>
-                                            </StackPanel>
-                                            <StackPanel Orientation="Horizontal" Margin="0,0,14,4">
-                                                <Ellipse Width="7" Height="7" Fill="{StaticResource StrongBorderBrush}" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                                <TextBlock Text="{DynamicResource String_OverviewMeterOther}" Style="{StaticResource Caption}" VerticalAlignment="Center"/>
-                                            </StackPanel>
-                                        </WrapPanel>
-
-                                        <TextBlock Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,0,0,14"
-                                                   Foreground="{StaticResource MutedTextBrush}">
-                                            <Run Text="{Binding DriveLabel, Mode=OneWay}"/>
-                                            <Run Text=" · "/>
-                                            <Run Text="{Binding DriveFreeText, Mode=OneWay}"/>
-                                        </TextBlock>
-                                    </StackPanel>
-
-                                    <TextBlock Text="{DynamicResource String_InstallationDirLabel}" Style="{StaticResource CaptionBold}"
-                                               Foreground="{StaticResource MutedTextBrush}" Margin="0,0,0,6"/>
-                                    <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}" Padding="11,8" Margin="0,0,0,12">
-                                        <TextBlock Text="{Binding Instance.InstallPath}" Style="{StaticResource Caption}"
-                                                   TextTrimming="CharacterEllipsis" ToolTip="{Binding Instance.InstallPath}"/>
-                                    </Border>
-
-                                    <TextBlock Text="{DynamicResource String_PrimaryExecutableLabel}" Style="{StaticResource CaptionBold}"
-                                               Foreground="{StaticResource MutedTextBrush}" Margin="0,0,0,6"/>
-                                    <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}" Padding="11,8" Margin="0,0,0,14">
-                                        <TextBlock Text="{Binding ConfiguredExecutablePath}" Style="{StaticResource Caption}"
-                                                   TextTrimming="CharacterEllipsis" ToolTip="{Binding ConfiguredExecutablePath}"/>
-                                    </Border>
-
-                                    <Button Content="{DynamicResource String_ChangeDirBtn}" Style="{StaticResource SecondaryButton}"
-                                            Padding="14,9" Command="{Binding ChangeInstallPathCommand}"/>
-                                </StackPanel>
-                            </Border>
-
                             <!-- Quick actions -->
                             <Border Style="{StaticResource Card}">
                                 <StackPanel>
                                     <TextBlock Text="{DynamicResource String_QuickActionsTitle}" Style="{StaticResource H3}" Margin="0,0,0,12"/>
                                     <Button Style="{StaticResource SecondaryButton}" Padding="14,9" Margin="0,0,0,8" Command="{Binding OpenFolderCommand}">
                                         <StackPanel Orientation="Horizontal">
-                                            <TextBlock Text="📁 "/>
-                                            <TextBlock Text="{DynamicResource String_OpenGameFolder}"/>
+                                            <Path Data="{StaticResource IconFolder}" Fill="{StaticResource PrimaryTextBrush}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                            <TextBlock Text="{DynamicResource String_OpenGameFolder}" VerticalAlignment="Center"/>
                                         </StackPanel>
                                     </Button>
                                     <Button Style="{StaticResource SecondaryButton}" Padding="14,9" Margin="0,0,0,8" Command="{Binding OpenShortcutModalCommand}">
@@ -1312,12 +1703,48 @@
                         </StackPanel>
                     </Grid>
                 </StackPanel>
-                <!-- ── 2. VERSION TAB (four intent-based download modes) ── -->
+                <!-- ── 2. VERSION TAB (one-click install first, advanced modes behind toggle) ── -->
                 <StackPanel controls:Reveal.OnShow="True" Visibility="{Binding SelectedTab, Converter={StaticResource StringMatchToVisibilityConverter}, ConverterParameter=Files}">
 
                     <TextBlock Text="{DynamicResource String_VersionPaneTitle}" Style="{StaticResource H2}"/>
                     <TextBlock Text="{DynamicResource String_VersionPaneDesc}" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,5,0,14"/>
 
+                    <!-- Beginner-friendly One-Click Install / Update Hero Card -->
+                    <Border Style="{StaticResource Card}" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1" Margin="0,0,0,12">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,16,0">
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                                    <TextBlock Text="{Binding SelectedDepotsSize}" Style="{StaticResource H3}" Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center"/>
+                                    <Border Background="{StaticResource SuccessBgBrush}" BorderBrush="{StaticResource SuccessBorderBrush}"
+                                            BorderThickness="1" CornerRadius="{StaticResource RadiusSm}" Padding="8,2" Margin="10,0,0,0" VerticalAlignment="Center">
+                                        <TextBlock Text="{DynamicResource String_VersionAutoBadge}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource SuccessBrush}"/>
+                                    </Border>
+                                </StackPanel>
+                                <TextBlock Text="{Binding AutoSelectionSummary}" Style="{StaticResource BodyMedium}" TextWrapping="Wrap"/>
+                                <TextBlock Text="{Binding LatestBuildDateText}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" Margin="0,3,0,0"/>
+                            </StackPanel>
+                            <Button Grid.Column="1" Content="{Binding QuickInstallTabButtonText}"
+                                    Style="{StaticResource PrimaryButton}" Padding="20,12" VerticalAlignment="Center"
+                                    Command="{Binding QuickInstallFromTabCommand}"
+                                    IsEnabled="{Binding CanQuickInstallFromTab}"/>
+                        </Grid>
+                    </Border>
+
+                    <!-- Advanced Toggle for branches, curated presets, rollback & depots -->
+                    <Button Style="{StaticResource GhostButton}"
+                            Command="{Binding ToggleInstallTabAdvancedCommand}"
+                            HorizontalAlignment="Left" Padding="4,4" Margin="0,0,0,10" Cursor="Hand">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock Text="{Binding InstallTabAdvancedChevron}" FontSize="10" Margin="0,0,6,0" VerticalAlignment="Center" Foreground="{StaticResource AccentBrush}"/>
+                            <TextBlock Text="{DynamicResource String_InstallTabAdvancedToggle}" FontWeight="SemiBold" FontSize="12" Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center"/>
+                        </StackPanel>
+                    </Button>
+
+                    <StackPanel Visibility="{Binding IsInstallTabAdvancedExpanded, Converter={StaticResource BoolToVisibilityConverter}}">
                     <!-- ═══ MODE PICKER ═══ -->
                     <UniformGrid Rows="1" Margin="0,0,0,16">
                         <RadioButton Style="{StaticResource VersionModeCard}"
@@ -1499,7 +1926,7 @@
                                     <TextBlock Style="{StaticResource BodyMedium}">
                                         <Run Text="{Binding SelectedDepotsCount, Mode=OneWay}"/>
                                         <Run Text="{DynamicResource String_VersionDepotsSelectedSuffix}"/>
-                                        <Run Text=" — "/>
+                                        <Run Text=" · "/>
                                         <Run Text="{Binding SelectedDepotsSize, Mode=OneWay}" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}"/>
                                     </TextBlock>
                                     <TextBlock Text="{DynamicResource String_VersionLayersNotice}" Style="{StaticResource Caption}" TextWrapping="Wrap" Margin="0,4,0,0"/>
@@ -1950,6 +2377,8 @@
                                         IsEnabled="{Binding IsCustomBuildValid}"/>
                             </Grid>
                         </Border>
+                    </StackPanel>
+
                     </StackPanel>
 
                 </StackPanel>
@@ -3462,7 +3891,7 @@
                                         ToolTip="{DynamicResource String_ConfigureReFixTooltip}"
                                         IsEnabled="{Binding IsEmulatorInstalled}">
                                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                        <TextBlock Text="⚙ " FontSize="12" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                        <Path Data="{StaticResource IconSettings}" Fill="{StaticResource PrimaryTextBrush}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
                                         <TextBlock Text="{DynamicResource String_Configure}" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"/>
                                     </StackPanel>
                                     <Button.Style>
@@ -3490,7 +3919,7 @@
                                 <TextBlock Text="{DynamicResource String_ActiveFixLayersTitle}" Style="{StaticResource H2}"/>
                                 <Border Background="{StaticResource SuccessBgBrush}" BorderBrush="{StaticResource SuccessBrush}" BorderThickness="1"
                                         CornerRadius="{StaticResource RadiusXs}" Padding="8,2" Margin="12,0,0,0" VerticalAlignment="Center">
-                                    <TextBlock Text="{Binding NonOnlineInstalledFixLayers.Count, StringFormat='{}{0} Stacked Layers'}"
+                                    <TextBlock Text="{Binding NonOnlineInstalledFixLayers.Count, StringFormat={StaticResource String_ActiveFixLayersCountFormat}}"
                                                FontSize="11" FontWeight="Bold" Foreground="{StaticResource SuccessBrush}"/>
                                 </Border>
                             </StackPanel>
@@ -3518,9 +3947,11 @@
                                                             <TextBlock Text="{Binding TagsSummary}" FontSize="10" FontWeight="Bold" Foreground="{StaticResource AccentBrush}"/>
                                                         </Border>
                                                     </StackPanel>
-                                                    <StackPanel Orientation="Horizontal">
-                                                        <TextBlock Text="{Binding DeployedFiles.Count, StringFormat='📁 {0} managed files'}" Style="{StaticResource Caption}" Margin="0,0,14,0"/>
-                                                        <TextBlock Text="{Binding InstalledAt, StringFormat='🕒 Installed: {0:yyyy-MM-dd HH:mm}'}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" Margin="0,4,0,0"/>
+                                                    <StackPanel Orientation="Horizontal" Margin="0,4,0,0">
+                                                        <Path Data="{StaticResource IconFolder}" Fill="{StaticResource MutedTextBrush}" Width="11" Height="11" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                                                        <TextBlock Text="{Binding DeployedFiles.Count, StringFormat='{}{0} managed files'}" Style="{StaticResource Caption}" Margin="0,0,14,0" VerticalAlignment="Center"/>
+                                                        <Path Data="{StaticResource IconCalendar}" Fill="{StaticResource MutedTextBrush}" Width="11" Height="11" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,5,0"/>
+                                                        <TextBlock Text="{Binding InstalledAt, StringFormat='Installed: {0:yyyy-MM-dd HH:mm}'}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center"/>
                                                     </StackPanel>
                                                 </StackPanel>
 
@@ -3633,9 +4064,27 @@
                                                         <Border Background="{StaticResource InfoBgBrush}" BorderBrush="{StaticResource InfoBrush}" BorderThickness="1" CornerRadius="{StaticResource RadiusXs}" Padding="6,2" Margin="0,0,8,0">
                                                             <TextBlock Text="{Binding BadgeText}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource InfoBrush}"/>
                                                         </Border>
-                                                        <Border Background="{StaticResource SurfaceCardBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="6,2"
+                                                        <Border Background="{StaticResource SurfaceCardBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="6,2" Margin="0,0,6,0"
                                                                 Visibility="{Binding HasEnoughVotesForScore, Converter={StaticResource BoolToVisibilityConverter}}">
                                                             <TextBlock Text="{Binding ScorePercentage, StringFormat='{}{0:F0}% Positive'}" FontSize="11" FontWeight="Bold" Foreground="{StaticResource SuccessBrush}"/>
+                                                        </Border>
+                                                        <Border Background="{StaticResource SurfaceCardBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="6,2"
+                                                                ToolTip="{DynamicResource String_LastWeekMajorityTooltip}"
+                                                                Visibility="{Binding HasLastWeekTrend, Converter={StaticResource BoolToVisibilityConverter}}">
+                                                            <TextBlock FontSize="11" FontWeight="Bold">
+                                                                <TextBlock.Style>
+                                                                    <Style TargetType="TextBlock">
+                                                                        <Setter Property="Text" Value="{Binding LastWeekMajorityPercent, StringFormat='↓ {0}%'}"/>
+                                                                        <Setter Property="Foreground" Value="{StaticResource DangerBrush}"/>
+                                                                        <Style.Triggers>
+                                                                            <DataTrigger Binding="{Binding IsLastWeekMajorityPositive}" Value="True">
+                                                                                <Setter Property="Text" Value="{Binding LastWeekMajorityPercent, StringFormat='↑ {0}%'}"/>
+                                                                                <Setter Property="Foreground" Value="{StaticResource SuccessBrush}"/>
+                                                                            </DataTrigger>
+                                                                        </Style.Triggers>
+                                                                    </Style>
+                                                                </TextBlock.Style>
+                                                            </TextBlock>
                                                         </Border>
                                                     </StackPanel>
 
@@ -3964,7 +4413,18 @@
                             <TextBlock Text="{DynamicResource String_CustomLaunchArgsLabel}" Style="{StaticResource CaptionBold}" Margin="0,0,0,6"/>
                             <TextBox Style="{StaticResource DarkTextBox}" Text="{Binding CustomLaunchArgs, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,20"/>
 
-                            <Button Content="{DynamicResource String_SaveSettingsAliasBtn}" Style="{StaticResource PrimaryButton}" Padding="20,10" HorizontalAlignment="Left" Command="{Binding SaveSettingsCommand}"/>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,0">
+                                <Button Content="{DynamicResource String_SaveSettingsAliasBtn}" Style="{StaticResource PrimaryButton}" Padding="20,10" Margin="0,0,10,0" HorizontalAlignment="Left" Command="{Binding SaveSettingsCommand}"/>
+                                <Button Style="{StaticResource SecondaryButton}" Padding="16,10" Command="{Binding MoveInstallationCommand}"
+                                        IsEnabled="{Binding IsMovingInstance, Converter={StaticResource InverseBoolConverter}}">
+                                    <StackPanel Orientation="Horizontal">
+                                        <Path Data="{StaticResource IconFolder}" Fill="{StaticResource PrimaryTextBrush}" Stretch="Uniform" Width="13" Height="13" Margin="0,0,8,0"/>
+                                        <TextBlock Text="{DynamicResource String_MoveInstanceBtn}"/>
+                                    </StackPanel>
+                                </Button>
+                            </StackPanel>
+                            <TextBlock Text="{Binding MoveStatusMessage}" Style="{StaticResource Caption}" Margin="0,8,0,0"
+                                       Visibility="{Binding MoveStatusMessage, Converter={StaticResource NullToVisibilityConverter}}"/>
                         </StackPanel>
                     </Border>
 
@@ -5320,7 +5780,10 @@
                                 <StackPanel Grid.Column="0" VerticalAlignment="Center">
                                     <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
                                         <Border Background="{StaticResource SurfaceCardBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1" CornerRadius="{StaticResource RadiusXs}" Padding="8,2">
-                                            <TextBlock Text="{Binding InstallModalRequiredSpaceText, StringFormat='📦 {0}'}" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource PrimaryTextBrush}"/>
+                                            <StackPanel Orientation="Horizontal">
+                                                <Path Data="{StaticResource IconDownload}" Fill="{StaticResource AccentBrush}" Width="10" Height="10" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                                <TextBlock Text="{Binding InstallModalRequiredSpaceText}" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource PrimaryTextBrush}" VerticalAlignment="Center"/>
+                                            </StackPanel>
                                         </Border>
                                     </StackPanel>
                                     <TextBlock Text="{Binding InstallModalGameTitle}" Style="{StaticResource H2}" FontSize="20" Margin="0,0,0,4"
@@ -5357,249 +5820,9 @@
                                            Style="{StaticResource Caption}" Foreground="{StaticResource DangerBrush}" TextWrapping="Wrap"/>
                             </Border>
 
-                            <Separator Margin="0,4,0,14" Background="{StaticResource SubtleBorderBrush}"/>
-
-                            <!-- 2. Target Version (Recommended [only if available], Latest, Custom) -->
-                            <TextBlock Text="{DynamicResource String_InstallModalVersionTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,8"/>
-
-                            <UniformGrid Rows="1" Margin="0,0,0,8">
-                                <!-- Option 1: Recommended (Curated) - Only visible if available for this game -->
-                                <RadioButton Style="{StaticResource VersionModeCard}"
-                                             GroupName="InstallModalVersionGroup"
-                                             controls:ToggleableRadio.AllowUncheck="True"
-                                             Visibility="{Binding InstallModalHasRecommendedVersion, Converter={StaticResource BoolToVisibilityConverter}}"
-                                             IsChecked="{Binding IsInstallModalVersionRecommended, Mode=TwoWay}">
-                                    <StackPanel>
-                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,3">
-                                            <Path Data="{StaticResource IconStar}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
-                                                  Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                            <TextBlock Text="{DynamicResource String_InstallModalVersionRecommended}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"
-                                                       TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
-                                            <Border Background="{StaticResource AccentTranslucentBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="4,1" Margin="6,0,0,0">
-                                                <TextBlock Text="{DynamicResource String_UiVerified}" FontSize="8" FontWeight="Bold" Foreground="{StaticResource AccentBrush}"/>
-                                            </Border>
-                                        </StackPanel>
-                                        <TextBlock Text="{DynamicResource String_InstallModalVersionRecommendedDesc}"
-                                                   Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
-                                                   TextWrapping="Wrap" MinHeight="28" TextTrimming="CharacterEllipsis"/>
-                                    </StackPanel>
-                                </RadioButton>
-
-                                <!-- Option 2: Latest -->
-                                <RadioButton Style="{StaticResource VersionModeCard}"
-                                             GroupName="InstallModalVersionGroup"
-                                             controls:ToggleableRadio.AllowUncheck="True"
-                                             IsChecked="{Binding IsInstallModalVersionLatest, Mode=TwoWay}">
-                                    <StackPanel>
-                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,3">
-                                            <Path Data="{StaticResource IconRefresh}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
-                                                  Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                            <TextBlock Text="{DynamicResource String_InstallModalVersionLatest}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"/>
-                                            <Border Background="{StaticResource SurfaceCardBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1" CornerRadius="{StaticResource RadiusXs}" Padding="4,1" Margin="6,0,0,0">
-                                                <TextBlock Text="Steam" FontSize="8" FontWeight="SemiBold" Foreground="{StaticResource SecondaryTextBrush}"/>
-                                            </Border>
-                                        </StackPanel>
-                                        <TextBlock Text="{DynamicResource String_InstallModalVersionLatestDesc}"
-                                                   Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
-                                                   TextWrapping="Wrap" MinHeight="28" TextTrimming="CharacterEllipsis"/>
-                                    </StackPanel>
-                                </RadioButton>
-
-                                <!-- Option 3: Custom -->
-                                <RadioButton Style="{StaticResource VersionModeCard}"
-                                             GroupName="InstallModalVersionGroup"
-                                             controls:ToggleableRadio.AllowUncheck="True"
-                                             IsChecked="{Binding IsInstallModalVersionCustom, Mode=TwoWay}">
-                                    <StackPanel>
-                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,3">
-                                            <Path Data="{StaticResource IconFilter}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
-                                                  Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                            <TextBlock Text="{DynamicResource String_InstallModalVersionCustom}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"/>
-                                        </StackPanel>
-                                        <TextBlock Text="{DynamicResource String_InstallModalVersionCustomDesc}"
-                                                   Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
-                                                   TextWrapping="Wrap" MinHeight="28" TextTrimming="CharacterEllipsis"/>
-                                    </StackPanel>
-                                </RadioButton>
-                            </UniformGrid>
-
-                            <!-- Detail panel depending on selected version mode -->
-                            <!-- If Recommended is selected -->
-                            <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1"
-                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14"
-                                    Visibility="{Binding IsInstallModalVersionRecommended, Converter={StaticResource BoolToVisibilityConverter}}">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-                                    <StackPanel Grid.Column="0">
-                                        <!-- More than one admin preset: pick which recommended version to install -->
-                                        <ComboBox Style="{StaticResource DarkComboBox}" Margin="0,0,0,6"
-                                                  AutomationProperties.Name="{DynamicResource String_InstallModalPresetPicker}"
-                                                  ItemsSource="{Binding InstallModalPresets}"
-                                                  SelectedItem="{Binding SelectedInstallModalPreset, Mode=TwoWay}"
-                                                  DisplayMemberPath="DisplayName"
-                                                  Visibility="{Binding HasMultipleInstallModalPresets, Converter={StaticResource BoolToVisibilityConverter}}"/>
-                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
-                                            <TextBlock Text="{Binding CuratedBuildIdText, StringFormat='Build {0}'}" FontWeight="SemiBold" FontSize="12" Foreground="{StaticResource PrimaryTextBrush}"/>
-                                            <TextBlock Text="{Binding CuratedSummaryText, StringFormat=' · {0}'}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-                                        </StackPanel>
-                                        <TextBlock Text="{Binding CuratedNotesText}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
-                                                   Visibility="{Binding HasCuratedNotes, Converter={StaticResource BoolToVisibilityConverter}}"
-                                                   TextWrapping="Wrap" Margin="0,2,0,0"/>
-                                        <TextBlock Text="{Binding InstallModalPresetExtrasText}" Style="{StaticResource Caption}" Foreground="{StaticResource PrimaryTextBrush}"
-                                                   Visibility="{Binding HasInstallModalPresetExtras, Converter={StaticResource BoolToVisibilityConverter}}"
-                                                   TextWrapping="Wrap" Margin="0,4,0,0"/>
-                                    </StackPanel>
-                                    <Border Grid.Column="1" Background="{StaticResource AccentTranslucentBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="8,3" VerticalAlignment="Center">
-                                        <TextBlock Text="{DynamicResource String_InstallModalRecommendedBadge}" FontSize="9" FontWeight="Bold" Foreground="{StaticResource AccentBrush}"/>
-                                    </Border>
-                                </Grid>
-                            </Border>
-
-                            <!-- If Latest is selected -->
-                            <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
-                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14"
-                                    Visibility="{Binding IsInstallModalVersionLatest, Converter={StaticResource BoolToVisibilityConverter}}">
-                                <Grid VerticalAlignment="Center">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Path Grid.Column="0" Data="{StaticResource IconCheck}" Fill="{StaticResource SuccessBrush}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                    <TextBlock Grid.Column="1" TextWrapping="Wrap" Text="{DynamicResource String_InstallModalLatestInfo}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"/>
-                                </Grid>
-                            </Border>
-
-                            <!-- If Custom is selected: Show Branch ComboBox -->
-                            <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
-                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,10" Margin="0,0,0,14"
-                                    Visibility="{Binding IsInstallModalVersionCustom, Converter={StaticResource BoolToVisibilityConverter}}">
-                                <StackPanel AllowDrop="True" Drop="DepotDropZone_Drop" DragOver="DepotDropZone_DragOver">
-                                    <TextBlock Text="{DynamicResource String_InstallModalCustomBranchLabel}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" Margin="0,0,0,6"/>
-                                    <ComboBox Style="{StaticResource DarkComboBox}"
-                                              IsEditable="True"
-                                              ItemsSource="{Binding InstallModalAvailableBranches}"
-                                              SelectedItem="{Binding InstallModalSelectedBranch, UpdateSourceTrigger=PropertyChanged}"
-                                              Text="{Binding InstallModalSelectedBranch, UpdateSourceTrigger=PropertyChanged}"/>
-
-                                    <!-- Per-depot manifests, the same table the Game Version tab's
-                                         Custom mode edits, so "Custom" means the same thing in both. -->
-                                    <Separator Margin="0,14,0,12" Background="{StaticResource SubtleBorderBrush}"/>
-
-                                    <Grid Margin="0,0,0,10">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*" MinWidth="110"/>
-                                            <ColumnDefinition Width="10"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-                                        <StackPanel Grid.Column="0">
-                                            <TextBlock Text="{DynamicResource String_VersionCustomBuildIdLabel}" Style="{StaticResource CaptionBold}"
-                                                       TextTrimming="CharacterEllipsis" Margin="0,0,0,5"/>
-                                            <TextBox Style="{StaticResource DarkTextBox}" MinHeight="32"
-                                                     VerticalContentAlignment="Center"
-                                                     Text="{Binding CustomVersionBuildId, UpdateSourceTrigger=PropertyChanged}"/>
-                                        </StackPanel>
-                                        <StackPanel Grid.Column="2" VerticalAlignment="Bottom">
-                                            <Button Content="{DynamicResource String_ImportFromManifestFilesBtn}"
-                                                    Style="{StaticResource SecondaryButton}" Padding="12,7" MinHeight="32"
-                                                    Command="{Binding ImportManifestFilesDirectlyCommand}"/>
-                                        </StackPanel>
-                                    </Grid>
-
-                                    <TextBlock Text="{DynamicResource String_VersionCustomNoDepots}"
-                                               Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}"
-                                               HorizontalAlignment="Center" Margin="0,6,0,6" TextWrapping="Wrap"
-                                               Visibility="{Binding InstallModalDepots.Count, Converter={StaticResource ZeroToVisibilityConverter}}"/>
-
-                                    <Border Background="{StaticResource SurfaceCardBrush}" BorderBrush="{StaticResource SubtleBorderBrush}"
-                                            BorderThickness="1" CornerRadius="{StaticResource RadiusMd}" MaxHeight="190"
-                                            Visibility="{Binding InstallModalDepots.Count, Converter={StaticResource NullToVisibilityConverter}}">
-                                        <ScrollViewer VerticalScrollBarVisibility="Auto">
-                                            <ItemsControl ItemsSource="{Binding InstallModalDepots}">
-                                                <ItemsControl.ItemTemplate>
-                                                    <DataTemplate>
-                                                        <Border BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="0,0,0,1" Padding="10,8">
-                                                            <Grid>
-                                                                <Grid.ColumnDefinitions>
-                                                                    <ColumnDefinition Width="1.1*" MinWidth="90"/>
-                                                                    <ColumnDefinition Width="1.5*" MinWidth="120"/>
-                                                                    <ColumnDefinition Width="Auto"/>
-                                                                </Grid.ColumnDefinitions>
-
-                                                                <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
-                                                                    <TextBlock Text="{Binding DisplayName}" Style="{StaticResource BodySmall}" TextTrimming="CharacterEllipsis"/>
-                                                                    <TextBlock Style="{StaticResource Caption}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis">
-                                                                        <Run Text="{Binding Depot.DepotId, Mode=OneWay}"/>
-                                                                        <Run Text=" · "/>
-                                                                        <Run Text="{Binding PlatformTag, Mode=OneWay}"/>
-                                                                        <Run Text=" · "/>
-                                                                        <Run Text="{Binding ArchitectureTag, Mode=OneWay}"/>
-                                                                    </TextBlock>
-                                                                </StackPanel>
-
-                                                                <ComboBox Grid.Column="1" Style="{StaticResource CompactDarkComboBox}"
-                                                                          IsEditable="True" Margin="0,0,10,0" VerticalAlignment="Center"
-                                                                          ItemsSource="{Binding KnownManifestVersions}"
-                                                                          SelectedItem="{Binding SelectedManifestOption}"
-                                                                          TextSearch.TextPath="ManifestIdString"
-                                                                          Text="{Binding ManifestInputText, UpdateSourceTrigger=PropertyChanged}"
-                                                                          ToolTip="{DynamicResource String_SelectManifestVersion}"/>
-
-                                                                <Border Grid.Column="2" Background="{StaticResource SurfaceInputBrush}"
-                                                                        BorderBrush="{Binding AvailabilityBadgeColor}" BorderThickness="1"
-                                                                        CornerRadius="{StaticResource RadiusSm}" Padding="7,3" VerticalAlignment="Center">
-                                                                    <TextBlock Text="{Binding AvailabilityStatus}" FontSize="10" FontWeight="SemiBold"
-                                                                               Foreground="{Binding AvailabilityBadgeColor}"/>
-                                                                </Border>
-                                                            </Grid>
-                                                        </Border>
-                                                    </DataTemplate>
-                                                </ItemsControl.ItemTemplate>
-                                            </ItemsControl>
-                                        </ScrollViewer>
-                                    </Border>
-
-                                    <TextBlock Text="{DynamicResource String_VersionCustomDropHint}" Style="{StaticResource Caption}"
-                                               Foreground="{StaticResource MutedTextBrush}" TextWrapping="Wrap"
-                                               HorizontalAlignment="Center" TextAlignment="Center" Margin="0,8,0,0"/>
-
-                                    <Border CornerRadius="{StaticResource RadiusMd}" Padding="10,8" Margin="0,10,0,0" BorderThickness="1"
-                                            Visibility="{Binding CustomBuildValidationMessage, Converter={StaticResource NullToVisibilityConverter}}">
-                                        <Border.Style>
-                                            <Style TargetType="Border">
-                                                <Setter Property="Background" Value="{StaticResource DangerBgBrush}"/>
-                                                <Setter Property="BorderBrush" Value="{StaticResource DangerBorderBrush}"/>
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding IsCustomBuildValid}" Value="True">
-                                                        <Setter Property="Background" Value="{StaticResource SuccessBgBrush}"/>
-                                                        <Setter Property="BorderBrush" Value="{StaticResource SuccessBorderBrush}"/>
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </Border.Style>
-                                        <TextBlock Text="{Binding CustomBuildValidationMessage}" TextWrapping="Wrap" FontSize="11">
-                                            <TextBlock.Style>
-                                                <Style TargetType="TextBlock" BasedOn="{StaticResource Body}">
-                                                    <Setter Property="Foreground" Value="{StaticResource DangerBrush}"/>
-                                                    <Style.Triggers>
-                                                        <DataTrigger Binding="{Binding IsCustomBuildValid}" Value="True">
-                                                            <Setter Property="Foreground" Value="{StaticResource SuccessBrush}"/>
-                                                        </DataTrigger>
-                                                    </Style.Triggers>
-                                                </Style>
-                                            </TextBlock.Style>
-                                        </TextBlock>
-                                    </Border>
-                                </StackPanel>
-                            </Border>
-
-                            <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
-
                             <!-- No depots found for this title -->
                             <Border Background="{StaticResource DangerBgBrush}" BorderBrush="{StaticResource DangerBorderBrush}" BorderThickness="1"
-                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,10" Margin="0,0,0,14"
+                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,10" Margin="0,4,0,12"
                                     Visibility="{Binding InstallModalHasNoDepots, Converter={StaticResource BoolToVisibilityConverter}}">
                                 <StackPanel>
                                     <Grid Margin="0,0,0,3">
@@ -5615,58 +5838,12 @@
                                 </StackPanel>
                             </Border>
 
-                            <!-- 3. Game Emulator -->
+                            <Separator Margin="0,4,0,12" Background="{StaticResource SubtleBorderBrush}"/>
+
+                            <!-- 2. Essential Play Mode (ReFix Mixed highlighted first for 1-click multiplayer/offline setup) -->
                             <TextBlock Text="{DynamicResource String_InstallModalEmulatorSelectorTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,8"/>
-                            <UniformGrid Columns="3" Margin="0,0,0,2">
-                                <!-- Option 1: None / Vanilla -->
-                                <RadioButton Style="{StaticResource VersionModeCard}"
-                                             GroupName="InstallModalEmulatorGroup"
-                                             controls:ToggleableRadio.AllowUncheck="True"
-                                             IsChecked="{Binding IsInstallModalEmulatorNone, Mode=TwoWay}"
-                                             Margin="0,0,4,6">
-                                    <StackPanel>
-                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,3">
-                                            <Path Data="{StaticResource IconSteam}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
-                                                  Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                            <TextBlock Text="{DynamicResource String_InstallModalEmulatorNone}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"/>
-                                        </StackPanel>
-                                        <TextBlock Text="{DynamicResource String_InstallModalEmulatorNoneDesc}"
-                                                   Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
-                                                   TextWrapping="Wrap" MinHeight="28" TextTrimming="CharacterEllipsis"/>
-                                    </StackPanel>
-                                </RadioButton>
-
-                                <!-- Option 2: ReFix Online (Steam Spacewar) -->
-                                <RadioButton Style="{StaticResource VersionModeCard}"
-                                             GroupName="InstallModalEmulatorGroup"
-                                             controls:ToggleableRadio.AllowUncheck="True"
-                                             IsChecked="{Binding IsInstallModalEmulatorValve, Mode=TwoWay}"
-                                             Margin="2,0,2,6">
-                                    <StackPanel>
-                                        <Grid Margin="0,0,0,3">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                            </Grid.ColumnDefinitions>
-                                            <StackPanel Grid.Column="0" Orientation="Horizontal">
-                                                <Path Data="{StaticResource IconEmulator}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
-                                                      Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                                <TextBlock Text="{DynamicResource String_InstallModalEmulatorValve}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"
-                                                           TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
-                                            </StackPanel>
-                                            <Border Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="4,0,0,0"
-                                                    Background="{StaticResource AccentTranslucentBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="5,1"
-                                                    Visibility="{Binding IsValveRecommendedForGame, Converter={StaticResource BoolToVisibilityConverter}}">
-                                                <TextBlock Text="{DynamicResource String_InstallModalRecommendedBadge}" FontSize="8" FontWeight="Bold" Foreground="{StaticResource AccentBrush}"/>
-                                            </Border>
-                                        </Grid>
-                                        <TextBlock Text="{DynamicResource String_InstallModalEmulatorValveDesc}"
-                                                   Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
-                                                   TextWrapping="Wrap" MinHeight="28" TextTrimming="CharacterEllipsis"/>
-                                    </StackPanel>
-                                </RadioButton>
-
-                                <!-- Option 3: ReFix LAN -->
+                            <UniformGrid Columns="2" Margin="-3,0,-3,4">
+                                <!-- Option 1: ReFix Mixed (default recommended) -->
                                 <RadioButton Style="{StaticResource VersionModeCard}"
                                              GroupName="InstallModalEmulatorGroup"
                                              controls:ToggleableRadio.AllowUncheck="True"
@@ -5696,7 +5873,37 @@
                                     </StackPanel>
                                 </RadioButton>
 
-                                <!-- Option 3b: ReFix LAN Offline (the previous LAN build, local network only) -->
+                                <!-- Option 2: ReFix Online (Steam Spacewar) -->
+                                <RadioButton Style="{StaticResource VersionModeCard}"
+                                             GroupName="InstallModalEmulatorGroup"
+                                             controls:ToggleableRadio.AllowUncheck="True"
+                                             IsChecked="{Binding IsInstallModalEmulatorValve, Mode=TwoWay}"
+                                             Margin="3,0,3,6">
+                                    <StackPanel>
+                                        <Grid Margin="0,0,0,3">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0" Orientation="Horizontal">
+                                                <Path Data="{StaticResource IconEmulator}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
+                                                      Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                                <TextBlock Text="{DynamicResource String_InstallModalEmulatorValve}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"
+                                                           TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
+                                            </StackPanel>
+                                            <Border Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="4,0,0,0"
+                                                    Background="{StaticResource AccentTranslucentBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="5,1"
+                                                    Visibility="{Binding IsValveRecommendedForGame, Converter={StaticResource BoolToVisibilityConverter}}">
+                                                <TextBlock Text="{DynamicResource String_InstallModalRecommendedBadge}" FontSize="8" FontWeight="Bold" Foreground="{StaticResource AccentBrush}"/>
+                                            </Border>
+                                        </Grid>
+                                        <TextBlock Text="{DynamicResource String_InstallModalEmulatorValveDesc}"
+                                                   Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
+                                                   TextWrapping="Wrap" MinHeight="28" TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+                                </RadioButton>
+
+                                <!-- Option 3: ReFix LAN Offline -->
                                 <RadioButton Style="{StaticResource VersionModeCard}"
                                              GroupName="InstallModalEmulatorGroup"
                                              controls:ToggleableRadio.AllowUncheck="True"
@@ -5715,13 +5922,31 @@
                                     </StackPanel>
                                 </RadioButton>
 
-                                <!-- Option 4: Game-Specific Online Fix (Only visible if available) -->
+                                <!-- Option 4: None / Vanilla -->
+                                <RadioButton Style="{StaticResource VersionModeCard}"
+                                             GroupName="InstallModalEmulatorGroup"
+                                             controls:ToggleableRadio.AllowUncheck="True"
+                                             IsChecked="{Binding IsInstallModalEmulatorNone, Mode=TwoWay}"
+                                             Margin="3,0,3,6">
+                                    <StackPanel>
+                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,3">
+                                            <Path Data="{StaticResource IconSteam}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
+                                                  Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                            <TextBlock Text="{DynamicResource String_InstallModalEmulatorNone}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                        <TextBlock Text="{DynamicResource String_InstallModalEmulatorNoneDesc}"
+                                                   Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
+                                                   TextWrapping="Wrap" MinHeight="28" TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+                                </RadioButton>
+
+                                <!-- Option 5: Game-Specific Online Fix (Only visible if available) -->
                                 <RadioButton Style="{StaticResource VersionModeCard}"
                                              GroupName="InstallModalEmulatorGroup"
                                              controls:ToggleableRadio.AllowUncheck="True"
                                              Visibility="{Binding HasModalSpecificOnlineFix, Converter={StaticResource BoolToVisibilityConverter}}"
                                              IsChecked="{Binding IsInstallModalEmulatorSpecific, Mode=TwoWay}"
-                                             Margin="3,0,0,6">
+                                             Margin="3,0,3,6">
                                     <StackPanel>
                                         <Grid Margin="0,0,0,3">
                                             <Grid.ColumnDefinitions>
@@ -5746,61 +5971,9 @@
                                 </RadioButton>
                             </UniformGrid>
 
-                            <!-- Emulator detail box depending on selection -->
-                            <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
-                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14"
-                                    Visibility="{Binding IsInstallModalEmulatorNone, Converter={StaticResource BoolToVisibilityConverter}}">
-                                <Grid VerticalAlignment="Center">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Path Grid.Column="0" Data="{StaticResource IconInfo}" Fill="{StaticResource SecondaryTextBrush}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                    <TextBlock Grid.Column="1" TextWrapping="Wrap" Text="{DynamicResource String_InstallModalEmulatorNoneInfo}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"/>
-                                </Grid>
-                            </Border>
-
-                            <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
-                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14"
-                                    Visibility="{Binding IsInstallModalEmulatorValve, Converter={StaticResource BoolToVisibilityConverter}}">
-                                <Grid VerticalAlignment="Center">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Path Grid.Column="0" Data="{StaticResource IconCheck}" Fill="{StaticResource SuccessBrush}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                    <TextBlock Grid.Column="1" TextWrapping="Wrap" Text="{DynamicResource String_InstallModalEmulatorValveInfo}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"/>
-                                </Grid>
-                            </Border>
-
-                            <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
-                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14"
-                                    Visibility="{Binding IsInstallModalEmulatorGoldberg, Converter={StaticResource BoolToVisibilityConverter}}">
-                                <Grid VerticalAlignment="Center">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Path Grid.Column="0" Data="{StaticResource IconCheck}" Fill="{StaticResource SuccessBrush}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                    <TextBlock Grid.Column="1" TextWrapping="Wrap" Text="{DynamicResource String_InstallModalEmulatorGoldbergInfo}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"/>
-                                </Grid>
-                            </Border>
-
-                            <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
-                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14"
-                                    Visibility="{Binding IsInstallModalEmulatorLanOffline, Converter={StaticResource BoolToVisibilityConverter}}">
-                                <Grid VerticalAlignment="Center">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Path Grid.Column="0" Data="{StaticResource IconCheck}" Fill="{StaticResource SuccessBrush}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                    <TextBlock Grid.Column="1" TextWrapping="Wrap" Text="{DynamicResource String_InstallModalEmulatorLanOfflineInfo}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"/>
-                                </Grid>
-                            </Border>
-
+                            <!-- Game-specific fix variant picker (only shown when Online-Fix is chosen) -->
                             <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1"
-                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,10" Margin="0,0,0,14"
+                                    CornerRadius="{StaticResource RadiusMd}" Padding="12,10" Margin="0,0,0,10"
                                     Visibility="{Binding IsInstallModalEmulatorSpecific, Converter={StaticResource BoolToVisibilityConverter}}">
                                 <StackPanel>
                                     <Grid Margin="0,0,0,6" Visibility="{Binding OnlineGameFixes.Count, Converter={StaticResource NullToVisibilityConverter}}">
@@ -5826,93 +5999,303 @@
                                         </Grid.ColumnDefinitions>
                                         <Path Grid.Column="0" Data="{StaticResource IconCheck}" Fill="{StaticResource SuccessBrush}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
                                         <TextBlock Grid.Column="1" TextWrapping="Wrap" Text="{Binding SelectedModalSpecificGameFix.Name, StringFormat={StaticResource String_InstallModalSpecificFixInfo}}"
-                                        Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"/>
+                                                   Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"/>
                                     </Grid>
                                 </StackPanel>
                             </Border>
 
-                            <!-- Layerable fixes: bypasses, hypervisor fixes and anything else
-                                 that is not an online fix. These sit on top of whatever emulator
-                                 was chosen above, ReFix included, and several can apply at once —
-                                 so they are tick boxes, not another radio. -->
-                            <StackPanel Visibility="{Binding InstallModalHasExtraFixes, Converter={StaticResource BoolToVisibilityConverter}}">
-                                <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
+                            <Separator Margin="0,4,0,10" Background="{StaticResource SubtleBorderBrush}"/>
 
-                                <TextBlock Text="{DynamicResource String_InstallModalExtraFixesTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,4"/>
-                                <TextBlock Text="{DynamicResource String_InstallModalExtraFixesDesc}"
-                                           Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
-                                           TextWrapping="Wrap" Margin="0,0,0,8"/>
+                            <!-- Unified Advanced Options Toggle (Version, DLCs, Fixes, Shortcuts, .ini, Prerequisites) -->
+                            <Button Style="{StaticResource GhostButton}"
+                                    Command="{Binding ToggleInstallModalAdvancedCommand}"
+                                    HorizontalAlignment="Left" Padding="4,4" Margin="0,0,0,6" Cursor="Hand">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="{Binding InstallModalAdvancedChevron}" FontSize="10" Margin="0,0,6,0" VerticalAlignment="Center" Foreground="{StaticResource AccentBrush}"/>
+                                    <TextBlock Text="{DynamicResource String_InstallModalAdvancedToggle}" FontWeight="SemiBold" FontSize="12" Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center"/>
+                                </StackPanel>
+                            </Button>
 
-                                <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14" MaxHeight="130"
-                                        BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1">
-                                    <ScrollViewer VerticalScrollBarVisibility="Auto">
-                                        <ItemsControl ItemsSource="{Binding InstallModalExtraFixes}">
-                                            <ItemsControl.ItemTemplate>
-                                                <DataTemplate>
-                                                    <Grid Margin="0,3,0,3">
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="Auto"/>
-                                                            <ColumnDefinition Width="Auto"/>
-                                                            <ColumnDefinition Width="*"/>
-                                                        </Grid.ColumnDefinitions>
-                                                        <CheckBox Grid.Column="0" IsChecked="{Binding IsSelected, Mode=TwoWay}" Style="{StaticResource DarkCheckBox}" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                                        <Border Grid.Column="1" Background="{StaticResource AccentTranslucentBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="5,1" VerticalAlignment="Center" Margin="0,0,8,0">
-                                                            <TextBlock Text="{Binding Kind}" FontSize="8" FontWeight="Bold" Foreground="{StaticResource AccentBrush}"/>
-                                                        </Border>
-                                                        <StackPanel Grid.Column="2" VerticalAlignment="Center">
-                                                            <TextBlock Text="{Binding Name}" Style="{StaticResource BodySmall}" TextTrimming="CharacterEllipsis"/>
-                                                            <TextBlock Text="{Binding Detail}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" TextTrimming="CharacterEllipsis"/>
-                                                        </StackPanel>
-                                                    </Grid>
-                                                </DataTemplate>
-                                            </ItemsControl.ItemTemplate>
-                                        </ItemsControl>
-                                    </ScrollViewer>
+                            <StackPanel Visibility="{Binding IsInstallModalAdvancedExpanded, Converter={StaticResource BoolToVisibilityConverter}}" Margin="0,4,0,0">
+                                <!-- Target Version (Recommended [only if available], Latest, Custom) -->
+                                <TextBlock Text="{DynamicResource String_InstallModalVersionTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,8"/>
+
+                                <UniformGrid Rows="1" Margin="0,0,0,8">
+                                    <RadioButton Style="{StaticResource VersionModeCard}"
+                                                 GroupName="InstallModalVersionGroup"
+                                                 controls:ToggleableRadio.AllowUncheck="True"
+                                                 Visibility="{Binding InstallModalHasRecommendedVersion, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                 IsChecked="{Binding IsInstallModalVersionRecommended, Mode=TwoWay}">
+                                        <StackPanel>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,3">
+                                                <Path Data="{StaticResource IconStar}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
+                                                      Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                                <TextBlock Text="{DynamicResource String_InstallModalVersionRecommended}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"
+                                                           TextTrimming="CharacterEllipsis" TextWrapping="NoWrap"/>
+                                                <Border Background="{StaticResource AccentTranslucentBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="4,1" Margin="6,0,0,0">
+                                                    <TextBlock Text="{DynamicResource String_UiVerified}" FontSize="8" FontWeight="Bold" Foreground="{StaticResource AccentBrush}"/>
+                                                </Border>
+                                            </StackPanel>
+                                            <TextBlock Text="{DynamicResource String_InstallModalVersionRecommendedDesc}"
+                                                       Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
+                                                       TextWrapping="Wrap" MinHeight="28" TextTrimming="CharacterEllipsis"/>
+                                        </StackPanel>
+                                    </RadioButton>
+
+                                    <RadioButton Style="{StaticResource VersionModeCard}"
+                                                 GroupName="InstallModalVersionGroup"
+                                                 controls:ToggleableRadio.AllowUncheck="True"
+                                                 IsChecked="{Binding IsInstallModalVersionLatest, Mode=TwoWay}">
+                                        <StackPanel>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,3">
+                                                <Path Data="{StaticResource IconRefresh}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
+                                                      Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                                <TextBlock Text="{DynamicResource String_InstallModalVersionLatest}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"/>
+                                                <Border Background="{StaticResource SurfaceCardBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1" CornerRadius="{StaticResource RadiusXs}" Padding="4,1" Margin="6,0,0,0">
+                                                    <TextBlock Text="Steam" FontSize="8" FontWeight="SemiBold" Foreground="{StaticResource SecondaryTextBrush}"/>
+                                                </Border>
+                                            </StackPanel>
+                                            <TextBlock Text="{DynamicResource String_InstallModalVersionLatestDesc}"
+                                                       Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
+                                                       TextWrapping="Wrap" MinHeight="28" TextTrimming="CharacterEllipsis"/>
+                                        </StackPanel>
+                                    </RadioButton>
+
+                                    <RadioButton Style="{StaticResource VersionModeCard}"
+                                                 GroupName="InstallModalVersionGroup"
+                                                 controls:ToggleableRadio.AllowUncheck="True"
+                                                 IsChecked="{Binding IsInstallModalVersionCustom, Mode=TwoWay}">
+                                        <StackPanel>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,3">
+                                                <Path Data="{StaticResource IconFilter}" Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=RadioButton}}"
+                                                      Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,6,0"/>
+                                                <TextBlock Text="{DynamicResource String_InstallModalVersionCustom}" FontWeight="Bold" FontSize="12" VerticalAlignment="Center"/>
+                                            </StackPanel>
+                                            <TextBlock Text="{DynamicResource String_InstallModalVersionCustomDesc}"
+                                                       Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
+                                                       TextWrapping="Wrap" MinHeight="28" TextTrimming="CharacterEllipsis"/>
+                                        </StackPanel>
+                                    </RadioButton>
+                                </UniformGrid>
+
+                                <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1"
+                                        CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14"
+                                        Visibility="{Binding IsInstallModalVersionRecommended, Converter={StaticResource BoolToVisibilityConverter}}">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0">
+                                            <ComboBox Style="{StaticResource DarkComboBox}" Margin="0,0,0,6"
+                                                      AutomationProperties.Name="{DynamicResource String_InstallModalPresetPicker}"
+                                                      ItemsSource="{Binding InstallModalPresets}"
+                                                      SelectedItem="{Binding SelectedInstallModalPreset, Mode=TwoWay}"
+                                                      DisplayMemberPath="DisplayName"
+                                                      Visibility="{Binding HasMultipleInstallModalPresets, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
+                                                <TextBlock Text="{Binding CuratedBuildIdText, StringFormat='Build {0}'}" FontWeight="SemiBold" FontSize="12" Foreground="{StaticResource PrimaryTextBrush}"/>
+                                                <TextBlock Text="{Binding CuratedSummaryText, StringFormat=' · {0}'}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                            </StackPanel>
+                                            <TextBlock Text="{Binding CuratedNotesText}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
+                                                       Visibility="{Binding HasCuratedNotes, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                       TextWrapping="Wrap" Margin="0,2,0,0"/>
+                                            <TextBlock Text="{Binding InstallModalPresetExtrasText}" Style="{StaticResource Caption}" Foreground="{StaticResource PrimaryTextBrush}"
+                                                       Visibility="{Binding HasInstallModalPresetExtras, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                       TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                        </StackPanel>
+                                        <Border Grid.Column="1" Background="{StaticResource AccentTranslucentBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="8,3" VerticalAlignment="Center">
+                                            <TextBlock Text="{DynamicResource String_InstallModalRecommendedBadge}" FontSize="9" FontWeight="Bold" Foreground="{StaticResource AccentBrush}"/>
+                                        </Border>
+                                    </Grid>
                                 </Border>
-                            </StackPanel>
 
-                            <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
+                                <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
+                                        CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14"
+                                        Visibility="{Binding IsInstallModalVersionLatest, Converter={StaticResource BoolToVisibilityConverter}}">
+                                    <Grid VerticalAlignment="Center">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="Auto"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <Path Grid.Column="0" Data="{StaticResource IconCheck}" Fill="{StaticResource SuccessBrush}" Width="12" Height="12" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                        <TextBlock Grid.Column="1" TextWrapping="Wrap" Text="{DynamicResource String_InstallModalLatestInfo}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"/>
+                                    </Grid>
+                                </Border>
 
-                            <!-- 3.5. Emulator Advanced Options (.ini Overrides for ReFix & OnlineFix) -->
-                            <StackPanel Margin="0,0,0,14">
-                                <Button Style="{StaticResource GhostButton}"
-                                        Command="{Binding ToggleInstallModalAdvancedOptionsCommand}"
-                                        HorizontalAlignment="Left"
-                                        Padding="0,3" Margin="0,0,0,4"
-                                        Cursor="Hand">
-                                    <StackPanel Orientation="Horizontal">
-                                        <TextBlock Text="{Binding AdvancedOptionsChevron, FallbackValue='▶'}"
-                                                   FontSize="10" Margin="0,0,6,0" VerticalAlignment="Center"
-                                                   Foreground="{StaticResource AccentBrush}"/>
-                                        <TextBlock Text="{DynamicResource String_InstallModalAdvancedOptions}"
-                                                   FontWeight="SemiBold" FontSize="12"
-                                                   Foreground="{StaticResource AccentBrush}"
-                                                   TextDecorations="Underline" VerticalAlignment="Center"/>
+                                <Border Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
+                                        CornerRadius="{StaticResource RadiusMd}" Padding="12,10" Margin="0,0,0,14"
+                                        Visibility="{Binding IsInstallModalVersionCustom, Converter={StaticResource BoolToVisibilityConverter}}">
+                                    <StackPanel AllowDrop="True" Drop="DepotDropZone_Drop" DragOver="DepotDropZone_DragOver">
+                                        <TextBlock Text="{DynamicResource String_InstallModalCustomBranchLabel}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" Margin="0,0,0,6"/>
+                                        <ComboBox Style="{StaticResource DarkComboBox}"
+                                                  IsEditable="True"
+                                                  ItemsSource="{Binding InstallModalAvailableBranches}"
+                                                  SelectedItem="{Binding InstallModalSelectedBranch, UpdateSourceTrigger=PropertyChanged}"
+                                                  Text="{Binding InstallModalSelectedBranch, UpdateSourceTrigger=PropertyChanged}"/>
+
+                                        <Separator Margin="0,14,0,12" Background="{StaticResource SubtleBorderBrush}"/>
+
+                                        <Grid Margin="0,0,0,10">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" MinWidth="110"/>
+                                                <ColumnDefinition Width="10"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Grid.Column="0">
+                                                <TextBlock Text="{DynamicResource String_VersionCustomBuildIdLabel}" Style="{StaticResource CaptionBold}"
+                                                           TextTrimming="CharacterEllipsis" Margin="0,0,0,5"/>
+                                                <TextBox Style="{StaticResource DarkTextBox}" MinHeight="32"
+                                                         VerticalContentAlignment="Center"
+                                                         Text="{Binding CustomVersionBuildId, UpdateSourceTrigger=PropertyChanged}"/>
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="2" VerticalAlignment="Bottom">
+                                                <Button Content="{DynamicResource String_ImportFromManifestFilesBtn}"
+                                                        Style="{StaticResource SecondaryButton}" Padding="12,7" MinHeight="32"
+                                                        Command="{Binding ImportManifestFilesDirectlyCommand}"/>
+                                            </StackPanel>
+                                        </Grid>
+
+                                        <TextBlock Text="{DynamicResource String_VersionCustomNoDepots}"
+                                                   Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}"
+                                                   HorizontalAlignment="Center" Margin="0,6,0,6" TextWrapping="Wrap"
+                                                   Visibility="{Binding InstallModalDepots.Count, Converter={StaticResource ZeroToVisibilityConverter}}"/>
+
+                                        <Border Background="{StaticResource SurfaceCardBrush}" BorderBrush="{StaticResource SubtleBorderBrush}"
+                                                BorderThickness="1" CornerRadius="{StaticResource RadiusMd}" MaxHeight="190"
+                                                Visibility="{Binding InstallModalDepots.Count, Converter={StaticResource NullToVisibilityConverter}}">
+                                            <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                                <ItemsControl ItemsSource="{Binding InstallModalDepots}">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <Border BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="0,0,0,1" Padding="10,8">
+                                                                <Grid>
+                                                                    <Grid.ColumnDefinitions>
+                                                                        <ColumnDefinition Width="1.1*" MinWidth="90"/>
+                                                                        <ColumnDefinition Width="1.5*" MinWidth="120"/>
+                                                                        <ColumnDefinition Width="Auto"/>
+                                                                    </Grid.ColumnDefinitions>
+
+                                                                    <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,10,0">
+                                                                        <TextBlock Text="{Binding DisplayName}" Style="{StaticResource BodySmall}" TextTrimming="CharacterEllipsis"/>
+                                                                        <TextBlock Style="{StaticResource Caption}" Margin="0,2,0,0" TextTrimming="CharacterEllipsis">
+                                                                            <Run Text="{Binding Depot.DepotId, Mode=OneWay}"/>
+                                                                            <Run Text=" · "/>
+                                                                            <Run Text="{Binding PlatformTag, Mode=OneWay}"/>
+                                                                            <Run Text=" · "/>
+                                                                            <Run Text="{Binding ArchitectureTag, Mode=OneWay}"/>
+                                                                        </TextBlock>
+                                                                    </StackPanel>
+
+                                                                    <ComboBox Grid.Column="1" Style="{StaticResource CompactDarkComboBox}"
+                                                                              IsEditable="True" Margin="0,0,10,0" VerticalAlignment="Center"
+                                                                              ItemsSource="{Binding KnownManifestVersions}"
+                                                                              SelectedItem="{Binding SelectedManifestOption}"
+                                                                              TextSearch.TextPath="ManifestIdString"
+                                                                              Text="{Binding ManifestInputText, UpdateSourceTrigger=PropertyChanged}"
+                                                                              ToolTip="{DynamicResource String_SelectManifestVersion}"/>
+
+                                                                    <Border Grid.Column="2" Background="{StaticResource SurfaceInputBrush}"
+                                                                            BorderBrush="{Binding AvailabilityBadgeColor}" BorderThickness="1"
+                                                                            CornerRadius="{StaticResource RadiusSm}" Padding="7,3" VerticalAlignment="Center">
+                                                                        <TextBlock Text="{Binding AvailabilityStatus}" FontSize="10" FontWeight="SemiBold"
+                                                                                   Foreground="{Binding AvailabilityBadgeColor}"/>
+                                                                    </Border>
+                                                                </Grid>
+                                                            </Border>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                            </ScrollViewer>
+                                        </Border>
+
+                                        <TextBlock Text="{DynamicResource String_VersionCustomDropHint}" Style="{StaticResource Caption}"
+                                                   Foreground="{StaticResource MutedTextBrush}" TextWrapping="Wrap"
+                                                   HorizontalAlignment="Center" TextAlignment="Center" Margin="0,8,0,0"/>
+
+                                        <Border CornerRadius="{StaticResource RadiusMd}" Padding="10,8" Margin="0,10,0,0" BorderThickness="1"
+                                                Visibility="{Binding CustomBuildValidationMessage, Converter={StaticResource NullToVisibilityConverter}}">
+                                            <Border.Style>
+                                                <Style TargetType="Border">
+                                                    <Setter Property="Background" Value="{StaticResource DangerBgBrush}"/>
+                                                    <Setter Property="BorderBrush" Value="{StaticResource DangerBorderBrush}"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsCustomBuildValid}" Value="True">
+                                                            <Setter Property="Background" Value="{StaticResource SuccessBgBrush}"/>
+                                                            <Setter Property="BorderBrush" Value="{StaticResource SuccessBorderBrush}"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Border.Style>
+                                            <TextBlock Text="{Binding CustomBuildValidationMessage}" TextWrapping="Wrap" FontSize="11">
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock" BasedOn="{StaticResource Body}">
+                                                        <Setter Property="Foreground" Value="{StaticResource DangerBrush}"/>
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding IsCustomBuildValid}" Value="True">
+                                                                <Setter Property="Foreground" Value="{StaticResource SuccessBrush}"/>
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
+                                        </Border>
                                     </StackPanel>
-                                </Button>
+                                </Border>
+
+                                <!-- Layerable Extra Fixes -->
+                                <StackPanel Visibility="{Binding InstallModalHasExtraFixes, Converter={StaticResource BoolToVisibilityConverter}}">
+                                    <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
+
+                                    <TextBlock Text="{DynamicResource String_InstallModalExtraFixesTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,4"/>
+                                    <TextBlock Text="{DynamicResource String_InstallModalExtraFixesDesc}"
+                                               Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
+                                               TextWrapping="Wrap" Margin="0,0,0,8"/>
+
+                                    <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14" MaxHeight="130"
+                                            BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1">
+                                        <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                            <ItemsControl ItemsSource="{Binding InstallModalExtraFixes}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Grid Margin="0,3,0,3">
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                                <ColumnDefinition Width="*"/>
+                                                            </Grid.ColumnDefinitions>
+                                                            <CheckBox Grid.Column="0" IsChecked="{Binding IsSelected, Mode=TwoWay}" Style="{StaticResource DarkCheckBox}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                                            <Border Grid.Column="1" Background="{StaticResource AccentTranslucentBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="5,1" VerticalAlignment="Center" Margin="0,0,8,0">
+                                                                <TextBlock Text="{Binding Kind}" FontSize="8" FontWeight="Bold" Foreground="{StaticResource AccentBrush}"/>
+                                                            </Border>
+                                                            <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                                                                <TextBlock Text="{Binding Name}" Style="{StaticResource BodySmall}" TextTrimming="CharacterEllipsis"/>
+                                                                <TextBlock Text="{Binding Detail}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" TextTrimming="CharacterEllipsis"/>
+                                                            </StackPanel>
+                                                        </Grid>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
+                                        </ScrollViewer>
+                                    </Border>
+                                </StackPanel>
+
+                                <!-- Emulator .ini Identity Overrides -->
+                                <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
+                                <TextBlock Text="{DynamicResource String_InstallModalAdvancedOptions}" Style="{StaticResource CaptionBold}" Margin="0,0,0,4"/>
+                                <TextBlock Text="{DynamicResource String_InstallModalAdvancedOptionsDesc}"
+                                           Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
+                                           TextWrapping="Wrap" Margin="0,0,0,10"/>
 
                                 <Border Background="{StaticResource SurfaceInputBrush}"
-                                        BorderBrush="{StaticResource SubtleBorderBrush}"
-                                        BorderThickness="1"
-                                        CornerRadius="{StaticResource RadiusMd}"
-                                        Padding="14,12" Margin="0,6,0,0"
-                                        Visibility="{Binding IsInstallModalAdvancedOptionsExpanded, Converter={StaticResource BoolToVisibilityConverter}}">
+                                        BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
+                                        CornerRadius="{StaticResource RadiusMd}" Padding="14,12" Margin="0,0,0,14">
                                     <StackPanel>
-                                        <TextBlock Text="{DynamicResource String_InstallModalAdvancedOptionsDesc}"
-                                                   Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
-                                                   TextWrapping="Wrap" Margin="0,0,0,12"/>
+                                        <TextBlock Text="{DynamicResource String_InstallModalUsernameLabel}" Style="{StaticResource CaptionBold}" Margin="0,0,0,4"/>
+                                        <TextBox Style="{StaticResource DarkTextBox}" Text="{Binding InstallModalCustomUsername, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12"/>
 
-                                        <!-- Username Field -->
-                                        <TextBlock Text="{DynamicResource String_InstallModalUsernameLabel}"
-                                                   Style="{StaticResource CaptionBold}" Margin="0,0,0,4"/>
-                                        <TextBox Style="{StaticResource DarkTextBox}"
-                                                 Text="{Binding InstallModalCustomUsername, UpdateSourceTrigger=PropertyChanged}"
-                                                 Margin="0,0,0,12"/>
-
-                                        <!-- SteamID Field -->
-                                        <TextBlock Text="{DynamicResource String_InstallModalSteamIdLabel}"
-                                                   Style="{StaticResource CaptionBold}" Margin="0,0,0,4"/>
-                                        <Grid Margin="0,0,0,4">
+                                        <TextBlock Text="{DynamicResource String_InstallModalSteamIdLabel}" Style="{StaticResource CaptionBold}" Margin="0,0,0,4"/>
+                                        <Grid>
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="*"/>
                                                 <ColumnDefinition Width="8"/>
@@ -5920,143 +6303,106 @@
                                                 <ColumnDefinition Width="8"/>
                                                 <ColumnDefinition Width="Auto"/>
                                             </Grid.ColumnDefinitions>
-                                            <TextBox Grid.Column="0" Style="{StaticResource DarkTextBox}"
-                                                     Text="{Binding InstallModalCustomSteamId, UpdateSourceTrigger=PropertyChanged}"/>
-                                            <Button Grid.Column="2" Content="{DynamicResource String_InstallModalGenerateRandomSteamId}"
-                                                    Style="{StaticResource SecondaryButton}" Padding="10,6"
-                                                    Command="{Binding GenerateInstallModalRandomSteamIdCommand}"/>
-                                            <Button Grid.Column="4" Content="{DynamicResource String_InstallModalResetIdentity}"
-                                                    Style="{StaticResource GhostButton}" Padding="8,6"
-                                                    Command="{Binding ResetInstallModalEmulatorIdentityCommand}"/>
+                                            <TextBox Grid.Column="0" Style="{StaticResource DarkTextBox}" Text="{Binding InstallModalCustomSteamId, UpdateSourceTrigger=PropertyChanged}"/>
+                                            <Button Grid.Column="2" Content="{DynamicResource String_InstallModalGenerateRandomSteamId}" Style="{StaticResource SecondaryButton}" Padding="10,6" Command="{Binding GenerateInstallModalRandomSteamIdCommand}"/>
+                                            <Button Grid.Column="4" Content="{DynamicResource String_InstallModalResetIdentity}" Style="{StaticResource GhostButton}" Padding="8,6" Command="{Binding ResetInstallModalEmulatorIdentityCommand}"/>
                                         </Grid>
                                     </StackPanel>
                                 </Border>
-                            </StackPanel>
 
-                            <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
+                                <!-- Optional DLCs & Unlocker -->
+                                <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="{DynamicResource String_InstallModalDlcsTitle}" Style="{StaticResource CaptionBold}" VerticalAlignment="Center"/>
+                                    <CheckBox Grid.Column="1" Content="{DynamicResource String_InstallModalSelectAllDlcs}"
+                                              Style="{StaticResource DarkCheckBox}"
+                                              IsChecked="{Binding InstallModalSelectAllDlcs, Mode=TwoWay}"
+                                              Visibility="{Binding InstallModalDlcs.Count, Converter={StaticResource NullToVisibilityConverter}}"/>
+                                </Grid>
 
-                            <!-- 4. Optional DLCs -->
-                            <Grid Margin="0,0,0,8">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="Auto"/>
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0" Text="{DynamicResource String_InstallModalDlcsTitle}" Style="{StaticResource CaptionBold}" VerticalAlignment="Center"/>
-                                <CheckBox Grid.Column="1" Content="{DynamicResource String_InstallModalSelectAllDlcs}"
-                                          Style="{StaticResource DarkCheckBox}"
-                                          IsChecked="{Binding InstallModalSelectAllDlcs, Mode=TwoWay}"
-                                          Visibility="{Binding InstallModalDlcs.Count, Converter={StaticResource NullToVisibilityConverter}}"/>
-                            </Grid>
-
-                            <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14" MaxHeight="130"
-                                    BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1">
-                                <ScrollViewer VerticalScrollBarVisibility="Auto">
-                                    <StackPanel>
-                                        <TextBlock Text="{DynamicResource String_InstallModalNoDlcs}"
-                                                   Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
-                                                   HorizontalAlignment="Center" Margin="0,10"
-                                                   Visibility="{Binding InstallModalDlcs.Count, Converter={StaticResource ZeroToVisibilityConverter}}"/>
-                                        <ItemsControl ItemsSource="{Binding InstallModalDlcs}">
-                                            <ItemsControl.ItemTemplate>
-                                                <DataTemplate>
-                                                    <Grid Margin="0,3,0,3">
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="Auto"/>
-                                                            <ColumnDefinition Width="*"/>
-                                                            <ColumnDefinition Width="Auto"/>
-                                                            <ColumnDefinition Width="Auto"/>
-                                                        </Grid.ColumnDefinitions>
-                                                        <CheckBox Grid.Column="0" IsChecked="{Binding IsSelected}" Style="{StaticResource DarkCheckBox}" VerticalAlignment="Center" Margin="0,0,8,0"/>
-                                                        <TextBlock Grid.Column="1" Text="{Binding Name}" Style="{StaticResource BodySmall}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
-                                                        <Border Grid.Column="2" Background="{StaticResource PurpleBgBrush}" BorderBrush="{StaticResource PurpleBrush}" BorderThickness="1"
-                                                                CornerRadius="{StaticResource RadiusXs}" Padding="5,1" Margin="6,0,0,0" VerticalAlignment="Center"
-                                                                Visibility="{Binding ArchitectureTag, Converter={StaticResource NullToVisibilityConverter}}">
-                                                            <TextBlock Text="{Binding ArchitectureTag}" FontSize="9" FontWeight="SemiBold" Foreground="{StaticResource PurpleBrush}"/>
-                                                        </Border>
-                                                        <TextBlock Grid.Column="3" Text="{Binding FormattedSize}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" VerticalAlignment="Center" Margin="8,0,0,0"/>
-                                                    </Grid>
-                                                </DataTemplate>
-                                            </ItemsControl.ItemTemplate>
-                                        </ItemsControl>
-                                    </StackPanel>
-                                </ScrollViewer>
-                            </Border>
-
-                            <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
-
-                            <!-- 5. Import DLCs Method -->
-                            <TextBlock Text="{DynamicResource String_DlcMethodSettingTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,8"/>
-                            <Grid Margin="0,0,0,14">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="*"/>
-                                </Grid.ColumnDefinitions>
-                                <RadioButton Grid.Column="0"
-                                             GroupName="InstallModalDlcGroup"
-                                             controls:ToggleableRadio.AllowUncheck="True"
-                                             IsChecked="{Binding IsModalSmokeApiSelected}"
-                                             Style="{StaticResource VersionModeCard}"
-                                             Margin="0,0,6,0">
-                                    <StackPanel>
-                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
-                                            <TextBlock Text="SmokeAPI" FontWeight="Bold" FontSize="12" Foreground="{StaticResource PrimaryTextBrush}"/>
-                                            <Border Background="{StaticResource AccentTranslucentBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="5,1" Margin="6,0,0,0">
-                                                <TextBlock Text="{DynamicResource String_UiDefault}" FontSize="9" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}"/>
-                                            </Border>
+                                <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,0,0,14" MaxHeight="130"
+                                        BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1">
+                                    <ScrollViewer VerticalScrollBarVisibility="Auto">
+                                        <StackPanel>
+                                            <TextBlock Text="{DynamicResource String_InstallModalNoDlcs}"
+                                                       Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}"
+                                                       HorizontalAlignment="Center" Margin="0,10"
+                                                       Visibility="{Binding InstallModalDlcs.Count, Converter={StaticResource ZeroToVisibilityConverter}}"/>
+                                            <ItemsControl ItemsSource="{Binding InstallModalDlcs}">
+                                                <ItemsControl.ItemTemplate>
+                                                    <DataTemplate>
+                                                        <Grid Margin="0,3,0,3">
+                                                            <Grid.ColumnDefinitions>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                                <ColumnDefinition Width="*"/>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                                <ColumnDefinition Width="Auto"/>
+                                                            </Grid.ColumnDefinitions>
+                                                            <CheckBox Grid.Column="0" IsChecked="{Binding IsSelected}" Style="{StaticResource DarkCheckBox}" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                                            <TextBlock Grid.Column="1" Text="{Binding Name}" Style="{StaticResource BodySmall}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                                                            <Border Grid.Column="2" Background="{StaticResource PurpleBgBrush}" BorderBrush="{StaticResource PurpleBrush}" BorderThickness="1"
+                                                                    CornerRadius="{StaticResource RadiusXs}" Padding="5,1" Margin="6,0,0,0" VerticalAlignment="Center"
+                                                                    Visibility="{Binding ArchitectureTag, Converter={StaticResource NullToVisibilityConverter}}">
+                                                                <TextBlock Text="{Binding ArchitectureTag}" FontSize="9" FontWeight="SemiBold" Foreground="{StaticResource PurpleBrush}"/>
+                                                            </Border>
+                                                            <TextBlock Grid.Column="3" Text="{Binding FormattedSize}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" VerticalAlignment="Center" Margin="8,0,0,0"/>
+                                                        </Grid>
+                                                    </DataTemplate>
+                                                </ItemsControl.ItemTemplate>
+                                            </ItemsControl>
                                         </StackPanel>
-                                        <TextBlock Text="{DynamicResource String_InstallModalSmokeApiDesc}"
-                                                   FontSize="10" Foreground="{StaticResource SecondaryTextBrush}" TextWrapping="Wrap"/>
-                                    </StackPanel>
-                                </RadioButton>
-                                <RadioButton Grid.Column="1"
-                                             GroupName="InstallModalDlcGroup"
-                                             controls:ToggleableRadio.AllowUncheck="True"
-                                             IsChecked="{Binding IsModalCreamApiSelected}"
-                                             Style="{StaticResource VersionModeCard}"
-                                             Margin="6,0,0,0">
-                                    <StackPanel>
-                                        <TextBlock Text="CreamAPI" FontWeight="Bold" FontSize="12" Foreground="{StaticResource PrimaryTextBrush}" Margin="0,0,0,2"/>
-                                        <TextBlock Text="{DynamicResource String_InstallModalCreamApiDesc}"
-                                                   FontSize="10" Foreground="{StaticResource SecondaryTextBrush}" TextWrapping="Wrap"/>
-                                    </StackPanel>
-                                </RadioButton>
-                            </Grid>
+                                    </ScrollViewer>
+                                </Border>
 
-                            <TextBlock Text="{DynamicResource String_InstallModalDlcMethodNoneHint}"
-                                       Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}"
-                                       TextWrapping="Wrap" Margin="0,-8,0,14"
-                                       Visibility="{Binding InstallModalHasSelectedDlcs, Converter={StaticResource InverseBoolToVisibilityConverter}}"/>
+                                <TextBlock Text="{DynamicResource String_DlcMethodSettingTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,8"/>
+                                <Grid Margin="0,0,0,14">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <RadioButton Grid.Column="0" GroupName="InstallModalDlcGroup" controls:ToggleableRadio.AllowUncheck="True" IsChecked="{Binding IsModalSmokeApiSelected}" Style="{StaticResource VersionModeCard}" Margin="0,0,6,0">
+                                        <StackPanel>
+                                            <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
+                                                <TextBlock Text="SmokeAPI" FontWeight="Bold" FontSize="12" Foreground="{StaticResource PrimaryTextBrush}"/>
+                                                <Border Background="{StaticResource AccentTranslucentBrush}" CornerRadius="{StaticResource RadiusXs}" Padding="5,1" Margin="6,0,0,0">
+                                                    <TextBlock Text="{DynamicResource String_UiDefault}" FontSize="9" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}"/>
+                                                </Border>
+                                            </StackPanel>
+                                            <TextBlock Text="{DynamicResource String_InstallModalSmokeApiDesc}" FontSize="10" Foreground="{StaticResource SecondaryTextBrush}" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </RadioButton>
+                                    <RadioButton Grid.Column="1" GroupName="InstallModalDlcGroup" controls:ToggleableRadio.AllowUncheck="True" IsChecked="{Binding IsModalCreamApiSelected}" Style="{StaticResource VersionModeCard}" Margin="6,0,0,0">
+                                        <StackPanel>
+                                            <TextBlock Text="CreamAPI" FontWeight="Bold" FontSize="12" Foreground="{StaticResource PrimaryTextBrush}" Margin="0,0,0,2"/>
+                                            <TextBlock Text="{DynamicResource String_InstallModalCreamApiDesc}" FontSize="10" Foreground="{StaticResource SecondaryTextBrush}" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </RadioButton>
+                                </Grid>
 
-                            <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
+                                <TextBlock Text="{DynamicResource String_InstallModalDlcMethodNoneHint}"
+                                           Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}"
+                                           TextWrapping="Wrap" Margin="0,-8,0,14"
+                                           Visibility="{Binding InstallModalHasSelectedDlcs, Converter={StaticResource InverseBoolToVisibilityConverter}}"/>
 
-                            <!-- 5. Shortcuts -->
-                            <TextBlock Text="{DynamicResource String_InstallModalShortcutsTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,8"/>
-                            <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
-                                <CheckBox Content="{DynamicResource String_InstallModalDesktopShortcut}"
-                                          Style="{StaticResource DarkCheckBox}"
-                                          IsChecked="{Binding InstallModalCreateDesktopShortcut}"
-                                          Margin="0,0,24,0"/>
-                                <CheckBox Content="{DynamicResource String_InstallModalStartMenuShortcut}"
-                                          Style="{StaticResource DarkCheckBox}"
-                                          IsChecked="{Binding InstallModalCreateStartMenuShortcut}"
-                                          Margin="0,0,24,0"/>
-                                <CheckBox Content="{DynamicResource String_SteamLibraryShortcutOption}"
-                                          Style="{StaticResource DarkCheckBox}"
-                                          IsChecked="{Binding InstallModalCreateSteamShortcut}"/>
+                                <!-- Shortcuts -->
+                                <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
+                                <TextBlock Text="{DynamicResource String_InstallModalShortcutsTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,8"/>
+                                <WrapPanel Orientation="Horizontal" Margin="0,0,0,14">
+                                    <CheckBox Content="{DynamicResource String_InstallModalDesktopShortcut}" Style="{StaticResource DarkCheckBox}" IsChecked="{Binding InstallModalCreateDesktopShortcut}" Margin="0,0,20,6"/>
+                                    <CheckBox Content="{DynamicResource String_InstallModalStartMenuShortcut}" Style="{StaticResource DarkCheckBox}" IsChecked="{Binding InstallModalCreateStartMenuShortcut}" Margin="0,0,20,6"/>
+                                    <CheckBox Content="{DynamicResource String_SteamLibraryShortcutOption}" Style="{StaticResource DarkCheckBox}" IsChecked="{Binding InstallModalCreateSteamShortcut}" Margin="0,0,0,6"/>
+                                </WrapPanel>
+
+                                <!-- System Prerequisites -->
+                                <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
+                                <TextBlock Text="{DynamicResource String_InstallModalPrereqsTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,8"/>
+                                <CheckBox Content="{DynamicResource String_InstallModalInstallPrereqsCheck}" Style="{StaticResource DarkCheckBox}" IsChecked="{Binding InstallModalInstallPrerequisites}" Margin="0,0,0,6"/>
+                                <TextBlock Text="{Binding InstallModalPrereqStatusText}" Style="{StaticResource Caption}" Foreground="{StaticResource SecondaryTextBrush}" Margin="24,0,0,4"/>
                             </StackPanel>
-
-                            <Separator Margin="0,0,0,14" Background="{StaticResource SubtleBorderBrush}"/>
-
-                            <!-- 6. System Prerequisites -->
-                            <TextBlock Text="{DynamicResource String_InstallModalPrereqsTitle}" Style="{StaticResource CaptionBold}" Margin="0,0,0,8"/>
-                            <CheckBox Content="{DynamicResource String_InstallModalInstallPrereqsCheck}"
-                                      Style="{StaticResource DarkCheckBox}"
-                                      IsChecked="{Binding InstallModalInstallPrerequisites}"
-                                      Margin="0,0,0,6"/>
-                            <TextBlock Text="{Binding InstallModalPrereqStatusText}"
-                                       Style="{StaticResource Caption}"
-                                       Foreground="{StaticResource SecondaryTextBrush}"
-                                       Margin="24,0,0,0"/>
 
                             <!-- Prereq install progress bar/message when installing -->
                             <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusMd}" Padding="12,8" Margin="0,10,0,0"
@@ -7263,6 +7609,142 @@
                         </StackPanel>
                     </Grid>
                 </StackPanel>
+            </Border>
+        </controls:ModalOverlay>
+
+        <!-- Create or Import Profile Modal (ReFix-style) -->
+        <controls:ModalOverlay IsOpen="{Binding IsImportReFixProfileModalOpen}"
+                               CloseCommand="{Binding CloseImportReFixProfileModalCommand}"
+                               Panel.ZIndex="1480">
+            <Border Width="520" MaxHeight="600"
+                    Background="{StaticResource SurfaceCardElevatedBrush}"
+                    BorderBrush="{StaticResource StrongBorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="{StaticResource RadiusLg}"
+                    Padding="24"
+                    SnapsToDevicePixels="True"
+                    UseLayoutRounding="True">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <Grid Grid.Row="0" Margin="0,0,0,16">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <StackPanel Orientation="Horizontal">
+                                <Path Data="{StaticResource IconUsers}" Fill="{StaticResource AccentBrush}" Width="16" Height="16" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
+                                <TextBlock Text="{DynamicResource String_ManageProfilesModalTitle}" Style="{StaticResource H2}"/>
+                            </StackPanel>
+                            <TextBlock Text="{DynamicResource String_ReFixProfileManagerDesc}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                        </StackPanel>
+                        <Button Grid.Column="1" Content="✕" Style="{StaticResource ModalCloseButton}" VerticalAlignment="Top"
+                                Command="{Binding CloseImportReFixProfileModalCommand}"/>
+                    </Grid>
+
+                    <!-- Create New Profile -->
+                    <StackPanel Grid.Row="1" Margin="0,0,0,16">
+                        <TextBlock Text="{DynamicResource String_ReFixCreateProfileBtn}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource MutedTextBrush}" Margin="0,0,0,6"/>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="Auto"/>
+                                <ColumnDefinition Width="12"/>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="10"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <Button Grid.Column="0" Style="{StaticResource SecondaryButton}"
+                                    Width="56" Height="56" Padding="0" VerticalAlignment="Center"
+                                    ToolTip="{DynamicResource String_ReFixCreateProfileBtn}"
+                                    Command="{Binding BrowseNewReFixProfileAvatarCommand}">
+                                <Grid Width="52" Height="52">
+                                    <Border CornerRadius="26" ClipToBounds="True" Background="{StaticResource SurfaceInputBrush}">
+                                        <Grid>
+                                            <Path Data="{StaticResource IconUsers}" Fill="{StaticResource MutedTextBrush}"
+                                                  Width="22" Height="22" Stretch="Uniform"
+                                                  HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                            <Image controls:AsyncImage.Url="{Binding NewReFixProfileAvatarPath}" Stretch="UniformToFill">
+                                                <Image.Style>
+                                                    <Style TargetType="Image">
+                                                        <Setter Property="Visibility" Value="Visible"/>
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding NewReFixProfileAvatarPath}" Value="{x:Null}">
+                                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                            </DataTrigger>
+                                                            <DataTrigger Binding="{Binding NewReFixProfileAvatarPath}" Value="">
+                                                                <Setter Property="Visibility" Value="Collapsed"/>
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Image.Style>
+                                            </Image>
+                                        </Grid>
+                                    </Border>
+                                </Grid>
+                            </Button>
+                            <TextBox Grid.Column="2" Style="{StaticResource DarkTextBox}" VerticalAlignment="Center"
+                                     MaxLength="32"
+                                     Text="{Binding NewReFixProfileName, UpdateSourceTrigger=PropertyChanged}"
+                                     Tag="{DynamicResource String_ReFixNewProfilePlaceholder}"/>
+                            <Button Grid.Column="4" Style="{StaticResource PrimaryButton}" Padding="16,8" VerticalAlignment="Center"
+                                    Command="{Binding CreateAndCloseReFixProfileCommand}"
+                                    Content="{DynamicResource String_ReFixCreateProfileBtn}"/>
+                        </Grid>
+                    </StackPanel>
+
+                    <!-- Import Profile from Another Game -->
+                    <StackPanel Grid.Row="2" Visibility="{Binding ShowImportableReFixProfiles, Converter={StaticResource BoolToVisibilityConverter}}">
+                        <TextBlock Text="{DynamicResource String_ReFixImportSectionLabel}" Style="{StaticResource CaptionBold}" Foreground="{StaticResource MutedTextBrush}" Margin="0,0,0,8"/>
+                        <ScrollViewer VerticalScrollBarVisibility="Auto" MaxHeight="280">
+                            <ItemsControl ItemsSource="{Binding ImportableReFixProfiles}">
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}"
+                                                BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
+                                                Padding="12,10" Margin="0,0,0,8">
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Grid Grid.Column="0" Width="30" Height="30" Margin="0,0,10,0" VerticalAlignment="Center">
+                                                    <Border CornerRadius="15" Background="{Binding AvatarColorHex}">
+                                                        <TextBlock Text="{Binding AvatarInitial}" FontSize="13" FontWeight="Bold" Foreground="#FFFFFF"
+                                                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                    </Border>
+                                                    <Border CornerRadius="15" ClipToBounds="True"
+                                                            Visibility="{Binding HasAvatarImage, Converter={StaticResource BoolToVisibilityConverter}}">
+                                                        <Image controls:AsyncImage.Url="{Binding AvatarImagePath}" Stretch="UniformToFill"
+                                                               RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                    </Border>
+                                                </Grid>
+                                                <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="0,0,10,0">
+                                                    <TextBlock Text="{Binding Name}" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource PrimaryTextBrush}" TextTrimming="CharacterEllipsis"/>
+                                                    <TextBlock Text="{Binding GameHintLabel}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" TextTrimming="CharacterEllipsis"
+                                                               Visibility="{Binding HasGameHint, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                                </StackPanel>
+                                                <Button Grid.Column="2" Style="{StaticResource SecondaryButton}" Padding="14,6" VerticalAlignment="Center"
+                                                        Command="{Binding DataContext.ImportSpecificReFixProfileCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                        CommandParameter="{Binding}"
+                                                        Content="{DynamicResource String_ReFixImportProfileBtn}"/>
+                                            </Grid>
+                                        </Border>
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </ScrollViewer>
+                    </StackPanel>
+
+                    <Button Grid.Row="3" Content="{DynamicResource String_Close}" Style="{StaticResource SecondaryButton}"
+                            HorizontalAlignment="Right" Margin="0,14,0,0" Padding="16,8"
+                            Command="{Binding CloseImportReFixProfileModalCommand}"/>
+                </Grid>
             </Border>
         </controls:ModalOverlay>
     </Grid>

@@ -15,6 +15,7 @@ public sealed class LocalCatalogQuery
     public string? Term { get; init; }
     public IReadOnlyCollection<int>? IncludedTagIds { get; init; }
     public IReadOnlyCollection<int>? ExcludedTagIds { get; init; }
+    public IReadOnlyCollection<int>? ReplayabilityTagIds { get; init; }
     public string? AppTypes { get; init; } = SteamStoreFacets.AppTypeAll;
     public bool? HasWindows { get; init; }
     public bool? HasMac { get; init; }
@@ -29,6 +30,14 @@ public sealed class LocalCatalogQuery
     public bool? HideAdult { get; init; }
     public bool? DiscountedOnly { get; init; }
     public int? MaxPriceCents { get; init; }
+    public int? MaxSizeMb { get; init; }
+    public bool MeetsMinimum { get; init; }
+    public bool MeetsRecommended { get; init; }
+    public int LocalRamMb { get; init; }
+    public int LocalVramMb { get; init; }
+    public int LocalCpuScore { get; init; }
+    public int LocalGpuScore { get; init; }
+    public long? MinReleaseDateUtc { get; init; }
     public string? SortBy { get; init; }
     public bool Descending { get; init; } = true;
     public int Offset { get; init; } = 0;
@@ -122,5 +131,20 @@ public interface ILocalCatalogRepository : IDisposable
         string? accountName = null,
         string? eulaName = null,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// Updates storage size, hardware scores, DLC count, and Deck compatibility for a batch of apps in a single transaction.
+    /// </summary>
+    Task UpdateAppSpecsBatchAsync(IEnumerable<AppSpecsEnrichment> batch, CancellationToken ct = default);
+
+    /// <summary>
+    /// Gets the number of indexed apps that already have storage/hardware specs populated.
+    /// </summary>
+    Task<int> GetSpecsPopulatedCountAsync(CancellationToken ct = default);
+
+    /// <summary>
+    /// Gets top candidate AppIDs (ordered by review count / recency) whose storage_mb has not been populated yet.
+    /// </summary>
+    Task<IReadOnlyList<uint>> GetUnpopulatedSpecAppIdsAsync(int limit, CancellationToken ct = default);
 }
 

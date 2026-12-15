@@ -3,6 +3,7 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:sys="clr-namespace:System;assembly=mscorlib"
              xmlns:vm="clr-namespace:BlueStar.App.ViewModels"
+             xmlns:svc="clr-namespace:BlueStar.App.Services"
              xmlns:controls="clr-namespace:BlueStar.App.Controls"
              d:DataContext="{d:DesignInstance vm:DownloadsViewModel}"
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
@@ -12,377 +13,640 @@
              Foreground="{StaticResource PrimaryTextBrush}"
              FontFamily="{DynamicResource MainFontFamily}">
 
-
-
     <Grid>
         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-            <StackPanel Margin="32,24" MaxWidth="1180" HorizontalAlignment="Stretch">
+            <StackPanel Margin="28,22" MaxWidth="1360" HorizontalAlignment="Stretch">
 
-            <!-- ═══ HEADER ═══ -->
-            <Grid Margin="0,0,0,20">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
-
-                <StackPanel Grid.Column="0">
-                    <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
-                        <TextBlock Text="{DynamicResource String_DownloadsTitle}" Style="{StaticResource H1}" Margin="0,0,10,0"/>
-                        <Border Background="{StaticResource AccentTranslucentBrush}"
-                                CornerRadius="{StaticResource RadiusSm}"
-                                Padding="8,3" VerticalAlignment="Center"
-                                Visibility="{Binding DownloadQueue.Count, Converter={StaticResource NullToVisibilityConverter}}">
-                            <TextBlock Text="{Binding DownloadQueue.Count, StringFormat='{}{0} in queue'}"
-                                       Style="{StaticResource Caption}" FontWeight="Medium" Foreground="{StaticResource AccentBrush}"/>
-                        </Border>
-                    </StackPanel>
-                    <TextBlock Text="{DynamicResource String_DownloadsSubtitle}"
-                               Style="{StaticResource Subtitle}"/>
-                </StackPanel>
-
-
-            </Grid>
-
-            <!-- ═══ EMPTY STATE (No active downloads) ═══ -->
-            <Border Style="{StaticResource SkinnedCard}"
-                    CornerRadius="{StaticResource RadiusLg}"
-                    Padding="48,36" Margin="0,0,0,24"
-                    Visibility="{Binding DownloadQueue.Count, Converter={StaticResource ZeroToVisibilityConverter}}">
-                <StackPanel HorizontalAlignment="Center">
-                    <Path Data="{StaticResource IconDownload}" Fill="{StaticResource MutedTextBrush}"
-                          Stretch="Uniform" Width="48" Height="48" Margin="0,0,0,16" HorizontalAlignment="Center"/>
-                    <TextBlock Text="{DynamicResource String_NoActiveDownloads}" Style="{StaticResource H2}" HorizontalAlignment="Center"/>
-                    <TextBlock Text="{DynamicResource String_NoActiveDownloadsDesc}"
-                               Style="{StaticResource Caption}" HorizontalAlignment="Center" Margin="0,6,0,0"/>
-                </StackPanel>
-            </Border>
-
-            <!-- ═══ STEAM-STYLE DOWNLOAD & WRITE GRAPH ═══ -->
-            <controls:SteamDownloadGraphControl Visibility="{Binding DownloadQueue.Count, Converter={StaticResource NullToVisibilityConverter}}"/>
-
-            <!-- ═══ ACTIVE DOWNLOADS QUEUE CARDS ═══ -->
-            <ItemsControl ItemsSource="{Binding DownloadQueue}">
-                <ItemsControl.ItemTemplate>
-                    <DataTemplate>
-                        <Border Style="{StaticResource Card}" Margin="0,0,0,16">
-                            <Grid>
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="Auto"/>
-                                    <RowDefinition Height="14"/>
-                                    <RowDefinition Height="Auto"/>
-                                    <RowDefinition Height="10"/>
-                                    <RowDefinition Height="Auto"/>
-                                    <RowDefinition Height="Auto"/>
-                                </Grid.RowDefinitions>
-
-                                <!-- Header: Game Name + Status Pill + Actions -->
-                                <Grid Grid.Row="0">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="60"/>
-                                        <ColumnDefinition Width="14"/>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-
-                                    <!-- Game Thumbnail (Clickable) -->
-                                    <Button Grid.Column="0" Style="{StaticResource GhostButton}" Padding="0" Cursor="Hand"
-                                            Command="{Binding DataContext.OpenInstanceCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                            CommandParameter="{Binding Instance}" ToolTip="{DynamicResource String_ViewGameDetails}">
-                                        <Border CornerRadius="6" Height="36" ClipToBounds="True" Background="{StaticResource SurfaceInputBrush}">
-                                            <Image controls:AsyncImage.Url="{Binding Instance.HeaderImageUrl}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
-                                        </Border>
-                                    </Button>
-
-                                    <!-- Title & Progress text (Clickable Title) -->
-                                    <StackPanel Grid.Column="2" VerticalAlignment="Center">
-                                        <StackPanel Orientation="Horizontal">
-                                            <Button Style="{StaticResource GhostButton}" Padding="0" Margin="0,0,10,0" Cursor="Hand"
-                                                    Command="{Binding DataContext.OpenInstanceCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                                    CommandParameter="{Binding Instance}" ToolTip="{DynamicResource String_ViewGameDetails}">
-                                                <TextBlock Text="{Binding Instance.Name}" Style="{StaticResource H3}" TextTrimming="CharacterEllipsis" MaxWidth="350"/>
-                                            </Button>
-                                            <Border CornerRadius="{StaticResource RadiusSm}" Padding="8,2"
-                                                    Background="{Binding JobStatus, Converter={StaticResource DownloadStatusToBgBrushConverter}}">
-                                                <TextBlock Text="{Binding StatusMessage}" FontSize="11" FontWeight="Normal"
-                                                           Foreground="{Binding JobStatus, Converter={StaticResource DownloadStatusToBrushConverter}}"/>
-                                            </Border>
-                                        </StackPanel>
-                                        <TextBlock Text="{Binding FormattedProgress}" Style="{StaticResource Caption}" Margin="0,2,0,0"/>
-                                    </StackPanel>
-
-                                    <!-- Action Buttons -->
-                                    <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
-                                        <!-- View Game / Instance -->
-                                        <Button Content="{DynamicResource String_ViewGame}" Style="{StaticResource SecondaryButton}" Margin="0,0,8,0" Padding="10,6" FontSize="12"
-                                                Command="{Binding DataContext.OpenInstanceCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                                CommandParameter="{Binding Instance}"/>
-
-                                        <!-- Pause (⏸) -->
-                                        <Button Style="{StaticResource SecondaryButton}" Padding="8" Margin="0,0,6,0" Width="34" Height="34"
-                                                ToolTip="{DynamicResource String_Pause}"
-                                                Visibility="{Binding CanPause, Converter={StaticResource BoolToVisibilityConverter}}"
-                                                IsEnabled="{Binding IsCanceling, Converter={StaticResource InverseBoolConverter}}"
-                                                Command="{Binding DataContext.PauseDownloadCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                                CommandParameter="{Binding Instance.Id}">
-                                            <Path Data="{StaticResource IconPause}" Fill="{StaticResource PrimaryTextBrush}" Width="12" Height="12" Stretch="Uniform"/>
-                                        </Button>
-
-                                        <!-- Resume / Play (▶) -->
-                                        <Button Style="{StaticResource PrimaryButton}" Padding="8" Margin="0,0,6,0" Width="34" Height="34"
-                                                ToolTip="{DynamicResource String_Resume}"
-                                                Visibility="{Binding CanResume, Converter={StaticResource BoolToVisibilityConverter}}"
-                                                IsEnabled="{Binding IsCanceling, Converter={StaticResource InverseBoolConverter}}"
-                                                Command="{Binding DataContext.ResumeDownloadCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                                CommandParameter="{Binding Instance.Id}">
-                                            <Path Data="{StaticResource IconPlay}" Fill="{StaticResource AccentOnBrush}" Width="12" Height="12" Stretch="Uniform" Margin="1,0,0,0"/>
-                                        </Button>
-
-                                        <!-- Retry (🔄) -->
-                                        <Button Style="{StaticResource PrimaryButton}" Padding="8" Margin="0,0,6,0" Width="34" Height="34"
-                                                ToolTip="{DynamicResource String_RetryAction}"
-                                                Visibility="{Binding CanRetry, Converter={StaticResource BoolToVisibilityConverter}}"
-                                                Command="{Binding DataContext.RetryDownloadCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                                CommandParameter="{Binding Instance.Id}">
-                                            <Path Data="{StaticResource IconRefresh}" Fill="{StaticResource AccentOnBrush}" Width="13" Height="13" Stretch="Uniform"/>
-                                        </Button>
-
-                                        <!-- Stop / Cancel (⏹) -->
-                                        <Button Height="34" Margin="0,0,6,0"
-                                                ToolTip="{DynamicResource String_CancelAction}"
-                                                Visibility="{Binding CanCancel, Converter={StaticResource BoolToVisibilityConverter}}"
-                                                IsEnabled="{Binding IsCanceling, Converter={StaticResource InverseBoolConverter}}"
-                                                Command="{Binding DataContext.CancelDownloadCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                                CommandParameter="{Binding Instance.Id}">
-                                            <Button.Style>
-                                                <Style TargetType="Button" BasedOn="{StaticResource DangerButton}">
-                                                    <Setter Property="Width" Value="34"/>
-                                                    <Setter Property="Padding" Value="8"/>
-                                                    <Style.Triggers>
-                                                        <DataTrigger Binding="{Binding IsCanceling}" Value="True">
-                                                            <Setter Property="Width" Value="{x:Static sys:Double.NaN}"/>
-                                                            <Setter Property="MinWidth" Value="34"/>
-                                                            <Setter Property="Padding" Value="10,6"/>
-                                                        </DataTrigger>
-                                                    </Style.Triggers>
-                                                </Style>
-                                            </Button.Style>
-                                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
-                                                <Path Data="{StaticResource IconStop}" Fill="{StaticResource DangerBrush}" Width="11" Height="11" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                                <TextBlock Text="{DynamicResource String_Canceling}" FontSize="12" Margin="6,0,2,0" VerticalAlignment="Center"
-                                                           Visibility="{Binding IsCanceling, Converter={StaticResource BoolToVisibilityConverter}}"/>
-                                            </StackPanel>
-                                        </Button>
-
-                                        <!-- Trash / Remove (🗑) with Confirmation Modal -->
-                                        <Button Style="{StaticResource SecondaryButton}" Padding="8" Width="34" Height="34"
-                                                ToolTip="{DynamicResource String_RemoveAction}"
-                                                Visibility="{Binding CanRemove, Converter={StaticResource BoolToVisibilityConverter}}"
-                                                Command="{Binding DataContext.RequestRemoveJobCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                                CommandParameter="{Binding .}">
-                                            <Path Data="{StaticResource IconTrash}" Fill="{StaticResource MutedTextBrush}" Width="13" Height="13" Stretch="Uniform"/>
-                                        </Button>
-                                    </StackPanel>
-                                </Grid>
-
-                                <!-- Progress Bar -->
-                                <ProgressBar Grid.Row="2" Value="{Binding Percentage}" Maximum="100">
-                                    <ProgressBar.Style>
-                                        <Style TargetType="ProgressBar" BasedOn="{StaticResource DownloadProgressBar}">
-                                            <Style.Triggers>
-                                                <DataTrigger Binding="{Binding IsNonDownloadOperation}" Value="True">
-                                                    <Setter Property="Foreground" Value="{StaticResource InfoBrush}"/>
-                                                </DataTrigger>
-                                            </Style.Triggers>
-                                        </Style>
-                                    </ProgressBar.Style>
-                                </ProgressBar>
-
-                                <!-- Metrics Row -->
-                                <Grid Grid.Row="4">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-
-                                    <TextBlock Grid.Column="0" Text="{Binding Instance.InstallPath, StringFormat='📁 {0}'}"
-                                               Style="{StaticResource Caption}" TextTrimming="CharacterEllipsis"/>
-
-                                    <TextBlock Grid.Column="1" Text="{Binding FormattedEta, StringFormat='⏱ {0}'}" Style="{StaticResource Caption}"
-                                               Margin="12,0,0,0" Foreground="{StaticResource SecondaryTextBrush}"
-                                               Visibility="{Binding IsDownloading, Converter={StaticResource BoolToVisibilityConverter}}"/>
-
-                                    <TextBlock Grid.Column="2" Text="{Binding FormattedWriteSpeed, StringFormat='💾 {0}'}" Style="{StaticResource Caption}"
-                                               Margin="12,0,0,0" Foreground="{StaticResource SecondaryTextBrush}"
-                                               Visibility="{Binding IsDownloading, Converter={StaticResource BoolToVisibilityConverter}}"/>
-
-                                    <TextBlock Grid.Column="3" Text="{Binding OperationLabel}" Style="{StaticResource CaptionBold}"
-                                               Margin="12,0,0,0" Foreground="{StaticResource AccentBrush}"/>
-                                </Grid>
-
-                                <!-- Error Box (if failed) -->
-                                <Border Grid.Row="5" Background="{StaticResource DangerBgBrush}" CornerRadius="{StaticResource RadiusSm}"
-                                        Padding="10,6" Margin="0,10,0,0"
-                                        Visibility="{Binding ErrorDetail, Converter={StaticResource NullToVisibilityConverter}}">
-                                    <TextBlock Text="{Binding ErrorDetail}" Foreground="{StaticResource DangerBrush}" Style="{StaticResource Caption}" TextWrapping="Wrap"/>
-                                </Border>
-                            </Grid>
-                        </Border>
-                    </DataTemplate>
-                </ItemsControl.ItemTemplate>
-            </ItemsControl>
-
-            <!-- ═══ HISTORY LOG SECTION ═══ -->
-            <Border Style="{StaticResource SkinnedCard}"
-                    CornerRadius="{StaticResource RadiusLg}"
-                    Padding="20" Margin="0,8,0,0"
-                    Visibility="{Binding HistoryLog.Count, Converter={StaticResource NullToVisibilityConverter}}">
-                <StackPanel>
-                    <Grid Margin="0,0,0,14">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
-                        <TextBlock Grid.Column="0" Text="{DynamicResource String_RecentActivityTitle}" Style="{StaticResource H3}" VerticalAlignment="Center"/>
-                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                            <Button Content="{DynamicResource String_ClearCompleted}"
-                                    Style="{StaticResource SecondaryButton}"
-                                    Padding="10,5" FontSize="11" Margin="0,0,6,0"
-                                    Command="{Binding ClearCompletedCommand}"/>
-                            <Button Content="{DynamicResource String_ClearFailed}"
-                                    Style="{StaticResource SecondaryButton}"
-                                    Padding="10,5" FontSize="11" Margin="0,0,6,0"
-                                    Command="{Binding ClearFailedCommand}"/>
-                            <Button Style="{StaticResource DangerButton}"
-                                    Padding="6" Height="26" Width="26"
-                                    ToolTip="{DynamicResource String_ClearQueue}"
-                                    Command="{Binding ClearAllCommand}">
-                                <Path Data="{StaticResource IconTrash}" Fill="White" Width="11" Height="11" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                            </Button>
-                        </StackPanel>
-                    </Grid>
-
-                    <ItemsControl ItemsSource="{Binding HistoryLog}">
-                        <ItemsControl.ItemTemplate>
-                            <DataTemplate>
-                                <Border Background="{Binding Status, Converter={StaticResource DownloadStatusToBgBrushConverter}}"
-                                        CornerRadius="{StaticResource RadiusMd}" Padding="14,10" Margin="0,0,0,6">
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="12"/>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                            <ColumnDefinition Width="12"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
-
-                                        <TextBlock Grid.Column="0" Text="{Binding StatusEmoji}" FontSize="16" VerticalAlignment="Center"/>
-
-                                        <StackPanel Grid.Column="2" VerticalAlignment="Center">
-                                            <TextBlock Text="{Binding GameName}" Style="{StaticResource BodyMedium}" TextTrimming="CharacterEllipsis"/>
-                                            <TextBlock Text="{Binding Message}" Style="{StaticResource Caption}" TextWrapping="Wrap"
-                                                       Foreground="{Binding Status, Converter={StaticResource DownloadStatusToBrushConverter}}"/>
-                                        </StackPanel>
-
-                                        <TextBlock Grid.Column="3" Text="{Binding FormattedTime}" Style="{StaticResource Caption}"
-                                                   VerticalAlignment="Center" Foreground="{StaticResource MutedTextBrush}"/>
-
-                                        <StackPanel Grid.Column="5" Orientation="Horizontal" VerticalAlignment="Center">
-                                            <!-- Play button (for instance) -->
-                                            <Button Style="{StaticResource PrimaryButton}" Padding="8,4" Margin="0,0,6,0" FontSize="11" Height="28"
-                                                    ToolTip="{DynamicResource String_Play}"
-                                                    Visibility="{Binding Instance, Converter={StaticResource NullToVisibilityConverter}}"
-                                                    Command="{Binding DataContext.PlayHistoryEntryCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                                    CommandParameter="{Binding}">
-                                                <StackPanel Orientation="Horizontal">
-                                                    <Path Data="{StaticResource IconPlay}" Fill="{StaticResource AccentOnBrush}" Width="10" Height="10" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,4,0"/>
-                                                    <TextBlock Text="{DynamicResource String_Play}" FontSize="11" VerticalAlignment="Center"/>
-                                                </StackPanel>
-                                            </Button>
-
-                                            <!-- Retry button (for instance) -->
-                                            <Button Style="{StaticResource SecondaryButton}" Padding="8,4" Margin="0,0,6,0" FontSize="11" Height="28"
-                                                    ToolTip="{DynamicResource String_RetryAction}"
-                                                    Visibility="{Binding Instance, Converter={StaticResource NullToVisibilityConverter}}"
-                                                    Command="{Binding DataContext.RetryHistoryEntryCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                                    CommandParameter="{Binding}">
-                                                <StackPanel Orientation="Horizontal">
-                                                    <Path Data="{StaticResource IconRefresh}" Fill="{StaticResource PrimaryTextBrush}" Width="10" Height="10" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,4,0"/>
-                                                    <TextBlock Text="{DynamicResource String_RetryAction}" FontSize="11" VerticalAlignment="Center"/>
-                                                </StackPanel>
-                                            </Button>
-
-                                            <!-- Remove from history button -->
-                                            <Button Style="{StaticResource SecondaryButton}" Padding="6" Width="28" Height="28"
-                                                    ToolTip="{DynamicResource String_RemoveAction}"
-                                                    Command="{Binding DataContext.RemoveHistoryEntryCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
-                                                    CommandParameter="{Binding}">
-                                                <Path Data="{StaticResource IconTrash}" Fill="{StaticResource MutedTextBrush}" Width="11" Height="11" Stretch="Uniform"/>
-                                            </Button>
-                                        </StackPanel>
-                                    </Grid>
-                                </Border>
-                            </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                    </ItemsControl>
-                </StackPanel>
-            </Border>
-
-        </StackPanel>
-    </ScrollViewer>
-
-    <!-- ═══ CONFIRM REMOVE DOWNLOAD MODAL OVERLAY ═══ -->
-    <controls:ModalOverlay IsOpen="{Binding IsRemoveModalOpen}"
-                           CloseCommand="{Binding CancelRemoveModalCommand}"
-                           CloseOnEscape="True"
-                           Panel.ZIndex="1000">
-        <Border Background="{StaticResource SurfaceCardElevatedBrush}"
-                BorderBrush="{StaticResource SubtleBorderBrush}"
-                BorderThickness="1"
-                CornerRadius="{StaticResource RadiusLg}"
-                Padding="28" Width="460"
-                HorizontalAlignment="Center" VerticalAlignment="Center">
-            <StackPanel>
-                <Grid Margin="0,0,0,16">
+                <!-- ═══ HEADER ═══ -->
+                <Grid Margin="0,0,0,18">
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*"/>
                         <ColumnDefinition Width="Auto"/>
                     </Grid.ColumnDefinitions>
+
                     <StackPanel Grid.Column="0">
-                        <TextBlock Text="{DynamicResource String_RemoveDownloadModalTitle}" Style="{StaticResource H2}"/>
-                        <TextBlock Text="{Binding RemoveModalGameName}" Style="{StaticResource Caption}" Foreground="{StaticResource AccentBrush}" Margin="0,2,0,0"/>
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,4">
+                            <TextBlock Text="{DynamicResource String_DownloadsTitle}" Style="{StaticResource H1}" Margin="0,0,10,0"/>
+                            <Border Background="{StaticResource AccentTranslucentBrush}"
+                                    CornerRadius="{StaticResource RadiusSm}"
+                                    Padding="8,3" VerticalAlignment="Center"
+                                    Visibility="{Binding DownloadQueue.Count, Converter={StaticResource NullToVisibilityConverter}}">
+                                <TextBlock Text="{Binding QueueCountBadgeText}"
+                                           Style="{StaticResource Caption}" FontWeight="Medium" Foreground="{StaticResource AccentBrush}"/>
+                            </Border>
+                        </StackPanel>
+                        <TextBlock Text="{DynamicResource String_DownloadsSubtitle}" Style="{StaticResource Subtitle}"/>
                     </StackPanel>
-                    <Button Grid.Column="1" Content="✕" Style="{StaticResource GhostButton}" Width="24" Height="24" Padding="0"
-                            Command="{Binding CancelRemoveModalCommand}"/>
+
+                    <Button Grid.Column="1" Style="{StaticResource SecondaryButton}" Padding="14,8" VerticalAlignment="Center"
+                            Command="{Binding PauseAllCommand}"
+                            Visibility="{Binding DownloadQueue.Count, Converter={StaticResource NullToVisibilityConverter}}">
+                        <StackPanel Orientation="Horizontal">
+                            <Path Data="{StaticResource IconPause}" Fill="{StaticResource PrimaryTextBrush}" Width="11" Height="11" Stretch="Uniform" Margin="0,0,7,0" VerticalAlignment="Center"/>
+                            <TextBlock Text="{DynamicResource String_PauseAllDownloadsBtn}" FontSize="12"/>
+                        </StackPanel>
+                    </Button>
                 </Grid>
 
-                <TextBlock Text="{DynamicResource String_RemoveDownloadModalDesc}"
-                           Style="{StaticResource BodyMedium}"
-                           Foreground="{StaticResource SecondaryTextBrush}"
-                           TextWrapping="Wrap"
-                           Margin="0,0,0,24"/>
+                <!-- Post-Queue Power Countdown Banner -->
+                <Border Background="{StaticResource WarningBgBrush}" BorderBrush="{StaticResource WarningBorderBrush}" BorderThickness="1"
+                        CornerRadius="{StaticResource RadiusMd}" Padding="14,10" Margin="0,0,0,16"
+                        Visibility="{Binding IsPowerCountdownActive, Converter={StaticResource BoolToVisibilityConverter}}">
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                            <Path Data="{StaticResource IconBolt}" Fill="{StaticResource WarningBrush}" Width="14" Height="14" Stretch="Uniform" Margin="0,0,8,0"/>
+                            <TextBlock Text="{Binding AfterQueueCountdownText}" Style="{StaticResource BodyMedium}" Foreground="{StaticResource WarningBrush}"/>
+                        </StackPanel>
+                        <Button Grid.Column="1" Style="{StaticResource SecondaryButton}" Padding="10,5"
+                                Command="{Binding CancelPowerCountdownCommand}"
+                                Content="{DynamicResource String_Cancel}"/>
+                    </Grid>
+                </Border>
 
+                <!-- ═══ SPLIT OR STACKED BODY ═══ -->
                 <Grid>
                     <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="*"/>
-                        <ColumnDefinition Width="12"/>
-                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="2*"/>
+                        <ColumnDefinition>
+                            <ColumnDefinition.Style>
+                                <Style TargetType="ColumnDefinition">
+                                    <Setter Property="Width" Value="18"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding Source={x:Static svc:PageLayoutState.Current}, Path=Downloads}" Value="stacked">
+                                            <Setter Property="Width" Value="0"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </ColumnDefinition.Style>
+                        </ColumnDefinition>
+                        <ColumnDefinition>
+                            <ColumnDefinition.Style>
+                                <Style TargetType="ColumnDefinition">
+                                    <Setter Property="Width" Value="330"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding Source={x:Static svc:PageLayoutState.Current}, Path=Downloads}" Value="stacked">
+                                            <Setter Property="Width" Value="0"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </ColumnDefinition.Style>
+                        </ColumnDefinition>
                     </Grid.ColumnDefinitions>
 
-                    <Button Grid.Column="0" Content="{DynamicResource String_Cancel}"
-                            Style="{StaticResource SecondaryButton}"
-                            Padding="16,10"
-                            Command="{Binding CancelRemoveModalCommand}"/>
+                    <!-- ═══ LEFT COLUMN: HERO ACTIVE DOWNLOAD + QUEUE + HISTORY ═══ -->
+                    <StackPanel Grid.Column="0">
 
-                    <Button Grid.Column="2" Content="{DynamicResource String_RemoveDownloadConfirmBtn}"
-                            Style="{StaticResource DangerButton}"
-                            Padding="16,10"
-                            Command="{Binding ConfirmRemoveJobCommand}"/>
+                        <!-- Active Hero Card: AnkerGames-inspired bounded height, cover scrim, quick controls, and 3-stage bar -->
+                        <Border Style="{StaticResource Card}" Padding="0" Height="174" Margin="0,0,0,16"
+                                Visibility="{Binding HasHeroJob, Converter={StaticResource BoolToVisibilityConverter}}">
+                            <Grid>
+                                <Grid x:Name="HeroBgHost" Margin="1" ClipToBounds="True">
+                                    <Grid.OpacityMask>
+                                        <VisualBrush>
+                                            <VisualBrush.Visual>
+                                                <Border CornerRadius="9" Background="White"
+                                                        Width="{Binding ActualWidth, ElementName=HeroBgHost}"
+                                                        Height="{Binding ActualHeight, ElementName=HeroBgHost}"/>
+                                            </VisualBrush.Visual>
+                                        </VisualBrush>
+                                    </Grid.OpacityMask>
+                                    <Border Margin="-12" Opacity="0.34">
+                                        <Border.Background>
+                                            <ImageBrush controls:AsyncImage.Url="{Binding HeroJob.Instance.HeaderImageUrl}" Stretch="UniformToFill"/>
+                                        </Border.Background>
+                                        <Border.Effect>
+                                            <BlurEffect Radius="10"/>
+                                        </Border.Effect>
+                                    </Border>
+                                    <Border>
+                                        <Border.Background>
+                                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,0.5">
+                                                <GradientStop Color="#CC07090D" Offset="0"/>
+                                                <GradientStop Color="#960B0E14" Offset="0.5"/>
+                                                <GradientStop Color="#DF07090D" Offset="1"/>
+                                            </LinearGradientBrush>
+                                        </Border.Background>
+                                    </Border>
+                                </Grid>
+
+                                <Grid Margin="20,16">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="*"/>
+                                        <RowDefinition Height="Auto"/>
+                                        <RowDefinition Height="Auto"/>
+                                    </Grid.RowDefinitions>
+
+                                    <Grid Grid.Row="0" VerticalAlignment="Top">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+
+                                        <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,14,0">
+                                            <Button Style="{StaticResource GhostButton}" Padding="0" HorizontalContentAlignment="Left" Cursor="Hand"
+                                                    Command="{Binding OpenInstanceCommand}" CommandParameter="{Binding HeroJob.Instance}">
+                                                <TextBlock Text="{Binding HeroJob.Instance.Name}" Style="{StaticResource H2}" TextTrimming="CharacterEllipsis"/>
+                                            </Button>
+                                            <TextBlock Text="{Binding HeroActiveStageSummary}" FontSize="12" FontWeight="SemiBold"
+                                                       Foreground="{StaticResource AccentBrush}" Margin="0,4,0,0"/>
+                                            <TextBlock Text="{Binding HeroDetailLine}" Style="{StaticResource Caption}"
+                                                       Foreground="{StaticResource SecondaryTextBrush}" Margin="0,2,0,0"
+                                                       TextTrimming="CharacterEllipsis"/>
+                                        </StackPanel>
+
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Top">
+                                            <TextBlock Text="{Binding HeroJob.Percentage, StringFormat='{}{0:F0}%'}"
+                                                       FontSize="26" FontWeight="Bold" Foreground="{StaticResource PrimaryTextBrush}"
+                                                       VerticalAlignment="Center" Margin="0,0,12,0"/>
+                                            <Button Style="{StaticResource SecondaryButton}" Padding="7" Width="32" Height="32" Margin="0,0,6,0"
+                                                    ToolTip="{DynamicResource String_Pause}"
+                                                    Visibility="{Binding HeroJob.CanPause, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                    Command="{Binding PauseDownloadCommand}" CommandParameter="{Binding HeroJob.Instance.Id}">
+                                                <Path Data="{StaticResource IconPause}" Fill="{StaticResource PrimaryTextBrush}" Width="11" Height="11" Stretch="Uniform"/>
+                                            </Button>
+                                            <Button Style="{StaticResource PrimaryButton}" Padding="7" Width="32" Height="32" Margin="0,0,6,0"
+                                                    ToolTip="{DynamicResource String_Resume}"
+                                                    Visibility="{Binding HeroJob.CanResume, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                    Command="{Binding ResumeDownloadCommand}" CommandParameter="{Binding HeroJob.Instance.Id}">
+                                                <Path Data="{StaticResource IconPlay}" Fill="{StaticResource AccentOnBrush}" Width="11" Height="11" Stretch="Uniform" Margin="1,0,0,0"/>
+                                            </Button>
+                                            <Button Style="{StaticResource DangerButton}" Padding="7" Width="32" Height="32"
+                                                    ToolTip="{DynamicResource String_CancelAction}"
+                                                    Visibility="{Binding HeroJob.CanCancel, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                    Command="{Binding CancelDownloadCommand}" CommandParameter="{Binding HeroJob.Instance.Id}">
+                                                <Path Data="{StaticResource IconStop}" Fill="{StaticResource DangerBrush}" Width="10" Height="10" Stretch="Uniform"/>
+                                            </Button>
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <!-- 3-Stage Segmented Bar (Download -> Verify -> Install) -->
+                                    <Grid Grid.Row="1" Margin="0,12,0,6">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="2*"/>
+                                            <ColumnDefinition Width="4"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="4"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <ProgressBar Grid.Column="0" Value="{Binding DownloadStagePercent, FallbackValue=0}" Maximum="100" Height="6"
+                                                     Style="{StaticResource DownloadProgressBar}"/>
+                                        <ProgressBar Grid.Column="2" Value="{Binding VerifyStagePercent, FallbackValue=0}" Maximum="100" Height="6"
+                                                     Style="{StaticResource DownloadProgressBar}"/>
+                                        <ProgressBar Grid.Column="4" Value="{Binding InstallStagePercent, FallbackValue=0}" Maximum="100" Height="6"
+                                                     Style="{StaticResource DownloadProgressBar}"/>
+                                    </Grid>
+
+                                    <Grid Grid.Row="2">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="2*"/>
+                                            <ColumnDefinition Width="4"/>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="4"/>
+                                            <ColumnDefinition Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <TextBlock Grid.Column="0" Text="{DynamicResource String_DlStageDownloading}" FontSize="11" FontWeight="SemiBold">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Foreground" Value="{StaticResource MutedTextBrush}"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsStageDownloading}" Value="True">
+                                                            <Setter Property="Foreground" Value="{StaticResource AccentBrush}"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
+                                        <TextBlock Grid.Column="2" Text="{DynamicResource String_DlStageVerifying}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Left">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Foreground" Value="{StaticResource MutedTextBrush}"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsStageVerifying}" Value="True">
+                                                            <Setter Property="Foreground" Value="{StaticResource AccentBrush}"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
+                                        <TextBlock Grid.Column="4" Text="{DynamicResource String_DlStageInstalling}" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Left">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Foreground" Value="{StaticResource MutedTextBrush}"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsStageInstalling}" Value="True">
+                                                            <Setter Property="Foreground" Value="{StaticResource SuccessBrush}"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
+                                    </Grid>
+                                </Grid>
+                            </Grid>
+                        </Border>
+
+                        <!-- Empty State -->
+                        <Border Style="{StaticResource SkinnedCard}" CornerRadius="{StaticResource RadiusLg}"
+                                Padding="48,36" Margin="0,0,0,20"
+                                Visibility="{Binding DownloadQueue.Count, Converter={StaticResource ZeroToVisibilityConverter}}">
+                            <StackPanel HorizontalAlignment="Center">
+                                <Path Data="{StaticResource IconDownload}" Fill="{StaticResource MutedTextBrush}"
+                                      Stretch="Uniform" Width="44" Height="44" Margin="0,0,0,14" HorizontalAlignment="Center"/>
+                                <TextBlock Text="{DynamicResource String_NoActiveDownloads}" Style="{StaticResource H2}" HorizontalAlignment="Center"/>
+                                <TextBlock Text="{DynamicResource String_NoActiveDownloadsDesc}"
+                                           Style="{StaticResource Caption}" HorizontalAlignment="Center" Margin="0,6,0,0"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Waiting Queue Cards (excludes HeroJob to avoid duplicate card right below hero) -->
+                        <ItemsControl ItemsSource="{Binding QueuedWaitingJobs}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+                                        <Grid>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="Auto"/>
+                                                <RowDefinition Height="12"/>
+                                                <RowDefinition Height="Auto"/>
+                                                <RowDefinition Height="10"/>
+                                                <RowDefinition Height="Auto"/>
+                                                <RowDefinition Height="Auto"/>
+                                            </Grid.RowDefinitions>
+
+                                            <Grid Grid.Row="0">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="60"/>
+                                                    <ColumnDefinition Width="12"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+
+                                                <Button Grid.Column="0" Style="{StaticResource GhostButton}" Padding="0" Cursor="Hand"
+                                                        Command="{Binding DataContext.OpenInstanceCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                        CommandParameter="{Binding Instance}" ToolTip="{DynamicResource String_ViewGameDetails}">
+                                                    <Border CornerRadius="6" Height="36" ClipToBounds="True" Background="{StaticResource SurfaceInputBrush}">
+                                                        <Image controls:AsyncImage.Url="{Binding Instance.HeaderImageUrl}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                    </Border>
+                                                </Button>
+
+                                                <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                                                    <StackPanel Orientation="Horizontal">
+                                                        <Button Style="{StaticResource GhostButton}" Padding="0" Margin="0,0,10,0" Cursor="Hand"
+                                                                Command="{Binding DataContext.OpenInstanceCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                                CommandParameter="{Binding Instance}" ToolTip="{DynamicResource String_ViewGameDetails}">
+                                                            <TextBlock Text="{Binding Instance.Name}" Style="{StaticResource H3}" TextTrimming="CharacterEllipsis" MaxWidth="320"/>
+                                                        </Button>
+                                                        <Border CornerRadius="{StaticResource RadiusSm}" Padding="8,2"
+                                                                Background="{Binding JobStatus, Converter={StaticResource DownloadStatusToBgBrushConverter}}">
+                                                            <TextBlock Text="{Binding StatusMessage}" FontSize="11"
+                                                                       Foreground="{Binding JobStatus, Converter={StaticResource DownloadStatusToBrushConverter}}"/>
+                                                        </Border>
+                                                    </StackPanel>
+                                                    <TextBlock Text="{Binding FormattedProgress}" Style="{StaticResource Caption}" Margin="0,2,0,0"/>
+                                                </StackPanel>
+
+                                                <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <Button Style="{StaticResource SecondaryButton}" Padding="8" Margin="0,0,6,0" Width="34" Height="34"
+                                                            ToolTip="{DynamicResource String_Pause}"
+                                                            Visibility="{Binding CanPause, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                            IsEnabled="{Binding IsCanceling, Converter={StaticResource InverseBoolConverter}}"
+                                                            Command="{Binding DataContext.PauseDownloadCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                            CommandParameter="{Binding Instance.Id}">
+                                                        <Path Data="{StaticResource IconPause}" Fill="{StaticResource PrimaryTextBrush}" Width="12" Height="12" Stretch="Uniform"/>
+                                                    </Button>
+
+                                                    <Button Style="{StaticResource PrimaryButton}" Padding="8" Margin="0,0,6,0" Width="34" Height="34"
+                                                            ToolTip="{DynamicResource String_Resume}"
+                                                            Visibility="{Binding CanResume, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                            IsEnabled="{Binding IsCanceling, Converter={StaticResource InverseBoolConverter}}"
+                                                            Command="{Binding DataContext.ResumeDownloadCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                            CommandParameter="{Binding Instance.Id}">
+                                                        <Path Data="{StaticResource IconPlay}" Fill="{StaticResource AccentOnBrush}" Width="12" Height="12" Stretch="Uniform" Margin="1,0,0,0"/>
+                                                    </Button>
+
+                                                    <Button Style="{StaticResource PrimaryButton}" Padding="8" Margin="0,0,6,0" Width="34" Height="34"
+                                                            ToolTip="{DynamicResource String_RetryAction}"
+                                                            Visibility="{Binding CanRetry, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                            Command="{Binding DataContext.RetryDownloadCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                            CommandParameter="{Binding Instance.Id}">
+                                                        <Path Data="{StaticResource IconRefresh}" Fill="{StaticResource AccentOnBrush}" Width="13" Height="13" Stretch="Uniform"/>
+                                                    </Button>
+
+                                                    <Button Height="34" Margin="0,0,6,0" Padding="8" Width="34"
+                                                            Style="{StaticResource DangerButton}"
+                                                            ToolTip="{DynamicResource String_CancelAction}"
+                                                            Visibility="{Binding CanCancel, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                            IsEnabled="{Binding IsCanceling, Converter={StaticResource InverseBoolConverter}}"
+                                                            Command="{Binding DataContext.CancelDownloadCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                            CommandParameter="{Binding Instance.Id}">
+                                                        <Path Data="{StaticResource IconStop}" Fill="{StaticResource DangerBrush}" Width="11" Height="11" Stretch="Uniform"/>
+                                                    </Button>
+
+                                                    <Button Style="{StaticResource SecondaryButton}" Padding="8" Width="34" Height="34"
+                                                            ToolTip="{DynamicResource String_RemoveAction}"
+                                                            Visibility="{Binding CanRemove, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                            Command="{Binding DataContext.RequestRemoveJobCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                            CommandParameter="{Binding .}">
+                                                        <Path Data="{StaticResource IconTrash}" Fill="{StaticResource MutedTextBrush}" Width="13" Height="13" Stretch="Uniform"/>
+                                                    </Button>
+                                                </StackPanel>
+                                            </Grid>
+
+                                            <ProgressBar Grid.Row="2" Value="{Binding Percentage}" Maximum="100" Style="{StaticResource DownloadProgressBar}"/>
+
+                                            <Grid Grid.Row="4">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+
+                                                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <Path Data="{StaticResource IconFolder}" Fill="{StaticResource MutedTextBrush}" Width="11" Height="11" Stretch="Uniform" Margin="0,0,6,0"/>
+                                                    <TextBlock Text="{Binding Instance.InstallPath}" Style="{StaticResource Caption}" TextTrimming="CharacterEllipsis"/>
+                                                </StackPanel>
+
+                                                <TextBlock Grid.Column="1" Text="{Binding FormattedEta}" Style="{StaticResource Caption}"
+                                                           Margin="12,0,0,0" Foreground="{StaticResource SecondaryTextBrush}"
+                                                           Visibility="{Binding IsDownloading, Converter={StaticResource BoolToVisibilityConverter}}"/>
+
+                                                <TextBlock Grid.Column="2" Text="{Binding FormattedSpeed}" Style="{StaticResource CaptionBold}"
+                                                           Margin="12,0,0,0" Foreground="{StaticResource AccentBrush}"/>
+                                            </Grid>
+
+                                            <Border Grid.Row="5" Background="{StaticResource DangerBgBrush}" CornerRadius="{StaticResource RadiusSm}"
+                                                    Padding="10,6" Margin="0,10,0,0"
+                                                    Visibility="{Binding ErrorDetail, Converter={StaticResource NullToVisibilityConverter}}">
+                                                <TextBlock Text="{Binding ErrorDetail}" Foreground="{StaticResource DangerBrush}" Style="{StaticResource Caption}" TextWrapping="Wrap"/>
+                                            </Border>
+                                        </Grid>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+
+                        <!-- History Log -->
+                        <Border Style="{StaticResource SkinnedCard}" CornerRadius="{StaticResource RadiusLg}"
+                                Padding="20" Margin="0,4,0,0"
+                                Visibility="{Binding HistoryLog.Count, Converter={StaticResource NullToVisibilityConverter}}">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,14">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="{DynamicResource String_RecentActivityTitle}" Style="{StaticResource H3}" VerticalAlignment="Center"/>
+                                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Button Content="{DynamicResource String_ClearCompleted}" Style="{StaticResource SecondaryButton}"
+                                                Padding="10,5" FontSize="11" Margin="0,0,6,0" Command="{Binding ClearCompletedCommand}"/>
+                                        <Button Content="{DynamicResource String_ClearFailed}" Style="{StaticResource SecondaryButton}"
+                                                Padding="10,5" FontSize="11" Margin="0,0,6,0" Command="{Binding ClearFailedCommand}"/>
+                                        <Button Style="{StaticResource DangerButton}" Padding="6" Height="26" Width="26"
+                                                ToolTip="{DynamicResource String_ClearQueue}" Command="{Binding ClearAllCommand}">
+                                            <Path Data="{StaticResource IconTrash}" Fill="White" Width="11" Height="11" Stretch="Uniform"/>
+                                        </Button>
+                                    </StackPanel>
+                                </Grid>
+
+                                <ItemsControl ItemsSource="{Binding HistoryLog}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border Background="{Binding Status, Converter={StaticResource DownloadStatusToBgBrushConverter}}"
+                                                    CornerRadius="{StaticResource RadiusMd}" Padding="14,10" Margin="0,0,0,6">
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                        <ColumnDefinition Width="12"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                        <ColumnDefinition Width="12"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                    </Grid.ColumnDefinitions>
+
+                                                    <Path Grid.Column="0"
+                                                          Fill="{Binding Status, Converter={StaticResource DownloadStatusToBrushConverter}}"
+                                                          Width="14" Height="14" Stretch="Uniform" VerticalAlignment="Center">
+                                                        <Path.Style>
+                                                            <Style TargetType="Path">
+                                                                <Setter Property="Data" Value="{StaticResource IconCheck}"/>
+                                                                <Style.Triggers>
+                                                                    <DataTrigger Binding="{Binding IsFailed}" Value="True">
+                                                                        <Setter Property="Data" Value="{StaticResource IconClose}"/>
+                                                                    </DataTrigger>
+                                                                    <DataTrigger Binding="{Binding IsCanceled}" Value="True">
+                                                                        <Setter Property="Data" Value="{StaticResource IconAlertTriangle}"/>
+                                                                    </DataTrigger>
+                                                                </Style.Triggers>
+                                                            </Style>
+                                                        </Path.Style>
+                                                    </Path>
+
+                                                    <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                                                        <TextBlock Text="{Binding GameName}" Style="{StaticResource BodyMedium}" TextTrimming="CharacterEllipsis"/>
+                                                        <TextBlock Text="{Binding Message}" Style="{StaticResource Caption}" TextWrapping="Wrap"
+                                                                   Foreground="{Binding Status, Converter={StaticResource DownloadStatusToBrushConverter}}"/>
+                                                    </StackPanel>
+
+                                                    <TextBlock Grid.Column="3" Text="{Binding FormattedTime}" Style="{StaticResource Caption}"
+                                                               VerticalAlignment="Center" Foreground="{StaticResource MutedTextBrush}"/>
+
+                                                    <StackPanel Grid.Column="5" Orientation="Horizontal" VerticalAlignment="Center">
+                                                        <Button Style="{StaticResource PrimaryButton}" Padding="8,4" Margin="0,0,6,0" FontSize="11" Height="28"
+                                                                ToolTip="{DynamicResource String_Play}"
+                                                                Visibility="{Binding CanPlay, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                                Command="{Binding DataContext.PlayHistoryEntryCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                                CommandParameter="{Binding}">
+                                                            <StackPanel Orientation="Horizontal">
+                                                                <Path Data="{StaticResource IconPlay}" Fill="{StaticResource AccentOnBrush}" Width="10" Height="10" Stretch="Uniform" Margin="0,0,4,0"/>
+                                                                <TextBlock Text="{DynamicResource String_Play}" FontSize="11"/>
+                                                            </StackPanel>
+                                                        </Button>
+                                                        <Button Style="{StaticResource SecondaryButton}" Padding="8,4" Margin="0,0,6,0" FontSize="11" Height="28"
+                                                                ToolTip="{DynamicResource String_RetryAction}"
+                                                                Visibility="{Binding CanRetry, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                                Command="{Binding DataContext.RetryHistoryEntryCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                                CommandParameter="{Binding}">
+                                                            <StackPanel Orientation="Horizontal">
+                                                                <Path Data="{StaticResource IconRefresh}" Fill="{StaticResource PrimaryTextBrush}" Width="10" Height="10" Stretch="Uniform" Margin="0,0,4,0"/>
+                                                                <TextBlock Text="{DynamicResource String_RetryAction}" FontSize="11"/>
+                                                            </StackPanel>
+                                                        </Button>
+                                                        <Button Style="{StaticResource SecondaryButton}" Padding="6" Width="28" Height="28"
+                                                                ToolTip="{DynamicResource String_RemoveAction}"
+                                                                Command="{Binding DataContext.RemoveHistoryEntryCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                                CommandParameter="{Binding}">
+                                                            <Path Data="{StaticResource IconTrash}" Fill="{StaticResource MutedTextBrush}" Width="11" Height="11" Stretch="Uniform"/>
+                                                        </Button>
+                                                    </StackPanel>
+                                                </Grid>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
+                    <!-- ═══ RIGHT RAIL: PERFORMANCE, STORAGE FORECAST, LIMITS ═══ -->
+                    <StackPanel Grid.Column="2">
+                        <!-- 1. Performance Card (compact graph, zero right-rail clipping) -->
+                        <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="{DynamicResource String_DlPerformanceTitle}" Style="{StaticResource H3}"/>
+                                    <TextBlock Grid.Column="1" Text="{Binding PeakSpeedSummaryText}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center"/>
+                                </Grid>
+                                <Grid Margin="0,0,0,10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0">
+                                        <TextBlock Text="{DynamicResource String_GraphNetwork}" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource MutedTextBrush}"/>
+                                        <TextBlock Text="{Binding LiveSpeedSummary}" FontSize="18" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="1">
+                                        <TextBlock Text="{DynamicResource String_GraphDiskUsage}" FontSize="10" FontWeight="SemiBold" Foreground="{StaticResource MutedTextBrush}"/>
+                                        <TextBlock Text="{Binding LiveDiskSpeedSummary}" FontSize="18" FontWeight="Bold" Foreground="{StaticResource SuccessBrush}" TextTrimming="CharacterEllipsis"/>
+                                    </StackPanel>
+                                </Grid>
+                                <controls:SteamDownloadGraphControl IsCompact="True"/>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- 2. Storage Forecast Card -->
+                        <Border Style="{StaticResource Card}" Margin="0,0,0,14">
+                            <StackPanel>
+                                <TextBlock Text="{DynamicResource String_DlStorageTitle}" Style="{StaticResource H3}" Margin="0,0,0,8"/>
+                                <TextBlock Text="{Binding DriveLabel}" Style="{StaticResource CaptionBold}" TextTrimming="CharacterEllipsis" Margin="0,0,0,4"/>
+                                <TextBlock Text="{Binding StorageForecastText}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" TextWrapping="Wrap" Margin="0,0,0,6"/>
+                                <TextBlock Text="{Binding RemainingAfterQueueText}" Margin="0,0,0,12">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock" BasedOn="{StaticResource CaptionBold}">
+                                            <Setter Property="Foreground" Value="{StaticResource SuccessBrush}"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding QueueFitsOnDrive}" Value="False">
+                                                    <Setter Property="Foreground" Value="{StaticResource WarningBrush}"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+
+                                <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusMd}" Padding="10,8">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <StackPanel Grid.Column="0">
+                                            <TextBlock Text="{DynamicResource String_DlTempFilesLabel}" Style="{StaticResource CaptionBold}"/>
+                                            <TextBlock Text="{Binding TempDownloadSizeText}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}"/>
+                                        </StackPanel>
+                                        <Button Grid.Column="1" Style="{StaticResource SecondaryButton}" Padding="10,5" FontSize="11"
+                                                Command="{Binding CleanTempDownloadsCommand}"
+                                                IsEnabled="{Binding HasTempDownloadBytes}"
+                                                Content="{DynamicResource String_DlCleanTempBtn}"/>
+                                    </Grid>
+                                </Border>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- 3. Limits & Schedule Card -->
+                        <Border Style="{StaticResource Card}">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="{DynamicResource String_DlLimitsTitle}" Style="{StaticResource H3}" VerticalAlignment="Center"/>
+                                    <Button Grid.Column="1" Style="{StaticResource GhostButton}" Padding="4,2"
+                                            Command="{Binding OpenDownloadSettingsCommand}"
+                                            Content="{DynamicResource String_DlChangeLimitsBtn}"/>
+                                </Grid>
+
+                                <Grid Margin="0,0,0,6">
+                                    <TextBlock Text="{DynamicResource String_DlSpeedCapRow}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}"/>
+                                    <TextBlock Text="{Binding SpeedLimitSummary}" Style="{StaticResource CaptionBold}" HorizontalAlignment="Right"/>
+                                </Grid>
+                                <Grid Margin="0,0,0,6">
+                                    <TextBlock Text="{DynamicResource String_DlScheduleRow}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}"/>
+                                    <TextBlock Text="{Binding ScheduleSummary}" Style="{StaticResource CaptionBold}" HorizontalAlignment="Right"/>
+                                </Grid>
+                                <Grid Margin="0,0,0,6">
+                                    <TextBlock Text="{DynamicResource String_DlPauseOnPlayRow}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}"/>
+                                    <TextBlock Text="{Binding PauseOnPlaySummary}" Style="{StaticResource CaptionBold}" HorizontalAlignment="Right"/>
+                                </Grid>
+                                <Grid>
+                                    <TextBlock Text="{DynamicResource String_DlPowerActionRow}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}"/>
+                                    <TextBlock Text="{Binding PowerActionSummary}" Style="{StaticResource CaptionBold}" HorizontalAlignment="Right"/>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
                 </Grid>
+
             </StackPanel>
-        </Border>
-    </controls:ModalOverlay>
-</Grid>
+        </ScrollViewer>
+
+        <!-- ═══ CONFIRM REMOVE DOWNLOAD MODAL OVERLAY ═══ -->
+        <controls:ModalOverlay IsOpen="{Binding IsRemoveModalOpen}"
+                               CloseCommand="{Binding CancelRemoveModalCommand}"
+                               CloseOnEscape="True"
+                               Panel.ZIndex="1000">
+            <Border Background="{StaticResource SurfaceCardElevatedBrush}"
+                    BorderBrush="{StaticResource SubtleBorderBrush}"
+                    BorderThickness="1"
+                    CornerRadius="{StaticResource RadiusLg}"
+                    Padding="28" Width="460"
+                    HorizontalAlignment="Center" VerticalAlignment="Center">
+                <StackPanel>
+                    <Grid Margin="0,0,0,16">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="Auto"/>
+                        </Grid.ColumnDefinitions>
+                        <StackPanel Grid.Column="0">
+                            <TextBlock Text="{DynamicResource String_RemoveDownloadModalTitle}" Style="{StaticResource H2}"/>
+                            <TextBlock Text="{Binding RemoveModalGameName}" Style="{StaticResource Caption}" Foreground="{StaticResource AccentBrush}" Margin="0,2,0,0"/>
+                        </StackPanel>
+                        <Button Grid.Column="1" Style="{StaticResource GhostButton}" Width="24" Height="24" Padding="0"
+                                Command="{Binding CancelRemoveModalCommand}">
+                            <Path Data="{StaticResource IconClose}" Fill="{StaticResource SecondaryTextBrush}" Width="11" Height="11" Stretch="Uniform"/>
+                        </Button>
+                    </Grid>
+
+                    <TextBlock Text="{DynamicResource String_RemoveDownloadModalDesc}"
+                               Style="{StaticResource BodyMedium}"
+                               Foreground="{StaticResource SecondaryTextBrush}"
+                               TextWrapping="Wrap" Margin="0,0,0,24"/>
+
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*"/>
+                            <ColumnDefinition Width="12"/>
+                            <ColumnDefinition Width="*"/>
+                        </Grid.ColumnDefinitions>
+
+                        <Button Grid.Column="0" Content="{DynamicResource String_Cancel}"
+                                Style="{StaticResource SecondaryButton}" Padding="16,10"
+                                Command="{Binding CancelRemoveModalCommand}"/>
+
+                        <Button Grid.Column="2" Content="{DynamicResource String_RemoveDownloadConfirmBtn}"
+                                Style="{StaticResource DangerButton}" Padding="16,10"
+                                Command="{Binding ConfirmRemoveJobCommand}"/>
+                    </Grid>
+                </StackPanel>
+            </Border>
+        </controls:ModalOverlay>
+    </Grid>
 </UserControl>

@@ -26,6 +26,12 @@ public interface IReFixUpdateService
     Task<System.Collections.Generic.IReadOnlyList<ReFixVersionInfo>> GetAvailableReleasesAsync(CancellationToken ct = default);
 
     /// <summary>
+    /// Gets the normalized version strings of the most recent ReFix releases (newest first).
+    /// </summary>
+    Task<System.Collections.Generic.IReadOnlyList<string>> GetRecentVersionsAsync(int count = 5, CancellationToken ct = default)
+        => Task.FromResult<System.Collections.Generic.IReadOnlyList<string>>(Array.Empty<string>());
+
+    /// <summary>
     /// Downloads and applies the new ReFix update into tools/ReFix_deploy (or a custom directory).
     /// </summary>
     Task<bool> DownloadAndApplyUpdateAsync(ReFixVersionInfo update, IProgress<DownloadProgress>? progress = null, bool skipNotification = false, string? customTargetDirectory = null, CancellationToken ct = default);

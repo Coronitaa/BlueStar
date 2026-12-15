@@ -134,6 +134,10 @@ public partial class SelectableDepotItem : ObservableObject
     public Action<uint, ulong>? OnManifestUpdated { get; set; }
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(FormattedSize))]
+    [NotifyPropertyChangedFor(nameof(ManifestId))]
+    [NotifyPropertyChangedFor(nameof(ManifestIdText))]
+    [NotifyPropertyChangedFor(nameof(ManifestIdHex))]
     private DepotInfo _depot = null!;
 
     [ObservableProperty]
@@ -345,9 +349,10 @@ public partial class SelectableDepotItem : ObservableObject
 
     public string FormattedSize => Depot.SizeBytes switch
     {
-        > 1024 * 1024 * 1024 => $"{Depot.SizeBytes / (1024.0 * 1024.0 * 1024.0):F2} GB",
+        > 1024L * 1024 * 1024 => $"{Depot.SizeBytes / (1024.0 * 1024.0 * 1024.0):F2} GB",
         > 1024 * 1024 => $"{Depot.SizeBytes / (1024.0 * 1024.0):F1} MB",
-        _ => $"{Depot.SizeBytes / 1024.0:F0} KB"
+        > 0 => $"{Math.Max(1, Depot.SizeBytes / 1024.0):F0} KB",
+        _ => "—"
     };
 
     /// <summary>
@@ -488,9 +493,10 @@ public partial class DepotUpdateItem : ObservableObject
 
     public string FormattedSize => SizeBytes switch
     {
-        > 1024 * 1024 * 1024 => $"{SizeBytes / (1024.0 * 1024.0 * 1024.0):F2} GB",
+        > 1024L * 1024 * 1024 => $"{SizeBytes / (1024.0 * 1024.0 * 1024.0):F2} GB",
         > 1024 * 1024 => $"{SizeBytes / (1024.0 * 1024.0):F1} MB",
-        _ => $"{SizeBytes / 1024.0:F0} KB"
+        > 0 => $"{Math.Max(1, SizeBytes / 1024.0):F0} KB",
+        _ => "—"
     };
 
     public string CategoryTag => string.IsNullOrWhiteSpace(Category) ? "Base Game" : Category;
@@ -548,8 +554,10 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     [NotifyPropertyChangedFor(nameof(CanDeployEmulator))]
     [NotifyPropertyChangedFor(nameof(ShowDownloadButton))]
     [NotifyPropertyChangedFor(nameof(DownloadButtonText))]
+    [NotifyPropertyChangedFor(nameof(QuickInstallTabButtonText))]
     [NotifyPropertyChangedFor(nameof(AreAllSelectedDepotsDownloaded))]
     [NotifyPropertyChangedFor(nameof(CanStartDownload))]
+    [NotifyPropertyChangedFor(nameof(CanQuickInstallFromTab))]
     [NotifyPropertyChangedFor(nameof(InstallModalGameTitle))]
     [NotifyPropertyChangedFor(nameof(InstallModalSubtitle))]
     [NotifyPropertyChangedFor(nameof(InstallModalShortDescription))]
@@ -608,6 +616,34 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
     [ObservableProperty]
     private ArtworkSlotViewModel? _instanceLogoArtwork;
+
+    [ObservableProperty]
+    private System.Windows.Media.Color _heroAdaptiveTintColor = System.Windows.Media.Color.FromArgb(0, 0, 0, 0);
+
+    private void UpdateAdaptiveHeroTint()
+    {
+        var url = Instance?.FeaturedImageUrl ?? Instance?.HeaderImageUrl;
+        uint appId = Instance?.AppId ?? 0;
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            HeroAdaptiveTintColor = System.Windows.Media.Color.FromArgb(0, 0, 0, 0);
+            return;
+        }
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                var col = ImageCacheService.Instance.GetDominantDarkColor(url, appId);
+                if (col.HasValue && !_isDisposed)
+                {
+                    var tinted = System.Windows.Media.Color.FromArgb(145, col.Value.R, col.Value.G, col.Value.B);
+                    App.Current?.Dispatcher?.BeginInvoke(() => HeroAdaptiveTintColor = tinted);
+                }
+            }
+            catch { }
+        });
+    }
 
     /// <summary>Wide hero art (library_hero) for the big banners; falls back to the cover banner.</summary>
     public System.Windows.Media.ImageSource? HeroBannerImage
@@ -888,6 +924,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         get
         {
             if (Instance == null) return false;
+            if (!Instance.EmulatorEnabled && !IsEmulatorInstalled) return false;
             var id = Instance.EmulatorId;
             if (string.Equals(id, "refix_goldberg", StringComparison.OrdinalIgnoreCase) ||
                 string.Equals(id, "refix_goldberg_offline", StringComparison.OrdinalIgnoreCase))
@@ -1016,11 +1053,18 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     private EmulatorOptionInfo? _recommendedEmulatorOption;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsRefixLanOrMixedEmulator))]
+    [NotifyPropertyChangedFor(nameof(ShowHeaderReFixProfilePicker))]
+    [NotifyPropertyChangedFor(nameof(HasReFixProgressCard))]
+    [NotifyPropertyChangedFor(nameof(ShowOverviewImportPromptCard))]
     [NotifyPropertyChangedFor(nameof(CanLaunchAdditionalInstance))]
     private bool _isEmulatorInstalled;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsRefixLanOrMixedEmulator))]
+    [NotifyPropertyChangedFor(nameof(ShowHeaderReFixProfilePicker))]
+    [NotifyPropertyChangedFor(nameof(HasReFixProgressCard))]
+    [NotifyPropertyChangedFor(nameof(ShowOverviewImportPromptCard))]
     [NotifyPropertyChangedFor(nameof(CanLaunchAdditionalInstance))]
     private string? _installedEmulatorMode;
 
@@ -1044,7 +1088,8 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     [NotifyPropertyChangedFor(nameof(ReFixUpdateButtonText))]
     private string _currentGlobalReFixVersion = "1.0";
 
-    public string ReFixUpdateButtonText => $"⚡ Update ReFix emulator v{CurrentGlobalReFixVersion}";
+    public string ReFixUpdateButtonText =>
+        string.Format(GetString("String_UpdateReFixButtonFmt", "Update ReFix emulator v{0}"), CurrentGlobalReFixVersion);
 
     [ObservableProperty]
     private string _instanceReFixVersion = "1.0";
@@ -1279,16 +1324,36 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         }
     }
 
-    public string DownloadButtonText => AreAllSelectedDepotsDownloaded ? "🔄 Reinstall Selected" : "⬇ Download Selected";
+    public string DownloadButtonText => AreAllSelectedDepotsDownloaded
+        ? GetResourceString("String_VersionReinstallSelected", "Reinstall selected")
+        : GetResourceString("String_VersionDownloadSelected", "Download selected");
+
+    public string QuickInstallTabButtonText => Instance?.Status == InstanceStatus.NotInstalled
+        ? GetResourceString("String_InstallModalStartBtn", "Install now")
+        : DownloadButtonText;
 
     /// <summary>Whether a download can be initiated (at least 1 depot checked and not currently downloading).</summary>
     public bool CanStartDownload =>
         SelectedDepotsCount > 0 &&
         (!IsInstanceDownloading || ActiveJob?.IsPaused == true || ActiveJob?.IsCompleted == true || ActiveJob?.IsFailed == true);
 
+    public bool CanQuickInstallFromTab => Instance?.Status == InstanceStatus.NotInstalled || CanStartDownload;
+
     [RelayCommand]
     public async Task DownloadSelectedDepotsAsync()
     {
+        await StartDownloadAsync().ConfigureAwait(true);
+    }
+
+    [RelayCommand]
+    public async Task QuickInstallFromTabAsync()
+    {
+        if (Instance == null) return;
+        if (Instance.Status == InstanceStatus.NotInstalled)
+        {
+            await OpenInstallModalAsync().ConfigureAwait(true);
+            return;
+        }
         await StartDownloadAsync().ConfigureAwait(true);
     }
 
@@ -1346,6 +1411,38 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
     [ObservableProperty]
     private string _installModalSelectedBranch = "public";
+
+    [ObservableProperty]
+    private bool _isInstallModalAdvancedExpanded;
+
+    public string InstallModalAdvancedChevron => IsInstallModalAdvancedExpanded ? "▼" : "▶";
+
+    partial void OnIsInstallModalAdvancedExpandedChanged(bool value)
+    {
+        OnPropertyChanged(nameof(InstallModalAdvancedChevron));
+    }
+
+    [RelayCommand]
+    public void ToggleInstallModalAdvanced()
+    {
+        IsInstallModalAdvancedExpanded = !IsInstallModalAdvancedExpanded;
+    }
+
+    [ObservableProperty]
+    private bool _isInstallTabAdvancedExpanded;
+
+    public string InstallTabAdvancedChevron => IsInstallTabAdvancedExpanded ? "▼" : "▶";
+
+    partial void OnIsInstallTabAdvancedExpandedChanged(bool value)
+    {
+        OnPropertyChanged(nameof(InstallTabAdvancedChevron));
+    }
+
+    [RelayCommand]
+    public void ToggleInstallTabAdvanced()
+    {
+        IsInstallTabAdvancedExpanded = !IsInstallTabAdvancedExpanded;
+    }
 
     [ObservableProperty]
     private bool _isInstallModalAdvancedOptionsExpanded;
@@ -1450,6 +1547,10 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         OnPropertyChanged(nameof(IsInstallModalVersionRecommended));
         OnPropertyChanged(nameof(IsInstallModalVersionLatest));
         OnPropertyChanged(nameof(IsInstallModalVersionCustom));
+        if (IsInstallModalVersionCustom && !IsInstallModalAdvancedExpanded)
+        {
+            IsInstallModalAdvancedExpanded = true;
+        }
         UpdateInstallModalDiskSpace();
     }
 
@@ -2345,7 +2446,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         try
         {
             InstallModalDlcMethod = InstallModalDlcs.Any(d => d.IsSelected)
-                ? (!string.IsNullOrWhiteSpace(Instance.DlcUnlockerMethod) ? Instance.DlcUnlockerMethod : "SmokeAPI")
+                ? (IsDlcUnlocked && !string.IsNullOrWhiteSpace(Instance.DlcUnlockerMethod) ? Instance.DlcUnlockerMethod : "SmokeAPI")
                 : string.Empty;
         }
         finally
@@ -2386,9 +2487,9 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             InstallModalTargetVersionMode = "Latest";
         }
         NotifyInstallModalVersionModeChanged();
+        IsInstallModalAdvancedExpanded = IsInstallModalVersionCustom;
 
-        // The Custom mode edits the same per-depot manifest table the Game Version tab uses, so
-        // it needs the build id and the validation strip seeded here too.
+        // The Custom mode edits the same per-depot manifest table the Game Version tab uses.
         if (string.IsNullOrWhiteSpace(CustomVersionBuildId))
         {
             CustomVersionBuildId = Instance.ActiveBuildId ?? string.Empty;
@@ -2912,6 +3013,8 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     private readonly ICacheService? _cacheService;
     private readonly IRecommendationProvider? _recommendationProvider;
     private readonly IAdminCatalogService? _adminCatalog;
+    private readonly IHardwareProfileService? _hardwareProfileService;
+    private readonly IReFixProfileSaveService? _refixProfileSaveService;
 
     /// <summary>The admin's install presets for this game, shown as recommended versions in the install modal.</summary>
     [ObservableProperty]
@@ -3028,9 +3131,13 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         INexusModsService? nexusModsService = null,
         IAdminCatalogService? adminCatalog = null,
         IBluMembership? bluMembership = null,
-        IUe4ssService? ue4ssService = null)
+        IUe4ssService? ue4ssService = null,
+        IHardwareProfileService? hardwareProfileService = null,
+        IReFixProfileSaveService? refixProfileSaveService = null)
     {
         _adminCatalog = adminCatalog;
+        _hardwareProfileService = hardwareProfileService;
+        _refixProfileSaveService = refixProfileSaveService;
         ModsTab = new ModsTabViewModel(
             modInstallPipeline,
             modManagerRegistry,
@@ -3148,6 +3255,8 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                 else
                 {
                     Instance = refreshed;
+                    OnPropertyChanged(nameof(Instance));
+                    NotifyOverviewProps();
                 }
             }
             ActiveJob = _downloadQueueManager.Queue.FirstOrDefault(j => j.Instance.Id == Instance.Id);
@@ -3221,9 +3330,10 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                 Instance = Instance with { Status = e.IsRunning ? InstanceStatus.Running : InstanceStatus.Ready };
                 NotifyDownloadProps();
 
-                // If game was running and just stopped, check if emulator feedback should be displayed
+                // If game was running and just stopped, refresh ReFix progress & check feedback
                 if (wasRunning && !e.IsRunning)
                 {
+                    _ = RefreshReFixProfilesAsync();
                     CheckAndPromptEmulatorFeedback();
                 }
             }, null);
@@ -3309,6 +3419,13 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                 };
                 dlcItem.NotifyDownloadedChanged();
             }
+
+            if (Instance != null)
+            {
+                Instance = Instance with { Status = InstanceStatus.Ready };
+                OnPropertyChanged(nameof(Instance));
+                NotifyOverviewProps();
+            }
         }
 
         NotifyDownloadProps();
@@ -3325,7 +3442,9 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         OnPropertyChanged(nameof(CanDeployEmulator));
         OnPropertyChanged(nameof(AreAllSelectedDepotsDownloaded));
         OnPropertyChanged(nameof(DownloadButtonText));
+        OnPropertyChanged(nameof(QuickInstallTabButtonText));
         OnPropertyChanged(nameof(CanStartDownload));
+        OnPropertyChanged(nameof(CanQuickInstallFromTab));
         OnPropertyChanged(nameof(SelectedDepotsCount));
         OnPropertyChanged(nameof(SelectedDepotsSize));
         OnPropertyChanged(nameof(IsStatusMessageVisible));
@@ -3389,6 +3508,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         InstallModalFreeSpaceText = string.Empty;
         InstallModalHasEnoughSpace = true;
         IsInstallModalAdvancedOptionsExpanded = false;
+        IsInstallTabAdvancedExpanded = false;
 
         // Synchronously clear collections
         OnlineGameFixes.Clear();
@@ -3819,6 +3939,8 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             // ── Overview: Steam showcase + on-disk size ──
             _ = LoadSteamShowcaseAsync();
             _ = RefreshInstalledSizeAsync();
+            _ = RefreshReFixProfilesAsync();
+            UpdateAdaptiveHeroTint();
             NotifyOverviewProps();
 
             // ── Version tab: prime the four modes ──
@@ -5299,6 +5421,639 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         OnPropertyChanged(nameof(ShowTagsSkeleton));
         OnPropertyChanged(nameof(ShowStatusRowSkeleton));
         OnPropertyChanged(nameof(ShowHeroTagsSkeleton));
+        RefreshHardwareEvaluation();
+    }
+
+    public sealed record HardwareComparisonRow(
+        string Component,
+        string LocalValue,
+        string MinimumValue,
+        string RecommendedValue,
+        bool? MeetsMinimum,
+        bool? MeetsRecommended);
+
+    [ObservableProperty]
+    private bool _hasHardwareRequirements;
+
+    [ObservableProperty]
+    private RequirementsVerdict _hardwareVerdict = RequirementsVerdict.Unknown;
+
+    [ObservableProperty]
+    private string _hardwareVerdictText = string.Empty;
+
+    [ObservableProperty]
+    private string _localHardwareSummary = string.Empty;
+
+    [ObservableProperty]
+    private ObservableCollection<HardwareComparisonRow> _hardwareComparisons = [];
+
+    private void RefreshHardwareEvaluation()
+    {
+        if (_hardwareProfileService == null || Instance?.Metadata == null)
+        {
+            HasHardwareRequirements = false;
+            HardwareVerdict = RequirementsVerdict.Unknown;
+            HardwareVerdictText = string.Empty;
+            LocalHardwareSummary = string.Empty;
+            HardwareComparisons = [];
+            return;
+        }
+
+        var meta = Instance.Metadata;
+        if (string.IsNullOrWhiteSpace(meta.MinimumRequirementsHtml) && string.IsNullOrWhiteSpace(meta.RecommendedRequirementsHtml))
+        {
+            HasHardwareRequirements = false;
+            HardwareVerdict = RequirementsVerdict.Unknown;
+            HardwareVerdictText = GetString("String_HwVerdictUnknown", "Requirements not specified");
+            HardwareComparisons = [];
+            return;
+        }
+
+        try
+        {
+            var profile = _hardwareProfileService.GetLocalProfile();
+            var gpuLabel = profile.PrimaryGpu != null && !string.IsNullOrWhiteSpace(profile.PrimaryGpu.Name)
+                ? (profile.PrimaryGpu.VramMb > 0 ? $"{profile.PrimaryGpu.Name} ({Math.Max(1, profile.PrimaryGpu.VramMb / 1024)} GB)" : profile.PrimaryGpu.Name)
+                : string.Empty;
+            LocalHardwareSummary = string.Join(" · ", new[]
+            {
+                profile.CpuName,
+                gpuLabel,
+                profile.RamGb > 0 ? $"{profile.RamGb} GB RAM" : string.Empty
+            }.Where(s => !string.IsNullOrWhiteSpace(s)));
+
+            var eval = _hardwareProfileService.Evaluate(meta.MinimumRequirementsHtml, meta.RecommendedRequirementsHtml);
+            HardwareVerdict = eval.Verdict;
+            HardwareVerdictText = eval.Verdict switch
+            {
+                RequirementsVerdict.MeetsRecommended => GetString("String_HwVerdictRecommended", "Meets recommended requirements"),
+                RequirementsVerdict.MeetsMinimum => GetString("String_HwVerdictMinimum", "Meets minimum requirements"),
+                RequirementsVerdict.BelowMinimum => GetString("String_HwVerdictBelowMinimum", "Below minimum requirements"),
+                _ => GetString("String_HwVerdictUnknown", "Requirements not specified")
+            };
+
+            var recMap = eval.RecommendedComponents.ToDictionary(c => c.Component, StringComparer.OrdinalIgnoreCase);
+            var rows = new List<HardwareComparisonRow>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var min in eval.MinimumComponents)
+            {
+                seen.Add(min.Component);
+                recMap.TryGetValue(min.Component, out var rec);
+                rows.Add(new HardwareComparisonRow(
+                    min.Component,
+                    string.IsNullOrWhiteSpace(min.LocalValue) ? "—" : min.LocalValue,
+                    string.IsNullOrWhiteSpace(min.RequiredValue) ? "—" : min.RequiredValue,
+                    string.IsNullOrWhiteSpace(rec?.RequiredValue) ? "—" : rec!.RequiredValue,
+                    min.Meets,
+                    rec?.Meets));
+            }
+
+            foreach (var rec in eval.RecommendedComponents)
+            {
+                if (!seen.Add(rec.Component)) continue;
+                rows.Add(new HardwareComparisonRow(
+                    rec.Component,
+                    string.IsNullOrWhiteSpace(rec.LocalValue) ? "—" : rec.LocalValue,
+                    "—",
+                    string.IsNullOrWhiteSpace(rec.RequiredValue) ? "—" : rec.RequiredValue,
+                    null,
+                    rec.Meets));
+            }
+
+            HardwareComparisons = new ObservableCollection<HardwareComparisonRow>(rows);
+            HasHardwareRequirements = rows.Count > 0 || eval.Verdict != RequirementsVerdict.Unknown;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not evaluate hardware requirements for AppId={AppId}", Instance.AppId);
+            HasHardwareRequirements = false;
+        }
+    }
+
+    // ── ReFix Mixed Per-Game Profiles & Saves Manager ──
+    private bool _isLoadingReFixProfiles;
+
+    [ObservableProperty]
+    private bool _hasReFixProfileManager;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowHeaderReFixProfilePicker))]
+    [NotifyPropertyChangedFor(nameof(ShowHeaderReFixImportShortcut))]
+    [NotifyPropertyChangedFor(nameof(HasNoReFixGameProfiles))]
+    [NotifyPropertyChangedFor(nameof(ShowOverviewImportPromptCard))]
+    private ObservableCollection<ReFixProfileInfo> _reFixProfiles = [];
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowImportableReFixProfiles))]
+    [NotifyPropertyChangedFor(nameof(ShowHeaderReFixImportShortcut))]
+    [NotifyPropertyChangedFor(nameof(ShowHeaderReFixImportWithPicker))]
+    [NotifyPropertyChangedFor(nameof(ShowOverviewImportPromptCard))]
+    private ObservableCollection<ReFixProfileInfo> _importableReFixProfiles = [];
+
+    [ObservableProperty]
+    private ReFixProfileInfo? _selectedImportableReFixProfile;
+
+    [ObservableProperty]
+    private bool _isImportReFixProfileModalOpen;
+
+    public const string DefaultHeaderProfileId = "__default_profile__";
+    public const string NewHeaderProfileActionId = "__new_profile_action__";
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HeaderReFixProfilePickerWidth))]
+    private ObservableCollection<ReFixProfileInfo> _headerReFixProfileItems = [];
+
+    public double HeaderReFixProfilePickerWidth
+    {
+        get
+        {
+            int maxChars = HeaderReFixProfileItems.Count > 0
+                ? HeaderReFixProfileItems.Max(p => p.Name?.Length ?? 0)
+                : 15;
+            return Math.Clamp(maxChars * 7.8 + 72.0, 168.0, 340.0);
+        }
+    }
+
+    [ObservableProperty]
+    private ReFixProfileInfo? _selectedHeaderReFixProfile;
+
+    private ReFixProfileInfo? _lastValidHeaderProfile;
+    private bool _isUpdatingHeaderProfileSelection;
+
+    partial void OnSelectedHeaderReFixProfileChanged(ReFixProfileInfo? value)
+    {
+        if (_isUpdatingHeaderProfileSelection || value == null) return;
+
+        if (value.Id == NewHeaderProfileActionId)
+        {
+            _isUpdatingHeaderProfileSelection = true;
+            var fallback = _lastValidHeaderProfile;
+            App.Current?.Dispatcher?.BeginInvoke(new Action(() =>
+            {
+                SelectedHeaderReFixProfile = fallback;
+                _isUpdatingHeaderProfileSelection = false;
+                IsImportReFixProfileModalOpen = true;
+                _ = RefreshReFixProfilesAsync();
+            }));
+            return;
+        }
+
+        _lastValidHeaderProfile = value;
+        if (value.Id == DefaultHeaderProfileId) return;
+
+        if (!ReferenceEquals(SelectedReFixProfile, value))
+        {
+            SelectedReFixProfile = value;
+        }
+    }
+
+    public bool ShowHeaderReFixProfilePicker => IsEmulatorInstalled && IsRefixLanOrMixedEmulator;
+    public bool ShowImportableReFixProfiles => ImportableReFixProfiles.Count > 0;
+    public bool ShowHeaderReFixImportShortcut => false;
+    public bool ShowHeaderReFixImportWithPicker => false;
+    public bool HasNoReFixGameProfiles => IsEmulatorInstalled && IsRefixLanOrMixedEmulator && ReFixProfiles.Count == 0;
+    public bool ShowOverviewImportPromptCard => IsEmulatorInstalled && IsRefixLanOrMixedEmulator && SelectedReFixProfile == null && ImportableReFixProfiles.Count > 0;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasReFixProgressCard))]
+    [NotifyPropertyChangedFor(nameof(ShowOverviewImportPromptCard))]
+    private ReFixProfileInfo? _selectedReFixProfile;
+
+    partial void OnSelectedReFixProfileChanged(ReFixProfileInfo? value)
+    {
+        if (value == null)
+        {
+            ReFixSyncStatusText = string.Empty;
+            ActiveReFixProfileProgress = null;
+            ReFixUnlockedAchievements = [];
+            ReFixLockedAchievements = [];
+            OnPropertyChanged(nameof(HasReFixProgressCard));
+            OnPropertyChanged(nameof(HasReFixAchievements));
+            OnPropertyChanged(nameof(HasUnlockedReFixAchievements));
+            OnPropertyChanged(nameof(HasLockedReFixAchievements));
+            OnPropertyChanged(nameof(ReFixAchievementSummaryText));
+            OnPropertyChanged(nameof(ReFixAchievementProgressPercent));
+            OnPropertyChanged(nameof(ReFixUnlockedCountText));
+            OnPropertyChanged(nameof(ReFixLockedCountText));
+            return;
+        }
+
+        ReFixSyncStatusText = value.HasSyncMetadata
+            ? string.Format(GetString("String_ReFixSyncLastFormat", "Synced · {0}"), value.SyncLastTime ?? value.SyncLastHash)
+            : GetString("String_ReFixSyncLocalOnly", "Local profile");
+
+        if (!_isLoadingReFixProfiles)
+        {
+            _ = SwitchReFixProfileAsync();
+        }
+        else
+        {
+            _ = RefreshActiveReFixProgressAsync();
+        }
+    }
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasReFixAchievements))]
+    [NotifyPropertyChangedFor(nameof(HasUnlockedReFixAchievements))]
+    [NotifyPropertyChangedFor(nameof(HasLockedReFixAchievements))]
+    [NotifyPropertyChangedFor(nameof(ReFixAchievementSummaryText))]
+    [NotifyPropertyChangedFor(nameof(ReFixAchievementProgressPercent))]
+    [NotifyPropertyChangedFor(nameof(ReFixUnlockedCountText))]
+    [NotifyPropertyChangedFor(nameof(ReFixLockedCountText))]
+    [NotifyPropertyChangedFor(nameof(ReFixPlaytimeText))]
+    [NotifyPropertyChangedFor(nameof(HasReFixPlaytime))]
+    [NotifyPropertyChangedFor(nameof(ReFixStatsSummaryText))]
+    [NotifyPropertyChangedFor(nameof(HasReFixStatsSummary))]
+    private ReFixProfileGameProgress? _activeReFixProfileProgress;
+
+    [ObservableProperty]
+    private ObservableCollection<ReFixAchievementItem> _reFixUnlockedAchievements = [];
+
+    [ObservableProperty]
+    private ObservableCollection<ReFixAchievementItem> _reFixLockedAchievements = [];
+
+    public bool HasReFixProgressCard => IsEmulatorInstalled && IsRefixLanOrMixedEmulator && SelectedReFixProfile != null;
+    public bool HasReFixAchievements => ActiveReFixProfileProgress?.TotalCount > 0;
+    public bool HasUnlockedReFixAchievements => ReFixUnlockedAchievements.Count > 0;
+    public bool HasLockedReFixAchievements => ReFixLockedAchievements.Count > 0;
+    public double ReFixAchievementProgressPercent => ActiveReFixProfileProgress?.CompletionPercent ?? 0.0;
+    public string ReFixAchievementSummaryText => ActiveReFixProfileProgress is { TotalCount: > 0 } p
+        ? $"{p.UnlockedCount} / {p.TotalCount} ({p.CompletionPercent:0}%)"
+        : "0 / 0";
+    public string ReFixUnlockedCountText => $"{ReFixUnlockedAchievements.Count}";
+    public string ReFixLockedCountText => $"{ReFixLockedAchievements.Count}";
+    public bool HasReFixPlaytime => (ActiveReFixProfileProgress?.PlaytimeSeconds ?? SelectedReFixProfile?.PlaytimeSeconds ?? 0) > 0;
+    public string ReFixPlaytimeText
+    {
+        get
+        {
+            long secs = ActiveReFixProfileProgress?.PlaytimeSeconds ?? SelectedReFixProfile?.PlaytimeSeconds ?? 0;
+            if (secs <= 0) return string.Empty;
+            var ts = TimeSpan.FromSeconds(secs);
+            return ts.TotalHours >= 1
+                ? $"{(int)ts.TotalHours}h {ts.Minutes}m"
+                : $"{Math.Max(1, ts.Minutes)}m";
+        }
+    }
+    public bool HasReFixStatsSummary => (ActiveReFixProfileProgress?.StatCount ?? 0) > 0;
+    public string ReFixStatsSummaryText => ActiveReFixProfileProgress is { StatCount: > 0 } p
+        ? string.Format(GetString("String_ReFixStatsCountFormat", "{0} tracked stats"), p.StatCount)
+        : string.Empty;
+
+    [ObservableProperty]
+    private ObservableCollection<ReFixSaveEntry> _reFixGameSaves = [];
+
+    [ObservableProperty]
+    private ObservableCollection<ReFixBackupInfo> _reFixBackups = [];
+
+    [ObservableProperty]
+    private string _reFixSyncStatusText = string.Empty;
+
+    [ObservableProperty]
+    private string _newReFixProfileName = string.Empty;
+
+    [ObservableProperty]
+    private string? _newReFixProfileAvatarPath;
+
+    [ObservableProperty]
+    private string? _reFixProfileStatusMessage;
+
+    private async Task RefreshActiveReFixProgressAsync()
+    {
+        if (_refixProfileSaveService == null || Instance == null || SelectedReFixProfile == null)
+        {
+            ActiveReFixProfileProgress = null;
+            ReFixUnlockedAchievements = [];
+            ReFixLockedAchievements = [];
+            return;
+        }
+
+        try
+        {
+            var lang = _localizationService?.CurrentLanguage ?? _appSettings.Language ?? "en";
+            bool preferSpanish = lang.StartsWith("es", StringComparison.OrdinalIgnoreCase);
+            var prog = await _refixProfileSaveService.GetProfileGameProgressAsync(
+                Instance.AppId, SelectedReFixProfile.Id, preferSpanish, _cts.Token).ConfigureAwait(true);
+
+            if (_isDisposed) return;
+
+            var hiddenFallback = GetString("String_ReFixHiddenAchievementDesc", "Hidden achievement");
+            var unlocked = prog.UnlockedAchievements.ToList();
+            var locked = prog.LockedAchievements
+                .Select(a => a.IsHidden && string.IsNullOrWhiteSpace(a.Description)
+                    ? a with { Description = hiddenFallback }
+                    : a)
+                .ToList();
+
+            ReFixUnlockedAchievements = new ObservableCollection<ReFixAchievementItem>(unlocked);
+            ReFixLockedAchievements = new ObservableCollection<ReFixAchievementItem>(locked);
+            ActiveReFixProfileProgress = prog;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(ex, "Could not load ReFix profile game progress");
+        }
+    }
+
+    private async Task RefreshReFixProfilesAsync()
+    {
+        if (_refixProfileSaveService == null || Instance == null)
+        {
+            HasReFixProfileManager = false;
+            return;
+        }
+
+        _isLoadingReFixProfiles = true;
+        try
+        {
+            var split = await _refixProfileSaveService.GetGameProfilesAsync(
+                Instance.AppId, Instance.Name, Instance.ExecutablePath, Instance.InstallPath, _cts.Token).ConfigureAwait(true);
+            var saves = await _refixProfileSaveService.GetGameSaveEntriesAsync(Instance.AppId, Instance.Name, Instance.ExecutablePath, _cts.Token).ConfigureAwait(true);
+            var backups = await _refixProfileSaveService.ListBackupsAsync(Instance.AppId, _cts.Token).ConfigureAwait(true);
+
+            if (_isDisposed) return;
+            ReFixProfiles = new ObservableCollection<ReFixProfileInfo>(split.GameProfiles);
+            ImportableReFixProfiles = new ObservableCollection<ReFixProfileInfo>(split.ImportableProfiles);
+            SelectedImportableReFixProfile = split.ImportableProfiles.FirstOrDefault();
+
+            SelectedReFixProfile = split.GameProfiles.FirstOrDefault(p => string.Equals(p.Id, split.ActiveProfileId, StringComparison.OrdinalIgnoreCase))
+                                   ?? split.GameProfiles.FirstOrDefault();
+
+            var headerItems = new ObservableCollection<ReFixProfileInfo>();
+            if (split.GameProfiles.Count == 0)
+            {
+                headerItems.Add(new ReFixProfileInfo
+                {
+                    Id = DefaultHeaderProfileId,
+                    Name = GetString("String_DefaultProfile", "Default Profile")
+                });
+            }
+            else
+            {
+                foreach (var p in split.GameProfiles) headerItems.Add(p);
+            }
+            headerItems.Add(new ReFixProfileInfo
+            {
+                Id = NewHeaderProfileActionId,
+                Name = GetString("String_NewProfileAction", "+ New Profile")
+            });
+
+            _isUpdatingHeaderProfileSelection = true;
+            try
+            {
+                HeaderReFixProfileItems = headerItems;
+                var activeHeader = SelectedReFixProfile ?? headerItems.FirstOrDefault();
+                _lastValidHeaderProfile = activeHeader;
+                SelectedHeaderReFixProfile = activeHeader;
+            }
+            finally
+            {
+                _isUpdatingHeaderProfileSelection = false;
+            }
+            ReFixGameSaves = new ObservableCollection<ReFixSaveEntry>(saves);
+            ReFixBackups = new ObservableCollection<ReFixBackupInfo>(backups);
+            HasReFixProfileManager = IsRefixLanOrMixedEmulator
+                && (Directory.Exists(_refixProfileSaveService.GetReFixRootPath())
+                    || split.GameProfiles.Count > 0
+                    || split.ImportableProfiles.Count > 0
+                    || saves.Count > 0
+                    || backups.Count > 0);
+            OnPropertyChanged(nameof(ShowHeaderReFixProfilePicker));
+            OnPropertyChanged(nameof(ShowHeaderReFixImportShortcut));
+            OnPropertyChanged(nameof(ShowImportableReFixProfiles));
+            OnPropertyChanged(nameof(HasNoReFixGameProfiles));
+            OnPropertyChanged(nameof(HasReFixProgressCard));
+            OnPropertyChanged(nameof(ShowOverviewImportPromptCard));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not load ReFix Mixed profiles");
+        }
+        finally
+        {
+            _isLoadingReFixProfiles = false;
+        }
+
+        await RefreshActiveReFixProgressAsync().ConfigureAwait(true);
+    }
+
+    [RelayCommand]
+    private async Task SwitchReFixProfileAsync()
+    {
+        if (_refixProfileSaveService == null || Instance == null || SelectedReFixProfile == null) return;
+        try
+        {
+            var targetId = SelectedReFixProfile.Id;
+            var targetName = SelectedReFixProfile.Name;
+            await _refixProfileSaveService.SetActiveProfileForGameAsync(
+                Instance.AppId, Instance.Name, Instance.ExecutablePath, targetId, _cts.Token, Instance.InstallPath).ConfigureAwait(true);
+            ReFixProfileStatusMessage = string.Format(
+                GetString("String_ReFixProfileSwitchedFormat", "Active profile for this game: {0}"),
+                targetName);
+            await RefreshReFixProfilesAsync().ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            ReFixProfileStatusMessage = ex.Message;
+        }
+    }
+
+    [RelayCommand]
+    private async Task ImportReFixProfileAsync()
+    {
+        if (_refixProfileSaveService == null || Instance == null || SelectedImportableReFixProfile == null) return;
+        try
+        {
+            var target = SelectedImportableReFixProfile;
+            await _refixProfileSaveService.ImportProfileForGameAsync(
+                Instance.AppId, Instance.Name, Instance.ExecutablePath, target.Id, setActive: true, Instance.InstallPath, _cts.Token).ConfigureAwait(true);
+            ReFixProfileStatusMessage = string.Format(
+                GetString("String_ReFixProfileImportedFormat", "Profile '{0}' imported for this game."),
+                target.Name);
+            await RefreshReFixProfilesAsync().ConfigureAwait(true);
+        }
+        catch (Exception ex)
+        {
+            ReFixProfileStatusMessage = ex.Message;
+        }
+    }
+
+    [RelayCommand]
+    private void OpenImportReFixProfileModal()
+    {
+        IsImportReFixProfileModalOpen = true;
+        _ = RefreshReFixProfilesAsync();
+    }
+
+    [RelayCommand]
+    private void CloseImportReFixProfileModal()
+    {
+        IsImportReFixProfileModalOpen = false;
+    }
+
+    [RelayCommand]
+    private async Task ImportSpecificReFixProfileAsync(ReFixProfileInfo? profile)
+    {
+        if (profile == null) return;
+        SelectedImportableReFixProfile = profile;
+        await ImportReFixProfileAsync().ConfigureAwait(true);
+        IsImportReFixProfileModalOpen = false;
+    }
+
+    [RelayCommand]
+    private async Task CreateAndCloseReFixProfileAsync()
+    {
+        if (string.IsNullOrWhiteSpace(NewReFixProfileName)) return;
+        await CreateReFixProfileAsync().ConfigureAwait(true);
+        IsImportReFixProfileModalOpen = false;
+    }
+
+    [RelayCommand]
+    private void NavigateToEmulatorProfilesTab()
+    {
+        SelectedTab = "Emulator";
+    }
+
+    [RelayCommand]
+    private void BrowseNewReFixProfileAvatar()
+    {
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Filter = "Image Files (*.png;*.jpg;*.jpeg;*.webp)|*.png;*.jpg;*.jpeg;*.webp",
+            Multiselect = false
+        };
+        if (dialog.ShowDialog() == true && !string.IsNullOrWhiteSpace(dialog.FileName))
+        {
+            NewReFixProfileAvatarPath = ConvertAvatarToReFixPng(dialog.FileName) ?? dialog.FileName;
+        }
+    }
+
+    private static string? ConvertAvatarToReFixPng(string sourcePath)
+    {
+        try
+        {
+            const int targetSize = 184;
+            var bitmap = new System.Windows.Media.Imaging.BitmapImage();
+            bitmap.BeginInit();
+            bitmap.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+            bitmap.UriSource = new Uri(sourcePath, UriKind.Absolute);
+            bitmap.EndInit();
+            bitmap.Freeze();
+
+            double scale = Math.Max((double)targetSize / bitmap.PixelWidth, (double)targetSize / bitmap.PixelHeight);
+            double scaledW = bitmap.PixelWidth * scale;
+            double scaledH = bitmap.PixelHeight * scale;
+            double offsetX = (targetSize - scaledW) / 2.0;
+            double offsetY = (targetSize - scaledH) / 2.0;
+
+            var visual = new System.Windows.Media.DrawingVisual();
+            using (var dc = visual.RenderOpen())
+            {
+                dc.DrawImage(bitmap, new System.Windows.Rect(offsetX, offsetY, scaledW, scaledH));
+            }
+
+            var renderTarget = new System.Windows.Media.Imaging.RenderTargetBitmap(
+                targetSize, targetSize, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+            renderTarget.Render(visual);
+
+            var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+            encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(renderTarget));
+
+            string tempPath = Path.Combine(Path.GetTempPath(), $"bluestar_refix_avatar_{Guid.NewGuid():N}.png");
+            using var fs = File.Create(tempPath);
+            encoder.Save(fs);
+            return tempPath;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    [RelayCommand]
+    private async Task CreateReFixProfileAsync()
+    {
+        if (_refixProfileSaveService == null || Instance == null || string.IsNullOrWhiteSpace(NewReFixProfileName)) return;
+        var profileName = NewReFixProfileName.Trim();
+        if (profileName.Length > 32) profileName = profileName[..32].TrimEnd();
+        if (string.IsNullOrWhiteSpace(profileName)) return;
+
+        var tempAvatarPath = NewReFixProfileAvatarPath;
+        try
+        {
+            var created = await _refixProfileSaveService.CreateProfileAsync(profileName, _cts.Token, tempAvatarPath).ConfigureAwait(true);
+            await _refixProfileSaveService.ImportProfileForGameAsync(
+                Instance.AppId, Instance.Name, Instance.ExecutablePath, created.Id, setActive: true, Instance.InstallPath, _cts.Token).ConfigureAwait(true);
+            NewReFixProfileName = string.Empty;
+            NewReFixProfileAvatarPath = null;
+            if (!string.IsNullOrWhiteSpace(tempAvatarPath)
+                && tempAvatarPath.StartsWith(Path.GetTempPath(), StringComparison.OrdinalIgnoreCase)
+                && File.Exists(tempAvatarPath))
+            {
+                try { File.Delete(tempAvatarPath); } catch { }
+            }
+            await RefreshReFixProfilesAsync().ConfigureAwait(true);
+            SelectedReFixProfile = ReFixProfiles.FirstOrDefault(p => p.Id == created.Id) ?? SelectedReFixProfile;
+            ReFixProfileStatusMessage = string.Format(GetString("String_ReFixProfileCreatedFormat", "Profile '{0}' created."), created.Name);
+        }
+        catch (Exception ex)
+        {
+            ReFixProfileStatusMessage = ex.Message;
+        }
+    }
+
+    [RelayCommand]
+    private async Task BackupReFixSavesAsync()
+    {
+        if (_refixProfileSaveService == null || Instance == null) return;
+        try
+        {
+            var backup = await _refixProfileSaveService.CreateBackupZipAsync(
+                Instance.AppId, Instance.Name, Instance.ExecutablePath, SelectedReFixProfile?.Id, _cts.Token).ConfigureAwait(true);
+            await RefreshReFixProfilesAsync().ConfigureAwait(true);
+            ReFixProfileStatusMessage = backup != null
+                ? string.Format(GetString("String_ReFixBackupCreatedFormat", "Backup saved: {0}"), backup.FileName)
+                : GetString("String_ReFixNoSavesToBackup", "No game save files found to back up.");
+        }
+        catch (Exception ex)
+        {
+            ReFixProfileStatusMessage = ex.Message;
+        }
+    }
+
+    [RelayCommand]
+    private async Task RestoreLatestReFixBackupAsync()
+    {
+        if (_refixProfileSaveService == null || Instance == null || SelectedReFixProfile == null) return;
+        var latest = ReFixBackups.FirstOrDefault();
+        if (latest == null) return;
+        try
+        {
+            int count = await _refixProfileSaveService.RestoreBackupZipAsync(latest.FilePath, SelectedReFixProfile.Id, _cts.Token).ConfigureAwait(true);
+            await RefreshReFixProfilesAsync().ConfigureAwait(true);
+            ReFixProfileStatusMessage = string.Format(GetString("String_ReFixBackupRestoredFormat", "Restored {0} save file(s)."), count);
+        }
+        catch (Exception ex)
+        {
+            ReFixProfileStatusMessage = ex.Message;
+        }
+    }
+
+    [RelayCommand]
+    private void OpenReFixFolder()
+    {
+        if (_refixProfileSaveService == null) return;
+        var root = _refixProfileSaveService.GetReFixRootPath();
+        if (!Directory.Exists(root)) Directory.CreateDirectory(root);
+        try
+        {
+            Process.Start(new ProcessStartInfo { FileName = root, UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Could not open ReFix folder");
+        }
     }
 
     /// <summary>Measures the install folder so the Overview can show what it occupies on disk.</summary>
@@ -5475,6 +6230,10 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
     partial void OnVersionModeChanged(string value)
     {
+        if (value != VersionModeLatest && !IsInstallTabAdvancedExpanded)
+        {
+            IsInstallTabAdvancedExpanded = true;
+        }
         if (value == VersionModeLatest)
         {
             ApplyLatestAutoSelection();
@@ -6283,7 +7042,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
         if (IsGameRunning)
         {
-            StatusMessage = "Stopping game process...";
+            StatusMessage = GetString("String_StoppingGameProcess", "Stopping game...");
             await _gameLauncher.KillAsync(Instance.Id).ConfigureAwait(true);
             return;
         }
@@ -6310,8 +7069,9 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     public async Task StartSteamAndLaunchAsync()
     {
         IsStartingSteam = true;
-        SteamLaunchStatusText = GetResourceString("String_SteamStartingAndWaiting", "Iniciando Steam y esperando a que cargue por completo...");
-        StatusMessage = "⏳ Iniciando Steam y esperando a que cargue por completo...";
+        var waitingMsg = GetResourceString("String_SteamStartingAndWaiting", "Starting Steam and waiting for it to finish loading...");
+        SteamLaunchStatusText = waitingMsg;
+        StatusMessage = $"⏳ {waitingMsg}";
 
         bool steamLoaded = false;
         try
@@ -6387,6 +7147,20 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
     private async Task LaunchGameInternalAsync()
     {
+        if (Instance == null) return;
+        if (IsRefixLanOrMixedEmulator && SelectedReFixProfile != null && _refixProfileSaveService != null)
+        {
+            try
+            {
+                await _refixProfileSaveService.SetActiveProfileForGameAsync(
+                    Instance.AppId, Instance.Name, Instance.ExecutablePath, SelectedReFixProfile.Id, CancellationToken.None, Instance.InstallPath).ConfigureAwait(true);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Could not apply ReFix profile before launch");
+            }
+        }
+
         StatusMessage = "🚀 Launching game...";
         ConsoleLogs.Add($"[{DateTime.Now:HH:mm:ss}] Launching {Instance.Name}...");
 
@@ -6675,7 +7449,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to inspect BepInEx status");
+            _logger.LogDebug(ex, "Failed to inspect BepInEx status");
         }
         finally
         {
@@ -7534,8 +8308,10 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             }
             else
             {
-                StatusMessage = "❌ Failed to update ReFix in this instance.";
-                _notificationService?.ShowError("Update Error", $"Could not update ReFix in {Instance.Name}.");
+                var errTitle = GetString("String_UpdateErrorTitle", "Update Error");
+                var failMsg = string.Format(GetString("String_ReFixUpdateFailedFormat", "Could not update ReFix in {0}."), Instance.Name);
+                StatusMessage = $"❌ {failMsg}";
+                _notificationService?.ShowError(errTitle, failMsg);
             }
 
             await LoadEmulatorsCoreAsync(forceReload: true).ConfigureAwait(true);
@@ -7543,8 +8319,8 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error updating ReFix for {Name}", Instance.Name);
-            StatusMessage = $"❌ Failed to update: {ex.Message}";
-            _notificationService?.ShowError("Update Error", ex.Message);
+            StatusMessage = $"❌ {ex.Message}";
+            _notificationService?.ShowError(GetString("String_UpdateErrorTitle", "Update Error"), ex.Message);
         }
         finally
         {
@@ -7645,7 +8421,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         var onlineLayer = Instance.InstalledFixLayers?.FirstOrDefault(l => l.IsOnline);
         var emuVer = onlineLayer?.Version ?? Instance.InstalledEmulatorVersion ?? (_refixUpdateService?.GetCurrentInstalledVersion() ?? ReFixEmulator.GetCurrentVersion());
 
-        await _emulatorRatingService.SubmitVoteAsync(Instance.AppId, FeedbackOptionId, true, CancellationToken.None).ConfigureAwait(true);
+        await _emulatorRatingService.SubmitVoteAsync(Instance.AppId, FeedbackOptionId, true, emuVer, CancellationToken.None).ConfigureAwait(true);
         await _emulatorRatingService.RecordUserVoteFlagAsync(Instance, FeedbackOptionId, emuVer, CancellationToken.None).ConfigureAwait(true);
         IsFeedbackModalOpen = false;
         StatusMessage = "👍 Thank you for your feedback! Upvote recorded in community statistics.";
@@ -7659,7 +8435,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         var onlineLayer = Instance.InstalledFixLayers?.FirstOrDefault(l => l.IsOnline);
         var emuVer = onlineLayer?.Version ?? Instance.InstalledEmulatorVersion ?? (_refixUpdateService?.GetCurrentInstalledVersion() ?? ReFixEmulator.GetCurrentVersion());
 
-        await _emulatorRatingService.SubmitVoteAsync(Instance.AppId, FeedbackOptionId, false, CancellationToken.None).ConfigureAwait(true);
+        await _emulatorRatingService.SubmitVoteAsync(Instance.AppId, FeedbackOptionId, false, emuVer, CancellationToken.None).ConfigureAwait(true);
         await _emulatorRatingService.RecordUserVoteFlagAsync(Instance, FeedbackOptionId, emuVer, CancellationToken.None).ConfigureAwait(true);
         ShowFeedbackUninstallPrompt = true;
         await LoadEmulatorsCoreAsync(forceReload: true).ConfigureAwait(true);
@@ -8039,10 +8815,10 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
     private static string FormatFileSize(long bytes) => bytes switch
     {
-        > 1024 * 1024 * 1024 => $"{bytes / (1024.0 * 1024.0 * 1024.0):F2} GB",
+        > 1024L * 1024 * 1024 => $"{bytes / (1024.0 * 1024.0 * 1024.0):F2} GB",
         > 1024 * 1024 => $"{bytes / (1024.0 * 1024.0):F1} MB",
-        > 0 => $"{bytes / 1024.0:F0} KB",
-        _ => "0 KB"
+        > 0 => $"{Math.Max(1, bytes / 1024.0):F0} KB",
+        _ => "—"
     };
 
     private void RecalculateSelectedSize()
@@ -8064,6 +8840,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         OnPropertyChanged(nameof(DlcActionButtonText));
         OnPropertyChanged(nameof(AreAllSelectedDepotsDownloaded));
         OnPropertyChanged(nameof(DownloadButtonText));
+        OnPropertyChanged(nameof(QuickInstallTabButtonText));
 
         NotifyDownloadProps();
     }
@@ -8102,10 +8879,31 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     {
         if (Instance is null) return;
 
+        // Hybrid mode: if the chosen admin preset specifies a direct HTTPS archive, bypass Steam depots cleanly.
+        if (SelectedInstallModalPreset is { SourceKind: AdminSourceKind.DirectArchive, DirectSource: { } ds })
+        {
+            var directInstance = Instance with
+            {
+                SourceKind = AdminSourceKind.DirectArchive,
+                DirectSourceUrl = ds.Url.AbsoluteUri,
+                DirectSourceSha256 = ds.Sha256,
+                DirectSourceVersion = ds.Version ?? SelectedInstallModalPreset.BuildId,
+                DirectSourceSizeBytes = ds.SizeBytes,
+                AdminPresetId = SelectedInstallModalPreset.Id,
+                ExecutablePath = !string.IsNullOrWhiteSpace(ds.ExecutableRelativePath) ? ds.ExecutableRelativePath : Instance.ExecutablePath
+            };
+            StatusMessage = null;
+            _ = _downloadQueueManager.StartDownloadAsync(directInstance);
+            ActiveJob = _downloadQueueManager.Queue.FirstOrDefault(j => j.Instance.Id == Instance.Id);
+            NotifyDownloadProps();
+            return;
+        }
+
         // Check if manifests or source archive exist
         var instanceManifestDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
             "BlueStar", "instances", Instance.Id.ToString(), "manifests");
+        Directory.CreateDirectory(instanceManifestDir);
 
         bool hasValidManifests = Directory.Exists(instanceManifestDir) &&
             Directory.EnumerateFiles(instanceManifestDir, "*.manifest").Any(f => new FileInfo(f).Length > 32);
@@ -8132,12 +8930,19 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                     var archive = await _archiveParser.ParseAsync(archivePath, CancellationToken.None).ConfigureAwait(true);
                     ExtractManifestsToInstanceStorage(archivePath, Instance.Id);
 
+                    var keysByAppOrDepot = archive.Games
+                        .Where(g => !string.IsNullOrWhiteSpace(g.DepotKey))
+                        .GroupBy(g => g.AppId)
+                        .ToDictionary(grp => grp.Key, grp => grp.First().DepotKey!);
+
                     var updatedDepots = archive.Games.SelectMany(g => g.Depots.Select(d => new DepotInfo
                     {
                         DepotId = d.DepotId,
                         ManifestId = d.ManifestId,
                         SizeBytes = d.SizeBytes,
-                        DepotKey = g.DepotKey,
+                        DepotKey = !string.IsNullOrWhiteSpace(g.DepotKey)
+                            ? g.DepotKey
+                            : keysByAppOrDepot.GetValueOrDefault(d.DepotId),
                         Name = d.Name ?? (g.IsDlc ? $"{CleanName(g.Name)} Depot" : "Base Game Content"),
                         Category = d.Category,
                         Platform = d.Platform,
@@ -8197,18 +9002,19 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         // queue, which then "completed" it in a couple of seconds without downloading a byte.
         var depotsMissingManifest = new List<uint>();
 
-        if (_manifestRegistry != null && Instance.AppId > 0)
+        if (Instance.AppId > 0)
         {
             for (int i = 0; i < combinedDepots.Count; i++)
             {
                 var d = combinedDepots[i];
                 var manifestFile = Path.Combine(instanceManifestDir, $"{d.DepotId}_{d.ManifestId}.manifest");
-                if (!File.Exists(manifestFile) && d.ManifestId > 0)
+                bool missingOrCorrupt = !File.Exists(manifestFile) || new FileInfo(manifestFile).Length <= 32;
+                if (_manifestRegistry != null && missingOrCorrupt && d.ManifestId > 0)
                 {
                     try
                     {
                         var acquired = await _manifestRegistry.AcquireManifestAsync(d.DepotId, d.ManifestId, Instance.AppId).ConfigureAwait(true);
-                        if (!string.IsNullOrWhiteSpace(acquired) && File.Exists(acquired))
+                        if (!string.IsNullOrWhiteSpace(acquired) && File.Exists(acquired) && new FileInfo(acquired).Length > 32)
                         {
                             File.Copy(acquired, manifestFile, overwrite: true);
                         }
@@ -8848,6 +9654,60 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         ShowRestartSteamButton = false;
     }
 
+    [ObservableProperty]
+    private bool _isMovingInstance;
+
+    [ObservableProperty]
+    private double _moveProgress;
+
+    [ObservableProperty]
+    private string? _moveStatusMessage;
+
+    [RelayCommand]
+    private async Task MoveInstallationAsync()
+    {
+        if (Instance == null || IsMovingInstance) return;
+        if (Instance.Status != InstanceStatus.Ready)
+        {
+            _notificationService?.ShowWarning(
+                GetString("String_MoveInstanceTitle", "Move Installation"),
+                GetString("String_MoveInstanceMustBeReady", "Only ready installations (not currently running or downloading) can be moved."));
+            return;
+        }
+
+        var dlg = new OpenFolderDialog
+        {
+            Title = GetString("String_MoveInstanceSelectDestTitle", "Select destination folder for the game installation")
+        };
+
+        if (dlg.ShowDialog() != true || string.IsNullOrWhiteSpace(dlg.FolderName)) return;
+
+        var leafName = new DirectoryInfo(Instance.InstallPath).Name;
+        var destination = Path.Combine(dlg.FolderName, string.IsNullOrWhiteSpace(leafName) ? Instance.Name : leafName);
+
+        IsMovingInstance = true;
+        MoveProgress = 0;
+        MoveStatusMessage = GetString("String_MoveInstanceInProgress", "Moving installation files...");
+        try
+        {
+            var progress = new Progress<double>(p => MoveProgress = p * 100.0);
+            var updated = await _instanceManager.MoveInstanceAsync(Instance.Id, destination, progress, _cts.Token).ConfigureAwait(true);
+            Instance = updated;
+            MoveStatusMessage = GetString("String_MoveInstanceSuccess", "Installation moved successfully.");
+            _notificationService?.ShowSuccess(GetString("String_MoveInstanceTitle", "Move Installation"), MoveStatusMessage);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to move instance {Id}", Instance?.Id);
+            MoveStatusMessage = ex.Message;
+            _notificationService?.ShowError(GetString("String_MoveInstanceTitle", "Move Installation"), ex.Message);
+        }
+        finally
+        {
+            IsMovingInstance = false;
+        }
+    }
+
     [RelayCommand]
     private void BrowseExecutable()
     {
@@ -9031,6 +9891,17 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
         try
         {
+            if (_refixProfileSaveService != null)
+            {
+                try
+                {
+                    await _refixProfileSaveService.CreateBackupZipAsync(
+                        Instance.AppId, Instance.Name, Instance.ExecutablePath,
+                        SelectedReFixProfile?.Id, CancellationToken.None).ConfigureAwait(false);
+                }
+                catch { }
+            }
+
             if (deleteFiles && !string.IsNullOrWhiteSpace(Instance.InstallPath) && Directory.Exists(Instance.InstallPath))
             {
                 var fullPath = Path.GetFullPath(Instance.InstallPath);
@@ -9675,10 +10546,36 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                         item.ManifestInputText = item.SelectedManifestOption.ManifestId.ToString();
                     }
 
+                    // Backfill SizeBytes whenever an existing instance or discovered depot arrived with 0 KB
+                    if (item.Depot.SizeBytes <= 0)
+                    {
+                        long resolvedSize = 0;
+                        foreach (var v in versions ?? [])
+                        {
+                            var match = v?.Depots?.FirstOrDefault(d => d != null && d.DepotId == depotId && d.SizeBytes > 0);
+                            if (match != null) { resolvedSize = match.SizeBytes; break; }
+                        }
+                        if (resolvedSize <= 0 && depotBoxManifests != null)
+                        {
+                            var dbHit = depotBoxManifests.FirstOrDefault(m => m != null && m.DepotId == depotId && m.SizeBytes > 0);
+                            if (dbHit != null) resolvedSize = dbHit.SizeBytes;
+                        }
+                        if (resolvedSize > 0)
+                        {
+                            item.Depot = item.Depot with { SizeBytes = resolvedSize };
+                        }
+                    }
+
                     if (item.Depot != null)
                     {
                         _ = item.CheckAvailabilityForIdAsync(item.Depot.ManifestId);
                     }
+                }
+
+                if (Depots.Any(d => d.Depot.SizeBytes > 0))
+                {
+                    Instance = Instance with { Depots = Depots.Select(d => d.Depot).ToList().AsReadOnly() };
+                    RecalculateSelectedSize();
                 }
             }, null);
         }

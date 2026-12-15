@@ -3,25 +3,62 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" 
              xmlns:d="http://schemas.microsoft.com/expression/blend/2008" 
-             mc:Ignorable="d" 
+             mc:Ignorable="d"
+             x:Name="RootGraph"
              d:DesignHeight="230" d:DesignWidth="850"
              FontFamily="{DynamicResource MainFontFamily}">
 
-    <Border Background="{StaticResource SurfaceCardBrush}"
-            BorderBrush="{StaticResource SubtleBorderBrush}"
-            BorderThickness="1"
-            CornerRadius="{StaticResource RadiusLg}"
-            Padding="20,16,20,16"
-            Margin="0,0,0,20">
+    <Border>
+        <Border.Style>
+            <Style TargetType="Border">
+                <Setter Property="Background" Value="{StaticResource SurfaceCardBrush}"/>
+                <Setter Property="BorderBrush" Value="{StaticResource SubtleBorderBrush}"/>
+                <Setter Property="BorderThickness" Value="1"/>
+                <Setter Property="CornerRadius" Value="{StaticResource RadiusLg}"/>
+                <Setter Property="Padding" Value="20,16,20,16"/>
+                <Setter Property="Margin" Value="0,0,0,20"/>
+                <Style.Triggers>
+                    <DataTrigger Binding="{Binding IsCompact, ElementName=RootGraph}" Value="True">
+                        <Setter Property="Background" Value="Transparent"/>
+                        <Setter Property="BorderThickness" Value="0"/>
+                        <Setter Property="Padding" Value="0"/>
+                        <Setter Property="Margin" Value="0"/>
+                    </DataTrigger>
+                </Style.Triggers>
+            </Style>
+        </Border.Style>
         <Grid>
             <Grid.RowDefinitions>
                 <RowDefinition Height="Auto"/>
-                <RowDefinition Height="12"/>
-                <RowDefinition Height="130"/>
+                <RowDefinition>
+                    <RowDefinition.Style>
+                        <Style TargetType="RowDefinition">
+                            <Setter Property="Height" Value="12"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding IsCompact, ElementName=RootGraph}" Value="True">
+                                    <Setter Property="Height" Value="0"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </RowDefinition.Style>
+                </RowDefinition>
+                <RowDefinition>
+                    <RowDefinition.Style>
+                        <Style TargetType="RowDefinition">
+                            <Setter Property="Height" Value="130"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding IsCompact, ElementName=RootGraph}" Value="True">
+                                    <Setter Property="Height" Value="96"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </RowDefinition.Style>
+                </RowDefinition>
             </Grid.RowDefinitions>
 
-            <!-- ═══ TOP METRICS BAR ═══ -->
-            <Grid Grid.Row="0">
+            <!-- ═══ TOP METRICS BAR (hidden in compact right-rail mode) ═══ -->
+            <Grid Grid.Row="0"
+                  Visibility="{Binding IsCompact, ElementName=RootGraph, Converter={StaticResource InverseBoolToVisibilityConverter}}">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto"/>
                     <ColumnDefinition Width="28"/>
@@ -34,18 +71,18 @@
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                     <!-- Icon -->
                     <Border Width="38" Height="38" CornerRadius="8" Background="#1400D2FF" Margin="0,0,12,0" VerticalAlignment="Center">
-                        <Path Data="{StaticResource IconDownload}" Fill="#00D2FF" Stretch="Uniform" Width="18" Height="18" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        <Path Data="{StaticResource IconDownload}" Fill="{StaticResource AccentBrush}" Stretch="Uniform" Width="18" Height="18" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                     </Border>
                     <StackPanel VerticalAlignment="Center">
                         <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
-                            <TextBlock Text="{DynamicResource String_GraphNetwork}" FontSize="11" FontWeight="Bold" Foreground="#8FA3BF" Margin="0,0,8,0" VerticalAlignment="Center"/>
-                            <TextBlock x:Name="TxtCurrentNetSpeed" Text="0 B/s" FontSize="18" FontWeight="Bold" Foreground="#00D2FF" VerticalAlignment="Center"/>
+                            <TextBlock Text="{DynamicResource String_GraphNetwork}" FontSize="11" FontWeight="Bold" Foreground="{StaticResource SecondaryTextBrush}" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="TxtCurrentNetSpeed" Text="0 B/s" FontSize="18" FontWeight="Bold" Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center"/>
                         </StackPanel>
                         <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="{DynamicResource String_GraphPeak}" FontSize="11" FontWeight="SemiBold" Foreground="#6B7C96"/>
-                            <TextBlock x:Name="TxtPeakNetSpeed" Text="0 B/s" FontSize="11" FontWeight="Bold" Foreground="#C5D1E0" Margin="0,0,12,0"/>
-                            <TextBlock Text="{DynamicResource String_GraphTotal}" FontSize="11" FontWeight="SemiBold" Foreground="#6B7C96"/>
-                            <TextBlock x:Name="TxtTotalDownloaded" Text="0 B" FontSize="11" FontWeight="Bold" Foreground="#C5D1E0"/>
+                            <TextBlock Text="{DynamicResource String_GraphPeak}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource MutedTextBrush}"/>
+                            <TextBlock x:Name="TxtPeakNetSpeed" Text="0 B/s" FontSize="11" FontWeight="Bold" Foreground="{StaticResource PrimaryTextBrush}" Margin="0,0,12,0"/>
+                            <TextBlock Text="{DynamicResource String_GraphTotal}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource MutedTextBrush}"/>
+                            <TextBlock x:Name="TxtTotalDownloaded" Text="0 B" FontSize="11" FontWeight="Bold" Foreground="{StaticResource PrimaryTextBrush}"/>
                         </StackPanel>
                     </StackPanel>
                 </StackPanel>
@@ -57,16 +94,16 @@
                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
                     <!-- Icon -->
                     <Border Width="38" Height="38" CornerRadius="8" Background="#145CD65C" Margin="0,0,12,0" VerticalAlignment="Center">
-                        <TextBlock Text="💾" FontSize="18" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        <Path Data="{StaticResource IconLayers}" Fill="{StaticResource SuccessBrush}" Stretch="Uniform" Width="18" Height="18" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                     </Border>
                     <StackPanel VerticalAlignment="Center">
                         <StackPanel Orientation="Horizontal" Margin="0,0,0,2">
-                            <TextBlock Text="{DynamicResource String_GraphDiskUsage}" FontSize="11" FontWeight="Bold" Foreground="#8FA3BF" Margin="0,0,8,0" VerticalAlignment="Center"/>
-                            <TextBlock x:Name="TxtCurrentDiskSpeed" Text="0 B/s" FontSize="18" FontWeight="Bold" Foreground="#5CD65C" VerticalAlignment="Center"/>
+                            <TextBlock Text="{DynamicResource String_GraphDiskUsage}" FontSize="11" FontWeight="Bold" Foreground="{StaticResource SecondaryTextBrush}" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                            <TextBlock x:Name="TxtCurrentDiskSpeed" Text="0 B/s" FontSize="18" FontWeight="Bold" Foreground="{StaticResource SuccessBrush}" VerticalAlignment="Center"/>
                         </StackPanel>
                         <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="{DynamicResource String_GraphPeak}" FontSize="11" FontWeight="SemiBold" Foreground="#6B7C96"/>
-                            <TextBlock x:Name="TxtPeakDiskSpeed" Text="0 B/s" FontSize="11" FontWeight="Bold" Foreground="#C5D1E0"/>
+                            <TextBlock Text="{DynamicResource String_GraphPeak}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource MutedTextBrush}"/>
+                            <TextBlock x:Name="TxtPeakDiskSpeed" Text="0 B/s" FontSize="11" FontWeight="Bold" Foreground="{StaticResource PrimaryTextBrush}"/>
                         </StackPanel>
                     </StackPanel>
                 </StackPanel>
@@ -76,23 +113,23 @@
                     <!-- Network Legend Pill -->
                     <Border Background="#1000D2FF" BorderBrush="#3300D2FF" BorderThickness="1" CornerRadius="6" Padding="8,4" Margin="0,0,10,0">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <Line X1="0" Y1="0" X2="12" Y2="0" Stroke="#00D2FF" StrokeThickness="2.5" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                            <TextBlock Text="{DynamicResource String_GraphDownload}" FontSize="11" FontWeight="SemiBold" Foreground="#00D2FF"/>
+                            <Line X1="0" Y1="0" X2="12" Y2="0" Stroke="{StaticResource AccentBrush}" StrokeThickness="2.5" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                            <TextBlock Text="{DynamicResource String_GraphDownload}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}"/>
                         </StackPanel>
                     </Border>
 
                     <!-- Disk Write Legend Pill (Dashed line) -->
                     <Border Background="#105CD65C" BorderBrush="#335CD65C" BorderThickness="1" CornerRadius="6" Padding="8,4">
                         <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <Line X1="0" Y1="0" X2="12" Y2="0" Stroke="#5CD65C" StrokeThickness="2.5" StrokeDashArray="2 1.5" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                            <TextBlock Text="{DynamicResource String_GraphDiskWrite}" FontSize="11" FontWeight="SemiBold" Foreground="#5CD65C"/>
+                            <Line X1="0" Y1="0" X2="12" Y2="0" Stroke="{StaticResource SuccessBrush}" StrokeThickness="2.5" StrokeDashArray="2 1.5" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                            <TextBlock Text="{DynamicResource String_GraphDiskWrite}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource SuccessBrush}"/>
                         </StackPanel>
                     </Border>
                 </StackPanel>
             </Grid>
 
             <!-- ═══ GRAPH CANVAS AREA ═══ -->
-            <Border Grid.Row="2" Background="#0A0C10" BorderBrush="#1C212D" BorderThickness="1" CornerRadius="8" ClipToBounds="True">
+            <Border Grid.Row="2" Background="{StaticResource BaseBackgroundBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1" CornerRadius="8" ClipToBounds="True">
                 <Grid x:Name="GraphGrid">
                     <!-- Grid Background Lines (horizontal) -->
                     <Grid VerticalAlignment="Stretch" Margin="0,8,0,8">

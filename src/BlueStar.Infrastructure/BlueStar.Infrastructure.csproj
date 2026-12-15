@@ -27,6 +27,7 @@
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="Mods\ModDescriptors.json" LogicalName="ModDescriptors.json" />
+    <EmbeddedResource Include="Resources\hardware_scores.json" LogicalName="hardware_scores.json" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="BlueStar.Infrastructure.Tests" />

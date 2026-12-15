@@ -49,7 +49,16 @@ public static class BlueStarServiceCollectionExtensions
         services.AddSingleton<IDepotBoxArchiveParser, DepotBoxArchiveParser>();
         services.AddSingleton<IDlcInstaller, BlueStar.Infrastructure.Dlc.CreamInstallerService>();
         services.AddSingleton<DownloadStateManager>();
-        services.AddSingleton<IDownloadProvider, BlueStar.Infrastructure.Downloader.DepotDownloaderProvider>();
+        services.AddSingleton<BlueStar.Infrastructure.Downloader.DownloadBandwidthLimiter>();
+        services.AddSingleton<IGamepadInputService, BlueStar.Infrastructure.Services.GamepadInputService>();
+        services.AddSingleton<BlueStar.Infrastructure.Downloader.DepotDownloaderProvider>();
+        services.AddHttpClient<BlueStar.Infrastructure.Downloader.DirectHttpDownloadProvider>(client =>
+        {
+            client.Timeout = TimeSpan.FromHours(6);
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("BlueStar/1.7");
+        });
+        services.AddSingleton<IDownloadProvider, BlueStar.Infrastructure.Downloader.CompositeDownloadProvider>();
+        services.AddSingleton<BlueStar.Infrastructure.Services.AfterQueuePowerService>();
         services.AddSingleton<IUpdateService, BlueStar.Infrastructure.Update.GitHubUpdateService>();
         const string BrowserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
@@ -125,6 +134,7 @@ public static class BlueStarServiceCollectionExtensions
         // Storage, Linking, and Multi-Instance Services
         services.AddSingleton(sp => UnixLinker.ForCurrentOs(sp.GetRequiredService<ILoggerFactory>()));
         services.AddSingleton<BlueStar.Core.Storage.IInstanceStorageManager, BlueStar.Infrastructure.Storage.InstanceStorageManager>();
+        services.AddSingleton<IHardwareProfileService, BlueStar.Infrastructure.Services.HardwareProfileService>();
         services.AddSingleton<IReFixManager, BlueStar.Infrastructure.Emulators.ReFixManager>();
         services.AddSingleton<IModLoaderProvisioner, BlueStar.Infrastructure.Mods.ModLoaderProvisioner>();
         services.AddSingleton<IUgcBridge, BlueStar.Infrastructure.Workshop.UgcBridge>();
@@ -163,6 +173,7 @@ public static class BlueStarServiceCollectionExtensions
         if (OperatingSystem.IsWindows())
             services.AddHttpClient<IPrerequisiteService, BlueStar.Infrastructure.Services.PrerequisiteService>();
         services.AddSingleton<IGameFixDeployService, BlueStar.Infrastructure.Services.GameFixDeployService>();
+        services.AddSingleton<IReFixProfileSaveService, BlueStar.Infrastructure.Emulators.ReFixProfileSaveService>();
         services.AddSingleton<BlueStar.Infrastructure.Emulators.ReFixInstanceService>();
         if (OperatingSystem.IsLinux())
             services.AddSingleton<BlueStar.Infrastructure.Compat.CompatLauncher>();

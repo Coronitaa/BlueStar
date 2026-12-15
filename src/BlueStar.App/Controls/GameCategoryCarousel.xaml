@@ -116,6 +116,10 @@
                               Focusable="False"
                               MouseEnter="OnCarouselMouseEnter"
                               MouseLeave="OnCarouselMouseLeave"
+                              PreviewMouseLeftButtonDown="OnCarouselPreviewMouseLeftButtonDown"
+                              PreviewMouseMove="OnCarouselPreviewMouseMove"
+                              PreviewMouseLeftButtonUp="OnCarouselPreviewMouseLeftButtonUp"
+                              LostMouseCapture="OnCarouselLostMouseCapture"
                               PreviewMouseWheel="OnScrollViewerPreviewMouseWheel">
                     <ItemsControl ItemsSource="{Binding Category.Items, ElementName=RootCarouselControl}">
                         <ItemsControl.ItemsPanel>
@@ -185,8 +189,11 @@
                                                     Padding="6,2" Margin="0,0,5,4"
                                                     Background="#258B5CF6" BorderBrush="#608B5CF6" BorderThickness="1"
                                                     Visibility="{Binding DlcCount, Converter={StaticResource NullToVisibilityConverter}}">
-                                                <TextBlock Text="{Binding DlcCount, StringFormat='🎁 {0} DLCs'}"
-                                                           FontSize="10" FontWeight="Normal" Foreground="#A78BFA"/>
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <Path Data="{StaticResource IconGift}" Fill="#A78BFA" Width="9" Height="9" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                                    <TextBlock Text="{Binding DlcCount, StringFormat='{}{0} DLCs'}"
+                                                               FontSize="10" FontWeight="Normal" Foreground="#A78BFA" VerticalAlignment="Center"/>
+                                                </StackPanel>
                                             </Border>
 
                                             <!-- NSFW Badge -->
@@ -195,7 +202,7 @@
                                                     Background="#25EF4444" BorderBrush="#60EF4444" BorderThickness="1"
                                                     Visibility="{Binding IsNsfw, Converter={StaticResource BoolToVisibilityConverter}}"
                                                     ToolTip="{DynamicResource String_NsfwNotice}">
-                                                <TextBlock Text="🔞 NSFW" FontSize="10" FontWeight="Normal" Foreground="#EF4444"/>
+                                                <TextBlock Text="18+" FontSize="10" FontWeight="SemiBold" Foreground="#EF4444"/>
                                             </Border>
 
                                             <!-- DRM Badge -->
@@ -204,32 +211,44 @@
                                                     Background="#25F59E0B" BorderBrush="#60F59E0B" BorderThickness="1"
                                                     Visibility="{Binding HasDrm, Converter={StaticResource BoolToVisibilityConverter}}"
                                                     ToolTip="{DynamicResource String_DrmNotice}">
-                                                <TextBlock Text="🔒 DRM" FontSize="10" FontWeight="Normal" Foreground="#F59E0B"/>
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <Path Data="{StaticResource IconLock}" Fill="#F59E0B" Width="9" Height="9" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                                    <TextBlock Text="DRM" FontSize="10" FontWeight="Normal" Foreground="#F59E0B" VerticalAlignment="Center"/>
+                                                </StackPanel>
                                             </Border>
                                         </WrapPanel>
 
                                         <!-- Badges Row 2 (Supported OS Platforms) -->
                                         <WrapPanel Grid.Row="3" Orientation="Horizontal" Margin="16,2,16,0">
                                             <Border CornerRadius="{StaticResource RadiusSm}"
-                                                    Padding="5,1" Margin="0,0,4,4"
+                                                    Padding="5,2" Margin="0,0,4,4"
                                                     Background="{StaticResource AccentTint20Brush}" BorderBrush="{StaticResource AccentTint50Brush}" BorderThickness="1"
                                                     Visibility="{Binding HasWindows, Converter={StaticResource BoolToVisibilityConverter}}"
                                                     ToolTip="{DynamicResource String_WindowsCompat}">
-                                                <TextBlock Text="⊞ Windows" FontSize="10" FontWeight="Normal" Foreground="{StaticResource AccentBrush}"/>
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <Path Data="{StaticResource IconWindows}" Fill="{StaticResource AccentBrush}" Width="9" Height="9" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                                    <TextBlock Text="Windows" FontSize="10" FontWeight="Normal" Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center"/>
+                                                </StackPanel>
                                             </Border>
                                             <Border CornerRadius="{StaticResource RadiusSm}"
-                                                    Padding="5,1" Margin="0,0,4,4"
+                                                    Padding="5,2" Margin="0,0,4,4"
                                                     Background="#20F59E0B" BorderBrush="#50F59E0B" BorderThickness="1"
                                                     Visibility="{Binding HasLinux, Converter={StaticResource BoolToVisibilityConverter}}"
                                                     ToolTip="{DynamicResource String_LinuxCompat}">
-                                                <TextBlock Text="🐧 Linux" FontSize="9" FontWeight="Normal" Foreground="{StaticResource WarningBrush}"/>
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <Path Data="{StaticResource IconLinux}" Fill="{StaticResource WarningBrush}" Width="9" Height="9" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                                    <TextBlock Text="Linux" FontSize="9" FontWeight="Normal" Foreground="{StaticResource WarningBrush}" VerticalAlignment="Center"/>
+                                                </StackPanel>
                                             </Border>
                                             <Border CornerRadius="{StaticResource RadiusSm}"
-                                                    Padding="5,1" Margin="0,0,4,4"
+                                                    Padding="5,2" Margin="0,0,4,4"
                                                     Background="#20A1A1AA" BorderBrush="#50A1A1AA" BorderThickness="1"
                                                     Visibility="{Binding HasMac, Converter={StaticResource BoolToVisibilityConverter}}"
                                                     ToolTip="{DynamicResource String_MacCompat}">
-                                                <TextBlock Text="🍎 macOS" FontSize="9" FontWeight="Normal" Foreground="{StaticResource SecondaryTextBrush}"/>
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                    <Path Data="{StaticResource IconApple}" Fill="{StaticResource SecondaryTextBrush}" Width="9" Height="9" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                                    <TextBlock Text="macOS" FontSize="9" FontWeight="Normal" Foreground="{StaticResource SecondaryTextBrush}" VerticalAlignment="Center"/>
+                                                </StackPanel>
                                             </Border>
                                         </WrapPanel>
 
@@ -411,8 +430,11 @@
                                                 Padding="7,2" Margin="0,0,6,4"
                                                 Background="#258B5CF6" BorderBrush="#608B5CF6" BorderThickness="1"
                                                 Visibility="{Binding DlcCount, Converter={StaticResource NullToVisibilityConverter}}">
-                                            <TextBlock Text="{Binding DlcCount, StringFormat='🎁 {0} DLCs'}"
-                                                       FontSize="11" FontWeight="Normal" Foreground="#A78BFA"/>
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Path Data="{StaticResource IconGift}" Fill="#A78BFA" Width="10" Height="10" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                                <TextBlock Text="{Binding DlcCount, StringFormat='{}{0} DLCs'}"
+                                                           FontSize="11" FontWeight="Normal" Foreground="#A78BFA" VerticalAlignment="Center"/>
+                                            </StackPanel>
                                         </Border>
 
                                         <!-- NSFW -->
@@ -421,7 +443,7 @@
                                                 Background="#25EF4444" BorderBrush="#60EF4444" BorderThickness="1"
                                                 Visibility="{Binding IsNsfw, Converter={StaticResource BoolToVisibilityConverter}}"
                                                 ToolTip="{DynamicResource String_NsfwNotice}">
-                                            <TextBlock Text="🔞 NSFW" FontSize="11" FontWeight="Normal" Foreground="#EF4444"/>
+                                            <TextBlock Text="18+" FontSize="11" FontWeight="SemiBold" Foreground="#EF4444"/>
                                         </Border>
 
                                         <!-- DRM -->
@@ -430,7 +452,10 @@
                                                 Background="#25F59E0B" BorderBrush="#60F59E0B" BorderThickness="1"
                                                 Visibility="{Binding HasDrm, Converter={StaticResource BoolToVisibilityConverter}}"
                                                 ToolTip="{Binding DrmNotice, FallbackValue='Requires 3rd-party DRM or account'}">
-                                            <TextBlock Text="🔒 DRM" FontSize="11" FontWeight="Normal" Foreground="#F59E0B"/>
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Path Data="{StaticResource IconLock}" Fill="#F59E0B" Width="10" Height="10" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                                <TextBlock Text="DRM" FontSize="11" FontWeight="Normal" Foreground="#F59E0B" VerticalAlignment="Center"/>
+                                            </StackPanel>
                                         </Border>
                                     </WrapPanel>
 
@@ -441,21 +466,30 @@
                                                 Background="{StaticResource AccentTint20Brush}" BorderBrush="{StaticResource AccentTint50Brush}" BorderThickness="1"
                                                 Visibility="{Binding HasWindows, Converter={StaticResource BoolToVisibilityConverter}}"
                                                 ToolTip="{DynamicResource String_WindowsCompat}">
-                                            <TextBlock Text="⊞ Windows" FontSize="10" FontWeight="Normal" Foreground="{StaticResource AccentBrush}"/>
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Path Data="{StaticResource IconWindows}" Fill="{StaticResource AccentBrush}" Width="10" Height="10" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                                <TextBlock Text="Windows" FontSize="10" FontWeight="Normal" Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center"/>
+                                            </StackPanel>
                                         </Border>
                                         <Border CornerRadius="{StaticResource RadiusSm}"
                                                 Padding="6,2" Margin="0,0,5,4"
                                                 Background="#20F59E0B" BorderBrush="#50F59E0B" BorderThickness="1"
                                                 Visibility="{Binding HasLinux, Converter={StaticResource BoolToVisibilityConverter}}"
                                                 ToolTip="{DynamicResource String_LinuxCompat}">
-                                            <TextBlock Text="🐧 Linux" FontSize="10" FontWeight="Normal" Foreground="{StaticResource WarningBrush}"/>
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Path Data="{StaticResource IconLinux}" Fill="{StaticResource WarningBrush}" Width="10" Height="10" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                                <TextBlock Text="Linux" FontSize="10" FontWeight="Normal" Foreground="{StaticResource WarningBrush}" VerticalAlignment="Center"/>
+                                            </StackPanel>
                                         </Border>
                                         <Border CornerRadius="{StaticResource RadiusSm}"
                                                 Padding="6,2" Margin="0,0,5,4"
                                                 Background="#20A1A1AA" BorderBrush="#50A1A1AA" BorderThickness="1"
                                                 Visibility="{Binding HasMac, Converter={StaticResource BoolToVisibilityConverter}}"
                                                 ToolTip="{DynamicResource String_MacCompat}">
-                                            <TextBlock Text="🍎 macOS" FontSize="10" FontWeight="Normal" Foreground="{StaticResource SecondaryTextBrush}"/>
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                <Path Data="{StaticResource IconApple}" Fill="{StaticResource SecondaryTextBrush}" Width="10" Height="10" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,4,0"/>
+                                                <TextBlock Text="macOS" FontSize="10" FontWeight="Normal" Foreground="{StaticResource SecondaryTextBrush}" VerticalAlignment="Center"/>
+                                            </StackPanel>
                                         </Border>
                                     </WrapPanel>
 

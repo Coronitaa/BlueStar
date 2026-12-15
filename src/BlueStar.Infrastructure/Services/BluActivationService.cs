@@ -17,7 +17,12 @@ public sealed class BluActivationService : IBluActivation
     private const long RenewAfter = 24 * 60 * 60;
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan WriteRetryDelay = TimeSpan.FromMilliseconds(50);
-    private static readonly Uri ActivateUri = new("https://refix-blu.blufix.workers.dev/activate");
+    private static Uri? ResolveActivateUri()
+    {
+        var raw = Environment.GetEnvironmentVariable("BLUESTAR_BLU_ACTIVATE_URL")
+                  ?? Storage.BundledSecrets.Load()?.BluActivateUrl;
+        return Uri.TryCreate(raw, UriKind.Absolute, out var uri) ? uri : null;
+    }
 
     private readonly HttpClient _http;
     private readonly string? _path;
@@ -158,10 +163,12 @@ public sealed class BluActivationService : IBluActivation
     private async Task<(BluActivationResult Result, string Token, int Slots)> RequestAsync(
         string code, string device, bool refresh, CancellationToken cancellationToken)
     {
+        var activateUri = ResolveActivateUri();
+        if (activateUri == null) return (BluActivationResult.Offline, "", 0);
         // The code and device tag are [A-Z0-9-] and hex: nothing to escape. Same body as ReFix.
         var body = $"{{\"code\":\"{code}\",\"device\":\"{device}\"{(refresh ? ",\"refresh\":true" : "")}}}";
         using var content = new StringContent(body, new MediaTypeHeaderValue("application/json"));
-        using var response = await _http.PostAsync(ActivateUri, content, cancellationToken).ConfigureAwait(false);
+        using var response = await _http.PostAsync(activateUri, content, cancellationToken).ConfigureAwait(false);
         // As in ReFix, the body decides whatever the status code.
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
         var root = json.RootElement;

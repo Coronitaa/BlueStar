@@ -65,7 +65,7 @@ public static class StyleCatalog
 
     /// <summary>Layout ids double as the values <c>MainViewModel.ShellLayout</c> exposes to the XAML.</summary>
     public static IReadOnlyList<LayoutChoice> Layouts { get; } =
-        new[] { "classic", "right", "wide", "top", "bottom", "bigpicture", "floating", "compact" }
+        new[] { "classic", "modern", "right", "wide", "top", "bottom", "theater", "floating", "compact" }
             .Select(id => new LayoutChoice(id, "String_BluLayout" + char.ToUpperInvariant(id[0]) + id[1..])).ToList();
 
     /// <summary>Quick primary/secondary pairs.</summary>

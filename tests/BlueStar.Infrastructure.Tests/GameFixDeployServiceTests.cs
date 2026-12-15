@@ -347,6 +347,7 @@ public class GameFixDeployServiceTests : IDisposable
         public Task<GameInstance> CreateInstanceFromDepotAsync(uint appId, string instanceName, string depotPath, string? customInstancePath = null, BlueStar.Core.Storage.InstanceDeployOptions? deployOptions = null, CancellationToken ct = default) => throw new NotImplementedException();
         public Task<GameInstance> CloneInstanceAsync(Guid sourceInstanceId, string newInstanceName, CancellationToken ct = default) => throw new NotImplementedException();
         public string GetBaseDepotPath(uint appId) => string.Empty;
+        public Task<GameInstance> MoveInstanceAsync(Guid instanceId, string destinationPath, IProgress<double>? progress = null, CancellationToken ct = default) => throw new NotImplementedException();
         public event EventHandler? InstancesChanged { add { } remove { } }
     }
 

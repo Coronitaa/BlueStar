@@ -12,9 +12,9 @@
     <ApplicationIcon>Assets\bluestar.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <Description>BlueStar — Universal Steam Game Instance Manager, Depot Staging, Manifest Resolver, and Multi-Engine Launcher</Description>
-    <Version>1.7.0</Version>
-    <AssemblyVersion>1.7.0.0</AssemblyVersion>
-    <FileVersion>1.7.0.0</FileVersion>
+    <Version>1.8.0</Version>
+    <AssemblyVersion>1.8.0.0</AssemblyVersion>
+    <FileVersion>1.8.0.0</FileVersion>
     <SatelliteResourceLanguages>en-US;en</SatelliteResourceLanguages>
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
@@ -46,4 +46,29 @@
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
   </ItemGroup>
+
+  <!-- Automatically encrypt local dev API keys (depotbox.key / modkeys.json) into bluestar.dat + AssemblyMetadata for dotnet build / dotnet run when build-release.ps1 did not supply BundledSecretsKey. -->
+  <Target Name="PrepareDevBundledSecrets"
+          BeforeTargets="GetAssemblyAttributes"
+          Condition="'$(BundledSecretsKey)' == '' and '$(OS)' == 'Windows_NT' and Exists('$(MSBuildThisFileDirectory)..\..\scripts\inject-dev-secrets.ps1')">
+    <PropertyGroup>
+      <_DevSecretsKeyFile>$(IntermediateOutputPath)dev-bundled-secrets.key</_DevSecretsKeyFile>
+      <_DevSecretsStageDat>$(IntermediateOutputPath)bluestar.dat</_DevSecretsStageDat>
+    </PropertyGroup>
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildThisFileDirectory)..\..\scripts\inject-dev-secrets.ps1&quot; -RepoRoot &quot;$(MSBuildThisFileDirectory)..\..&quot; -KeyFile &quot;$(_DevSecretsKeyFile)&quot; -OutputDatPath &quot;$(_DevSecretsStageDat)&quot;" />
+    <ReadLinesFromFile File="$(_DevSecretsKeyFile)" Condition="Exists('$(_DevSecretsKeyFile)')">
+      <Output TaskParameter="Lines" PropertyName="_GeneratedDevSecretsKey" />
+    </ReadLinesFromFile>
+    <ItemGroup Condition="'$(_GeneratedDevSecretsKey)' != ''">
+      <AssemblyMetadata Include="BundledSecretsKey" Value="$(_GeneratedDevSecretsKey)" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="CopyDevBundledSecretsDat"
+          AfterTargets="Build"
+          Condition="'$(BundledSecretsKey)' == '' and Exists('$(IntermediateOutputPath)bluestar.dat')">
+    <Copy SourceFiles="$(IntermediateOutputPath)bluestar.dat"
+          DestinationFiles="$(TargetDir)bluestar.dat"
+          SkipUnchangedFiles="true" />
+  </Target>
 </Project>

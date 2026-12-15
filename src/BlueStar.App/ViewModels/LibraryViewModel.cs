@@ -1072,10 +1072,23 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
 
     // ── Unified Add Game Instance Modal Handlers ──
 
+    public Action<string>? OnDelegateImportStep { get; set; }
+
     [RelayCommand]
     public void OpenAddInstanceModal(string? step = "SelectSource")
     {
-        AddModalStep = string.IsNullOrWhiteSpace(step) ? "SelectSource" : step;
+        var normalized = string.IsNullOrWhiteSpace(step) ? "SelectSource" : step;
+        if (normalized != "SelectSource" && OnDelegateImportStep != null)
+        {
+            IsAddInstanceModalOpen = false;
+            IsSortDropdownOpen = false;
+            IsGroupDropdownOpen = false;
+            IsFilterDropdownOpen = false;
+            OnDelegateImportStep(normalized);
+            return;
+        }
+
+        AddModalStep = normalized;
         IsAddInstanceModalOpen = true;
         IsSortDropdownOpen = false;
         IsGroupDropdownOpen = false;
@@ -1139,6 +1152,12 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     [RelayCommand]
     public async Task OpenSteamStepAsync()
     {
+        if (OnDelegateImportStep != null)
+        {
+            IsAddInstanceModalOpen = false;
+            OnDelegateImportStep("Steam");
+            return;
+        }
         AddModalStep = "Steam";
         IsScanningSteam = true;
         SteamScanError = null;
@@ -1262,10 +1281,28 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     }
 
     [RelayCommand]
-    public Task OpenEpicStepAsync() => OpenPlatformStepAsync(InstanceOrigin.EpicGames);
+    public Task OpenEpicStepAsync()
+    {
+        if (OnDelegateImportStep != null)
+        {
+            IsAddInstanceModalOpen = false;
+            OnDelegateImportStep("Epic");
+            return Task.CompletedTask;
+        }
+        return OpenPlatformStepAsync(InstanceOrigin.EpicGames);
+    }
 
     [RelayCommand]
-    public Task OpenMicrosoftStepAsync() => OpenPlatformStepAsync(InstanceOrigin.MicrosoftStore);
+    public Task OpenMicrosoftStepAsync()
+    {
+        if (OnDelegateImportStep != null)
+        {
+            IsAddInstanceModalOpen = false;
+            OnDelegateImportStep("Microsoft");
+            return Task.CompletedTask;
+        }
+        return OpenPlatformStepAsync(InstanceOrigin.MicrosoftStore);
+    }
 
     private async Task OpenPlatformStepAsync(InstanceOrigin origin)
     {
@@ -1431,6 +1468,12 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     [RelayCommand]
     public void OpenZipStep()
     {
+        if (OnDelegateImportStep != null)
+        {
+            IsAddInstanceModalOpen = false;
+            OnDelegateImportStep("Zip");
+            return;
+        }
         AddModalStep = "Zip";
     }
 
@@ -1627,6 +1670,12 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     [RelayCommand]
     public void OpenFolderStep()
     {
+        if (OnDelegateImportStep != null)
+        {
+            IsAddInstanceModalOpen = false;
+            OnDelegateImportStep("Folder");
+            return;
+        }
         AddModalStep = "Folder";
         FolderPath = string.Empty;
         FolderGameName = string.Empty;

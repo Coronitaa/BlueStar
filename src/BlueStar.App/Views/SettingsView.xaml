@@ -53,10 +53,11 @@
                                                 <Setter Property="Margin" Value="17,0,0,0"/>
                                                 <Style.Triggers>
                                                     <DataTrigger Binding="{Binding Id}" Value="right"><Setter Property="Margin" Value="0,0,17,0"/></DataTrigger>
+                                                    <DataTrigger Binding="{Binding Id}" Value="modern"><Setter Property="Margin" Value="31,0,0,0"/></DataTrigger>
                                                     <DataTrigger Binding="{Binding Id}" Value="wide"><Setter Property="Margin" Value="31,0,0,0"/></DataTrigger>
                                                     <DataTrigger Binding="{Binding Id}" Value="top"><Setter Property="Margin" Value="0,12,0,0"/></DataTrigger>
                                                     <DataTrigger Binding="{Binding Id}" Value="bottom"><Setter Property="Margin" Value="0"/></DataTrigger>
-                                                    <DataTrigger Binding="{Binding Id}" Value="bigpicture"><Setter Property="Margin" Value="0,16,0,0"/></DataTrigger>
+                                                    <DataTrigger Binding="{Binding Id}" Value="theater"><Setter Property="Margin" Value="0,16,0,0"/></DataTrigger>
                                                     <DataTrigger Binding="{Binding Id}" Value="floating"><Setter Property="Margin" Value="19,0,0,0"/></DataTrigger>
                                                     <DataTrigger Binding="{Binding Id}" Value="compact"><Setter Property="Margin" Value="11,0,0,0"/></DataTrigger>
                                                 </Style.Triggers>
@@ -73,6 +74,7 @@
                                                 <Setter Property="Width" Value="14"/>
                                                 <Style.Triggers>
                                                     <DataTrigger Binding="{Binding Id}" Value="right"><Setter Property="HorizontalAlignment" Value="Right"/></DataTrigger>
+                                                    <DataTrigger Binding="{Binding Id}" Value="modern"><Setter Property="Width" Value="28"/></DataTrigger>
                                                     <DataTrigger Binding="{Binding Id}" Value="wide"><Setter Property="Width" Value="28"/></DataTrigger>
                                                     <DataTrigger Binding="{Binding Id}" Value="top">
                                                         <Setter Property="HorizontalAlignment" Value="Stretch"/>
@@ -87,7 +89,7 @@
                                                         <Setter Property="Height" Value="6"/>
                                                         <Setter Property="Margin" Value="0,0,0,3"/>
                                                     </DataTrigger>
-                                                    <DataTrigger Binding="{Binding Id}" Value="bigpicture">
+                                                    <DataTrigger Binding="{Binding Id}" Value="theater">
                                                         <Setter Property="HorizontalAlignment" Value="Center"/>
                                                         <Setter Property="VerticalAlignment" Value="Top"/>
                                                         <Setter Property="Width" Value="38"/>
@@ -856,7 +858,51 @@
                                                           Style="{StaticResource DarkCheckBox}"
                                                           Margin="0,0,0,8"/>
                                                 <TextBlock Text="{DynamicResource String_AutoDeleteDepotsHelp}"
-                                                           Style="{StaticResource Muted}" TextWrapping="Wrap"/>
+                                                           Style="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,0,0,14"/>
+
+                                                <Separator Margin="0,0,0,12" Background="{StaticResource SubtleBorderBrush}"/>
+
+                                                <!-- Download Limits, Schedule & Post-Queue Action -->
+                                                <TextBlock Text="{DynamicResource String_DownloadSpeedLimitLabel}" Style="{StaticResource CaptionBold}" Margin="0,0,0,4"/>
+                                                <TextBox Text="{Binding MaxDownloadSpeedKbps, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                         Style="{StaticResource DarkTextBox}" Margin="0,0,0,4"/>
+                                                <TextBlock Text="{DynamicResource String_DownloadSpeedLimitHelp}"
+                                                           Style="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,0,0,12"/>
+
+                                                <CheckBox Content="{DynamicResource String_PauseDownloadsWhilePlayingLabel}"
+                                                          IsChecked="{Binding PauseDownloadsWhilePlaying, Mode=TwoWay}"
+                                                          Style="{StaticResource DarkCheckBox}" Margin="0,0,0,10"/>
+
+                                                <CheckBox Content="{DynamicResource String_DownloadScheduleEnabledLabel}"
+                                                          IsChecked="{Binding DownloadScheduleEnabled, Mode=TwoWay}"
+                                                          Style="{StaticResource DarkCheckBox}" Margin="0,0,0,8"/>
+                                                <Grid Visibility="{Binding DownloadScheduleEnabled, Converter={StaticResource BoolToVisibilityConverter}}" Margin="0,0,0,12">
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="12"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <StackPanel Grid.Column="0">
+                                                        <TextBlock Text="{DynamicResource String_DownloadScheduleStartHourLabel}" Style="{StaticResource Caption}" Margin="0,0,0,4"/>
+                                                        <TextBox Text="{Binding DownloadScheduleStartHour, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                                 Style="{StaticResource DarkTextBox}"/>
+                                                    </StackPanel>
+                                                    <StackPanel Grid.Column="2">
+                                                        <TextBlock Text="{DynamicResource String_DownloadScheduleEndHourLabel}" Style="{StaticResource Caption}" Margin="0,0,0,4"/>
+                                                        <TextBox Text="{Binding DownloadScheduleEndHour, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                                                                 Style="{StaticResource DarkTextBox}"/>
+                                                    </StackPanel>
+                                                </Grid>
+
+                                                <TextBlock Text="{DynamicResource String_PostDownloadPowerLabel}" Style="{StaticResource CaptionBold}" Margin="0,0,0,6"/>
+                                                <ComboBox ItemsSource="{Binding PostDownloadPowerOptions}"
+                                                          SelectedItem="{Binding SelectedPostDownloadPowerOption, Mode=TwoWay}"
+                                                          DisplayMemberPath="DisplayName"
+                                                          Height="34"
+                                                          HorizontalAlignment="Stretch"
+                                                          FontSize="13"
+                                                          VerticalContentAlignment="Center"
+                                                          Style="{StaticResource DarkComboBox}"/>
                                             </StackPanel>
                                         </Expander>
                     </StackPanel>
@@ -910,7 +956,7 @@
                                                 </Border>
 
                                                 <!-- DRM Filter Toggle -->
-                                                <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}" Padding="12,10">
+                                                <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}" Padding="12,10" Margin="0,0,0,10">
                                                     <Grid>
                                                         <Grid.ColumnDefinitions>
                                                             <ColumnDefinition Width="*"/>
@@ -923,6 +969,25 @@
                                                         </StackPanel>
                                                         <CheckBox Grid.Column="1"
                                                                   IsChecked="{Binding ShowDrmContent, Mode=TwoWay}"
+                                                                  Style="{StaticResource DarkCheckBox}"
+                                                                  VerticalAlignment="Center"/>
+                                                    </Grid>
+                                                </Border>
+
+                                                <!-- Opt-in Community Telemetry Toggle -->
+                                                <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}" Padding="12,10">
+                                                    <Grid>
+                                                        <Grid.ColumnDefinitions>
+                                                            <ColumnDefinition Width="*"/>
+                                                            <ColumnDefinition Width="Auto"/>
+                                                        </Grid.ColumnDefinitions>
+                                                        <StackPanel Grid.Column="0" Margin="0,0,12,0" VerticalAlignment="Center">
+                                                            <TextBlock Text="{DynamicResource String_CommunityTelemetryLabel}" FontWeight="SemiBold" FontSize="13" Foreground="{StaticResource PrimaryTextBrush}" Margin="0,0,0,2"/>
+                                                            <TextBlock Text="{DynamicResource String_CommunityTelemetryDesc}"
+                                                                       Style="{StaticResource Muted}" TextWrapping="Wrap"/>
+                                                        </StackPanel>
+                                                        <CheckBox Grid.Column="1"
+                                                                  IsChecked="{Binding EnableCommunityTelemetry, Mode=TwoWay}"
                                                                   Style="{StaticResource DarkCheckBox}"
                                                                   VerticalAlignment="Center"/>
                                                     </Grid>
@@ -1302,6 +1367,36 @@
                                                         </Grid>
                                                     </Border>
                                                 </StackPanel>
+                                            </Border>
+
+                                            <!-- Big Picture Mode Toggle -->
+                                            <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}" Padding="14,12" Margin="0,0,0,10">
+                                                <DockPanel LastChildFill="True">
+                                                    <CheckBox DockPanel.Dock="Right"
+                                                              Style="{StaticResource ToggleSwitch}"
+                                                              IsChecked="{Binding EnableBigPicture, Mode=TwoWay}"
+                                                              VerticalAlignment="Center"
+                                                              Margin="12,0,0,0"/>
+                                                    <StackPanel VerticalAlignment="Center">
+                                                        <TextBlock Text="{DynamicResource String_ExperimentalBigPictureLabel}" FontWeight="SemiBold" FontSize="13" Foreground="{StaticResource PrimaryTextBrush}" Margin="0,0,0,2"/>
+                                                        <TextBlock Text="{DynamicResource String_ExperimentalBigPictureDesc}" Style="{StaticResource Muted}" TextWrapping="Wrap"/>
+                                                    </StackPanel>
+                                                </DockPanel>
+                                            </Border>
+
+                                            <!-- Hardware Requirements Comparison Filter Toggle -->
+                                            <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}" Padding="14,12" Margin="0,0,0,4">
+                                                <DockPanel LastChildFill="True">
+                                                    <CheckBox DockPanel.Dock="Right"
+                                                              Style="{StaticResource ToggleSwitch}"
+                                                              IsChecked="{Binding EnableRequirementsComparison, Mode=TwoWay}"
+                                                              VerticalAlignment="Center"
+                                                              Margin="12,0,0,0"/>
+                                                    <StackPanel VerticalAlignment="Center">
+                                                        <TextBlock Text="{DynamicResource String_ExperimentalRequirementsLabel}" FontWeight="SemiBold" FontSize="13" Foreground="{StaticResource PrimaryTextBrush}" Margin="0,0,0,2"/>
+                                                        <TextBlock Text="{DynamicResource String_ExperimentalRequirementsDesc}" Style="{StaticResource Muted}" TextWrapping="Wrap"/>
+                                                    </StackPanel>
+                                                </DockPanel>
                                             </Border>
                                         </StackPanel>
                                     </Expander>

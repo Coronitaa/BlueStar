@@ -109,6 +109,13 @@ public sealed class SearchPipeline : ISearchPipeline
                 NoEula = request.NoEula,
                 HideAdult = request.HideAdult,
                 DiscountedOnly = request.DiscountedOnly,
+                MaxSizeMb = request.MaxSizeMb,
+                MeetsMinimum = request.MeetsMinimum,
+                MeetsRecommended = request.MeetsRecommended,
+                LocalRamMb = request.LocalRamMb,
+                LocalVramMb = request.LocalVramMb,
+                LocalCpuScore = request.LocalCpuScore,
+                LocalGpuScore = request.LocalGpuScore,
                 IncludedTagIds = request.IncludedTagIds?.ToList(),
                 ExcludedTagIds = request.ExcludedTagIds?.ToList(),
                 RestrictToAppIds = request.RestrictToAppIds?.ToList(),
@@ -432,8 +439,16 @@ public sealed class SearchPipeline : ISearchPipeline
                     NoEula = request.NoEula,
                     HideAdult = request.HideAdult,
                     DiscountedOnly = request.DiscountedOnly,
+                    MaxSizeMb = request.MaxSizeMb,
+                    MeetsMinimum = request.MeetsMinimum,
+                    MeetsRecommended = request.MeetsRecommended,
+                    LocalRamMb = request.LocalRamMb,
+                    LocalVramMb = request.LocalVramMb,
+                    LocalCpuScore = request.LocalCpuScore,
+                    LocalGpuScore = request.LocalGpuScore,
                     IncludedTagIds = request.IncludedTagIds?.ToList(),
                     ExcludedTagIds = request.ExcludedTagIds?.ToList(),
+                    ReplayabilityTagIds = request.ReplayabilityTagIds?.ToList(),
                     RestrictToAppIds = request.RestrictToAppIds?.ToList(),
                     Released = ReleaseWindowFor(request.Pool, sortBase),
                     Offset = request.Start,
@@ -474,6 +489,18 @@ public sealed class SearchPipeline : ISearchPipeline
 
             // Anomaly validation using actual payload
             var validation = _validator.ValidateResponse(steamQuery, page.RawPayload ?? string.Empty, page.Items, page.TotalCount);
+            if (request.MaxSizeMb is > 0 && page.Items.Count > 0)
+            {
+                foreach (var item in page.Items)
+                {
+                    if (item.EstimatedSizeBytes is > 0 || item.AppId == 0) continue;
+                    var catalogItem = await _localRepo.GetByAppIdAsync(item.AppId, ct).ConfigureAwait(false);
+                    if (catalogItem?.StorageMb is > 0)
+                    {
+                        item.EstimatedSizeBytes = catalogItem.StorageMb.Value * 1024L * 1024L;
+                    }
+                }
+            }
             IReadOnlyList<SearchResult> items = ApplyReleaseWindow(
                 page.Items.Where(i => MatchesRequestFilters(i, request)).ToList(),
                 ReleaseWindowFor(request.Pool, sortBase));
@@ -489,6 +516,13 @@ public sealed class SearchPipeline : ISearchPipeline
                     if (dt == null) return true; // keep upcoming/unreleased items
                     return dt.Value >= cutoff;
                 }).ToList();
+            }
+
+            if (SteamStoreFacets.IsHiddenGemsSort(sortBase) && items.Count > 1)
+            {
+                items = items
+                    .OrderByDescending(ComputeHiddenGemScore)
+                    .ToList();
             }
 
             if (validation.RequiresLocalSortFallback)
@@ -509,8 +543,16 @@ public sealed class SearchPipeline : ISearchPipeline
                     NoExternalLauncher = request.NoExternalLauncher,
                     HideAdult = request.HideAdult,
                     DiscountedOnly = request.DiscountedOnly,
+                    MaxSizeMb = request.MaxSizeMb,
+                    MeetsMinimum = request.MeetsMinimum,
+                    MeetsRecommended = request.MeetsRecommended,
+                    LocalRamMb = request.LocalRamMb,
+                    LocalVramMb = request.LocalVramMb,
+                    LocalCpuScore = request.LocalCpuScore,
+                    LocalGpuScore = request.LocalGpuScore,
                     IncludedTagIds = request.IncludedTagIds?.ToList(),
                     ExcludedTagIds = request.ExcludedTagIds?.ToList(),
+                    ReplayabilityTagIds = request.ReplayabilityTagIds?.ToList(),
                     RestrictToAppIds = request.RestrictToAppIds?.ToList(),
                     Released = ReleaseWindowFor(request.Pool, sortBase),
                     Offset = request.Start,
@@ -674,8 +716,16 @@ public sealed class SearchPipeline : ISearchPipeline
                     NoEula = request.NoEula,
                     HideAdult = request.HideAdult,
                     DiscountedOnly = request.DiscountedOnly,
+                    MaxSizeMb = request.MaxSizeMb,
+                    MeetsMinimum = request.MeetsMinimum,
+                    MeetsRecommended = request.MeetsRecommended,
+                    LocalRamMb = request.LocalRamMb,
+                    LocalVramMb = request.LocalVramMb,
+                    LocalCpuScore = request.LocalCpuScore,
+                    LocalGpuScore = request.LocalGpuScore,
                     IncludedTagIds = request.IncludedTagIds?.ToList(),
                     ExcludedTagIds = request.ExcludedTagIds?.ToList(),
+                    ReplayabilityTagIds = request.ReplayabilityTagIds?.ToList(),
                     RestrictToAppIds = request.RestrictToAppIds?.ToList(),
                     Released = ReleaseWindowFor(request.Pool, sortBase),
                     Offset = request.Start,
@@ -1064,6 +1114,10 @@ public sealed class SearchPipeline : ISearchPipeline
             "reviews" => descending
                 ? items.OrderByDescending(i => Math.Min(i.ReviewPercent ?? 0, 99)).ThenByDescending(i => i.ReviewCount ?? 0).ThenByDescending(i => i.MatchedTagCount).ThenByDescending(i => i.AppId).ToList()
                 : items.OrderBy(i => Math.Min(i.ReviewPercent ?? 100, 99)).ThenBy(i => i.ReviewCount ?? 0).ThenBy(i => i.MatchedTagCount).ThenBy(i => i.AppId).ToList(),
+            "hiddengems" => items
+                .OrderByDescending(ComputeHiddenGemScore)
+                .ThenByDescending(i => i.AppId)
+                .ToList(),
             "appid" => descending
                 ? items.OrderByDescending(i => i.AppId).ToList()
                 : items.OrderBy(i => i.AppId).ToList(),
@@ -1101,6 +1155,57 @@ public sealed class SearchPipeline : ISearchPipeline
         };
     }
 
+    private static readonly int[] DefaultReplayabilityTagIds =
+    [
+        1716,    // Roguelike
+        3959,    // Roguelite
+        42804,   // Action Roguelike
+        1091588, // Roguelike Deckbuilder
+        1759,    // Perma Death
+        5125,    // Procedural Generation
+        3810,    // Sandbox
+        1662,    // Survival
+        4711,    // Replay Value
+        1669,    // Moddable
+        9,       // Strategy
+        1685,    // Co-op
+        3843     // Online Co-Op
+    ];
+
+    internal static double ComputeHiddenGemScore(SearchResult item)
+    {
+        double pct = Math.Min(item.ReviewPercent ?? 0, 99);
+        int cnt = item.ReviewCount ?? 0;
+
+        // Hidden gems require genuinely strong reviews (>=80%), real signal (not 1-2 fake votes),
+        // without being an ultra-mainstream blockbusters (>25k reviews), and boost high-replayability games.
+        double band = (pct >= 85 && cnt is >= 30 and <= 8000) ? 3.0
+                    : (pct >= 80 && cnt is >= 10 and <= 15000) ? 2.0
+                    : pct >= 75 ? 1.0 : 0.25;
+
+        int replayHits = 0;
+        if (item.TagIds is { Count: > 0 })
+        {
+            for (int i = 0; i < DefaultReplayabilityTagIds.Length; i++)
+            {
+                if (item.TagIds.Contains(DefaultReplayabilityTagIds[i]))
+                    replayHits++;
+            }
+        }
+        if (item.StoreTags is { Count: > 0 })
+        {
+            for (int i = 0; i < item.StoreTags.Count; i++)
+            {
+                if (SteamStoreFacets.ReplayabilityTagNames.Contains(item.StoreTags[i].Name))
+                    replayHits++;
+            }
+        }
+
+        double replayBoost = 1.0 + Math.Min(replayHits, 3) * 0.22;
+        double indieBoost = item.TagIds?.Contains(492) == true ? 1.08 : 1.0;
+        return band * 100.0 + (pct * replayBoost * indieBoost) - (cnt > 25000 ? 40.0 : 0.0);
+    }
+
     private static bool MatchesRequestFilters(SearchResult res, SearchRequest req)
     {
         if (req.HasWindows == true && !res.HasWindows) return false;
@@ -1112,6 +1217,14 @@ public sealed class SearchPipeline : ISearchPipeline
         if (req.DiscountedOnly == true && res.DiscountPercent <= 0) return false;
         if (req.MinRatingPercent.HasValue && (res.ReviewPercent ?? 0) < req.MinRatingPercent.Value) return false;
         if (req.MaxRatingPercent.HasValue && (res.ReviewPercent ?? 100) >= req.MaxRatingPercent.Value) return false;
+        if (req.MaxSizeMb is > 0)
+        {
+            long limitBytes = (long)req.MaxSizeMb.Value * 1024L * 1024L;
+            if (!res.EstimatedSizeBytes.HasValue || res.EstimatedSizeBytes.Value <= 0 || res.EstimatedSizeBytes.Value > limitBytes)
+            {
+                return false;
+            }
+        }
 
         // Hide free to play
         if (req.Facets != null && req.Facets.Any(f => f.Key.Kind == SteamFacetKind.Toggle && f.Key.Value == "hidef2p" && f.Value == FacetState.Include))
@@ -1205,6 +1318,7 @@ public sealed class SearchPipeline : ISearchPipeline
             DiscountPercent = item.DiscountPercent,
             ReleaseDateUtc = item.ReleaseDateUtc,
             ReleaseDateText = item.ReleaseDateText,
+            EstimatedSizeBytes = item.StorageMb is > 0 ? item.StorageMb.Value * 1024L * 1024L : null,
             TagIds = item.TagIds,
             IsEnriched = item.IsEnriched
         };

@@ -398,4 +398,129 @@ public sealed class InstanceStorageManager : IInstanceStorageManager
 
         return (count, bytes);
     }
+
+    /// <inheritdoc />
+    public Task<MoveInstancePreview> PreviewMoveAsync(string sourcePath, string destinationPath, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(sourcePath)) throw new ArgumentNullException(nameof(sourcePath));
+        if (string.IsNullOrWhiteSpace(destinationPath)) throw new ArgumentNullException(nameof(destinationPath));
+
+        string src = Path.GetFullPath(sourcePath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string dst = Path.GetFullPath(destinationPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        if (!Directory.Exists(src))
+            throw new DirectoryNotFoundException($"Source instance folder not found: '{src}'");
+
+        string srcWithSep = src + Path.DirectorySeparatorChar;
+        bool insideSource = string.Equals(src, dst, StringComparison.OrdinalIgnoreCase)
+                            || dst.StartsWith(srcWithSep, StringComparison.OrdinalIgnoreCase);
+
+        bool targetExists = Directory.Exists(dst) && Directory.EnumerateFileSystemEntries(dst).Any();
+        bool sameVolume = _linker.IsSameVolume(src, dst);
+
+        long totalBytes = 0;
+        foreach (var file in Directory.EnumerateFiles(src, "*", SearchOption.AllDirectories))
+        {
+            ct.ThrowIfCancellationRequested();
+            try { totalBytes += new FileInfo(file).Length; } catch { }
+        }
+
+        long freeBytes = 0;
+        try
+        {
+            var root = Path.GetPathRoot(dst);
+            if (!string.IsNullOrEmpty(root))
+            {
+                freeBytes = new DriveInfo(root).AvailableFreeSpace;
+            }
+        }
+        catch { }
+
+        return Task.FromResult(new MoveInstancePreview
+        {
+            TotalBytes = totalBytes,
+            TargetFreeBytes = freeBytes,
+            SameVolume = sameVolume,
+            IsTargetInsideSource = insideSource,
+            TargetAlreadyExists = targetExists
+        });
+    }
+
+    /// <inheritdoc />
+    public async Task<bool> MoveInstanceAsync(
+        string sourcePath,
+        string destinationPath,
+        IProgress<double>? progress = null,
+        CancellationToken ct = default)
+    {
+        var preview = await PreviewMoveAsync(sourcePath, destinationPath, ct).ConfigureAwait(false);
+        if (preview.IsTargetInsideSource)
+            throw new InvalidOperationException("Target directory cannot be inside the current installation directory.");
+        if (preview.TargetAlreadyExists)
+            throw new InvalidOperationException("Target directory already exists and is not empty.");
+        if (!preview.HasEnoughSpace)
+            throw new IOException($"Not enough free space on target drive ({preview.TotalBytes} bytes needed, {preview.TargetFreeBytes} bytes free).");
+
+        string src = Path.GetFullPath(sourcePath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string dst = Path.GetFullPath(destinationPath).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+
+        var dstParent = Path.GetDirectoryName(dst);
+        if (!string.IsNullOrEmpty(dstParent)) Directory.CreateDirectory(dstParent);
+
+        progress?.Report(0.05);
+        if (preview.SameVolume)
+        {
+            if (Directory.Exists(dst)) Directory.Delete(dst, recursive: false);
+            Directory.Move(src, dst);
+            progress?.Report(1.0);
+            return true;
+        }
+
+        try
+        {
+            Directory.CreateDirectory(dst);
+            foreach (var dir in Directory.GetDirectories(src, "*", SearchOption.AllDirectories))
+            {
+                ct.ThrowIfCancellationRequested();
+                var rel = Path.GetRelativePath(src, dir);
+                Directory.CreateDirectory(Path.Combine(dst, rel));
+            }
+
+            long copiedBytes = 0;
+            long totalBytes = Math.Max(1, preview.TotalBytes);
+            foreach (var file in Directory.GetFiles(src, "*", SearchOption.AllDirectories))
+            {
+                ct.ThrowIfCancellationRequested();
+                var rel = Path.GetRelativePath(src, file);
+                var destFile = Path.Combine(dst, rel);
+                var parent = Path.GetDirectoryName(destFile);
+                if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
+
+                await using var srcStream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read, 80 * 1024, useAsync: true);
+                await using var dstStream = new FileStream(destFile, FileMode.Create, FileAccess.Write, FileShare.None, 80 * 1024, useAsync: true);
+                await srcStream.CopyToAsync(dstStream, 80 * 1024, ct).ConfigureAwait(false);
+
+                var srcLen = new FileInfo(file).Length;
+                var dstLen = new FileInfo(destFile).Length;
+                if (srcLen != dstLen)
+                    throw new IOException($"Copy verification mismatch for '{rel}' ({dstLen} != {srcLen}).");
+
+                copiedBytes += srcLen;
+                progress?.Report(Math.Min(0.95, (double)copiedBytes / totalBytes));
+            }
+
+            await DeleteInstanceAsync(src, ct).ConfigureAwait(false);
+            progress?.Report(1.0);
+            return true;
+        }
+        catch
+        {
+            try
+            {
+                if (Directory.Exists(dst)) await DeleteInstanceAsync(dst, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch { }
+            throw;
+        }
+    }
 }

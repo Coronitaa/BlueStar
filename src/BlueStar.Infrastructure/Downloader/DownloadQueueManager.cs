@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
 using BlueStar.Core.Interfaces;
 using BlueStar.Core.Models;
+using BlueStar.Infrastructure.Services;
+using BlueStar.Infrastructure.Storage;
 using CommunityToolkit.Mvvm.ComponentModel;
 using Microsoft.Extensions.Logging;
 
@@ -32,12 +34,26 @@ public sealed class DownloadLogEntry
 
     public string FormattedTime => Timestamp.ToString("HH:mm:ss");
 
+    public bool IsCompleted => Status == DownloadJobStatus.Completed;
+    public bool IsFailed => Status == DownloadJobStatus.Failed;
+    public bool IsCanceled => Status == DownloadJobStatus.Canceled;
+    public bool CanPlay => Instance != null && Status == DownloadJobStatus.Completed;
+    public bool CanRetry => Instance != null && Status is DownloadJobStatus.Failed or DownloadJobStatus.Canceled;
+
     public string StatusEmoji => Status switch
     {
         DownloadJobStatus.Completed => "✅",
         DownloadJobStatus.Failed    => "❌",
         DownloadJobStatus.Canceled  => "⚠",
         _                           => "ℹ"
+    };
+
+    public string StatusIconKey => Status switch
+    {
+        DownloadJobStatus.Completed => "IconCheckCircle",
+        DownloadJobStatus.Failed    => "IconAlertCircle",
+        DownloadJobStatus.Canceled  => "IconWarning",
+        _                           => "IconInfo"
     };
 }
 
@@ -48,6 +64,10 @@ public sealed class DownloadLogEntry
 /// </summary>
 public partial class DownloadJobItem : ObservableObject
 {
+    internal ILocalizationService? Localizer { get; set; }
+
+    private string L(string key, string fallback) => Localizer?.GetString(key, fallback) ?? fallback;
+
     [ObservableProperty] private GameInstance _instance = null!;
     [ObservableProperty] private double _percentage;
     [ObservableProperty] private double _speedBytesPerSec;
@@ -68,6 +88,18 @@ public partial class DownloadJobItem : ObservableObject
     [ObservableProperty] private int _currentDepotIndex;
     [ObservableProperty] private int _totalDepots;
     [ObservableProperty] private bool _isCanceling;
+    [ObservableProperty] private double _downloadStagePercent;
+    [ObservableProperty] private double _verifyStagePercent;
+    [ObservableProperty] private double _installStagePercent;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsStageDownloading))]
+    [NotifyPropertyChangedFor(nameof(IsStageVerifying))]
+    [NotifyPropertyChangedFor(nameof(IsStageInstalling))]
+    private int _activeStageIndex;
+
+    public bool IsStageDownloading => ActiveStageIndex == 0;
+    public bool IsStageVerifying => ActiveStageIndex == 1;
+    public bool IsStageInstalling => ActiveStageIndex == 2;
 
     // ── Computed state flags ─────────────────────────────────────────────────
     public bool IsDownloading => JobStatus == DownloadJobStatus.Downloading;
@@ -198,28 +230,28 @@ public partial class DownloadJobItem : ObservableObject
         {
             if (IsCanceling)
             {
-                return "Canceling...";
+                return L("String_DlPhaseCanceling", "Canceling...");
             }
 
             return JobStatus switch
             {
-                DownloadJobStatus.Queued    => "Waiting in queue",
-                DownloadJobStatus.Paused    => "Paused",
-                DownloadJobStatus.Completed => "Finished",
-                DownloadJobStatus.Failed    => "Failed",
-                DownloadJobStatus.Canceled  => "Canceled",
+                DownloadJobStatus.Queued    => L("String_DlPhaseQueued", "Waiting in queue"),
+                DownloadJobStatus.Paused    => L("String_DlPhasePaused", "Paused"),
+                DownloadJobStatus.Completed => L("String_DlPhaseFinished", "Finished"),
+                DownloadJobStatus.Failed    => L("String_DlPhaseFailed", "Failed"),
+                DownloadJobStatus.Canceled  => L("String_DlPhaseCanceled", "Canceled"),
                 _ => (Phase ?? string.Empty).ToLowerInvariant() switch
                 {
-                    "initializing" => "Connecting to Steam",
-                    "preparing"    => "Preparing files",
-                    "manifests"    => "Fetching manifests",
-                    "downloading"  => "Downloading",
-                    "verifying" or "validating" => "Verifying files",
-                    "installing"   => "Writing to disk",
-                    "completed"    => "Finishing up",
-                    "paused"       => "Paused",
-                    "failed"       => "Failed",
-                    _ => "Working"
+                    "initializing" => L("String_DlPhaseConnecting", "Connecting to Steam"),
+                    "preparing"    => L("String_DlPhasePreparing", "Preparing files"),
+                    "manifests"    => L("String_DlPhaseManifests", "Fetching manifests"),
+                    "downloading"  => L("String_DlStageDownloading", "Downloading"),
+                    "verifying" or "validating" => L("String_DlPhaseVerifying", "Verifying files"),
+                    "installing"   => L("String_DlPhaseWriting", "Writing to disk"),
+                    "completed"    => L("String_DlPhaseFinishing", "Finishing up"),
+                    "paused"       => L("String_DlPhasePaused", "Paused"),
+                    "failed"       => L("String_DlPhaseFailed", "Failed"),
+                    _ => L("String_DlPhaseWorking", "Working")
                 }
             };
         }
@@ -387,10 +419,16 @@ public class DownloadQueueManager
     /// "Queued" state the UI already shows actually mean something.
     /// </para>
     /// </summary>
+    private sealed class DownloadRunState
+    {
+        public CancellationTokenSource Cts { get; } = new();
+        public volatile bool PausedByUser;
+        public volatile bool CanceledByUser;
+    }
+
     private readonly SemaphoreSlim _downloadGate = new(1, 1);
-    private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _ctsMap = new();
+    private readonly ConcurrentDictionary<Guid, DownloadRunState> _runStates = new();
     private readonly ConcurrentDictionary<Guid, Task> _runningTasks = new();
-    private readonly ConcurrentDictionary<Guid, bool> _pausedInstances = new();
     private readonly SynchronizationContext? _uiContext;
 
     /// <summary>All jobs (active + finished) — the UI binds to this for the active card list.</summary>
@@ -411,6 +449,28 @@ public class DownloadQueueManager
     public double PeakWriteSpeed { get; private set; }
 
     private readonly IAdminPresetDeployer? _adminPresetDeployer;
+    private readonly AppSettingsService? _appSettings;
+    private readonly IGameLauncher? _gameLauncher;
+    private readonly AfterQueuePowerService? _powerService;
+    private readonly ILocalizationService? _localizationService;
+    private readonly HashSet<Guid> _autoPausedByGameplay = [];
+
+    private string L(string key, string fallback) => _localizationService?.GetString(key, fallback) ?? fallback;
+    private readonly HashSet<Guid> _runningGames = [];
+    private readonly object _autoPauseLock = new();
+
+    public bool IsPausedBySchedule { get; private set; }
+    public bool IsPausedByGameplay { get; private set; }
+
+    public static bool IsWithinScheduleWindow(bool enabled, int startMinute, int endMinute, DateTimeOffset now)
+    {
+        if (!enabled) return true;
+        if (startMinute == endMinute) return true;
+        int cur = now.Hour * 60 + now.Minute;
+        return startMinute < endMinute
+            ? cur >= startMinute && cur < endMinute
+            : cur >= startMinute || cur < endMinute;
+    }
 
     public DownloadQueueManager(
         IDownloadProvider downloadProvider,
@@ -422,9 +482,17 @@ public class DownloadQueueManager
         IGameFixDeployService? gameFixDeployService = null,
         ICacheService? cacheService = null,
         string? historyFilePath = null,
-        IAdminPresetDeployer? adminPresetDeployer = null)
+        IAdminPresetDeployer? adminPresetDeployer = null,
+        AppSettingsService? appSettings = null,
+        IGameLauncher? gameLauncher = null,
+        AfterQueuePowerService? powerService = null,
+        ILocalizationService? localizationService = null)
     {
         _adminPresetDeployer = adminPresetDeployer;
+        _appSettings = appSettings;
+        _gameLauncher = gameLauncher;
+        _powerService = powerService;
+        _localizationService = localizationService;
         _downloadProvider = downloadProvider;
         _logger = logger;
         _instanceManager = instanceManager;
@@ -443,6 +511,123 @@ public class DownloadQueueManager
 
         LoadHistory();
         HistoryLog.CollectionChanged += (_, _) => DebouncedSaveHistory();
+
+        if (_gameLauncher != null)
+        {
+            _gameLauncher.RunningStateChanged += OnGameRunningStateChanged;
+        }
+    }
+
+    private void OnGameRunningStateChanged(object? sender, (Guid InstanceId, bool IsRunning) e)
+    {
+        if (_appSettings != null && !_appSettings.PauseDownloadsWhilePlaying)
+        {
+            return;
+        }
+
+        List<Guid> toPause = [];
+        List<Guid> toResume = [];
+        lock (_autoPauseLock)
+        {
+            if (e.IsRunning)
+            {
+                _runningGames.Add(e.InstanceId);
+                foreach (var job in Queue)
+                {
+                    if (job.CanPause && _autoPausedByGameplay.Add(job.Instance.Id))
+                    {
+                        toPause.Add(job.Instance.Id);
+                    }
+                }
+                IsPausedByGameplay = _runningGames.Count > 0;
+            }
+            else
+            {
+                _runningGames.Remove(e.InstanceId);
+                IsPausedByGameplay = _runningGames.Count > 0;
+                if (!IsPausedByGameplay && _autoPausedByGameplay.Count > 0)
+                {
+                    toResume.AddRange(_autoPausedByGameplay);
+                    _autoPausedByGameplay.Clear();
+                }
+            }
+        }
+
+        foreach (var id in toPause)
+        {
+            _ = PauseAsync(id);
+        }
+        foreach (var id in toResume)
+        {
+            _ = ResumeAsync(id);
+        }
+
+        if (toPause.Count > 0 || toResume.Count > 0)
+        {
+            NotifyQueueChanged();
+        }
+    }
+
+    /// <summary>Estimates reclaimable bytes inside local download staging directories (DepotWork / archives).</summary>
+    public long CalculateTempDownloadBytes()
+    {
+        long total = 0;
+        string[] dirs =
+        [
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BlueStar", "DepotWork"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BlueStar", "archives")
+        ];
+
+        foreach (var dir in dirs)
+        {
+            if (!Directory.Exists(dir)) continue;
+            try
+            {
+                foreach (var f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+                {
+                    try { total += new FileInfo(f).Length; } catch { }
+                }
+            }
+            catch { }
+        }
+        return total;
+    }
+
+    /// <summary>Deletes safe staging/temp files when no download is currently active.</summary>
+    public async Task<long> ClearTempDownloadFilesAsync(CancellationToken ct = default)
+    {
+        if (Queue.Any(q => q.IsActive)) return 0;
+
+        long freed = 0;
+        await Task.Run(() =>
+        {
+            string[] dirs =
+            [
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BlueStar", "DepotWork"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BlueStar", "archives")
+            ];
+
+            foreach (var dir in dirs)
+            {
+                if (ct.IsCancellationRequested || !Directory.Exists(dir)) continue;
+                try
+                {
+                    foreach (var f in Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories))
+                    {
+                        try
+                        {
+                            freed += new FileInfo(f).Length;
+                            File.Delete(f);
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+            }
+        }, ct).ConfigureAwait(false);
+
+        NotifyQueueChanged();
+        return freed;
     }
 
     private void UpdateTelemetry(double netSpeed, double writeSpeed)
@@ -540,7 +725,12 @@ public class DownloadQueueManager
         bool isResume = false;
         if (existing is null)
         {
-            existing = new DownloadJobItem { Instance = instance, StatusMessage = "Queued..." };
+            existing = new DownloadJobItem
+            {
+                Instance = instance,
+                Localizer = _localizationService,
+                StatusMessage = L("String_DlPhaseQueued", "Waiting in queue")
+            };
             var toAdd = existing;
             RunOnUi(() =>
             {
@@ -551,6 +741,7 @@ public class DownloadQueueManager
         else
         {
             isResume = existing.JobStatus == DownloadJobStatus.Paused;
+            existing.Localizer ??= _localizationService;
             existing.Instance = instance;
             existing.ErrorDetail = null;
             existing.SpeedBytesPerSec = 0;
@@ -565,17 +756,23 @@ public class DownloadQueueManager
         }
 
         existing.JobStatus = DownloadJobStatus.Queued;
-        existing.StatusMessage = isResume ? "Resuming download..." : "Starting download...";
+        existing.StatusMessage = isResume
+            ? L("String_DlStatusResuming", "Resuming download...")
+            : L("String_DlStatusStarting", "Starting download...");
         existing.StartedAt = DateTimeOffset.Now;
         NotifyQueueChanged();
 
         if (!isResume)
         {
-            _notificationService?.ShowInfo("Download Started", $"{instance.Name} added to the download queue.");
+            _notificationService?.ShowInfo(
+                L("String_DlNotifyStartedTitle", "Download Started"),
+                string.Format(L("String_DlNotifyStartedBodyFmt", "{0} added to the download queue."), instance.Name));
         }
         else
         {
-            _notificationService?.ShowInfo("Download Resumed", $"Resuming download for {instance.Name}.");
+            _notificationService?.ShowInfo(
+                L("String_DlNotifyResumedTitle", "Download Resumed"),
+                string.Format(L("String_DlNotifyResumedBodyFmt", "Resuming download for {0}."), instance.Name));
         }
 
         return RunDownloadAsync(existing, instance);
@@ -588,17 +785,16 @@ public class DownloadQueueManager
         var item = Queue.FirstOrDefault(q => q.Instance.Id == instanceId);
         if (item is null || !item.CanPause) return Task.CompletedTask;
 
-        _pausedInstances[instanceId] = true;
-
-        if (_ctsMap.TryGetValue(instanceId, out var cts))
+        if (_runStates.TryGetValue(instanceId, out var runState))
         {
-            try { cts.Cancel(); } catch { }
+            runState.PausedByUser = true;
+            try { runState.Cts.Cancel(); } catch { }
         }
 
         RunOnUi(() =>
         {
             item.JobStatus = DownloadJobStatus.Paused;
-            item.StatusMessage = "Paused — click Resume to continue";
+            item.StatusMessage = L("String_DlStatusPausedHint", "Paused, click Resume to continue");
             item.SpeedBytesPerSec = 0;
             item.WriteBytesPerSec = 0;
             item.NotifyMetricsChanged();
@@ -608,15 +804,6 @@ public class DownloadQueueManager
 
         _logger.LogInformation("Paused download for {Game}", item.Instance.Name);
 
-        _ = Task.Run(async () =>
-        {
-            try
-            {
-                await _downloadProvider.CancelAsync(instanceId).ConfigureAwait(false);
-            }
-            catch { }
-        });
-
         return Task.CompletedTask;
     }
 
@@ -625,8 +812,6 @@ public class DownloadQueueManager
     {
         var item = Queue.FirstOrDefault(q => q.Instance.Id == instanceId);
         if (item is null || !item.CanResume) return Task.CompletedTask;
-
-        _pausedInstances.TryRemove(instanceId, out _);
 
         _logger.LogInformation("Resuming download for {Game}", item.Instance.Name);
         return StartDownloadAsync(item.Instance);
@@ -646,7 +831,6 @@ public class DownloadQueueManager
     /// <summary>Cancels an active or paused download.</summary>
     public async Task CancelAsync(Guid instanceId)
     {
-        _pausedInstances.TryRemove(instanceId, out _);
         _stateManager?.ClearState(instanceId);
 
         var item = Queue.FirstOrDefault(q => q.Instance.Id == instanceId);
@@ -655,17 +839,17 @@ public class DownloadQueueManager
             RunOnUi(() =>
             {
                 item.IsCanceling = true;
-                item.StatusMessage = "Canceling...";
+                item.StatusMessage = L("String_DlPhaseCanceling", "Canceling...");
                 item.NotifyMetricsChanged();
             });
         }
 
-        if (item is not null && (item.IsPaused || item.JobStatus == DownloadJobStatus.Queued || !_ctsMap.ContainsKey(instanceId)))
+        if (item is not null && (item.IsPaused || item.JobStatus == DownloadJobStatus.Queued || !_runStates.ContainsKey(instanceId)))
         {
             RunOnUi(() =>
             {
                 item.JobStatus = DownloadJobStatus.Canceled;
-                item.StatusMessage = "Canceled";
+                item.StatusMessage = L("String_DlPhaseCanceled", "Canceled");
                 item.SpeedBytesPerSec = 0;
                 item.WriteBytesPerSec = 0;
                 item.CompletedAt = DateTimeOffset.Now;
@@ -677,14 +861,15 @@ public class DownloadQueueManager
             {
                 GameName = item.Instance.Name,
                 Status = DownloadJobStatus.Canceled,
-                Message = "Download canceled by user",
+                Message = L("String_DlPhaseCanceled", "Canceled"),
                 Instance = item.Instance
             });
         }
 
-        if (_ctsMap.TryGetValue(instanceId, out var cts))
+        if (_runStates.TryGetValue(instanceId, out var runState))
         {
-            try { cts.Cancel(); } catch { }
+            runState.CanceledByUser = true;
+            try { runState.Cts.Cancel(); } catch { }
         }
 
         try
@@ -699,7 +884,6 @@ public class DownloadQueueManager
     /// <summary>Cancels if active, then removes the job from the queue.</summary>
     public async Task CancelOrRemoveJobAsync(Guid instanceId)
     {
-        _pausedInstances.TryRemove(instanceId, out _);
         _stateManager?.ClearState(instanceId);
 
         try
@@ -733,12 +917,12 @@ public class DownloadQueueManager
     /// <summary>Removes a job from the active queue list.</summary>
     public void RemoveJob(Guid instanceId)
     {
-        _pausedInstances.TryRemove(instanceId, out _);
         _stateManager?.ClearState(instanceId);
 
-        if (_ctsMap.TryGetValue(instanceId, out var cts))
+        if (_runStates.TryGetValue(instanceId, out var runState))
         {
-            try { cts.Cancel(); } catch { }
+            runState.CanceledByUser = true;
+            try { runState.Cts.Cancel(); } catch { }
         }
 
         try
@@ -1020,10 +1204,13 @@ public class DownloadQueueManager
                 return d;
             }).ToList();
 
+            bool hasAnyInstalledState = restoredDepots.Any(d => d.IsDownloaded) || restoredManifestMap.Count > 0;
             var reverted = existing with
             {
                 AwaitingPostUpdateRedeploy = false,
-                Status = InstanceStatus.Ready,
+                Status = (existing.Status == InstanceStatus.NotInstalled && !hasAnyInstalledState)
+                    ? InstanceStatus.NotInstalled
+                    : InstanceStatus.Ready,
                 Depots = restoredDepots.AsReadOnly(),
                 InstalledManifestMap = restoredManifestMap,
                 BuildHistory = newHistory.AsReadOnly()
@@ -1099,8 +1286,9 @@ public class DownloadQueueManager
         var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         _runningTasks[instance.Id] = tcs.Task;
 
-        var cts = new CancellationTokenSource();
-        _ctsMap[instance.Id] = cts;
+        var runState = new DownloadRunState();
+        var cts = runState.Cts;
+        _runStates[instance.Id] = runState;
 
         RunOnUi(() =>
         {
@@ -1108,7 +1296,7 @@ public class DownloadQueueManager
             job.WriteBytesPerSec = 0;
             job.CompletedAt = null;
             job.JobStatus = DownloadJobStatus.Downloading;
-            job.StatusMessage = "Downloading...";
+            job.StatusMessage = L("String_DlStageDownloading", "Downloading");
             job.NotifyMetricsChanged();
             NotifyQueueChanged();
         });
@@ -1117,6 +1305,29 @@ public class DownloadQueueManager
         bool gateTaken = false;
         try
         {
+            while (!cts.Token.IsCancellationRequested
+                   && _appSettings != null
+                   && !IsWithinScheduleWindow(
+                       _appSettings.DownloadScheduleEnabled,
+                       _appSettings.DownloadScheduleStartMinute,
+                       _appSettings.DownloadScheduleEndMinute,
+                       DateTimeOffset.Now))
+            {
+                IsPausedBySchedule = true;
+                RunOnUi(() =>
+                {
+                    if (job.JobStatus != DownloadJobStatus.Paused && job.JobStatus != DownloadJobStatus.Canceled)
+                    {
+                        job.JobStatus = DownloadJobStatus.Queued;
+                        job.StatusMessage = L("String_DlStatusWaitSchedule", "Waiting for scheduled download window...");
+                        job.NotifyMetricsChanged();
+                        NotifyQueueChanged();
+                    }
+                });
+                await Task.Delay(TimeSpan.FromSeconds(10), cts.Token).ConfigureAwait(false);
+            }
+            IsPausedBySchedule = false;
+
             if (!await _downloadGate.WaitAsync(0).ConfigureAwait(false))
             {
                 RunOnUi(() =>
@@ -1124,7 +1335,7 @@ public class DownloadQueueManager
                     if (job.JobStatus == DownloadJobStatus.Downloading)
                     {
                         job.JobStatus = DownloadJobStatus.Queued;
-                        job.StatusMessage = "Waiting for the active download to finish...";
+                        job.StatusMessage = L("String_DlStatusWaitTurn", "Waiting for the active download to finish...");
                         job.NotifyMetricsChanged();
                         NotifyQueueChanged();
                     }
@@ -1137,17 +1348,20 @@ public class DownloadQueueManager
         catch (OperationCanceledException)
         {
             // Cancelled or paused while still queued: never started, so just settle the job.
-            bool wasPausedWhileQueued = _pausedInstances.TryRemove(instance.Id, out _) || job.IsPaused;
+            bool wasPausedWhileQueued = runState.PausedByUser || (!runState.CanceledByUser && job.IsPaused);
             RunOnUi(() =>
             {
-                job.JobStatus = wasPausedWhileQueued ? DownloadJobStatus.Paused : DownloadJobStatus.Canceled;
-                job.StatusMessage = wasPausedWhileQueued ? "Paused \u2014 click Resume to continue" : "Canceled";
-                job.SpeedBytesPerSec = 0;
-                job.NotifyMetricsChanged();
-                NotifyQueueChanged();
+                if (job.JobStatus != DownloadJobStatus.Downloading)
+                {
+                    job.JobStatus = wasPausedWhileQueued ? DownloadJobStatus.Paused : DownloadJobStatus.Canceled;
+                    job.StatusMessage = wasPausedWhileQueued ? L("String_DlStatusPausedHint", "Paused, click Resume to continue") : L("String_DlPhaseCanceled", "Canceled");
+                    job.SpeedBytesPerSec = 0;
+                    job.NotifyMetricsChanged();
+                    NotifyQueueChanged();
+                }
             });
-            _ctsMap.TryRemove(instance.Id, out _);
-            _runningTasks.TryRemove(instance.Id, out _);
+            ((ICollection<KeyValuePair<Guid, DownloadRunState>>)_runStates).Remove(new(instance.Id, runState));
+            ((ICollection<KeyValuePair<Guid, Task>>)_runningTasks).Remove(new(instance.Id, tcs.Task));
             tcs.TrySetResult();
             return;
         }
@@ -1193,6 +1407,20 @@ public class DownloadQueueManager
                     job.CurrentDepotId = p.CurrentDepotId;
                     job.CurrentDepotIndex = p.CurrentDepotIndex;
                     job.TotalDepots = p.TotalDepots;
+                    if (p.Phase != null && (p.Phase.Contains("Verif", StringComparison.OrdinalIgnoreCase) || p.Phase.Contains("Valid", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        job.ActiveStageIndex = 1;
+                        job.DownloadStagePercent = 100;
+                        job.VerifyStagePercent = Math.Clamp(p.Percentage, 0, 100);
+                        job.InstallStagePercent = 0;
+                    }
+                    else
+                    {
+                        job.ActiveStageIndex = 0;
+                        job.DownloadStagePercent = Math.Clamp(p.Percentage, 0, 100);
+                        job.VerifyStagePercent = 0;
+                        job.InstallStagePercent = 0;
+                    }
                     if (!string.IsNullOrWhiteSpace(p.CurrentFile))
                         job.StatusMessage = p.CurrentFile;
                     job.NotifyMetricsChanged();
@@ -1212,13 +1440,16 @@ public class DownloadQueueManager
             await Task.Run(() => _downloadProvider.DownloadAsync(instance, progress, cts.Token), cts.Token)
                 .ConfigureAwait(false);
 
+            // Phase 2: Verification (starts after download completes, while manifests & files are verified)
             lock (job)
             {
-                // Percentage now tracks the INSTALLING operation, not the finished download,
-                // so every bar stays synced with what is actually happening.
-                job.Percentage = 0;
-                job.Phase = "Installing";
-                job.StatusMessage = "Finalizing installation...";
+                job.ActiveStageIndex = 1;
+                job.DownloadStagePercent = 100;
+                job.VerifyStagePercent = Math.Max(job.VerifyStagePercent, 10);
+                job.InstallStagePercent = 0;
+                job.Percentage = 100;
+                job.Phase = "Verifying";
+                job.StatusMessage = L("String_DlPhaseVerifying", "Verifying files");
                 job.SpeedBytesPerSec = 0;
                 job.WriteBytesPerSec = 0;
             }
@@ -1228,6 +1459,26 @@ public class DownloadQueueManager
                 job.NotifyMetricsChanged();
                 NotifyQueueChanged();
             });
+
+            using var verifyTickerCts = new CancellationTokenSource();
+            var verifyTickerTask = Task.Run(async () =>
+            {
+                try
+                {
+                    double v = Math.Max(job.VerifyStagePercent, 10);
+                    while (!verifyTickerCts.Token.IsCancellationRequested && v < 95)
+                    {
+                        v = Math.Min(95, v + (100 - v) * 0.22);
+                        RunOnUi(() =>
+                        {
+                            job.VerifyStagePercent = v;
+                            job.NotifyMetricsChanged();
+                        });
+                        await Task.Delay(75, verifyTickerCts.Token).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException) { }
+            }, CancellationToken.None);
 
             var finalInstance = instance;
 
@@ -1243,11 +1494,16 @@ public class DownloadQueueManager
                         var workingDir = Path.Combine(
                             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                             "BlueStar", "DepotWork", instance.Id.ToString());
+                        var installDepotDir = string.IsNullOrWhiteSpace(instance.InstallPath)
+                            ? null
+                            : Path.Combine(instance.InstallPath, ".DepotDownloader");
                         var instanceManifestDir = Path.Combine(
                             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                             "BlueStar", "instances", instance.Id.ToString(), "manifests");
-                        // Per-file commit: one failing file must not drop the other depots' manifests.
-                        committedManifests = ManifestCommitHelper.CommitStagedManifests(workingDir, instanceManifestDir, _logger);
+                        bool deleteWorkDir = _appSettings?.DeleteDepotsAfterInstall ?? true;
+                        // Commit staged manifests from both DepotWork and .DepotDownloader before cleaning workingDir.
+                        committedManifests = ManifestCommitHelper.CommitAndCleanStagedManifests(
+                            workingDir, instanceManifestDir, installDepotDir, deleteWorkDir, _logger);
                     }
                     catch (Exception ex)
                     {
@@ -1330,6 +1586,40 @@ public class DownloadQueueManager
                     await _instanceManager.UpdateAsync(updatedInstance, CancellationToken.None).ConfigureAwait(false);
                     job.Instance = updatedInstance;
                     finalInstance = updatedInstance;
+
+                    verifyTickerCts.Cancel();
+                    try { await verifyTickerTask.ConfigureAwait(false); } catch { }
+                    RunOnUi(() =>
+                    {
+                        job.VerifyStagePercent = 100;
+                        job.ActiveStageIndex = 2;
+                        job.Phase = "Installing";
+                        job.InstallStagePercent = 8;
+                        job.StatusMessage = L("String_DlStageInstalling", "Installing");
+                        job.NotifyMetricsChanged();
+                        NotifyQueueChanged();
+                    });
+                    await Task.Delay(180, CancellationToken.None).ConfigureAwait(false);
+
+                    using var installTickerCts = new CancellationTokenSource();
+                    var installTickerTask = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            double instPct = 8;
+                            while (!installTickerCts.Token.IsCancellationRequested && instPct < 94)
+                            {
+                                instPct = Math.Min(94, instPct + (98 - instPct) * 0.14);
+                                RunOnUi(() =>
+                                {
+                                    job.InstallStagePercent = instPct;
+                                    job.NotifyMetricsChanged();
+                                });
+                                await Task.Delay(110, installTickerCts.Token).ConfigureAwait(false);
+                            }
+                        }
+                        catch (OperationCanceledException) { }
+                    }, CancellationToken.None);
 
                     // If all depots finished and instance is Ready, execute post-install actions in order
                     if (updatedInstance.Status == InstanceStatus.Ready)
@@ -1485,7 +1775,7 @@ public class DownloadQueueManager
                             {
                                 job.Phase = "Installing";
                                 job.Percentage = Math.Max(job.Percentage, 70);
-                                job.StatusMessage = "Installing recommended preset...";
+                                job.StatusMessage = L("String_DlStatusPresetInstalling", "Installing preset...");
                                 job.NotifyMetricsChanged();
                             });
 
@@ -1504,8 +1794,8 @@ public class DownloadQueueManager
                                 if (!presetOk)
                                 {
                                     _notificationService?.ShowError(
-                                        "Preset Incomplete",
-                                        $"{updatedInstance.Name} was installed, but some mods or the preset emulator could not be installed. Check the log for details.");
+                                        L("String_DlNotifyPresetIncompleteTitle", "Preset Incomplete"),
+                                        string.Format(L("String_DlNotifyPresetIncompleteBodyFmt", "{0} installed, but some mods or the preset emulator failed."), updatedInstance.Name));
                                 }
                             }
                             catch (Exception ex)
@@ -1575,10 +1865,20 @@ public class DownloadQueueManager
                         }
                     }
 
+                    installTickerCts.Cancel();
+                    try { await installTickerTask.ConfigureAwait(false); } catch { }
+                    RunOnUi(() =>
+                    {
+                        job.InstallStagePercent = 100;
+                        job.NotifyMetricsChanged();
+                    });
+                    await Task.Delay(180, CancellationToken.None).ConfigureAwait(false);
+
                     job.Instance = finalInstance;
                 }
                 catch (Exception ex)
                 {
+                    verifyTickerCts.Cancel();
                     _logger.LogWarning(ex, "Failed to update instance status to Ready for {Game}", instance.Name);
                     try
                     {
@@ -1624,14 +1924,14 @@ public class DownloadQueueManager
         }
         catch (OperationCanceledException oce)
         {
-            bool wasPaused = _pausedInstances.TryRemove(instance.Id, out _) || job.IsPaused;
+            bool wasPaused = runState.PausedByUser || (!runState.CanceledByUser && job.IsPaused);
 
             // A cancellation that did NOT come from our own token is not a user action.
             // DepotDownloader signals unrecoverable failures (manifest unavailable, CDN 403/404,
             // "failed to find any server with chunk X") by cancelling its *internal* linked token
             // and rethrowing OperationCanceledException. Reporting those as "canceled by user" is
             // what makes downloads look like they stopped at 0% for no reason.
-            bool userRequested = wasPaused || cts.IsCancellationRequested;
+            bool userRequested = wasPaused || runState.CanceledByUser || cts.IsCancellationRequested;
 
             if (!userRequested)
             {
@@ -1660,7 +1960,9 @@ public class DownloadQueueManager
                 });
 
                 _logger.LogError(oce, "Download aborted (not user-initiated) for {Game}", instance.Name);
-                _notificationService?.ShowError("Download Failed", $"{instance.Name} could not be downloaded. {detail}");
+                _notificationService?.ShowError(
+                    L("String_DlNotifyFailedTitle", "Download Failed"),
+                    string.Format(L("String_DlNotifyFailedBodyFmt", "{0} could not be downloaded. {1}"), instance.Name, detail));
             }
             else if (wasPaused)
             {
@@ -1670,7 +1972,7 @@ public class DownloadQueueManager
                     if (job.JobStatus != DownloadJobStatus.Downloading && job.JobStatus != DownloadJobStatus.Queued)
                     {
                         job.JobStatus = DownloadJobStatus.Paused;
-                        job.StatusMessage = "Paused — click Resume to continue";
+                        job.StatusMessage = L("String_DlStatusPausedHint", "Paused, click Resume to continue");
                         job.SpeedBytesPerSec = 0;
                         job.WriteBytesPerSec = 0;
                         job.NotifyMetricsChanged();
@@ -1689,7 +1991,7 @@ public class DownloadQueueManager
                 RunOnUi(() =>
                 {
                     job.JobStatus = DownloadJobStatus.Canceled;
-                    job.StatusMessage = "Canceled";
+                    job.StatusMessage = L("String_DlPhaseCanceled", "Canceled");
                     job.SpeedBytesPerSec = 0;
                     job.WriteBytesPerSec = 0;
                     job.CompletedAt = DateTimeOffset.Now;
@@ -1701,7 +2003,7 @@ public class DownloadQueueManager
                 {
                     GameName = instance.Name,
                     Status = DownloadJobStatus.Canceled,
-                    Message = "Download canceled by user",
+                    Message = L("String_DlPhaseCanceled", "Canceled"),
                     Instance = instance
                 });
 
@@ -1712,13 +2014,13 @@ public class DownloadQueueManager
         {
             var userErrorMessage = ex switch
             {
-                SteamKit2.AsyncJobFailedException => "Steam CDN connection timed out or failed. Please check your network connection and try again.",
-                _ when ex.InnerException is SteamKit2.AsyncJobFailedException => "Steam CDN connection timed out or failed. Please check your network connection and try again.",
+                SteamKit2.AsyncJobFailedException => L("String_DlCdnTimeout", "Steam CDN connection timed out. Check your connection and try again."),
+                _ when ex.InnerException is SteamKit2.AsyncJobFailedException => L("String_DlCdnTimeout", "Steam CDN connection timed out. Check your connection and try again."),
                 _ => ex.Message
             };
 
             job.JobStatus = DownloadJobStatus.Failed;
-            job.StatusMessage = "Failed ❌";
+            job.StatusMessage = L("String_DlPhaseFailed", "Failed");
             job.ErrorDetail = userErrorMessage;
             job.CompletedAt = DateTimeOffset.Now;
             NotifyQueueChanged();
@@ -1727,12 +2029,14 @@ public class DownloadQueueManager
             {
                 GameName = instance.Name,
                 Status = DownloadJobStatus.Failed,
-                Message = $"Error: {userErrorMessage}",
+                Message = $"{L("String_StatusError", "Error")}: {userErrorMessage}",
                 Instance = instance
             });
 
             _logger.LogError(ex, "Download failed for {Game}: {Error}", instance.Name, userErrorMessage);
-            _notificationService?.ShowError("Download Error", $"Failed to download {instance.Name}: {userErrorMessage}");
+            _notificationService?.ShowError(
+                L("String_DlNotifyErrorTitle", "Download Error"),
+                string.Format(L("String_DlNotifyErrorBodyFmt", "Failed to download {0}: {1}"), instance.Name, userErrorMessage));
         }
         finally
         {
@@ -1741,8 +2045,8 @@ public class DownloadQueueManager
                 try { _downloadGate.Release(); } catch (SemaphoreFullException) { }
             }
 
-            _ctsMap.TryRemove(instance.Id, out _);
-            _runningTasks.TryRemove(instance.Id, out _);
+            ((ICollection<KeyValuePair<Guid, DownloadRunState>>)_runStates).Remove(new(instance.Id, runState));
+            ((ICollection<KeyValuePair<Guid, Task>>)_runningTasks).Remove(new(instance.Id, tcs.Task));
             tcs.TrySetResult();
 
             RunOnUi(() =>
@@ -1750,6 +2054,11 @@ public class DownloadQueueManager
                 if (!Queue.Any(q => q.IsDownloading))
                 {
                     UpdateTelemetry(0, 0);
+                }
+
+                if (!Queue.Any(q => q.IsActive || q.JobStatus == DownloadJobStatus.Paused))
+                {
+                    _powerService?.ScheduleIfConfigured(Queue.Any(q => q.IsFailed));
                 }
             });
         }

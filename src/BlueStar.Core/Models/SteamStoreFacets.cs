@@ -110,15 +110,40 @@ public static class SteamStoreFacets
     /// Relevance is deliberately absent: <c>sort_by=_ASC</c> is byte-for-byte the answer Steam
     /// gives with no sort at all, so it would be a second "no particular order" entry.
     /// </remarks>
+    public const string SortHiddenGems = "HiddenGems";
+
     public static readonly IReadOnlyList<(string Value, string FallbackName)> SortOptions =
     [
+        ("Reviews", "Best rated"),
+        (SortDownloads, "Most downloaded (BlueStar)"),
+        (SortHiddenGems, "Hidden gems (replayable & acclaimed)"),
         ("Released", "Release date (newest first)"),
-        ("Reviews", "User reviews (best first)"),
-        ("Name", "Name (A-Z)"),
         ("Price", "Price"),
-        ("DeckCompatDate", "Steam Deck review date (newest first)"),
-        (SortDownloads, "Downloads (most first)")
+        ("Name", "Name (A-Z)")
     ];
+
+    public static readonly IReadOnlySet<string> ReplayabilityTagNames = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase)
+    {
+        "Replay Value",
+        "Roguelike",
+        "Roguelite",
+        "Action Roguelike",
+        "Roguelike Deckbuilder",
+        "Traditional Roguelike",
+        "Procedural Generation",
+        "Sandbox",
+        "Survival",
+        "Perma Death",
+        "Deckbuilding",
+        "Co-op",
+        "Online Co-Op",
+        "Local Co-Op",
+        "Moddable",
+        "Strategy",
+        "Grand Strategy",
+        "Colony Sim",
+        "City Builder"
+    };
 
     /// <summary>
     /// BlueStar community downloads (instances added). Not a Steam token: it is ranked locally from the
@@ -129,6 +154,9 @@ public static class SteamStoreFacets
     public static bool IsDownloadsSort(string? sortBase) =>
         string.Equals(sortBase, SortDownloads, System.StringComparison.OrdinalIgnoreCase);
 
+    public static bool IsHiddenGemsSort(string? sortBase) =>
+        string.Equals(sortBase, SortHiddenGems, System.StringComparison.OrdinalIgnoreCase);
+
     /// <summary>
     /// The direction Steam actually implements for a field that only has one.
     /// </summary>
@@ -137,6 +165,7 @@ public static class SteamStoreFacets
         if (string.IsNullOrEmpty(sortBase)) return false;
         return string.Equals(sortBase, "Released", System.StringComparison.OrdinalIgnoreCase)
             || string.Equals(sortBase, "Reviews", System.StringComparison.OrdinalIgnoreCase)
+            || IsHiddenGemsSort(sortBase)
             || string.Equals(sortBase, "DeckCompatDate", System.StringComparison.OrdinalIgnoreCase)
             || IsDownloadsSort(sortBase)
             || string.Equals(sortBase, "Deck", System.StringComparison.OrdinalIgnoreCase);
@@ -166,6 +195,7 @@ public static class SteamStoreFacets
     public static string ComposeSort(string? sortBase, bool descending)
     {
         if (string.IsNullOrEmpty(sortBase) || IsDownloadsSort(sortBase)) return string.Empty;
+        if (IsHiddenGemsSort(sortBase)) return "Reviews_DESC";
         if (sortBase.StartsWith('_')) return sortBase;
 
         var canonical = sortBase.ToLowerInvariant() switch
@@ -307,11 +337,21 @@ public static class SteamStoreFacets
         new(SteamFacetKind.Toggle, "hidef2p", "Hide free to play")
     ];
 
+    /// <summary>Client-side local hardware compatibility filters.</summary>
+    public static readonly IReadOnlyList<SteamFacetOption> LocalHardware =
+    [
+        new(SteamFacetKind.LocalRequirements, "minimum", "Meets minimum requirements"),
+        new(SteamFacetKind.LocalRequirements, "recommended", "Meets recommended requirements")
+    ];
+
     /// <summary>
     /// Resolved from <c>appdetails</c> after the page loads, not from Steam's search facets.
     /// </summary>
     public static readonly IReadOnlyList<SteamFacetOption> Content =
     [
+        new(SteamFacetKind.LocalPostFilter, "community_tested", "Works (community)"),
+        new(SteamFacetKind.LocalPostFilter, "community_broken", "Reported broken (community)"),
+        new(SteamFacetKind.LocalPostFilter, "community_recommended", "Recommended (BlueStar)"),
         new(SteamFacetKind.LocalPostFilter, "no_drm", "No third-party DRM"),
         new(SteamFacetKind.LocalPostFilter, "no_launcher", "No external launcher"),
         new(SteamFacetKind.LocalPostFilter, "no_anticheat", "No third-party anti-cheat"),

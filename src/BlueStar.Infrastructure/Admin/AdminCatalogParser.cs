@@ -314,10 +314,41 @@ public static partial class AdminCatalogParser
             }
         }
 
+        var sourceKind = AdminSourceKind.SteamDepot;
+        var rawSourceKind = GetString(p, "sourceKind");
+        if (string.Equals(rawSourceKind, "direct_archive", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(rawSourceKind, "directArchive", StringComparison.OrdinalIgnoreCase))
+        {
+            sourceKind = AdminSourceKind.DirectArchive;
+        }
+        else if (!string.IsNullOrEmpty(rawSourceKind)
+                 && !string.Equals(rawSourceKind, "steam_depot", StringComparison.OrdinalIgnoreCase)
+                 && !string.Equals(rawSourceKind, "steamDepot", StringComparison.OrdinalIgnoreCase))
+        {
+            errors.Add($"{where}: unknown sourceKind '{rawSourceKind}'");
+            return null;
+        }
+
+        AdminDirectSource? directSource = null;
+        if (p.TryGetProperty("directSource", out var dsEl) && dsEl.ValueKind != JsonValueKind.Null)
+        {
+            directSource = ParseDirectSource(dsEl, $"{where} directSource", errors);
+            if (directSource == null) return null;
+            sourceKind = AdminSourceKind.DirectArchive;
+        }
+
+        if (sourceKind == AdminSourceKind.DirectArchive && directSource == null)
+        {
+            errors.Add($"{where}: direct_archive preset missing directSource");
+            return null;
+        }
+
         return new AdminInstallPreset
         {
             Id = id,
             Name = name,
+            SourceKind = sourceKind,
+            DirectSource = directSource,
             Branch = branch,
             BuildId = string.IsNullOrEmpty(buildId) ? null : buildId,
             Manifests = manifests,
@@ -326,6 +357,80 @@ public static partial class AdminCatalogParser
             ReFixMods = refixMods,
             Translations = translations,
             Note = CleanText(GetString(p, "note"), 2000, allowNewlines: true)
+        };
+    }
+
+    private static AdminDirectSource? ParseDirectSource(JsonElement el, string where, List<string> errors)
+    {
+        if (el.ValueKind != JsonValueKind.Object)
+        {
+            errors.Add($"{where}: not an object");
+            return null;
+        }
+
+        var url = GetString(el, "url");
+        if (url == null || !TryHttpsUri(url, out var uri))
+        {
+            errors.Add($"{where}: url must be an absolute https URL");
+            return null;
+        }
+
+        var sha = GetString(el, "sha256")?.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(sha)) sha = null;
+        else if (!Sha256Regex().IsMatch(sha))
+        {
+            errors.Add($"{where}: sha256 must be 64 hex characters");
+            return null;
+        }
+
+        if (sha == null && !IsTrustedDownloadOrigin(uri))
+        {
+            errors.Add($"{where}: files outside the trusted GitHub origins need a sha256");
+            return null;
+        }
+
+        long? sizeBytes = null;
+        if (el.TryGetProperty("sizeBytes", out var sb) && sb.ValueKind == JsonValueKind.Number && sb.TryGetInt64(out var sizeVal) && sizeVal > 0)
+        {
+            // No 4 GiB limit for full game direct archives.
+            sizeBytes = sizeVal;
+        }
+
+        var archiveFormat = (GetString(el, "archiveFormat") ?? "zip").Trim().ToLowerInvariant();
+        if (archiveFormat is not ("zip" or "raw"))
+        {
+            errors.Add($"{where}: unsupported archiveFormat '{archiveFormat}'");
+            return null;
+        }
+
+        var exePath = GetString(el, "executablePath");
+        if (!string.IsNullOrEmpty(exePath) && !IsSafeRelativePath(exePath))
+        {
+            errors.Add($"{where}: executablePath must be a safe relative path inside the game folder");
+            return null;
+        }
+
+        var mirrors = new List<Uri>();
+        if (el.TryGetProperty("mirrors", out var mEl) && mEl.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in mEl.EnumerateArray().Take(5))
+            {
+                if (item.ValueKind == JsonValueKind.String && TryHttpsUri(item.GetString() ?? string.Empty, out var mirrorUri))
+                {
+                    mirrors.Add(mirrorUri);
+                }
+            }
+        }
+
+        return new AdminDirectSource
+        {
+            Url = uri,
+            Sha256 = sha,
+            Version = CleanText(GetString(el, "version"), 64),
+            SizeBytes = sizeBytes,
+            ArchiveFormat = archiveFormat,
+            ExecutableRelativePath = string.IsNullOrEmpty(exePath) ? null : exePath,
+            Mirrors = mirrors
         };
     }
 

@@ -37,7 +37,8 @@ jobs:
         run: |
           dotnet run --project src/BlueStar.CatalogBuilder/BlueStar.CatalogBuilder.csproj -c Release -- \
             --out catalog-dist \
-            --download-url "https://github.com/Coronitaa/BlueStar-Catalog/releases/latest/download/catalog.sqlite.zst"
+            --download-url "https://github.com/Coronitaa/BlueStar-Catalog/releases/latest/download/catalog.sqlite.zst" \
+            --community-stats-out catalog-dist/community-stats.json
 
       - name: Publish Catalog Release
         env:
@@ -48,13 +49,14 @@ jobs:
           RELEASE_DATE=$(date -u +"%Y-%m-%d")
           if gh release view "$RELEASE_TAG" --repo "$TARGET_REPO" >/dev/null 2>&1; then
             echo "Updating existing release $RELEASE_TAG in $TARGET_REPO..."
-            gh release upload "$RELEASE_TAG" catalog-dist/catalog.sqlite.zst catalog-dist/catalog-manifest.json --repo "$TARGET_REPO" --clobber
+            gh release upload "$RELEASE_TAG" catalog-dist/catalog.sqlite.zst catalog-dist/catalog-manifest.json catalog-dist/community-stats.json --repo "$TARGET_REPO" --clobber
             gh release edit "$RELEASE_TAG" --repo "$TARGET_REPO" --title "Steam Catalog Snapshot ($RELEASE_DATE)"
           else
             echo "Creating new release $RELEASE_TAG in $TARGET_REPO..."
             gh release create "$RELEASE_TAG" \
               catalog-dist/catalog.sqlite.zst \
               catalog-dist/catalog-manifest.json \
+              catalog-dist/community-stats.json \
               --repo "$TARGET_REPO" \
               --target main \
               --title "Steam Catalog Snapshot ($RELEASE_DATE)" \

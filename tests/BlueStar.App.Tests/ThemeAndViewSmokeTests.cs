@@ -35,7 +35,7 @@ public sealed class ThemeAndViewSmokeTests
 
     public static IEnumerable<object[]> Views() =>
     [
-        [typeof(SettingsView)], [typeof(HomeView)], [typeof(BrowseView)], [typeof(LibraryView)], [typeof(InstanceDetailView)]
+        [typeof(SettingsView)], [typeof(HomeView)], [typeof(BrowseView)], [typeof(LibraryView)], [typeof(InstanceDetailView)], [typeof(DownloadsView)], [typeof(BlueStar.App.Controls.CommandPaletteOverlay)]
     ];
 
     [Theory]
@@ -49,6 +49,42 @@ public sealed class ThemeAndViewSmokeTests
             view.Arrange(new Rect(0, 0, 1280, 800));
             view.UpdateLayout();
             view.Should().BeAssignableTo<UserControl>();
+        });
+    }
+
+    [Theory]
+    [InlineData("Strings.en")]
+    [InlineData("Strings.es")]
+    public void Localized_dictionaries_load_and_views_lay_out_in_both_languages(string languageDict)
+    {
+        StaTestHelper.Run(() =>
+        {
+            var merged = Application.Current!.Resources.MergedDictionaries;
+            var previousStrings = merged.FirstOrDefault(d => d.Source?.OriginalString.Contains("Strings.", StringComparison.OrdinalIgnoreCase) == true);
+            var targetDict = new ResourceDictionary
+            {
+                Source = new Uri($"pack://application:,,,/BlueStar;component/Themes/{languageDict}.xaml", UriKind.Absolute)
+            };
+
+            try
+            {
+                if (previousStrings != null) merged.Remove(previousStrings);
+                merged.Add(targetDict);
+
+                foreach (var viewType in new[] { typeof(BrowseView), typeof(DownloadsView), typeof(InstanceDetailView), typeof(BlueStar.App.Controls.CommandPaletteOverlay) })
+                {
+                    var view = (FrameworkElement)Activator.CreateInstance(viewType)!;
+                    view.Measure(new Size(1280, 800));
+                    view.Arrange(new Rect(0, 0, 1280, 800));
+                    view.UpdateLayout();
+                    view.Should().BeAssignableTo<UserControl>();
+                }
+            }
+            finally
+            {
+                merged.Remove(targetDict);
+                if (previousStrings != null) merged.Add(previousStrings);
+            }
         });
     }
 

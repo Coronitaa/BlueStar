@@ -34,6 +34,7 @@ public sealed class ImageCacheService
     private readonly ConcurrentDictionary<string, BitmapSource> _memoryCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, Task<BitmapSource?>> _inFlightTasks = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, long> _negativeCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, Color> _paletteCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentQueue<string> _memoryCacheOrder = new();
 
     private const int MaxMemoryCacheEntries = 120;
@@ -42,9 +43,13 @@ public sealed class ImageCacheService
     private const int NegativeCacheTtlSeconds = 3600;               // 1 hour tombstone
 
     private readonly string _diskCacheFolder;
+    private readonly string _negativeCachePath;
+    private readonly string _paletteCachePath;
     private readonly HttpClient _httpClient;
     private readonly object _diskMaintenanceLock = new();
     private int _diskWriteCounter;
+    private int _negativeSaveScheduled;
+    private int _paletteSaveScheduled;
 
     private static readonly Lazy<string?> _cachedSteamPath = new(() =>
     {
@@ -65,12 +70,16 @@ public sealed class ImageCacheService
         _diskCacheFolder = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "BlueStar", "cache", "images");
+        _negativeCachePath = Path.Combine(_diskCacheFolder, "missing.json");
+        _paletteCachePath = Path.Combine(_diskCacheFolder, "palette.json");
 
         try
         {
             Directory.CreateDirectory(_diskCacheFolder);
         }
         catch { }
+
+        LoadPersistedMetadata();
 
         var handler = new SocketsHttpHandler
         {
@@ -141,6 +150,148 @@ public sealed class ImageCacheService
             }
         }
         _negativeCache[key] = now + NegativeCacheTtlSeconds;
+        ScheduleNegativeCacheSave();
+    }
+
+    /// <summary>
+    /// Returns a cached dark adaptive accent tint extracted from the game's artwork, or null if not yet computed.
+    /// </summary>
+    public Color? GetDominantDarkColor(string? url, uint appId = 0)
+    {
+        if (string.IsNullOrWhiteSpace(url) && appId == 0) return null;
+        var key = BuildKey(url, appId);
+        return _paletteCache.TryGetValue(key, out var color) ? color : null;
+    }
+
+    private void TryExtractAndStorePalette(string key, BitmapSource bitmap)
+    {
+        if (_paletteCache.ContainsKey(key)) return;
+        try
+        {
+            var color = ExtractDominantDarkColor(bitmap);
+            if (color.HasValue)
+            {
+                _paletteCache[key] = color.Value;
+                SchedulePaletteSave();
+            }
+        }
+        catch { }
+    }
+
+    internal static Color? ExtractDominantDarkColor(BitmapSource bitmap)
+    {
+        if (bitmap.PixelWidth <= 0 || bitmap.PixelHeight <= 0) return null;
+        var converted = new FormatConvertedBitmap(bitmap, PixelFormats.Bgra32, null, 0);
+        int w = converted.PixelWidth;
+        int h = converted.PixelHeight;
+        int stride = w * 4;
+        var pixels = new byte[h * stride];
+        converted.CopyPixels(pixels, stride, 0);
+
+        long rSum = 0, gSum = 0, bSum = 0, count = 0;
+        int stepY = Math.Max(1, h / 16);
+        int stepX = Math.Max(1, w / 16);
+        for (int y = 0; y < h; y += stepY)
+        {
+            for (int x = 0; x < w; x += stepX)
+            {
+                int idx = y * stride + x * 4;
+                byte b = pixels[idx];
+                byte g = pixels[idx + 1];
+                byte r = pixels[idx + 2];
+                byte a = pixels[idx + 3];
+                if (a < 128) continue;
+                int max = Math.Max(r, Math.Max(g, b));
+                int min = Math.Min(r, Math.Min(g, b));
+                // Favor saturated pixels slightly so hero tints carry character instead of muddy grey
+                int weight = (max - min) > 28 ? 3 : 1;
+                rSum += r * weight;
+                gSum += g * weight;
+                bSum += b * weight;
+                count += weight;
+            }
+        }
+
+        if (count == 0) return null;
+        byte avgR = (byte)Math.Clamp(rSum / count, 0, 255);
+        byte avgG = (byte)Math.Clamp(gSum / count, 0, 255);
+        byte avgB = (byte)Math.Clamp(bSum / count, 0, 255);
+        // Clamp to a dark tint suitable behind white/light hero typography (WCAG AA safe)
+        return Color.FromRgb((byte)(avgR * 0.28 + 10), (byte)(avgG * 0.28 + 10), (byte)(avgB * 0.28 + 14));
+    }
+
+    private void LoadPersistedMetadata()
+    {
+        try
+        {
+            if (File.Exists(_negativeCachePath))
+            {
+                var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                var dict = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, long>>(File.ReadAllText(_negativeCachePath));
+                if (dict != null)
+                {
+                    foreach (var kv in dict)
+                    {
+                        if (kv.Value > now) _negativeCache[kv.Key] = kv.Value;
+                    }
+                }
+            }
+        }
+        catch { }
+
+        try
+        {
+            if (File.Exists(_paletteCachePath))
+            {
+                var dict = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(_paletteCachePath));
+                if (dict != null)
+                {
+                    foreach (var kv in dict)
+                    {
+                        if (ColorConverter.ConvertFromString(kv.Value) is Color c)
+                            _paletteCache[kv.Key] = c;
+                    }
+                }
+            }
+        }
+        catch { }
+    }
+
+    private void ScheduleNegativeCacheSave()
+    {
+        if (Interlocked.CompareExchange(ref _negativeSaveScheduled, 1, 0) != 0) return;
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(750).ConfigureAwait(false);
+            try
+            {
+                var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+                var active = _negativeCache.Where(kv => kv.Value > now).ToDictionary(kv => kv.Key, kv => kv.Value);
+                var tmp = _negativeCachePath + ".tmp";
+                await File.WriteAllTextAsync(tmp, System.Text.Json.JsonSerializer.Serialize(active)).ConfigureAwait(false);
+                File.Move(tmp, _negativeCachePath, overwrite: true);
+            }
+            catch { }
+            finally { Interlocked.Exchange(ref _negativeSaveScheduled, 0); }
+        });
+    }
+
+    private void SchedulePaletteSave()
+    {
+        if (Interlocked.CompareExchange(ref _paletteSaveScheduled, 1, 0) != 0) return;
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(1000).ConfigureAwait(false);
+            try
+            {
+                var map = _paletteCache.Take(500).ToDictionary(kv => kv.Key, kv => $"#{kv.Value.R:X2}{kv.Value.G:X2}{kv.Value.B:X2}");
+                var tmp = _paletteCachePath + ".tmp";
+                await File.WriteAllTextAsync(tmp, System.Text.Json.JsonSerializer.Serialize(map)).ConfigureAwait(false);
+                File.Move(tmp, _paletteCachePath, overwrite: true);
+            }
+            catch { }
+            finally { Interlocked.Exchange(ref _paletteSaveScheduled, 0); }
+        });
     }
 
     /// <summary>
@@ -232,61 +383,12 @@ public sealed class ImageCacheService
             return null;
         }
 
-        // 6. Asynchronous WPF Native Image Downloader (callers that need a synchronous ImageSource; XAML uses AsyncImage)
-        try
+        // 6. Asynchronous background fetch without re-encoding downloaded images to JPEG on UI thread
+        if (Uri.TryCreate(primaryUrl, UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
         {
-            if (Uri.TryCreate(primaryUrl, UriKind.Absolute, out var uri) && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps))
-            {
-                var bmp = new BitmapImage();
-                bmp.BeginInit();
-                bmp.UriSource = uri;
-                bmp.CacheOption = BitmapCacheOption.OnLoad;
-                bmp.CreateOptions = BitmapCreateOptions.IgnoreColorProfile;
-                bmp.DecodePixelWidth = 300;
-
-                EventHandler? onCompleted = null;
-                EventHandler<ExceptionEventArgs>? onFailed = null;
-
-                onCompleted = (s, e) =>
-                {
-                    bmp.DownloadCompleted -= onCompleted;
-                    bmp.DownloadFailed -= onFailed;
-                    try
-                    {
-                        if (bmp.CanFreeze) bmp.Freeze();
-                        SetMemoryCache(key, bmp);
-
-                        _ = Task.Run(async () =>
-                        {
-                            try
-                            {
-                                var encoder = new JpegBitmapEncoder();
-                                encoder.Frames.Add(BitmapFrame.Create(bmp));
-                                using var ms = new MemoryStream();
-                                encoder.Save(ms);
-                                await File.WriteAllBytesAsync(diskPath, ms.ToArray()).ConfigureAwait(false);
-                                TryScheduleDiskPruning();
-                            }
-                            catch { }
-                        });
-                    }
-                    catch { }
-                };
-
-                onFailed = (s, e) =>
-                {
-                    bmp.DownloadCompleted -= onCompleted;
-                    bmp.DownloadFailed -= onFailed;
-                    MarkNegativeCache(key);
-                };
-
-                bmp.DownloadCompleted += onCompleted;
-                bmp.DownloadFailed += onFailed;
-                bmp.EndInit();
-                return bmp;
-            }
+            _ = LoadImageAsync(url, appId, key);
+            return null;
         }
-        catch { }
 
         // Also trigger background resilient fallback fetch
         _ = LoadImageAsync(url, appId);
@@ -531,6 +633,7 @@ public sealed class ImageCacheService
                         });
 
                         SetMemoryCache(key, bitmap);
+                        TryExtractAndStorePalette(key, bitmap);
                         return bitmap;
                     }
                 }

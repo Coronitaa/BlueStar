@@ -5,6 +5,16 @@ using System.Runtime.CompilerServices;
 namespace BlueStar.Core.Models;
 
 /// <summary>
+/// BlueStar community consensus on whether a game works under its emulator versions.
+/// </summary>
+public enum CommunityEmulatorVerdict
+{
+    Unknown = 0,
+    Works = 1,
+    DoesNotWork = 2
+}
+
+/// <summary>
 /// Represents the result of a game search query with rich DepotBox &amp; SteamDB metadata.
 /// </summary>
 public class SearchResult : INotifyPropertyChanged
@@ -41,6 +51,15 @@ public class SearchResult : INotifyPropertyChanged
     private long? _releaseDateUtc;
     private bool _isCreating;
     private string? _creationStatus;
+    private string? _minimumRequirementsHtml;
+    private string? _recommendedRequirementsHtml;
+    private bool _isCommunityTested;
+    private long? _estimatedSizeBytes;
+    private bool _isRequirementsEnriched;
+    private bool _isCommunityTestedEvaluated;
+    private CommunityEmulatorVerdict _communityVerdict;
+    private bool _isCommunityRecommended;
+    private bool _isCommunityRecommendedEvaluated;
 
     /// <summary>
     /// Gets or sets the application identifier.
@@ -259,6 +278,7 @@ public class SearchResult : INotifyPropertyChanged
     private IReadOnlyList<StoreTagRef> _storeTags = [];
     private string? _reviewSummary;
     private int? _reviewPercent;
+    private int? _recentReviewPercent;
     private int? _reviewCount;
     private string? _priceText;
     private string? _originalPriceText;
@@ -314,9 +334,43 @@ public class SearchResult : INotifyPropertyChanged
             if (SetField(ref _reviewPercent, value))
             {
                 OnPropertyChanged(nameof(ReviewDisplayText));
+                OnPropertyChanged(nameof(EffectiveReviewPercent));
+                OnPropertyChanged(nameof(IsNegativeMajorityReview));
+                OnPropertyChanged(nameof(DisplayReviewPercent));
+                OnPropertyChanged(nameof(HasEffectiveReview));
+                OnPropertyChanged(nameof(IsRecentReviewActive));
             }
         }
     }
+
+    /// <summary>
+    /// Percentage of recent positive reviews (last 30 days), when available.
+    /// </summary>
+    public int? RecentReviewPercent
+    {
+        get => _recentReviewPercent;
+        set
+        {
+            if (SetField(ref _recentReviewPercent, value))
+            {
+                OnPropertyChanged(nameof(EffectiveReviewPercent));
+                OnPropertyChanged(nameof(IsNegativeMajorityReview));
+                OnPropertyChanged(nameof(DisplayReviewPercent));
+                OnPropertyChanged(nameof(HasEffectiveReview));
+                OnPropertyChanged(nameof(IsRecentReviewActive));
+            }
+        }
+    }
+
+    public int? EffectiveReviewPercent => RecentReviewPercent ?? ReviewPercent;
+
+    public bool HasEffectiveReview => EffectiveReviewPercent.HasValue;
+
+    public bool IsRecentReviewActive => RecentReviewPercent.HasValue;
+
+    public bool IsNegativeMajorityReview => EffectiveReviewPercent is < 50;
+
+    public int? DisplayReviewPercent => EffectiveReviewPercent is int p ? (p < 50 ? 100 - p : p) : null;
 
     /// <summary>
     /// Total number of user reviews, when known.
@@ -689,13 +743,112 @@ public class SearchResult : INotifyPropertyChanged
         set => SetField(ref _isEnriched, value);
     }
 
+    public bool IsRequirementsEnriched
+    {
+        get => _isRequirementsEnriched;
+        set => SetField(ref _isRequirementsEnriched, value);
+    }
+
+    public bool IsCommunityTestedEvaluated
+    {
+        get => _isCommunityTestedEvaluated;
+        set => SetField(ref _isCommunityTestedEvaluated, value);
+    }
+
     /// <summary>
     /// How the detected hardware compares to this app's stated requirements.
     /// </summary>
     public RequirementsVerdict Requirements
     {
         get => _requirements;
-        set => SetField(ref _requirements, value);
+        set
+        {
+            if (SetField(ref _requirements, value))
+            {
+                if (value != RequirementsVerdict.Unknown) IsRequirementsEnriched = true;
+                OnPropertyChanged(nameof(HasKnownRequirements));
+            }
+        }
+    }
+
+    public bool HasKnownRequirements => _requirements != RequirementsVerdict.Unknown;
+
+    public string? MinimumRequirementsHtml
+    {
+        get => _minimumRequirementsHtml;
+        set => SetField(ref _minimumRequirementsHtml, value);
+    }
+
+    public string? RecommendedRequirementsHtml
+    {
+        get => _recommendedRequirementsHtml;
+        set => SetField(ref _recommendedRequirementsHtml, value);
+    }
+
+    public bool IsCommunityTested
+    {
+        get => _isCommunityTested;
+        set
+        {
+            if (SetField(ref _isCommunityTested, value))
+            {
+                if (value)
+                {
+                    IsCommunityTestedEvaluated = true;
+                    CommunityVerdict = CommunityEmulatorVerdict.Works;
+                }
+                else if (_communityVerdict == CommunityEmulatorVerdict.Works)
+                {
+                    CommunityVerdict = CommunityEmulatorVerdict.Unknown;
+                }
+            }
+        }
+    }
+
+    public CommunityEmulatorVerdict CommunityVerdict
+    {
+        get => _communityVerdict;
+        set
+        {
+            if (SetField(ref _communityVerdict, value))
+            {
+                IsCommunityTestedEvaluated = true;
+                bool works = value == CommunityEmulatorVerdict.Works;
+                if (_isCommunityTested != works)
+                {
+                    SetField(ref _isCommunityTested, works, nameof(IsCommunityTested));
+                }
+                OnPropertyChanged(nameof(IsCommunityWorks));
+                OnPropertyChanged(nameof(IsCommunityBroken));
+            }
+        }
+    }
+
+    public bool IsCommunityWorks => _communityVerdict == CommunityEmulatorVerdict.Works;
+    public bool IsCommunityBroken => _communityVerdict == CommunityEmulatorVerdict.DoesNotWork;
+
+    public bool IsCommunityRecommended
+    {
+        get => _isCommunityRecommended;
+        set
+        {
+            if (SetField(ref _isCommunityRecommended, value) && value)
+            {
+                IsCommunityRecommendedEvaluated = true;
+            }
+        }
+    }
+
+    public bool IsCommunityRecommendedEvaluated
+    {
+        get => _isCommunityRecommendedEvaluated;
+        set => SetField(ref _isCommunityRecommendedEvaluated, value);
+    }
+
+    public long? EstimatedSizeBytes
+    {
+        get => _estimatedSizeBytes;
+        set => SetField(ref _estimatedSizeBytes, value);
     }
 
     /// <summary>

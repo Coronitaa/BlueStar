@@ -45,7 +45,7 @@ public static class SteamTagGroups
     /// <summary>All tag groups, in the order they appear in the filter panel.</summary>
     public static readonly IReadOnlyList<Definition> All =
     [
-        new("genre", "IconGamepad", "Genre", 60, true,
+        new("genre", "IconGamepad", "Genre", 14, true,
         [
             "Action", "Adventure", "Casual", "RPG", "Strategy", "Simulation", "Shooter", "Puzzle",
             "Horror", "Platformer", "Survival", "Racing", "Sports", "Fighting", "Visual Novel",
@@ -65,7 +65,7 @@ public static class SteamTagGroups
             "Clicker", "Incremental", "Match 3", "Trivia", "Golf", "Football (Soccer)", "Basketball"
         ]),
 
-        new("setting", "IconGlobe", "Setting & theme", 60, true,
+        new("setting", "IconGlobe", "Setting & theme", 14, false,
         [
             "Fantasy", "Sci-fi", "Anime", "Dark", "Post-apocalyptic", "Medieval", "Cyberpunk",
             "Space", "Open World", "Zombies", "Realistic", "Historical", "Military", "Mystery",
@@ -100,7 +100,7 @@ public static class SteamTagGroups
             "Time Attack", "Boss Rush", "Co-op", "Local Co-Op", "Online Co-Op", "Split Screen"
         ]),
 
-        new("pace", "IconBolt", "Pace & difficulty", 60, false,
+        new("pace", "IconBolt", "Mood & pace", 12, true,
         [
             "Relaxing", "Difficult", "Fast-Paced", "Competitive", "Precision Platformer",
             "Time Attack", "Short", "Epic", "Emotional", "Funny", "Comedy", "Atmospheric",

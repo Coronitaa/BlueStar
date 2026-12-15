@@ -558,4 +558,45 @@ public sealed class InstanceManager : IInstanceManager
             throw;
         }
     }
+
+    /// <inheritdoc />
+    public async Task<GameInstance> MoveInstanceAsync(
+        Guid instanceId,
+        string destinationPath,
+        IProgress<double>? progress = null,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(destinationPath))
+            throw new ArgumentNullException(nameof(destinationPath));
+
+        var current = await GetByIdAsync(instanceId, ct).ConfigureAwait(false)
+            ?? throw new KeyNotFoundException($"Instance {instanceId} not found.");
+
+        if (current.Status == InstanceStatus.Running || current.Status == InstanceStatus.Downloading)
+            throw new InvalidOperationException("Cannot move an instance while it is running or downloading.");
+
+        var oldRoot = Path.GetFullPath(current.InstallPath);
+        var newRoot = Path.GetFullPath(destinationPath);
+
+        await _storageManager.MoveInstanceAsync(oldRoot, newRoot, progress, ct).ConfigureAwait(false);
+
+        string? updatedExe = current.ExecutablePath;
+        if (!string.IsNullOrWhiteSpace(updatedExe) && Path.IsPathRooted(updatedExe))
+        {
+            var rel = Path.GetRelativePath(oldRoot, updatedExe);
+            if (!rel.StartsWith("..", StringComparison.Ordinal))
+            {
+                updatedExe = Path.Combine(newRoot, rel);
+            }
+        }
+
+        var updated = current with
+        {
+            InstallPath = newRoot,
+            ExecutablePath = updatedExe,
+            UpdatedAt = DateTimeOffset.UtcNow
+        };
+
+        return await UpdateAsync(updated, ct).ConfigureAwait(false);
+    }
 }

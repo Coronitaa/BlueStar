@@ -28,6 +28,7 @@ public sealed record SearchRequest
     public string AppTypes { get; init; } = SteamStoreFacets.AppTypeAll;
     public IReadOnlyCollection<int> IncludedTagIds { get; init; } = [];
     public IReadOnlyCollection<int> ExcludedTagIds { get; init; } = [];
+    public IReadOnlyCollection<int> ReplayabilityTagIds { get; init; } = [];
     public bool? HasWindows { get; init; }
     public bool? HasMac { get; init; }
     public bool? HasLinux { get; init; }
@@ -41,6 +42,13 @@ public sealed record SearchRequest
     public bool? HideAdult { get; init; }
     public bool? DiscountedOnly { get; init; }
     public int? MaxPriceCents { get; init; }
+    public int? MaxSizeMb { get; init; }
+    public bool MeetsMinimum { get; init; }
+    public bool MeetsRecommended { get; init; }
+    public int LocalRamMb { get; init; }
+    public int LocalVramMb { get; init; }
+    public int LocalCpuScore { get; init; }
+    public int LocalGpuScore { get; init; }
     public int Start { get; init; } = 0;
     public int Count { get; init; } = 50;
     public IReadOnlyCollection<uint>? RestrictToAppIds { get; init; }

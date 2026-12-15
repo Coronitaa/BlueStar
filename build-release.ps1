@@ -353,12 +353,15 @@ if ($resolvedApiKey) {
 # Claves de proveedores de mods (CurseForge, Nexus Mods, mod.io, Thunderstore) y la ruta de API de mod.io.
 # Se leen de modkeys.json en la raiz (ignorado por git) y las variables de entorno tienen prioridad.
 # Los usuarios pueden reemplazarlas desde Ajustes si la clave integrada se satura.
-$modKeys = [ordered]@{ curseForge = $null; nexusMods = $null; modIo = $null; thunderstore = $null; modIoApiUrl = $null }
+$modKeys = [ordered]@{
+    curseForge = $null; nexusMods = $null; modIo = $null; thunderstore = $null; modIoApiUrl = $null;
+    communityStatsUrl = $null; emulatorRatingsUrl = $null; bluActivateUrl = $null; workshopWorkerUrl = $null
+}
 $modKeysFile = Join-Path $rootDir "modkeys.json"
 if (Test-Path $modKeysFile) {
     try {
         $fileKeys = Get-Content $modKeysFile -Raw | ConvertFrom-Json
-        foreach ($name in @("curseForge", "nexusMods", "modIo", "thunderstore", "modIoApiUrl")) {
+        foreach ($name in @($modKeys.Keys)) {
             $v = $fileKeys.$name
             if ($v -and $v.Trim() -and $v.Trim() -ne "YOUR-API-KEY") { $modKeys[$name] = $v.Trim() }
         }
@@ -366,14 +369,19 @@ if (Test-Path $modKeysFile) {
         Write-Host "  [Mods] modkeys.json no es un JSON valido; se ignora." -ForegroundColor Yellow
     }
 }
-$modKeyEnvVars = @{ curseForge = "BLUESTAR_CURSEFORGE_API_KEY"; nexusMods = "BLUESTAR_NEXUSMODS_API_KEY"; modIo = "BLUESTAR_MODIO_API_KEY"; thunderstore = "BLUESTAR_THUNDERSTORE_API_KEY"; modIoApiUrl = "BLUESTAR_MODIO_API_URL" }
-foreach ($name in @("curseForge", "nexusMods", "modIo", "thunderstore", "modIoApiUrl")) {
+$modKeyEnvVars = @{
+    curseForge = "BLUESTAR_CURSEFORGE_API_KEY"; nexusMods = "BLUESTAR_NEXUSMODS_API_KEY";
+    modIo = "BLUESTAR_MODIO_API_KEY"; thunderstore = "BLUESTAR_THUNDERSTORE_API_KEY"; modIoApiUrl = "BLUESTAR_MODIO_API_URL";
+    communityStatsUrl = "BLUESTAR_COMMUNITY_STATS_URL"; emulatorRatingsUrl = "BLUESTAR_RATINGS_URL";
+    bluActivateUrl = "BLUESTAR_BLU_ACTIVATE_URL"; workshopWorkerUrl = "BLUESTAR_WORKSHOP_WORKER_URL"
+}
+foreach ($name in @($modKeys.Keys)) {
     $envValue = [Environment]::GetEnvironmentVariable($modKeyEnvVars[$name])
     if ($envValue -and $envValue.Trim()) { $modKeys[$name] = $envValue.Trim() }
     if ($modKeys[$name]) {
-        Write-Host "  [Mods] $name incrustado." -ForegroundColor Green
+        Write-Host "  [Secrets] $name incrustado." -ForegroundColor Green
     } else {
-        Write-Host "  [Mods] Sin valor para $name (los usuarios pueden poner el suyo en Ajustes)." -ForegroundColor Yellow
+        Write-Host "  [Secrets] Sin valor para $name." -ForegroundColor Yellow
     }
 }
 
@@ -404,6 +412,10 @@ $bundledSecrets = [ordered]@{
     modIo = $modKeys["modIo"]
     thunderstore = $modKeys["thunderstore"]
     modIoApiUrl = $modKeys["modIoApiUrl"]
+    communityStatsUrl = $modKeys["communityStatsUrl"]
+    emulatorRatingsUrl = $modKeys["emulatorRatingsUrl"]
+    bluActivateUrl = $modKeys["bluActivateUrl"]
+    workshopWorkerUrl = $modKeys["workshopWorkerUrl"]
 }
 $secretsPath = Join-Path $publishDir "bluestar.dat"
 $encryptedSecrets = Protect-BundledSecrets ($bundledSecrets | ConvertTo-Json -Compress) $secretsKeyBytes

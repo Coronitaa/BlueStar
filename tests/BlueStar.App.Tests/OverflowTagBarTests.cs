@@ -216,7 +216,7 @@ public class OverflowTagBarTests
             Assert.NotNull(panel);
             Assert.False(panel.IsGridView);
             Assert.Equal(0.0, panel.ItemWidth);
-            Assert.Equal(136.0, panel.ItemHeight);
+            Assert.Equal(150.0, panel.ItemHeight);
         });
     }
 

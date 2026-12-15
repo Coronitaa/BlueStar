@@ -235,4 +235,7 @@
     <!-- Camera / Photo icon -->
     <Geometry x:Key="IconCamera">M12 12c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3zm7-7h-3.17L14 3.17C13.62 2.45 12.87 2 12 2s-1.62.45-2 1.17L8.17 5H5c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h14c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 14H5V7h3.88l1.32-2h3.6l1.32 2H19v12z</Geometry>
 
+    <!-- Clock / Recent Positive Reviews -->
+    <Geometry x:Key="IconClock">M11.99 2C6.47 2 2 6.48 2 12s4.47 10 9.99 10C17.52 22 22 17.52 22 12S17.52 2 11.99 2zM12 20c-4.42 0-8-3.58-8-8s3.58-8 8-8 8 3.58 8 8-3.58 8-8 8zm.5-13H11v6l5.25 3.15.75-1.23-4.5-2.67z</Geometry>
+
 </ResourceDictionary>

@@ -43,7 +43,7 @@ public sealed class PrerequisiteService : IPrerequisiteService
         {
             if (_http.DefaultRequestHeaders.UserAgent.Count == 0)
             {
-                _http.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 BlueStar/1.7.0");
+                _http.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 BlueStar/1.8.0");
             }
             if (_http.Timeout < TimeSpan.FromMinutes(10))
             {
@@ -799,8 +799,21 @@ public sealed class PrerequisiteService : IPrerequisiteService
         if (string.IsNullOrWhiteSpace(installerPath) || !File.Exists(installerPath))
         {
             progress?.Report(isSpanish
-                ? $"❌ No se encontró el instalador ni la URL oficial para {item.Name}."
-                : $"❌ No installer or official URL found for {item.Name}.");
+                ? $"No se encontró el instalador ni la URL oficial para {item.Name}."
+                : $"No installer or official URL found for {item.Name}.");
+            item.Status = PrerequisiteStatus.InstallFailed;
+            return false;
+        }
+
+        // Verify Authenticode signature on Windows before executing bundled/local runtime installers silently
+        if (OperatingSystem.IsWindows() &&
+            !item.RequiresExplicitConsent &&
+            !BlueStar.Infrastructure.Workshop.WinTrust.IsSignatureTrusted(installerPath))
+        {
+            _logger.LogWarning("Skipping untrusted/unsigned prerequisite installer: {Path}", installerPath);
+            progress?.Report(isSpanish
+                ? $"Se omitió {item.Name}: el instalador no cuenta con firma digital válida del fabricante."
+                : $"Skipped {item.Name}: installer is not digitally signed by a trusted publisher.");
             item.Status = PrerequisiteStatus.InstallFailed;
             return false;
         }

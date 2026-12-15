@@ -13,7 +13,7 @@ public sealed record PageSection(string Id, string NameKey, IReadOnlyList<PageVa
 public static class PageLayoutCatalog
 {
     public const string Auto = "auto";
-    public const string Home = "home", Explore = "explore", Library = "library", Instance = "instance";
+    public const string Home = "home", Explore = "explore", Library = "library", Instance = "instance", Downloads = "downloads";
 
     public static IReadOnlyList<PageSection> Sections { get; } =
     [
@@ -21,6 +21,7 @@ public static class PageLayoutCatalog
         new(Explore, "String_PageSectionExplore", [V(Explore, "grid"), V(Explore, "compact")]),
         new(Library, "String_PageSectionLibrary", [V(Library, "compact"), V(Library, "large"), V(Library, "list")]),
         new(Instance, "String_PageSectionInstance", [V(Instance, "side"), V(Instance, "top"), V(Instance, "immersive")]),
+        new(Downloads, "String_PageSectionDownloads", [V(Downloads, "split"), V(Downloads, "stacked")]),
     ];
 
     // Keys are per section ("String_PageVariantHomeCompact") because "compact" reads differently on each page.
@@ -30,9 +31,9 @@ public static class PageLayoutCatalog
     /// <summary>What a section looks like for a shell layout when the user left it on automatic.</summary>
     public static string DefaultFor(string section, string shellLayout) => (shellLayout, section) switch
     {
-        ("bigpicture", Home) => "featured",
-        ("bigpicture", Library) => "compact",
-        ("bigpicture", Instance) => "immersive",
+        ("theater", Home) => "featured",
+        ("theater", Library) => "compact",
+        ("theater", Instance) => "immersive",
         ("compact", Home) => "compact",
         ("compact", Explore) => "compact",
         ("compact", Library) => "compact",
@@ -58,6 +59,7 @@ public sealed class PageLayoutState : INotifyPropertyChanged
     public string Explore { get; private set; } = "grid";
     public string? Library { get; private set; }
     public string Instance { get; private set; } = "side";
+    public string Downloads { get; private set; } = "split";
 
     internal void Set(string section, string? value)
     {
@@ -67,6 +69,7 @@ public sealed class PageLayoutState : INotifyPropertyChanged
             case PageLayoutCatalog.Explore when Explore != value: Explore = value ?? "grid"; break;
             case PageLayoutCatalog.Library when Library != value: Library = value; break;
             case PageLayoutCatalog.Instance when Instance != value: Instance = value ?? "side"; break;
+            case PageLayoutCatalog.Downloads when Downloads != value: Downloads = value ?? "split"; break;
             default: return;
         }
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(char.ToUpperInvariant(section[0]) + section[1..]));

@@ -53,6 +53,23 @@ public interface ICommunityStatsService
     Task ReportInstanceAddedAsync(uint appId, string name, CancellationToken ct = default);
 
     /// <summary>
+    /// Returns true when the game has permanently earned the BlueStar Community Recommended badge
+    /// by exceeding the community download threshold.
+    /// </summary>
+    bool IsCommunityRecommended(uint appId) => false;
+
+    /// <summary>
+    /// Records an observed community download count and permanently promotes the game to Recommended
+    /// once it reaches the community threshold.
+    /// </summary>
+    void RecordCommunityDownloadCount(uint appId, long downloadCount) { }
+
+    /// <summary>
+    /// Refreshes community download feeds so permanent Recommended badges stay up to date.
+    /// </summary>
+    Task RefreshCommunityRecommendationsAsync(CancellationToken ct = default) => Task.CompletedTask;
+
+    /// <summary>
     /// Reports an anonymous gameplay session to the Cloudflare analytics worker.
     /// </summary>
     Task ReportGamePlayAsync(int appId, string name, TimeSpan duration, CancellationToken ct = default);

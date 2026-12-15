@@ -27,6 +27,8 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
     private readonly SemaphoreSlim _lock = new(1, 1);
     private bool _initialized;
     private bool _disposed;
+    private CatalogCompleteness? _completenessCache;
+    private DateTimeOffset _completenessCachedAt;
 
     public LocalCatalogRepository(ILogger<LocalCatalogRepository> logger, string? dbPath = null)
     {
@@ -71,7 +73,7 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
             await connection.OpenAsync(ct).ConfigureAwait(false);
 
             using var pragmaCmd = connection.CreateCommand();
-            pragmaCmd.CommandText = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;";
+            pragmaCmd.CommandText = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -32000;";
             await pragmaCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
 
             using (var cmd = connection.CreateCommand())
@@ -109,7 +111,17 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
                         anticheat_name TEXT,
                         account_name TEXT,
                         eula_name TEXT,
-                        is_enriched INTEGER NOT NULL DEFAULT 0
+                        is_enriched INTEGER NOT NULL DEFAULT 0,
+                        storage_mb INTEGER,
+                        min_ram_mb INTEGER,
+                        rec_ram_mb INTEGER,
+                        min_vram_mb INTEGER,
+                        rec_vram_mb INTEGER,
+                        min_cpu_score INTEGER,
+                        rec_cpu_score INTEGER,
+                        min_gpu_score INTEGER,
+                        rec_gpu_score INTEGER,
+                        steam_deck_compat INTEGER NOT NULL DEFAULT 0
                     );
 
                     CREATE TABLE IF NOT EXISTS catalog_metadata (
@@ -120,69 +132,112 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
                 await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
-            // CRITICAL: Ensure columns exist on pre-existing database tables BEFORE creating indexes on them
-            using (var altCmd = connection.CreateCommand())
+            const int TargetSchemaVersion = 3;
+            int currentVersion = 0;
+            using (var verCmd = connection.CreateCommand())
             {
-                altCmd.CommandText = "ALTER TABLE apps ADD COLUMN release_date_utc INTEGER;";
-                try { await altCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false); } catch { }
-                altCmd.CommandText = "ALTER TABLE apps ADD COLUMN price_cents INTEGER;";
-                try { await altCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false); } catch { }
-                altCmd.CommandText = "ALTER TABLE apps ADD COLUMN drm_name TEXT;";
-                try { await altCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false); } catch { }
-                altCmd.CommandText = "ALTER TABLE apps ADD COLUMN launcher_name TEXT;";
-                try { await altCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false); } catch { }
-                altCmd.CommandText = "ALTER TABLE apps ADD COLUMN dlc_count INTEGER DEFAULT 0;";
-                try { await altCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false); } catch { }
-                altCmd.CommandText = "ALTER TABLE apps ADD COLUMN anticheat_name TEXT;";
-                try { await altCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false); } catch { }
-                altCmd.CommandText = "ALTER TABLE apps ADD COLUMN account_name TEXT;";
-                try { await altCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false); } catch { }
-                altCmd.CommandText = "ALTER TABLE apps ADD COLUMN eula_name TEXT;";
-                try { await altCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false); } catch { }
-                altCmd.CommandText = "ALTER TABLE apps ADD COLUMN is_enriched INTEGER DEFAULT 0;";
-                try { await altCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false); } catch { }
+                verCmd.CommandText = "PRAGMA user_version;";
+                var verObj = await verCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+                if (verObj != null && verObj != DBNull.Value)
+                    currentVersion = Convert.ToInt32(verObj, CultureInfo.InvariantCulture);
             }
 
-            // Backfill release_date_utc and price_cents for legacy rows if any exist
-            using (var backfillCmd = connection.CreateCommand())
+            // Migrate legacy columns/backfill only when upgrading from schema v0/v1/v2
+            if (currentVersion < TargetSchemaVersion)
             {
-                backfillCmd.CommandText = """
-                    SELECT app_id, release_date_text, price_text 
-                    FROM apps 
-                    WHERE (release_date_utc IS NULL AND release_date_text IS NOT NULL AND release_date_text != '')
-                       OR (price_cents IS NULL AND price_text IS NOT NULL AND price_text != '');
+                using (var altCmd = connection.CreateCommand())
+                {
+                    foreach (var alterSql in new[]
+                    {
+                        "ALTER TABLE apps ADD COLUMN release_date_utc INTEGER;",
+                        "ALTER TABLE apps ADD COLUMN price_cents INTEGER;",
+                        "ALTER TABLE apps ADD COLUMN drm_name TEXT;",
+                        "ALTER TABLE apps ADD COLUMN launcher_name TEXT;",
+                        "ALTER TABLE apps ADD COLUMN dlc_count INTEGER DEFAULT 0;",
+                        "ALTER TABLE apps ADD COLUMN anticheat_name TEXT;",
+                        "ALTER TABLE apps ADD COLUMN account_name TEXT;",
+                        "ALTER TABLE apps ADD COLUMN eula_name TEXT;",
+                        "ALTER TABLE apps ADD COLUMN is_enriched INTEGER DEFAULT 0;",
+                        "ALTER TABLE apps ADD COLUMN storage_mb INTEGER;",
+                        "ALTER TABLE apps ADD COLUMN min_ram_mb INTEGER;",
+                        "ALTER TABLE apps ADD COLUMN rec_ram_mb INTEGER;",
+                        "ALTER TABLE apps ADD COLUMN min_vram_mb INTEGER;",
+                        "ALTER TABLE apps ADD COLUMN rec_vram_mb INTEGER;",
+                        "ALTER TABLE apps ADD COLUMN min_cpu_score INTEGER;",
+                        "ALTER TABLE apps ADD COLUMN rec_cpu_score INTEGER;",
+                        "ALTER TABLE apps ADD COLUMN min_gpu_score INTEGER;",
+                        "ALTER TABLE apps ADD COLUMN rec_gpu_score INTEGER;",
+                        "ALTER TABLE apps ADD COLUMN steam_deck_compat INTEGER DEFAULT 0;"
+                    })
+                    {
+                        altCmd.CommandText = alterSql;
+                        try { await altCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false); } catch { }
+                    }
+                }
+
+                // Backfill release_date_utc and price_cents for legacy rows if any exist
+                using (var backfillCmd = connection.CreateCommand())
+                {
+                    backfillCmd.CommandText = """
+                        SELECT app_id, release_date_text, price_text 
+                        FROM apps 
+                        WHERE (release_date_utc IS NULL AND release_date_text IS NOT NULL AND release_date_text != '')
+                           OR (price_cents IS NULL AND price_text IS NOT NULL AND price_text != '');
+                        """;
+                    var toUpdate = new List<(uint id, long? relUtc, int? prcCents)>();
+                    using (var reader = await backfillCmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+                    {
+                        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+                        {
+                            var id = (uint)reader.GetInt64(0);
+                            var relText = reader.IsDBNull(1) ? null : reader.GetString(1);
+                            var prcText = reader.IsDBNull(2) ? null : reader.GetString(2);
+                            toUpdate.Add((id, ParseReleaseDateToUtcSeconds(relText), ParsePriceToCents(prcText)));
+                        }
+                    }
+
+                    if (toUpdate.Count > 0)
+                    {
+                        using var updateTx = connection.BeginTransaction();
+                        using var upCmd = connection.CreateCommand();
+                        upCmd.Transaction = updateTx;
+                        upCmd.CommandText = "UPDATE apps SET release_date_utc = @rel, price_cents = @prc WHERE app_id = @id;";
+                        var pId = upCmd.Parameters.Add("@id", Microsoft.Data.Sqlite.SqliteType.Integer);
+                        var pRel = upCmd.Parameters.Add("@rel", Microsoft.Data.Sqlite.SqliteType.Integer);
+                        var pPrc = upCmd.Parameters.Add("@prc", Microsoft.Data.Sqlite.SqliteType.Integer);
+
+                        foreach (var (id, rel, prc) in toUpdate)
+                        {
+                            pId.Value = id;
+                            pRel.Value = rel.HasValue ? rel.Value : DBNull.Value;
+                            pPrc.Value = prc.HasValue ? prc.Value : DBNull.Value;
+                            await upCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                        }
+                        await updateTx.CommitAsync(ct).ConfigureAwait(false);
+                    }
+                }
+            }
+
+            // Normalized tag index table (v2): replaces full-table tag_ids LIKE scans
+            using (var tagTableCmd = connection.CreateCommand())
+            {
+                tagTableCmd.CommandText = """
+                    CREATE TABLE IF NOT EXISTS app_tags (
+                        tag_id INTEGER NOT NULL,
+                        app_id INTEGER NOT NULL,
+                        PRIMARY KEY (tag_id, app_id)
+                    ) WITHOUT ROWID;
+                    CREATE INDEX IF NOT EXISTS idx_app_tags_app ON app_tags(app_id);
                     """;
-                var toUpdate = new List<(uint id, long? relUtc, int? prcCents)>();
-                using (var reader = await backfillCmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
-                {
-                    while (await reader.ReadAsync(ct).ConfigureAwait(false))
-                    {
-                        var id = (uint)reader.GetInt64(0);
-                        var relText = reader.IsDBNull(1) ? null : reader.GetString(1);
-                        var prcText = reader.IsDBNull(2) ? null : reader.GetString(2);
-                        toUpdate.Add((id, ParseReleaseDateToUtcSeconds(relText), ParsePriceToCents(prcText)));
-                    }
-                }
+                await tagTableCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
 
-                if (toUpdate.Count > 0)
-                {
-                    using var updateTx = connection.BeginTransaction();
-                    using var upCmd = connection.CreateCommand();
-                    upCmd.Transaction = updateTx;
-                    upCmd.CommandText = "UPDATE apps SET release_date_utc = @rel, price_cents = @prc WHERE app_id = @id;";
-                    var pId = upCmd.Parameters.Add("@id", Microsoft.Data.Sqlite.SqliteType.Integer);
-                    var pRel = upCmd.Parameters.Add("@rel", Microsoft.Data.Sqlite.SqliteType.Integer);
-                    var pPrc = upCmd.Parameters.Add("@prc", Microsoft.Data.Sqlite.SqliteType.Integer);
-
-                    foreach (var (id, rel, prc) in toUpdate)
-                    {
-                        pId.Value = id;
-                        pRel.Value = rel.HasValue ? rel.Value : DBNull.Value;
-                        pPrc.Value = prc.HasValue ? prc.Value : DBNull.Value;
-                        await upCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-                    }
-                    await updateTx.CommitAsync(ct).ConfigureAwait(false);
-                }
+            if (currentVersion < TargetSchemaVersion)
+            {
+                await BackfillAppTagsIfNeededAsync(connection, ct).ConfigureAwait(false);
+                using var setVerCmd = connection.CreateCommand();
+                setVerCmd.CommandText = $"PRAGMA user_version = {TargetSchemaVersion};";
+                await setVerCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
 
             bool ftsExisted;
@@ -201,6 +256,20 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
                     CREATE INDEX IF NOT EXISTS idx_apps_last_modified ON apps(last_modified);
                     CREATE INDEX IF NOT EXISTS idx_apps_release_utc ON apps(release_date_utc);
                     CREATE INDEX IF NOT EXISTS idx_apps_price_cents ON apps(price_cents);
+                    CREATE INDEX IF NOT EXISTS idx_apps_type ON apps(app_type);
+                    CREATE INDEX IF NOT EXISTS idx_apps_windows ON apps(has_windows);
+                    CREATE INDEX IF NOT EXISTS idx_apps_nsfw ON apps(is_nsfw);
+                    CREATE INDEX IF NOT EXISTS idx_apps_drm ON apps(has_drm);
+                    CREATE INDEX IF NOT EXISTS idx_apps_review_count ON apps(review_count);
+                    CREATE INDEX IF NOT EXISTS idx_apps_discount ON apps(discount_percent);
+                    CREATE INDEX IF NOT EXISTS idx_apps_storage_mb ON apps(storage_mb);
+                    CREATE INDEX IF NOT EXISTS idx_apps_min_ram_mb ON apps(min_ram_mb);
+                    CREATE INDEX IF NOT EXISTS idx_apps_min_gpu_score ON apps(min_gpu_score);
+                    CREATE INDEX IF NOT EXISTS idx_apps_rec_ram_mb ON apps(rec_ram_mb);
+                    CREATE INDEX IF NOT EXISTS idx_apps_rec_gpu_score ON apps(rec_gpu_score);
+                    CREATE INDEX IF NOT EXISTS idx_apps_has_min_specs ON apps(app_id) WHERE min_ram_mb IS NOT NULL OR min_gpu_score IS NOT NULL OR min_cpu_score IS NOT NULL OR min_vram_mb IS NOT NULL;
+                    CREATE INDEX IF NOT EXISTS idx_apps_has_rec_specs ON apps(app_id) WHERE rec_ram_mb IS NOT NULL OR rec_gpu_score IS NOT NULL OR rec_cpu_score IS NOT NULL OR rec_vram_mb IS NOT NULL;
+                    CREATE INDEX IF NOT EXISTS idx_apps_deck_compat ON apps(steam_deck_compat);
 
                     CREATE VIRTUAL TABLE IF NOT EXISTS apps_fts USING fts5(
                         name,
@@ -444,9 +513,15 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
             pIsEnriched.Value = app.IsEnriched ? 1 : 0;
 
             await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+
+            if (app.TagIds.Count > 0)
+            {
+                await SyncAppTagsAsync(connection, transaction, app.AppId, app.TagIds, ct).ConfigureAwait(false);
+            }
         }
 
             await transaction.CommitAsync(ct).ConfigureAwait(false);
+            _completenessCache = null;
         }
         finally
         {
@@ -650,11 +725,11 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
 
             if (hasGames && !hasSoftware)
             {
-                whereClauses.Add("(LOWER(a.app_type) = 'game' AND a.tag_ids NOT LIKE '%,8013,%' AND a.tag_ids NOT LIKE '%,87,%' AND a.tag_ids NOT LIKE '%,84,%' AND a.tag_ids NOT LIKE '%,872,%' AND a.tag_ids NOT LIKE '%,1027,%')");
+                whereClauses.Add("(LOWER(a.app_type) = 'game' AND NOT EXISTS (SELECT 1 FROM app_tags t WHERE t.app_id = a.app_id AND t.tag_id IN (8013, 87, 84, 872, 1027)))");
             }
             else if (hasSoftware && !hasGames)
             {
-                whereClauses.Add("(LOWER(a.app_type) IN ('software', 'application', 'tool', 'utility') OR a.tag_ids LIKE '%,8013,%' OR a.tag_ids LIKE '%,87,%' OR a.tag_ids LIKE '%,84,%' OR a.tag_ids LIKE '%,872,%' OR a.tag_ids LIKE '%,1027,%' OR a.tag_ids LIKE '%,784,%' OR a.tag_ids LIKE '%,1445,%')");
+                whereClauses.Add("(LOWER(a.app_type) IN ('software', 'application', 'tool', 'utility') OR EXISTS (SELECT 1 FROM app_tags t WHERE t.app_id = a.app_id AND t.tag_id IN (8013, 87, 84, 872, 1027, 784, 1445)))");
             }
         }
 
@@ -694,27 +769,27 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
             parameters.Add(new SqliteParameter("@maxRating", query.MaxRatingPercent.Value));
         }
 
-        // Tags included
+        // Tags included (indexed via app_tags)
         if (query.IncludedTagIds != null && query.IncludedTagIds.Count > 0)
         {
             var idx = 0;
             foreach (var tagId in query.IncludedTagIds)
             {
                 var pName = $"@incTag{idx++}";
-                whereClauses.Add($"a.tag_ids LIKE {pName}");
-                parameters.Add(new SqliteParameter(pName, $"%,{tagId},%"));
+                whereClauses.Add($"EXISTS (SELECT 1 FROM app_tags t WHERE t.app_id = a.app_id AND t.tag_id = {pName})");
+                parameters.Add(new SqliteParameter(pName, tagId));
             }
         }
 
-        // Tags excluded
+        // Tags excluded (indexed via app_tags)
         if (query.ExcludedTagIds != null && query.ExcludedTagIds.Count > 0)
         {
             var idx = 0;
             foreach (var tagId in query.ExcludedTagIds)
             {
                 var pName = $"@excTag{idx++}";
-                whereClauses.Add($"(a.tag_ids IS NULL OR a.tag_ids NOT LIKE {pName})");
-                parameters.Add(new SqliteParameter(pName, $"%,{tagId},%"));
+                whereClauses.Add($"NOT EXISTS (SELECT 1 FROM app_tags t WHERE t.app_id = a.app_id AND t.tag_id = {pName})");
+                parameters.Add(new SqliteParameter(pName, tagId));
             }
         }
 
@@ -725,16 +800,78 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
             whereClauses.Add($"a.app_id IN ({idList})");
         }
 
-        // Release window: the indexed column narrows the rows first, the exact check (shared with the Steam results) decides
+        // Release window: pure indexed SQL path whenever release_date_utc is populated, UDF fallback only for null UTC
         if (query.Released.HasValue)
         {
             var nowUtc = DateTime.UtcNow;
             connection.CreateFunction("bs_released",
                 (string? text, long? utc) => Search.SearchPipeline.IsReleased(text, utc, nowUtc));
             whereClauses.Add(query.Released.Value
-                ? "(a.release_date_utc <= @nowUtc AND bs_released(a.release_date_text, a.release_date_utc))"
-                : "NOT bs_released(a.release_date_text, a.release_date_utc)");
+                ? "((a.release_date_utc IS NOT NULL AND a.release_date_utc <= @nowUtc) OR (a.release_date_utc IS NULL AND bs_released(a.release_date_text, a.release_date_utc)))"
+                : "((a.release_date_utc IS NOT NULL AND a.release_date_utc > @nowUtc) OR (a.release_date_utc IS NULL AND NOT bs_released(a.release_date_text, a.release_date_utc)))");
             parameters.Add(new SqliteParameter("@nowUtc", new DateTimeOffset(nowUtc).ToUnixTimeSeconds()));
+        }
+
+        if (query.MinReleaseDateUtc.HasValue)
+        {
+            whereClauses.Add("(a.release_date_utc IS NOT NULL AND a.release_date_utc >= @minReleaseUtc)");
+            parameters.Add(new SqliteParameter("@minReleaseUtc", query.MinReleaseDateUtc.Value));
+        }
+
+        // Instant SQLite disk size & hardware filters (<30ms, zero rate limits)
+        if (query.MaxSizeMb is > 0)
+        {
+            whereClauses.Add("(a.storage_mb IS NOT NULL AND a.storage_mb > 0 AND a.storage_mb <= @maxSizeMb)");
+            parameters.Add(new SqliteParameter("@maxSizeMb", query.MaxSizeMb.Value));
+        }
+
+        if (query.MeetsRecommended)
+        {
+            whereClauses.Add("(a.rec_ram_mb IS NOT NULL OR a.rec_gpu_score IS NOT NULL OR a.rec_cpu_score IS NOT NULL OR a.rec_vram_mb IS NOT NULL)");
+            if (query.LocalRamMb > 0)
+            {
+                whereClauses.Add("(a.rec_ram_mb IS NULL OR a.rec_ram_mb <= @localRamMb)");
+                parameters.Add(new SqliteParameter("@localRamMb", query.LocalRamMb));
+            }
+            if (query.LocalVramMb > 0)
+            {
+                whereClauses.Add("(a.rec_vram_mb IS NULL OR a.rec_vram_mb <= @localVramMb)");
+                parameters.Add(new SqliteParameter("@localVramMb", query.LocalVramMb));
+            }
+            if (query.LocalCpuScore > 0)
+            {
+                whereClauses.Add("(a.rec_cpu_score IS NULL OR a.rec_cpu_score <= @localCpuScore)");
+                parameters.Add(new SqliteParameter("@localCpuScore", query.LocalCpuScore));
+            }
+            if (query.LocalGpuScore > 0)
+            {
+                whereClauses.Add("(a.rec_gpu_score IS NULL OR a.rec_gpu_score <= @localGpuScore)");
+                parameters.Add(new SqliteParameter("@localGpuScore", query.LocalGpuScore));
+            }
+        }
+        else if (query.MeetsMinimum)
+        {
+            whereClauses.Add("(a.min_ram_mb IS NOT NULL OR a.min_gpu_score IS NOT NULL OR a.min_cpu_score IS NOT NULL OR a.min_vram_mb IS NOT NULL)");
+            if (query.LocalRamMb > 0)
+            {
+                whereClauses.Add("(a.min_ram_mb IS NULL OR a.min_ram_mb <= @localRamMb)");
+                parameters.Add(new SqliteParameter("@localRamMb", query.LocalRamMb));
+            }
+            if (query.LocalVramMb > 0)
+            {
+                whereClauses.Add("(a.min_vram_mb IS NULL OR a.min_vram_mb <= @localVramMb)");
+                parameters.Add(new SqliteParameter("@localVramMb", query.LocalVramMb));
+            }
+            if (query.LocalCpuScore > 0)
+            {
+                whereClauses.Add("(a.min_cpu_score IS NULL OR a.min_cpu_score <= @localCpuScore)");
+                parameters.Add(new SqliteParameter("@localCpuScore", query.LocalCpuScore));
+            }
+            if (query.LocalGpuScore > 0)
+            {
+                whereClauses.Add("(a.min_gpu_score IS NULL OR a.min_gpu_score <= @localGpuScore)");
+                parameters.Add(new SqliteParameter("@localGpuScore", query.LocalGpuScore));
+            }
         }
 
         var fromClause = hasFts
@@ -750,42 +887,49 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
             ? "WHERE " + string.Join(" AND ", whereClauses)
             : string.Empty;
 
-        // 1. Total count
+        // 1. Total count + single-pass hidden count (avoiding a second full table scan)
         int totalCount = 0;
-        using (var countCmd = connection.CreateCommand())
+        int hiddenCount = 0;
+        bool computeHidden = query.HideAdult == true || query.NoDrm == true;
+        if (computeHidden)
         {
+            var baseClauses = whereClauses
+                .Where(c => c != "a.is_nsfw = 0" && !c.Contains("a.has_drm"))
+                .ToList();
+            var baseWhereSql = baseClauses.Count > 0
+                ? "WHERE " + string.Join(" AND ", baseClauses)
+                : string.Empty;
+            var hiddenPredicateParts = new List<string>();
+            if (query.HideAdult == true) hiddenPredicateParts.Add("a.is_nsfw = 0");
+            if (query.NoDrm == true) hiddenPredicateParts.Add("(a.has_drm = 0 AND (a.drm_name IS NULL OR a.drm_name = ''))");
+            var passPredicate = string.Join(" AND ", hiddenPredicateParts);
+
+            using var countCmd = connection.CreateCommand();
+            countCmd.CommandText = $"""
+                SELECT
+                    COUNT(*),
+                    COALESCE(SUM(CASE WHEN {passPredicate} THEN 1 ELSE 0 END), 0)
+                {fromClause} {baseWhereSql};
+                """;
+            foreach (var p in parameters) countCmd.Parameters.Add(p);
+
+            using var reader = await countCmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+            if (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                var unfilteredTotal = reader.IsDBNull(0) ? 0 : reader.GetInt32(0);
+                totalCount = reader.IsDBNull(1) ? 0 : reader.GetInt32(1);
+                hiddenCount = Math.Max(0, unfilteredTotal - totalCount);
+            }
+        }
+        else
+        {
+            using var countCmd = connection.CreateCommand();
             countCmd.CommandText = $"SELECT COUNT(*) {fromClause} {whereSql};";
             foreach (var p in parameters) countCmd.Parameters.Add(p);
 
             var countRes = await countCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
             if (countRes is long l) totalCount = (int)l;
             else if (countRes is int i) totalCount = i;
-        }
-
-        // Hidden count calculation (unfiltered total - totalCount)
-        int hiddenCount = 0;
-        if (query.HideAdult == true || query.NoDrm == true)
-        {
-            var unfilteredClauses = whereClauses
-                .Where(c => c != "a.is_nsfw = 0" && !c.Contains("a.has_drm"))
-                .ToList();
-
-            var unfilteredWhereSql = unfilteredClauses.Count > 0
-                ? "WHERE " + string.Join(" AND ", unfilteredClauses)
-                : string.Empty;
-
-            using (var unfilterCmd = connection.CreateCommand())
-            {
-                unfilterCmd.CommandText = $"SELECT COUNT(*) {fromClause} {unfilteredWhereSql};";
-                foreach (var p in parameters) unfilterCmd.Parameters.Add(new SqliteParameter(p.ParameterName, p.Value));
-
-                var unfilterRes = await unfilterCmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
-                int unfilteredTotal = 0;
-                if (unfilterRes is long ul) unfilteredTotal = (int)ul;
-                else if (unfilterRes is int ui) unfilteredTotal = ui;
-
-                hiddenCount = Math.Max(0, unfilteredTotal - totalCount);
-            }
         }
 
         // 2. Sorting
@@ -795,6 +939,10 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
             : null;
         if (downloadsRank != null) parameters.Add(new SqliteParameter("@downloadsRank", downloadsRank));
 
+        var replayTagList = query.ReplayabilityTagIds is { Count: > 0 } customReplay
+            ? string.Join(',', customReplay.Where(id => id > 0))
+            : "1716,3959,42804,1091588,1759,5125,3810,1662,4711,1669,9,1685,3843";
+
         var sortSql = (query.SortBy ?? string.Empty).ToLowerInvariant() switch
         {
             // RestrictToAppIds holds the community-downloads ranking, most downloaded first
@@ -803,6 +951,8 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
             "released" => $"ORDER BY a.release_date_utc {dir} NULLS LAST, a.app_id {dir}",
             "modified" or "last_modified" => $"ORDER BY a.last_modified {dir}, a.app_id {dir}",
             "reviews" or "rating" => $"ORDER BY (CASE WHEN a.review_percent >= 100 THEN 99 ELSE a.review_percent END) {dir} NULLS LAST, a.review_count DESC NULLS LAST, a.app_id {dir}",
+            "hiddengems" => $"ORDER BY (CASE WHEN COALESCE(a.review_percent, 0) >= 85 AND COALESCE(a.review_count, 0) BETWEEN 30 AND 8000 AND EXISTS (SELECT 1 FROM app_tags rt WHERE rt.app_id = a.app_id AND rt.tag_id IN ({replayTagList})) THEN 0 WHEN COALESCE(a.review_percent, 0) >= 85 AND COALESCE(a.review_count, 0) BETWEEN 30 AND 8000 THEN 1 WHEN COALESCE(a.review_percent, 0) >= 80 AND COALESCE(a.review_count, 0) BETWEEN 15 AND 15000 AND EXISTS (SELECT 1 FROM app_tags rt WHERE rt.app_id = a.app_id AND rt.tag_id IN ({replayTagList})) THEN 2 WHEN COALESCE(a.review_percent, 0) >= 80 AND COALESCE(a.review_count, 0) BETWEEN 10 AND 15000 THEN 3 ELSE 4 END) ASC, (CASE WHEN a.review_percent >= 100 THEN 99 ELSE COALESCE(a.review_percent, 0) END) DESC, COALESCE(a.review_count, 0) ASC, a.app_id ASC",
+            "deckcompatdate" or "deck" => $"ORDER BY a.release_date_utc {dir} NULLS LAST, a.app_id {dir}",
             "reviewcount" or "reviews_count" => $"ORDER BY a.review_count {dir} NULLS LAST, a.app_id {dir}",
             "price" => $"ORDER BY (CASE WHEN a.price_cents IS NOT NULL THEN a.price_cents WHEN a.price_text IS NULL OR a.price_text = '' THEN 999999 WHEN LOWER(a.price_text) LIKE '%free%' OR LOWER(a.price_text) LIKE '%gratis%' THEN 0 ELSE CAST(REPLACE(REPLACE(REPLACE(a.price_text, '$', ''), '€', ''), ',', '.') AS REAL) * 100 END) {dir}, a.release_date_utc DESC NULLS LAST, a.app_id {dir}",
             "discount" => $"ORDER BY a.discount_percent {dir}, a.app_id {dir}",
@@ -902,8 +1052,6 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
         try
         {
             SqliteConnection.ClearAllPools();
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
 
             // 1. Copy candidate to staging
             SafeFileCopy(sqliteFilePath, stagingPath, overwrite: true);
@@ -1005,6 +1153,12 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
     /// <inheritdoc />
     public async Task<CatalogCompleteness> GetCompletenessAsync(CancellationToken ct = default)
     {
+        var cached = _completenessCache;
+        if (cached != null && (DateTimeOffset.UtcNow - _completenessCachedAt) < TimeSpan.FromMinutes(10))
+        {
+            return cached;
+        }
+
         await InitializeAsync(ct).ConfigureAwait(false);
 
         using var connection = new SqliteConnection(_connectionString);
@@ -1074,7 +1228,7 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
 
             bool identityComplete = isIdentityExplicit || (expectedApps > 0 && total >= (int)(expectedApps * 0.95)) || (expectedApps == 0 && total >= 50_000);
 
-            return new CatalogCompleteness
+            var completeness = new CatalogCompleteness
             {
                 IdentityComplete = identityComplete,
                 SnapshotVersion = snapshotVer,
@@ -1087,6 +1241,9 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
                 TagsCoverage = (double)withTags / total,
                 GenresComplete = false
             };
+            _completenessCache = completeness;
+            _completenessCachedAt = DateTimeOffset.UtcNow;
+            return completeness;
         }
 
         return CatalogCompleteness.Empty;
@@ -1110,6 +1267,7 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
         cmd.Parameters.AddWithValue("@key", key);
         cmd.Parameters.AddWithValue("@value", value);
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        _completenessCache = null;
     }
 
     /// <inheritdoc />
@@ -1140,17 +1298,97 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
         using var connection = new SqliteConnection(_connectionString);
         await connection.OpenAsync(ct).ConfigureAwait(false);
 
-        foreach (var tagId in distinct)
+        using var cmd = connection.CreateCommand();
+        var paramNames = new List<string>(distinct.Count);
+        for (int i = 0; i < distinct.Count; i++)
         {
-            ct.ThrowIfCancellationRequested();
-            using var cmd = connection.CreateCommand();
-            cmd.CommandText = "SELECT COUNT(*) FROM apps WHERE tag_ids LIKE @pat";
-            cmd.Parameters.AddWithValue("@pat", $"%,{tagId},%");
-            var scalar = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
-            result[tagId] = scalar != null && scalar != DBNull.Value ? Convert.ToInt32(scalar) : 0;
+            var pName = $"@t{i}";
+            paramNames.Add(pName);
+            cmd.Parameters.AddWithValue(pName, distinct[i]);
+            result[distinct[i]] = 0;
+        }
+
+        cmd.CommandText = $"SELECT tag_id, COUNT(*) FROM app_tags WHERE tag_id IN ({string.Join(',', paramNames)}) GROUP BY tag_id;";
+        using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            result[reader.GetInt32(0)] = reader.GetInt32(1);
         }
 
         return result;
+    }
+
+    private static async Task SyncAppTagsAsync(
+        SqliteConnection connection,
+        SqliteTransaction transaction,
+        uint appId,
+        IReadOnlyList<int> tagIds,
+        CancellationToken ct)
+    {
+        using (var delCmd = connection.CreateCommand())
+        {
+            delCmd.Transaction = transaction;
+            delCmd.CommandText = "DELETE FROM app_tags WHERE app_id = @id;";
+            delCmd.Parameters.AddWithValue("@id", appId);
+            await delCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+
+        using var insCmd = connection.CreateCommand();
+        insCmd.Transaction = transaction;
+        insCmd.CommandText = "INSERT OR IGNORE INTO app_tags (tag_id, app_id) VALUES (@tid, @aid);";
+        var pTid = insCmd.Parameters.Add("@tid", SqliteType.Integer);
+        var pAid = insCmd.Parameters.Add("@aid", SqliteType.Integer);
+        pAid.Value = appId;
+
+        foreach (var tid in tagIds.Distinct())
+        {
+            pTid.Value = tid;
+            await insCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private static async Task BackfillAppTagsIfNeededAsync(SqliteConnection connection, CancellationToken ct)
+    {
+        using var countCmd = connection.CreateCommand();
+        countCmd.CommandText = "SELECT 1 FROM app_tags LIMIT 1;";
+        if (await countCmd.ExecuteScalarAsync(ct).ConfigureAwait(false) != null)
+            return;
+
+        using var readCmd = connection.CreateCommand();
+        readCmd.CommandText = "SELECT app_id, tag_ids FROM apps WHERE tag_ids IS NOT NULL AND tag_ids != '';";
+        var pending = new List<(uint appId, string tags)>();
+        using (var reader = await readCmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+        {
+            while (await reader.ReadAsync(ct).ConfigureAwait(false))
+            {
+                pending.Add(((uint)reader.GetInt64(0), reader.GetString(1)));
+            }
+        }
+
+        if (pending.Count == 0) return;
+
+        using var tx = connection.BeginTransaction();
+        using var insCmd = connection.CreateCommand();
+        insCmd.Transaction = tx;
+        insCmd.CommandText = "INSERT OR IGNORE INTO app_tags (tag_id, app_id) VALUES (@tid, @aid);";
+        var pTid = insCmd.Parameters.Add("@tid", SqliteType.Integer);
+        var pAid = insCmd.Parameters.Add("@aid", SqliteType.Integer);
+
+        foreach (var (appId, tags) in pending)
+        {
+            pAid.Value = appId;
+            var parts = tags.Split(',', StringSplitOptions.RemoveEmptyEntries);
+            foreach (var part in parts)
+            {
+                if (int.TryParse(part, NumberStyles.Integer, CultureInfo.InvariantCulture, out var tid))
+                {
+                    pTid.Value = tid;
+                    await insCmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                }
+            }
+        }
+
+        await tx.CommitAsync(ct).ConfigureAwait(false);
     }
 
     private static CatalogAppItem ReadApp(SqliteDataReader reader)
@@ -1274,6 +1512,16 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
         }
         catch { }
 
+        int? ReadOptInt(string col)
+        {
+            try
+            {
+                var ord = reader.GetOrdinal(col);
+                return ord >= 0 && !reader.IsDBNull(ord) ? reader.GetInt32(ord) : null;
+            }
+            catch { return null; }
+        }
+
         return new CatalogAppItem
         {
             AppId = appId,
@@ -1310,7 +1558,17 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
             HasAccount = !string.IsNullOrWhiteSpace(accountName) || hasExternalLauncher,
             EulaName = eulaName,
             HasEula = !string.IsNullOrWhiteSpace(eulaName),
-            IsEnriched = true
+            StorageMb = ReadOptInt("storage_mb"),
+            MinRamMb = ReadOptInt("min_ram_mb"),
+            RecRamMb = ReadOptInt("rec_ram_mb"),
+            MinVramMb = ReadOptInt("min_vram_mb"),
+            RecVramMb = ReadOptInt("rec_vram_mb"),
+            MinCpuScore = ReadOptInt("min_cpu_score"),
+            RecCpuScore = ReadOptInt("rec_cpu_score"),
+            MinGpuScore = ReadOptInt("min_gpu_score"),
+            RecGpuScore = ReadOptInt("rec_gpu_score"),
+            SteamDeckCompat = ReadOptInt("steam_deck_compat") ?? 0,
+            IsEnriched = isEnriched || ReadOptInt("storage_mb").HasValue
         };
     }
 
@@ -1371,7 +1629,17 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
                     anticheat_name = COALESCE(@antiCheat, anticheat_name),
                     account_name = COALESCE(@account, account_name),
                     eula_name = COALESCE(@eula, eula_name),
-                    is_enriched = CASE WHEN @isEnriched = 1 THEN 1 ELSE is_enriched END
+                    is_enriched = CASE WHEN @isEnriched = 1 THEN 1 ELSE is_enriched END,
+                    storage_mb = COALESCE(@storageMb, storage_mb),
+                    min_ram_mb = COALESCE(@minRamMb, min_ram_mb),
+                    rec_ram_mb = COALESCE(@recRamMb, rec_ram_mb),
+                    min_vram_mb = COALESCE(@minVramMb, min_vram_mb),
+                    rec_vram_mb = COALESCE(@recVramMb, rec_vram_mb),
+                    min_cpu_score = COALESCE(@minCpuScore, min_cpu_score),
+                    rec_cpu_score = COALESCE(@recCpuScore, rec_cpu_score),
+                    min_gpu_score = COALESCE(@minGpuScore, min_gpu_score),
+                    rec_gpu_score = COALESCE(@recGpuScore, rec_gpu_score),
+                    steam_deck_compat = COALESCE(@deckCompat, steam_deck_compat)
                 WHERE app_id = @id;
                 """;
 
@@ -1394,30 +1662,59 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
             var pAccount = cmd.Parameters.Add("@account", SqliteType.Text);
             var pEula = cmd.Parameters.Add("@eula", SqliteType.Text);
             var pIsEnriched = cmd.Parameters.Add("@isEnriched", SqliteType.Integer);
+            var pStorageMb = cmd.Parameters.Add("@storageMb", SqliteType.Integer);
+            var pMinRamMb = cmd.Parameters.Add("@minRamMb", SqliteType.Integer);
+            var pRecRamMb = cmd.Parameters.Add("@recRamMb", SqliteType.Integer);
+            var pMinVramMb = cmd.Parameters.Add("@minVramMb", SqliteType.Integer);
+            var pRecVramMb = cmd.Parameters.Add("@recVramMb", SqliteType.Integer);
+            var pMinCpu = cmd.Parameters.Add("@minCpuScore", SqliteType.Integer);
+            var pRecCpu = cmd.Parameters.Add("@recCpuScore", SqliteType.Integer);
+            var pMinGpu = cmd.Parameters.Add("@minGpuScore", SqliteType.Integer);
+            var pRecGpu = cmd.Parameters.Add("@recGpuScore", SqliteType.Integer);
+            var pDeck = cmd.Parameters.Add("@deckCompat", SqliteType.Integer);
 
-            foreach (var item in batch)
+            foreach (var app in batch)
             {
-                pId.Value = item.AppId;
-                pTags.Value = (object?)item.TagIds ?? DBNull.Value;
-                pRel.Value = (object?)item.ReleaseDateUtc ?? DBNull.Value;
-                pPrice.Value = (object?)item.PriceCents ?? DBNull.Value;
-                pRevPct.Value = (object?)item.ReviewPercent ?? DBNull.Value;
-                pRevCnt.Value = (object?)item.ReviewCount ?? DBNull.Value;
-                pWin.Value = item.HasWindows ? 1 : 0;
-                pMac.Value = item.HasMac ? 1 : 0;
-                pLin.Value = item.HasLinux ? 1 : 0;
-                pNsfw.Value = item.IsNsfw ? 1 : 0;
-                pDrm.Value = (object?)item.DrmName ?? DBNull.Value;
-                pLauncher.Value = (object?)item.LauncherName ?? DBNull.Value;
-                pDlc.Value = (object?)item.DlcCount ?? DBNull.Value;
-                pRelText.Value = (object?)item.ReleaseDateText ?? DBNull.Value;
-                pPriceText.Value = (object?)item.PriceText ?? DBNull.Value;
-                pAntiCheat.Value = (object?)item.AntiCheatName ?? DBNull.Value;
-                pAccount.Value = (object?)item.AccountName ?? DBNull.Value;
-                pEula.Value = (object?)item.EulaName ?? DBNull.Value;
-                pIsEnriched.Value = item.IsEnriched ? 1 : 0;
+                pId.Value = app.AppId;
+                pTags.Value = (object?)app.TagIds ?? DBNull.Value;
+                pRel.Value = (object?)app.ReleaseDateUtc ?? DBNull.Value;
+                pPrice.Value = (object?)app.PriceCents ?? DBNull.Value;
+                pRevPct.Value = (object?)app.ReviewPercent ?? DBNull.Value;
+                pRevCnt.Value = (object?)app.ReviewCount ?? DBNull.Value;
+                pWin.Value = app.HasWindows ? 1 : 0;
+                pMac.Value = app.HasMac ? 1 : 0;
+                pLin.Value = app.HasLinux ? 1 : 0;
+                pNsfw.Value = app.IsNsfw ? 1 : 0;
+                pDrm.Value = (object?)app.DrmName ?? DBNull.Value;
+                pLauncher.Value = (object?)app.LauncherName ?? DBNull.Value;
+                pDlc.Value = (object?)app.DlcCount ?? DBNull.Value;
+                pRelText.Value = (object?)app.ReleaseDateText ?? DBNull.Value;
+                pPriceText.Value = (object?)app.PriceText ?? DBNull.Value;
+                pAntiCheat.Value = (object?)app.AntiCheatName ?? DBNull.Value;
+                pAccount.Value = (object?)app.AccountName ?? DBNull.Value;
+                pEula.Value = (object?)app.EulaName ?? DBNull.Value;
+                pIsEnriched.Value = app.IsEnriched ? 1 : 0;
+                pStorageMb.Value = (object?)app.StorageMb ?? DBNull.Value;
+                pMinRamMb.Value = (object?)app.MinRamMb ?? DBNull.Value;
+                pRecRamMb.Value = (object?)app.RecRamMb ?? DBNull.Value;
+                pMinVramMb.Value = (object?)app.MinVramMb ?? DBNull.Value;
+                pRecVramMb.Value = (object?)app.RecVramMb ?? DBNull.Value;
+                pMinCpu.Value = (object?)app.MinCpuScore ?? DBNull.Value;
+                pRecCpu.Value = (object?)app.RecCpuScore ?? DBNull.Value;
+                pMinGpu.Value = (object?)app.MinGpuScore ?? DBNull.Value;
+                pRecGpu.Value = (object?)app.RecGpuScore ?? DBNull.Value;
+                pDeck.Value = (object?)app.SteamDeckCompat ?? DBNull.Value;
 
                 await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(app.TagIds))
+                {
+                    var parsed = app.TagIds.Split(',', StringSplitOptions.RemoveEmptyEntries)
+                        .Select(s => int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v : -1)
+                        .Where(v => v >= 0)
+                        .ToList();
+                    if (parsed.Count > 0)
+                        await SyncAppTagsAsync(connection, tx, app.AppId, parsed, ct).ConfigureAwait(false);
+                }
             }
 
             await tx.CommitAsync(ct).ConfigureAwait(false);
@@ -1475,6 +1772,135 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
         {
             _lock.Release();
         }
+    }
+
+    /// <inheritdoc />
+    public async Task UpdateAppSpecsBatchAsync(IEnumerable<AppSpecsEnrichment> batch, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(batch);
+        await InitializeAsync(ct).ConfigureAwait(false);
+
+        await _lock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            using var connection = new SqliteConnection(_connectionString);
+            await connection.OpenAsync(ct).ConfigureAwait(false);
+
+            using var tx = connection.BeginTransaction();
+            using var cmd = connection.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                UPDATE apps SET
+                    storage_mb = COALESCE(@storageMb, storage_mb),
+                    dlc_count = CASE WHEN @dlc IS NOT NULL AND @dlc > 0 THEN @dlc ELSE dlc_count END,
+                    eula_name = COALESCE(@eula, eula_name),
+                    drm_name = COALESCE(@drm, drm_name),
+                    has_drm = CASE WHEN @drm IS NOT NULL AND @drm != '' THEN 1 ELSE has_drm END,
+                    launcher_name = COALESCE(@launcher, launcher_name),
+                    has_external_launcher = CASE WHEN @launcher IS NOT NULL AND @launcher != '' THEN 1 ELSE has_external_launcher END,
+                    anticheat_name = COALESCE(@antiCheat, anticheat_name),
+                    account_name = COALESCE(@account, account_name),
+                    min_ram_mb = COALESCE(@minRamMb, min_ram_mb),
+                    rec_ram_mb = COALESCE(@recRamMb, rec_ram_mb),
+                    min_vram_mb = COALESCE(@minVramMb, min_vram_mb),
+                    rec_vram_mb = COALESCE(@recVramMb, rec_vram_mb),
+                    min_cpu_score = COALESCE(@minCpuScore, min_cpu_score),
+                    rec_cpu_score = COALESCE(@recCpuScore, rec_cpu_score),
+                    min_gpu_score = COALESCE(@minGpuScore, min_gpu_score),
+                    rec_gpu_score = COALESCE(@recGpuScore, rec_gpu_score),
+                    steam_deck_compat = CASE WHEN @deckCompat IS NOT NULL AND @deckCompat > 0 THEN @deckCompat ELSE steam_deck_compat END,
+                    is_enriched = 1
+                WHERE app_id = @id;
+                """;
+
+            var pId = cmd.Parameters.Add("@id", SqliteType.Integer);
+            var pStorage = cmd.Parameters.Add("@storageMb", SqliteType.Integer);
+            var pDlc = cmd.Parameters.Add("@dlc", SqliteType.Integer);
+            var pEula = cmd.Parameters.Add("@eula", SqliteType.Text);
+            var pDrm = cmd.Parameters.Add("@drm", SqliteType.Text);
+            var pLauncher = cmd.Parameters.Add("@launcher", SqliteType.Text);
+            var pAntiCheat = cmd.Parameters.Add("@antiCheat", SqliteType.Text);
+            var pAccount = cmd.Parameters.Add("@account", SqliteType.Text);
+            var pMinRam = cmd.Parameters.Add("@minRamMb", SqliteType.Integer);
+            var pRecRam = cmd.Parameters.Add("@recRamMb", SqliteType.Integer);
+            var pMinVram = cmd.Parameters.Add("@minVramMb", SqliteType.Integer);
+            var pRecVram = cmd.Parameters.Add("@recVramMb", SqliteType.Integer);
+            var pMinCpu = cmd.Parameters.Add("@minCpuScore", SqliteType.Integer);
+            var pRecCpu = cmd.Parameters.Add("@recCpuScore", SqliteType.Integer);
+            var pMinGpu = cmd.Parameters.Add("@minGpuScore", SqliteType.Integer);
+            var pRecGpu = cmd.Parameters.Add("@recGpuScore", SqliteType.Integer);
+            var pDeck = cmd.Parameters.Add("@deckCompat", SqliteType.Integer);
+
+            foreach (var item in batch)
+            {
+                pId.Value = item.AppId;
+                pStorage.Value = (object?)item.StorageMb ?? DBNull.Value;
+                pDlc.Value = (object?)item.DlcCount ?? DBNull.Value;
+                pEula.Value = (object?)item.EulaName ?? DBNull.Value;
+                pDrm.Value = (object?)item.DrmName ?? DBNull.Value;
+                pLauncher.Value = (object?)item.LauncherName ?? DBNull.Value;
+                pAntiCheat.Value = (object?)item.AntiCheatName ?? DBNull.Value;
+                pAccount.Value = (object?)item.AccountName ?? DBNull.Value;
+                pMinRam.Value = (object?)item.MinRamMb ?? DBNull.Value;
+                pRecRam.Value = (object?)item.RecRamMb ?? DBNull.Value;
+                pMinVram.Value = (object?)item.MinVramMb ?? DBNull.Value;
+                pRecVram.Value = (object?)item.RecVramMb ?? DBNull.Value;
+                pMinCpu.Value = (object?)item.MinCpuScore ?? DBNull.Value;
+                pRecCpu.Value = (object?)item.RecCpuScore ?? DBNull.Value;
+                pMinGpu.Value = (object?)item.MinGpuScore ?? DBNull.Value;
+                pRecGpu.Value = (object?)item.RecGpuScore ?? DBNull.Value;
+                pDeck.Value = (object?)item.SteamDeckCompat ?? DBNull.Value;
+                await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+
+            await tx.CommitAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _lock.Release();
+        }
+    }
+
+    /// <inheritdoc />
+    public async Task<int> GetSpecsPopulatedCountAsync(CancellationToken ct = default)
+    {
+        await InitializeAsync(ct).ConfigureAwait(false);
+
+        using var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync(ct).ConfigureAwait(false);
+
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM apps WHERE storage_mb IS NOT NULL AND storage_mb > 0;";
+        var res = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false);
+        return res is long l ? (int)l : Convert.ToInt32(res, CultureInfo.InvariantCulture);
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyList<uint>> GetUnpopulatedSpecAppIdsAsync(int limit, CancellationToken ct = default)
+    {
+        await InitializeAsync(ct).ConfigureAwait(false);
+
+        using var connection = new SqliteConnection(_connectionString);
+        await connection.OpenAsync(ct).ConfigureAwait(false);
+
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = """
+            SELECT app_id FROM apps
+            WHERE (storage_mb IS NULL OR storage_mb = 0)
+              AND has_windows = 1
+            ORDER BY COALESCE(review_count, 0) DESC, last_modified DESC, app_id ASC
+            LIMIT @limit;
+            """;
+        cmd.Parameters.AddWithValue("@limit", Math.Max(1, limit));
+
+        var list = new List<uint>();
+        using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false))
+        {
+            list.Add((uint)reader.GetInt64(0));
+        }
+
+        return list;
     }
 
     public void Dispose()

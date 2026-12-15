@@ -19,6 +19,14 @@ public record EmulatorOptionInfo
     public required string BadgeText { get; init; }
     public int PositiveVotes { get; init; }
     public int NegativeVotes { get; init; }
+    public int LastWeekPositiveVotes { get; init; }
+    public int LastWeekNegativeVotes { get; init; }
+    public int LastWeekTotalVotes => LastWeekPositiveVotes + LastWeekNegativeVotes;
+    public bool HasLastWeekTrend => LastWeekTotalVotes > 0;
+    public bool IsLastWeekMajorityPositive => LastWeekPositiveVotes >= LastWeekNegativeVotes;
+    public int LastWeekMajorityPercent => LastWeekTotalVotes > 0
+        ? (int)Math.Round((IsLastWeekMajorityPositive ? LastWeekPositiveVotes : LastWeekNegativeVotes) * 100.0 / LastWeekTotalVotes)
+        : 0;
     public int TotalVotes => PositiveVotes + NegativeVotes;
     public bool HasEnoughVotesForScore => TotalVotes >= 10;
     public double ScorePercentage => TotalVotes > 0
@@ -42,6 +50,37 @@ public interface IEmulatorRatingService
     /// Submits a vote (positive or negative) for a specific emulator option on a game.
     /// </summary>
     Task<bool> SubmitVoteAsync(uint appId, string optionId, bool isPositive, CancellationToken ct = default);
+
+    /// <summary>
+    /// Submits a vote (positive or negative) scoped to a specific emulator version.
+    /// </summary>
+    Task<bool> SubmitVoteAsync(uint appId, string optionId, bool isPositive, string? emulatorVersion, CancellationToken ct = default)
+        => SubmitVoteAsync(appId, optionId, isPositive, ct);
+
+    /// <summary>
+    /// Returns true when community votes across the recent emulator versions have a strict positive majority.
+    /// </summary>
+    bool IsCommunityTested(uint appId, IReadOnlyCollection<string> recentVersions) => false;
+
+    /// <summary>
+    /// Syncs remote ratings (best effort) and evaluates whether the app is community tested across recent versions.
+    /// </summary>
+    Task<bool> IsCommunityTestedAsync(uint appId, IReadOnlyCollection<string> recentVersions, CancellationToken ct = default)
+        => Task.FromResult(IsCommunityTested(appId, recentVersions));
+
+    /// <summary>
+    /// Evaluates the tri-state BlueStar community emulator verdict (Works / DoesNotWork / Unknown).
+    /// </summary>
+    CommunityEmulatorVerdict GetCommunityVerdict(uint appId, IReadOnlyCollection<string> recentVersions)
+        => IsCommunityTested(appId, recentVersions) ? CommunityEmulatorVerdict.Works : CommunityEmulatorVerdict.Unknown;
+
+    /// <summary>
+    /// Syncs remote ratings (best effort) and returns the tri-state BlueStar community emulator verdict.
+    /// </summary>
+    async Task<CommunityEmulatorVerdict> GetCommunityVerdictAsync(uint appId, IReadOnlyCollection<string> recentVersions, CancellationToken ct = default)
+        => await IsCommunityTestedAsync(appId, recentVersions, ct).ConfigureAwait(false)
+            ? CommunityEmulatorVerdict.Works
+            : CommunityEmulatorVerdict.Unknown;
 
     /// <summary>
     /// Checks whether the user has already submitted a feedback vote for this instance, option, and specific version.

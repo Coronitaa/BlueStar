@@ -39,7 +39,7 @@ BlueStar stores the following data **locally on your computer only** (never tran
 |------|---------|----------|
 | **Application settings** | Language preference, UI configuration, feature toggles | `%APPDATA%\BlueStar\settings.json` |
 | **Game library metadata** | Names, paths, and configurations of managed game instances | `%APPDATA%\BlueStar\` |
-| **Catalog database** | Offline copy of game metadata for search and browsing | `%APPDATA%\BlueStar\catalog.sqlite` |
+| **Catalog database** | Offline copy of game metadata for search and browsing | `%APPDATA%\BlueStar\catalog.db` |
 | **Log files** | Diagnostic logs for troubleshooting errors | `%APPDATA%\BlueStar\logs\` |
 | **WebView2 browsing data** | Cached web content and cookies from embedded Steam store views | `%APPDATA%\BlueStar\webview\` |
 | **API keys** | User-provided API credentials for depot services | `%APPDATA%\BlueStar\settings.json` (encrypted via Windows DPAPI) |
@@ -52,11 +52,13 @@ BlueStar communicates with the following **third-party services** when you use s
 |---------|-----------|-----------|---------|
 | **Steam CDN / Steam API** | When downloading game depots or viewing store pages | Steam account session tokens (if logged in), requested depot/manifest IDs | Downloading game content and metadata |
 | **DepotBox API** (`depotbox.lol`) | When browsing catalog or checking game availability | Search queries, API key | Game availability lookups |
-| **GitHub API** (`api.github.com`) | When checking for application updates | Application version number | Update notifications |
+| **GitHub API & Admin Catalog** (`api.github.com`, `coronitaa.github.io/bluestar`) | App/ReFix updates and curated catalog presets | Application version number (update checks only) | Update notifications and curated presets |
+| **Community Stats Worker** (`bluestar-api-worker.blustar.workers.dev`) | **Opt-in only** (disabled by default in Settings) | AppID, canonical game title, and session minutes (3+ min) | Community download rankings when opted in |
+| **Emulator Ratings Worker** (`bluestar-emulator-ratings.blustar.workers.dev`) | Only when opening emulator options or casting a vote | AppID, emulator option ID, emulator version, and +/- vote | Community compatibility scores |
 | **Steam Store** (via WebView2) | When viewing embedded store pages | Standard web browsing data (cookies, user agent) | Displaying Steam store content inline |
 | **DigiCert Timestamp Server** | During build process only (not at runtime) | File hash for timestamping | Code signing timestamp verification |
 
-**Important:** BlueStar does not operate its own backend servers for data collection. All network requests are made directly to the third-party services listed above, and their respective privacy policies apply.
+**Important:** BlueStar requires no user accounts and collects no personal identifiers (no IP logging, hardware IDs, or profile tracking). Community library/playtime statistics are strictly opt-in (disabled by default). All third-party services follow their own privacy policies.
 
 ---
 

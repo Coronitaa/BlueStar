@@ -157,14 +157,9 @@ public partial class App : Application
             Console.WriteLine($"[FATAL DISPATCHER ERROR] {args.Exception}");
         };
 
-        AppDomain.CurrentDomain.FirstChanceException += (s, args) =>
-        {
-            if (args.Exception is InvalidOperationException ex && ex.Message.Contains("Foreground"))
-            {
-                Log.Fatal(ex, "[FIRST CHANCE FOREGROUND ERROR] {Message}\nStackTrace:\n{StackTrace}", ex.Message, ex.StackTrace);
-                Console.WriteLine($"[FIRST CHANCE FOREGROUND ERROR] {ex.Message}\n{ex.StackTrace}");
-            }
-        };
+        // Track incomplete startups so repeated crashes activate --safe-mode automatically
+        var startupState = new BlueStar.Infrastructure.Services.StartupStateManager();
+        var isSafeMode = startupState.BeginStartup(e.Args);
 
         // Build DI container
         var services = new ServiceCollection();
@@ -194,16 +189,27 @@ public partial class App : Application
         services.AddSingleton<ViewModels.BrowseViewModel>();
         services.AddTransient<ViewModels.DownloadsViewModel>();
         services.AddTransient<ViewModels.SettingsViewModel>();
+        services.AddTransient<ViewModels.BigPictureViewModel>();
         services.AddTransient<ViewModels.AboutViewModel>();
         services.AddTransient<ViewModels.DebugConsoleViewModel>();
         Services = services.BuildServiceProvider();
 
         // Before the first view: styles and views pick the theme brushes up when they are created.
+        var appSettings = Services.GetRequiredService<BlueStar.Infrastructure.Storage.AppSettingsService>();
+        if (appSettings.EnableDebugSystem)
+        {
+            AppDomain.CurrentDomain.FirstChanceException += (_, args) =>
+            {
+                if (args.Exception is InvalidOperationException ex && ex.Message.Contains("Foreground"))
+                    Log.Fatal(ex, "[FIRST CHANCE FOREGROUND ERROR] {Message}\nStackTrace:\n{StackTrace}", ex.Message, ex.StackTrace);
+            };
+        }
+
         Services.GetRequiredService<BlueStar.App.Services.AppearanceService>().Apply(Resources);
-        // Code-driven motion follows the animations setting live.
+        // Code-driven motion follows the animations setting live (disabled in --safe-mode).
         var appearance = Services.GetRequiredService<BlueStar.App.Services.AppearanceService>();
-        BlueStar.App.Helpers.MotionPolicy.SetAppSetting(appearance.AnimationsEnabled);
-        appearance.AnimationsChanged += (_, _) => BlueStar.App.Helpers.MotionPolicy.SetAppSetting(appearance.AnimationsEnabled);
+        BlueStar.App.Helpers.MotionPolicy.SetAppSetting(!isSafeMode && appearance.AnimationsEnabled);
+        appearance.AnimationsChanged += (_, _) => BlueStar.App.Helpers.MotionPolicy.SetAppSetting(!isSafeMode && appearance.AnimationsEnabled);
         // Pages read the live variants from PageLayoutState; the service keeps it current.
         Services.GetRequiredService<BlueStar.App.Services.PageLayoutService>();
 
@@ -279,9 +285,13 @@ public partial class App : Application
         if (MainWindow != null)
         {
             var processAgeMs = (long)(DateTime.Now - System.Diagnostics.Process.GetCurrentProcess().StartTime).TotalMilliseconds;
-            MainWindow.ContentRendered += (_, _) => Log.Information(
-                "Startup: services {Services} ms, main window created {Created} ms, first frame {Frame} ms in OnStartup ({Process} ms since process start)",
-                servicesReadyMs, windowCreatedMs, startupClock.ElapsedMilliseconds, processAgeMs);
+            MainWindow.ContentRendered += (_, _) =>
+            {
+                startupState.MarkFirstFrameSucceeded();
+                Log.Information(
+                    "Startup: services {Services} ms, main window created {Created} ms, first frame {Frame} ms in OnStartup ({Process} ms since process start, SafeMode={SafeMode})",
+                    servicesReadyMs, windowCreatedMs, startupClock.ElapsedMilliseconds, processAgeMs, isSafeMode);
+            };
         }
 
         // The debug console is its own top-level window. Under the old OnLastWindowClose mode,
@@ -433,20 +443,66 @@ public partial class App : Application
             }
         });
 
-        // Background check for updated catalog snapshot
+        // Background weekly catalog snapshot check + fast local PICS size hydration (visible in Tasks bar)
         _ = Task.Run(async () =>
         {
             try
             {
-                await Task.Delay(3000).ConfigureAwait(false);
+                await Task.Delay(1500).ConfigureAwait(false);
                 var snapshotService = Services.GetService<ICatalogSnapshotService>();
-                if (snapshotService != null)
+                var repo = Services.GetService<ILocalCatalogRepository>();
+                var bgTasks = Services.GetService<IBackgroundTaskService>();
+                var settings = Services.GetService<BlueStar.Infrastructure.Storage.AppSettingsService>();
+                var manifestUrl = settings?.CatalogManifestUrl;
+
+                if (snapshotService != null && !string.IsNullOrWhiteSpace(manifestUrl))
                 {
-                    var settings = Services.GetService<BlueStar.Infrastructure.Storage.AppSettingsService>();
-                    var manifestUrl = settings?.CatalogManifestUrl;
-                    if (!string.IsNullOrWhiteSpace(manifestUrl))
+                    bool isDue = await snapshotService.IsWeeklySyncDueAsync().ConfigureAwait(false);
+                    if (isDue)
                     {
-                        await snapshotService.CheckAndUpdateSnapshotAsync(manifestUrl).ConfigureAwait(false);
+                        if (bgTasks != null)
+                        {
+                            var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                            bgTasks.QueueTask(
+                                "Catalog Sync",
+                                "Steam Catalog",
+                                async (taskProgress, ct) =>
+                                {
+                                    try
+                                    {
+                                        var progressAdapter = new Progress<BlueStar.Core.Models.CatalogSyncProgress>(p =>
+                                            taskProgress.Report(new BlueStar.Core.Models.BackgroundTaskProgress(p.Percentage, p.StatusMessage, p.Phase)));
+                                        await snapshotService.CheckAndUpdateSnapshotAsync(manifestUrl, progressAdapter, forceCheck: false, ct).ConfigureAwait(false);
+                                        tcs.TrySetResult();
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        tcs.TrySetException(ex);
+                                        throw;
+                                    }
+                                });
+                            await tcs.Task.ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            await snapshotService.CheckAndUpdateSnapshotAsync(manifestUrl).ConfigureAwait(false);
+                        }
+                    }
+                }
+
+                // If local catalog exists from before Sunday's PICS-enriched build, hydrate top 2,500 games' disk sizes via PICS in ~4s (zero rate limits)
+                if (repo != null && snapshotService != null)
+                {
+                    var totalApps = await repo.GetCountAsync().ConfigureAwait(false);
+                    var populatedSpecs = await repo.GetSpecsPopulatedCountAsync().ConfigureAwait(false);
+                    if (totalApps > 0 && populatedSpecs < 500)
+                    {
+                        var unpopulated = await repo.GetUnpopulatedSpecAppIdsAsync(2500).ConfigureAwait(false);
+                        if (unpopulated.Count > 0)
+                        {
+                            await SteamCatalogSnapshotService.EnrichSpecsViaPicsAsync(repo, unpopulated, batchSize: 100).ConfigureAwait(false);
+                            await snapshotService.NotifyCatalogEnrichedAsync().ConfigureAwait(false);
+                        }
                     }
                 }
             }
