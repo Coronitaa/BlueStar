@@ -940,19 +940,25 @@ public sealed class LogSeverityToBgBrushConverter : IValueConverter
 /// <summary>
 /// Converts review percent or review summary to Steam store color brush:
 /// - Positive (>= 70%): Steam Store Light Blue #66C0F4
-/// - Mixed (40% - 69%): Steam Store Khaki / Brown #B9A074
-/// - Negative (< 40%): Steam Store Red / Orange #C35C2C
-/// - Unrated / null: Muted Gray #8F98A0
+/// <summary>
+/// Maps a Steam positive-review percentage (or summary string) to a color:
+/// - Overwhelmingly Positive (95%+): Teal / Aqua Green (#2DD4BF)
+/// - Very Positive / Positive (70% - 94%): Sky Blue / Celeste (#38BDF8)
+/// - Mixed (40% - 69%): Orange (#FB923C)
+/// - Negative / Very Negative (< 40%): Red (#EF4444)
+/// - Unrated / null: Muted Gray (#8F98A0)
 /// </summary>
 public sealed class ReviewScoreToBrushConverter : IValueConverter
 {
-    private static readonly SolidColorBrush PositiveBrush = new(Color.FromRgb(102, 192, 244)); // #66C0F4
-    private static readonly SolidColorBrush MixedBrush = new(Color.FromRgb(185, 160, 116));    // #B9A074
-    private static readonly SolidColorBrush NegativeBrush = new(Color.FromRgb(195, 92, 44));   // #C35C2C
-    private static readonly SolidColorBrush MutedBrush = new(Color.FromRgb(143, 152, 160));    // #8F98A0
+    private static readonly SolidColorBrush OverwhelmingBrush = new(Color.FromRgb(45, 212, 191)); // #2DD4BF (Teal / Verde agua)
+    private static readonly SolidColorBrush PositiveBrush = new(Color.FromRgb(56, 189, 248));     // #38BDF8 (Sky blue / Celeste)
+    private static readonly SolidColorBrush MixedBrush = new(Color.FromRgb(251, 146, 60));        // #FB923C (Orange / Naranja)
+    private static readonly SolidColorBrush NegativeBrush = new(Color.FromRgb(239, 68, 68));      // #EF4444 (Red / Rojo)
+    private static readonly SolidColorBrush MutedBrush = new(Color.FromRgb(143, 152, 160));       // #8F98A0
 
     static ReviewScoreToBrushConverter()
     {
+        OverwhelmingBrush.Freeze();
         PositiveBrush.Freeze();
         MixedBrush.Freeze();
         NegativeBrush.Freeze();
@@ -963,6 +969,7 @@ public sealed class ReviewScoreToBrushConverter : IValueConverter
     {
         if (value is int percent)
         {
+            if (percent >= 95) return OverwhelmingBrush;
             if (percent >= 70) return PositiveBrush;
             if (percent >= 40) return MixedBrush;
             if (percent > 0) return NegativeBrush;
@@ -971,6 +978,7 @@ public sealed class ReviewScoreToBrushConverter : IValueConverter
 
         if (value is string str && !string.IsNullOrWhiteSpace(str))
         {
+            if (str.Contains("Overwhelmingly Positive", StringComparison.OrdinalIgnoreCase)) return OverwhelmingBrush;
             if (str.Contains("Positive", StringComparison.OrdinalIgnoreCase)) return PositiveBrush;
             if (str.Contains("Mixed", StringComparison.OrdinalIgnoreCase)) return MixedBrush;
             if (str.Contains("Negative", StringComparison.OrdinalIgnoreCase)) return NegativeBrush;
@@ -978,13 +986,14 @@ public sealed class ReviewScoreToBrushConverter : IValueConverter
             var cleaned = str.Replace("%", "").Trim();
             if (int.TryParse(cleaned, NumberStyles.Integer, CultureInfo.InvariantCulture, out var p))
             {
+                if (p >= 95) return OverwhelmingBrush;
                 if (p >= 70) return PositiveBrush;
                 if (p >= 40) return MixedBrush;
                 if (p > 0) return NegativeBrush;
             }
         }
 
-        return PositiveBrush;
+        return MutedBrush;
     }
 
     public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture)

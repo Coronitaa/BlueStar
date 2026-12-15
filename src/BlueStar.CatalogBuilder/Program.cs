@@ -25,6 +25,7 @@ public static class Program
         string outputDir = Path.GetFullPath("catalog-dist");
         string? apiKey = Environment.GetEnvironmentVariable("STEAM_API_KEY");
         string? fromExisting = null;
+        string? communityStatsOut = null;
         int? limit = null;
         int? enrichLimit = null;
         bool skipEnrich = false;
@@ -41,6 +42,7 @@ public static class Program
             else if (args[i] == "--no-enrich") skipEnrich = true;
             else if (args[i] == "--version" && i + 1 < args.Length && int.TryParse(args[++i], out var ver)) version = ver;
             else if (args[i] == "--download-url" && i + 1 < args.Length) downloadUrl = args[++i];
+            else if (args[i] == "--community-stats-out" && i + 1 < args.Length) communityStatsOut = Path.GetFullPath(args[++i]);
         }
 
         Directory.CreateDirectory(outputDir);
@@ -230,6 +232,11 @@ public static class Program
         var manifestJson = JsonSerializer.Serialize(manifest, new JsonSerializerOptions { WriteIndented = true });
         await File.WriteAllTextAsync(manifestPath, manifestJson).ConfigureAwait(false);
 
+        if (!string.IsNullOrWhiteSpace(communityStatsOut))
+        {
+            await BuildCommunityStatsSnapshotAsync(http, downloadUrl, communityStatsOut).ConfigureAwait(false);
+        }
+
         Console.WriteLine($"✓ Manifest generado en: {manifestPath}");
         Console.WriteLine($"  - Versión: {version}");
         Console.WriteLine($"  - Total Apps: {totalApps:N0}");
@@ -239,5 +246,98 @@ public static class Program
         Console.WriteLine("COMPILACIÓN DE SNAPSHOT FINALIZADA CON ÉXITO");
         Console.WriteLine("==================================================");
         return 0;
+    }
+
+    private static async Task BuildCommunityStatsSnapshotAsync(HttpClient http, string catalogDownloadUrl, string outPath)
+    {
+        Console.WriteLine("[+] Generando snapshot semanal de estadísticas comunitarias...");
+        var secrets = BlueStar.Infrastructure.Storage.BundledSecrets.Load();
+        var statsBase = Environment.GetEnvironmentVariable("BLUESTAR_COMMUNITY_STATS_URL") ?? secrets?.CommunityStatsUrl ?? string.Empty;
+        var ratingsBase = Environment.GetEnvironmentVariable("BLUESTAR_RATINGS_URL") ?? secrets?.EmulatorRatingsUrl ?? string.Empty;
+
+        CommunityStatsSnapshot? prevSnapshot = null;
+        try
+        {
+            var prevUrl = catalogDownloadUrl.Replace("catalog.sqlite.zst", "community-stats.json", StringComparison.OrdinalIgnoreCase);
+            using var prevResp = await http.GetAsync(prevUrl).ConfigureAwait(false);
+            if (prevResp.IsSuccessStatusCode)
+            {
+                var prevJson = await prevResp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                prevSnapshot = JsonSerializer.Deserialize<CommunityStatsSnapshot>(prevJson);
+            }
+        }
+        catch { }
+
+        async Task<List<CommunityStatSnapshotItem>> FetchStatsListAsync(string endpoint)
+        {
+            try
+            {
+                using var resp = await http.GetAsync($"{statsBase.TrimEnd('/')}{endpoint}").ConfigureAwait(false);
+                if (!resp.IsSuccessStatusCode) return [];
+                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync().ConfigureAwait(false));
+                if (!doc.RootElement.TryGetProperty("results", out var results) || results.ValueKind != JsonValueKind.Array)
+                    return [];
+
+                var list = new List<CommunityStatSnapshotItem>();
+                foreach (var el in results.EnumerateArray())
+                {
+                    uint appId = el.TryGetProperty("appId", out var a) && a.TryGetUInt32(out var id) ? id : 0;
+                    if (appId == 0) continue;
+                    string? name = el.TryGetProperty("name", out var n) ? n.GetString() : null;
+                    long? dl = el.TryGetProperty("downloadCount", out var d) && d.TryGetInt64(out var dc) ? dc : null;
+                    long? pt = el.TryGetProperty("playtimeSeconds", out var p) && p.TryGetInt64(out var ps) ? ps : null;
+                    list.Add(new CommunityStatSnapshotItem { AppId = appId, Name = name, DownloadCount = dl, PlaytimeSeconds = pt });
+                }
+                return list;
+            }
+            catch { return []; }
+        }
+
+        var mostPlayed = await FetchStatsListAsync("/api/stats/most-played").ConfigureAwait(false);
+        var trending = await FetchStatsListAsync("/api/stats/trending").ConfigureAwait(false);
+
+        var ratings = new Dictionary<string, EmulatorRatingSnapshotEntry>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            using var resp = await http.GetAsync($"{ratingsBase.TrimEnd('/')}/ratings/all").ConfigureAwait(false);
+            if (resp.IsSuccessStatusCode)
+            {
+                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync().ConfigureAwait(false));
+                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var prop in doc.RootElement.EnumerateObject())
+                    {
+                        if (prop.Value.ValueKind != JsonValueKind.Object) continue;
+                        int pos = prop.Value.TryGetProperty("positive", out var pEl) && pEl.TryGetInt32(out var pv) ? pv : 0;
+                        int neg = prop.Value.TryGetProperty("negative", out var nEl) && nEl.TryGetInt32(out var nv) ? nv : 0;
+                        int prevPos = 0, prevNeg = 0;
+                        if (prevSnapshot?.EmulatorRatings != null && prevSnapshot.EmulatorRatings.TryGetValue(prop.Name, out var prevEntry))
+                        {
+                            prevPos = prevEntry.Positive;
+                            prevNeg = prevEntry.Negative;
+                        }
+                        ratings[prop.Name] = new EmulatorRatingSnapshotEntry
+                        {
+                            Positive = pos,
+                            Negative = neg,
+                            LastWeekPositive = Math.Max(0, pos - prevPos),
+                            LastWeekNegative = Math.Max(0, neg - prevNeg)
+                        };
+                    }
+                }
+            }
+        }
+        catch { }
+
+        var snapshot = new CommunityStatsSnapshot
+        {
+            GeneratedAtUtc = DateTimeOffset.UtcNow,
+            MostPlayed = mostPlayed,
+            Trending = trending,
+            EmulatorRatings = ratings
+        };
+        Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
+        await File.WriteAllTextAsync(outPath, JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true })).ConfigureAwait(false);
+        Console.WriteLine($"✓ community-stats.json generado ({mostPlayed.Count} most-played, {trending.Count} trending, {ratings.Count} ratings)");
     }
 }

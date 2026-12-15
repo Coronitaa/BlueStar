@@ -10,22 +10,21 @@
              Visibility="{Binding IsOpen, Converter={StaticResource BoolToVisibilityConverter}}"
              IsVisibleChanged="OnOverlayIsVisibleChanged"
              Panel.ZIndex="2500">
-    <Grid Background="#E6000000" MouseLeftButtonDown="OnBackdropMouseDown">
-        <!-- Subtle outer LED halo so the OLED modal detaches crisply from the backdrop -->
-        <Grid Width="622" MaxHeight="522" VerticalAlignment="Top" Margin="0,68,0,0" HorizontalAlignment="Center">
-            <Border CornerRadius="13" BorderThickness="1.5" Background="#05070B" MouseLeftButtonDown="OnCardMouseDown">
-                <Border.BorderBrush>
-                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
-                        <GradientStop Color="#4438BDF8" Offset="0"/>
-                        <GradientStop Color="#880EA5E9" Offset="0.35"/>
-                        <GradientStop Color="#77818CF8" Offset="0.72"/>
-                        <GradientStop Color="#4422D3EE" Offset="1"/>
-                    </LinearGradientBrush>
-                </Border.BorderBrush>
+    <Grid x:Name="BackdropGrid" Background="{StaticResource ModalOverlayBrush}" MouseLeftButtonDown="OnBackdropMouseDown">
+        <!-- Subtle outer LED halo so the modal detaches crisply from the backdrop -->
+        <Grid x:Name="PaletteCard" Width="622" MaxHeight="522" VerticalAlignment="Top" Margin="0,68,0,0" HorizontalAlignment="Center"
+              RenderTransformOrigin="0.5,0.2">
+            <Grid.RenderTransform>
+                <TransformGroup>
+                    <ScaleTransform x:Name="CardScale" ScaleX="1" ScaleY="1"/>
+                    <TranslateTransform x:Name="CardTranslate" Y="0"/>
+                </TransformGroup>
+            </Grid.RenderTransform>
+            <Border CornerRadius="13" BorderThickness="1.5" Background="{StaticResource BaseBackgroundBrush}" BorderBrush="{StaticResource StrongBorderBrush}" MouseLeftButtonDown="OnCardMouseDown">
                 <Border.Effect>
-                    <DropShadowEffect Color="#0EA5E9" BlurRadius="26" ShadowDepth="0" Opacity="0.38"/>
+                    <DropShadowEffect Color="#000000" BlurRadius="26" ShadowDepth="0" Opacity="0.45"/>
                 </Border.Effect>
-                <Border Background="#05070B" CornerRadius="11.5" ClipToBounds="True">
+                <Border Background="{StaticResource BaseBackgroundBrush}" CornerRadius="11.5" ClipToBounds="True">
             <Grid>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto"/>
@@ -34,14 +33,14 @@
                 </Grid.RowDefinitions>
 
                 <!-- Search Box -->
-                <Border Grid.Row="0" Background="#080B11" BorderBrush="#151C27" BorderThickness="0,0,0,1" CornerRadius="11,11,0,0" Padding="16,13">
+                <Border Grid.Row="0" Background="{StaticResource SidebarBackgroundBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="0,0,0,1" CornerRadius="11,11,0,0" Padding="16,13">
                     <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <Border Grid.Column="0" Width="28" Height="28" CornerRadius="7" Background="#0E1420" BorderBrush="#1C2638" BorderThickness="1" Margin="0,0,12,0" VerticalAlignment="Center">
+                        <Border Grid.Column="0" Width="28" Height="28" CornerRadius="7" Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1" Margin="0,0,12,0" VerticalAlignment="Center">
                             <Path Data="{StaticResource IconSearch}" Fill="{StaticResource AccentBrush}"
                                   Width="14" Height="14" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                         </Border>
@@ -58,7 +57,7 @@
                                      CaretBrush="{StaticResource AccentBrush}"
                                      FontSize="14.5" Padding="0,2"/>
                         </Grid>
-                        <Border Grid.Column="2" Background="#0E131D" BorderBrush="#1C2434" BorderThickness="1" CornerRadius="{StaticResource RadiusXs}" Padding="8,3" VerticalAlignment="Center">
+                        <Border Grid.Column="2" Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1" CornerRadius="{StaticResource RadiusXs}" Padding="8,3" VerticalAlignment="Center">
                             <TextBlock Text="Esc" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource SecondaryTextBrush}"/>
                         </Border>
                     </Grid>
@@ -68,6 +67,8 @@
                 <ListBox x:Name="ResultsList" Grid.Row="1"
                          ItemsSource="{Binding Results}"
                          SelectedIndex="{Binding SelectedIndex, Mode=TwoWay}"
+                         VirtualizingStackPanel.IsVirtualizing="True"
+                         VirtualizingStackPanel.VirtualizationMode="Recycling"
                          Background="Transparent" BorderThickness="0"
                          ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                          MaxHeight="380" Padding="8,8">
@@ -90,12 +91,12 @@
                                         </Border>
                                         <ControlTemplate.Triggers>
                                             <Trigger Property="IsSelected" Value="True">
-                                                <Setter TargetName="bg" Property="Background" Value="#101828"/>
-                                                <Setter TargetName="bg" Property="BorderBrush" Value="#213557"/>
+                                                <Setter TargetName="bg" Property="Background" Value="{StaticResource AccentTranslucentBrush}"/>
+                                                <Setter TargetName="bg" Property="BorderBrush" Value="{StaticResource AccentHoverTint40Brush}"/>
                                                 <Setter TargetName="stripe" Property="Visibility" Value="Visible"/>
                                             </Trigger>
                                             <Trigger Property="IsMouseOver" Value="True">
-                                                <Setter TargetName="bg" Property="Background" Value="#0A0F18"/>
+                                                <Setter TargetName="bg" Property="Background" Value="{StaticResource SurfaceCardHoverBrush}"/>
                                             </Trigger>
                                         </ControlTemplate.Triggers>
                                     </ControlTemplate>
@@ -124,7 +125,7 @@
                                               Width="15" Height="15" Stretch="Uniform"
                                               HorizontalAlignment="Center" VerticalAlignment="Center"
                                               Visibility="{Binding HasImage, Converter={StaticResource InverseBoolToVisibilityConverter}}"/>
-                                        <Border CornerRadius="6" ClipToBounds="True" Background="#0B101A"
+                                        <Border CornerRadius="6" ClipToBounds="True" Background="{StaticResource SurfaceCardBrush}"
                                                 Visibility="{Binding HasImage, Converter={StaticResource BoolToVisibilityConverter}}">
                                             <Image ctrl:AsyncImage.Url="{Binding ImageUrl}" Stretch="UniformToFill"
                                                    RenderOptions.BitmapScalingMode="HighQuality"/>
@@ -137,7 +138,7 @@
                                     <TextBlock Text="{Binding Subtitle}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}" TextTrimming="CharacterEllipsis" Margin="0,1,0,0"/>
                                 </StackPanel>
 
-                                <Border Grid.Column="4" Background="#0A0E17" BorderBrush="#1B2333" BorderThickness="1"
+                                <Border Grid.Column="4" Background="{StaticResource SurfaceInputBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
                                         CornerRadius="{StaticResource RadiusXs}" Padding="8,3" VerticalAlignment="Center">
                                     <TextBlock Text="{Binding Category}" FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource SecondaryTextBrush}"/>
                                 </Border>
@@ -147,7 +148,7 @@
                 </ListBox>
 
                 <!-- Hints Footer -->
-                <Border Grid.Row="2" Background="#040609" BorderBrush="#121721" BorderThickness="0,1,0,0" CornerRadius="0,0,11,11" Padding="16,9">
+                <Border Grid.Row="2" Background="{StaticResource SidebarBackgroundBrush}" BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="0,1,0,0" CornerRadius="0,0,11,11" Padding="16,9">
                     <TextBlock Text="{DynamicResource String_CommandPaletteHints}" Style="{StaticResource Caption}" Foreground="{StaticResource MutedTextBrush}"/>
                 </Border>
             </Grid>

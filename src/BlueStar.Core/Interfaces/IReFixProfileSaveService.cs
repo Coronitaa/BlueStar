@@ -27,7 +27,7 @@ public interface IReFixProfileSaveService
 
     Task SetActiveProfileForGameAsync(uint appId, string gameName, string? executablePath, string profileId, CancellationToken ct = default, string? installPath = null);
 
-    Task<ReFixProfileInfo> CreateProfileAsync(string name, CancellationToken ct = default);
+    Task<ReFixProfileInfo> CreateProfileAsync(string name, CancellationToken ct = default, string? avatarPath = null);
 
     Task RenameProfileAsync(string profileId, string newName, CancellationToken ct = default);
 

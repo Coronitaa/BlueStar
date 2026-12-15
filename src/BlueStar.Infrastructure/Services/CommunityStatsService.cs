@@ -32,11 +32,16 @@ public class CommunityStatsService : ICommunityStatsService
     private readonly ConcurrentDictionary<uint, DateTimeOffset> _reportedInstances = new();
     private readonly ConcurrentDictionary<int, DateTimeOffset> _reportedPlaytime = new();
     private readonly ConcurrentDictionary<uint, bool> _permanentRecommendedApps = new();
+    private readonly ConcurrentDictionary<uint, bool> _reportedAddedAppIds = new();
     private readonly string _recommendedStorePath;
+    private readonly string _reportedAddedStorePath;
     private readonly object _recommendedSaveLock = new();
 
     /// <summary>Community download count at or above which an app permanently earns Recommended.</summary>
     public const long RecommendedDownloadThreshold = 25;
+
+    /// <summary>Minimum downloads required for a game to appear in Trending / Most Added carousels.</summary>
+    public const long MinCarouselDownloads = 10;
 
     /// <summary>Fallback rank cutoff when live stats omits an explicit download count field.</summary>
     public const int FallbackTopRankThreshold = 10;
@@ -45,7 +50,7 @@ public class CommunityStatsService : ICommunityStatsService
     private static DateTimeOffset? _circuitOpenUntil;
     private static readonly object _circuitLock = new();
 
-    private const string DefaultCloudflareWorkerUrl = "https://bluestar-api-worker.blustar.workers.dev";
+    private readonly string _workerBaseUrl;
 
     public CommunityStatsService(
         HttpClient httpClient,
@@ -60,13 +65,74 @@ public class CommunityStatsService : ICommunityStatsService
         _settingsService = settingsService;
         _logger = logger;
         _localCatalog = localCatalog;
+        _workerBaseUrl = (Environment.GetEnvironmentVariable("BLUESTAR_COMMUNITY_STATS_URL")
+            ?? BundledSecrets.Load()?.CommunityStatsUrl
+            ?? string.Empty).Trim().TrimEnd('/');
         _recommendedStorePath = !string.IsNullOrWhiteSpace(recommendedStorePath)
             ? recommendedStorePath
             : Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 "BlueStar",
                 "community_recommended.json");
+        _reportedAddedStorePath = Path.Combine(
+            Path.GetDirectoryName(_recommendedStorePath) ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BlueStar"),
+            "reported_added_apps.json");
         LoadPermanentRecommended();
+        LoadReportedAddedApps();
+    }
+
+    private async Task<IReadOnlyList<SearchResult>?> TryReadWeeklyStatsListAsync(
+        Func<CommunityStatsSnapshot, List<CommunityStatSnapshotItem>?> selector,
+        CancellationToken ct)
+    {
+        try
+        {
+            var snapshotPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "BlueStar",
+                "community_stats.json");
+            if (!File.Exists(snapshotPath)) return null;
+
+            var json = await File.ReadAllTextAsync(snapshotPath, ct).ConfigureAwait(false);
+            var snapshot = JsonSerializer.Deserialize<CommunityStatsSnapshot>(json);
+            var items = snapshot != null ? selector(snapshot) : null;
+            if (items == null || items.Count == 0) return null;
+
+            var list = new List<SearchResult>(items.Count);
+            bool addedRecommended = false;
+            for (int idx = 0; idx < items.Count && list.Count < 30; idx++)
+            {
+                var entry = items[idx];
+                if (entry.AppId == 0) continue;
+                if (entry.DownloadCount is > 0 and < MinCarouselDownloads) continue;
+                var name = await ResolveCanonicalGameNameAsync(entry.AppId, entry.Name ?? $"App {entry.AppId}", ct).ConfigureAwait(false);
+                var result = new SearchResult
+                {
+                    AppId = entry.AppId,
+                    Name = name,
+                    HeaderImageUrl = $"https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{entry.AppId}/header.jpg"
+                };
+
+                if ((entry.DownloadCount.HasValue && entry.DownloadCount.Value >= RecommendedDownloadThreshold)
+                    || (!entry.DownloadCount.HasValue && idx < FallbackTopRankThreshold))
+                {
+                    if (_permanentRecommendedApps.TryAdd(result.AppId, true))
+                        addedRecommended = true;
+                    result.IsCommunityRecommended = true;
+                }
+                else if (IsCommunityRecommended(result.AppId))
+                {
+                    result.IsCommunityRecommended = true;
+                }
+                list.Add(result);
+            }
+            if (addedRecommended) SavePermanentRecommended();
+            return Deduplicate(list);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public bool IsCommunityRecommended(uint appId)
@@ -134,6 +200,48 @@ public class CommunityStatsService : ICommunityStatsService
         }
     }
 
+    private void LoadReportedAddedApps()
+    {
+        try
+        {
+            if (!File.Exists(_reportedAddedStorePath)) return;
+            var json = File.ReadAllText(_reportedAddedStorePath);
+            var ids = JsonSerializer.Deserialize<List<uint>>(json);
+            if (ids != null)
+            {
+                foreach (var id in ids.Where(id => id > 0))
+                {
+                    _reportedAddedAppIds[id] = true;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not load reported added apps list");
+        }
+    }
+
+    private void SaveReportedAddedApps()
+    {
+        try
+        {
+            lock (_recommendedSaveLock)
+            {
+                var dir = Path.GetDirectoryName(_reportedAddedStorePath);
+                if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+                var ids = _reportedAddedAppIds.Keys.OrderBy(id => id).ToList();
+                var json = JsonSerializer.Serialize(ids);
+                var tmp = _reportedAddedStorePath + ".tmp";
+                File.WriteAllText(tmp, json);
+                File.Move(tmp, _reportedAddedStorePath, overwrite: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not save reported added apps list");
+        }
+    }
+
     public static bool IsCircuitOpen()
     {
         lock (_circuitLock)
@@ -185,10 +293,7 @@ public class CommunityStatsService : ICommunityStatsService
         return GameNameSanitizer.Sanitize(candidateName, appId);
     }
 
-    private string GetWorkerBaseUrl()
-    {
-        return DefaultCloudflareWorkerUrl.TrimEnd('/');
-    }
+    private string GetWorkerBaseUrl() => _workerBaseUrl;
 
     /// <summary>
     /// How long one call to the community worker may take.
@@ -200,10 +305,9 @@ public class CommunityStatsService : ICommunityStatsService
     /// third of a second, so a budget that small only ever fired on the handshake — and the
     /// stack it logged made a routine timeout read like a crash.
     /// </remarks>
-    private static readonly TimeSpan WorkerTimeout = TimeSpan.FromSeconds(6);
+    private static readonly TimeSpan WorkerTimeout = TimeSpan.FromSeconds(2.5);
 
-    /// <summary>Pause before the one retry, long enough for a stalled handshake to give up.</summary>
-    private static readonly TimeSpan WorkerRetryDelay = TimeSpan.FromSeconds(1.5);
+    private static readonly TimeSpan WorkerRetryDelay = TimeSpan.FromMilliseconds(400);
 
     /// <summary>
     /// Calls the community worker, once more after a pause if the first attempt ran out of time.
@@ -213,6 +317,11 @@ public class CommunityStatsService : ICommunityStatsService
         string what, Func<CancellationToken, Task<T?>> call, CancellationToken ct)
         where T : class
     {
+        if (string.IsNullOrWhiteSpace(_workerBaseUrl))
+        {
+            return null;
+        }
+
         if (IsCircuitOpen())
         {
             _logger.LogDebug("{What}: Community worker circuit breaker is open. Skipping call.", what);
@@ -408,6 +517,12 @@ public class CommunityStatsService : ICommunityStatsService
         }
         catch { }
 
+        var weeklyTrending = await TryReadWeeklyStatsListAsync(s => s.Trending, ct).ConfigureAwait(false);
+        if (weeklyTrending is { Count: > 0 })
+        {
+            return weeklyTrending;
+        }
+
         if (IsCircuitOpen())
         {
             return DefaultCommunityTrendingFallback;
@@ -482,6 +597,18 @@ public class CommunityStatsService : ICommunityStatsService
             }
         }
         catch { }
+
+        var weeklyMostPlayed = await TryReadWeeklyStatsListAsync(s => s.MostPlayed, ct).ConfigureAwait(false);
+        if (weeklyMostPlayed is { Count: > 0 })
+        {
+            return weeklyMostPlayed;
+        }
+
+        var weeklyTrending = await TryReadWeeklyStatsListAsync(s => s.Trending, ct).ConfigureAwait(false);
+        if (weeklyTrending is { Count: > 0 })
+        {
+            return weeklyTrending;
+        }
 
         if (IsCircuitOpen())
         {
@@ -753,9 +880,15 @@ public class CommunityStatsService : ICommunityStatsService
     /// <inheritdoc />
     public async Task ReportInstanceAddedAsync(uint appId, string name, CancellationToken ct = default)
     {
-        if (!_settingsService.EnableCommunityTelemetry || appId <= 0 || IsCircuitOpen()) return;
+        if (!_settingsService.EnableCommunityTelemetry || appId <= 0 || IsCircuitOpen() || string.IsNullOrWhiteSpace(_workerBaseUrl)) return;
 
-        // Rate limit: at most once per AppId per 24 hours per machine to protect Cloudflare KV limits
+        // Only report new games for this user; re-adding or re-downloading the same AppId does not count twice.
+        if (_reportedAddedAppIds.ContainsKey(appId))
+        {
+            _logger.LogDebug("Skipping instance report for AppId {AppId} (already reported for this user)", appId);
+            return;
+        }
+
         if (_reportedInstances.TryGetValue(appId, out var lastReported) &&
             DateTimeOffset.UtcNow - lastReported < TimeSpan.FromHours(24))
         {
@@ -780,6 +913,10 @@ public class CommunityStatsService : ICommunityStatsService
             if (resp.IsSuccessStatusCode)
             {
                 _reportedInstances[appId] = DateTimeOffset.UtcNow;
+                if (_reportedAddedAppIds.TryAdd(appId, true))
+                {
+                    SaveReportedAddedApps();
+                }
                 _logger.LogInformation("Reported instance to Cloudflare: {Name} (AppId={AppId}), Status={Status}", canonicalName, appId, resp.StatusCode);
             }
         }

@@ -130,7 +130,7 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
     }
 
     [ObservableProperty]
-    private string _appVersion = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.7.0";
+    private string _appVersion = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.8.0";
 
     [ObservableProperty]
     private string _defaultApiUrl = "https://depotbox.lol";
@@ -404,6 +404,22 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
     }
 
     [ObservableProperty]
+    private bool _enableBigPicture;
+
+    partial void OnEnableBigPictureChanged(bool value)
+    {
+        _ = _appSettings.SetEnableBigPictureAsync(value);
+    }
+
+    [ObservableProperty]
+    private bool _enableRequirementsComparison;
+
+    partial void OnEnableRequirementsComparisonChanged(bool value)
+    {
+        _ = _appSettings.SetEnableRequirementsComparisonAsync(value);
+    }
+
+    [ObservableProperty]
     private bool _enableCommunityTelemetry;
 
     partial void OnEnableCommunityTelemetryChanged(bool value)
@@ -565,6 +581,8 @@ public partial class SettingsViewModel : ObservableObject, ISharedViewModel
         ShowNsfwContent = _appSettings.ShowNsfwContent;
         ShowDrmContent = _appSettings.ShowDrmContent;
         EnableDebugSystem = _appSettings.EnableDebugSystem;
+        EnableBigPicture = _appSettings.EnableBigPicture;
+        EnableRequirementsComparison = _appSettings.EnableRequirementsComparison;
         EnableCommunityTelemetry = _appSettings.EnableCommunityTelemetry;
         CheckSystemRequirementsOnStartup = _appSettings.CheckSystemRequirementsOnStartup;
 

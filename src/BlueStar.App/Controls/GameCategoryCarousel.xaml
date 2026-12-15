@@ -116,6 +116,10 @@
                               Focusable="False"
                               MouseEnter="OnCarouselMouseEnter"
                               MouseLeave="OnCarouselMouseLeave"
+                              PreviewMouseLeftButtonDown="OnCarouselPreviewMouseLeftButtonDown"
+                              PreviewMouseMove="OnCarouselPreviewMouseMove"
+                              PreviewMouseLeftButtonUp="OnCarouselPreviewMouseLeftButtonUp"
+                              LostMouseCapture="OnCarouselLostMouseCapture"
                               PreviewMouseWheel="OnScrollViewerPreviewMouseWheel">
                     <ItemsControl ItemsSource="{Binding Category.Items, ElementName=RootCarouselControl}">
                         <ItemsControl.ItemsPanel>

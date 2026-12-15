@@ -265,6 +265,10 @@ public sealed class LocalCatalogRepository : ILocalCatalogRepository
                     CREATE INDEX IF NOT EXISTS idx_apps_storage_mb ON apps(storage_mb);
                     CREATE INDEX IF NOT EXISTS idx_apps_min_ram_mb ON apps(min_ram_mb);
                     CREATE INDEX IF NOT EXISTS idx_apps_min_gpu_score ON apps(min_gpu_score);
+                    CREATE INDEX IF NOT EXISTS idx_apps_rec_ram_mb ON apps(rec_ram_mb);
+                    CREATE INDEX IF NOT EXISTS idx_apps_rec_gpu_score ON apps(rec_gpu_score);
+                    CREATE INDEX IF NOT EXISTS idx_apps_has_min_specs ON apps(app_id) WHERE min_ram_mb IS NOT NULL OR min_gpu_score IS NOT NULL OR min_cpu_score IS NOT NULL OR min_vram_mb IS NOT NULL;
+                    CREATE INDEX IF NOT EXISTS idx_apps_has_rec_specs ON apps(app_id) WHERE rec_ram_mb IS NOT NULL OR rec_gpu_score IS NOT NULL OR rec_cpu_score IS NOT NULL OR rec_vram_mb IS NOT NULL;
                     CREATE INDEX IF NOT EXISTS idx_apps_deck_compat ON apps(steam_deck_compat);
 
                     CREATE VIRTUAL TABLE IF NOT EXISTS apps_fts USING fts5(

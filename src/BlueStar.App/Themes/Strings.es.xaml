@@ -1180,8 +1180,8 @@
     <sys:String x:Key="String_InstallModalDlcsCountFormat">{0} DLC(s) disponibles</sys:String>
     <sys:String x:Key="String_InstallModalEmulatorTitle">Emulador y Desbloqueador de DLCs</sys:String>
     <sys:String x:Key="String_InstallModalDlcMethodLabel">Método de desbloqueo de DLC:</sys:String>
-    <sys:String x:Key="String_InstallModalCreamApiDesc">CreamAPI (Por defecto / Recomendado)</sys:String>
-    <sys:String x:Key="String_InstallModalSmokeApiDesc">SmokeAPI (Emulación moderna Steam)</sys:String>
+    <sys:String x:Key="String_InstallModalCreamApiDesc">CreamAPI (Wrapper clásico de Steam)</sys:String>
+    <sys:String x:Key="String_InstallModalSmokeApiDesc">SmokeAPI (Por defecto / Recomendado)</sys:String>
     <sys:String x:Key="String_InstallModalEnableReFix">Activar Emulador ReFix (Modo Sin Conexión / Steam Fix)</sys:String>
     <sys:String x:Key="String_InstallModalShortcutsTitle">Accesos Directos</sys:String>
     <sys:String x:Key="String_InstallModalDesktopShortcut">Crear acceso directo en el Escritorio</sys:String>
@@ -2060,7 +2060,7 @@
     <sys:String x:Key="String_ReFixHeaderImportBtn">Importar perfil</sys:String>
     <sys:String x:Key="String_ReFixNoGameProfilesHint">Este juego aún no tiene perfiles ReFix vinculados. Importa uno existente o crea uno nuevo.</sys:String>
     <sys:String x:Key="String_ReFixProfileImportedFormat">Perfil '{0}' importado para este juego.</sys:String>
-    <sys:String x:Key="String_ReFixProgressTitle">Progreso del perfil activo</sys:String>
+    <sys:String x:Key="String_ReFixProgressTitle">Progreso de</sys:String>
     <sys:String x:Key="String_ReFixUnlockedLabel">Obtenidos</sys:String>
     <sys:String x:Key="String_ReFixLockedLabel">Por obtener</sys:String>
     <sys:String x:Key="String_ReFixHiddenAchievementDesc">Logro oculto</sys:String>
@@ -2069,4 +2069,15 @@
     <sys:String x:Key="String_ExploreCatalogSyncTitle">Descargando catálogo semanal de Steam</sys:String>
     <sys:String x:Key="String_ExploreCatalogSyncDesc">Explorar se desbloqueará automáticamente cuando termine de indexarse el catálogo local.</sys:String>
     <sys:String x:Key="String_ExploreCatalogSyncRetry">Reintentar descarga</sys:String>
+    <sys:String x:Key="String_RecentReviewsTooltip">Reseñas positivas recientes (últimos 30 días)</sys:String>
+    <sys:String x:Key="String_ExperimentalBigPictureLabel">Habilitar modo Big Picture</sys:String>
+    <sys:String x:Key="String_ExperimentalBigPictureDesc">Muestra el botón de modo Big Picture para mando y su entrada en el modal de comandos.</sys:String>
+    <sys:String x:Key="String_ExperimentalRequirementsLabel">Habilitar comparativa de requisitos (Explorar)</sys:String>
+    <sys:String x:Key="String_ExperimentalRequirementsDesc">Muestra los filtros "Cumple los mínimos" y "Cumple los recomendados" en Explorar (puede demorar en listas grandes).</sys:String>
+    <sys:String x:Key="String_DefaultProfile">Perfil predeterminado</sys:String>
+    <sys:String x:Key="String_NewProfileAction">+ Nuevo perfil</sys:String>
+    <sys:String x:Key="String_ManageProfilesModalTitle">Crear o importar perfil</sys:String>
+    <sys:String x:Key="String_LastWeekMajorityTooltip">Porcentaje de votación mayoritaria de la semana pasada</sys:String>
+    <sys:String x:Key="String_DirectInstall">Descarga directa</sys:String>
+    <sys:String x:Key="String_DirectInstallTipSuffix">para descarga directa</sys:String>
 </ResourceDictionary>

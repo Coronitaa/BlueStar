@@ -19,6 +19,14 @@ public record EmulatorOptionInfo
     public required string BadgeText { get; init; }
     public int PositiveVotes { get; init; }
     public int NegativeVotes { get; init; }
+    public int LastWeekPositiveVotes { get; init; }
+    public int LastWeekNegativeVotes { get; init; }
+    public int LastWeekTotalVotes => LastWeekPositiveVotes + LastWeekNegativeVotes;
+    public bool HasLastWeekTrend => LastWeekTotalVotes > 0;
+    public bool IsLastWeekMajorityPositive => LastWeekPositiveVotes >= LastWeekNegativeVotes;
+    public int LastWeekMajorityPercent => LastWeekTotalVotes > 0
+        ? (int)Math.Round((IsLastWeekMajorityPositive ? LastWeekPositiveVotes : LastWeekNegativeVotes) * 100.0 / LastWeekTotalVotes)
+        : 0;
     public int TotalVotes => PositiveVotes + NegativeVotes;
     public bool HasEnoughVotesForScore => TotalVotes >= 10;
     public double ScorePercentage => TotalVotes > 0

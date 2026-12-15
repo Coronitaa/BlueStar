@@ -49,11 +49,20 @@ public sealed record ReFixProfileInfo
     public string? OriginGame { get; init; }
     public string? OriginGameDisplay { get; init; }
     public IReadOnlyList<string> AssignedGameKeys { get; init; } = [];
-    public string? GameHintLabel => !string.IsNullOrWhiteSpace(OriginGameDisplay)
-        ? OriginGameDisplay
-        : !string.IsNullOrWhiteSpace(OriginGame)
-            ? OriginGame.Replace("_exe", "", StringComparison.OrdinalIgnoreCase).Replace('_', ' ').Trim()
-            : null;
+    public int ExtraGamesCount => Math.Max(0, AssignedGameKeys.Count - 1);
+    public string? GameHintLabel
+    {
+        get
+        {
+            var baseName = !string.IsNullOrWhiteSpace(OriginGameDisplay)
+                ? OriginGameDisplay
+                : !string.IsNullOrWhiteSpace(OriginGame)
+                    ? OriginGame.Replace("_exe", "", StringComparison.OrdinalIgnoreCase).Replace('_', ' ').Trim()
+                    : null;
+            if (string.IsNullOrWhiteSpace(baseName)) return null;
+            return ExtraGamesCount > 0 ? $"{baseName} (+{ExtraGamesCount})" : baseName;
+        }
+    }
     public bool HasGameHint => !string.IsNullOrWhiteSpace(GameHintLabel);
     public long PlaytimeSeconds { get; init; }
     public string? SyncLastHash { get; init; }

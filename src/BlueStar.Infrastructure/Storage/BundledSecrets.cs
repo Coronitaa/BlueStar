@@ -30,6 +30,10 @@ public sealed record BundledSecrets
     [JsonPropertyName("modIo")] public string? ModIo { get; init; }
     [JsonPropertyName("thunderstore")] public string? Thunderstore { get; init; }
     [JsonPropertyName("modIoApiUrl")] public string? ModIoApiUrl { get; init; }
+    [JsonPropertyName("communityStatsUrl")] public string? CommunityStatsUrl { get; init; }
+    [JsonPropertyName("emulatorRatingsUrl")] public string? EmulatorRatingsUrl { get; init; }
+    [JsonPropertyName("bluActivateUrl")] public string? BluActivateUrl { get; init; }
+    [JsonPropertyName("workshopWorkerUrl")] public string? WorkshopWorkerUrl { get; init; }
 
     /// <summary>Loads the secrets shipped with this build, or null for builds without them (e.g. development).</summary>
     public static BundledSecrets? Load(string? baseDirectory = null)
@@ -135,7 +139,7 @@ public sealed record BundledSecrets
             var modKeysCandidate = Path.Combine(dir, "modkeys.json");
             if (File.Exists(modKeysCandidate))
             {
-                var json = File.ReadAllText(modKeysCandidate);
+                var json = File.ReadAllText(modKeysCandidate).TrimStart('\uFEFF');
                 secrets = JsonSerializer.Deserialize<BundledSecrets>(json, new JsonSerializerOptions { PropertyNameCaseInsensitive = true });
             }
         }

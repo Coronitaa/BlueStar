@@ -2233,7 +2233,7 @@ public sealed partial class ModsTabViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to inspect BepInEx status for {Instance}", instance.Name);
+            _logger.LogDebug(ex, "Failed to inspect BepInEx status for {Instance}", instance.Name);
         }
         finally
         {

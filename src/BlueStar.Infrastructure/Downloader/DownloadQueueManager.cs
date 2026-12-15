@@ -88,6 +88,18 @@ public partial class DownloadJobItem : ObservableObject
     [ObservableProperty] private int _currentDepotIndex;
     [ObservableProperty] private int _totalDepots;
     [ObservableProperty] private bool _isCanceling;
+    [ObservableProperty] private double _downloadStagePercent;
+    [ObservableProperty] private double _verifyStagePercent;
+    [ObservableProperty] private double _installStagePercent;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsStageDownloading))]
+    [NotifyPropertyChangedFor(nameof(IsStageVerifying))]
+    [NotifyPropertyChangedFor(nameof(IsStageInstalling))]
+    private int _activeStageIndex;
+
+    public bool IsStageDownloading => ActiveStageIndex == 0;
+    public bool IsStageVerifying => ActiveStageIndex == 1;
+    public bool IsStageInstalling => ActiveStageIndex == 2;
 
     // ── Computed state flags ─────────────────────────────────────────────────
     public bool IsDownloading => JobStatus == DownloadJobStatus.Downloading;
@@ -1357,6 +1369,20 @@ public class DownloadQueueManager
                     job.CurrentDepotId = p.CurrentDepotId;
                     job.CurrentDepotIndex = p.CurrentDepotIndex;
                     job.TotalDepots = p.TotalDepots;
+                    if (p.Phase != null && (p.Phase.Contains("Verif", StringComparison.OrdinalIgnoreCase) || p.Phase.Contains("Valid", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        job.ActiveStageIndex = 1;
+                        job.DownloadStagePercent = 100;
+                        job.VerifyStagePercent = Math.Clamp(p.Percentage, 0, 100);
+                        job.InstallStagePercent = 0;
+                    }
+                    else
+                    {
+                        job.ActiveStageIndex = 0;
+                        job.DownloadStagePercent = Math.Clamp(p.Percentage, 0, 100);
+                        job.VerifyStagePercent = 0;
+                        job.InstallStagePercent = 0;
+                    }
                     if (!string.IsNullOrWhiteSpace(p.CurrentFile))
                         job.StatusMessage = p.CurrentFile;
                     job.NotifyMetricsChanged();
@@ -1376,11 +1402,16 @@ public class DownloadQueueManager
             await Task.Run(() => _downloadProvider.DownloadAsync(instance, progress, cts.Token), cts.Token)
                 .ConfigureAwait(false);
 
+            // Phase 2: Verification (starts after download completes, while manifests & files are verified)
             lock (job)
             {
+                job.ActiveStageIndex = 1;
+                job.DownloadStagePercent = 100;
+                job.VerifyStagePercent = Math.Max(job.VerifyStagePercent, 10);
+                job.InstallStagePercent = 0;
                 job.Percentage = 100;
-                job.Phase = "Installing";
-                job.StatusMessage = "Finalizing installation...";
+                job.Phase = "Verifying";
+                job.StatusMessage = L("String_DlPhaseVerifying", "Verifying files");
                 job.SpeedBytesPerSec = 0;
                 job.WriteBytesPerSec = 0;
             }
@@ -1390,6 +1421,26 @@ public class DownloadQueueManager
                 job.NotifyMetricsChanged();
                 NotifyQueueChanged();
             });
+
+            using var verifyTickerCts = new CancellationTokenSource();
+            var verifyTickerTask = Task.Run(async () =>
+            {
+                try
+                {
+                    double v = Math.Max(job.VerifyStagePercent, 10);
+                    while (!verifyTickerCts.Token.IsCancellationRequested && v < 95)
+                    {
+                        v = Math.Min(95, v + (100 - v) * 0.22);
+                        RunOnUi(() =>
+                        {
+                            job.VerifyStagePercent = v;
+                            job.NotifyMetricsChanged();
+                        });
+                        await Task.Delay(75, verifyTickerCts.Token).ConfigureAwait(false);
+                    }
+                }
+                catch (OperationCanceledException) { }
+            }, CancellationToken.None);
 
             var finalInstance = instance;
 
@@ -1497,6 +1548,40 @@ public class DownloadQueueManager
                     await _instanceManager.UpdateAsync(updatedInstance, CancellationToken.None).ConfigureAwait(false);
                     job.Instance = updatedInstance;
                     finalInstance = updatedInstance;
+
+                    verifyTickerCts.Cancel();
+                    try { await verifyTickerTask.ConfigureAwait(false); } catch { }
+                    RunOnUi(() =>
+                    {
+                        job.VerifyStagePercent = 100;
+                        job.ActiveStageIndex = 2;
+                        job.Phase = "Installing";
+                        job.InstallStagePercent = 8;
+                        job.StatusMessage = L("String_DlStageInstalling", "Installing");
+                        job.NotifyMetricsChanged();
+                        NotifyQueueChanged();
+                    });
+                    await Task.Delay(180, CancellationToken.None).ConfigureAwait(false);
+
+                    using var installTickerCts = new CancellationTokenSource();
+                    var installTickerTask = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            double instPct = 8;
+                            while (!installTickerCts.Token.IsCancellationRequested && instPct < 94)
+                            {
+                                instPct = Math.Min(94, instPct + (98 - instPct) * 0.14);
+                                RunOnUi(() =>
+                                {
+                                    job.InstallStagePercent = instPct;
+                                    job.NotifyMetricsChanged();
+                                });
+                                await Task.Delay(110, installTickerCts.Token).ConfigureAwait(false);
+                            }
+                        }
+                        catch (OperationCanceledException) { }
+                    }, CancellationToken.None);
 
                     // If all depots finished and instance is Ready, execute post-install actions in order
                     if (updatedInstance.Status == InstanceStatus.Ready)
@@ -1731,10 +1816,20 @@ public class DownloadQueueManager
                         }
                     }
 
+                    installTickerCts.Cancel();
+                    try { await installTickerTask.ConfigureAwait(false); } catch { }
+                    RunOnUi(() =>
+                    {
+                        job.InstallStagePercent = 100;
+                        job.NotifyMetricsChanged();
+                    });
+                    await Task.Delay(180, CancellationToken.None).ConfigureAwait(false);
+
                     job.Instance = finalInstance;
                 }
                 catch (Exception ex)
                 {
+                    verifyTickerCts.Cancel();
                     _logger.LogWarning(ex, "Failed to update instance status to Ready for {Game}", instance.Name);
                     try
                     {

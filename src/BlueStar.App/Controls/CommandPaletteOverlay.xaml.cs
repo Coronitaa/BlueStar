@@ -1,12 +1,15 @@
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media.Animation;
 using BlueStar.App.ViewModels;
 
 namespace BlueStar.App.Controls;
 
 public partial class CommandPaletteOverlay : UserControl
 {
+    private static readonly CubicEase EaseOut = new() { EasingMode = EasingMode.EaseOut };
+
     public CommandPaletteOverlay()
     {
         InitializeComponent();
@@ -16,12 +19,19 @@ public partial class CommandPaletteOverlay : UserControl
     {
         if (e.NewValue is true)
         {
+            var duration = TimeSpan.FromMilliseconds(125);
+            BackdropGrid.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, TimeSpan.FromMilliseconds(95)) { EasingFunction = EaseOut });
+            PaletteCard.BeginAnimation(OpacityProperty, new DoubleAnimation(0.0, 1.0, duration) { EasingFunction = EaseOut });
+            CardScale.BeginAnimation(System.Windows.Media.ScaleTransform.ScaleXProperty, new DoubleAnimation(0.96, 1.0, duration) { EasingFunction = EaseOut });
+            CardScale.BeginAnimation(System.Windows.Media.ScaleTransform.ScaleYProperty, new DoubleAnimation(0.96, 1.0, duration) { EasingFunction = EaseOut });
+            CardTranslate.BeginAnimation(System.Windows.Media.TranslateTransform.YProperty, new DoubleAnimation(-10.0, 0.0, duration) { EasingFunction = EaseOut });
+
             Dispatcher.BeginInvoke(new Action(() =>
             {
                 SearchInput.Focus();
                 Keyboard.Focus(SearchInput);
                 SearchInput.SelectAll();
-            }));
+            }), System.Windows.Threading.DispatcherPriority.Input);
         }
     }
 

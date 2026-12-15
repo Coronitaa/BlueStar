@@ -1180,8 +1180,8 @@
     <sys:String x:Key="String_InstallModalDlcsCountFormat">{0} DLC(s) available</sys:String>
     <sys:String x:Key="String_InstallModalEmulatorTitle">Emulator &amp; DLC Unlocker</sys:String>
     <sys:String x:Key="String_InstallModalDlcMethodLabel">DLC unlocker method:</sys:String>
-    <sys:String x:Key="String_InstallModalCreamApiDesc">CreamAPI (Default / Recommended)</sys:String>
-    <sys:String x:Key="String_InstallModalSmokeApiDesc">SmokeAPI (Modern Steam emulation)</sys:String>
+    <sys:String x:Key="String_InstallModalCreamApiDesc">CreamAPI (Classic Steam wrapper)</sys:String>
+    <sys:String x:Key="String_InstallModalSmokeApiDesc">SmokeAPI (Default / Recommended)</sys:String>
     <sys:String x:Key="String_InstallModalEnableReFix">Enable ReFix Emulator (Offline Mode / Steam Fix)</sys:String>
     <sys:String x:Key="String_InstallModalShortcutsTitle">Shortcuts</sys:String>
     <sys:String x:Key="String_InstallModalDesktopShortcut">Create Desktop shortcut</sys:String>
@@ -1638,7 +1638,7 @@
     <sys:String x:Key="String_BluErrorClock">This PC's date looks wrong, so the activation was not saved. Fix the date and try again.</sys:String>
     <sys:String x:Key="String_BluBadge">BLU</sys:String>
     <sys:String x:Key="String_BluHeroPitch">Support BlueStar and unlock visual extras and tools.</sys:String>
-    <sys:String x:Key="String_BluHeroDistros">Distributions</sys:String>
+    <sys:String x:Key="String_BluHeroDistros">Layouts</sys:String>
     <sys:String x:Key="String_BluHeroStyles">Animated styles</sys:String>
     <sys:String x:Key="String_BluHeroColours">Colours per style</sys:String>
     <sys:String x:Key="String_BluHeroMods">Mod manager</sys:String>
@@ -2061,7 +2061,7 @@
     <sys:String x:Key="String_ReFixHeaderImportBtn">Import profile</sys:String>
     <sys:String x:Key="String_ReFixNoGameProfilesHint">No ReFix profiles linked to this game yet. Import one from another game or create a new profile.</sys:String>
     <sys:String x:Key="String_ReFixProfileImportedFormat">Profile '{0}' imported for this game.</sys:String>
-    <sys:String x:Key="String_ReFixProgressTitle">Active Profile Progress</sys:String>
+    <sys:String x:Key="String_ReFixProgressTitle">Profile Progress</sys:String>
     <sys:String x:Key="String_ReFixUnlockedLabel">Obtained</sys:String>
     <sys:String x:Key="String_ReFixLockedLabel">Remaining</sys:String>
     <sys:String x:Key="String_ReFixHiddenAchievementDesc">Hidden achievement</sys:String>
@@ -2070,4 +2070,15 @@
     <sys:String x:Key="String_ExploreCatalogSyncTitle">Downloading weekly Steam catalog</sys:String>
     <sys:String x:Key="String_ExploreCatalogSyncDesc">Explore unlocks automatically as soon as the local catalog finishes indexing.</sys:String>
     <sys:String x:Key="String_ExploreCatalogSyncRetry">Retry download</sys:String>
+    <sys:String x:Key="String_RecentReviewsTooltip">Recent positive reviews (last 30 days)</sys:String>
+    <sys:String x:Key="String_ExperimentalBigPictureLabel">Enable Big Picture Mode</sys:String>
+    <sys:String x:Key="String_ExperimentalBigPictureDesc">Shows the fullscreen controller Big Picture button and command palette entry.</sys:String>
+    <sys:String x:Key="String_ExperimentalRequirementsLabel">Enable Hardware Requirements Comparison (Explore)</sys:String>
+    <sys:String x:Key="String_ExperimentalRequirementsDesc">Shows the "Meets minimum" and "Meets recommended" filters in Explore (may slow down filtering on large result sets).</sys:String>
+    <sys:String x:Key="String_DefaultProfile">Default Profile</sys:String>
+    <sys:String x:Key="String_NewProfileAction">+ New Profile</sys:String>
+    <sys:String x:Key="String_ManageProfilesModalTitle">Create or Import Profile</sys:String>
+    <sys:String x:Key="String_LastWeekMajorityTooltip">Majority vote percentage from last week</sys:String>
+    <sys:String x:Key="String_DirectInstall">Direct Install</sys:String>
+    <sys:String x:Key="String_DirectInstallTipSuffix">for direct download</sys:String>
 </ResourceDictionary>

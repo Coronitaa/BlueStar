@@ -1368,6 +1368,36 @@
                                                     </Border>
                                                 </StackPanel>
                                             </Border>
+
+                                            <!-- Big Picture Mode Toggle -->
+                                            <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}" Padding="14,12" Margin="0,0,0,10">
+                                                <DockPanel LastChildFill="True">
+                                                    <CheckBox DockPanel.Dock="Right"
+                                                              Style="{StaticResource ToggleSwitch}"
+                                                              IsChecked="{Binding EnableBigPicture, Mode=TwoWay}"
+                                                              VerticalAlignment="Center"
+                                                              Margin="12,0,0,0"/>
+                                                    <StackPanel VerticalAlignment="Center">
+                                                        <TextBlock Text="{DynamicResource String_ExperimentalBigPictureLabel}" FontWeight="SemiBold" FontSize="13" Foreground="{StaticResource PrimaryTextBrush}" Margin="0,0,0,2"/>
+                                                        <TextBlock Text="{DynamicResource String_ExperimentalBigPictureDesc}" Style="{StaticResource Muted}" TextWrapping="Wrap"/>
+                                                    </StackPanel>
+                                                </DockPanel>
+                                            </Border>
+
+                                            <!-- Hardware Requirements Comparison Filter Toggle -->
+                                            <Border Background="{StaticResource SurfaceInputBrush}" CornerRadius="{StaticResource RadiusSm}" Padding="14,12" Margin="0,0,0,4">
+                                                <DockPanel LastChildFill="True">
+                                                    <CheckBox DockPanel.Dock="Right"
+                                                              Style="{StaticResource ToggleSwitch}"
+                                                              IsChecked="{Binding EnableRequirementsComparison, Mode=TwoWay}"
+                                                              VerticalAlignment="Center"
+                                                              Margin="12,0,0,0"/>
+                                                    <StackPanel VerticalAlignment="Center">
+                                                        <TextBlock Text="{DynamicResource String_ExperimentalRequirementsLabel}" FontWeight="SemiBold" FontSize="13" Foreground="{StaticResource PrimaryTextBrush}" Margin="0,0,0,2"/>
+                                                        <TextBlock Text="{DynamicResource String_ExperimentalRequirementsDesc}" Style="{StaticResource Muted}" TextWrapping="Wrap"/>
+                                                    </StackPanel>
+                                                </DockPanel>
+                                            </Border>
                                         </StackPanel>
                                     </Expander>
 

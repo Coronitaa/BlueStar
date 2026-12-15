@@ -38,6 +38,12 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     private readonly IEmulatorRatingService? _emulatorRatingService;
     private readonly IReFixUpdateService? _refixUpdateService;
     private readonly ICatalogSnapshotService? _snapshotService;
+    private readonly BlueStar.Infrastructure.Downloader.DownloadQueueManager? _downloadQueueManager;
+
+    [ObservableProperty]
+    private bool _isCtrlHeld;
+
+    public bool IsRequirementsComparisonEnabled => _settingsService?.EnableRequirementsComparison ?? false;
     private readonly ILogger<BrowseViewModel> _logger;
     private IReadOnlyList<string>? _recentEmulatorVersions;
     private readonly SemaphoreSlim _recentVersionsLock = new(1, 1);
@@ -300,6 +306,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
 
     private readonly PriorityQueue<SearchResult, int> _priorityEnrichQueue = new();
     private readonly HashSet<uint> _enqueuedEnrichAppIds = [];
+    private readonly HashSet<uint> _enqueuedRecentRevAppIds = [];
     private readonly object _enrichLock = new();
     private Task? _enrichWorker;
 
@@ -345,13 +352,15 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         IHardwareProfileService? hardwareProfileService = null,
         IEmulatorRatingService? emulatorRatingService = null,
         IReFixUpdateService? refixUpdateService = null,
-        ICatalogSnapshotService? snapshotService = null)
+        ICatalogSnapshotService? snapshotService = null,
+        BlueStar.Infrastructure.Downloader.DownloadQueueManager? downloadQueueManager = null)
     {
         _adminCatalog = adminCatalog;
         _hardwareProfileService = hardwareProfileService;
         _emulatorRatingService = emulatorRatingService;
         _refixUpdateService = refixUpdateService;
         _snapshotService = snapshotService;
+        _downloadQueueManager = downloadQueueManager;
         _loadingStatusText = Localize("ExploreLoadingCatalog", "Loading catalog...");
         if (adminCatalog != null) _ = LoadAdminCatalogAsync();
         _apiClient = apiClient;
@@ -406,6 +415,19 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                 App.Current?.Dispatcher?.Invoke(() =>
                 {
                     if (_isDisposed) return;
+
+                    var reqGroup = FilterGroups.FirstOrDefault(g => g.Key == "requirements");
+                    if (reqGroup != null)
+                    {
+                        bool reqEnabled = _settingsService?.EnableRequirementsComparison ?? false;
+                        reqGroup.IsVisible = reqEnabled;
+                        if (!reqEnabled && reqGroup.ActiveOptions.Any())
+                        {
+                            foreach (var opt in reqGroup.AllOptions) opt.State = FacetState.Neutral;
+                            _ = RunSearchAsync();
+                            return;
+                        }
+                    }
 
                     // Adult content is negated in the query itself, so a change there means the
                     // page has to be fetched again rather than merely re-filtered.
@@ -692,7 +714,10 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         // Utility-first order for discovery:
         // 1. Hardware fit, Player mode, Core Genres, Mood & Pace, Review Rating, Trust/Community Tested (open)
         // 2. Platform, Price, Settings, Gameplay, Visual style, Technical facets (collapsed, searchable)
-        groups.Add(Group("requirements", "My PC", "IconCpu", 2, true, SteamStoreFacets.LocalHardware, exclude: false));
+        var reqGroup = Group("requirements", "My PC", "IconCpu", 2, true, SteamStoreFacets.LocalHardware, exclude: false);
+        reqGroup.IsVisible = _settingsService?.EnableRequirementsComparison ?? false;
+        groups.Add(reqGroup);
+        OnPropertyChanged(nameof(IsRequirementsComparisonEnabled));
         groups.Add(Group("mode", "Game mode", "IconTarget", 10, true, SteamStoreFacets.PlayerSupport, exclude: false));
 
         AddTag("genre");
@@ -1225,9 +1250,12 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                     var queryStart = _rungStart;
 
                     var hwGroup = FilterGroups.FirstOrDefault(g => g.Key == "requirements");
-                    bool reqMin = hwGroup?.ActiveOptions.Any(o => o.Option.Value == "minimum") == true;
-                    bool reqRec = hwGroup?.ActiveOptions.Any(o => o.Option.Value == "recommended") == true;
-                    var localHw = (reqMin || reqRec) ? _hardwareProfileService?.GetLocalProfile() : null;
+                    bool reqEnabled = _settingsService?.EnableRequirementsComparison ?? false;
+                    bool reqMin = reqEnabled && hwGroup?.ActiveOptions.Any(o => o.Option.Value == "minimum") == true;
+                    bool reqRec = reqEnabled && hwGroup?.ActiveOptions.Any(o => o.Option.Value == "recommended") == true;
+                    var localHw = (reqMin || reqRec) && _hardwareProfileService != null
+                        ? await Task.Run(() => _hardwareProfileService.GetLocalProfile(), token).ConfigureAwait(true)
+                        : null;
 
                     var req = new SearchRequest
                     {
@@ -2536,9 +2564,10 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     /// </summary>
     private (bool NeedsHwOrSize, bool NeedsCommunity) GetActiveEnrichmentNeeds()
     {
-        // SQLite handles MaxSizeMb and Hardware requirements directly in <30ms when SearchPipeline is active.
-        bool needsHwOrSize = _searchPipeline == null &&
-            (SelectedMaxSizeMb > 0 || (FilterGroups.FirstOrDefault(g => g.Key == "requirements")?.ActiveOptions.Any() == true));
+        // SQLite handles Hardware requirements directly in <30ms when SearchPipeline is active;
+        // MaxSizeMb still checks Steam requirements HTML so launcher-only depots (e.g. MMOs) don't slip through.
+        bool needsHwOrSize = SelectedMaxSizeMb > 0 ||
+            (_searchPipeline == null && (FilterGroups.FirstOrDefault(g => g.Key == "requirements")?.ActiveOptions.Any() == true));
         bool needsCommunity = FilterGroups.FirstOrDefault(g => g.Key == "content")
             ?.ActiveOptions.Any(o => o.Option.Value is "community_tested" or "community_broken" or "community_recommended") == true;
         return (needsHwOrSize, needsCommunity);
@@ -2577,6 +2606,57 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
 
         EnrichTotal = _fetched.Count;
         EnrichedCount = _fetched.Count(f => f.IsEnriched);
+        QueueRecentReviews(items);
+    }
+
+    private void QueueRecentReviews(IReadOnlyList<SearchResult> items)
+    {
+        if (_metadataProvider is null || items.Count == 0 || _isDisposed) return;
+
+        var pending = new List<SearchResult>();
+        lock (_enrichLock)
+        {
+            foreach (var item in items)
+            {
+                if (item.RecentReviewPercent.HasValue || item.AppId == 0) continue;
+                if (_enqueuedRecentRevAppIds.Add(item.AppId))
+                {
+                    pending.Add(item);
+                }
+            }
+        }
+
+        if (pending.Count == 0) return;
+
+        var capped = pending.Take(24).ToList();
+        _ = Task.Run(async () =>
+        {
+            using var gate = new SemaphoreSlim(2, 2);
+            var tasks = capped.Select(async item =>
+            {
+                if (_isDisposed || _cts.IsCancellationRequested) return;
+                await gate.WaitAsync(_cts.Token).ConfigureAwait(false);
+                try
+                {
+                    var recent = await _metadataProvider.GetRecentReviewPercentAsync(item.AppId, _cts.Token).ConfigureAwait(false);
+                    if (recent.HasValue && !_isDisposed)
+                    {
+                        App.Current?.Dispatcher?.Invoke(() =>
+                        {
+                            if (!_isDisposed) item.RecentReviewPercent = recent;
+                        });
+                    }
+                    await Task.Delay(150, _cts.Token).ConfigureAwait(false);
+                }
+                catch { }
+                finally
+                {
+                    gate.Release();
+                }
+            });
+
+            try { await Task.WhenAll(tasks).ConfigureAwait(false); } catch { }
+        });
     }
 
     /// <summary>
@@ -2735,7 +2815,15 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             {
                 var eval = _hardwareProfileService.Evaluate(item.MinimumRequirementsHtml, item.RecommendedRequirementsHtml);
                 item.Requirements = eval.Verdict;
-                item.EstimatedSizeBytes = eval.Minimum?.StorageBytes ?? eval.Recommended?.StorageBytes;
+                var parsedStorageBytes = eval.Minimum?.StorageBytes ?? eval.Recommended?.StorageBytes;
+                if (parsedStorageBytes is > 0)
+                {
+                    item.EstimatedSizeBytes = parsedStorageBytes;
+                    if (SelectedMaxSizeMb > 0 && parsedStorageBytes.Value > (long)SelectedMaxSizeMb * 1024L * 1024L)
+                    {
+                        App.Current?.Dispatcher?.InvokeAsync(RebuildVisible);
+                    }
+                }
             }
         }
         catch (Exception ex)
@@ -3745,6 +3833,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     {
         if (result == null) return;
 
+        bool directInstall = IsCtrlHeld || (System.Windows.Input.Keyboard.Modifiers & System.Windows.Input.ModifierKeys.Control) != 0;
         result.IsCreating = true;
         result.CreationStatus = Localize("PreparingShort", "Preparing...");
         IsCreatingInstance = true;
@@ -3763,7 +3852,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                 {
                     try
                     {
-                        await ProcessAddToLibraryInternalAsync(result, progress, ct).ConfigureAwait(false);
+                        await ProcessAddToLibraryInternalAsync(result, progress, ct, directInstall).ConfigureAwait(false);
                     }
                     finally
                     {
@@ -3781,7 +3870,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             try
             {
                 var dummyProgress = new Progress<BackgroundTaskProgress>();
-                await ProcessAddToLibraryInternalAsync(result, dummyProgress, CancellationToken.None).ConfigureAwait(true);
+                await ProcessAddToLibraryInternalAsync(result, dummyProgress, CancellationToken.None, directInstall).ConfigureAwait(true);
             }
             finally
             {
@@ -3795,15 +3884,18 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     private async Task ProcessAddToLibraryInternalAsync(
         SearchResult result,
         IProgress<BackgroundTaskProgress> progress,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool directInstall = false)
     {
         progress.Report(new BackgroundTaskProgress(0, "Fetching metadata...", "Preparing"));
 
         _logger.LogInformation("Adding game {Name} ({AppId}) to library", result.Name, result.AppId);
 
-        var defaultRoot = !string.IsNullOrWhiteSpace(_settingsService?.DefaultDownloadDirectory)
-            ? _settingsService.DefaultDownloadDirectory
-            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BlueStar", "games");
+        var defaultRoot = directInstall && !string.IsNullOrWhiteSpace(_settingsService?.LastInstallDirectory)
+            ? _settingsService.LastInstallDirectory
+            : (!string.IsNullOrWhiteSpace(_settingsService?.DefaultDownloadDirectory)
+                ? _settingsService.DefaultDownloadDirectory
+                : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BlueStar", "games"));
         var installPath = PathHelper.EnsureGameSubfolder(defaultRoot, result.Name);
 
         // Fetch rich Steam metadata if available
@@ -3963,7 +4055,19 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             ActiveBuildId = activeBuildId,
             ActiveBranch = activeBranch,
             Depots = depots,
-            Dlcs = dlcs
+            Dlcs = dlcs,
+            EmulatorId = directInstall ? "refix_goldberg" : null,
+            EmulatorEnabled = directInstall,
+            InstalledEmulatorVersion = directInstall ? BlueStar.Infrastructure.Emulators.ReFixEmulator.GetCurrentVersion() : null,
+            DlcUnlockerInstalled = directInstall && dlcs.Count > 0,
+            DlcUnlockerMethod = directInstall ? "SmokeAPI" : string.Empty,
+            UnlockedDlcIds = directInstall ? dlcs.Select(d => d.AppId).ToList() : [],
+            PendingRedeployEmulatorId = directInstall ? "refix_goldberg" : null,
+            PendingRedeployDlcUnlocker = directInstall && dlcs.Count > 0,
+            PendingCreateDesktopShortcut = directInstall,
+            PendingCreateStartMenuShortcut = directInstall,
+            PendingCreateSteamShortcut = false,
+            AwaitingPostUpdateRedeploy = directInstall
         };
 
 
@@ -3985,7 +4089,14 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         App.Current?.Dispatcher?.Invoke(() =>
         {
             result.CreationStatus = Localize("InstanceReadyShort", "Instance ready");
-            OnManageInstanceRequested?.Invoke(created);
+            if (directInstall && _downloadQueueManager != null)
+            {
+                _ = _downloadQueueManager.StartDownloadAsync(created);
+            }
+            else
+            {
+                OnManageInstanceRequested?.Invoke(created);
+            }
         });
     }
 

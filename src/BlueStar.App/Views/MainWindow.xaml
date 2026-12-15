@@ -396,20 +396,6 @@
                             </Grid>
                         </Border>
                     </Button>
-
-                    <!-- Active Speed Pill (Clickable to Downloads) -->
-                    <Button Grid.Column="2" WindowChrome.IsHitTestVisibleInChrome="True"
-                            Style="{StaticResource GhostButton}" Padding="0" Margin="0,0,10,0"
-                            Command="{Binding NavigateCommand}" CommandParameter="Downloads"
-                            Visibility="{Binding IsActiveSpeedPillVisible, Converter={StaticResource BoolToVisibilityConverter}}">
-                        <Border Background="{StaticResource AccentTranslucentBrush}" BorderBrush="{StaticResource AccentBrush}" BorderThickness="1"
-                                CornerRadius="{StaticResource RadiusMd}" Padding="9,3">
-                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                <Path Data="{StaticResource IconDownload}" Fill="{StaticResource AccentBrush}" Width="10" Height="10" Stretch="Uniform" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                                <TextBlock Text="{Binding ActiveSpeedPillText}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center"/>
-                            </StackPanel>
-                        </Border>
-                    </Button>
                 </Grid>
 
                 <!-- Free Big Picture Button, Steam Status Pill & Window Control Buttons -->
@@ -417,10 +403,11 @@
                             WindowChrome.IsHitTestVisibleInChrome="True"
                             VerticalAlignment="Center">
 
-                    <!-- Free Big Picture Mode Button (no BLU required) -->
+                    <!-- Free Big Picture Mode Button (experimental toggle) -->
                     <Button Command="{Binding OpenBigPictureCommand}"
                             Style="{StaticResource GhostButton}"
                             ToolTip="{DynamicResource String_OpenBigPictureTooltip}"
+                            Visibility="{Binding IsBigPictureEnabled, Converter={StaticResource BoolToVisibilityConverter}}"
                             Padding="8,5" Height="26" Margin="0,0,8,0" VerticalAlignment="Center">
                         <Path Data="{StaticResource IconMonitor}" Fill="{StaticResource SecondaryTextBrush}" Width="14" Height="14" Stretch="Uniform"/>
                     </Button>

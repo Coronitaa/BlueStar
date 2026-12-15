@@ -95,6 +95,10 @@ public partial class GameCategoryCarousel : UserControl
     private ScrollViewer? _parentScrollViewer;
     private Window? _window;
     private const double ScrollStep = 0.85; // Slow smooth ticker speed
+    private bool _isDraggingPressed;
+    private bool _isDragging;
+    private Point _dragStartPoint;
+    private double _dragStartOffset;
 
     public GameCategoryCarousel()
     {
@@ -243,8 +247,93 @@ public partial class GameCategoryCarousel : UserControl
 
     private void OnCarouselMouseLeave(object sender, MouseEventArgs e)
     {
+        if (_isDragging) return;
         _resumeTimer.Stop();
         _resumeTimer.Start(); // Resume after 3 seconds
+    }
+
+    private void OnCarouselPreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (HorizontalScrollViewer == null || IsInsideButton(e.OriginalSource as DependencyObject))
+            return;
+
+        _isPaused = true;
+        _resumeTimer.Stop();
+        EvaluateTimerState();
+
+        _isDraggingPressed = true;
+        _isDragging = false;
+        _dragStartPoint = e.GetPosition(HorizontalScrollViewer);
+        _dragStartOffset = HorizontalScrollViewer.HorizontalOffset;
+    }
+
+    private void OnCarouselPreviewMouseMove(object sender, MouseEventArgs e)
+    {
+        if (!_isDraggingPressed || HorizontalScrollViewer == null) return;
+
+        if (e.LeftButton != MouseButtonState.Pressed)
+        {
+            ResetCarouselDrag();
+            return;
+        }
+
+        var pos = e.GetPosition(HorizontalScrollViewer);
+        var dx = pos.X - _dragStartPoint.X;
+        var threshold = Math.Max(6.0, SystemParameters.MinimumHorizontalDragDistance);
+
+        if (!_isDragging && Math.Abs(dx) >= threshold)
+        {
+            _isDragging = true;
+            HorizontalScrollViewer.CaptureMouse();
+            HorizontalScrollViewer.Cursor = Cursors.SizeWE;
+        }
+
+        if (_isDragging)
+        {
+            var target = Math.Clamp(_dragStartOffset - dx, 0, HorizontalScrollViewer.ScrollableWidth);
+            HorizontalScrollViewer.ScrollToHorizontalOffset(target);
+            e.Handled = true;
+        }
+    }
+
+    private void OnCarouselPreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (!_isDraggingPressed) return;
+
+        var wasDragging = _isDragging;
+        ResetCarouselDrag();
+        _resumeTimer.Stop();
+        _resumeTimer.Start();
+
+        if (wasDragging)
+        {
+            e.Handled = true;
+        }
+    }
+
+    private void OnCarouselLostMouseCapture(object sender, MouseEventArgs e) => ResetCarouselDrag();
+
+    private void ResetCarouselDrag()
+    {
+        _isDraggingPressed = false;
+        _isDragging = false;
+        if (HorizontalScrollViewer != null)
+        {
+            if (HorizontalScrollViewer.IsMouseCaptured)
+                HorizontalScrollViewer.ReleaseMouseCapture();
+            HorizontalScrollViewer.ClearValue(CursorProperty);
+        }
+    }
+
+    private static bool IsInsideButton(DependencyObject? source)
+    {
+        var cur = source;
+        while (cur != null)
+        {
+            if (cur is System.Windows.Controls.Primitives.ButtonBase) return true;
+            cur = VisualTreeHelper.GetParent(cur);
+        }
+        return false;
     }
 
     private void OnPrevClick(object sender, RoutedEventArgs e)

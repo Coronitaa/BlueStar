@@ -51,4 +51,9 @@ public interface IMetadataProvider
     /// <param name="ct">A token to monitor for cancellation requests.</param>
     /// <returns>A list of search result items with AppId, name and thumbnails.</returns>
     Task<IReadOnlyList<SteamStoreSearchItem>> SearchStoreAsync(string query, CancellationToken ct = default);
+
+    /// <summary>
+    /// Fetches the percentage of positive reviews in the last 30 days from Steam.
+    /// </summary>
+    Task<int?> GetRecentReviewPercentAsync(uint appId, CancellationToken ct = default) => Task.FromResult<int?>(null);
 }

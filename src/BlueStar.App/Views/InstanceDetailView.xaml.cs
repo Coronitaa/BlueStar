@@ -249,14 +249,8 @@ public partial class InstanceDetailView : UserControl
     {
         if (_modWebViewReady) return;
 
-        var profileFolder = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-            "BlueStar", "webview_mods");
-
-        Directory.CreateDirectory(profileFolder);
-
         var environment = await BlueStar.App.Services.WebView2AvailabilityService
-            .CreateEnvironmentAsync(profileFolder)
+            .CreateEnvironmentAsync(BlueStar.App.Services.WebView2AvailabilityService.ProfileFolder)
             .ConfigureAwait(true);
 
         await ModPageView.EnsureCoreWebView2Async(environment).ConfigureAwait(true);

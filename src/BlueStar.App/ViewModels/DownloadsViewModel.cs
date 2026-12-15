@@ -206,29 +206,29 @@ public partial class DownloadsViewModel : ObservableObject, ISharedViewModel
             InstallStagePercent = 0;
             HeroActiveStageSummary = GetLoc("String_DlPhaseQueued", "Waiting in queue");
         }
-        else if (phase.Contains("Install", StringComparison.OrdinalIgnoreCase)
+        else if (HeroJob != null && (HeroJob.ActiveStageIndex == 2 || phase.Contains("Install", StringComparison.OrdinalIgnoreCase)
             || phase.Contains("Extract", StringComparison.OrdinalIgnoreCase)
-            || phase.Contains("Completed", StringComparison.OrdinalIgnoreCase))
+            || phase.Contains("Completed", StringComparison.OrdinalIgnoreCase)))
         {
             ActiveStageIndex = 2;
             DownloadStagePercent = 100;
             VerifyStagePercent = 100;
-            InstallStagePercent = pct;
+            InstallStagePercent = HeroJob.InstallStagePercent > 0 ? HeroJob.InstallStagePercent : pct;
             HeroActiveStageSummary = string.Format(GetLoc("String_DlStageProgressFmt", "{0} {1:F0}%"), GetLoc("String_DlStageInstalling", "Installing"), InstallStagePercent);
         }
-        else if (phase.Contains("Verif", StringComparison.OrdinalIgnoreCase)
-                 || phase.Contains("Valid", StringComparison.OrdinalIgnoreCase))
+        else if (HeroJob != null && (HeroJob.ActiveStageIndex == 1 || phase.Contains("Verif", StringComparison.OrdinalIgnoreCase)
+                 || phase.Contains("Valid", StringComparison.OrdinalIgnoreCase)))
         {
             ActiveStageIndex = 1;
             DownloadStagePercent = 100;
-            VerifyStagePercent = pct;
+            VerifyStagePercent = HeroJob.VerifyStagePercent > 0 ? HeroJob.VerifyStagePercent : pct;
             InstallStagePercent = 0;
             HeroActiveStageSummary = string.Format(GetLoc("String_DlStageProgressFmt", "{0} {1:F0}%"), GetLoc("String_DlStageVerifying", "Verifying"), VerifyStagePercent);
         }
         else
         {
             ActiveStageIndex = 0;
-            DownloadStagePercent = pct;
+            DownloadStagePercent = HeroJob?.DownloadStagePercent > 0 ? HeroJob.DownloadStagePercent : pct;
             VerifyStagePercent = 0;
             InstallStagePercent = 0;
             HeroActiveStageSummary = HeroJob?.IsPaused == true

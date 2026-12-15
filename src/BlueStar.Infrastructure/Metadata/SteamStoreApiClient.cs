@@ -880,6 +880,78 @@ public sealed class SteamStoreApiClient : IMetadataProvider
     /// <summary>
     /// Consolidated model holding SteamCMD depots, builds, and per-depot enrichment metadata.
     /// </summary>
+    private static DateTimeOffset _recentReviewRateLimitUntilUtc = DateTimeOffset.MinValue;
+
+    /// <inheritdoc />
+    public async Task<int?> GetRecentReviewPercentAsync(uint appId, CancellationToken ct = default)
+    {
+        if (appId == 0) return null;
+
+        var cacheKey = $"steam_recent_rev_{appId}_v2";
+        if (_cache != null)
+        {
+            try
+            {
+                var cached = await _cache.GetAsync<int?>(cacheKey, ct).ConfigureAwait(false);
+                if (cached.HasValue && cached.Value >= -1)
+                {
+                    return cached.Value < 0 ? null : cached.Value;
+                }
+            }
+            catch { }
+        }
+
+        if (DateTimeOffset.UtcNow < _recentReviewRateLimitUntilUtc)
+        {
+            return null;
+        }
+
+        try
+        {
+            var url = $"https://store.steampowered.com/appreviews/{appId}?json=1&language=all&purchase_type=all&day_range=30&num_per_page=0";
+            using var response = await _http.GetAsync(url, ct).ConfigureAwait(false);
+            if (response.StatusCode is System.Net.HttpStatusCode.TooManyRequests or System.Net.HttpStatusCode.Forbidden)
+            {
+                _recentReviewRateLimitUntilUtc = DateTimeOffset.UtcNow.AddMinutes(5);
+                return null;
+            }
+            if (!response.IsSuccessStatusCode) return null;
+
+            var json = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(json) || !json.TrimStart().StartsWith('{'))
+            {
+                _recentReviewRateLimitUntilUtc = DateTimeOffset.UtcNow.AddMinutes(5);
+                return null;
+            }
+
+            using var doc = JsonDocument.Parse(json);
+            if (doc.RootElement.TryGetProperty("query_summary", out var summary) &&
+                summary.TryGetProperty("total_reviews", out var totalProp) &&
+                summary.TryGetProperty("total_positive", out var posProp) &&
+                totalProp.TryGetInt32(out var total) && total > 0 &&
+                posProp.TryGetInt32(out var pos))
+            {
+                var pct = Math.Clamp((int)Math.Round(pos * 100.0 / total), 0, 100);
+                if (_cache != null)
+                {
+                    try { await _cache.SetAsync<int?>(cacheKey, pct, TimeSpan.FromHours(24), ct).ConfigureAwait(false); } catch { }
+                }
+                return pct;
+            }
+
+            if (_cache != null)
+            {
+                try { await _cache.SetAsync<int?>(cacheKey, -1, TimeSpan.FromHours(12), ct).ConfigureAwait(false); } catch { }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Recent review fetch failed for AppId={AppId}", appId);
+        }
+
+        return null;
+    }
+
     public sealed record SteamCmdUnifiedInfo(
         SteamAppDepotInfo? DepotInfo,
         IReadOnlyList<GameBuildInfo> Builds,

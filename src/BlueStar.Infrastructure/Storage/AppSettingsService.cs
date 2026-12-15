@@ -499,6 +499,26 @@ public sealed class AppSettingsService
         await SaveAsync().ConfigureAwait(false);
     }
 
+    /// <summary>Whether Big Picture controller mode is enabled (default false).</summary>
+    public bool EnableBigPicture => _current.EnableBigPicture;
+
+    /// <summary>Sets and persists whether Big Picture controller mode is enabled.</summary>
+    public async Task SetEnableBigPictureAsync(bool enabled)
+    {
+        lock (_updateGate) _current = _current with { EnableBigPicture = enabled };
+        await SaveAsync().ConfigureAwait(false);
+    }
+
+    /// <summary>Whether hardware requirements comparison filters in Explore are enabled (default false).</summary>
+    public bool EnableRequirementsComparison => _current.EnableRequirementsComparison;
+
+    /// <summary>Sets and persists whether hardware requirements comparison filters in Explore are enabled.</summary>
+    public async Task SetEnableRequirementsComparisonAsync(bool enabled)
+    {
+        lock (_updateGate) _current = _current with { EnableRequirementsComparison = enabled };
+        await SaveAsync().ConfigureAwait(false);
+    }
+
     /// <summary>Remote manifest URL for catalog snapshot updates.</summary>
     public string? CatalogManifestUrl => _current.CatalogManifestUrl ?? "https://github.com/Coronitaa/BlueStar-Catalog/releases/latest/download/catalog-manifest.json";
 
@@ -714,6 +734,8 @@ public sealed class AppSettingsService
         public bool CheckSystemRequirementsOnStartup { get; init; } = true;
         public bool EnableAdvancedBuildOptions { get; init; } = false;
         public bool EnableDebugSystem { get; init; } = false;
+        public bool EnableBigPicture { get; init; } = false;
+        public bool EnableRequirementsComparison { get; init; } = false;
         public bool EnableCommunityTelemetry { get; init; } = false;
         public string? CatalogManifestUrl { get; init; }
         public DateTimeOffset? LastCommunitySyncUtc { get; init; }

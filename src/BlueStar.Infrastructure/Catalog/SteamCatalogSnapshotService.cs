@@ -277,6 +277,8 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
                 var stateJson = JsonSerializer.Serialize(new { version = manifest.Version, updatedAt = DateTimeOffset.UtcNow, appCount = manifest.TotalApps });
                 await File.WriteAllTextAsync(_stateFilePath, stateJson, ct).ConfigureAwait(false);
 
+                await DownloadCommunityStatsSnapshotAsync(manifestUrl, ct).ConfigureAwait(false);
+
                 var finalCount = await _catalogRepo.GetCountAsync(ct).ConfigureAwait(false);
                 _logger.LogInformation("Catalog successfully updated to version {Version} with {TotalApps} apps", manifest.Version, finalCount);
                 ReportProgress(progress, new CatalogSyncProgress(100, $"Catalog ready ({finalCount:N0} apps)", "Complete", IsActive: false));
@@ -304,6 +306,30 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
         {
             _isSyncing = false;
             _syncLock.Release();
+        }
+    }
+
+    private async Task DownloadCommunityStatsSnapshotAsync(string manifestUrl, CancellationToken ct)
+    {
+        try
+        {
+            var statsUrl = manifestUrl.Replace("catalog-manifest.json", "community-stats.json", StringComparison.OrdinalIgnoreCase);
+            using var resp = await _http.GetAsync(statsUrl, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return;
+
+            var json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(json) || !json.TrimStart().StartsWith('{')) return;
+
+            var targetPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "BlueStar",
+                "community_stats.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+            await File.WriteAllTextAsync(targetPath, json, ct).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Weekly community-stats.json download skipped");
         }
     }
 

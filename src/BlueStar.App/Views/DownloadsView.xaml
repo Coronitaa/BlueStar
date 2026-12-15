@@ -101,26 +101,37 @@
                     <StackPanel Grid.Column="0">
 
                         <!-- Active Hero Card: AnkerGames-inspired bounded height, cover scrim, quick controls, and 3-stage bar -->
-                        <Border Style="{StaticResource Card}" Padding="0" Height="174" ClipToBounds="True" Margin="0,0,0,16"
+                        <Border Style="{StaticResource Card}" Padding="0" Height="174" Margin="0,0,0,16"
                                 Visibility="{Binding HasHeroJob, Converter={StaticResource BoolToVisibilityConverter}}">
                             <Grid>
-                                <Border CornerRadius="{StaticResource RadiusLg}" Opacity="0.34">
-                                    <Border.Background>
-                                        <ImageBrush controls:AsyncImage.Url="{Binding HeroJob.Instance.HeaderImageUrl}" Stretch="UniformToFill"/>
-                                    </Border.Background>
-                                    <Border.Effect>
-                                        <BlurEffect Radius="10"/>
-                                    </Border.Effect>
-                                </Border>
-                                <Border>
-                                    <Border.Background>
-                                        <LinearGradientBrush StartPoint="0,0" EndPoint="1,0.5">
-                                            <GradientStop Color="#CC07090D" Offset="0"/>
-                                            <GradientStop Color="#960B0E14" Offset="0.5"/>
-                                            <GradientStop Color="#DF07090D" Offset="1"/>
-                                        </LinearGradientBrush>
-                                    </Border.Background>
-                                </Border>
+                                <Grid x:Name="HeroBgHost" Margin="1" ClipToBounds="True">
+                                    <Grid.OpacityMask>
+                                        <VisualBrush>
+                                            <VisualBrush.Visual>
+                                                <Border CornerRadius="9" Background="White"
+                                                        Width="{Binding ActualWidth, ElementName=HeroBgHost}"
+                                                        Height="{Binding ActualHeight, ElementName=HeroBgHost}"/>
+                                            </VisualBrush.Visual>
+                                        </VisualBrush>
+                                    </Grid.OpacityMask>
+                                    <Border Margin="-12" Opacity="0.34">
+                                        <Border.Background>
+                                            <ImageBrush controls:AsyncImage.Url="{Binding HeroJob.Instance.HeaderImageUrl}" Stretch="UniformToFill"/>
+                                        </Border.Background>
+                                        <Border.Effect>
+                                            <BlurEffect Radius="10"/>
+                                        </Border.Effect>
+                                    </Border>
+                                    <Border>
+                                        <Border.Background>
+                                            <LinearGradientBrush StartPoint="0,0" EndPoint="1,0.5">
+                                                <GradientStop Color="#CC07090D" Offset="0"/>
+                                                <GradientStop Color="#960B0E14" Offset="0.5"/>
+                                                <GradientStop Color="#DF07090D" Offset="1"/>
+                                            </LinearGradientBrush>
+                                        </Border.Background>
+                                    </Border>
+                                </Grid>
 
                                 <Grid Margin="20,16">
                                     <Grid.RowDefinitions>

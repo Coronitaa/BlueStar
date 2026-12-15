@@ -604,10 +604,12 @@ public sealed class ReFixProfileSaveService : IReFixProfileSaveService
         return Task.CompletedTask;
     }
 
-    public async Task<ReFixProfileInfo> CreateProfileAsync(string name, CancellationToken ct = default)
+    public async Task<ReFixProfileInfo> CreateProfileAsync(string name, CancellationToken ct = default, string? avatarPath = null)
     {
         if (string.IsNullOrWhiteSpace(name)) throw new ArgumentNullException(nameof(name));
         var cleanName = name.Trim();
+        if (cleanName.Length > 32) cleanName = cleanName[..32].TrimEnd();
+        if (string.IsNullOrWhiteSpace(cleanName)) throw new ArgumentException("Profile name cannot be empty.", nameof(name));
 
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
@@ -638,6 +640,16 @@ public sealed class ReFixProfileSaveService : IReFixProfileSaveService
                 ["Favorites"] = new(StringComparer.OrdinalIgnoreCase),
                 ["Games"] = new(StringComparer.OrdinalIgnoreCase)
             };
+
+            if (!string.IsNullOrWhiteSpace(avatarPath) && File.Exists(avatarPath))
+            {
+                var ext = Path.GetExtension(avatarPath).ToLowerInvariant();
+                if (ext is ".png" or ".jpg" or ".jpeg" or ".webp")
+                {
+                    ini["Profile"]["Avatar"] = "custom";
+                    File.Copy(avatarPath, Path.Combine(profileDir, "avatar" + ext), overwrite: true);
+                }
+            }
 
             WriteIni(Path.Combine(profileDir, "profile.ini"), ini, Utf16LeBom);
             return ReadProfilesInternal().First(p => p.Id == id);

@@ -87,12 +87,15 @@ function Protect-BundledSecrets([string]$Json, [byte[]]$Key) {
     }
 }
 
-$modKeys = [ordered]@{ curseForge = $null; nexusMods = $null; modIo = $null; thunderstore = $null; modIoApiUrl = $null }
+$modKeys = [ordered]@{
+    curseForge = $null; nexusMods = $null; modIo = $null; thunderstore = $null; modIoApiUrl = $null;
+    communityStatsUrl = $null; emulatorRatingsUrl = $null; bluActivateUrl = $null; workshopWorkerUrl = $null
+}
 $modKeysFile = Join-Path $rootDir "modkeys.json"
 if (Test-Path $modKeysFile) {
     try {
         $fileKeys = Get-Content $modKeysFile -Raw | ConvertFrom-Json
-        foreach ($name in @("curseForge", "nexusMods", "modIo", "thunderstore", "modIoApiUrl")) {
+        foreach ($name in @($modKeys.Keys)) {
             $v = $fileKeys.$name
             if ($v -and $v.Trim() -and $v.Trim() -ne "YOUR-API-KEY") { $modKeys[$name] = $v.Trim() }
         }
@@ -106,6 +109,10 @@ $bundledSecrets = [ordered]@{
     modIo = $modKeys["modIo"]
     thunderstore = $modKeys["thunderstore"]
     modIoApiUrl = $modKeys["modIoApiUrl"]
+    communityStatsUrl = $modKeys["communityStatsUrl"]
+    emulatorRatingsUrl = $modKeys["emulatorRatingsUrl"]
+    bluActivateUrl = $modKeys["bluActivateUrl"]
+    workshopWorkerUrl = $modKeys["workshopWorkerUrl"]
 }
 $secretsPath = Join-Path $libDir "bluestar.dat"
 $encryptedSecrets = Protect-BundledSecrets ($bundledSecrets | ConvertTo-Json -Compress) $secretsKeyBytes

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Windows;
@@ -31,7 +32,7 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
             nameof(ItemHeight),
             typeof(double),
             typeof(VirtualizingWrapPanel),
-            new FrameworkPropertyMetadata(304.0, FrameworkPropertyMetadataOptions.AffectsMeasure));
+            new FrameworkPropertyMetadata(368.0, FrameworkPropertyMetadataOptions.AffectsMeasure));
 
     public static readonly DependencyProperty OrientationProperty =
         DependencyProperty.Register(
@@ -96,13 +97,14 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
         if (d is VirtualizingWrapPanel panel && e.NewValue is bool isGrid)
         {
             panel.ItemWidth = isGrid ? 300.0 : 0.0;
-            panel.ItemHeight = isGrid ? 304.0 : 150.0;
+            panel.ItemHeight = isGrid ? 368.0 : 150.0;
             panel.ResetContainers();
         }
     }
 
     public void ResetContainers()
     {
+        _rowHeights.Clear();
         try
         {
             ItemContainerGenerator?.RemoveAll();
@@ -125,6 +127,9 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
     private Size _extent = new(0, 0);
     private Size _viewport = new(0, 0);
     private Point _offset = new(0, 0);
+    private readonly Dictionary<int, double> _rowHeights = new();
+    private int _cachedRowColumns;
+    private double _cachedRowItemWidth;
 
     private ItemContainerGenerator? _generator;
     private INotifyPropertyChanged? _observedDataContext;
@@ -387,16 +392,23 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
             bool stretch = Columns > 0;
             int columns = stretch ? Columns : (ItemWidth > 0 ? Math.Max(1, (int)(availableWidth / ItemWidth)) : 1);
             double itemWidth = stretch ? availableWidth / columns : (columns == 1 && ItemWidth <= 0 ? availableWidth : (ItemWidth > 0 ? ItemWidth : 300));
+            bool useDynamicRowHeights = !stretch && IsGridView && ItemWidth > 0;
             if (stretch && Math.Abs(itemWidth - _rowWidth) > 1.0)
             {
                 _rowWidth = itemWidth;
                 _rowHeight = 0; // text may wrap differently at the new width
             }
+            if (useDynamicRowHeights && (columns != _cachedRowColumns || Math.Abs(itemWidth - _cachedRowItemWidth) > 1.0))
+            {
+                _cachedRowColumns = columns;
+                _cachedRowItemWidth = itemWidth;
+                _rowHeights.Clear();
+            }
             double itemHeight = stretch && _rowHeight > 0 ? _rowHeight : (ItemHeight > 0 ? ItemHeight : 350);
 
             int rows = (int)Math.Ceiling((double)itemCount / columns);
 
-            double extentHeight = rows * itemHeight;
+            double extentHeight = useDynamicRowHeights ? GetExtentHeight(rows, itemHeight) : rows * itemHeight;
             double extentWidth = columns * itemWidth;
 
             UpdateScrollDimensions(extentWidth, extentHeight, availableWidth, double.IsInfinity(availableSize.Height) ? extentHeight : availableSize.Height);
@@ -423,9 +435,11 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
 
             if (viewHeight <= 0) viewHeight = 800;
 
-            var (firstItemIndex, lastItemIndex) = VisibleItems(relativeScrollY, viewHeight, itemHeight, columns, rows, itemCount);
+            var (firstItemIndex, lastItemIndex) = useDynamicRowHeights
+                ? VisibleItemsDynamic(relativeScrollY, viewHeight, itemHeight, columns, rows, itemCount)
+                : VisibleItems(relativeScrollY, viewHeight, itemHeight, columns, rows, itemCount);
 
-            RealizeRange(firstItemIndex, lastItemIndex, itemWidth, itemHeight, stretch);
+            RealizeRange(firstItemIndex, lastItemIndex, itemWidth, itemHeight, stretch || useDynamicRowHeights);
 
             // Stretch mode: the row height is whatever the tallest realized card wants (what UniformGrid did),
             // so once it is known, lay the window out again with the real height. It follows the cards both ways:
@@ -436,7 +450,18 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
                 itemHeight = tallest;
                 extentHeight = rows * itemHeight;
                 (firstItemIndex, lastItemIndex) = VisibleItems(relativeScrollY, viewHeight, itemHeight, columns, rows, itemCount);
-                RealizeRange(firstItemIndex, lastItemIndex, itemWidth, itemHeight, stretch);
+                RealizeRange(firstItemIndex, lastItemIndex, itemWidth, itemHeight, true);
+                UpdateScrollDimensions(extentWidth, extentHeight, availableWidth, double.IsInfinity(availableSize.Height) ? extentHeight : availableSize.Height);
+            }
+            else if (useDynamicRowHeights && UpdateRealizedRowHeights(columns))
+            {
+                extentHeight = GetExtentHeight(rows, itemHeight);
+                (firstItemIndex, lastItemIndex) = VisibleItemsDynamic(relativeScrollY, viewHeight, itemHeight, columns, rows, itemCount);
+                RealizeRange(firstItemIndex, lastItemIndex, itemWidth, itemHeight, true);
+                if (UpdateRealizedRowHeights(columns))
+                {
+                    extentHeight = GetExtentHeight(rows, itemHeight);
+                }
                 UpdateScrollDimensions(extentWidth, extentHeight, availableWidth, double.IsInfinity(availableSize.Height) ? extentHeight : availableSize.Height);
             }
 
@@ -450,6 +475,82 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
             ResetContainers();
             return new Size(0, 0);
         }
+    }
+
+    private double GetRowHeight(int row, double fallback)
+    {
+        return _rowHeights.TryGetValue(row, out var h) && h > 0 ? h : fallback;
+    }
+
+    private double GetRowY(int targetRow, double fallback)
+    {
+        double y = 0;
+        for (int r = 0; r < targetRow; r++)
+        {
+            y += GetRowHeight(r, fallback);
+        }
+        return y;
+    }
+
+    private double GetExtentHeight(int rows, double fallback) => GetRowY(rows, fallback);
+
+    private (int First, int Last) VisibleItemsDynamic(double scrollY, double viewHeight, double fallback, int columns, int rows, int itemCount)
+    {
+        if (rows <= 0 || itemCount <= 0) return (0, -1);
+
+        int firstRow = 0;
+        int lastRow = rows - 1;
+        double y = 0;
+        bool foundFirst = false;
+
+        for (int r = 0; r < rows; r++)
+        {
+            double h = GetRowHeight(r, fallback);
+            if (!foundFirst && y + h >= scrollY)
+            {
+                firstRow = Math.Max(0, r - BufferRows);
+                foundFirst = true;
+            }
+            if (y > scrollY + viewHeight)
+            {
+                lastRow = Math.Min(rows - 1, r + BufferRows);
+                break;
+            }
+            y += h;
+        }
+
+        return (firstRow * columns, Math.Min(itemCount - 1, (lastRow + 1) * columns - 1));
+    }
+
+    private bool UpdateRealizedRowHeights(int columns)
+    {
+        var realGen = ItemContainerGenerator as ItemContainerGenerator;
+        if (realGen == null) return false;
+
+        var maxPerRow = new Dictionary<int, double>();
+        foreach (UIElement child in InternalChildren)
+        {
+            int itemIndex = realGen.IndexFromContainer(child);
+            if (itemIndex < 0) continue;
+
+            int row = itemIndex / columns;
+            double h = child.DesiredSize.Height;
+            if (h > 0 && (!maxPerRow.TryGetValue(row, out var prev) || h > prev))
+            {
+                maxPerRow[row] = h;
+            }
+        }
+
+        bool anyChanged = false;
+        foreach (var (row, h) in maxPerRow)
+        {
+            if (!_rowHeights.TryGetValue(row, out var prev) || Math.Abs(prev - h) > 0.5)
+            {
+                _rowHeights[row] = h;
+                anyChanged = true;
+            }
+        }
+        return anyChanged;
     }
 
     private (int First, int Last) VisibleItems(double scrollY, double viewHeight, double itemHeight, int columns, int rows, int itemCount)
@@ -567,6 +668,7 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
             bool stretch = Columns > 0;
             int columns = stretch ? Columns : (ItemWidth > 0 ? Math.Max(1, (int)(finalSize.Width / ItemWidth)) : 1);
             double itemWidth = stretch ? finalSize.Width / columns : (columns == 1 && ItemWidth <= 0 ? finalSize.Width : (ItemWidth > 0 ? ItemWidth : 300));
+            bool useDynamicRowHeights = !stretch && IsGridView && ItemWidth > 0;
             double itemHeight = stretch && _rowHeight > 0 ? _rowHeight : (ItemHeight > 0 ? ItemHeight : 350);
 
             var realGen = ItemContainerGenerator as ItemContainerGenerator;
@@ -583,9 +685,10 @@ public class VirtualizingWrapPanel : VirtualizingPanel, IScrollInfo
                 int col = itemIndex % columns;
 
                 double x = col * itemWidth;
-                double y = row * itemHeight;
+                double y = useDynamicRowHeights ? GetRowY(row, itemHeight) : row * itemHeight;
+                double h = useDynamicRowHeights ? GetRowHeight(row, itemHeight) : itemHeight;
 
-                child.Arrange(new Rect(x, y, itemWidth, itemHeight));
+                child.Arrange(new Rect(x, y, itemWidth, h));
             }
 
             return finalSize;

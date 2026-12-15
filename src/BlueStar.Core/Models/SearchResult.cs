@@ -278,6 +278,7 @@ public class SearchResult : INotifyPropertyChanged
     private IReadOnlyList<StoreTagRef> _storeTags = [];
     private string? _reviewSummary;
     private int? _reviewPercent;
+    private int? _recentReviewPercent;
     private int? _reviewCount;
     private string? _priceText;
     private string? _originalPriceText;
@@ -333,9 +334,43 @@ public class SearchResult : INotifyPropertyChanged
             if (SetField(ref _reviewPercent, value))
             {
                 OnPropertyChanged(nameof(ReviewDisplayText));
+                OnPropertyChanged(nameof(EffectiveReviewPercent));
+                OnPropertyChanged(nameof(IsNegativeMajorityReview));
+                OnPropertyChanged(nameof(DisplayReviewPercent));
+                OnPropertyChanged(nameof(HasEffectiveReview));
+                OnPropertyChanged(nameof(IsRecentReviewActive));
             }
         }
     }
+
+    /// <summary>
+    /// Percentage of recent positive reviews (last 30 days), when available.
+    /// </summary>
+    public int? RecentReviewPercent
+    {
+        get => _recentReviewPercent;
+        set
+        {
+            if (SetField(ref _recentReviewPercent, value))
+            {
+                OnPropertyChanged(nameof(EffectiveReviewPercent));
+                OnPropertyChanged(nameof(IsNegativeMajorityReview));
+                OnPropertyChanged(nameof(DisplayReviewPercent));
+                OnPropertyChanged(nameof(HasEffectiveReview));
+                OnPropertyChanged(nameof(IsRecentReviewActive));
+            }
+        }
+    }
+
+    public int? EffectiveReviewPercent => RecentReviewPercent ?? ReviewPercent;
+
+    public bool HasEffectiveReview => EffectiveReviewPercent.HasValue;
+
+    public bool IsRecentReviewActive => RecentReviewPercent.HasValue;
+
+    public bool IsNegativeMajorityReview => EffectiveReviewPercent is < 50;
+
+    public int? DisplayReviewPercent => EffectiveReviewPercent is int p ? (p < 50 ? 100 - p : p) : null;
 
     /// <summary>
     /// Total number of user reviews, when known.

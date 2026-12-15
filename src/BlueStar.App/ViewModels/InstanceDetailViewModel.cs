@@ -1055,12 +1055,16 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsRefixLanOrMixedEmulator))]
     [NotifyPropertyChangedFor(nameof(ShowHeaderReFixProfilePicker))]
+    [NotifyPropertyChangedFor(nameof(HasReFixProgressCard))]
+    [NotifyPropertyChangedFor(nameof(ShowOverviewImportPromptCard))]
     [NotifyPropertyChangedFor(nameof(CanLaunchAdditionalInstance))]
     private bool _isEmulatorInstalled;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsRefixLanOrMixedEmulator))]
     [NotifyPropertyChangedFor(nameof(ShowHeaderReFixProfilePicker))]
+    [NotifyPropertyChangedFor(nameof(HasReFixProgressCard))]
+    [NotifyPropertyChangedFor(nameof(ShowOverviewImportPromptCard))]
     [NotifyPropertyChangedFor(nameof(CanLaunchAdditionalInstance))]
     private string? _installedEmulatorMode;
 
@@ -2442,7 +2446,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         try
         {
             InstallModalDlcMethod = InstallModalDlcs.Any(d => d.IsSelected)
-                ? (!string.IsNullOrWhiteSpace(Instance.DlcUnlockerMethod) ? Instance.DlcUnlockerMethod : "SmokeAPI")
+                ? (IsDlcUnlocked && !string.IsNullOrWhiteSpace(Instance.DlcUnlockerMethod) ? Instance.DlcUnlockerMethod : "SmokeAPI")
                 : string.Empty;
         }
         finally
@@ -3251,6 +3255,8 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                 else
                 {
                     Instance = refreshed;
+                    OnPropertyChanged(nameof(Instance));
+                    NotifyOverviewProps();
                 }
             }
             ActiveJob = _downloadQueueManager.Queue.FirstOrDefault(j => j.Instance.Id == Instance.Id);
@@ -3412,6 +3418,13 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                     IsInstalled = dlcItem.Dlc.IsInstalled || (updatedDlcDepots.Count > 0 && updatedDlcDepots.All(d => d.IsDownloaded))
                 };
                 dlcItem.NotifyDownloadedChanged();
+            }
+
+            if (Instance != null)
+            {
+                Instance = Instance with { Status = InstanceStatus.Ready };
+                OnPropertyChanged(nameof(Instance));
+                NotifyOverviewProps();
             }
         }
 
@@ -5534,17 +5547,73 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(ShowImportableReFixProfiles))]
     [NotifyPropertyChangedFor(nameof(ShowHeaderReFixImportShortcut))]
+    [NotifyPropertyChangedFor(nameof(ShowHeaderReFixImportWithPicker))]
     [NotifyPropertyChangedFor(nameof(ShowOverviewImportPromptCard))]
     private ObservableCollection<ReFixProfileInfo> _importableReFixProfiles = [];
 
     [ObservableProperty]
     private ReFixProfileInfo? _selectedImportableReFixProfile;
 
-    public bool ShowHeaderReFixProfilePicker => IsRefixLanOrMixedEmulator && ReFixProfiles.Count > 0;
-    public bool ShowImportableReFixProfiles => IsRefixLanOrMixedEmulator && ImportableReFixProfiles.Count > 0;
-    public bool ShowHeaderReFixImportShortcut => IsRefixLanOrMixedEmulator && ReFixProfiles.Count == 0 && ImportableReFixProfiles.Count > 0;
-    public bool HasNoReFixGameProfiles => IsRefixLanOrMixedEmulator && ReFixProfiles.Count == 0;
-    public bool ShowOverviewImportPromptCard => IsRefixLanOrMixedEmulator && SelectedReFixProfile == null && ImportableReFixProfiles.Count > 0;
+    [ObservableProperty]
+    private bool _isImportReFixProfileModalOpen;
+
+    public const string DefaultHeaderProfileId = "__default_profile__";
+    public const string NewHeaderProfileActionId = "__new_profile_action__";
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HeaderReFixProfilePickerWidth))]
+    private ObservableCollection<ReFixProfileInfo> _headerReFixProfileItems = [];
+
+    public double HeaderReFixProfilePickerWidth
+    {
+        get
+        {
+            int maxChars = HeaderReFixProfileItems.Count > 0
+                ? HeaderReFixProfileItems.Max(p => p.Name?.Length ?? 0)
+                : 15;
+            return Math.Clamp(maxChars * 7.8 + 72.0, 168.0, 340.0);
+        }
+    }
+
+    [ObservableProperty]
+    private ReFixProfileInfo? _selectedHeaderReFixProfile;
+
+    private ReFixProfileInfo? _lastValidHeaderProfile;
+    private bool _isUpdatingHeaderProfileSelection;
+
+    partial void OnSelectedHeaderReFixProfileChanged(ReFixProfileInfo? value)
+    {
+        if (_isUpdatingHeaderProfileSelection || value == null) return;
+
+        if (value.Id == NewHeaderProfileActionId)
+        {
+            _isUpdatingHeaderProfileSelection = true;
+            var fallback = _lastValidHeaderProfile;
+            App.Current?.Dispatcher?.BeginInvoke(new Action(() =>
+            {
+                SelectedHeaderReFixProfile = fallback;
+                _isUpdatingHeaderProfileSelection = false;
+                IsImportReFixProfileModalOpen = true;
+                _ = RefreshReFixProfilesAsync();
+            }));
+            return;
+        }
+
+        _lastValidHeaderProfile = value;
+        if (value.Id == DefaultHeaderProfileId) return;
+
+        if (!ReferenceEquals(SelectedReFixProfile, value))
+        {
+            SelectedReFixProfile = value;
+        }
+    }
+
+    public bool ShowHeaderReFixProfilePicker => IsEmulatorInstalled && IsRefixLanOrMixedEmulator;
+    public bool ShowImportableReFixProfiles => ImportableReFixProfiles.Count > 0;
+    public bool ShowHeaderReFixImportShortcut => false;
+    public bool ShowHeaderReFixImportWithPicker => false;
+    public bool HasNoReFixGameProfiles => IsEmulatorInstalled && IsRefixLanOrMixedEmulator && ReFixProfiles.Count == 0;
+    public bool ShowOverviewImportPromptCard => IsEmulatorInstalled && IsRefixLanOrMixedEmulator && SelectedReFixProfile == null && ImportableReFixProfiles.Count > 0;
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasReFixProgressCard))]
@@ -5604,7 +5673,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     [ObservableProperty]
     private ObservableCollection<ReFixAchievementItem> _reFixLockedAchievements = [];
 
-    public bool HasReFixProgressCard => IsRefixLanOrMixedEmulator && SelectedReFixProfile != null;
+    public bool HasReFixProgressCard => IsEmulatorInstalled && IsRefixLanOrMixedEmulator && SelectedReFixProfile != null;
     public bool HasReFixAchievements => ActiveReFixProfileProgress?.TotalCount > 0;
     public bool HasUnlockedReFixAchievements => ReFixUnlockedAchievements.Count > 0;
     public bool HasLockedReFixAchievements => ReFixLockedAchievements.Count > 0;
@@ -5643,6 +5712,9 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
     [ObservableProperty]
     private string _newReFixProfileName = string.Empty;
+
+    [ObservableProperty]
+    private string? _newReFixProfileAvatarPath;
 
     [ObservableProperty]
     private string? _reFixProfileStatusMessage;
@@ -5707,6 +5779,38 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
             SelectedReFixProfile = split.GameProfiles.FirstOrDefault(p => string.Equals(p.Id, split.ActiveProfileId, StringComparison.OrdinalIgnoreCase))
                                    ?? split.GameProfiles.FirstOrDefault();
+
+            var headerItems = new ObservableCollection<ReFixProfileInfo>();
+            if (split.GameProfiles.Count == 0)
+            {
+                headerItems.Add(new ReFixProfileInfo
+                {
+                    Id = DefaultHeaderProfileId,
+                    Name = GetString("String_DefaultProfile", "Default Profile")
+                });
+            }
+            else
+            {
+                foreach (var p in split.GameProfiles) headerItems.Add(p);
+            }
+            headerItems.Add(new ReFixProfileInfo
+            {
+                Id = NewHeaderProfileActionId,
+                Name = GetString("String_NewProfileAction", "+ New Profile")
+            });
+
+            _isUpdatingHeaderProfileSelection = true;
+            try
+            {
+                HeaderReFixProfileItems = headerItems;
+                var activeHeader = SelectedReFixProfile ?? headerItems.FirstOrDefault();
+                _lastValidHeaderProfile = activeHeader;
+                SelectedHeaderReFixProfile = activeHeader;
+            }
+            finally
+            {
+                _isUpdatingHeaderProfileSelection = false;
+            }
             ReFixGameSaves = new ObservableCollection<ReFixSaveEntry>(saves);
             ReFixBackups = new ObservableCollection<ReFixBackupInfo>(backups);
             HasReFixProfileManager = IsRefixLanOrMixedEmulator
@@ -5776,21 +5880,119 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     }
 
     [RelayCommand]
+    private void OpenImportReFixProfileModal()
+    {
+        IsImportReFixProfileModalOpen = true;
+        _ = RefreshReFixProfilesAsync();
+    }
+
+    [RelayCommand]
+    private void CloseImportReFixProfileModal()
+    {
+        IsImportReFixProfileModalOpen = false;
+    }
+
+    [RelayCommand]
+    private async Task ImportSpecificReFixProfileAsync(ReFixProfileInfo? profile)
+    {
+        if (profile == null) return;
+        SelectedImportableReFixProfile = profile;
+        await ImportReFixProfileAsync().ConfigureAwait(true);
+        IsImportReFixProfileModalOpen = false;
+    }
+
+    [RelayCommand]
+    private async Task CreateAndCloseReFixProfileAsync()
+    {
+        if (string.IsNullOrWhiteSpace(NewReFixProfileName)) return;
+        await CreateReFixProfileAsync().ConfigureAwait(true);
+        IsImportReFixProfileModalOpen = false;
+    }
+
+    [RelayCommand]
     private void NavigateToEmulatorProfilesTab()
     {
         SelectedTab = "Emulator";
     }
 
     [RelayCommand]
+    private void BrowseNewReFixProfileAvatar()
+    {
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Filter = "Image Files (*.png;*.jpg;*.jpeg;*.webp)|*.png;*.jpg;*.jpeg;*.webp",
+            Multiselect = false
+        };
+        if (dialog.ShowDialog() == true && !string.IsNullOrWhiteSpace(dialog.FileName))
+        {
+            NewReFixProfileAvatarPath = ConvertAvatarToReFixPng(dialog.FileName) ?? dialog.FileName;
+        }
+    }
+
+    private static string? ConvertAvatarToReFixPng(string sourcePath)
+    {
+        try
+        {
+            const int targetSize = 184;
+            var bitmap = new System.Windows.Media.Imaging.BitmapImage();
+            bitmap.BeginInit();
+            bitmap.CacheOption = System.Windows.Media.Imaging.BitmapCacheOption.OnLoad;
+            bitmap.UriSource = new Uri(sourcePath, UriKind.Absolute);
+            bitmap.EndInit();
+            bitmap.Freeze();
+
+            double scale = Math.Max((double)targetSize / bitmap.PixelWidth, (double)targetSize / bitmap.PixelHeight);
+            double scaledW = bitmap.PixelWidth * scale;
+            double scaledH = bitmap.PixelHeight * scale;
+            double offsetX = (targetSize - scaledW) / 2.0;
+            double offsetY = (targetSize - scaledH) / 2.0;
+
+            var visual = new System.Windows.Media.DrawingVisual();
+            using (var dc = visual.RenderOpen())
+            {
+                dc.DrawImage(bitmap, new System.Windows.Rect(offsetX, offsetY, scaledW, scaledH));
+            }
+
+            var renderTarget = new System.Windows.Media.Imaging.RenderTargetBitmap(
+                targetSize, targetSize, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
+            renderTarget.Render(visual);
+
+            var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+            encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(renderTarget));
+
+            string tempPath = Path.Combine(Path.GetTempPath(), $"bluestar_refix_avatar_{Guid.NewGuid():N}.png");
+            using var fs = File.Create(tempPath);
+            encoder.Save(fs);
+            return tempPath;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    [RelayCommand]
     private async Task CreateReFixProfileAsync()
     {
         if (_refixProfileSaveService == null || Instance == null || string.IsNullOrWhiteSpace(NewReFixProfileName)) return;
+        var profileName = NewReFixProfileName.Trim();
+        if (profileName.Length > 32) profileName = profileName[..32].TrimEnd();
+        if (string.IsNullOrWhiteSpace(profileName)) return;
+
+        var tempAvatarPath = NewReFixProfileAvatarPath;
         try
         {
-            var created = await _refixProfileSaveService.CreateProfileAsync(NewReFixProfileName.Trim(), _cts.Token).ConfigureAwait(true);
+            var created = await _refixProfileSaveService.CreateProfileAsync(profileName, _cts.Token, tempAvatarPath).ConfigureAwait(true);
             await _refixProfileSaveService.ImportProfileForGameAsync(
                 Instance.AppId, Instance.Name, Instance.ExecutablePath, created.Id, setActive: true, Instance.InstallPath, _cts.Token).ConfigureAwait(true);
             NewReFixProfileName = string.Empty;
+            NewReFixProfileAvatarPath = null;
+            if (!string.IsNullOrWhiteSpace(tempAvatarPath)
+                && tempAvatarPath.StartsWith(Path.GetTempPath(), StringComparison.OrdinalIgnoreCase)
+                && File.Exists(tempAvatarPath))
+            {
+                try { File.Delete(tempAvatarPath); } catch { }
+            }
             await RefreshReFixProfilesAsync().ConfigureAwait(true);
             SelectedReFixProfile = ReFixProfiles.FirstOrDefault(p => p.Id == created.Id) ?? SelectedReFixProfile;
             ReFixProfileStatusMessage = string.Format(GetString("String_ReFixProfileCreatedFormat", "Profile '{0}' created."), created.Name);
@@ -7247,7 +7449,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Failed to inspect BepInEx status");
+            _logger.LogDebug(ex, "Failed to inspect BepInEx status");
         }
         finally
         {

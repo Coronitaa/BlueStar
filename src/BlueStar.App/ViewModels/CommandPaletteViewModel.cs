@@ -78,6 +78,12 @@ public partial class CommandPaletteViewModel : ObservableObject
         IsOpen = true;
     }
 
+    public void UpdateItems(IReadOnlyList<CommandPaletteItem> items)
+    {
+        _allItems = items ?? [];
+        RebuildResults();
+    }
+
     [RelayCommand]
     public void Close()
     {

@@ -19,11 +19,10 @@ public partial class SettingsView : UserControl
         Loaded += OnFirstLoaded;
     }
 
-    // BLU is the page hero: open by default (Refresh first so IsMember is current).
     private void OnFirstLoaded(object sender, RoutedEventArgs e)
     {
         Loaded -= OnFirstLoaded;
-        if (DataContext is ViewModels.SettingsViewModel { Blu: { } blu }) { blu.Refresh(); blu.IsExpanded = true; }
+        if (DataContext is ViewModels.SettingsViewModel { Blu: { } blu }) { blu.Refresh(); }
     }
 
     /// <summary>WPF only flips a popup at the screen edge, so open the colour picker upward when it would run past the bottom of the window.</summary>

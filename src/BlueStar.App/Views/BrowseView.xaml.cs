@@ -81,10 +81,23 @@ public partial class BrowseView : UserControl
     /// up here as well as from <see cref="OnDataContextChanged"/>, which only fires the first
     /// time round.
     /// </remarks>
+    private Window? _hostedWindow;
+
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
         ResultsScroller.ScrollChanged -= OnResultsScrollChanged;
         ResultsScroller.ScrollChanged += OnResultsScrollChanged;
+
+        _hostedWindow = Window.GetWindow(this);
+        if (_hostedWindow != null)
+        {
+            _hostedWindow.PreviewKeyDown -= OnWindowKeyStateChanged;
+            _hostedWindow.PreviewKeyUp -= OnWindowKeyStateChanged;
+            _hostedWindow.Deactivated -= OnWindowDeactivated;
+            _hostedWindow.PreviewKeyDown += OnWindowKeyStateChanged;
+            _hostedWindow.PreviewKeyUp += OnWindowKeyStateChanged;
+            _hostedWindow.Deactivated += OnWindowDeactivated;
+        }
 
         Attach(DataContext as BrowseViewModel);
         if (StorePageView.CoreWebView2 != null) HookStorePageEvents(); // re-attach after OnUnloaded
@@ -112,8 +125,34 @@ public partial class BrowseView : UserControl
         return null;
     }
 
+    private void OnWindowKeyStateChanged(object sender, KeyEventArgs e)
+    {
+        if (_viewModel != null)
+        {
+            bool isCtrlDown = (Keyboard.Modifiers & ModifierKeys.Control) != 0
+                              || (e.IsDown && (e.Key == Key.LeftCtrl || e.Key == Key.RightCtrl));
+            _viewModel.IsCtrlHeld = isCtrlDown;
+        }
+    }
+
+    private void OnWindowDeactivated(object? sender, EventArgs e)
+    {
+        if (_viewModel != null)
+        {
+            _viewModel.IsCtrlHeld = false;
+        }
+    }
+
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
+        if (_hostedWindow != null)
+        {
+            _hostedWindow.PreviewKeyDown -= OnWindowKeyStateChanged;
+            _hostedWindow.PreviewKeyUp -= OnWindowKeyStateChanged;
+            _hostedWindow.Deactivated -= OnWindowDeactivated;
+            _hostedWindow = null;
+        }
+
         ResultsScroller.ScrollChanged -= OnResultsScrollChanged;
         UnhookStorePageEvents();
 

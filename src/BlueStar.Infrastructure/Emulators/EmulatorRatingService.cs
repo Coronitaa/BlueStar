@@ -44,6 +44,12 @@ public sealed class EmulatorRatingService : IEmulatorRatingService
         [System.Text.Json.Serialization.JsonPropertyName("negative")]
         public int Negative { get; set; }
 
+        [System.Text.Json.Serialization.JsonPropertyName("lastWeekPositive")]
+        public int LastWeekPositive { get; set; }
+
+        [System.Text.Json.Serialization.JsonPropertyName("lastWeekNegative")]
+        public int LastWeekNegative { get; set; }
+
         [System.Text.Json.Serialization.JsonPropertyName("versions")]
         public Dictionary<string, VersionVoteData>? Versions { get; set; }
     }
@@ -53,7 +59,9 @@ public sealed class EmulatorRatingService : IEmulatorRatingService
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _http = http ?? new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
 
-        _workerBaseUrl = Environment.GetEnvironmentVariable("BLUESTAR_RATINGS_URL") ?? "https://bluestar-emulator-ratings.blustar.workers.dev";
+        _workerBaseUrl = (Environment.GetEnvironmentVariable("BLUESTAR_RATINGS_URL")
+            ?? Storage.BundledSecrets.Load()?.EmulatorRatingsUrl
+            ?? string.Empty).Trim().TrimEnd('/');
 
         var appData = dataDirectory ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
@@ -169,6 +177,8 @@ public sealed class EmulatorRatingService : IEmulatorRatingService
             BadgeText = "Mixed",
             PositiveVotes = goldbergStats.Positive,
             NegativeVotes = goldbergStats.Negative,
+            LastWeekPositiveVotes = goldbergStats.LastWeekPositive,
+            LastWeekNegativeVotes = goldbergStats.LastWeekNegative,
             IsActive = isGoldbergActive
         });
 
@@ -186,6 +196,8 @@ public sealed class EmulatorRatingService : IEmulatorRatingService
             BadgeText = "LAN Offline",
             PositiveVotes = lanOfflineStats.Positive,
             NegativeVotes = lanOfflineStats.Negative,
+            LastWeekPositiveVotes = lanOfflineStats.LastWeekPositive,
+            LastWeekNegativeVotes = lanOfflineStats.LastWeekNegative,
             IsActive = ReFixEmulator.IsLanOfflineOption(instance.EmulatorId)
         });
 
@@ -210,38 +222,40 @@ public sealed class EmulatorRatingService : IEmulatorRatingService
     {
         if (appId == 0) return;
 
+        // Read from the weekly GitHub community-stats snapshot instead of querying Cloudflare on every game open.
         try
         {
-            var url = $"{_workerBaseUrl.TrimEnd('/')}/ratings?appId={appId}";
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromSeconds(2.5));
+            var appData = Path.GetDirectoryName(_ratingsFilePath)!;
+            var snapshotPath = Path.Combine(appData, "community_stats.json");
+            if (!File.Exists(snapshotPath)) return;
 
-            using var resp = await _http.GetAsync(url, cts.Token).ConfigureAwait(false);
-            if (resp.IsSuccessStatusCode)
+            var json = await File.ReadAllTextAsync(snapshotPath, ct).ConfigureAwait(false);
+            var snapshot = JsonSerializer.Deserialize<CommunityStatsSnapshot>(json);
+            if (snapshot?.EmulatorRatings == null || snapshot.EmulatorRatings.Count == 0) return;
+
+            var prefix = $"{appId}_";
+            foreach (var kvp in snapshot.EmulatorRatings)
             {
-                var json = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
-                var dict = JsonSerializer.Deserialize<Dictionary<string, RatingData>>(json);
-                if (dict != null)
-                {
-                    foreach (var kvp in dict)
-                    {
-                        var key = $"{appId}_{kvp.Key}";
-                        // If this emulator option was reset, don't re-apply old remote votes
-                        var isReset = _resetEmulators.Keys.Any(emu => key.Contains(emu, StringComparison.OrdinalIgnoreCase));
-                        if (isReset) continue;
+                if (!kvp.Key.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) continue;
 
-                        _ratings.AddOrUpdate(key, kvp.Value, (_, existing) => new RatingData
-                        {
-                            Positive = Math.Max(existing.Positive, kvp.Value.Positive),
-                            Negative = Math.Max(existing.Negative, kvp.Value.Negative)
-                        });
-                    }
-                }
+                _ratings.AddOrUpdate(kvp.Key, new RatingData
+                {
+                    Positive = kvp.Value.Positive,
+                    Negative = kvp.Value.Negative,
+                    LastWeekPositive = kvp.Value.LastWeekPositive,
+                    LastWeekNegative = kvp.Value.LastWeekNegative
+                }, (_, existing) => new RatingData
+                {
+                    Positive = Math.Max(existing.Positive, kvp.Value.Positive),
+                    Negative = Math.Max(existing.Negative, kvp.Value.Negative),
+                    LastWeekPositive = kvp.Value.LastWeekPositive,
+                    LastWeekNegative = kvp.Value.LastWeekNegative
+                });
             }
         }
         catch (Exception ex)
         {
-            _logger.LogDebug("Cloudflare ratings sync skipped or timed out: {Message}", ex.Message);
+            _logger.LogDebug("Weekly community ratings snapshot read skipped: {Message}", ex.Message);
         }
     }
 
@@ -299,6 +313,7 @@ public sealed class EmulatorRatingService : IEmulatorRatingService
         // Asynchronously post to Cloudflare Worker
         _ = Task.Run(async () =>
         {
+            if (string.IsNullOrWhiteSpace(_workerBaseUrl)) return;
             try
             {
                 var payload = new
@@ -458,90 +473,14 @@ public sealed class EmulatorRatingService : IEmulatorRatingService
     }
 
     /// <inheritdoc />
-    public async Task ResetRatingsForEmulatorAsync(string emulatorId, CancellationToken ct = default)
-    {
-        if (string.IsNullOrWhiteSpace(emulatorId)) return;
-
-        _logger.LogInformation("Resetting community votes and ratings to 0 for emulator {EmulatorId}...", emulatorId);
-        _resetEmulators[emulatorId] = true;
-
-        // Reset ratings keys related to this emulator
-        var keysToReset = _ratings.Keys
-            .Where(k => k.Contains($"_{emulatorId}", StringComparison.OrdinalIgnoreCase) ||
-                        k.Contains(emulatorId, StringComparison.OrdinalIgnoreCase))
-            .ToList();
-
-        foreach (var key in keysToReset)
-        {
-            _ratings[key] = new RatingData { Positive = 0, Negative = 0 };
-        }
-
-        // Clear user vote flags for this emulator
-        var userVoteKeysToRemove = _userVotes.Keys
-            .Where(k => k.Contains($"_{emulatorId}", StringComparison.OrdinalIgnoreCase) ||
-                        k.Contains(emulatorId, StringComparison.OrdinalIgnoreCase))
-            .ToList();
-
-        foreach (var voteKey in userVoteKeysToRemove)
-        {
-            _userVotes.TryRemove(voteKey, out _);
-        }
-
-        await SaveDataAsync(ct).ConfigureAwait(false);
-    }
+    public Task ResetRatingsForEmulatorAsync(string emulatorId, CancellationToken ct = default)
+        => Task.CompletedTask;
 
     /// <inheritdoc />
-    public async Task ResetRatingsForGameAsync(uint appId, CancellationToken ct = default)
-    {
-        if (appId == 0) return;
-
-        _logger.LogInformation("Resetting all emulator ratings and community votes to 0 for game AppId {AppId} due to game update...", appId);
-
-        var prefix = $"{appId}_";
-
-        var ratingsToReset = _ratings.Keys
-            .Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-            .ToList();
-
-        foreach (var key in ratingsToReset)
-        {
-            _ratings[key] = new RatingData { Positive = 0, Negative = 0 };
-        }
-
-        var votesToRemove = _userVotes.Keys
-            .Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-            .ToList();
-
-        foreach (var key in votesToRemove)
-        {
-            _userVotes.TryRemove(key, out _);
-        }
-
-        await SaveDataAsync(ct).ConfigureAwait(false);
-    }
+    public Task ResetRatingsForGameAsync(uint appId, CancellationToken ct = default)
+        => Task.CompletedTask;
 
     /// <inheritdoc />
-    public async Task ResetRatingsForFixAsync(uint appId, string fixId, CancellationToken ct = default)
-    {
-        if (appId == 0 || string.IsNullOrWhiteSpace(fixId)) return;
-
-        _logger.LogInformation("Resetting ratings for specific fix {FixId} on AppId {AppId}...", fixId, appId);
-
-        var key = $"{appId}_{fixId}";
-        if (_ratings.ContainsKey(key))
-        {
-            _ratings[key] = new RatingData { Positive = 0, Negative = 0 };
-        }
-
-        var votesToRemove = _userVotes.Keys
-            .Where(k => k.StartsWith($"{appId}_", StringComparison.OrdinalIgnoreCase) && k.Contains(fixId, StringComparison.OrdinalIgnoreCase))
-            .ToList();
-
-        foreach (var vKey in votesToRemove)
-        {
-            _userVotes.TryRemove(vKey, out _);
-        }
-
-        await SaveDataAsync(ct).ConfigureAwait(false);
-    }
+    public Task ResetRatingsForFixAsync(uint appId, string fixId, CancellationToken ct = default)
+        => Task.CompletedTask;
 }

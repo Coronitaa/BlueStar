@@ -259,6 +259,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
     public bool HasLeftNav => !(IsShellHorizontal || ShellLayout == "right");
 
     [ObservableProperty] private bool _isBluMember;
+    [ObservableProperty] private bool _isBigPictureEnabled;
+    private IReadOnlyList<GameInstance> _cachedPaletteInstances = [];
 
     private void OnLayoutChanged(object? sender, EventArgs e)
     {
@@ -334,6 +336,11 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (_appSettings != null)
         {
             CheckRequirementsOnStartup = _appSettings.CheckSystemRequirementsOnStartup;
+            IsBigPictureEnabled = _appSettings.EnableBigPicture;
+            _appSettings.SettingsChanged += (_, _) => _uiContext.Post(_ =>
+            {
+                IsBigPictureEnabled = _appSettings.EnableBigPicture;
+            }, null);
         }
 
         if (_localizationService != null)
@@ -815,7 +822,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
             var speed = singleJob.FormattedSpeed;
             ActiveSpeedPillText = speed;
             IsActiveSpeedPillVisible = true;
-            DownloadsButtonText = $"Downloads: {gameName} ({pct:F0}%) • {speed}";
+            DownloadsButtonText = $"{gameName} ({pct:F0}%) • {speed}";
             StatusText = $"Downloading {gameName} ({pct:F0}%) • {speed}";
         }
         else if (activeCount > 1)
@@ -1257,6 +1264,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (page == "Settings")
         {
             CurrentView = GetSettingsView();
+            if (CurrentView?.DataContext is SettingsViewModel { Blu: { } blu })
+                blu.IsExpanded = false;
             return;
         }
 
@@ -1609,11 +1618,33 @@ public partial class MainViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
-    public void OpenCommandPalette() => CommandPalette.Open();
+    public void OpenCommandPalette()
+    {
+        CommandPalette.Open();
+        _ = RefreshCommandPaletteInstancesAsync();
+    }
+
+    private async Task RefreshCommandPaletteInstancesAsync()
+    {
+        try
+        {
+            var instances = await _instanceManager.GetAllAsync(CancellationToken.None).ConfigureAwait(false);
+            _cachedPaletteInstances = instances;
+            _uiContext.Post(_ =>
+            {
+                if (CommandPalette.IsOpen)
+                {
+                    CommandPalette.UpdateItems(BuildCommandPaletteItems());
+                }
+            }, null);
+        }
+        catch { }
+    }
 
     [RelayCommand]
     public void OpenBigPicture()
     {
+        if (!IsBigPictureEnabled) return;
         try
         {
             var vm = App.Services.GetRequiredService<BigPictureViewModel>();
@@ -1663,17 +1694,22 @@ public partial class MainViewModel : ObservableObject, IDisposable
             new("nav_library", catLibrary, L("String_PaletteNavLibraryDesc", "Installed games & instances"), catNav, "IconGamepad", () => Navigate("Library"), IconColorHex: "#34D399"),
             new("nav_downloads", L("String_TitleDownloads", "Downloads"), L("String_DownloadsSubtitle", "Queue & speed monitor"), catNav, "IconDownload", () => Navigate("Downloads"), IconColorHex: "#2DD4BF"),
             new("nav_settings", L("String_NavSettings", "Settings"), L("String_TitleSettings", "Preferences & BLU"), catNav, "IconSettings", () => Navigate("Settings"), IconColorHex: "#F59E0B"),
-            new("act_bigpicture", L("String_PaletteBigPictureTitle", "Big Picture Mode"), L("String_PaletteFullscreenDesc", "Fullscreen controller mode"), catAction, "IconMonitor", OpenBigPicture, IconColorHex: "#F472B6"),
-            new("act_pause", L("String_PauseAllDownloadsBtn", "Pause all downloads"), L("String_TitleDownloads", "Downloads"), catAction, "IconPause", () =>
-            {
-                foreach (var j in _downloadQueueManager.Queue.Where(q => q.CanPause).ToList())
-                    _ = _downloadQueueManager.PauseAsync(j.Instance.Id);
-            }, IconColorHex: "#FB7185")
         };
+
+        if (IsBigPictureEnabled)
+        {
+            list.Add(new("act_bigpicture", L("String_PaletteBigPictureTitle", "Big Picture Mode"), L("String_PaletteFullscreenDesc", "Fullscreen controller mode"), catAction, "IconMonitor", OpenBigPicture, IconColorHex: "#F472B6"));
+        }
+
+        list.Add(new("act_pause", L("String_PauseAllDownloadsBtn", "Pause all downloads"), L("String_TitleDownloads", "Downloads"), catAction, "IconPause", () =>
+        {
+            foreach (var j in _downloadQueueManager.Queue.Where(q => q.CanPause).ToList())
+                _ = _downloadQueueManager.PauseAsync(j.Instance.Id);
+        }, IconColorHex: "#FB7185"));
 
         try
         {
-            var instances = _instanceManager.GetAllAsync(CancellationToken.None).GetAwaiter().GetResult();
+            var instances = _cachedPaletteInstances;
             foreach (var inst in instances.OrderByDescending(i => i.LastPlayedAt ?? i.CreatedAt))
             {
                 var captured = inst;

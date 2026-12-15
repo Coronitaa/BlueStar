@@ -489,6 +489,18 @@ public sealed class SearchPipeline : ISearchPipeline
 
             // Anomaly validation using actual payload
             var validation = _validator.ValidateResponse(steamQuery, page.RawPayload ?? string.Empty, page.Items, page.TotalCount);
+            if (request.MaxSizeMb is > 0 && page.Items.Count > 0)
+            {
+                foreach (var item in page.Items)
+                {
+                    if (item.EstimatedSizeBytes is > 0 || item.AppId == 0) continue;
+                    var catalogItem = await _localRepo.GetByAppIdAsync(item.AppId, ct).ConfigureAwait(false);
+                    if (catalogItem?.StorageMb is > 0)
+                    {
+                        item.EstimatedSizeBytes = catalogItem.StorageMb.Value * 1024L * 1024L;
+                    }
+                }
+            }
             IReadOnlyList<SearchResult> items = ApplyReleaseWindow(
                 page.Items.Where(i => MatchesRequestFilters(i, request)).ToList(),
                 ReleaseWindowFor(request.Pool, sortBase));
@@ -1205,6 +1217,14 @@ public sealed class SearchPipeline : ISearchPipeline
         if (req.DiscountedOnly == true && res.DiscountPercent <= 0) return false;
         if (req.MinRatingPercent.HasValue && (res.ReviewPercent ?? 0) < req.MinRatingPercent.Value) return false;
         if (req.MaxRatingPercent.HasValue && (res.ReviewPercent ?? 100) >= req.MaxRatingPercent.Value) return false;
+        if (req.MaxSizeMb is > 0)
+        {
+            long limitBytes = (long)req.MaxSizeMb.Value * 1024L * 1024L;
+            if (!res.EstimatedSizeBytes.HasValue || res.EstimatedSizeBytes.Value <= 0 || res.EstimatedSizeBytes.Value > limitBytes)
+            {
+                return false;
+            }
+        }
 
         // Hide free to play
         if (req.Facets != null && req.Facets.Any(f => f.Key.Kind == SteamFacetKind.Toggle && f.Key.Value == "hidef2p" && f.Value == FacetState.Include))
