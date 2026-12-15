@@ -1,6 +1,7 @@
 {
-  "version": "2.7.3",
-  "tag": "v2.7.3",
-  "updatedAt": "2026-12-12T15:08:59+00:00",
-  "downloadUrl": "https://github.com/Coronitaa/ReFix/releases/download/v2.7.3/ReFix_Release_v2.7.3.zip"
+    "version":  "2.7.3",
+    "tag":  "v2.7.3",
+    "updatedAt":  "2026-12-12T15:08:59+00:00",
+    "downloadUrl":  "https://github.com/Coronitaa/ReFix/releases/download/v2.7.3/ReFix_Release_v2.7.3.zip",
+    "steamApi64Sha256":  "A63A46504EA980EEAD055A196D8AE556C3B8A8CA29CC013A45A8C69D066695DC"
 }

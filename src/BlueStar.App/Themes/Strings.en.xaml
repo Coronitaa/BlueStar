@@ -2101,4 +2101,15 @@
     <sys:String x:Key="String_WipeConfirmBtn">Confirm Wipe</sys:String>
     <sys:String x:Key="String_WipeUserDataDone">✅ User data deleted. Please restart BlueStar to apply a clean session.</sys:String>
     <sys:String x:Key="String_WipeBlueStarDataDone">✅ All BlueStar data wiped. Please restart BlueStar to initialize cleanly.</sys:String>
+    <!-- Import DLCs Morph Tab & Legal Disclaimer Gate -->
+    <sys:String x:Key="String_DlcDisclaimerGateTitle">Import DLCs: Ownership Declaration</sys:String>
+    <sys:String x:Key="String_DlcDisclaimerGateBody">Before using Import DLCs, please read and accept the following terms: you must only declare or import DLCs that you legally own. BlueStar does not promote piracy, and BlueStar's developers accept no responsibility for any misuse of this tool.</sys:String>
+    <sys:String x:Key="String_DlcDisclaimerCheckbox">I confirm that I will only declare DLCs I legally own and I accept this disclaimer.</sys:String>
+    <sys:String x:Key="String_DlcDisclaimerContinueBtn">Accept and Continue</sys:String>
+    <sys:String x:Key="String_DlcEmptyTitle">No downloadable DLC depots registered</sys:String>
+    <sys:String x:Key="String_DlcEmptyDesc">This game has no separate DLC depots listed in the database. You can still configure Import DLCs from the control panel to declare owned DLCs that are already included in the base files.</sys:String>
+    <sys:String x:Key="String_DlcControlPanelTitle">Import Configuration</sys:String>
+    <sys:String x:Key="String_InstallModalDlcFirstTimeTitle">First-time Import DLCs disclaimer</sys:String>
+    <sys:String x:Key="String_InstallModalDlcFirstTimeBody">Only declare DLCs that you legally own. BlueStar does not promote piracy and its developers are not responsible for misuse.</sys:String>
+    <sys:String x:Key="String_InstallModalDlcFirstTimeCheck">I only declare DLCs I own and accept this disclaimer</sys:String>
 </ResourceDictionary>

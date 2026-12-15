@@ -1690,10 +1690,47 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     private ObservableCollection<SelectableDepotItem> _installModalDepots = [];
 
     [ObservableProperty]
-    private bool _installModalSelectAllDlcs = true;
+    private bool _installModalSelectAllDlcs = false;
 
     [ObservableProperty]
     private string _installModalDlcMethod = string.Empty;
+
+    // ── Import DLCs Legal Disclaimer Gate ────────────────────────────────────
+    public bool HasAcceptedImportDlcsDisclaimer => _appSettings?.HasAcceptedImportDlcsDisclaimer ?? false;
+    public bool NeedsImportDlcsDisclaimer => !HasAcceptedImportDlcsDisclaimer;
+
+    [ObservableProperty]
+    private bool _isDlcDisclaimerChecked;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanStartOneClickInstall))]
+    private bool _installModalDlcDisclaimerChecked;
+
+    /// <summary>Shown in the installer modal only on first-time use when a DLC or Import DLCs method is selected.</summary>
+    public bool ShowInstallModalDlcDisclaimer =>
+        !HasAcceptedImportDlcsDisclaimer
+        && (InstallModalHasSelectedDlcs || !string.IsNullOrWhiteSpace(InstallModalDlcMethod));
+
+    public bool CanStartOneClickInstall =>
+        !IsInstallingModalPrerequisites
+        && (!ShowInstallModalDlcDisclaimer || InstallModalDlcDisclaimerChecked);
+
+    [RelayCommand]
+    public async Task AcceptImportDlcsDisclaimerAsync()
+    {
+        if (!IsDlcDisclaimerChecked) return;
+        if (_appSettings != null)
+            await _appSettings.SetHasAcceptedImportDlcsDisclaimerAsync(true).ConfigureAwait(true);
+        NotifyImportDlcsDisclaimerChanged();
+    }
+
+    private void NotifyImportDlcsDisclaimerChanged()
+    {
+        OnPropertyChanged(nameof(HasAcceptedImportDlcsDisclaimer));
+        OnPropertyChanged(nameof(NeedsImportDlcsDisclaimer));
+        OnPropertyChanged(nameof(ShowInstallModalDlcDisclaimer));
+        OnPropertyChanged(nameof(CanStartOneClickInstall));
+    }
 
     /// <summary>True when at least one optional DLC is ticked in the install modal.</summary>
     public bool InstallModalHasSelectedDlcs => InstallModalDlcs != null && InstallModalDlcs.Any(d => d.IsSelected);
@@ -1830,6 +1867,8 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         OnPropertyChanged(nameof(IsModalCreamApiSelected));
         OnPropertyChanged(nameof(IsModalSmokeApiSelected));
         OnPropertyChanged(nameof(InstallModalHasSelectedDlcs));
+        OnPropertyChanged(nameof(ShowInstallModalDlcDisclaimer));
+        OnPropertyChanged(nameof(CanStartOneClickInstall));
     }
 
     [ObservableProperty]
@@ -2143,6 +2182,8 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
         OnPropertyChanged(nameof(IsModalCreamApiSelected));
         OnPropertyChanged(nameof(IsModalSmokeApiSelected));
         OnPropertyChanged(nameof(InstallModalHasSelectedDlcs));
+        OnPropertyChanged(nameof(ShowInstallModalDlcDisclaimer));
+        OnPropertyChanged(nameof(CanStartOneClickInstall));
     }
 
     partial void OnInstallModalSelectAllDlcsChanged(bool value)
@@ -2417,7 +2458,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                 var item = new InstallModalDlcItem
                 {
                     Dlc = dlc,
-                    IsSelected = true,
+                    IsSelected = false,
                     OnSelectionChanged = () =>
                     {
                         UpdateInstallModalDiskSpace();
@@ -2427,6 +2468,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
                 InstallModalDlcs.Add(item);
             }
         }
+        InstallModalDlcDisclaimerChecked = false;
         _isUpdatingSelectAllInternally = true;
         try
         {
@@ -2635,6 +2677,14 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     public async Task StartOneClickInstallAsync()
     {
         if (Instance == null || IsInstallingModalPrerequisites) return;
+
+        if (ShowInstallModalDlcDisclaimer)
+        {
+            if (!InstallModalDlcDisclaimerChecked) return;
+            if (_appSettings != null)
+                await _appSettings.SetHasAcceptedImportDlcsDisclaimerAsync(true).ConfigureAwait(true);
+            NotifyImportDlcsDisclaimerChanged();
+        }
 
         if (string.IsNullOrWhiteSpace(InstallModalPath))
         {

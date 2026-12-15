@@ -2100,4 +2100,15 @@
     <sys:String x:Key="String_WipeConfirmBtn">Confirmar borrado</sys:String>
     <sys:String x:Key="String_WipeUserDataDone">✅ Datos del usuario borrados. Reinicia BlueStar para iniciar una sesión limpia.</sys:String>
     <sys:String x:Key="String_WipeBlueStarDataDone">✅ Todos los datos de BlueStar fueron borrados. Reinicia BlueStar para inicializar todo limpio.</sys:String>
+    <!-- Import DLCs Morph Tab & Legal Disclaimer Gate -->
+    <sys:String x:Key="String_DlcDisclaimerGateTitle">Importar DLCs: Declaración de propiedad</sys:String>
+    <sys:String x:Key="String_DlcDisclaimerGateBody">Antes de utilizar Importar DLCs, lee y acepta los siguientes términos: solo debes declarar o importar DLCs que poseas legalmente. BlueStar no promueve la piratería y los desarrolladores de BlueStar no se hacen responsables del mal uso de esta herramienta.</sys:String>
+    <sys:String x:Key="String_DlcDisclaimerCheckbox">Confirmo que solo declararé DLCs que poseo legalmente y acepto este descargo de responsabilidad.</sys:String>
+    <sys:String x:Key="String_DlcDisclaimerContinueBtn">Aceptar y continuar</sys:String>
+    <sys:String x:Key="String_DlcEmptyTitle">No hay depots de DLC descargables registrados</sys:String>
+    <sys:String x:Key="String_DlcEmptyDesc">Este juego no tiene depots de DLC separados en la base de datos. Aun así puedes configurar Importar DLCs desde el panel de control para declarar DLCs propios ya incluidos en los archivos base.</sys:String>
+    <sys:String x:Key="String_DlcControlPanelTitle">Configuración de importación</sys:String>
+    <sys:String x:Key="String_InstallModalDlcFirstTimeTitle">Descargo de responsabilidad (primera vez)</sys:String>
+    <sys:String x:Key="String_InstallModalDlcFirstTimeBody">Solo debes declarar DLCs que poseas legalmente. BlueStar no promueve la piratería y sus desarrolladores no se hacen responsables del mal uso.</sys:String>
+    <sys:String x:Key="String_InstallModalDlcFirstTimeCheck">Solo declaro DLCs que poseo y acepto este descargo</sys:String>
 </ResourceDictionary>

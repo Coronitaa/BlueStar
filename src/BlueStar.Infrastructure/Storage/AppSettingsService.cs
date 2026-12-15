@@ -515,6 +515,16 @@ public sealed class AppSettingsService
     /// <summary>Kept for compatibility; hardware requirements comparison is natively enabled.</summary>
     public Task SetEnableRequirementsComparisonAsync(bool enabled) => Task.CompletedTask;
 
+    /// <summary>Whether the user has explicitly accepted the Import DLCs ownership disclaimer.</summary>
+    public bool HasAcceptedImportDlcsDisclaimer => _current.HasAcceptedImportDlcsDisclaimer;
+
+    /// <summary>Persists acceptance of the Import DLCs ownership disclaimer.</summary>
+    public async Task SetHasAcceptedImportDlcsDisclaimerAsync(bool accepted)
+    {
+        lock (_updateGate) _current = _current with { HasAcceptedImportDlcsDisclaimer = accepted };
+        await SaveAsync().ConfigureAwait(false);
+    }
+
     /// <summary>Remote manifest URL for catalog snapshot updates.</summary>
     public string? CatalogManifestUrl => _current.CatalogManifestUrl ?? "https://github.com/Coronitaa/BlueStar-Catalog/releases/latest/download/catalog-manifest.json";
 
@@ -732,6 +742,7 @@ public sealed class AppSettingsService
         public bool EnableDebugSystem { get; init; } = false;
         public bool EnableBigPicture { get; init; } = false;
         public bool EnableRequirementsComparison { get; init; } = true;
+        public bool HasAcceptedImportDlcsDisclaimer { get; init; } = false;
         public bool EnableCommunityTelemetry { get; init; } = false;
         public string? CatalogManifestUrl { get; init; }
         public DateTimeOffset? LastCommunitySyncUtc { get; init; }

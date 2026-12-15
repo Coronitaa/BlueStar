@@ -115,6 +115,15 @@ public class ReFixDeployScriptTests : IDisposable
         ReFixEmulator.GetCurrentVersionInternal(bundledRoot).Should().Be("2.7.3");
 
         var bin = Path.Combine(bundledRoot, "bin");
+        var lanDll = Path.Combine(bin, "lan", "steam_api64.dll");
+        File.Exists(lanDll).Should().BeTrue();
+        var versionJson = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(bundledRoot, "refix_version.json")));
+        if (versionJson.RootElement.TryGetProperty("steamApi64Sha256", out var expectedHashEl))
+        {
+            var actualHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(lanDll)));
+            actualHash.Should().BeEquivalentTo(expectedHashEl.GetString(),
+                "bundled ReFix binaries must match the version recorded in refix_version.json");
+        }
         File.Exists(Path.Combine(bin, "add_steam_shortcut.ps1")).Should().BeFalse();
         File.Exists(Path.Combine(bin, "Install_ReFix_Steam_Shortcut.bat")).Should().BeFalse();
         File.Exists(Path.Combine(bundledRoot, "AutoDeploy.sh")).Should().BeTrue();
