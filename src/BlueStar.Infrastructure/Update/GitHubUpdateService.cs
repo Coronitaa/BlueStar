@@ -178,7 +178,7 @@ public class GitHubUpdateService : IUpdateService
             catch { }
         }
 
-        rawCurrent ??= new Version(1, 8, 0);
+        rawCurrent ??= new Version(1, 8, 1);
 
         return new Version(
             Math.Max(0, rawCurrent.Major),
