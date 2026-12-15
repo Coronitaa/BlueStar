@@ -73,6 +73,7 @@ logs go to `%AppData%\BlueStar\logs\` (Linux: `~/.config/BlueStar/logs/`).
 | `instances clone <ref> --name <new name> [--dry-run]` | Zero-copy clone with its own SteamID/ports |
 | `instances delete <ref> --yes [--dry-run]` | Remove from library, keep files |
 | `instances import <folder> [--name <n>] [--app-id <id>] [--exe <path>] [--dry-run]` | Import a game folder |
+| `instances create --app-id <id> [--name <n>] [--install-dir <path>] [--dry-run]` | Add a catalog game to the library (depots resolve in the GUI download flow; `downloads start` errors `no_depots` until then) |
 | `instances update <ref> [--name <n>] [--launch-args <args>] [--exe <path>] [--dry-run]` | Edit instance fields |
 | `instances kill <ref>` | Stop a game this process launched |
 
@@ -113,7 +114,9 @@ or the GUI queue. `pause/resume/retry/cancel` act on jobs in this process's queu
 | `refix check-update` / `refix releases` | Installed vs latest ReFix |
 | `refix update-outdated --yes [--dry-run]` | Update ReFix on outdated instances |
 | `updates check` | BlueStar app update check |
-| `mods list <ref>` | Installed mods + manager info |
+| `mods list <ref>` | Installed mods + manager info. **Mods are a BLU membership feature**: without active BLU every `mods` command fails with `blu_required`, same as the GUI's locked Mods tab |
+| `blu status` | BLU membership state (also in `doctor`) |
+| `prerequisites check [<ref>]` | Linux runtime requirements / Windows prerequisites |
 | `mods install <ref> <file> [--dry-run]` | Install a mod archive/file |
 | `mods uninstall <ref> <modId> --yes [--dry-run]` | Remove a mod |
 | `mods toggle <ref> <modId> --on\|--off` | Enable/disable a mod |

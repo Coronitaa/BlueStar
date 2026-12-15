@@ -56,6 +56,73 @@ public sealed partial class BlueStarCli
             $"Imported {instance.Name} ({instance.Id}).");
     }
 
+    private async Task<CliResult> InstancesCreateAsync(string[] args, CancellationToken ct)
+    {
+        var options = Options.Parse(args);
+        var appIdText = options.Get("app-id")
+            ?? throw new CliException("usage", "instances create needs --app-id <id>.", ExitUsage);
+        var appId = ParseAppId(appIdText);
+
+        var existing = (await _instances.GetAllAsync(ct).ConfigureAwait(false))
+            .FirstOrDefault(i => i.AppId == appId);
+        if (existing != null)
+        {
+            return new CliResult("instances create",
+                new Dictionary<string, object?>
+                {
+                    ["created"] = false, ["alreadyExists"] = true,
+                    ["instance"] = InstanceSummary(existing),
+                },
+                $"Already in library: {existing.Name} ({existing.Id})");
+        }
+
+        var name = options.Get("name");
+        GameMetadata? metadata = null;
+        if (_metadata != null)
+        {
+            try { metadata = await _metadata.GetMetadataAsync(appId, ct).ConfigureAwait(false); }
+            catch { /* name falls back below */ }
+        }
+        name ??= metadata?.Name ?? $"App {appId}";
+
+        var baseDir = options.Get("install-dir")
+            ?? _settings?.DefaultDownloadDirectory
+            ?? Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Games");
+        var safeName = string.Concat(name.Select(c =>
+            Path.GetInvalidFileNameChars().Contains(c) ? '_' : c)).Trim();
+        var installPath = Path.Combine(baseDir, safeName.Length > 0 ? safeName : $"app-{appId}");
+
+        var instance = new GameInstance
+        {
+            Name = name,
+            AppId = appId,
+            InstallPath = installPath,
+            Metadata = metadata,
+            Status = InstanceStatus.NotInstalled,
+        };
+
+        if (options.Has("dry-run"))
+        {
+            return new CliResult("instances create",
+                new Dictionary<string, object?>
+                {
+                    ["dryRun"] = true, ["created"] = false,
+                    ["instance"] = InstanceSummary(instance),
+                },
+                $"[dry-run] Would create {name} (app {appId}) at {installPath}");
+        }
+
+        await _instances.CreateAsync(instance, ct).ConfigureAwait(false);
+        return new CliResult("instances create",
+            new Dictionary<string, object?>
+            {
+                ["created"] = true, ["instance"] = InstanceSummary(instance),
+                ["next"] = $"downloads start {instance.Id} --wait",
+            },
+            $"Created {name} (app {appId}) at {installPath}. Next: downloads start {instance.Id} --wait");
+    }
+
     private async Task<CliResult> InstancesUpdateAsync(string[] args, CancellationToken ct)
     {
         var options = Options.Parse(args);
@@ -164,25 +231,47 @@ public sealed partial class BlueStarCli
                 $"Dry run: would start downloading {instance.Name}.");
         }
 
-        await Downloads.StartDownloadAsync(instance).ConfigureAwait(false);
+        if (instance.Depots.Count == 0 && string.IsNullOrWhiteSpace(instance.SourceArchivePath))
+        {
+            throw new CliException("no_depots",
+                $"'{instance.Name}' has no depots resolved, so there is nothing to download. " +
+                "Resolve depots in the BlueStar GUI (catalog download flow) or import an installed folder with instances import.",
+                ExitError,
+                new Dictionary<string, object?> { ["instance"] = InstanceSummary(instance) });
+        }
+
+        // StartDownloadAsync returns the whole download task, not just the enqueue.
+        var downloadTask = Downloads.StartDownloadAsync(instance);
 
         var waited = false;
         string? finalStatus = null;
         if (options.Has("wait"))
         {
             // The queue lives in this process; --wait keeps it alive until the job settles.
-            while (!ct.IsCancellationRequested)
+            try { await downloadTask.WaitAsync(ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { throw; }
+            catch { /* the job carries the error detail */ }
+            var job = Downloads.Queue
+                .FirstOrDefault(j => j.Instance?.Id == instance.Id);
+            finalStatus = job?.JobStatus.ToString();
+            if (job?.JobStatus is DownloadJobStatus.Failed or DownloadJobStatus.Canceled)
             {
-                var job = Downloads.Queue.FirstOrDefault(j => j.Instance?.Id == instance.Id);
-                if (job == null || job.JobStatus is DownloadJobStatus.Completed
-                        or DownloadJobStatus.Failed or DownloadJobStatus.Canceled)
-                {
-                    finalStatus = job?.JobStatus.ToString();
-                    break;
-                }
-                await Task.Delay(1000, ct).ConfigureAwait(false);
+                throw new CliException("download_failed",
+                    job.ErrorDetail ?? job.StatusMessage ?? $"Download {finalStatus.ToLowerInvariant()} for '{instance.Name}'.",
+                    ExitError,
+                    new Dictionary<string, object?>
+                    {
+                        ["instance"] = InstanceSummary(instance),
+                        ["job"] = JobSummary(job),
+                    });
             }
             waited = true;
+        }
+        else
+        {
+            _ = downloadTask.ContinueWith(
+                t => { _ = t.Exception; },
+                TaskContinuationOptions.OnlyOnFaulted);
         }
 
         return new CliResult("downloads start",
@@ -485,9 +574,43 @@ public sealed partial class BlueStarCli
 
     // ------------------------------------------------------------------ mods
 
+    /// <summary>Mods are a BLU membership feature (the GUI locks the Mods tab the same way).</summary>
+    private void RequireBlu(string feature)
+    {
+        var info = _blu?.GetCurrent();
+        if (info?.IsActive != true)
+        {
+            throw new CliException("blu_required",
+                $"{feature} requires an active BLU membership (current state: {info?.State.ToString() ?? "unknown"}). " +
+                "Activate BLU in BlueStar, then retry.",
+                ExitError,
+                new Dictionary<string, object?> { ["blu"] = BluSummary() });
+        }
+    }
+
+    private Dictionary<string, object?> BluSummary()
+    {
+        var info = _blu?.GetCurrent();
+        return new Dictionary<string, object?>
+        {
+            ["state"] = info?.State.ToString() ?? "unknown",
+            ["isActive"] = info?.IsActive ?? false,
+            ["memberUntil"] = info?.MemberUntil?.ToString("o"),
+        };
+    }
+
+    private CliResult BluStatus()
+    {
+        var summary = BluSummary();
+        return new CliResult("blu status", summary,
+            $"BLU membership: {summary["state"]}" +
+            (summary["memberUntil"] is string until ? $" (until {until})" : ""));
+    }
+
     private async Task<(GameInstance Instance, IModManager Manager)> ResolveModManagerAsync(
         Options options, CancellationToken ct)
     {
+        RequireBlu("Mods");
         var instance = await ResolveInstanceAsync(options.RequirePositional("instance ref"), ct)
             .ConfigureAwait(false);
         var registry = _modManagers ?? throw Unavailable("Mod managers");
@@ -677,6 +800,52 @@ public sealed partial class BlueStarCli
             instance.Dlcs.Count == 0 ? $"No DLC recorded for {instance.Name}."
                 : string.Join('\n', instance.Dlcs.Select(d =>
                     $"{d.AppId}  {d.Name}{(d.IsInstalled ? "  (installed)" : "")}")));
+    }
+
+    private async Task<CliResult> PrerequisitesCheckAsync(string[] args, CancellationToken ct)
+    {
+        var options = Options.Parse(args);
+        GameInstance? instance = options.Positional.Count > 0
+            ? await ResolveInstanceAsync(options.RequirePositional("instance ref"), ct).ConfigureAwait(false)
+            : null;
+
+        if (OperatingSystem.IsLinux())
+        {
+            var results = BlueStar.Infrastructure.Platform.LinuxRequirements.Check();
+            var items = results.Select(r => new Dictionary<string, object?>
+            {
+                ["name"] = r.Name, ["ok"] = r.Ok, ["detail"] = r.Detail, ["required"] = r.Required,
+            }).ToList();
+            return new CliResult("prerequisites check",
+                new Dictionary<string, object?>
+                {
+                    ["platform"] = "linux",
+                    ["instance"] = instance == null ? null : InstanceSummary(instance),
+                    ["allRequiredOk"] = results.Where(r => r.Required).All(r => r.Ok),
+                    ["requirements"] = items,
+                },
+                string.Join('\n', results.Select(r =>
+                    $"{(r.Ok ? "OK " : "MISS")}  {r.Name} — {r.Detail}")));
+        }
+
+        var prerequisites = _prerequisites ?? throw Unavailable("Prerequisites");
+        var detected = instance == null
+            ? await prerequisites.DetectSystemPrerequisitesAsync(ct).ConfigureAwait(false)
+            : await prerequisites.DetectPrerequisitesAsync(instance, ct).ConfigureAwait(false);
+        var winItems = detected.Select(item => new Dictionary<string, object?>
+        {
+            ["name"] = item.Name,
+            ["installed"] = prerequisites.IsSystemInstalled(item),
+        }).ToList();
+        return new CliResult("prerequisites check",
+            new Dictionary<string, object?>
+            {
+                ["platform"] = "windows",
+                ["instance"] = instance == null ? null : InstanceSummary(instance),
+                ["requirements"] = winItems,
+            },
+            string.Join('\n', detected.Select(item =>
+                $"{(prerequisites.IsSystemInstalled(item) ? "OK " : "MISS")}  {item.Name}")));
     }
 
     // -------------------------------------------------------------- settings

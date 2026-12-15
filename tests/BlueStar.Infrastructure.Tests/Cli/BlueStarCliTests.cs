@@ -376,7 +376,7 @@ public sealed class BlueStarCliTests
     {
         var manager = new FakeModManager();
         var cli = new BlueStarCli(new FakeInstances(Instance("Hades")), new FakeLauncher(),
-            modManagers: new FakeModRegistry(manager));
+            modManagers: new FakeModRegistry(manager), blu: new FakeBlu(active: true));
 
         var (exit, stdout, _) = await Run(cli, "mods", "list", "Hades", "--json");
         exit.Should().Be(0);
@@ -446,5 +446,25 @@ public sealed class BlueStarCliTests
         exit.Should().Be(BlueStarCli.ExitError);
         Json(stderr).GetProperty("error").GetProperty("code").GetString()
             .Should().Be("unavailable");
+    }
+
+    private sealed class FakeBlu(bool active) : IBluMembership
+    {
+        public BluMembershipInfo GetCurrent() => new(
+            active ? BluMembershipState.Active : BluMembershipState.None,
+            active ? DateTimeOffset.UtcNow.AddDays(30) : null);
+    }
+
+    [Fact]
+    public async Task Mods_WithoutBlu_AreLocked()
+    {
+        var cli = new BlueStarCli(new FakeInstances(Instance("Hades")), new FakeLauncher(),
+            modManagers: new FakeModRegistry(new FakeModManager()), blu: new FakeBlu(active: false));
+
+        var (exit, _, stderr) = await Run(cli, "mods", "list", "Hades", "--json");
+
+        exit.Should().Be(BlueStarCli.ExitError);
+        Json(stderr).GetProperty("error").GetProperty("code").GetString()
+            .Should().Be("blu_required");
     }
 }

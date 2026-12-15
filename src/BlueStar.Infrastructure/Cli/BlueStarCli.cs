@@ -52,6 +52,8 @@ public sealed partial class BlueStarCli
     private readonly IModManagerRegistry? _modManagers;
     private readonly IWorkshopService? _workshop;
     private readonly IEngineDetector? _engines;
+    private readonly IBluMembership? _blu;
+    private readonly IPrerequisiteService? _prerequisites;
 
     public BlueStarCli(
         IInstanceManager instances,
@@ -69,7 +71,9 @@ public sealed partial class BlueStarCli
         ISteamTagCatalogService? tagCatalog = null,
         IModManagerRegistry? modManagers = null,
         IWorkshopService? workshop = null,
-        IEngineDetector? engines = null)
+        IEngineDetector? engines = null,
+        IBluMembership? blu = null,
+        IPrerequisiteService? prerequisites = null)
     {
         _instances = instances;
         _launcher = launcher;
@@ -87,6 +91,8 @@ public sealed partial class BlueStarCli
         _modManagers = modManagers;
         _workshop = workshop;
         _engines = engines;
+        _blu = blu;
+        _prerequisites = prerequisites;
     }
 
     public static bool IsCliInvocation(string[] args)
@@ -245,6 +251,7 @@ public sealed partial class BlueStarCli
             ("settings", "show") => SettingsShow(),
             ("settings", "set") => await SettingsSetAsync(tail, ct).ConfigureAwait(false),
             ("instances", "import") => await InstancesImportAsync(tail, ct).ConfigureAwait(false),
+            ("instances", "create") => await InstancesCreateAsync(tail, ct).ConfigureAwait(false),
             ("instances", "update") => await InstancesUpdateAsync(tail, ct).ConfigureAwait(false),
             ("instances", "kill") => await InstancesKillAsync(tail, ct).ConfigureAwait(false),
             ("downloads", "list") => DownloadsList(),
@@ -274,6 +281,8 @@ public sealed partial class BlueStarCli
             ("workshop", "support") => await WorkshopSupportAsync(tail, ct).ConfigureAwait(false),
             ("engine", "detect") => await EngineDetectAsync(tail, ct).ConfigureAwait(false),
             ("dlc", "list") => await DlcListAsync(tail, ct).ConfigureAwait(false),
+            ("prerequisites", "check") => await PrerequisitesCheckAsync(tail, ct).ConfigureAwait(false),
+            ("blu", "status") => BluStatus(),
             _ => throw new CliException("unknown_command",
                 $"Unknown command '{string.Join(' ', args.Take(2))}'. Run 'BlueStar cli help' for the command list.",
                 ExitUsage),
@@ -305,6 +314,7 @@ public sealed partial class BlueStarCli
         "  instances clone <ref> --name <new name> [--dry-run]",
         "  instances delete <ref> --yes [--dry-run]   removes from library, keeps files",
         "  instances import <folder> [--name <n>] [--app-id <id>] [--exe <path>] [--dry-run]",
+        "  instances create --app-id <id> [--name <n>] [--install-dir <path>] [--dry-run]",
         "  instances update <ref> [--name <n>] [--launch-args <args>] [--exe <path>] [--dry-run]",
         "  instances kill <ref>                   stop a game this process launched",
         "",
@@ -329,7 +339,7 @@ public sealed partial class BlueStarCli
         "  mods list <ref> | mods install <ref> <file> [--dry-run]",
         "  mods uninstall <ref> <modId> --yes [--dry-run] | mods toggle <ref> <modId> --on|--off",
         "  workshop info <publishedFileId> | workshop support <appId>",
-        "  engine detect <ref> | dlc list <ref>",
+        "  engine detect <ref> | dlc list <ref> | prerequisites check [<ref>] | blu status",
         "",
         "App / shortcuts / settings:",
         "  updates check                          BlueStar update check",
@@ -370,6 +380,7 @@ public sealed partial class BlueStarCli
             ["steamPath"] = steamPath,
             ["instanceCount"] = instances.Count,
             ["readyCount"] = instances.Count(i => i.Status == InstanceStatus.Ready),
+            ["blu"] = BluSummary(),
         };
         var human = string.Join('\n',
             $"BlueStar {data["version"]} on {data["os"]} ({data["architecture"]})",
@@ -610,10 +621,35 @@ public sealed partial class BlueStarCli
         var refix = _refix ?? throw new CliException("unavailable", "ReFix manager is not available in this host.", ExitError);
 
         var config = await refix.ReadInstanceSettingsAsync(instance.InstallPath, ct).ConfigureAwait(false);
+
+        // Current ReFix deploys write ReFix.ini next to the game; the steam_settings
+        // layout above is the legacy Goldberg one. Report both.
+        var iniPath = Path.Combine(instance.InstallPath, "ReFix.ini");
+        Dictionary<string, object?>? ini = null;
+        if (File.Exists(iniPath))
+        {
+            ini = new Dictionary<string, object?> { ["path"] = iniPath };
+            string? section = null;
+            foreach (var rawLine in await File.ReadAllLinesAsync(iniPath, ct).ConfigureAwait(false))
+            {
+                var line = rawLine.Trim();
+                if (line.StartsWith('[') && line.EndsWith(']')) { section = line[1..^1]; continue; }
+                var eq = line.IndexOf('=');
+                if (eq <= 0 || line.StartsWith(';')) continue;
+                var key = line[..eq].Trim();
+                if (key is "Mode" or "MaskAppId" or "RealAppId" or "GameName")
+                    ini[$"{section}.{key}"] = line[(eq + 1)..].Trim();
+            }
+        }
+
+        var configured = config != null || ini != null || instance.EmulatorEnabled;
         var data = new Dictionary<string, object?>
         {
             ["instance"] = InstanceSummary(instance),
-            ["configured"] = config != null,
+            ["configured"] = configured,
+            ["emulatorEnabled"] = instance.EmulatorEnabled,
+            ["emulatorId"] = instance.EmulatorId,
+            ["refixIni"] = ini,
             ["config"] = config == null ? null : new Dictionary<string, object?>
             {
                 ["appId"] = config.AppId,
@@ -625,10 +661,10 @@ public sealed partial class BlueStarCli
                 ["disableNetworking"] = config.DisableNetworking,
             },
         };
-        var human = config == null
-            ? $"{instance.Name}: no ReFix configuration found in {instance.InstallPath}."
-            : $"{instance.Name}: ReFix app {config.AppId}, account {config.AccountName}, " +
-              $"port {config.ListenPort}, overlay {(config.DisableOverlay ? "disabled" : "enabled")}.";
+        var human = configured
+            ? $"{instance.Name}: emulator {instance.EmulatorId ?? "configured"}" +
+              (ini != null ? $", ReFix.ini mode {ini.GetValueOrDefault("Online.Mode") ?? "?"}" : "") + "."
+            : $"{instance.Name}: no ReFix configuration found in {instance.InstallPath}.";
         return new CliResult("refix show", data, human);
     }
 

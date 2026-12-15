@@ -251,7 +251,9 @@ public static class BlueStarServiceCollectionExtensions
             sp.GetService<ISteamTagCatalogService>(),
             sp.GetService<IModManagerRegistry>(),
             sp.GetService<IWorkshopService>(),
-            sp.GetService<IEngineDetector>()));
+            sp.GetService<IEngineDetector>(),
+            sp.GetService<IBluMembership>(),
+            sp.GetService<IPrerequisiteService>()));
 
         return services;
     }
