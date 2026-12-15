@@ -96,16 +96,19 @@ public static class Program
         services.AddBlueStar();
         using var provider = services.BuildServiceProvider();
 
+        var cliOut = Console.Out;
+        Console.SetOut(TextWriter.Null);
         try
         {
             return provider.GetRequiredService<BlueStarCli>()
-                .RunAsync(args, Console.Out, Console.Error, Console.In,
+                .RunAsync(args, cliOut, Console.Error, Console.In,
                     interactive: !Console.IsInputRedirected)
                 .GetAwaiter().GetResult();
         }
         finally
         {
-            Console.Out.Flush();
+            Console.SetOut(cliOut);
+            cliOut.Flush();
             Console.Error.Flush();
         }
     }

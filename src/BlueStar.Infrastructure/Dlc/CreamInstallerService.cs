@@ -100,7 +100,7 @@ public class CreamInstallerService : IDlcInstaller
             var binDir = Directory.Exists(Path.Combine(deployPath, "bin")) ? Path.Combine(deployPath, "bin") : deployPath;
             var dlcScript = Path.Combine(binDir, "import_dlcs.ps1");
             if (!File.Exists(dlcScript))
-                dlcScript = Path.Combine(binDir, "import_dlcs.ps1"); // pre-2.7.3 suites
+                dlcScript = Path.Combine(binDir, "dlc_unlocker.ps1"); // pre-2.7.3 suites
             if (File.Exists(dlcScript))
             {
                 Report(progress, "🚀 Executing ReFix Suite import_dlcs.ps1...");
@@ -321,7 +321,7 @@ public class CreamInstallerService : IDlcInstaller
                 var binDir = Directory.Exists(Path.Combine(deployPath, "bin")) ? Path.Combine(deployPath, "bin") : deployPath;
                 var dlcScript = Path.Combine(binDir, "import_dlcs.ps1");
             if (!File.Exists(dlcScript))
-                dlcScript = Path.Combine(binDir, "import_dlcs.ps1"); // pre-2.7.3 suites
+                dlcScript = Path.Combine(binDir, "dlc_unlocker.ps1"); // pre-2.7.3 suites
                 if (File.Exists(dlcScript))
                 {
                     Report(progress, "🗑 Restoring files via ReFix Suite import_dlcs.ps1...");
@@ -357,7 +357,7 @@ public class CreamInstallerService : IDlcInstaller
                 if (File.Exists(p)) File.Delete(p);
             }
 
-            Report(progress, "✅ DLC unlocker uninstalled successfully.");
+            Report(progress, "✅ Import DLCs uninstalled successfully.");
             return true;
         }
         catch (Exception ex)
@@ -381,7 +381,20 @@ public class CreamInstallerService : IDlcInstaller
             var hasSmoke = Directory.GetFiles(instance.InstallPath, SmokeConfigZon, SearchOption.AllDirectories).Length > 0
                         || Directory.GetFiles(instance.InstallPath, SmokeApiJson, SearchOption.AllDirectories).Length > 0;
 
-            return Task.FromResult((hasBak64 || hasBak32) && (hasCream || hasSmoke));
+            if ((hasBak64 || hasBak32) && (hasCream || hasSmoke))
+                return Task.FromResult(true);
+
+            // ReFix 2.7.3+ import_dlcs.ps1 configures ReFix.ini directly when ReFix is present,
+            // without overwriting ReFix emulator DLLs.
+            foreach (var iniPath in Directory.GetFiles(instance.InstallPath, "ReFix.ini", SearchOption.AllDirectories))
+            {
+                var text = File.ReadAllText(iniPath);
+                if (System.Text.RegularExpressions.Regex.IsMatch(text, @"^\s*BypassLicenseCheck\s*=\s*true\b",
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Multiline))
+                    return Task.FromResult(true);
+            }
+
+            return Task.FromResult(false);
         }
         catch
         {

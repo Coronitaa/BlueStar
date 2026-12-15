@@ -106,13 +106,13 @@ public class ReFixDeployScriptTests : IDisposable
     }
 
     [Fact]
-    public void Bundled_ReFix_Suite_Is_2_6_5_Without_Shortcuts_Or_UAC_Elevation()
+    public void Bundled_ReFix_Suite_Is_2_7_3_Without_Shortcuts_Or_UAC_Elevation()
     {
         var bundledRoot = Path.GetFullPath(Path.Combine(
             AppContext.BaseDirectory, "..", "..", "..", "..", "..", "src", "BlueStar.App", "tools", "ReFix_deploy"));
         if (!Directory.Exists(bundledRoot)) return;
 
-        ReFixEmulator.GetCurrentVersionInternal(bundledRoot).Should().Be("2.6.5");
+        ReFixEmulator.GetCurrentVersionInternal(bundledRoot).Should().Be("2.7.3");
 
         var bin = Path.Combine(bundledRoot, "bin");
         File.Exists(Path.Combine(bin, "add_steam_shortcut.ps1")).Should().BeFalse();
@@ -123,9 +123,11 @@ public class ReFixDeployScriptTests : IDisposable
         foreach (var script in new[]
         {
             Path.Combine(bundledRoot, "AutoDeploy.bat"),
+            Path.Combine(bundledRoot, "Import_DLCs.bat"),
             Path.Combine(bundledRoot, "DLC_Unlocker.bat"),
             Path.Combine(bin, "deploy_helper.ps1"),
             Path.Combine(bin, "apply_firewall.ps1"),
+            Path.Combine(bin, "import_dlcs.ps1"),
             Path.Combine(bin, "dlc_unlocker.ps1")
         })
         {

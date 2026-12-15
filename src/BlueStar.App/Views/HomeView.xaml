@@ -315,8 +315,7 @@
 
                         <ProgressBar Grid.Row="2"
                                      Value="{Binding CurrentActiveDownload.Percentage}"
-                                     Maximum="100"
-                                     Style="{StaticResource DownloadProgressBar}">
+                                     Maximum="100">
                             <ProgressBar.Style>
                                 <Style TargetType="ProgressBar" BasedOn="{StaticResource DownloadProgressBar}">
                                     <Style.Triggers>

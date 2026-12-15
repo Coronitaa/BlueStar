@@ -154,18 +154,18 @@ public partial class DownloadJobItem : ObservableObject
 
     public string FormattedSpeed => SpeedBytesPerSec switch
     {
-        > 1024 * 1024 * 1024 => $"{SpeedBytesPerSec / (1024.0 * 1024.0 * 1024.0):F1} GB/s",
-        > 1024 * 1024        => $"{SpeedBytesPerSec / (1024.0 * 1024.0):F1} MB/s",
-        > 1024               => $"{SpeedBytesPerSec / 1024.0:F1} KB/s",
-        _                    => $"{SpeedBytesPerSec:F0} B/s"
+        > 1024 * 1024 * 1024 => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{SpeedBytesPerSec / (1024.0 * 1024.0 * 1024.0):F1} GB/s"),
+        > 1024 * 1024        => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{SpeedBytesPerSec / (1024.0 * 1024.0):F1} MB/s"),
+        > 1024               => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{SpeedBytesPerSec / 1024.0:F1} KB/s"),
+        _                    => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{SpeedBytesPerSec:F0} B/s")
     };
 
     public string FormattedWriteSpeed => WriteBytesPerSec switch
     {
-        > 1024 * 1024 * 1024 => $"{WriteBytesPerSec / (1024.0 * 1024.0 * 1024.0):F1} GB/s",
-        > 1024 * 1024        => $"{WriteBytesPerSec / (1024.0 * 1024.0):F1} MB/s",
-        > 1024               => $"{WriteBytesPerSec / 1024.0:F1} KB/s",
-        _                    => $"{WriteBytesPerSec:F0} B/s"
+        > 1024 * 1024 * 1024 => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{WriteBytesPerSec / (1024.0 * 1024.0 * 1024.0):F1} GB/s"),
+        > 1024 * 1024        => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{WriteBytesPerSec / (1024.0 * 1024.0):F1} MB/s"),
+        > 1024               => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{WriteBytesPerSec / 1024.0:F1} KB/s"),
+        _                    => string.Create(System.Globalization.CultureInfo.InvariantCulture, $"{WriteBytesPerSec:F0} B/s")
     };
 
     public string FormattedEta => EstimatedTimeRemaining switch

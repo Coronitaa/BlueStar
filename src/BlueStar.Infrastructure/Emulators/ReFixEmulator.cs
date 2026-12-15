@@ -727,8 +727,15 @@ public sealed partial class ReFixEmulator : IEmulator
                 var content = File.ReadAllText(path, Encoding.UTF8);
                 var sanitized = content
                     .Replace("add_steam_shortcut.ps1", "add_steam_shortcut.ps1.disabled-by-bluestar", StringComparison.OrdinalIgnoreCase)
-                    .Replace("Install_ReFix_Steam_Shortcut.bat", "Install_ReFix_Steam_Shortcut.bat.disabled-by-bluestar", StringComparison.OrdinalIgnoreCase)
-                    .Replace("-Verb RunAs", "-Verb RunAsDisabledByBlueStar", StringComparison.OrdinalIgnoreCase);
+                    .Replace("Install_ReFix_Steam_Shortcut.bat", "Install_ReFix_Steam_Shortcut.bat.disabled-by-bluestar", StringComparison.OrdinalIgnoreCase);
+                if (sanitized.Contains("-Verb RunAs", StringComparison.OrdinalIgnoreCase))
+                {
+                    sanitized = System.Text.RegularExpressions.Regex.Replace(
+                        sanitized,
+                        @"^.*-Verb\s+RunAs.*$",
+                        "# [Disabled by BlueStar: elevation is never requested]",
+                        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.Multiline);
+                }
                 if (!string.Equals(content, sanitized, StringComparison.Ordinal))
                     File.WriteAllText(path, sanitized, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             }

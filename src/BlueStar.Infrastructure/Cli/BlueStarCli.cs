@@ -617,7 +617,8 @@ public sealed partial class BlueStarCli
 
         var page = await catalog.SearchAsync(
             new SteamSearchQuery { Term = query, Count = limit }, ct).ConfigureAwait(false);
-        var items = page.Items.Select(r => new Dictionary<string, object?>
+        var limited = page.Items.Take(limit).ToList();
+        var items = limited.Select(r => new Dictionary<string, object?>
         {
             ["appId"] = r.AppId,
             ["name"] = r.Name,
@@ -630,7 +631,7 @@ public sealed partial class BlueStarCli
 
         var human = items.Count == 0
             ? $"No results for '{query}'."
-            : string.Join('\n', page.Items.Select(r =>
+            : string.Join('\n', limited.Select(r =>
                 $"{r.AppId}  {r.Name}{(r.PriceText != null ? $"  {r.PriceText}" : "")}"));
         return new CliResult("catalog search",
             new Dictionary<string, object?>
@@ -957,7 +958,7 @@ public sealed partial class BlueStarCli
         // (e.g. `instances delete --yes hades`).
         private static bool TakesValue(string name) => name.ToLowerInvariant() is
             "search" or "status" or "name" or "limit" or "app-id" or "exe"
-            or "launch-args" or "option" or "group";
+            or "launch-args" or "option" or "group" or "depots" or "install-dir";
 
         public bool Has(string name) => _flags.ContainsKey(name);
         public string? Get(string name) => _flags.GetValueOrDefault(name);

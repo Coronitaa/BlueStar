@@ -464,7 +464,7 @@ public class NewFeaturesTests
 
                 var configsApp = await File.ReadAllTextAsync(Path.Combine(tempFolder, "steam_settings", "configs.app.ini"));
                 configsApp.Should().Contain("appid=730");
-                configsApp.Should().Contain("unlock_all_dlc=");
+                configsApp.Should().Contain("unlock_all=");
 
                 reportedProgress.Should().NotBeEmpty();
                 reportedProgress.Last().Percentage.Should().Be(100);

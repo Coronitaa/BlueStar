@@ -511,6 +511,7 @@ public sealed class AppearanceServiceTests : IDisposable
             "BlueStar.Infrastructure/Services/BluMembershipService.cs",
             "BlueStar.Infrastructure/Services/BluActivationService.cs",
             "BlueStar.Infrastructure/BlueStarServiceCollectionExtensions.cs",
+            "BlueStar.Infrastructure/Cli/BlueStarCli.cs", // gates CLI mods and exposes blu status/activate/verify
             "BlueStar.App/App.xaml.cs", // renews the licence and applies the accent
             "BlueStar.App/Services/AppearanceService.cs",
             "BlueStar.App/ViewModels/BluCardViewModel.cs",

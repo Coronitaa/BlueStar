@@ -23,10 +23,21 @@ public static class Program
         {
             if (BlueStarCli.IsCliInvocation(args))
             {
-                return Services.GetRequiredService<BlueStarCli>()
-                    .RunAsync(args[1..], Console.Out, Console.Error, Console.In,
-                        interactive: !Console.IsInputRedirected)
-                    .GetAwaiter().GetResult();
+                var cliOut = Console.Out;
+                Console.SetOut(TextWriter.Null);
+                try
+                {
+                    return Services.GetRequiredService<BlueStarCli>()
+                        .RunAsync(args[1..], cliOut, Console.Error, Console.In,
+                            interactive: !Console.IsInputRedirected)
+                        .GetAwaiter().GetResult();
+                }
+                finally
+                {
+                    Console.SetOut(cliOut);
+                    cliOut.Flush();
+                    Console.Error.Flush();
+                }
             }
 
             var launchAt = Array.IndexOf(args, HeadlessLaunch.Switch);

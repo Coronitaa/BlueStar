@@ -121,9 +121,9 @@ public sealed partial class BlueStarCli
             new Dictionary<string, object?>
             {
                 ["created"] = true, ["instance"] = InstanceSummary(instance),
-                ["next"] = $"downloads start {instance.Id} --wait",
+                ["next"] = "Resolve depots in the BlueStar GUI (catalog download flow), then run: downloads start " + instance.Id + " --wait",
             },
-            $"Created {name} (app {appId}) at {installPath}. Next: downloads start {instance.Id} --wait");
+            $"Created {name} (app {appId}) at {installPath}. Resolve depots in the BlueStar GUI before running downloads start {instance.Id} --wait.");
     }
 
     private async Task<CliResult> InstancesUpdateAsync(string[] args, CancellationToken ct)
@@ -183,6 +183,7 @@ public sealed partial class BlueStarCli
         ["instanceId"] = job.Instance?.Id.ToString(),
         ["name"] = job.Instance?.Name,
         ["status"] = job.JobStatus.ToString(),
+        ["phase"] = job.OperationPhase,
         ["percentage"] = Math.Round(job.Percentage, 1),
         ["downloadedBytes"] = job.DownloadedBytes,
         ["totalBytes"] = job.TotalBytes,
@@ -281,7 +282,10 @@ public sealed partial class BlueStarCli
             catch { /* the job carries the error detail */ }
             var job = Downloads.Queue
                 .FirstOrDefault(j => j.Instance?.Id == instance.Id);
-            finalStatus = job?.JobStatus.ToString();
+            var historyEntry = job == null
+                ? Downloads.HistoryLog.FirstOrDefault(h => h.InstanceId == instance.Id)
+                : null;
+            finalStatus = job?.JobStatus.ToString() ?? historyEntry?.Status.ToString() ?? "Completed";
             if (job?.JobStatus is DownloadJobStatus.Failed or DownloadJobStatus.Canceled)
             {
                 throw new CliException("download_failed",
@@ -291,6 +295,17 @@ public sealed partial class BlueStarCli
                     {
                         ["instance"] = InstanceSummary(instance),
                         ["job"] = JobSummary(job),
+                    });
+            }
+            if (historyEntry?.Status is DownloadJobStatus.Failed or DownloadJobStatus.Canceled)
+            {
+                throw new CliException("download_failed",
+                    historyEntry.Message ?? $"Download {finalStatus.ToLowerInvariant()} for '{instance.Name}'.",
+                    ExitError,
+                    new Dictionary<string, object?>
+                    {
+                        ["instance"] = InstanceSummary(instance),
+                        ["status"] = finalStatus,
                     });
             }
             waited = true;
