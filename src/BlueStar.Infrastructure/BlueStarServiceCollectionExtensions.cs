@@ -253,7 +253,10 @@ public static class BlueStarServiceCollectionExtensions
             sp.GetService<IWorkshopService>(),
             sp.GetService<IEngineDetector>(),
             sp.GetService<IBluMembership>(),
-            sp.GetService<IPrerequisiteService>()));
+            sp.GetService<IPrerequisiteService>(),
+            sp.GetService<IBluActivation>(),
+            sp.GetService<IDlcInstaller>(),
+            sp.GetService<IThunderstoreService>()));
 
         return services;
     }

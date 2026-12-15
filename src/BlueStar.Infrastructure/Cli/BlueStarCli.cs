@@ -54,6 +54,9 @@ public sealed partial class BlueStarCli
     private readonly IEngineDetector? _engines;
     private readonly IBluMembership? _blu;
     private readonly IPrerequisiteService? _prerequisites;
+    private readonly IBluActivation? _bluActivation;
+    private readonly IDlcInstaller? _dlcInstaller;
+    private readonly IThunderstoreService? _thunderstore;
 
     public BlueStarCli(
         IInstanceManager instances,
@@ -73,7 +76,10 @@ public sealed partial class BlueStarCli
         IWorkshopService? workshop = null,
         IEngineDetector? engines = null,
         IBluMembership? blu = null,
-        IPrerequisiteService? prerequisites = null)
+        IPrerequisiteService? prerequisites = null,
+        IBluActivation? bluActivation = null,
+        IDlcInstaller? dlcInstaller = null,
+        IThunderstoreService? thunderstore = null)
     {
         _instances = instances;
         _launcher = launcher;
@@ -93,6 +99,9 @@ public sealed partial class BlueStarCli
         _engines = engines;
         _blu = blu;
         _prerequisites = prerequisites;
+        _bluActivation = bluActivation;
+        _dlcInstaller = dlcInstaller;
+        _thunderstore = thunderstore;
     }
 
     public static bool IsCliInvocation(string[] args)
@@ -283,6 +292,14 @@ public sealed partial class BlueStarCli
             ("dlc", "list") => await DlcListAsync(tail, ct).ConfigureAwait(false),
             ("prerequisites", "check") => await PrerequisitesCheckAsync(tail, ct).ConfigureAwait(false),
             ("blu", "status") => BluStatus(),
+            ("blu", "activate") => await BluActivateAsync(ct).ConfigureAwait(false),
+            ("blu", "verify") => await BluVerifyAsync(ct).ConfigureAwait(false),
+            ("dlc", "install") => await DlcInstallAsync(tail, ct).ConfigureAwait(false),
+            ("dlc", "uninstall") => await DlcUninstallAsync(tail, ct).ConfigureAwait(false),
+            ("dlc", "status") => await DlcStatusAsync(tail, ct).ConfigureAwait(false),
+            ("depots", "list") => await DepotsListAsync(tail, ct).ConfigureAwait(false),
+            ("mods", "search") => await ModsSearchAsync(tail, ct).ConfigureAwait(false),
+            ("mods", "communities") => await ModsCommunitiesAsync(tail, ct).ConfigureAwait(false),
             _ => throw new CliException("unknown_command",
                 $"Unknown command '{string.Join(' ', args.Take(2))}'. Run 'BlueStar cli help' for the command list.",
                 ExitUsage),
@@ -310,9 +327,9 @@ public sealed partial class BlueStarCli
         "Instances (a <ref> is an instance id, exact name, or unique name substring):",
         "  instances list [--search <text>] [--status <status>]",
         "  instances show <ref>",
-        "  instances launch <ref> [--wait] [--dry-run]",
+        "  instances launch <ref> [--wait] [--allow-multiple] [--dry-run]",
         "  instances clone <ref> --name <new name> [--dry-run]",
-        "  instances delete <ref> --yes [--dry-run]   removes from library, keeps files",
+        "  instances delete <ref> --yes [--delete-files] [--dry-run]",
         "  instances import <folder> [--name <n>] [--app-id <id>] [--exe <path>] [--dry-run]",
         "  instances create --app-id <id> [--name <n>] [--install-dir <path>] [--dry-run]",
         "  instances update <ref> [--name <n>] [--launch-args <args>] [--exe <path>] [--dry-run]",
@@ -339,7 +356,10 @@ public sealed partial class BlueStarCli
         "  mods list <ref> | mods install <ref> <file> [--dry-run]",
         "  mods uninstall <ref> <modId> --yes [--dry-run] | mods toggle <ref> <modId> --on|--off",
         "  workshop info <publishedFileId> | workshop support <appId>",
-        "  engine detect <ref> | dlc list <ref> | prerequisites check [<ref>] | blu status",
+        "  engine detect <ref> | dlc list|status|install|uninstall <ref> | prerequisites check [<ref>]",
+        "  blu status | blu activate (code via stdin or BLUESTAR_BLU_CODE) | blu verify",
+        "  depots list <ref>   (choose with downloads start --depots <id,id>)",
+        "  mods search <ref|community> [query...] [--limit <n>] | mods communities [--search <text>]",
         "",
         "App / shortcuts / settings:",
         "  updates check                          BlueStar update check",
@@ -465,7 +485,7 @@ public sealed partial class BlueStarCli
         _launcher.RunningStateChanged += OnState;
         try
         {
-            var result = await _launcher.LaunchAsync(instance, onLog: null, ct).ConfigureAwait(false);
+            var result = await _launcher.LaunchAsync(instance, options.Has("allow-multiple"), onLog: null, ct).ConfigureAwait(false);
             if (!result.Success)
                 throw new CliException("launch_failed", result.Message, ExitError);
 
@@ -526,23 +546,44 @@ public sealed partial class BlueStarCli
         var instance = await ResolveInstanceAsync(options.RequirePositional("instance ref"), ct)
             .ConfigureAwait(false);
 
+        var deleteFiles = options.Has("delete-files");
         if (options.Has("dry-run"))
         {
             return new CliResult("instances delete",
                 new Dictionary<string, object?>
                 {
-                    ["dryRun"] = true, ["deleted"] = false, ["instance"] = InstanceSummary(instance),
+                    ["dryRun"] = true, ["deleted"] = false, ["filesDeleted"] = false,
+                    ["instance"] = InstanceSummary(instance),
                 },
-                $"Dry run: would remove {instance.Name} ({instance.Id}) from the library (files kept).");
+                deleteFiles
+                    ? $"Dry run: would remove {instance.Name} ({instance.Id}) and delete its files at {instance.InstallPath}."
+                    : $"Dry run: would remove {instance.Name} ({instance.Id}) from the library (files kept).");
         }
 
         if (!options.Has("yes"))
         {
             throw new CliException("confirmation_required",
                 $"Refusing to delete '{instance.Name}' ({instance.Id}) without --yes. " +
-                "Re-run with --yes to remove it from the library (game files are kept), or --dry-run to preview.",
+                (deleteFiles
+                    ? $"Re-run with --yes --delete-files to remove it and delete its files at {instance.InstallPath}, or --dry-run to preview."
+                    : "Re-run with --yes to remove it from the library (game files are kept), or --dry-run to preview."),
                 ExitUsage,
                 new Dictionary<string, object?> { ["instance"] = InstanceSummary(instance) });
+        }
+
+        var filesDeleted = false;
+        if (deleteFiles && Directory.Exists(instance.InstallPath))
+        {
+            var full = Path.GetFullPath(instance.InstallPath);
+            var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (full.Length < 4 || string.Equals(full, home, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(full, Path.GetPathRoot(full), StringComparison.OrdinalIgnoreCase))
+            {
+                throw new CliException("unsafe_path",
+                    $"Refusing to delete files at '{full}': it does not look like a game folder.", ExitError);
+            }
+            Directory.Delete(full, recursive: true);
+            filesDeleted = true;
         }
 
         var deleted = await _instances.DeleteAsync(instance.Id, ct).ConfigureAwait(false);
@@ -550,8 +591,13 @@ public sealed partial class BlueStarCli
             throw new CliException("delete_failed", $"Could not delete '{instance.Name}'.", ExitError);
 
         return new CliResult("instances delete",
-            new Dictionary<string, object?> { ["deleted"] = true, ["instance"] = InstanceSummary(instance) },
-            $"Removed {instance.Name} from the library (files kept).");
+            new Dictionary<string, object?>
+            {
+                ["deleted"] = true, ["filesDeleted"] = filesDeleted, ["instance"] = InstanceSummary(instance),
+            },
+            filesDeleted
+                ? $"Removed {instance.Name} from the library and deleted its files at {instance.InstallPath}."
+                : $"Removed {instance.Name} from the library (files kept).");
     }
 
     // --------------------------------------------------------------- catalog

@@ -12,6 +12,9 @@ namespace BlueStar.Infrastructure.Cli;
 /// </summary>
 public sealed partial class BlueStarCli
 {
+    private static string? Truncate(string? text, int max = 500)
+        => text == null || text.Length <= max ? text : text[..max] + "…";
+
     private static CliException Unavailable(string what)
         => new("unavailable", $"{what} is not available in this host.", ExitError);
 
@@ -231,6 +234,20 @@ public sealed partial class BlueStarCli
                 $"Dry run: would start downloading {instance.Name}.");
         }
 
+        if (options.Get("depots") is { } depotFilter)
+        {
+            var wanted = depotFilter.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(x => uint.TryParse(x, out var id) ? id : throw new CliException(
+                    "usage", $"'{x}' is not a depot id.", ExitUsage))
+                .ToHashSet();
+            var selected = instance.Depots.Where(d => wanted.Contains(d.DepotId)).ToList();
+            if (selected.Count == 0)
+                throw new CliException("no_depots",
+                    $"None of the requested depots exist on '{instance.Name}'. Run depots list {instance.Id} first.",
+                    ExitError);
+            instance = instance with { Depots = selected.AsReadOnly() };
+        }
+
         if (instance.Depots.Count == 0 && string.IsNullOrWhiteSpace(instance.SourceArchivePath))
         {
             throw new CliException("no_depots",
@@ -248,6 +265,17 @@ public sealed partial class BlueStarCli
         if (options.Has("wait"))
         {
             // The queue lives in this process; --wait keeps it alive until the job settles.
+            if (options.Has("progress"))
+            {
+                while (!downloadTask.IsCompleted && !ct.IsCancellationRequested)
+                {
+                    var current = Downloads.Queue.FirstOrDefault(j => j.Instance?.Id == instance.Id);
+                    if (current != null)
+                        Console.Error.WriteLine(
+                            $"{current.Percentage:F1}%  {current.DownloadedBytes}/{current.TotalBytes} bytes  {current.StatusMessage}");
+                    await Task.WhenAny(downloadTask, Task.Delay(1000, ct)).ConfigureAwait(false);
+                }
+            }
             try { await downloadTask.WaitAsync(ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { throw; }
             catch { /* the job carries the error detail */ }
@@ -450,7 +478,7 @@ public sealed partial class BlueStarCli
     {
         ["version"] = r.Version, ["tagName"] = r.TagName,
         ["publishedAt"] = r.PublishedAt.ToString("o"), ["fileSize"] = r.FileSize,
-        ["releaseNotes"] = r.ReleaseNotes,
+        ["releaseNotes"] = Truncate(r.ReleaseNotes),
     };
 
     private async Task<CliResult> ReFixUpdateOutdatedAsync(string[] args, CancellationToken ct)
@@ -497,7 +525,7 @@ public sealed partial class BlueStarCli
                     ["version"] = update.Version,
                     ["publishedAt"] = update.PublishedAt.ToString("o"),
                     ["fileSize"] = update.FileSize,
-                    ["releaseNotes"] = update.ReleaseNotes,
+                    ["releaseNotes"] = Truncate(update.ReleaseNotes),
                 },
             },
             update == null ? "BlueStar is up to date." : $"BlueStar update available: {update.Version}.");
@@ -847,6 +875,255 @@ public sealed partial class BlueStarCli
             string.Join('\n', detected.Select(item =>
                 $"{(prerequisites.IsSystemInstalled(item) ? "OK " : "MISS")}  {item.Name}")));
     }
+
+
+    // ------------------------------------------------------------ blu / dlc
+
+    private async Task<CliResult> BluActivateAsync(CancellationToken ct)
+    {
+        var activation = _bluActivation ?? throw Unavailable("BLU activation");
+        var code = Environment.GetEnvironmentVariable("BLUESTAR_BLU_CODE");
+        if (string.IsNullOrWhiteSpace(code) && Console.IsInputRedirected)
+            code = (await Console.In.ReadToEndAsync(ct).ConfigureAwait(false)).Trim();
+        if (string.IsNullOrWhiteSpace(code))
+        {
+            throw new CliException("usage",
+                "Pipe the BLU code via stdin or set BLUESTAR_BLU_CODE. Codes are never accepted as arguments (they would leak into shell history).",
+                ExitUsage);
+        }
+
+        var result = await activation.ActivateAsync(code.Trim(), ct).ConfigureAwait(false);
+        if (result != BluActivationResult.Success)
+        {
+            throw new CliException("blu_activation_failed",
+                $"BLU activation failed: {result}. Nothing was changed.",
+                ExitError,
+                new Dictionary<string, object?> { ["result"] = result.ToString(), ["blu"] = BluSummary() });
+        }
+        return new CliResult("blu activate",
+            new Dictionary<string, object?> { ["result"] = result.ToString(), ["blu"] = BluSummary() },
+            "BLU membership activated.");
+    }
+
+    private async Task<CliResult> BluVerifyAsync(CancellationToken ct)
+    {
+        var activation = _bluActivation ?? throw Unavailable("BLU activation");
+        var result = await activation.VerifyWithServerAsync(ct).ConfigureAwait(false);
+        return new CliResult("blu verify",
+            new Dictionary<string, object?>
+            {
+                ["serverResult"] = result?.ToString(),
+                ["blu"] = BluSummary(),
+            },
+            result == null
+                ? "No usable local BLU licence to verify."
+                : $"BLU licence verified with the server: {result}.");
+    }
+
+    private const string DlcDisclaimer =
+        "Import DLCs only imports DLCs you own. BlueStar's developers are not responsible for misuse of this tool.";
+
+    private DlcInfo DlcContext(GameInstance instance)
+        => instance.Dlcs.FirstOrDefault()
+           ?? new DlcInfo { AppId = instance.AppId, Name = instance.Name, Category = "DLC" };
+
+    private async Task<CliResult> DlcStatusAsync(string[] args, CancellationToken ct)
+    {
+        var options = Options.Parse(args);
+        var instance = await ResolveInstanceAsync(options.RequirePositional("instance ref"), ct).ConfigureAwait(false);
+        var installer = _dlcInstaller ?? throw Unavailable("Import DLCs");
+        var installed = await installer.IsDlcInstalledAsync(instance, DlcContext(instance), ct).ConfigureAwait(false);
+        return new CliResult("dlc status",
+            new Dictionary<string, object?>
+            {
+                ["instance"] = InstanceSummary(instance),
+                ["importDlcsInstalled"] = installed,
+                ["dlcs"] = instance.Dlcs.Select(DlcSummary).ToList(),
+                ["disclaimer"] = DlcDisclaimer,
+            },
+            $"{instance.Name}: Import DLCs {(installed ? "installed" : "not installed")} ({instance.Dlcs.Count} DLCs recorded).");
+    }
+
+    private async Task<CliResult> DlcInstallAsync(string[] args, CancellationToken ct)
+    {
+        var options = Options.Parse(args);
+        var instance = await ResolveInstanceAsync(options.RequirePositional("instance ref"), ct).ConfigureAwait(false);
+        var installer = _dlcInstaller ?? throw Unavailable("Import DLCs");
+        if (!options.Has("yes") && !options.Has("dry-run"))
+        {
+            throw new CliException("confirmation_required",
+                $"Refusing to install Import DLCs for '{instance.Name}' without --yes. {DlcDisclaimer}",
+                ExitUsage);
+        }
+        if (options.Has("dry-run"))
+        {
+            return new CliResult("dlc install",
+                new Dictionary<string, object?>
+                {
+                    ["dryRun"] = true, ["installed"] = false,
+                    ["instance"] = InstanceSummary(instance), ["disclaimer"] = DlcDisclaimer,
+                },
+                $"[dry-run] Would install Import DLCs for {instance.Name}. {DlcDisclaimer}");
+        }
+        var steps = new List<string>();
+        var ok = await installer.InstallDlcAsync(instance, DlcContext(instance), ct,
+            new Progress<string>(steps.Add)).ConfigureAwait(false);
+        if (!ok)
+            throw new CliException("dlc_install_failed",
+                $"Import DLCs installation failed for '{instance.Name}'.", ExitError,
+                new Dictionary<string, object?> { ["steps"] = steps });
+        return new CliResult("dlc install",
+            new Dictionary<string, object?>
+            {
+                ["installed"] = true, ["instance"] = InstanceSummary(instance),
+                ["steps"] = steps, ["disclaimer"] = DlcDisclaimer,
+            },
+            $"Import DLCs installed for {instance.Name}. {DlcDisclaimer}");
+    }
+
+    private async Task<CliResult> DlcUninstallAsync(string[] args, CancellationToken ct)
+    {
+        var options = Options.Parse(args);
+        var instance = await ResolveInstanceAsync(options.RequirePositional("instance ref"), ct).ConfigureAwait(false);
+        var installer = _dlcInstaller ?? throw Unavailable("Import DLCs");
+        if (!options.Has("yes") && !options.Has("dry-run"))
+            throw Confirmation($"uninstall Import DLCs from '{instance.Name}'");
+        if (options.Has("dry-run"))
+        {
+            return new CliResult("dlc uninstall",
+                new Dictionary<string, object?>
+                {
+                    ["dryRun"] = true, ["uninstalled"] = false, ["instance"] = InstanceSummary(instance),
+                },
+                $"[dry-run] Would uninstall Import DLCs from {instance.Name} and restore the original Steam API DLL.");
+        }
+        var steps = new List<string>();
+        var ok = await installer.UninstallDlcAsync(instance, DlcContext(instance), ct,
+            new Progress<string>(steps.Add)).ConfigureAwait(false);
+        if (!ok)
+            throw new CliException("dlc_uninstall_failed",
+                $"Import DLCs uninstall failed for '{instance.Name}'.", ExitError,
+                new Dictionary<string, object?> { ["steps"] = steps });
+        return new CliResult("dlc uninstall",
+            new Dictionary<string, object?>
+            {
+                ["uninstalled"] = true, ["instance"] = InstanceSummary(instance), ["steps"] = steps,
+            },
+            $"Import DLCs uninstalled from {instance.Name}; original Steam API DLL restored.");
+    }
+
+    private async Task<CliResult> DepotsListAsync(string[] args, CancellationToken ct)
+    {
+        var options = Options.Parse(args);
+        var instance = await ResolveInstanceAsync(options.RequirePositional("instance ref"), ct).ConfigureAwait(false);
+        var depots = instance.Depots.Select(d => new Dictionary<string, object?>
+        {
+            ["depotId"] = d.DepotId,
+            ["manifestId"] = d.ManifestId.ToString(),
+            ["name"] = d.Name,
+            ["category"] = d.Category,
+            ["platform"] = d.Platform,
+            ["architecture"] = d.Architecture,
+            ["sizeBytes"] = d.SizeBytes,
+            ["isSharedDepot"] = d.IsSharedDepot,
+            ["isRecommended"] = d.IsRecommended,
+            ["isDownloaded"] = d.IsDownloaded,
+            // The GUI preselects recommended depots; mirror that as the default selection.
+            ["preselected"] = d.IsRecommended,
+        }).ToList();
+        return new CliResult("depots list",
+            new Dictionary<string, object?>
+            {
+                ["instance"] = InstanceSummary(instance),
+                ["count"] = depots.Count,
+                ["depots"] = depots,
+                ["hint"] = depots.Count == 0
+                    ? "No depots resolved yet; resolve them in the GUI catalog download flow."
+                    : $"Download the preselected depots with downloads start {instance.Id} --wait, or choose with --depots <id,id>.",
+            },
+            depots.Count == 0
+                ? $"{instance.Name}: no depots resolved yet."
+                : string.Join('\n', instance.Depots.Select(d =>
+                    $"{(d.IsRecommended ? "[x]" : "[ ]")} {d.DepotId}  {d.Name ?? d.Category}  {d.Platform}  {d.SizeBytes} bytes")));
+    }
+
+    private async Task<CliResult> ModsCommunitiesAsync(string[] args, CancellationToken ct)
+    {
+        RequireBlu("Mods");
+        var options = Options.Parse(args);
+        var thunderstore = _thunderstore ?? throw Unavailable("Thunderstore");
+        var communities = await thunderstore.GetCommunitiesAsync(ct).ConfigureAwait(false);
+        var search = options.Get("search");
+        if (!string.IsNullOrWhiteSpace(search))
+            communities = communities.Where(c =>
+                c.Identifier.Contains(search, StringComparison.OrdinalIgnoreCase) ||
+                c.Name.Contains(search, StringComparison.OrdinalIgnoreCase)).ToList();
+        var limit = ParseLimit(options, 25);
+        var items = communities.Take(limit).Select(c => new Dictionary<string, object?>
+        {
+            ["identifier"] = c.Identifier, ["name"] = c.Name,
+            ["packages"] = c.Packages, ["downloadCount"] = c.DownloadCount,
+        }).ToList();
+        return new CliResult("mods communities",
+            new Dictionary<string, object?> { ["count"] = communities.Count, ["communities"] = items },
+            string.Join('\n', items.Select(c => $"{c["identifier"]}  {c["name"]}  ({c["packages"]} packages)")));
+    }
+
+    private async Task<CliResult> ModsSearchAsync(string[] args, CancellationToken ct)
+    {
+        RequireBlu("Mods");
+        var options = Options.Parse(args);
+        var thunderstore = _thunderstore ?? throw Unavailable("Thunderstore");
+        if (options.Positional.Count == 0)
+            throw new CliException("usage", "mods search needs an instance ref or a Thunderstore community id.", ExitUsage);
+
+        string community;
+        GameInstance? instance = null;
+        try
+        {
+            instance = await ResolveInstanceAsync(options.Positional[0], ct).ConfigureAwait(false);
+            community = await thunderstore.ResolveCommunityAsync(instance, ct).ConfigureAwait(false)
+                ?? throw new CliException("not_found",
+                    $"'{instance.Name}' has no Thunderstore community.", ExitNotFound);
+        }
+        catch (CliException ex) when (ex.Code == "instance_not_found")
+        {
+            community = options.Positional[0];
+        }
+
+        var query = options.Positional.Count > 1
+            ? string.Join(' ', options.Positional.Skip(1)) : null;
+        var packages = await thunderstore.SearchPackagesAsync(community, query, ct: ct).ConfigureAwait(false);
+        var limit = ParseLimit(options, 25);
+        var items = packages.Take(limit).Select(pkg => new Dictionary<string, object?>
+        {
+            ["fullName"] = pkg.FullName,
+            ["name"] = pkg.Name,
+            ["owner"] = pkg.Owner,
+            ["version"] = pkg.LatestVersion?.VersionNumber,
+            ["description"] = Truncate(pkg.Description, 200),
+            ["totalDownloads"] = pkg.TotalDownloads,
+            ["ratingScore"] = pkg.RatingScore,
+            ["categories"] = pkg.Categories,
+            ["dependencies"] = pkg.LatestVersion?.Dependencies ?? [],
+            ["packageUrl"] = pkg.PackageUrl,
+        }).ToList();
+        return new CliResult("mods search",
+            new Dictionary<string, object?>
+            {
+                ["community"] = community,
+                ["instance"] = instance == null ? null : InstanceSummary(instance),
+                ["query"] = query,
+                ["count"] = packages.Count,
+                ["packages"] = items,
+            },
+            items.Count == 0
+                ? $"No mods found in {community}."
+                : string.Join('\n', items.Select(x => $"{x["fullName"]}  v{x["version"]}  ({x["totalDownloads"]} downloads)")));
+    }
+
+    private static int ParseLimit(Options options, int fallback)
+        => int.TryParse(options.Get("limit"), out var limit) && limit > 0 ? limit : fallback;
 
     // -------------------------------------------------------------- settings
 
