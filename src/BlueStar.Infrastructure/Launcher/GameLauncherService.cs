@@ -22,7 +22,11 @@ namespace BlueStar.Infrastructure.Launcher;
 public sealed class GameLauncherService : IGameLauncher, IDisposable
 {
     private static readonly TimeSpan PlaytimeCheckpointInterval = TimeSpan.FromSeconds(60);
-    private static readonly int[] HelperHandoffDelaysMs = [400, 800, 1400];
+    // A launcher stub can take a while to hand off (Gaming Services, EA/Ubisoft sign-in, anti-cheat
+    // bootstrap). The session stays alive through these probes; if no successor appears, playtime
+    // is still counted only up to the moment the last tracked process exited.
+    private static readonly int[] HelperHandoffDelaysMs = [400, 800, 1400, 2500, 4000];
+    private static readonly TimeSpan SuccessorProbeInterval = TimeSpan.FromSeconds(1);
 
     private readonly IInstanceManager? _instanceManager;
     private readonly IEngineDetector? _engineDetector;
@@ -177,6 +181,8 @@ public sealed class GameLauncherService : IGameLauncher, IDisposable
 
         // Set fix environment variables for Unreal & older clients if needed
         psi.Environment["OPENSSL_ia32cap"] = "~0x20000000";
+        // Internal marker for the compat planner; the game must not inherit it.
+        psi.Environment.Remove(HeadlessLaunch.ViaSteamShortcutEnv);
 
         try
         {
@@ -185,17 +191,32 @@ public sealed class GameLauncherService : IGameLauncher, IDisposable
 
             var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
             var now = DateTimeOffset.UtcNow;
+            var isHelperCandidate = IsHelperOrLauncherExe(exePath, instance);
+            // For launcher-started games the real game process often appears later, outside our
+            // process tree (Microsoft Store / Gaming Services) or with a main module we cannot
+            // read. Remember the executable names to look for, and which matching processes were
+            // already running before we launched, so we only adopt successors of this launch.
+            var knownExeNames = isHelperCandidate
+                ? CollectKnownExeNames(instance, exePath)
+                : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var baselinePids = isHelperCandidate
+                ? SnapshotBaselinePids(instance.InstallPath, knownExeNames)
+                : new HashSet<int>();
+
+            ActiveGameSession NewSession() => new()
+            {
+                Instance = instance,
+                InstallRoot = NormalizeInstallRoot(instance.InstallPath),
+                IsHelperCandidate = isHelperCandidate,
+                KnownExeNames = knownExeNames,
+                BaselinePids = baselinePids,
+                SessionStartUtc = now,
+                LastCommittedUtc = now
+            };
 
             var session = _sessions.AddOrUpdate(
                 instance.Id,
-                _ => new ActiveGameSession
-                {
-                    Instance = instance,
-                    InstallRoot = NormalizeInstallRoot(instance.InstallPath),
-                    IsHelperCandidate = IsHelperOrLauncherExe(exePath, instance),
-                    SessionStartUtc = now,
-                    LastCommittedUtc = now
-                },
+                _ => NewSession(),
                 (_, existing) =>
                 {
                     lock (existing.Gate)
@@ -203,20 +224,14 @@ public sealed class GameLauncherService : IGameLauncher, IDisposable
                         if (!existing.Ended)
                         {
                             existing.Instance = instance;
-                            if (IsHelperOrLauncherExe(exePath, instance))
-                                existing.IsHelperCandidate = true;
+                            existing.IsHelperCandidate |= isHelperCandidate;
+                            existing.KnownExeNames.UnionWith(knownExeNames);
+                            existing.BaselinePids.UnionWith(baselinePids);
                             return existing;
                         }
                     }
 
-                    return new ActiveGameSession
-                    {
-                        Instance = instance,
-                        InstallRoot = NormalizeInstallRoot(instance.InstallPath),
-                        IsHelperCandidate = IsHelperOrLauncherExe(exePath, instance),
-                        SessionStartUtc = now,
-                        LastCommittedUtc = now
-                    };
+                    return NewSession();
                 });
 
             if (plannedCompatCommand != null)
@@ -224,12 +239,20 @@ public sealed class GameLauncherService : IGameLauncher, IDisposable
                 session.CompatCommand = plannedCompatCommand;
             }
 
-            var isFirstProcessInSession = !session.HasLiveProcesses;
+            bool isFirstProcessInSession;
+            lock (session.Gate)
+            {
+                isFirstProcessInSession = !session.RunningEventRaised;
+                session.RunningEventRaised = true;
+                session.LastLiveProcessExitUtc = null;
+            }
 
             var attachedEntry = AttachOutputAndStart(session, process, exePath, onLog);
 
             var pid = attachedEntry.Pid;
             EnsureCheckpointTimerRunning();
+            if (session.IsHelperCandidate)
+                StartSuccessorProbe(session);
 
             if (isFirstProcessInSession && _instanceManager != null)
             {
@@ -364,6 +387,7 @@ public sealed class GameLauncherService : IGameLauncher, IDisposable
                 return false;
             }
             session.Processes[pid] = entry;
+            session.LastLiveProcessExitUtc = null;
         }
 
         EventHandler? exitHandler = null;
@@ -434,6 +458,7 @@ public sealed class GameLauncherService : IGameLauncher, IDisposable
             }
             else
             {
+                session.LastLiveProcessExitUtc ??= DateTimeOffset.UtcNow;
                 shouldLookForHandoff = !session.KillRequested
                     && !_disposed
                     && CanProbeInstallRoot(session, entry.ExePath);
@@ -448,7 +473,8 @@ public sealed class GameLauncherService : IGameLauncher, IDisposable
             if (TryAttachLiveProcessesInRoot(session) > 0)
                 return;
 
-            // If this is a Microsoft Store gamelaunchhelper.exe / launcher stub, wait briefly for GamingServices / bootstrapper handoff.
+            // If this is a Microsoft Store gamelaunchhelper.exe / launcher stub, keep probing for
+            // the GamingServices / bootstrapper handoff instead of ending the session here.
             if (session.IsHelperCandidate)
             {
                 foreach (var delayMs in HelperHandoffDelaysMs)
@@ -469,11 +495,14 @@ public sealed class GameLauncherService : IGameLauncher, IDisposable
         await FinalizeSessionAsync(session).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Adopts successor processes of a launcher handoff: anything running from the install root,
+    /// plus processes whose executable name matches a known game exe even when their main module
+    /// cannot be read or lives outside the root (Microsoft Store / Gaming Services launches).
+    /// Processes that were already running before this launch are never adopted.
+    /// </summary>
     private int TryAttachLiveProcessesInRoot(ActiveGameSession session)
     {
-        if (string.IsNullOrEmpty(session.InstallRoot) || !Directory.Exists(session.InstallRoot))
-            return 0;
-
         var attached = 0;
         Process[] allProcesses;
         try
@@ -497,18 +526,32 @@ public sealed class GameLauncherService : IGameLauncher, IDisposable
                 {
                     if (session.Ended || session.KillRequested ||
                         session.Processes.ContainsKey(pid) ||
-                        session.KnownExitedPids.Contains(pid))
+                        session.KnownExitedPids.Contains(pid) ||
+                        session.BaselinePids.Contains(pid))
                     {
                         continue;
                     }
                 }
 
+                string? processName = null;
+                try { processName = candidate.ProcessName; } catch { }
                 var path = TryGetMainModuleFileName(candidate);
-                if (string.IsNullOrWhiteSpace(path)) continue;
-                if (!IsPathInsideRoot(path, session.InstallRoot)) continue;
-                if (IsIgnoredAuxiliaryProcess(path)) continue;
+                var exeName = !string.IsNullOrWhiteSpace(path)
+                    ? Path.GetFileNameWithoutExtension(path)
+                    : processName;
+                if (string.IsNullOrWhiteSpace(exeName)) continue;
+                if (IsIgnoredAuxiliaryProcess(exeName)) continue;
+                // Another launcher/helper staying open must not keep the session alive on its own;
+                // the process we are waiting for is the game behind it.
+                if (IsLauncherProcessName(exeName)) continue;
 
-                if (TryAttachDiscoveredProcess(session, candidate, path))
+                var insideRoot = !string.IsNullOrWhiteSpace(path) && IsPathInsideRoot(path, session.InstallRoot);
+                bool knownName;
+                lock (session.Gate)
+                    knownName = session.KnownExeNames.Contains(exeName);
+                if (!insideRoot && !knownName) continue;
+
+                if (TryAttachDiscoveredProcess(session, candidate, path ?? exeName))
                 {
                     kept = true;
                     attached++;
@@ -527,6 +570,100 @@ public sealed class GameLauncherService : IGameLauncher, IDisposable
         return attached;
     }
 
+    /// <summary>
+    /// While a launcher is still open, the user may only press Play minutes later; probe for the
+    /// game process so it is already tracked when the launcher then closes. Stops once a known
+    /// game process is tracked, or when the session ends.
+    /// </summary>
+    private void StartSuccessorProbe(ActiveGameSession session)
+    {
+        CancellationToken token;
+        lock (session.Gate)
+        {
+            if (session.ProbeStarted || session.Ended) return;
+            session.ProbeStarted = true;
+            session.ProbeCts = new CancellationTokenSource();
+            token = session.ProbeCts.Token;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                while (!token.IsCancellationRequested && !_disposed)
+                {
+                    await Task.Delay(SuccessorProbeInterval, token).ConfigureAwait(false);
+                    lock (session.Gate)
+                    {
+                        if (session.Ended || session.KillRequested) return;
+                        // A tracked non-launcher process means the handoff already happened.
+                        if (session.Processes.Values.Any(e => !IsLauncherProcessName(Path.GetFileNameWithoutExtension(e.ExePath))))
+                            return;
+                    }
+                    TryAttachLiveProcessesInRoot(session);
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch { }
+        }, token);
+    }
+
+    private static HashSet<string> CollectKnownExeNames(GameInstance instance, string launchedExePath)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void Add(string? path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return;
+            var name = Path.GetFileNameWithoutExtension(path);
+            if (!string.IsNullOrWhiteSpace(name)
+                && !IsLauncherProcessName(name)
+                && !IsIgnoredAuxiliaryProcess(name))
+            {
+                names.Add(name);
+            }
+        }
+
+        Add(instance.ExecutablePath);
+        Add(launchedExePath);
+        foreach (var exe in ShortcutHelper.FindGameExecutables(instance.InstallPath, instance.Name))
+            Add(exe);
+        return names;
+    }
+
+    private static HashSet<int> SnapshotBaselinePids(string installPath, HashSet<string> knownExeNames)
+    {
+        var baseline = new HashSet<int>();
+        if (knownExeNames.Count == 0) return baseline;
+        var root = NormalizeInstallRoot(installPath);
+        try
+        {
+            foreach (var process in Process.GetProcesses())
+            {
+                try
+                {
+                    string? name = null;
+                    try { name = process.ProcessName; } catch { }
+                    var path = TryGetMainModuleFileName(process);
+                    var exeName = !string.IsNullOrWhiteSpace(path)
+                        ? Path.GetFileNameWithoutExtension(path)
+                        : name;
+                    if ((!string.IsNullOrWhiteSpace(exeName) && knownExeNames.Contains(exeName))
+                        || (!string.IsNullOrWhiteSpace(path) && IsPathInsideRoot(path, root)))
+                    {
+                        baseline.Add(process.Id);
+                    }
+                }
+                catch { }
+                finally
+                {
+                    try { process.Dispose(); } catch { }
+                }
+            }
+        }
+        catch { }
+        return baseline;
+    }
+
     private async Task FinalizeSessionAsync(ActiveGameSession session)
     {
         TimeSpan uncommittedDelta;
@@ -539,10 +676,17 @@ public sealed class GameLauncherService : IGameLauncher, IDisposable
             if (!session.KillRequested && HasAnyLiveProcessLocked(session)) return;
 
             session.Ended = true;
+            session.ProbeCts?.Cancel();
             var now = DateTimeOffset.UtcNow;
-            uncommittedDelta = now > session.LastCommittedUtc ? now - session.LastCommittedUtc : TimeSpan.Zero;
-            session.LastCommittedUtc = now;
-            totalDuration = now > session.SessionStartUtc ? now - session.SessionStartUtc : TimeSpan.Zero;
+            // Time spent probing for a launcher successor that never appeared is not playtime.
+            var effectiveEnd = session.LastLiveProcessExitUtc is { } lastExit
+                               && lastExit <= now
+                               && !HasAnyLiveProcessLocked(session)
+                ? lastExit
+                : now;
+            uncommittedDelta = effectiveEnd > session.LastCommittedUtc ? effectiveEnd - session.LastCommittedUtc : TimeSpan.Zero;
+            session.LastCommittedUtc = effectiveEnd;
+            totalDuration = effectiveEnd > session.SessionStartUtc ? effectiveEnd - session.SessionStartUtc : TimeSpan.Zero;
             snapshot = session.Instance;
         }
 
@@ -661,6 +805,7 @@ public sealed class GameLauncherService : IGameLauncher, IDisposable
         lock (session.Gate)
         {
             session.KillRequested = true;
+            session.ProbeCts?.Cancel();
             compatCommand = session.CompatCommand;
             session.CompatCommand = null;
             toKill = session.Processes.Values.ToList();
@@ -713,6 +858,7 @@ public sealed class GameLauncherService : IGameLauncher, IDisposable
             {
                 session.KillRequested = true;
                 session.Ended = true;
+                session.ProbeCts?.Cancel();
                 toKill = session.Processes.Values.ToList();
                 session.Processes.Clear();
             }
@@ -732,7 +878,13 @@ public sealed class GameLauncherService : IGameLauncher, IDisposable
     }
 
     public bool IsRunning(Guid instanceId)
-        => _sessions.TryGetValue(instanceId, out var session) && session.HasLiveProcesses;
+    {
+        // A session probing for a launcher successor is still running: a headless Steam shortcut
+        // must stay alive through the handoff, not exit when the launcher stub does.
+        if (!_sessions.TryGetValue(instanceId, out var session)) return false;
+        lock (session.Gate)
+            return !session.Ended;
+    }
 
     public int? GetProcessId(Guid instanceId)
     {
@@ -781,9 +933,10 @@ public sealed class GameLauncherService : IGameLauncher, IDisposable
     }
 
     private static bool CanProbeInstallRoot(ActiveGameSession session, string exitedExePath)
-        => !string.IsNullOrEmpty(session.InstallRoot)
-           && Directory.Exists(session.InstallRoot)
-           && (session.IsHelperCandidate || IsPathInsideRoot(exitedExePath, session.InstallRoot));
+        => session.IsHelperCandidate
+           || (!string.IsNullOrEmpty(session.InstallRoot)
+               && Directory.Exists(session.InstallRoot)
+               && IsPathInsideRoot(exitedExePath, session.InstallRoot));
 
     private static bool IsPathInsideRoot(string? path, string normalizedRootWithSeparator)
     {
@@ -802,21 +955,26 @@ public sealed class GameLauncherService : IGameLauncher, IDisposable
 
     private static bool IsHelperOrLauncherExe(string? exePath, GameInstance instance)
     {
-        if (instance.Origin == InstanceOrigin.MicrosoftStore)
+        if (instance.Origin is InstanceOrigin.MicrosoftStore or InstanceOrigin.EpicGames)
             return true;
 
         var name = Path.GetFileNameWithoutExtension(exePath ?? string.Empty);
-        if (string.IsNullOrEmpty(name)) return false;
-
-        return name.Contains("gamelaunchhelper", StringComparison.OrdinalIgnoreCase)
-               || name.Contains("bootstrapper", StringComparison.OrdinalIgnoreCase)
-               || name.Equals("launcher", StringComparison.OrdinalIgnoreCase)
-               || name.EndsWith("launcher", StringComparison.OrdinalIgnoreCase);
+        return IsLauncherProcessName(name);
     }
 
-    private static bool IsIgnoredAuxiliaryProcess(string exePath)
+    private static bool IsLauncherProcessName(string? name)
     {
-        var name = Path.GetFileNameWithoutExtension(exePath);
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        return name.Contains("gamelaunchhelper", StringComparison.OrdinalIgnoreCase)
+               || name.Contains("bootstrapper", StringComparison.OrdinalIgnoreCase)
+               || name.Contains("launcher", StringComparison.OrdinalIgnoreCase)
+               || name.Equals("start_protected_game", StringComparison.OrdinalIgnoreCase)
+               || name.Contains("easyanticheat", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsIgnoredAuxiliaryProcess(string exePathOrName)
+    {
+        var name = Path.GetFileNameWithoutExtension(exePathOrName);
         return name.StartsWith("UnityCrashHandler", StringComparison.OrdinalIgnoreCase)
                || name.Contains("crashpad", StringComparison.OrdinalIgnoreCase)
                || name.Equals("werfault", StringComparison.OrdinalIgnoreCase)
@@ -842,6 +1000,12 @@ public sealed class GameLauncherService : IGameLauncher, IDisposable
         public required GameInstance Instance { get; set; }
         public required string InstallRoot { get; init; }
         public bool IsHelperCandidate { get; set; }
+        public HashSet<string> KnownExeNames { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+        public HashSet<int> BaselinePids { get; init; } = [];
+        public bool RunningEventRaised { get; set; }
+        public bool ProbeStarted { get; set; }
+        public CancellationTokenSource? ProbeCts { get; set; }
+        public DateTimeOffset? LastLiveProcessExitUtc { get; set; }
         public DateTimeOffset SessionStartUtc { get; init; }
         public DateTimeOffset LastCommittedUtc { get; set; }
         public CompatCommand? CompatCommand { get; set; }

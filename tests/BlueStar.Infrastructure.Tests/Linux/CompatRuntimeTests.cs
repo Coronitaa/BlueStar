@@ -115,6 +115,20 @@ public sealed class CompatRuntimeTests : IDisposable
     }
 
     [Fact]
+    public void Plan_ThroughSteam_FromSteamShortcut_RunsGameItselfInsteadOfLooping()
+    {
+        var exe = Touch("game", "Game.exe");
+        var settings = new CompatSettings { Strategy = CompatLaunchStrategy.ThroughSteam };
+
+        var cmd = CompatLauncher.Plan(settings, Game(), exe, new CompatPrefix("/p", "/p"), "/s",
+            "/usr/bin/umu-run", Healthy, [], viaSteamShortcut: true);
+
+        cmd.SteamUrl.Should().BeNull("Steam already started BlueStar through the shortcut");
+        cmd.Strategy.Should().Be(CompatLaunchStrategy.Umu);
+        cmd.Arguments.Should().Equal(exe);
+    }
+
+    [Fact]
     public void Health_ReportsAppArmorAndMissingUmu()
     {
         var blocked = CompatHealth.Check("/usr/bin/umu-run", "", p => p == CompatHealth.AppArmorUsernsSysctl ? "1\n" : null);

@@ -27,7 +27,7 @@ public static class Program
 
         if (args.Length > 1 && args[0] == HeadlessLaunch.Switch)
         {
-            return RunHeadlessLaunch(args[1]);
+            return RunHeadlessLaunch(args[1], args.Contains(HeadlessLaunch.ViaSteamShortcutSwitch));
         }
 
         // Before the first XAML dictionary is parsed: Motion.xaml durations depend on it.
@@ -38,7 +38,7 @@ public static class Program
     }
 
     /// <summary>No UI and no single-instance mutex: a running BlueStar window must not block a Steam shortcut.</summary>
-    private static int RunHeadlessLaunch(string instanceId)
+    private static int RunHeadlessLaunch(string instanceId, bool viaSteamShortcut = false)
     {
         DepotDownloaderHost.HostExecutablePath = Environment.ProcessPath;
         var logger = new LoggerConfiguration()
@@ -61,7 +61,8 @@ public static class Program
                 provider.GetRequiredService<IGameLauncher>(),
                 instanceId,
                 Console.Out,
-                NotifyRunningUi)
+                NotifyRunningUi,
+                viaSteamShortcut: viaSteamShortcut)
             .GetAwaiter().GetResult();
     }
 

@@ -30,7 +30,8 @@ public static class Program
                     Services.GetRequiredService<IInstanceManager>(),
                     Services.GetRequiredService<IGameLauncher>(),
                     args[launchAt + 1],
-                    Console.Out).GetAwaiter().GetResult();
+                    Console.Out,
+                    viaSteamShortcut: args.Contains(HeadlessLaunch.ViaSteamShortcutSwitch)).GetAwaiter().GetResult();
             }
 
             var selfTestAt = Array.IndexOf(args, SelfTest.Switch);

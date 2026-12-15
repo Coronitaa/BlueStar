@@ -1500,6 +1500,9 @@ public class DownloadQueueManager
                                         createSteam: updatedInstance.PendingCreateSteamShortcut,
                                         originalGameAppId: updatedInstance.AppId,
                                         customHeaderUrl: updatedInstance.HeaderImageUrl,
+                                        // Instance id routes the Steam shortcut through BlueStar --launch,
+                                        // so Steam credits playtime to the shortcut (see ShortcutHelper).
+                                        instanceId: updatedInstance.Id,
                                         ct: CancellationToken.None).ConfigureAwait(false);
 
                                     updatedInstance = updatedInstance with
