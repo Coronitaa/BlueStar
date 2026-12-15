@@ -8047,7 +8047,10 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
 
     private void RecalculateSelectedSize()
     {
-        long depotSum = Depots.Where(d => d.IsSelected).Sum(d => d.Depot.SizeBytes);
+        // Download size is the compressed size when known; SizeBytes is the installed size.
+        // Mixing them is what promised 15 GB and then downloaded 33 GB.
+        long depotSum = Depots.Where(d => d.IsSelected)
+            .Sum(d => d.Depot.DownloadSizeBytes > 0 ? d.Depot.DownloadSizeBytes : d.Depot.SizeBytes);
 
         TotalSelectedSizeBytes = depotSum;
         TotalSelectedSizeFormatted = FormatFileSize(depotSum);

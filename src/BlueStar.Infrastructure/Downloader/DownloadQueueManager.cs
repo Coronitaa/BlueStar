@@ -120,6 +120,38 @@ public partial class DownloadJobItem : ObservableObject
     }
 
     // ── Formatted display ────────────────────────────────────────────────────
+    /// <summary>Normalized current operation: Queued, Preparing, Manifests, Downloading, Validating, Installing, Completed, Paused, Failed, Canceled.</summary>
+    public string OperationPhase => JobStatus switch
+    {
+        DownloadJobStatus.Queued => "Queued",
+        DownloadJobStatus.Paused => "Paused",
+        DownloadJobStatus.Completed => "Completed",
+        DownloadJobStatus.Failed => "Failed",
+        DownloadJobStatus.Canceled => "Canceled",
+        _ => (Phase ?? "Downloading") switch
+        {
+            "Initializing" => "Preparing",
+            "FetchingManifest" => "Manifests",
+            var phase => phase,
+        },
+    };
+
+    public bool IsValidating => OperationPhase == "Validating";
+    public bool IsInstalling => OperationPhase == "Installing";
+    public bool IsDownloadingPhase => OperationPhase == "Downloading";
+    /// <summary>True when the current operation is not the download itself (bars use a different color).</summary>
+    public bool IsNonDownloadOperation => OperationPhase is "Preparing" or "Manifests" or "Validating" or "Installing";
+
+    /// <summary>What replaces the download speed outside the download phase.</summary>
+    public string OperationLabel => OperationPhase switch
+    {
+        "Validating" => "Validando",
+        "Installing" => "Instalando",
+        "Manifests" => "Manifests",
+        "Preparing" => "Preparando",
+        _ => FormattedSpeed,
+    };
+
     public string FormattedSpeed => SpeedBytesPerSec switch
     {
         > 1024 * 1024 * 1024 => $"{SpeedBytesPerSec / (1024.0 * 1024.0 * 1024.0):F1} GB/s",
@@ -287,6 +319,12 @@ public partial class DownloadJobItem : ObservableObject
         OnPropertyChanged(nameof(PhaseGlyph));
         OnPropertyChanged(nameof(StageDetail));
         OnPropertyChanged(nameof(IsIndeterminate));
+        OnPropertyChanged(nameof(OperationPhase));
+        OnPropertyChanged(nameof(IsValidating));
+        OnPropertyChanged(nameof(IsInstalling));
+        OnPropertyChanged(nameof(IsDownloadingPhase));
+        OnPropertyChanged(nameof(IsNonDownloadOperation));
+        OnPropertyChanged(nameof(OperationLabel));
     }
 
     private static string FormatBytes(long bytes) => bytes switch
@@ -1176,7 +1214,9 @@ public class DownloadQueueManager
 
             lock (job)
             {
-                job.Percentage = 100;
+                // Percentage now tracks the INSTALLING operation, not the finished download,
+                // so every bar stays synced with what is actually happening.
+                job.Percentage = 0;
                 job.Phase = "Installing";
                 job.StatusMessage = "Finalizing installation...";
                 job.SpeedBytesPerSec = 0;
@@ -1300,7 +1340,8 @@ public class DownloadQueueManager
                             RunOnUi(() =>
                             {
                                 job.Phase = "Installing";
-                                job.StatusMessage = "Configuring emulator and DLC unlocker...";
+                                job.Percentage = Math.Max(job.Percentage, 20);
+                                job.StatusMessage = "Configuring emulator and Import DLCs...";
                                 job.NotifyMetricsChanged();
                                 NotifyQueueChanged();
                             });
@@ -1311,6 +1352,8 @@ public class DownloadQueueManager
                                     RunOnUi(() =>
                                     {
                                         if (!string.IsNullOrWhiteSpace(dp.Message)) job.StatusMessage = dp.Message;
+                                        if (dp.Percentage > 0)
+                                            job.Percentage = Math.Clamp(Math.Max(job.Percentage, dp.Percentage), 0, 99);
                                         job.NotifyMetricsChanged();
                                     }));
 
@@ -1366,6 +1409,8 @@ public class DownloadQueueManager
                                     RunOnUi(() =>
                                     {
                                         if (!string.IsNullOrWhiteSpace(dp.Message)) job.StatusMessage = dp.Message;
+                                        if (dp.Percentage > 0)
+                                            job.Percentage = Math.Clamp(Math.Max(job.Percentage, dp.Percentage), 0, 99);
                                         job.NotifyMetricsChanged();
                                     }));
 
@@ -1439,6 +1484,7 @@ public class DownloadQueueManager
                             RunOnUi(() =>
                             {
                                 job.Phase = "Installing";
+                                job.Percentage = Math.Max(job.Percentage, 70);
                                 job.StatusMessage = "Installing recommended preset...";
                                 job.NotifyMetricsChanged();
                             });
@@ -1449,6 +1495,8 @@ public class DownloadQueueManager
                                     RunOnUi(() =>
                                     {
                                         if (!string.IsNullOrWhiteSpace(dp.Message)) job.StatusMessage = dp.Message;
+                                        if (dp.Percentage > 0)
+                                            job.Percentage = Math.Clamp(Math.Max(job.Percentage, dp.Percentage), 0, 99);
                                         job.NotifyMetricsChanged();
                                     }));
 

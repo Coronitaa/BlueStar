@@ -272,7 +272,7 @@ public sealed partial class BlueStarCli
                     var current = Downloads.Queue.FirstOrDefault(j => j.Instance?.Id == instance.Id);
                     if (current != null)
                         Console.Error.WriteLine(
-                            $"{current.Percentage:F1}%  {current.DownloadedBytes}/{current.TotalBytes} bytes  {current.StatusMessage}");
+                            $"[{current.OperationPhase}] {current.Percentage:F1}%  {current.OperationLabel}  {current.DownloadedBytes}/{current.TotalBytes} bytes  {current.StatusMessage}");
                     await Task.WhenAny(downloadTask, Task.Delay(1000, ct)).ConfigureAwait(false);
                 }
             }
@@ -1025,6 +1025,7 @@ public sealed partial class BlueStarCli
             ["platform"] = d.Platform,
             ["architecture"] = d.Architecture,
             ["sizeBytes"] = d.SizeBytes,
+            ["downloadSizeBytes"] = d.DownloadSizeBytes,
             ["isSharedDepot"] = d.IsSharedDepot,
             ["isRecommended"] = d.IsRecommended,
             ["isDownloaded"] = d.IsDownloaded,

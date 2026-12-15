@@ -24,6 +24,7 @@ public partial class DepotDownloaderProvider : IDownloadProvider
     private readonly IManifestCacheService? _manifestCache;
     private readonly IDepotKeyRepository? _keyRepository;
     private readonly ISteamActiveUserTokenProvider? _steamTokenProvider;
+    private readonly IManifestRegistry? _manifestRegistry;
     private readonly ILogger<DepotDownloaderProvider> _logger;
     private readonly ConcurrentDictionary<Guid, CancellationTokenSource> _activeDownloads = new();
 
@@ -32,13 +33,15 @@ public partial class DepotDownloaderProvider : IDownloadProvider
         AppSettingsService? appSettings = null,
         IManifestCacheService? manifestCache = null,
         IDepotKeyRepository? keyRepository = null,
-        ISteamActiveUserTokenProvider? steamTokenProvider = null)
+        ISteamActiveUserTokenProvider? steamTokenProvider = null,
+        IManifestRegistry? manifestRegistry = null)
     {
         _logger = logger;
         _appSettings = appSettings;
         _manifestCache = manifestCache;
         _keyRepository = keyRepository;
         _steamTokenProvider = steamTokenProvider;
+        _manifestRegistry = manifestRegistry;
     }
 
     // Overload preserved for backward compatibility with DI registrations that pass executablePath
@@ -108,20 +111,76 @@ public partial class DepotDownloaderProvider : IDownloadProvider
             var keyFilePath = Path.Combine(workingDir, "depotkeys.txt");
             await WriteDepotKeysFile(depotsWithKeys, keyFilePath, linkedCts.Token).ConfigureAwait(false);
 
-            // Step 3: Build the request with manifest file paths
+            // Step 2b: every selected depot must have its current manifest locally before
+            // downloading; acquire the missing ones through the manifest providers.
+            if (_manifestRegistry != null && instance.AppId > 0)
+            {
+                var depotIndex = 0;
+                foreach (var depot in depotsWithKeys)
+                {
+                    depotIndex++;
+                    if (depot.ManifestId == 0) continue;
+                    if (FindValidManifestFile(workingDir, instanceManifestDir, depot.DepotId, depot.ManifestId, _manifestCache) != null)
+                        continue;
+                    progress?.Report(new DownloadProgress
+                    {
+                        Phase = "Manifests",
+                        Percentage = depotsWithKeys.Count > 0 ? (double)depotIndex / depotsWithKeys.Count * 100.0 : 0,
+                        CurrentFile = $"Fetching manifest for depot {depot.DepotId} ({depotIndex}/{depotsWithKeys.Count})...",
+                        CurrentDepotId = depot.DepotId,
+                        CurrentDepotIndex = depotIndex - 1,
+                        TotalDepots = depotsWithKeys.Count,
+                    });
+                    try
+                    {
+                        var acquired = await _manifestRegistry
+                            .AcquireManifestAsync(depot.DepotId, depot.ManifestId, instance.AppId, ct: linkedCts.Token)
+                            .ConfigureAwait(false);
+                        if (!string.IsNullOrWhiteSpace(acquired) && File.Exists(acquired))
+                        {
+                            var dest = Path.Combine(instanceManifestDir, $"{depot.DepotId}_{depot.ManifestId}.manifest");
+                            File.Copy(acquired, dest, overwrite: true);
+                            File.Copy(acquired, Path.Combine(workingDir, Path.GetFileName(dest)), overwrite: true);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(ex, "Could not acquire manifest {DepotId}_{ManifestId} for {Game}",
+                            depot.DepotId, depot.ManifestId, instance.Name);
+                    }
+                }
+            }
+
+            // Step 3: Build the request with manifest file paths and EXACT sizes read from
+            // the manifests, so the promised total never jumps mid-download.
             var depotItems = depotsWithKeys.Select(depot =>
             {
                 var manifestFile = FindValidManifestFile(workingDir, instanceManifestDir, depot.DepotId, depot.ManifestId, _manifestCache);
+                var sizes = ManifestSizeCalculator.TryCalculate(manifestFile, _logger);
                 return new DepotDownloadItem
                 {
                     DepotId = depot.DepotId,
                     ManifestId = depot.ManifestId,
-                    SizeBytes = depot.SizeBytes,
+                    SizeBytes = sizes?.InstalledBytes ?? depot.SizeBytes,
                     Name = depot.Name,
                     DepotKey = depot.DepotKey,
                     ManifestFilePath = manifestFile,
                 };
             }).ToList();
+
+            var exactTotal = depotItems.Sum(d => d.SizeBytes);
+            if (exactTotal > 0)
+            {
+                progress?.Report(new DownloadProgress
+                {
+                    Phase = "Preparing",
+                    Percentage = 0,
+                    TotalBytes = exactTotal,
+                    DownloadedBytes = 0,
+                    CurrentFile = "Manifests ready; exact download size calculated.",
+                    TotalDepots = depotItems.Count,
+                });
+            }
 
 
             // Surface the state of the depot inputs up front. A depot with neither a local
@@ -170,11 +229,30 @@ public partial class DepotDownloaderProvider : IDownloadProvider
                     }
                     lastProgressReportTicks = now;
 
+                    // Normalize against the exact manifest total: the engine shrinks its
+                    // total as already-valid files are validated, which used to make the
+                    // promised size jump around. Validated bytes count as done.
+                    var normalizedTotal = exactTotal > 0 ? exactTotal : info.TotalBytes;
+                    var validatedBytes = exactTotal > 0 && info.TotalBytes > 0 && info.TotalBytes < exactTotal
+                        ? exactTotal - info.TotalBytes : 0;
+                    var normalizedDownloaded = Math.Min(normalizedTotal,
+                        Math.Max(info.DownloadedBytes, info.DownloadedBytes + validatedBytes));
+                    var phase = info.Phase.ToString();
+                    if (info.CurrentFile?.StartsWith("Preparing files", StringComparison.OrdinalIgnoreCase) == true
+                        || info.CurrentFile?.StartsWith("Validating", StringComparison.OrdinalIgnoreCase) == true)
+                        phase = "Validating";
+                    else if (phase == "FetchingManifest")
+                        phase = "Manifests";
+                    else if (phase == "Initializing")
+                        phase = "Preparing";
+
                     progress.Report(new DownloadProgress
                     {
-                        TotalBytes = info.TotalBytes,
-                        DownloadedBytes = info.DownloadedBytes,
-                        Percentage = info.Percentage,
+                        TotalBytes = normalizedTotal,
+                        DownloadedBytes = normalizedDownloaded,
+                        Percentage = normalizedTotal > 0
+                            ? Math.Clamp((double)normalizedDownloaded / normalizedTotal * 100.0, 0, 100)
+                            : info.Percentage,
                         Speed = info.DownloadBytesPerSec,
                         WriteBytesPerSec = info.WriteBytesPerSec,
                         EstimatedTimeRemaining = info.EstimatedTimeRemaining,
@@ -182,7 +260,7 @@ public partial class DepotDownloaderProvider : IDownloadProvider
                         ActiveConnections = info.ActiveConnections,
                         TotalChunks = info.TotalChunks,
                         CompletedChunks = info.CompletedChunks,
-                        Phase = info.Phase.ToString(),
+                        Phase = phase,
                         CurrentDepotId = info.DepotId,
                         CurrentDepotIndex = info.CurrentDepotIndex,
                         TotalDepots = info.TotalDepots,
@@ -195,8 +273,8 @@ public partial class DepotDownloaderProvider : IDownloadProvider
 
             progress?.Report(new DownloadProgress
             {
-                TotalBytes = instance.Depots.Sum(d => d.SizeBytes),
-                DownloadedBytes = instance.Depots.Sum(d => d.SizeBytes),
+                TotalBytes = exactTotal > 0 ? exactTotal : instance.Depots.Sum(d => d.SizeBytes),
+                DownloadedBytes = exactTotal > 0 ? exactTotal : instance.Depots.Sum(d => d.SizeBytes),
                 Speed = 0,
                 Percentage = 100.0,
                 CurrentFile = "Download completed",

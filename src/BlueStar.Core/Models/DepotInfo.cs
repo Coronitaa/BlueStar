@@ -18,7 +18,11 @@ public record DepotInfo
     /// <summary>
     /// Gets or sets the size of the depot in bytes.
     /// </summary>
+    /// <summary>Installed (uncompressed) size in bytes, exact when read from the manifest.</summary>
     public long SizeBytes { get; init; }
+
+    /// <summary>Download (compressed) size in bytes; 0 when unknown. Never mix with <see cref="SizeBytes"/>.</summary>
+    public long DownloadSizeBytes { get; init; }
 
     /// <summary>
     /// Gets or sets the 64-character hexadecimal decryption key for the depot, if available.
