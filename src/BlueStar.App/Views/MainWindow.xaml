@@ -403,6 +403,41 @@
                             WindowChrome.IsHitTestVisibleInChrome="True"
                             VerticalAlignment="Center">
 
+                    <!-- Controller Visual Cue when gamepad connected (Hold View/Guide 1s to open Big Picture) -->
+                    <Button Command="{Binding OpenBigPictureCommand}"
+                            Cursor="Hand"
+                            ToolTip="{DynamicResource String_OpenBigPictureTooltip}"
+                            Visibility="{Binding ShowGamepadBigPictureCue, Converter={StaticResource BoolToVisibilityConverter}}"
+                            Margin="0,0,6,0" VerticalAlignment="Center">
+                        <Button.Template>
+                            <ControlTemplate TargetType="Button">
+                                <Border x:Name="pill" Background="{StaticResource SurfaceInputBrush}"
+                                        BorderBrush="{StaticResource SubtleBorderBrush}" BorderThickness="1"
+                                        CornerRadius="{StaticResource RadiusMd}" Padding="7,4" Height="26"
+                                        SnapsToDevicePixels="True">
+                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                        <Grid Width="18" Height="18" Margin="0,0,6,0">
+                                            <ctrl:CircularProgressRing Value="{Binding BigPictureHoldProgress}" StrokeThickness="2.2"
+                                                                       IndicatorBrush="{DynamicResource AccentBrush}"/>
+                                            <Path Data="{StaticResource IconGamepad}" Fill="{DynamicResource AccentBrush}"
+                                                  Width="9" Height="9" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                        </Grid>
+                                        <Border Background="#22FFFFFF" CornerRadius="4" Padding="5,1" Margin="0,0,5,0" VerticalAlignment="Center">
+                                            <TextBlock Text="Guide / View" FontSize="10" FontWeight="Bold" Foreground="{StaticResource PrimaryTextBrush}"/>
+                                        </Border>
+                                        <TextBlock Text="{DynamicResource String_BigPictureHoldCue}" FontSize="11" FontWeight="SemiBold"
+                                                   Foreground="{StaticResource SecondaryTextBrush}" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Border>
+                                <ControlTemplate.Triggers>
+                                    <Trigger Property="IsMouseOver" Value="True">
+                                        <Setter TargetName="pill" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                    </Trigger>
+                                </ControlTemplate.Triggers>
+                            </ControlTemplate>
+                        </Button.Template>
+                    </Button>
+
                     <!-- Free Big Picture Mode Button (experimental toggle) -->
                     <Button Command="{Binding OpenBigPictureCommand}"
                             Style="{StaticResource GhostButton}"
@@ -463,30 +498,6 @@
                                        FontSize="11"
                                        FontWeight="SemiBold"
                                        Foreground="{StaticResource PrimaryTextBrush}"
-                                       VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </Button>
-
-                    <!-- App Update Available Button -->
-                    <Button Style="{StaticResource UpdateButton}"
-                            Command="{Binding UpdateAppCommand}"
-                            Visibility="{Binding IsAppUpdateAvailable, Converter={StaticResource BoolToVisibilityConverter}}"
-                            Margin="0,0,12,0"
-                            Padding="10,4"
-                            Height="26"
-                            VerticalAlignment="Center"
-                            ToolTip="{Binding AppUpdateTooltipText}">
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <Path Data="{StaticResource IconDownload}"
-                                  Fill="{StaticResource InverseTextBrush}"
-                                  Width="11" Height="11"
-                                  Stretch="Uniform"
-                                  Margin="0,0,6,0"
-                                  VerticalAlignment="Center"/>
-                            <TextBlock Text="{Binding AppUpdateButtonText}"
-                                       FontSize="11"
-                                       FontWeight="Bold"
-                                       Foreground="{StaticResource InverseTextBrush}"
                                        VerticalAlignment="Center"/>
                         </StackPanel>
                     </Button>

@@ -32,8 +32,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private readonly IDepotBoxApiClient? _apiClient;
     private readonly IBackgroundTaskService _backgroundTaskService;
     private readonly ICommunityStatsService? _statsService;
+    private readonly IGamepadInputService? _gamepad;
     private readonly SynchronizationContext _uiContext;
     private readonly CancellationTokenSource _cts = new();
+    private BigPictureWindow? _activeBigPictureWindow;
     private bool _isDisposed;
 
     private readonly System.Collections.Specialized.NotifyCollectionChangedEventHandler _queueCollectionChangedHandler;
@@ -261,8 +263,25 @@ public partial class MainViewModel : ObservableObject, IDisposable
     /// <summary>Nav is a column on the left (classic, wide, floating, compact); the title-bar brand sits above it.</summary>
     public bool HasLeftNav => !(IsShellHorizontal || ShellLayout == "right");
 
-    [ObservableProperty] private bool _isBluMember;
-    [ObservableProperty] private bool _isBigPictureEnabled;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowGamepadBigPictureCue))]
+    private bool _isBluMember;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowGamepadBigPictureCue))]
+    private bool _isBigPictureEnabled;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowGamepadBigPictureCue))]
+    private bool _isGamepadConnected;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsBigPictureHoldActive))]
+    private double _bigPictureHoldProgress;
+
+    public bool IsBigPictureHoldActive => BigPictureHoldProgress > 0.01;
+    public bool ShowGamepadBigPictureCue => IsBigPictureEnabled && IsGamepadConnected;
+
     private IReadOnlyList<GameInstance> _cachedPaletteInstances = [];
 
     private void OnLayoutChanged(object? sender, EventArgs e)
@@ -302,7 +321,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         INexusModsService? nexusModsService = null,
         ILocalizationService? localizationService = null,
         BlueStar.App.Services.AppearanceService? appearance = null,
-        BlueStar.Core.Interfaces.IBluMembership? membership = null)
+        BlueStar.Core.Interfaces.IBluMembership? membership = null,
+        IGamepadInputService? gamepad = null)
     {
         _downloadQueueManager = downloadQueueManager;
         _steamStatusService = steamStatusService;
@@ -319,6 +339,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _nexusModsService = nexusModsService;
         _localizationService = localizationService;
         _appearance = appearance;
+        _gamepad = gamepad;
         _uiContext = SynchronizationContext.Current ?? new SynchronizationContext();
         if (_appearance != null)
         {
@@ -375,6 +396,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             _runningStateChangedHandler = (_, _) => _ = RefreshRecentShortcutsAsync();
             _gameLauncher.RunningStateChanged += _runningStateChangedHandler;
+        }
+
+        if (_gamepad != null)
+        {
+            IsGamepadConnected = _gamepad.IsControllerConnected;
+            _gamepad.ConnectionChanged += OnGamepadConnectionChanged;
+            _gamepad.BigPictureHoldProgressChanged += OnGamepadHoldProgressChanged;
+            _gamepad.BigPictureHoldCompleted += OnGamepadHoldCompleted;
+            _gamepad.Start();
         }
 
         // Initialize state
@@ -1656,14 +1686,56 @@ public partial class MainViewModel : ObservableObject, IDisposable
         catch { }
     }
 
+    private void OnGamepadConnectionChanged(object? sender, bool connected) =>
+        _uiContext.Post(_ =>
+        {
+            if (!_isDisposed) IsGamepadConnected = connected;
+        }, null);
+
+    private void OnGamepadHoldProgressChanged(object? sender, double progress) =>
+        _uiContext.Post(_ =>
+        {
+            if (_isDisposed || _activeBigPictureWindow != null)
+            {
+                BigPictureHoldProgress = 0;
+                return;
+            }
+            BigPictureHoldProgress = Math.Clamp(progress * 100.0, 0.0, 100.0);
+        }, null);
+
+    private void OnGamepadHoldCompleted(object? sender, EventArgs e) =>
+        _uiContext.Post(_ =>
+        {
+            if (_isDisposed || _activeBigPictureWindow != null || !IsBigPictureEnabled) return;
+            BigPictureHoldProgress = 0;
+            OpenBigPicture();
+        }, null);
+
     [RelayCommand]
     public void OpenBigPicture()
     {
         if (!IsBigPictureEnabled) return;
         try
         {
+            if (_activeBigPictureWindow != null)
+            {
+                _activeBigPictureWindow.Activate();
+                return;
+            }
             var vm = App.Services.GetRequiredService<BigPictureViewModel>();
             var win = new BigPictureWindow(vm);
+            _activeBigPictureWindow = win;
+            win.Closed += (_, _) =>
+            {
+                if (ReferenceEquals(_activeBigPictureWindow, win))
+                    _activeBigPictureWindow = null;
+                BigPictureHoldProgress = 0;
+            };
+            vm.OnOpenDesktopInstanceRequested = inst =>
+            {
+                win.Close();
+                if (inst != null) OpenInstanceDetail(inst);
+            };
             if (Application.Current?.MainWindow != null) win.Owner = Application.Current.MainWindow;
             win.Show();
         }
@@ -1921,6 +1993,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         if (_isDisposed) return;
         _isDisposed = true;
+        if (_gamepad != null)
+        {
+            _gamepad.ConnectionChanged -= OnGamepadConnectionChanged;
+            _gamepad.BigPictureHoldProgressChanged -= OnGamepadHoldProgressChanged;
+            _gamepad.BigPictureHoldCompleted -= OnGamepadHoldCompleted;
+        }
         if (_appearance != null)
         {
             _appearance.LayoutChanged -= OnLayoutChanged;

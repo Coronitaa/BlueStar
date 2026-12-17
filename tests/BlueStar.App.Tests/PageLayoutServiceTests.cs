@@ -115,10 +115,28 @@ public sealed class PageLayoutServiceTests : IDisposable
     {
         var s = Service();
         var vm = new PageLayoutsViewModel(s);
-        vm.Sections.Select(x => x.Id).Should().Equal("home", "explore", "library", "instance", "downloads");
+        vm.Sections.Select(x => x.Id).Should().Equal("home", "explore", "library", "instance", "downloads", "bigpicture");
         vm.Sections.Should().OnlyContain(x => x.Options[0].Id == "auto" && x.Options.Count == PageLayoutCatalog.Sections.Single(c => c.Id == x.Id).Options.Count + 1 && x.Selected == "auto");
         vm.Sections[2].Selected = "list";
         s.Selected("library").Should().Be("list");
+    }
+
+    [Fact]
+    public async Task BigPictureLayout_DefaultsToHorizon_AndSwitchesLiveForMembers()
+    {
+        var s = Service();
+        s.Effective(PageLayoutCatalog.BigPicture).Should().Be("horizon");
+        PageLayoutState.Current.BigPicture.Should().Be("horizon");
+
+        await s.SetAsync(PageLayoutCatalog.BigPicture, "dock");
+        PageLayoutState.Current.BigPicture.Should().Be("dock");
+
+        await s.SetAsync(PageLayoutCatalog.BigPicture, "spotlight");
+        PageLayoutState.Current.BigPicture.Should().Be("spotlight");
+
+        Member(false);
+        s.Effective(PageLayoutCatalog.BigPicture).Should().Be("horizon");
+        PageLayoutState.Current.BigPicture.Should().Be("horizon");
     }
 
     [Fact]

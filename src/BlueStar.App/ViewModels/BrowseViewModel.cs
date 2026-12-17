@@ -3829,11 +3829,39 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     /// Adds the game to the library and navigates to its detail page with live notifications.
     /// </summary>
     [RelayCommand]
-    public async Task AddToLibraryAsync(SearchResult result)
+    public Task AddToLibraryAsync(SearchResult result)
     {
-        if (result == null) return;
-
+        if (result == null) return Task.CompletedTask;
         bool directInstall = IsCtrlHeld || (System.Windows.Input.Keyboard.Modifiers & System.Windows.Input.ModifierKeys.Control) != 0;
+        return AddToLibraryCoreAsync(result, directInstall, suppressManageNavigation: false);
+    }
+
+    /// <summary>
+    /// Adds or directly installs a <see cref="CatalogAppItem"/> (e.g., from Big Picture Catalog) without requiring Ctrl-click.
+    /// </summary>
+    public Task DirectInstallCatalogItemAsync(CatalogAppItem item, bool directInstall = true)
+    {
+        if (item == null) return Task.CompletedTask;
+        var result = new SearchResult
+        {
+            AppId = item.AppId,
+            Name = item.Name,
+            HeaderImageUrl = item.HeaderImageUrl ?? $"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{item.AppId}/header.jpg",
+            AppType = item.AppType,
+            HasWindows = item.HasWindows,
+            HasLinux = item.HasLinux,
+            HasMac = item.HasMac,
+            IsNsfw = item.IsNsfw,
+            PriceCents = item.PriceCents,
+            ReleaseDateUtc = item.ReleaseDateUtc,
+            DlcCount = item.DlcCount,
+            EstimatedSizeBytes = item.StorageMb > 0 ? item.StorageMb.Value * 1024L * 1024L : null
+        };
+        return AddToLibraryCoreAsync(result, directInstall, suppressManageNavigation: true);
+    }
+
+    private async Task AddToLibraryCoreAsync(SearchResult result, bool directInstall, bool suppressManageNavigation)
+    {
         result.IsCreating = true;
         result.CreationStatus = Localize("PreparingShort", "Preparing...");
         IsCreatingInstance = true;
@@ -3852,7 +3880,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
                 {
                     try
                     {
-                        await ProcessAddToLibraryInternalAsync(result, progress, ct, directInstall).ConfigureAwait(false);
+                        await ProcessAddToLibraryInternalAsync(result, progress, ct, directInstall, suppressManageNavigation).ConfigureAwait(false);
                     }
                     finally
                     {
@@ -3870,7 +3898,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             try
             {
                 var dummyProgress = new Progress<BackgroundTaskProgress>();
-                await ProcessAddToLibraryInternalAsync(result, dummyProgress, CancellationToken.None, directInstall).ConfigureAwait(true);
+                await ProcessAddToLibraryInternalAsync(result, dummyProgress, CancellationToken.None, directInstall, suppressManageNavigation).ConfigureAwait(true);
             }
             finally
             {
@@ -3885,7 +3913,8 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         SearchResult result,
         IProgress<BackgroundTaskProgress> progress,
         CancellationToken ct,
-        bool directInstall = false)
+        bool directInstall = false,
+        bool suppressManageNavigation = false)
     {
         progress.Report(new BackgroundTaskProgress(0, "Fetching metadata...", "Preparing"));
 
@@ -4093,7 +4122,7 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
             {
                 _ = _downloadQueueManager.StartDownloadAsync(created);
             }
-            else
+            else if (!suppressManageNavigation)
             {
                 OnManageInstanceRequested?.Invoke(created);
             }

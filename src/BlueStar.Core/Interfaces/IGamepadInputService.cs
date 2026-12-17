@@ -15,7 +15,10 @@ public enum GamepadButton
     LeftShoulder,
     RightShoulder,
     Start,
-    Back
+    Back,
+    LeftTrigger,
+    RightTrigger,
+    Guide
 }
 
 public sealed class GamepadButtonEventArgs : EventArgs
@@ -26,11 +29,15 @@ public sealed class GamepadButtonEventArgs : EventArgs
 }
 
 /// <summary>
-/// Cross-platform gamepad input abstraction (Windows XInput on Windows, safe no-op on Linux).
+/// Cross-platform gamepad input abstraction (Windows XInput + DirectInput/WinMM fallback, safe no-op on Linux).
 /// </summary>
 public interface IGamepadInputService : IDisposable
 {
+    bool IsControllerConnected { get; }
     event EventHandler<GamepadButtonEventArgs>? ButtonPressed;
+    event EventHandler<bool>? ConnectionChanged;
+    event EventHandler<double>? BigPictureHoldProgressChanged;
+    event EventHandler? BigPictureHoldCompleted;
     void Start();
     void Stop();
 }
