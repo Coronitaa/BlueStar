@@ -388,4 +388,160 @@ public class SidebarAndNavigationInteractionTests
             if (File.Exists(tempFile)) File.Delete(tempFile);
         }
     }
+
+    [Fact]
+    public void MainViewModel_BigPictureCue_ShowsHomeWithoutGamepadAndSelectOrCreateWithGamepad_AndKeyboardHomeHoldWorks()
+    {
+        RunOnStaThread(() =>
+        {
+            var (mainVm, _) = CreateTestViewModels();
+            using (mainVm)
+            {
+                Assert.True(mainVm.IsBigPictureEnabled);
+                mainVm.IsGamepadConnected = false;
+                Assert.True(mainVm.ShowGamepadBigPictureCue);
+                Assert.Equal("Home", mainVm.BigPictureCueKeyLabel);
+
+                mainVm.IsGamepadConnected = true;
+                mainVm.ActiveGamepadType = GamepadControllerType.Xbox;
+                Assert.Equal("Select", mainVm.BigPictureCueKeyLabel);
+
+                mainVm.ActiveGamepadType = GamepadControllerType.PlayStation;
+                Assert.Equal("Create", mainVm.BigPictureCueKeyLabel);
+
+                // Keyboard Home hold charges 1000ms and drains smoothly when released early
+                mainVm.IsGamepadConnected = false;
+                mainVm.SetKeyboardBigPictureHoldActive(true);
+                Assert.False(mainVm.StepKeyboardBigPictureHold(500));
+                Assert.InRange(mainVm.BigPictureHoldProgress, 45.0, 55.0);
+                mainVm.SetKeyboardBigPictureHoldActive(false);
+                Assert.False(mainVm.StepKeyboardBigPictureHold(400));
+                Assert.Equal(0.0, mainVm.BigPictureHoldProgress);
+            }
+        });
+    }
+
+    [Fact]
+    public async Task MainViewModel_CalculateNavRecentCapacity_LeavesOneButtonGapBeforeSettings()
+    {
+        // Compact viewport (505px): 505 - 222 - 48 = 235 -> 4 items (leaves >= 48px before Settings)
+        Assert.Equal(4, MainViewModel.CalculateNavRecentCapacity(505.0, isHorizontal: false));
+        // Tall viewport (750px): 750 - 222 - 48 = 480 -> 10 items (grows smoothly past old limit of 5!)
+        Assert.Equal(10, MainViewModel.CalculateNavRecentCapacity(750.0, isHorizontal: false));
+        // Tight viewport (260px): fits 0 recent items cleanly
+        Assert.Equal(0, MainViewModel.CalculateNavRecentCapacity(260.0, isHorizontal: false));
+
+        var games = new List<GameInstance>();
+        for (int i = 0; i < 12; i++)
+        {
+            games.Add(new GameInstance
+            {
+                Id = Guid.NewGuid(),
+                Name = $"Game {i:D2}",
+                InstallPath = Path.GetTempPath(),
+                LastPlayedAt = DateTimeOffset.UtcNow.AddMinutes(-i),
+                Status = InstanceStatus.Ready
+            });
+        }
+
+        var mockInstanceMgr = new Mock<IInstanceManager>();
+        mockInstanceMgr.Setup(m => m.GetAllAsync(It.IsAny<CancellationToken>())).ReturnsAsync(games);
+        var queue = new DownloadQueueManager(new Mock<IDownloadProvider>().Object, NullLogger<DownloadQueueManager>.Instance, mockInstanceMgr.Object, new Mock<INotificationService>().Object);
+        var mockSteam = new Mock<ISteamStatusService>();
+        mockSteam.SetupGet(s => s.CurrentStatus).Returns(new SteamStatus(false, null, null, null));
+
+        MainViewModel? mainVm = null;
+        RunOnStaThread(() =>
+        {
+            var (_, _) = CreateTestViewModels();
+            mainVm = new MainViewModel(
+                queue,
+                mockSteam.Object,
+                new Mock<INotificationService>().Object,
+                new Mock<IUpdateService>().Object,
+                mockInstanceMgr.Object,
+                new Mock<IBackgroundTaskService>().Object);
+        });
+
+        Assert.NotNull(mainVm);
+        try
+        {
+            await mainVm.RefreshRecentShortcutsAsync();
+            await Task.Delay(50);
+
+            RunOnStaThread(() =>
+            {
+                mainVm.UpdateRecentShortcutsCapacity(9);
+                Assert.Equal(9, mainVm.RecentShortcuts.Count);
+
+                mainVm.UpdateRecentShortcutsCapacity(3);
+                Assert.Equal(3, mainVm.RecentShortcuts.Count);
+            });
+        }
+        finally
+        {
+            RunOnStaThread(() => mainVm.Dispose());
+        }
+    }
+
+    [Fact]
+    public async Task MainViewModel_RefreshRecentShortcuts_UpdatesInPlaceWithoutResetFlicker()
+    {
+        var g1 = new GameInstance { Id = Guid.NewGuid(), Name = "Alpha", InstallPath = Path.GetTempPath(), LastPlayedAt = DateTimeOffset.UtcNow, Status = InstanceStatus.Ready };
+        var g2 = new GameInstance { Id = Guid.NewGuid(), Name = "Beta", InstallPath = Path.GetTempPath(), LastPlayedAt = DateTimeOffset.UtcNow.AddMinutes(-5), Status = InstanceStatus.Ready };
+        var currentList = new List<GameInstance> { g1, g2 };
+
+        var mockInstanceMgr = new Mock<IInstanceManager>();
+        mockInstanceMgr.Setup(m => m.GetAllAsync(It.IsAny<CancellationToken>())).ReturnsAsync(() => currentList.ToList());
+        var queue = new DownloadQueueManager(new Mock<IDownloadProvider>().Object, NullLogger<DownloadQueueManager>.Instance, mockInstanceMgr.Object, new Mock<INotificationService>().Object);
+        var mockSteam = new Mock<ISteamStatusService>();
+        mockSteam.SetupGet(s => s.CurrentStatus).Returns(new SteamStatus(false, null, null, null));
+
+        MainViewModel? mainVm = null;
+        RunOnStaThread(() =>
+        {
+            var (_, _) = CreateTestViewModels();
+            mainVm = new MainViewModel(
+                queue,
+                mockSteam.Object,
+                new Mock<INotificationService>().Object,
+                new Mock<IUpdateService>().Object,
+                mockInstanceMgr.Object,
+                new Mock<IBackgroundTaskService>().Object);
+        });
+
+        Assert.NotNull(mainVm);
+        try
+        {
+            await mainVm.RefreshRecentShortcutsAsync();
+            await Task.Delay(50);
+
+            int resetEvents = 0;
+            int mutatingEventsAfterSecondRefresh = 0;
+            RunOnStaThread(() =>
+            {
+                mainVm.RecentShortcuts.CollectionChanged += (_, e) =>
+                {
+                    if (e.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Reset)
+                        resetEvents++;
+                    mutatingEventsAfterSecondRefresh++;
+                };
+            });
+
+            // Re-sync with metadata-only changes (like startup update scan): must emit 0 collection change events
+            currentList = [g1 with { HasUpdateAvailable = true }, g2 with { HasUpdateAvailable = true }];
+            await mainVm.RefreshRecentShortcutsAsync();
+            await Task.Delay(50);
+
+            RunOnStaThread(() =>
+            {
+                Assert.Equal(0, resetEvents);
+                Assert.Equal(0, mutatingEventsAfterSecondRefresh);
+            });
+        }
+        finally
+        {
+            RunOnStaThread(() => mainVm.Dispose());
+        }
+    }
 }

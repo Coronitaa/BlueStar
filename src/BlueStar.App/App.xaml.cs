@@ -410,16 +410,18 @@ public partial class App : Application
             });
         }
 
-        // Verify/renew the BLU licence shared with ReFix at startup (without taking another PC slot).
+        // Verify/renew the BLU licence shared with ReFix at startup only when due (24h+), keeping Ed25519 checks offline otherwise.
         _ = Task.Run(async () =>
         {
+            var membership = Services.GetRequiredService<IBluMembership>();
+            var wasActive = membership.GetCurrent().IsActive;
             var activation = Services.GetRequiredService<IBluActivation>();
-            var result = await activation.VerifyWithServerAsync().ConfigureAwait(false);
-            if (result is not null)
+            await activation.RenewIfDueAsync().ConfigureAwait(false);
+            var info = membership.GetCurrent();
+            if (info.IsActive != wasActive)
             {
                 await Dispatcher.InvokeAsync(() =>
                 {
-                    var info = Services.GetRequiredService<IBluMembership>().GetCurrent();
                     var appearance = Services.GetRequiredService<BlueStar.App.Services.AppearanceService>();
                     appearance.NotifyMembership(info.IsActive);
                     appearance.ApplyLive(info.IsActive);

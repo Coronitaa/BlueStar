@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -32,8 +33,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
     private readonly IDepotBoxApiClient? _apiClient;
     private readonly IBackgroundTaskService _backgroundTaskService;
     private readonly ICommunityStatsService? _statsService;
+    private readonly IGamepadInputService? _gamepad;
     private readonly SynchronizationContext _uiContext;
     private readonly CancellationTokenSource _cts = new();
+    private BigPictureWindow? _activeBigPictureWindow;
     private bool _isDisposed;
 
     private readonly System.Collections.Specialized.NotifyCollectionChangedEventHandler _queueCollectionChangedHandler;
@@ -261,8 +264,40 @@ public partial class MainViewModel : ObservableObject, IDisposable
     /// <summary>Nav is a column on the left (classic, wide, floating, compact); the title-bar brand sits above it.</summary>
     public bool HasLeftNav => !(IsShellHorizontal || ShellLayout == "right");
 
-    [ObservableProperty] private bool _isBluMember;
-    [ObservableProperty] private bool _isBigPictureEnabled;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowGamepadBigPictureCue))]
+    private bool _isBluMember;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowGamepadBigPictureCue))]
+    private bool _isBigPictureEnabled = true;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShowGamepadBigPictureCue))]
+    [NotifyPropertyChangedFor(nameof(BigPictureCueKeyLabel))]
+    private bool _isGamepadConnected;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(BigPictureCueKeyLabel))]
+    private GamepadControllerType _activeGamepadType = GamepadControllerType.Generic;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsBigPictureHoldActive))]
+    [NotifyPropertyChangedFor(nameof(BigPictureHoldFillOpacity))]
+    private double _bigPictureHoldProgress;
+
+    private bool _isKeyboardBigPictureHoldActive;
+    private bool _keyboardBigPictureHoldFired;
+
+    public bool IsBigPictureHoldActive => BigPictureHoldProgress > 0.01;
+    public double BigPictureHoldFillOpacity => Math.Clamp((BigPictureHoldProgress / 100.0) * 0.55, 0.0, 0.55);
+    public bool ShowGamepadBigPictureCue => IsBigPictureEnabled;
+    public bool IsKeyboardBigPictureHoldActive => _isKeyboardBigPictureHoldActive;
+    public bool IsBigPictureWindowOpen => _activeBigPictureWindow != null;
+    public string BigPictureCueKeyLabel => !IsGamepadConnected
+        ? "Home"
+        : (ActiveGamepadType == GamepadControllerType.PlayStation ? "Create" : "Select");
+
     private IReadOnlyList<GameInstance> _cachedPaletteInstances = [];
 
     private void OnLayoutChanged(object? sender, EventArgs e)
@@ -302,7 +337,8 @@ public partial class MainViewModel : ObservableObject, IDisposable
         INexusModsService? nexusModsService = null,
         ILocalizationService? localizationService = null,
         BlueStar.App.Services.AppearanceService? appearance = null,
-        BlueStar.Core.Interfaces.IBluMembership? membership = null)
+        BlueStar.Core.Interfaces.IBluMembership? membership = null,
+        IGamepadInputService? gamepad = null)
     {
         _downloadQueueManager = downloadQueueManager;
         _steamStatusService = steamStatusService;
@@ -319,6 +355,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _nexusModsService = nexusModsService;
         _localizationService = localizationService;
         _appearance = appearance;
+        _gamepad = gamepad;
         _uiContext = SynchronizationContext.Current ?? new SynchronizationContext();
         if (_appearance != null)
         {
@@ -339,10 +376,10 @@ public partial class MainViewModel : ObservableObject, IDisposable
         if (_appSettings != null)
         {
             CheckRequirementsOnStartup = _appSettings.CheckSystemRequirementsOnStartup;
-            IsBigPictureEnabled = _appSettings.EnableBigPicture;
+            IsBigPictureEnabled = true;
             _appSettings.SettingsChanged += (_, _) => _uiContext.Post(_ =>
             {
-                IsBigPictureEnabled = _appSettings.EnableBigPicture;
+                IsBigPictureEnabled = true;
             }, null);
         }
 
@@ -363,7 +400,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _queueChangedHandler = (_, _) => _uiContext.Post(_ => UpdateDownloadStats(), null);
         _steamStatusChangedHandler = OnSteamStatusChanged;
         _tasksChangedHandler = (_, _) => _uiContext.Post(_ => UpdateBackgroundTaskStats(), null);
-        _instancesChangedHandler = (_, _) => _ = RefreshRecentShortcutsAsync();
+        _instancesChangedHandler = (_, _) => ScheduleRefreshRecentShortcuts();
 
         _downloadQueueManager.Queue.CollectionChanged += _queueCollectionChangedHandler;
         _downloadQueueManager.QueueChanged += _queueChangedHandler;
@@ -375,6 +412,17 @@ public partial class MainViewModel : ObservableObject, IDisposable
         {
             _runningStateChangedHandler = (_, _) => _ = RefreshRecentShortcutsAsync();
             _gameLauncher.RunningStateChanged += _runningStateChangedHandler;
+        }
+
+        if (_gamepad != null)
+        {
+            IsGamepadConnected = _gamepad.IsControllerConnected;
+            ActiveGamepadType = _gamepad.ActiveControllerType;
+            _gamepad.ConnectionChanged += OnGamepadConnectionChanged;
+            _gamepad.ControllerTypeChanged += OnGamepadControllerTypeChanged;
+            _gamepad.BigPictureHoldProgressChanged += OnGamepadHoldProgressChanged;
+            _gamepad.BigPictureHoldCompleted += OnGamepadHoldCompleted;
+            _gamepad.Start();
         }
 
         // Initialize state
@@ -632,12 +680,15 @@ public partial class MainViewModel : ObservableObject, IDisposable
                         var (status, desc) = await BlueStar.Infrastructure.Services.GameUpdateDetectionHelper.CheckInstanceUpdateAsync(inst, steamClient, ct).ConfigureAwait(false);
                         if (status == UpdateCheckStatus.UpdateAvailable)
                         {
-                            var updated = inst with
+                            if (!inst.HasUpdateAvailable || !string.Equals(inst.UpdateDescription, desc, StringComparison.Ordinal))
                             {
-                                HasUpdateAvailable = true,
-                                UpdateDescription = desc
-                            };
-                            await _instanceManager.UpdateAsync(updated, ct).ConfigureAwait(false);
+                                var updated = inst with
+                                {
+                                    HasUpdateAvailable = true,
+                                    UpdateDescription = desc
+                                };
+                                await _instanceManager.UpdateAsync(updated, ct).ConfigureAwait(false);
+                            }
                             updatesFound++;
                         }
                         else if (status == UpdateCheckStatus.UpToDate)
@@ -659,7 +710,7 @@ public partial class MainViewModel : ObservableObject, IDisposable
                     checkedCount++;
                 }
 
-                var skippedNote = skippedCount > 0 ? $" ({skippedCount} skipped \u2014 update checks disabled)" : string.Empty;
+                var skippedNote = skippedCount > 0 ? $" ({skippedCount} skipped - update checks disabled)" : string.Empty;
                 var finalMessage = updatesFound > 0
                     ? $"Scan complete: {updatesFound} update(s) detected across {checkedCount} games.{skippedNote}"
                     : $"Scan complete: All {checkedCount} games are up to date.{skippedNote}";
@@ -1599,34 +1650,177 @@ public partial class MainViewModel : ObservableObject, IDisposable
         _backgroundTaskService.ClearCompleted();
     }
 
+    private IReadOnlyList<GameInstance> _allRecentShortcutCandidates = [];
+    private int _recentShortcutsCapacity = 5;
+    private CancellationTokenSource? _refreshShortcutsDebounceCts;
+    private readonly object _refreshShortcutsLock = new();
+    private long _refreshShortcutsSequence;
+
+    public static int CalculateNavRecentCapacity(double scrollViewportExtent, bool isHorizontal)
+    {
+        // Inside ShellNavScroll:
+        // Margin(8) + 3 nav buttons(3*48=144) + 2 dividers(2*13=26) + "+" button(44) = 222px
+        // Reserve 1 full button slot (48px) of breathing space between "+" and Settings gear -> 270px total overhead
+        const double FixedOverheadPx = 222.0;
+        const double ReservedGapOneButtonPx = 48.0;
+        const double SlotSizePx = 48.0;
+        if (scrollViewportExtent <= FixedOverheadPx + ReservedGapOneButtonPx) return 0;
+        int fit = (int)Math.Floor((scrollViewportExtent - FixedOverheadPx - ReservedGapOneButtonPx) / SlotSizePx);
+        return isHorizontal ? Math.Clamp(fit, 0, 12) : Math.Max(0, fit);
+    }
+
+    public void UpdateRecentShortcutsCapacity(int capacity)
+    {
+        int clamped = Math.Max(0, capacity);
+        if (_recentShortcutsCapacity == clamped) return;
+        _recentShortcutsCapacity = clamped;
+        PostGamepadToUi(ApplyVisibleRecentShortcuts);
+    }
+
+    private void ScheduleRefreshRecentShortcuts()
+    {
+        if (_isDisposed) return;
+
+        CancellationTokenSource cts;
+        lock (_refreshShortcutsLock)
+        {
+            _refreshShortcutsDebounceCts?.Cancel();
+            _refreshShortcutsDebounceCts?.Dispose();
+            cts = new CancellationTokenSource();
+            _refreshShortcutsDebounceCts = cts;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(150, cts.Token).ConfigureAwait(false);
+                if (!cts.Token.IsCancellationRequested && !_isDisposed)
+                    await RefreshRecentShortcutsAsync().ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { }
+            catch { }
+        });
+    }
+
+    private void ApplyVisibleRecentShortcuts()
+    {
+        if (_isDisposed) return;
+        var target = _allRecentShortcutCandidates.Take(_recentShortcutsCapacity).ToList();
+        SyncInstanceCollectionInPlace(
+            RecentShortcuts,
+            target,
+            static (a, b) => a.Id == b.Id && a.Name == b.Name && a.NavLogoUrl == b.NavLogoUrl);
+    }
+
+    private static void SyncInstanceCollectionInPlace(
+        System.Collections.ObjectModel.ObservableCollection<GameInstance> collection,
+        IReadOnlyList<GameInstance> target,
+        Func<GameInstance, GameInstance, bool> isVisualMatch)
+    {
+        if (collection.Count == target.Count)
+        {
+            bool identical = true;
+            for (int i = 0; i < target.Count; i++)
+            {
+                if (!isVisualMatch(collection[i], target[i]))
+                {
+                    identical = false;
+                    break;
+                }
+            }
+            if (identical) return;
+        }
+
+        for (int i = 0; i < target.Count; i++)
+        {
+            var desired = target[i];
+            if (i < collection.Count)
+            {
+                if (collection[i].Id == desired.Id)
+                {
+                    if (!isVisualMatch(collection[i], desired))
+                    {
+                        collection[i] = desired;
+                    }
+                    continue;
+                }
+
+                int existingIdx = -1;
+                for (int j = i + 1; j < collection.Count; j++)
+                {
+                    if (collection[j].Id == desired.Id)
+                    {
+                        existingIdx = j;
+                        break;
+                    }
+                }
+
+                if (existingIdx > i)
+                {
+                    collection.Move(existingIdx, i);
+                    if (!isVisualMatch(collection[i], desired))
+                    {
+                        collection[i] = desired;
+                    }
+                }
+                else
+                {
+                    bool currentStillNeededLater = false;
+                    for (int k = i + 1; k < target.Count; k++)
+                    {
+                        if (target[k].Id == collection[i].Id)
+                        {
+                            currentStillNeededLater = true;
+                            break;
+                        }
+                    }
+
+                    if (currentStillNeededLater)
+                        collection.Insert(i, desired);
+                    else
+                        collection[i] = desired;
+                }
+            }
+            else
+            {
+                collection.Add(desired);
+            }
+        }
+
+        while (collection.Count > target.Count)
+        {
+            collection.RemoveAt(collection.Count - 1);
+        }
+    }
+
     public async Task RefreshRecentShortcutsAsync()
     {
+        if (_isDisposed) return;
+        long seq = Interlocked.Increment(ref _refreshShortcutsSequence);
         try
         {
             var instances = await _instanceManager.GetAllAsync(CancellationToken.None).ConfigureAwait(false);
-            var top5 = instances
+            var orderedRecent = instances
                 .OrderByDescending(i => i.LastPlayedAt.HasValue)
                 .ThenByDescending(i => i.LastPlayedAt ?? i.CreatedAt)
-                .Take(5)
                 .ToList();
+
+            var readyAll = instances.Where(i => i.Status == InstanceStatus.Ready || i.Status == InstanceStatus.Running)
+                .OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            var readyTop = readyAll.Take(12).ToList();
 
             _uiContext.Post(_ =>
             {
-                RecentShortcuts.Clear();
-                foreach (var inst in top5)
-                {
-                    RecentShortcuts.Add(inst);
-                }
-
-                InstalledQuickList.Clear();
-                var ready = instances.Where(i => i.Status == InstanceStatus.Ready || i.Status == InstanceStatus.Running)
-                    .OrderBy(i => i.Name, StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-                foreach (var inst in ready.Take(12))
-                {
-                    InstalledQuickList.Add(inst);
-                }
-                InstalledCountBadgeText = ready.Count.ToString(CultureInfo.InvariantCulture);
+                if (_isDisposed || seq != Interlocked.Read(ref _refreshShortcutsSequence)) return;
+                _allRecentShortcutCandidates = orderedRecent;
+                ApplyVisibleRecentShortcuts();
+                SyncInstanceCollectionInPlace(
+                    InstalledQuickList,
+                    readyTop,
+                    static (a, b) => a.Id == b.Id && a.Name == b.Name && a.Status == b.Status && a.NavLogoUrl == b.NavLogoUrl);
+                InstalledCountBadgeText = readyAll.Count.ToString(CultureInfo.InvariantCulture);
             }, null);
         }
         catch { }
@@ -1656,14 +1850,144 @@ public partial class MainViewModel : ObservableObject, IDisposable
         catch { }
     }
 
+    private void PostGamepadToUi(Action action)
+    {
+        var disp = Application.Current?.Dispatcher;
+        if (disp != null && !disp.HasShutdownStarted && !disp.HasShutdownFinished && disp.Thread.IsAlive)
+        {
+            if (disp.CheckAccess()) action();
+            else disp.BeginInvoke(action);
+            return;
+        }
+        _uiContext.Post(_ => action(), null);
+    }
+
+    private void OnGamepadConnectionChanged(object? sender, bool connected) =>
+        PostGamepadToUi(() =>
+        {
+            if (!_isDisposed) IsGamepadConnected = connected;
+        });
+
+    private void OnGamepadControllerTypeChanged(object? sender, GamepadControllerType type) =>
+        PostGamepadToUi(() =>
+        {
+            if (!_isDisposed) ActiveGamepadType = type;
+        });
+
+    private void OnGamepadHoldProgressChanged(object? sender, double progress) =>
+        PostGamepadToUi(() =>
+        {
+            if (_isDisposed || _activeBigPictureWindow != null)
+            {
+                BigPictureHoldProgress = 0;
+                return;
+            }
+            BigPictureHoldProgress = Math.Clamp(progress * 100.0, 0.0, 100.0);
+        });
+
+    private void OnGamepadHoldCompleted(object? sender, EventArgs e) =>
+        PostGamepadToUi(() =>
+        {
+            if (_isDisposed || _activeBigPictureWindow != null || !IsBigPictureEnabled) return;
+            BigPictureHoldProgress = 0;
+            OpenBigPicture(launchedFromGamepad: true);
+        });
+
+    public void SetKeyboardBigPictureHoldActive(bool active)
+    {
+        if (_isDisposed) return;
+        if (!active)
+        {
+            _isKeyboardBigPictureHoldActive = false;
+            _keyboardBigPictureHoldFired = false;
+            return;
+        }
+
+        if (!IsBigPictureEnabled || _activeBigPictureWindow != null)
+            return;
+
+        _isKeyboardBigPictureHoldActive = true;
+    }
+
+    public bool StepKeyboardBigPictureHold(double deltaMs)
+    {
+        if (_isDisposed || !IsBigPictureEnabled || _activeBigPictureWindow != null)
+        {
+            _isKeyboardBigPictureHoldActive = false;
+            _keyboardBigPictureHoldFired = false;
+            if (BigPictureHoldProgress > 0) BigPictureHoldProgress = 0;
+            return false;
+        }
+
+        double clampedDelta = Math.Clamp(deltaMs, 0.0, 2000.0);
+        if (_isKeyboardBigPictureHoldActive)
+        {
+            double next = Math.Min(100.0, BigPictureHoldProgress + (clampedDelta / 1000.0) * 100.0);
+            BigPictureHoldProgress = next;
+            if (next >= 100.0 && !_keyboardBigPictureHoldFired)
+            {
+                _keyboardBigPictureHoldFired = true;
+                _isKeyboardBigPictureHoldActive = false;
+                BigPictureHoldProgress = 0;
+                OpenBigPicture(launchedFromGamepad: false);
+                return true;
+            }
+        }
+        else if (BigPictureHoldProgress > 0.0)
+        {
+            BigPictureHoldProgress = Math.Max(0.0, BigPictureHoldProgress - (clampedDelta / 320.0) * 100.0);
+        }
+
+        return false;
+    }
+
     [RelayCommand]
-    public void OpenBigPicture()
+    public void OpenBigPicture() => OpenBigPicture(launchedFromGamepad: false);
+
+    private void OpenBigPicture(bool launchedFromGamepad)
     {
         if (!IsBigPictureEnabled) return;
         try
         {
+            if (_activeBigPictureWindow != null)
+            {
+                _activeBigPictureWindow.Activate();
+                return;
+            }
             var vm = App.Services.GetRequiredService<BigPictureViewModel>();
+            if (launchedFromGamepad)
+                vm.IsGamepadMode = true;
             var win = new BigPictureWindow(vm);
+            _activeBigPictureWindow = win;
+            win.Closed += (_, _) =>
+            {
+                if (ReferenceEquals(_activeBigPictureWindow, win))
+                    _activeBigPictureWindow = null;
+                BigPictureHoldProgress = 0;
+            };
+            vm.OnOpenDesktopInstanceRequested = inst =>
+            {
+                win.Close();
+                if (inst != null) OpenInstanceDetail(inst);
+            };
+            vm.OnOpenDesktopSettingsRequested = () =>
+            {
+                win.Close();
+                Navigate("Settings");
+            };
+            vm.OnShutdownPcRequested = () =>
+            {
+                win.Close();
+                try
+                {
+                    if (OperatingSystem.IsWindows())
+                        Process.Start(new ProcessStartInfo("shutdown", "/s /t 5") { CreateNoWindow = true, UseShellExecute = false });
+                }
+                catch (Exception ex)
+                {
+                    App.Services.GetService<ILogger<MainViewModel>>()?.LogError(ex, "Could not initiate PC shutdown");
+                }
+            };
             if (Application.Current?.MainWindow != null) win.Owner = Application.Current.MainWindow;
             win.Show();
         }
@@ -1921,6 +2245,13 @@ public partial class MainViewModel : ObservableObject, IDisposable
     {
         if (_isDisposed) return;
         _isDisposed = true;
+        if (_gamepad != null)
+        {
+            _gamepad.ConnectionChanged -= OnGamepadConnectionChanged;
+            _gamepad.ControllerTypeChanged -= OnGamepadControllerTypeChanged;
+            _gamepad.BigPictureHoldProgressChanged -= OnGamepadHoldProgressChanged;
+            _gamepad.BigPictureHoldCompleted -= OnGamepadHoldCompleted;
+        }
         if (_appearance != null)
         {
             _appearance.LayoutChanged -= OnLayoutChanged;
@@ -1931,6 +2262,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
 
         try
         {
+            lock (_refreshShortcutsLock)
+            {
+                _refreshShortcutsDebounceCts?.Cancel();
+                _refreshShortcutsDebounceCts?.Dispose();
+                _refreshShortcutsDebounceCts = null;
+            }
             _cts.Cancel();
             _cts.Dispose();
         }

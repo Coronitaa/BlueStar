@@ -152,6 +152,7 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
         {
             if (!forceCheck && !await IsWeeklySyncDueAsync(ct: ct).ConfigureAwait(false))
             {
+                await EnsureFreshCommunityStatsSnapshotAsync(manifestUrl, ct).ConfigureAwait(false);
                 var existingCount = await _catalogRepo.GetCountAsync(ct).ConfigureAwait(false);
                 _logger.LogDebug("Weekly catalog sync not due yet ({Count} apps already indexed).", existingCount);
                 ReportProgress(progress, new CatalogSyncProgress(100, "Catalog up to date", "Complete", IsActive: false));
@@ -176,6 +177,7 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
 
             if (!isNewerVersion && !isHashDifferent)
             {
+                await EnsureFreshCommunityStatsSnapshotAsync(manifestUrl, ct).ConfigureAwait(false);
                 await _catalogRepo.SetMetadataAsync("last_sync_at", DateTimeOffset.UtcNow.ToString("O"), ct).ConfigureAwait(false);
                 _logger.LogInformation("Catalog is up-to-date (Local: {Current}, Remote: {Remote})", currentVersion, manifest.Version);
                 ReportProgress(progress, new CatalogSyncProgress(100, "Catalog up to date", "Complete", IsActive: false));
@@ -307,6 +309,22 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
             _isSyncing = false;
             _syncLock.Release();
         }
+    }
+
+    private async Task EnsureFreshCommunityStatsSnapshotAsync(string manifestUrl, CancellationToken ct)
+    {
+        try
+        {
+            var targetPath = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "BlueStar",
+                "community_stats.json");
+            if (File.Exists(targetPath) && DateTime.UtcNow - File.GetLastWriteTimeUtc(targetPath) < TimeSpan.FromHours(24))
+                return;
+
+            await DownloadCommunityStatsSnapshotAsync(manifestUrl, ct).ConfigureAwait(false);
+        }
+        catch { }
     }
 
     private async Task DownloadCommunityStatsSnapshotAsync(string manifestUrl, CancellationToken ct)

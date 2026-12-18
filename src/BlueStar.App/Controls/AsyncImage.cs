@@ -29,6 +29,13 @@ public static class AsyncImage
 
     public static void SetAppId(DependencyObject target, uint value) => target.SetValue(AppIdProperty, value);
 
+    public static readonly DependencyProperty IsLoadingProperty = DependencyProperty.RegisterAttached(
+        "IsLoading", typeof(bool), typeof(AsyncImage), new PropertyMetadata(false));
+
+    public static bool GetIsLoading(DependencyObject target) => (bool)target.GetValue(IsLoadingProperty);
+
+    public static void SetIsLoading(DependencyObject target, bool value) => target.SetValue(IsLoadingProperty, value);
+
     private static readonly DependencyProperty CancellationTokenSourceProperty = DependencyProperty.RegisterAttached(
         "CancellationTokenSource", typeof(CancellationTokenSource), typeof(AsyncImage));
 
@@ -65,6 +72,7 @@ public static class AsyncImage
 
         if (string.IsNullOrWhiteSpace(url) && appId == 0)
         {
+            SetIsLoading(target, false);
             Apply(target, null);
             return;
         }
@@ -72,10 +80,15 @@ public static class AsyncImage
         var cache = ImageCacheService.Instance;
         var cached = cache.GetFromMemory(url, appId);
         Apply(target, cached);
-        if (cached != null) return;
+        if (cached != null)
+        {
+            SetIsLoading(target, false);
+            return;
+        }
 
         var cts = new CancellationTokenSource();
         SetCts(target, cts);
+        SetIsLoading(target, true);
 
         try
         {
@@ -98,6 +111,7 @@ public static class AsyncImage
             if (ReferenceEquals(GetCts(target), cts))
             {
                 SetCts(target, null);
+                SetIsLoading(target, false);
                 cts.Dispose();
             }
         }

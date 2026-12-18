@@ -35,6 +35,7 @@ public class CommunityStatsService : ICommunityStatsService
     private readonly ConcurrentDictionary<uint, bool> _reportedAddedAppIds = new();
     private readonly string _recommendedStorePath;
     private readonly string _reportedAddedStorePath;
+    private readonly string _weeklyStatsSnapshotPath;
     private readonly object _recommendedSaveLock = new();
 
     /// <summary>Community download count at or above which an app permanently earns Recommended.</summary>
@@ -74,9 +75,10 @@ public class CommunityStatsService : ICommunityStatsService
                 Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
                 "BlueStar",
                 "community_recommended.json");
-        _reportedAddedStorePath = Path.Combine(
-            Path.GetDirectoryName(_recommendedStorePath) ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BlueStar"),
-            "reported_added_apps.json");
+        var baseDir = Path.GetDirectoryName(_recommendedStorePath)
+            ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BlueStar");
+        _reportedAddedStorePath = Path.Combine(baseDir, "reported_added_apps.json");
+        _weeklyStatsSnapshotPath = Path.Combine(baseDir, "community_stats.json");
         LoadPermanentRecommended();
         LoadReportedAddedApps();
     }
@@ -87,13 +89,9 @@ public class CommunityStatsService : ICommunityStatsService
     {
         try
         {
-            var snapshotPath = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                "BlueStar",
-                "community_stats.json");
-            if (!File.Exists(snapshotPath)) return null;
+            if (!File.Exists(_weeklyStatsSnapshotPath)) return null;
 
-            var json = await File.ReadAllTextAsync(snapshotPath, ct).ConfigureAwait(false);
+            var json = await File.ReadAllTextAsync(_weeklyStatsSnapshotPath, ct).ConfigureAwait(false);
             var snapshot = JsonSerializer.Deserialize<CommunityStatsSnapshot>(json);
             var items = snapshot != null ? selector(snapshot) : null;
             if (items == null || items.Count == 0) return null;
@@ -305,13 +303,11 @@ public class CommunityStatsService : ICommunityStatsService
     /// third of a second, so a budget that small only ever fired on the handshake — and the
     /// stack it logged made a routine timeout read like a crash.
     /// </remarks>
-    private static readonly TimeSpan WorkerTimeout = TimeSpan.FromSeconds(2.5);
-
-    private static readonly TimeSpan WorkerRetryDelay = TimeSpan.FromMilliseconds(400);
+    private static readonly TimeSpan WorkerTimeout = TimeSpan.FromSeconds(5);
 
     /// <summary>
-    /// Calls the community worker, once more after a pause if the first attempt ran out of time.
-    /// Automatically trips circuit breaker on 429 quota exhaustion or repeated timeouts.
+    /// Calls the community worker a single time with a bounded timeout (no retry amplification).
+    /// Automatically trips circuit breaker on 429 quota exhaustion, 5xx errors, or timeout.
     /// </summary>
     private async Task<T?> CallWorkerAsync<T>(
         string what, Func<CancellationToken, Task<T?>> call, CancellationToken ct)
@@ -328,77 +324,60 @@ public class CommunityStatsService : ICommunityStatsService
             return null;
         }
 
-        for (var attempt = 1; attempt <= 2; attempt++)
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(WorkerTimeout);
+
+        try
         {
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(WorkerTimeout);
-
-            try
+            var result = await call(cts.Token).ConfigureAwait(false);
+            if (result is HttpResponseMessage httpResp)
             {
-                var result = await call(cts.Token).ConfigureAwait(false);
-                if (result is HttpResponseMessage httpResp)
+                if (httpResp.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
                 {
-                    if (httpResp.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
-                    {
-                        _logger.LogWarning("{What}: Cloudflare KV limit hit (HTTP 429). Opening circuit breaker for 1 hour.", what);
-                        TripCircuit(TimeSpan.FromHours(1), "HTTP 429 Too Many Requests");
-                        return null;
-                    }
-                    if ((int)httpResp.StatusCode >= 500)
-                    {
-                        _logger.LogDebug("{What}: Cloudflare worker server error {Status}", what, httpResp.StatusCode);
-                        TripCircuit(TimeSpan.FromMinutes(15), $"HTTP {httpResp.StatusCode}");
-                    }
-                }
-                return result;
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                // The app is closing, or the caller lost interest. Nothing to report.
-                return null;
-            }
-            catch (OperationCanceledException)
-            {
-                if (attempt == 2)
-                {
-                    _logger.LogDebug(
-                        "{What}: the community worker did not answer within {Seconds:0}s, twice. Opening circuit breaker.",
-                        what, WorkerTimeout.TotalSeconds);
-                    TripCircuit(TimeSpan.FromMinutes(10), "Worker timeout");
-                    return null;
-                }
-
-                try
-                {
-                    await Task.Delay(WorkerRetryDelay, ct).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    return null;
-                }
-            }
-            catch (HttpRequestException ex)
-            {
-                _logger.LogDebug("{What}: the community worker is unreachable ({Message}).", what, ex.Message);
-                if (ex.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
-                {
-                    _logger.LogWarning("{What}: Cloudflare worker returned 429. Opening circuit breaker for 1 hour.", what);
+                    _logger.LogWarning("{What}: Cloudflare KV limit hit (HTTP 429). Opening circuit breaker for 1 hour.", what);
                     TripCircuit(TimeSpan.FromHours(1), "HTTP 429 Too Many Requests");
+                    return null;
                 }
-                else
+                if ((int)httpResp.StatusCode >= 500)
                 {
-                    TripCircuit(TimeSpan.FromMinutes(5), "Worker unreachable");
+                    _logger.LogDebug("{What}: Cloudflare worker server error {Status}", what, httpResp.StatusCode);
+                    TripCircuit(TimeSpan.FromMinutes(15), $"HTTP {httpResp.StatusCode}");
                 }
-                return null;
             }
-            catch (JsonException ex)
-            {
-                _logger.LogDebug("{What}: the community worker answered with something unreadable ({Message}).", what, ex.Message);
-                return null;
-            }
+            return result;
         }
-
-        return null;
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // The app is closing, or the caller lost interest. Nothing to report.
+            return null;
+        }
+        catch (OperationCanceledException)
+        {
+            _logger.LogDebug(
+                "{What}: the community worker did not answer within {Seconds:0}s. Opening circuit breaker.",
+                what, WorkerTimeout.TotalSeconds);
+            TripCircuit(TimeSpan.FromMinutes(10), "Worker timeout");
+            return null;
+        }
+        catch (HttpRequestException ex)
+        {
+            _logger.LogDebug("{What}: the community worker is unreachable ({Message}).", what, ex.Message);
+            if (ex.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+            {
+                _logger.LogWarning("{What}: Cloudflare worker returned 429. Opening circuit breaker for 1 hour.", what);
+                TripCircuit(TimeSpan.FromHours(1), "HTTP 429 Too Many Requests");
+            }
+            else
+            {
+                TripCircuit(TimeSpan.FromMinutes(5), "Worker unreachable");
+            }
+            return null;
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogDebug("{What}: the community worker answered with something unreadable ({Message}).", what, ex.Message);
+            return null;
+        }
     }
 
     private static readonly System.Text.RegularExpressions.Regex SteamSearchItemRegex = new(
@@ -567,7 +546,7 @@ public class CommunityStatsService : ICommunityStatsService
 
             try
             {
-                await _cacheService.SetAsync(cacheKey, distinct, TimeSpan.FromMinutes(30), ct).ConfigureAwait(false);
+                await _cacheService.SetAsync(cacheKey, distinct, TimeSpan.FromHours(6), ct).ConfigureAwait(false);
             }
             catch
             {
@@ -654,7 +633,7 @@ public class CommunityStatsService : ICommunityStatsService
 
             try
             {
-                await _cacheService.SetAsync(cacheKey, distinct, TimeSpan.FromHours(2), ct).ConfigureAwait(false);
+                await _cacheService.SetAsync(cacheKey, distinct, TimeSpan.FromHours(12), ct).ConfigureAwait(false);
             }
             catch
             {
@@ -682,27 +661,7 @@ public class CommunityStatsService : ICommunityStatsService
         }
         catch { }
 
-        // If offset is 0, check worker first
-        if (offset == 0)
-        {
-            try
-            {
-                var workerUrl = $"{GetWorkerBaseUrl()}/api/steam/lists?type={listType}";
-                using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                cts.CancelAfter(TimeSpan.FromSeconds(3));
-
-                var response = await _httpClient.GetFromJsonAsync<StatsApiResponse>(workerUrl, cts.Token).ConfigureAwait(false);
-                if (response?.Results != null && response.Results.Count >= count)
-                {
-                    var list = Deduplicate(response.Results.Select(r => r.ToSearchResult()));
-                    await _cacheService.SetAsync(cacheKey, list, TimeSpan.FromHours(1), ct).ConfigureAwait(false);
-                    return list;
-                }
-            }
-            catch { }
-        }
-
-        // Direct Steam Search API query with infinite pagination support for real Steam ranking lists
+        // Direct Steam Search API query (bypasses Cloudflare Worker completely to preserve free-tier quota)
         var steamFilter = listType.ToLowerInvariant() switch
         {
             "top_sellers" or "steamdb_top_sellers" => "filter=topsellers",
@@ -718,7 +677,7 @@ public class CommunityStatsService : ICommunityStatsService
             var distinctDirect = Deduplicate(direct);
             try
             {
-                await _cacheService.SetAsync(cacheKey, distinctDirect, TimeSpan.FromMinutes(30), ct).ConfigureAwait(false);
+                await _cacheService.SetAsync(cacheKey, distinctDirect, TimeSpan.FromHours(4), ct).ConfigureAwait(false);
             }
             catch { }
             return distinctDirect;
@@ -749,23 +708,26 @@ public class CommunityStatsService : ICommunityStatsService
         }
         catch { }
 
-        try
+        if (string.IsNullOrWhiteSpace(_workerBaseUrl) || IsCircuitOpen())
         {
-            var workerUrl = $"{GetWorkerBaseUrl()}/api/feed/depotbox/{feedType}";
-            using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            cts.CancelAfter(TimeSpan.FromSeconds(3));
-
-            var response = await _httpClient.GetFromJsonAsync<StatsApiResponse>(workerUrl, cts.Token).ConfigureAwait(false);
-            if (response?.Results != null && response.Results.Count > 0)
-            {
-                var list = Deduplicate(response.Results.Select(r => r.ToSearchResult()));
-                await _cacheService.SetAsync(cacheKey, list, TimeSpan.FromMinutes(5), ct).ConfigureAwait(false);
-                return list;
-            }
+            return Array.Empty<SearchResult>();
         }
-        catch (Exception ex)
+
+        var workerUrl = $"{GetWorkerBaseUrl()}/api/feed/depotbox/{feedType}";
+        var response = await CallWorkerAsync(
+            $"DepotBox feed ({feedType})",
+            token => _httpClient.GetFromJsonAsync<StatsApiResponse>(workerUrl, token),
+            ct).ConfigureAwait(false);
+
+        if (response?.Results != null && response.Results.Count > 0)
         {
-            _logger.LogDebug(ex, "Could not fetch DepotBox webhook feed {FeedType} from Cloudflare worker", feedType);
+            var list = Deduplicate(response.Results.Select(r => r.ToSearchResult()));
+            try
+            {
+                await _cacheService.SetAsync(cacheKey, list, TimeSpan.FromMinutes(30), ct).ConfigureAwait(false);
+            }
+            catch { }
+            return list;
         }
 
         return Array.Empty<SearchResult>();
@@ -976,7 +938,7 @@ public class CommunityStatsService : ICommunityStatsService
     /// <inheritdoc />
     public async Task SyncInstancesAsync(IEnumerable<GameInstance> instances, CancellationToken ct = default)
     {
-        if (!_settingsService.EnableCommunityTelemetry || instances == null || IsCircuitOpen()) return;
+        if (!_settingsService.EnableCommunityTelemetry || instances == null || IsCircuitOpen() || string.IsNullOrWhiteSpace(_workerBaseUrl)) return;
 
         // 24-hour rate limit on instance syncing to protect Cloudflare KV free tier
         var lastSync = _settingsService.LastCommunitySyncUtc;
@@ -986,11 +948,20 @@ public class CommunityStatsService : ICommunityStatsService
             return;
         }
 
-        var validInstances = instances.Where(i => i.AppId > 0).ToList();
-        if (validInstances.Count == 0) return;
+        var deltaInstances = instances
+            .Where(i => i.AppId > 0 && !_reportedAddedAppIds.ContainsKey(i.AppId))
+            .GroupBy(i => i.AppId)
+            .Select(g => g.First())
+            .ToList();
 
-        var payloadItems = new List<object>();
-        foreach (var inst in validInstances)
+        if (deltaInstances.Count == 0)
+        {
+            await _settingsService.SetLastCommunitySyncUtcAsync(DateTimeOffset.UtcNow).ConfigureAwait(false);
+            return;
+        }
+
+        var payloadItems = new List<object>(deltaInstances.Count);
+        foreach (var inst in deltaInstances)
         {
             var canonicalName = !string.IsNullOrWhiteSpace(inst.Metadata?.Name)
                 ? inst.Metadata.Name
@@ -1014,7 +985,15 @@ public class CommunityStatsService : ICommunityStatsService
         {
             if (resp.IsSuccessStatusCode)
             {
-                _logger.LogInformation("Synced {Count} local instances to Cloudflare: Status={Status}", payloadItems.Count, resp.StatusCode);
+                bool addedAny = false;
+                foreach (var inst in deltaInstances)
+                {
+                    if (_reportedAddedAppIds.TryAdd(inst.AppId, true))
+                        addedAny = true;
+                }
+                if (addedAny) SaveReportedAddedApps();
+
+                _logger.LogInformation("Synced {Count} delta instances to Cloudflare: Status={Status}", payloadItems.Count, resp.StatusCode);
                 await _settingsService.SetLastCommunitySyncUtcAsync(DateTimeOffset.UtcNow).ConfigureAwait(false);
             }
         }

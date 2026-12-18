@@ -403,14 +403,79 @@
                             WindowChrome.IsHitTestVisibleInChrome="True"
                             VerticalAlignment="Center">
 
-                    <!-- Free Big Picture Mode Button (experimental toggle) -->
-                    <Button Command="{Binding OpenBigPictureCommand}"
-                            Style="{StaticResource GhostButton}"
-                            ToolTip="{DynamicResource String_OpenBigPictureTooltip}"
-                            Visibility="{Binding IsBigPictureEnabled, Converter={StaticResource BoolToVisibilityConverter}}"
-                            Padding="8,5" Height="26" Margin="0,0,8,0" VerticalAlignment="Center">
-                        <Path Data="{StaticResource IconMonitor}" Fill="{StaticResource SecondaryTextBrush}" Width="14" Height="14" Stretch="Uniform"/>
-                    </Button>
+                    <!-- Big Picture Mode trigger + tactile keycap ('Home') or rounded pill ('Select'/'Create' when controller active) -->
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,8,0"
+                                Visibility="{Binding IsBigPictureEnabled, Converter={StaticResource BoolToVisibilityConverter}}">
+                        <!-- Keycap ('Home' on keyboard) / Very rounded pill ('Select'/'Create' when gamepad connected) -->
+                        <Border x:Name="GamepadSelectBubble"
+                                Height="22" Margin="0,0,6,0"
+                                VerticalAlignment="Center" SnapsToDevicePixels="True"
+                                Visibility="{Binding ShowGamepadBigPictureCue, Converter={StaticResource BoolToVisibilityConverter}}">
+                            <Border.Style>
+                                <Style TargetType="Border">
+                                    <Setter Property="Background" Value="{StaticResource SurfaceInputBrush}"/>
+                                    <Setter Property="BorderBrush" Value="{StaticResource StrongBorderBrush}"/>
+                                    <Setter Property="BorderThickness" Value="1,1,1,2"/>
+                                    <Setter Property="CornerRadius" Value="4"/>
+                                    <Setter Property="Padding" Value="7,2"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsGamepadConnected}" Value="True">
+                                            <Setter Property="CornerRadius" Value="11"/>
+                                            <Setter Property="Padding" Value="9,2"/>
+                                        </DataTrigger>
+                                        <DataTrigger Binding="{Binding IsBigPictureHoldActive}" Value="True">
+                                            <Setter Property="Background" Value="{DynamicResource AccentBgBrush}"/>
+                                            <Setter Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </Border.Style>
+                            <TextBlock Text="{Binding BigPictureCueKeyLabel, FallbackValue='Home'}" FontSize="10" FontWeight="SemiBold" FontFamily="Consolas"
+                                       Foreground="{StaticResource PrimaryTextBrush}" VerticalAlignment="Center"/>
+                        </Border>
+
+                        <!-- Big Picture Button (charges fill + concentric ring on Select/Guide hold, drains on release) -->
+                        <Button Command="{Binding OpenBigPictureCommand}"
+                                Cursor="Hand"
+                                ToolTip="{DynamicResource String_OpenBigPictureTooltip}"
+                                Width="28" Height="28" Padding="0" VerticalAlignment="Center">
+                            <Button.Template>
+                                <ControlTemplate TargetType="Button">
+                                    <Grid Width="28" Height="28" ClipToBounds="False">
+                                        <Border x:Name="bg" Width="28" Height="28" CornerRadius="14"
+                                                Background="Transparent" BorderBrush="Transparent" BorderThickness="1"
+                                                SnapsToDevicePixels="True"/>
+                                        <Border Width="28" Height="28" CornerRadius="14"
+                                                Background="{DynamicResource AccentBrush}"
+                                                Opacity="{Binding BigPictureHoldFillOpacity}"
+                                                IsHitTestVisible="False"/>
+                                        <ctrl:CircularProgressRing Width="26" Height="26"
+                                                                   Value="{Binding BigPictureHoldProgress}"
+                                                                   StrokeThickness="2.2"
+                                                                   TrackBrush="#28FFFFFF"
+                                                                   IndicatorBrush="{DynamicResource AccentBrush}"
+                                                                   Visibility="{Binding IsBigPictureHoldActive, Converter={StaticResource BoolToVisibilityConverter}}"
+                                                                   IsHitTestVisible="False"/>
+                                        <Path x:Name="ico" Data="{StaticResource IconMonitor}"
+                                              Width="14" Height="14" Stretch="Uniform"
+                                              HorizontalAlignment="Center" VerticalAlignment="Center"
+                                              Fill="{StaticResource SecondaryTextBrush}"/>
+                                    </Grid>
+                                    <ControlTemplate.Triggers>
+                                        <Trigger Property="IsMouseOver" Value="True">
+                                            <Setter TargetName="bg" Property="Background" Value="#1EFFFFFF"/>
+                                            <Setter TargetName="bg" Property="BorderBrush" Value="#32FFFFFF"/>
+                                            <Setter TargetName="ico" Property="Fill" Value="{StaticResource PrimaryTextBrush}"/>
+                                        </Trigger>
+                                        <DataTrigger Binding="{Binding IsBigPictureHoldActive}" Value="True">
+                                            <Setter TargetName="bg" Property="BorderBrush" Value="{DynamicResource AccentBrush}"/>
+                                            <Setter TargetName="ico" Property="Fill" Value="{StaticResource PrimaryTextBrush}"/>
+                                        </DataTrigger>
+                                    </ControlTemplate.Triggers>
+                                </ControlTemplate>
+                            </Button.Template>
+                        </Button>
+                    </StackPanel>
 
                     <!-- Steam Status Button (Toggle: hidden launch / bring to front) -->
                     <Button Command="{Binding ToggleSteamCommand}"
@@ -463,30 +528,6 @@
                                        FontSize="11"
                                        FontWeight="SemiBold"
                                        Foreground="{StaticResource PrimaryTextBrush}"
-                                       VerticalAlignment="Center"/>
-                        </StackPanel>
-                    </Button>
-
-                    <!-- App Update Available Button -->
-                    <Button Style="{StaticResource UpdateButton}"
-                            Command="{Binding UpdateAppCommand}"
-                            Visibility="{Binding IsAppUpdateAvailable, Converter={StaticResource BoolToVisibilityConverter}}"
-                            Margin="0,0,12,0"
-                            Padding="10,4"
-                            Height="26"
-                            VerticalAlignment="Center"
-                            ToolTip="{Binding AppUpdateTooltipText}">
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <Path Data="{StaticResource IconDownload}"
-                                  Fill="{StaticResource InverseTextBrush}"
-                                  Width="11" Height="11"
-                                  Stretch="Uniform"
-                                  Margin="0,0,6,0"
-                                  VerticalAlignment="Center"/>
-                            <TextBlock Text="{Binding AppUpdateButtonText}"
-                                       FontSize="11"
-                                       FontWeight="Bold"
-                                       Foreground="{StaticResource InverseTextBrush}"
                                        VerticalAlignment="Center"/>
                         </StackPanel>
                     </Button>
@@ -551,7 +592,8 @@
                     </Border>
 
                     <!-- Dynamic Navigation Items & Shortcuts Stack -->
-                    <ScrollViewer Style="{StaticResource ShellNavScroll}">
+                    <ScrollViewer x:Name="SidebarNavScroll" Style="{StaticResource ShellNavScroll}"
+                                  SizeChanged="OnSidebarNavScrollSizeChanged">
                         <StackPanel Style="{StaticResource ShellNavItems}">
                             <!-- 1. Home Dashboard -->
                             <RadioButton Style="{StaticResource CompactSidebarNavButton}"

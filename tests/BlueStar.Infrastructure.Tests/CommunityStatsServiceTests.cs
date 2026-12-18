@@ -14,6 +14,10 @@ using Xunit;
 
 namespace BlueStar.Infrastructure.Tests;
 
+[CollectionDefinition("CommunityStatsEnv", DisableParallelization = true)]
+public class CommunityStatsEnvCollection { }
+
+[Collection("CommunityStatsEnv")]
 public class CommunityStatsServiceTests
 {
     private readonly CommunityStatsService _service;
@@ -137,5 +141,74 @@ public class CommunityStatsServiceTests
 
         CommunityStatsService.ResetCircuit();
         CommunityStatsService.IsCircuitOpen().Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task SyncInstancesAsync_SendsDeltaOnly_AndSkipsAlreadyReportedAppIds()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "BlueStar_StatsSync_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var settingsPath = Path.Combine(tempDir, "settings.json");
+            var settingsService = new AppSettingsService(NullLogger<AppSettingsService>.Instance, settingsPath);
+            await settingsService.SetEnableCommunityTelemetryAsync(true);
+
+            int workerPosts = 0;
+            string? postedBody = null;
+            var handler = new StubHttpHandler(async req =>
+            {
+                if (req.RequestUri?.AbsolutePath.Contains("/api/stats/sync-instances") == true)
+                {
+                    workerPosts++;
+                    postedBody = await req.Content!.ReadAsStringAsync();
+                    return new HttpResponseMessage(System.Net.HttpStatusCode.OK);
+                }
+                return new HttpResponseMessage(System.Net.HttpStatusCode.NotFound);
+            });
+
+            using var http = new HttpClient(handler);
+            var origEnv = Environment.GetEnvironmentVariable("BLUESTAR_COMMUNITY_STATS_URL");
+            Environment.SetEnvironmentVariable("BLUESTAR_COMMUNITY_STATS_URL", "https://example.workers.dev");
+            try
+            {
+                CommunityStatsService.ResetCircuit();
+                var svc = new CommunityStatsService(
+                    http,
+                    _cacheMock.Object,
+                    settingsService,
+                    NullLogger<CommunityStatsService>.Instance,
+                    recommendedStorePath: Path.Combine(tempDir, "recommended.json"));
+
+                var instances = new[]
+                {
+                    new GameInstance { Name = "CS2", AppId = 730, InstallPath = tempDir },
+                    new GameInstance { Name = "Stardew Valley", AppId = 413150, InstallPath = tempDir }
+                };
+
+                await svc.SyncInstancesAsync(instances, CancellationToken.None);
+                workerPosts.Should().Be(1);
+                postedBody.Should().Contain("730").And.Contain("413150");
+
+                // Simulate 24h elapsed with same instances: delta is empty -> 0 Worker POSTs
+                await settingsService.SetLastCommunitySyncUtcAsync(DateTimeOffset.UtcNow.AddHours(-25));
+                await svc.SyncInstancesAsync(instances, CancellationToken.None);
+                workerPosts.Should().Be(1);
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("BLUESTAR_COMMUNITY_STATS_URL", origEnv);
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    private sealed class StubHttpHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => responder(request);
     }
 }

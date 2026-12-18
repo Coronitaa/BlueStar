@@ -13,7 +13,7 @@ public sealed record PageSection(string Id, string NameKey, IReadOnlyList<PageVa
 public static class PageLayoutCatalog
 {
     public const string Auto = "auto";
-    public const string Home = "home", Explore = "explore", Library = "library", Instance = "instance", Downloads = "downloads";
+    public const string Home = "home", Explore = "explore", Library = "library", Instance = "instance", Downloads = "downloads", BigPicture = "bigpicture";
 
     public static IReadOnlyList<PageSection> Sections { get; } =
     [
@@ -22,6 +22,7 @@ public static class PageLayoutCatalog
         new(Library, "String_PageSectionLibrary", [V(Library, "compact"), V(Library, "large"), V(Library, "list")]),
         new(Instance, "String_PageSectionInstance", [V(Instance, "side"), V(Instance, "top"), V(Instance, "immersive")]),
         new(Downloads, "String_PageSectionDownloads", [V(Downloads, "split"), V(Downloads, "stacked")]),
+        new(BigPicture, "String_PageSectionBigPicture", [V(BigPicture, "horizon"), V(BigPicture, "steam"), V(BigPicture, "inline"), V(BigPicture, "spotlight"), V(BigPicture, "dock")]),
     ];
 
     // Keys are per section ("String_PageVariantHomeCompact") because "compact" reads differently on each page.
@@ -60,6 +61,7 @@ public sealed class PageLayoutState : INotifyPropertyChanged
     public string? Library { get; private set; }
     public string Instance { get; private set; } = "side";
     public string Downloads { get; private set; } = "split";
+    public string BigPicture { get; private set; } = "horizon";
 
     internal void Set(string section, string? value)
     {
@@ -70,6 +72,10 @@ public sealed class PageLayoutState : INotifyPropertyChanged
             case PageLayoutCatalog.Library when Library != value: Library = value; break;
             case PageLayoutCatalog.Instance when Instance != value: Instance = value ?? "side"; break;
             case PageLayoutCatalog.Downloads when Downloads != value: Downloads = value ?? "split"; break;
+            case PageLayoutCatalog.BigPicture when BigPicture != value:
+                BigPicture = value ?? "horizon";
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(BigPicture)));
+                return;
             default: return;
         }
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(char.ToUpperInvariant(section[0]) + section[1..]));

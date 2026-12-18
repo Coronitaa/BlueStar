@@ -1,7 +1,12 @@
 using System;
+using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
 using System.Windows.Interop;
+using System.Windows.Threading;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace BlueStar.App.Views;
@@ -55,16 +60,142 @@ public partial class MainWindow : Window
     [DllImport("user32.dll", CharSet = CharSet.Auto)]
     private static extern bool GetMonitorInfo(IntPtr hMonitor, [In, Out] MONITORINFO lpmi);
 
+    private readonly DispatcherTimer _keyboardBpHoldTimer;
+    private long _lastKeyboardHoldTickMs;
+    private ViewModels.MainViewModel? _subscribedVm;
+
     public MainWindow()
     {
         InitializeComponent();
+
+        _keyboardBpHoldTimer = new DispatcherTimer(DispatcherPriority.Render)
+        {
+            Interval = TimeSpan.FromMilliseconds(16)
+        };
+        _keyboardBpHoldTimer.Tick += OnKeyboardBpHoldTick;
+
+        DataContextChanged += OnMainDataContextChanged;
+
         if (App.Services != null)
         {
             DataContext = App.Services.GetRequiredService<ViewModels.MainViewModel>();
         }
-        Loaded += (_, _) => Dispatcher.InvokeAsync(
-            BlueStar.App.Services.WebView2AvailabilityService.PrewarmInBackground,
-            System.Windows.Threading.DispatcherPriority.Background);
+        Loaded += (_, _) =>
+        {
+            UpdateSidebarRecentCapacity();
+            Dispatcher.InvokeAsync(
+                BlueStar.App.Services.WebView2AvailabilityService.PrewarmInBackground,
+                DispatcherPriority.Background);
+        };
+        Deactivated += (_, _) => _subscribedVm?.SetKeyboardBigPictureHoldActive(false);
+        Closed += (_, _) =>
+        {
+            _keyboardBpHoldTimer.Stop();
+            if (_subscribedVm != null)
+            {
+                _subscribedVm.PropertyChanged -= OnMainViewModelPropertyChanged;
+                _subscribedVm = null;
+            }
+        };
+    }
+
+    private void OnMainDataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
+    {
+        if (_subscribedVm != null)
+            _subscribedVm.PropertyChanged -= OnMainViewModelPropertyChanged;
+
+        _subscribedVm = e.NewValue as ViewModels.MainViewModel;
+        if (_subscribedVm != null)
+        {
+            _subscribedVm.PropertyChanged += OnMainViewModelPropertyChanged;
+            UpdateSidebarRecentCapacity();
+        }
+    }
+
+    private void OnMainViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName is nameof(ViewModels.MainViewModel.ShellLayout) or nameof(ViewModels.MainViewModel.IsShellHorizontal))
+        {
+            Dispatcher.BeginInvoke(UpdateSidebarRecentCapacity, DispatcherPriority.Loaded);
+        }
+    }
+
+    private void OnSidebarNavScrollSizeChanged(object sender, SizeChangedEventArgs e) => UpdateSidebarRecentCapacity();
+
+    private void UpdateSidebarRecentCapacity()
+    {
+        if (_subscribedVm == null || SidebarNavScroll == null) return;
+        double extent = _subscribedVm.IsShellHorizontal ? SidebarNavScroll.ActualWidth : SidebarNavScroll.ActualHeight;
+        if (extent <= 0) return;
+        int capacity = ViewModels.MainViewModel.CalculateNavRecentCapacity(extent, _subscribedVm.IsShellHorizontal);
+        _subscribedVm.UpdateRecentShortcutsCapacity(capacity);
+    }
+
+    private void OnKeyboardBpHoldTick(object? sender, EventArgs e)
+    {
+        if (_subscribedVm == null)
+        {
+            _keyboardBpHoldTimer.Stop();
+            return;
+        }
+
+        long now = Environment.TickCount64;
+        long dt = Math.Max(0, now - _lastKeyboardHoldTickMs);
+        _lastKeyboardHoldTickMs = now;
+        _subscribedVm.StepKeyboardBigPictureHold(dt);
+        if (!_subscribedVm.IsKeyboardBigPictureHoldActive && _subscribedVm.BigPictureHoldProgress <= 0.0)
+            _keyboardBpHoldTimer.Stop();
+    }
+
+    private static bool IsTextInputFocused() =>
+        Keyboard.FocusedElement is TextBoxBase or PasswordBox
+        || (Keyboard.FocusedElement is DependencyObject d && FindAncestor<ComboBox>(d) is { IsEditable: true });
+
+    private static T? FindAncestor<T>(DependencyObject? current) where T : DependencyObject
+    {
+        while (current != null)
+        {
+            if (current is T match) return match;
+            current = System.Windows.Media.VisualTreeHelper.GetParent(current);
+        }
+        return null;
+    }
+
+    protected override void OnPreviewKeyDown(KeyEventArgs e)
+    {
+        if (e.Key == Key.Home
+            && DataContext is ViewModels.MainViewModel vm
+            && vm.IsBigPictureEnabled
+            && !vm.IsBigPictureWindowOpen
+            && !vm.CommandPalette.IsOpen
+            && !IsTextInputFocused())
+        {
+            if (!e.IsRepeat)
+            {
+                vm.SetKeyboardBigPictureHoldActive(true);
+                if (!_keyboardBpHoldTimer.IsEnabled)
+                {
+                    _lastKeyboardHoldTickMs = Environment.TickCount64;
+                    _keyboardBpHoldTimer.Start();
+                }
+            }
+            e.Handled = true;
+            return;
+        }
+
+        base.OnPreviewKeyDown(e);
+    }
+
+    protected override void OnPreviewKeyUp(KeyEventArgs e)
+    {
+        if (e.Key == Key.Home && DataContext is ViewModels.MainViewModel vm)
+        {
+            vm.SetKeyboardBigPictureHoldActive(false);
+            if (!vm.IsBigPictureWindowOpen && vm.IsBigPictureEnabled && !vm.CommandPalette.IsOpen && !IsTextInputFocused())
+                e.Handled = true;
+        }
+
+        base.OnPreviewKeyUp(e);
     }
 
 
