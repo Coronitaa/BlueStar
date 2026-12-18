@@ -32,11 +32,14 @@ public class LibraryPosterGridViewModelTests
     }
 
     [Fact]
-    public void DefaultColumnCount_IsVerticalPosterGrid()
+    public void DefaultColumnCount_IsVerticalListLayout()
     {
         var vm = CreateViewModel();
-        Assert.Equal(-1, vm.ColumnCount);
-        Assert.True(vm.IsCompactGrid);
+        Assert.Equal(0, vm.ColumnCount);
+        Assert.True(vm.IsListLayout);
+        Assert.False(vm.IsPosterGridLayout);
+        Assert.False(vm.IsLargeCardLayout);
+        Assert.Equal(1, vm.EffectiveColumnCount);
     }
 
     [Fact]

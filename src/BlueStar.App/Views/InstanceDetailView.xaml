@@ -303,7 +303,16 @@
                                                 <Setter Property="IsEnabled" Value="False"/>
                                             </DataTrigger>
                                             <DataTrigger Binding="{Binding IsGameRunning}" Value="True">
-                                                <Setter Property="Content" Value="{DynamicResource String_StopProcess}"/>
+                                                <Setter Property="Content">
+                                                    <Setter.Value>
+                                                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                                                            <Path Data="{StaticResource IconStop}" Fill="#FFFFFF"
+                                                                  Stretch="Uniform" Width="11" Height="11"
+                                                                  Margin="0,0,8,0" VerticalAlignment="Center"/>
+                                                            <TextBlock Text="{DynamicResource String_StopProcess}" VerticalAlignment="Center"/>
+                                                        </StackPanel>
+                                                    </Setter.Value>
+                                                </Setter>
                                                 <Setter Property="Background" Value="{StaticResource DangerBrush}"/>
                                             </DataTrigger>
                                         </Style.Triggers>

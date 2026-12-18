@@ -15,7 +15,9 @@
         Foreground="{StaticResource PrimaryTextBrush}"
         FontFamily="{DynamicResource MainFontFamily}"
         PreviewKeyDown="OnWindowPreviewKeyDown"
+        PreviewKeyUp="OnWindowPreviewKeyUp"
         PreviewTextInput="OnWindowPreviewTextInput"
+        PreviewMouseDown="OnWindowPreviewMouseDown"
         PreviewMouseMove="OnWindowPreviewMouseMove">
 
     <Window.Resources>
@@ -120,18 +122,26 @@
             </Setter>
         </Style>
 
-        <!-- Pulsing Skeleton Loading Card -->
+        <!-- Shimmering Skeleton Loading Card -->
         <Style x:Key="BpSkeletonTileStyle" TargetType="Border">
-            <Setter Property="Background" Value="#181A24"/>
-            <Setter Property="BorderBrush" Value="#26FFFFFF"/>
+            <Setter Property="BorderBrush" Value="#2AFFFFFF"/>
             <Setter Property="BorderThickness" Value="1.5"/>
             <Setter Property="CornerRadius" Value="14"/>
+            <Setter Property="Background">
+                <Setter.Value>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                        <GradientStop Color="#171A24" Offset="0"/>
+                        <GradientStop Color="#232838" Offset="0.5"/>
+                        <GradientStop Color="#171A24" Offset="1"/>
+                    </LinearGradientBrush>
+                </Setter.Value>
+            </Setter>
             <Style.Triggers>
-                <DataTrigger Binding="{Binding BackdropAnimated}" Value="True">
+                <DataTrigger Binding="{Binding DataContext.BackdropAnimated, RelativeSource={RelativeSource AncestorType=Window}}" Value="True">
                     <DataTrigger.EnterActions>
                         <BeginStoryboard x:Name="PulseSb">
                             <Storyboard RepeatBehavior="Forever" AutoReverse="True">
-                                <DoubleAnimation Storyboard.TargetProperty="Opacity" From="0.42" To="0.82" Duration="0:0:0.95">
+                                <DoubleAnimation Storyboard.TargetProperty="Opacity" From="0.48" To="0.92" Duration="0:0:0.85">
                                     <DoubleAnimation.EasingFunction><SineEase EasingMode="EaseInOut"/></DoubleAnimation.EasingFunction>
                                 </DoubleAnimation>
                             </Storyboard>
@@ -141,6 +151,96 @@
                         <StopStoryboard BeginStoryboardName="PulseSb"/>
                     </DataTrigger.ExitActions>
                 </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- Dynamic Play / Launching / Stop Action Button Style -->
+        <Style x:Key="BpPlayActionButtonStyle" TargetType="Button" BasedOn="{StaticResource PrimaryButton}">
+            <Setter Property="Background" Value="{DynamicResource BpAdaptiveAccentBrush}"/>
+            <Setter Property="Foreground" Value="{DynamicResource BpAdaptiveOnAccentBrush}"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding DataContext.IsSelectedGameLaunching, RelativeSource={RelativeSource AncestorType=Window}}" Value="True">
+                    <Setter Property="Background" Value="{StaticResource WarningBrush}"/>
+                    <Setter Property="Foreground" Value="#09090B"/>
+                    <Setter Property="Opacity" Value="0.92"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding DataContext.IsSelectedGameRunning, RelativeSource={RelativeSource AncestorType=Window}}" Value="True">
+                    <Setter Property="Background" Value="{StaticResource DangerBrush}"/>
+                    <Setter Property="Foreground" Value="#FFFFFF"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+
+        <!-- Semantic Action Row Button (Instance Actions & Power Menu) -->
+        <Style x:Key="BpSemanticActionButtonStyle" TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
+            <Setter Property="BorderThickness" Value="1.5"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding Tone}" Value="Success">
+                    <Setter Property="Background" Value="{StaticResource SuccessBgBrush}"/>
+                    <Setter Property="BorderBrush" Value="{StaticResource SuccessBrush}"/>
+                    <Setter Property="Foreground" Value="#ECFDF5"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding Tone}" Value="Info">
+                    <Setter Property="Background" Value="{StaticResource InfoBgBrush}"/>
+                    <Setter Property="BorderBrush" Value="{StaticResource InfoBrush}"/>
+                    <Setter Property="Foreground" Value="#EFF6FF"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding Tone}" Value="Warning">
+                    <Setter Property="Background" Value="{StaticResource WarningBgBrush}"/>
+                    <Setter Property="BorderBrush" Value="{StaticResource WarningBrush}"/>
+                    <Setter Property="Foreground" Value="#FFFBEB"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding Tone}" Value="Danger">
+                    <Setter Property="Background" Value="{StaticResource DangerBgBrush}"/>
+                    <Setter Property="BorderBrush" Value="{StaticResource DangerBrush}"/>
+                    <Setter Property="Foreground" Value="#FEF2F2"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding Tone}" Value="Accent">
+                    <Setter Property="Background" Value="#201B90FF"/>
+                    <Setter Property="BorderBrush" Value="{DynamicResource BpAdaptiveAccentBrush}"/>
+                    <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
+                </DataTrigger>
+                <DataTrigger Binding="{Binding IsFocused}" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource BpAdaptiveAccentBrush}"/>
+                    <Setter Property="Foreground" Value="{DynamicResource BpAdaptiveOnAccentBrush}"/>
+                    <Setter Property="BorderBrush" Value="{StaticResource PrimaryTextBrush}"/>
+                </DataTrigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding IsFocused}" Value="True"/>
+                        <Condition Binding="{Binding Tone}" Value="Success"/>
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="Background" Value="{StaticResource SuccessBrush}"/>
+                    <Setter Property="Foreground" Value="#052E16"/>
+                    <Setter Property="BorderBrush" Value="{StaticResource PrimaryTextBrush}"/>
+                </MultiDataTrigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding IsFocused}" Value="True"/>
+                        <Condition Binding="{Binding Tone}" Value="Info"/>
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="Background" Value="{StaticResource InfoBrush}"/>
+                    <Setter Property="Foreground" Value="#FFFFFF"/>
+                    <Setter Property="BorderBrush" Value="{StaticResource PrimaryTextBrush}"/>
+                </MultiDataTrigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding IsFocused}" Value="True"/>
+                        <Condition Binding="{Binding Tone}" Value="Warning"/>
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="Background" Value="{StaticResource WarningBrush}"/>
+                    <Setter Property="Foreground" Value="#09090B"/>
+                    <Setter Property="BorderBrush" Value="{StaticResource PrimaryTextBrush}"/>
+                </MultiDataTrigger>
+                <MultiDataTrigger>
+                    <MultiDataTrigger.Conditions>
+                        <Condition Binding="{Binding IsFocused}" Value="True"/>
+                        <Condition Binding="{Binding Tone}" Value="Danger"/>
+                    </MultiDataTrigger.Conditions>
+                    <Setter Property="Background" Value="{StaticResource DangerBrush}"/>
+                    <Setter Property="Foreground" Value="#FFFFFF"/>
+                    <Setter Property="BorderBrush" Value="{StaticResource PrimaryTextBrush}"/>
+                </MultiDataTrigger>
             </Style.Triggers>
         </Style>
 
@@ -308,15 +408,15 @@
             </Setter>
         </Style>
 
-        <!-- Popular New Interactive Carousel Card Style (Wide horizontal 16:9) -->
+        <!-- Popular New 3-Row Auto-Scrolling Carousel Card Style (Compact 16:9) -->
         <Style x:Key="BpPopularCarouselCardItemStyle" TargetType="ListBoxItem">
-            <Setter Property="Margin" Value="8,14,10,14"/>
+            <Setter Property="Margin" Value="8,7,8,7"/>
             <Setter Property="Padding" Value="0"/>
             <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ListBoxItem">
-                        <Border x:Name="card" Width="432" Height="234"
+                        <Border x:Name="card" Width="340" Height="162"
                                 CornerRadius="14"
                                 Background="{StaticResource SurfaceCardBrush}"
                                 BorderBrush="#3CFFFFFF"
@@ -440,12 +540,26 @@
         <!-- Morphing Shelf Owned Card Content: swaps cleanly from 2:3 Capsule to 16:9 Panoramic Header when wide -->
         <DataTemplate x:Key="BpRecentMorphCardTemplate">
             <Grid CacheMode="BitmapCache">
-                <Path Data="{StaticResource IconGamepad}" Fill="{StaticResource MutedTextBrush}" Opacity="0.28"
-                      Width="34" Height="34" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                <!-- Artwork loading skeleton (visible while ImageSource is null, stops animation once loaded) -->
+                <Border CornerRadius="12" BorderThickness="0" IsHitTestVisible="False">
+                    <Border.Style>
+                        <Style TargetType="Border" BasedOn="{StaticResource BpSkeletonTileStyle}">
+                            <Setter Property="Visibility" Value="Collapsed"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding ImageSource, ElementName=MorphCapsuleImg}" Value="{x:Null}">
+                                    <Setter Property="Visibility" Value="Visible"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Border.Style>
+                    <Path Data="{StaticResource IconGamepad}" Fill="{StaticResource MutedTextBrush}" Opacity="0.24"
+                          Width="32" Height="32" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </Border>
 
                 <Border CornerRadius="12" SnapsToDevicePixels="True">
                     <Border.Background>
-                        <ImageBrush ctrl:AsyncImage.Url="{Binding CapsuleImageUrl}"
+                        <ImageBrush x:Name="MorphCapsuleImg"
+                                    ctrl:AsyncImage.Url="{Binding CapsuleImageUrl}"
                                     ctrl:AsyncImage.AppId="{Binding AppId}"
                                     Stretch="UniformToFill"
                                     RenderOptions.BitmapScalingMode="HighQuality"/>
@@ -520,15 +634,12 @@
 
                         <StackPanel Orientation="Horizontal">
                             <Button Command="{Binding DataContext.LaunchSelectedCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                    Style="{StaticResource BpPlayActionButtonStyle}"
+                                    IsEnabled="{Binding DataContext.IsPlayActionEnabled, RelativeSource={RelativeSource AncestorType=Window}}"
                                     Padding="14,7" Margin="0,0,7,0" Cursor="Hand">
-                                <Button.Style>
-                                    <Style TargetType="Button" BasedOn="{StaticResource PrimaryButton}">
-                                        <Setter Property="Background" Value="{DynamicResource BpAdaptiveAccentBrush}"/>
-                                        <Setter Property="Foreground" Value="{DynamicResource BpAdaptiveOnAccentBrush}"/>
-                                    </Style>
-                                </Button.Style>
                                 <StackPanel Orientation="Horizontal">
-                                    <Path Data="{StaticResource IconPlay}" Fill="{DynamicResource BpAdaptiveOnAccentBrush}" Width="10" Height="10" Stretch="Uniform" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                    <Path Data="{Binding DataContext.SelectedGamePlayIconKey, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource ResourceKeyConverter}}"
+                                          Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Width="10" Height="10" Stretch="Uniform" Margin="0,0,6,0" VerticalAlignment="Center"/>
                                     <TextBlock Text="{Binding DataContext.SelectedGamePlayActionLabel, RelativeSource={RelativeSource AncestorType=Window}}" FontSize="12" FontWeight="Bold"/>
                                 </StackPanel>
                             </Button>
@@ -547,12 +658,25 @@
         <!-- Installed 2:3 Grid Owned Card Template WITH In-Card Selected Status + Quick Play/Instance Actions -->
         <DataTemplate x:Key="BpGridOwnedCardTemplate">
             <Grid CacheMode="BitmapCache">
-                <Path Data="{StaticResource IconGamepad}" Fill="{StaticResource MutedTextBrush}" Opacity="0.28"
-                      Width="34" Height="34" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                <Border CornerRadius="12" BorderThickness="0" IsHitTestVisible="False">
+                    <Border.Style>
+                        <Style TargetType="Border" BasedOn="{StaticResource BpSkeletonTileStyle}">
+                            <Setter Property="Visibility" Value="Collapsed"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding ImageSource, ElementName=GridCapsuleImg}" Value="{x:Null}">
+                                    <Setter Property="Visibility" Value="Visible"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Border.Style>
+                    <Path Data="{StaticResource IconGamepad}" Fill="{StaticResource MutedTextBrush}" Opacity="0.24"
+                          Width="32" Height="32" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </Border>
 
                 <Border CornerRadius="12" SnapsToDevicePixels="True">
                     <Border.Background>
-                        <ImageBrush ctrl:AsyncImage.Url="{Binding CapsuleImageUrl}"
+                        <ImageBrush x:Name="GridCapsuleImg"
+                                    ctrl:AsyncImage.Url="{Binding CapsuleImageUrl}"
                                     ctrl:AsyncImage.AppId="{Binding AppId}"
                                     Stretch="UniformToFill"
                                     RenderOptions.BitmapScalingMode="HighQuality"/>
@@ -589,15 +713,12 @@
                                    Visibility="{Binding DataContext.ActiveFocusSubtitle, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource NullToVisibilityConverter}}"/>
                         <StackPanel Orientation="Horizontal">
                             <Button Command="{Binding DataContext.LaunchSelectedCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                    Style="{StaticResource BpPlayActionButtonStyle}"
+                                    IsEnabled="{Binding DataContext.IsPlayActionEnabled, RelativeSource={RelativeSource AncestorType=Window}}"
                                     Padding="12,6" Margin="0,0,6,0" Cursor="Hand">
-                                <Button.Style>
-                                    <Style TargetType="Button" BasedOn="{StaticResource PrimaryButton}">
-                                        <Setter Property="Background" Value="{DynamicResource BpAdaptiveAccentBrush}"/>
-                                        <Setter Property="Foreground" Value="{DynamicResource BpAdaptiveOnAccentBrush}"/>
-                                    </Style>
-                                </Button.Style>
                                 <StackPanel Orientation="Horizontal">
-                                    <Path Data="{StaticResource IconPlay}" Fill="{DynamicResource BpAdaptiveOnAccentBrush}" Width="9.5" Height="9.5" Stretch="Uniform" Margin="0,0,5,0" VerticalAlignment="Center"/>
+                                    <Path Data="{Binding DataContext.SelectedGamePlayIconKey, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource ResourceKeyConverter}}"
+                                          Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Width="9.5" Height="9.5" Stretch="Uniform" Margin="0,0,5,0" VerticalAlignment="Center"/>
                                     <TextBlock Text="{Binding DataContext.SelectedGamePlayActionLabel, RelativeSource={RelativeSource AncestorType=Window}}" FontSize="11.5" FontWeight="Bold"/>
                                 </StackPanel>
                             </Button>
@@ -615,12 +736,25 @@
         <!-- Full-bleed 16:9 Explore Card Content Template WITH In-Card Selected Action -->
         <DataTemplate x:Key="BpExploreCardTemplate">
             <Grid CacheMode="BitmapCache">
-                <Path Data="{StaticResource IconGamepad}" Fill="{StaticResource MutedTextBrush}" Opacity="0.28"
-                      Width="34" Height="34" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                <Border CornerRadius="12" BorderThickness="0" IsHitTestVisible="False">
+                    <Border.Style>
+                        <Style TargetType="Border" BasedOn="{StaticResource BpSkeletonTileStyle}">
+                            <Setter Property="Visibility" Value="Collapsed"/>
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding ImageSource, ElementName=ExploreHeaderImg}" Value="{x:Null}">
+                                    <Setter Property="Visibility" Value="Visible"/>
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </Border.Style>
+                    <Path Data="{StaticResource IconGamepad}" Fill="{StaticResource MutedTextBrush}" Opacity="0.24"
+                          Width="32" Height="32" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                </Border>
 
                 <Border CornerRadius="12" SnapsToDevicePixels="True">
                     <Border.Background>
-                        <ImageBrush ctrl:AsyncImage.Url="{Binding HeaderImageUrl}"
+                        <ImageBrush x:Name="ExploreHeaderImg"
+                                    ctrl:AsyncImage.Url="{Binding HeaderImageUrl}"
                                     ctrl:AsyncImage.AppId="{Binding AppId}"
                                     Stretch="UniformToFill"
                                     RenderOptions.BitmapScalingMode="HighQuality"/>
@@ -751,8 +885,9 @@
 
                 <!-- Left: Icon + BlueStar + Section Jump Tabs -->
                 <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                    <Path Data="{StaticResource IconGamepad}" Fill="{DynamicResource BpAdaptiveAccentBrush}"
-                          Width="22" Height="22" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                    <Image Source="pack://application:,,,/BlueStar;component/Assets/bluestar.png"
+                           Width="24" Height="24" RenderOptions.BitmapScalingMode="HighQuality"
+                           VerticalAlignment="Center" Margin="0,0,10,0"/>
                     <TextBlock Text="BlueStar" FontSize="18" FontWeight="Bold" Foreground="{StaticResource PrimaryTextBrush}" VerticalAlignment="Center"/>
 
                     <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="20,0,0,0"
@@ -947,10 +1082,10 @@
                         <Path Data="{StaticResource IconSearch}" Fill="{StaticResource PrimaryTextBrush}" Width="14" Height="14" Stretch="Uniform"/>
                     </Button>
 
-                    <!-- Exit Circle -->
-                    <Button Style="{StaticResource BpIconCircleButton}" Command="{Binding ExitBigPictureCommand}"
-                            ToolTip="{DynamicResource String_BigPictureExit}">
-                        <Path Data="{StaticResource IconClose}" Fill="{StaticResource PrimaryTextBrush}" Width="12" Height="12" Stretch="Uniform"/>
+                    <!-- Power & Exit Circle (Steam-style confirmation menu) -->
+                    <Button Style="{StaticResource BpIconCircleButton}" Command="{Binding OpenPowerMenuCommand}"
+                            ToolTip="{DynamicResource String_BigPicturePowerMenuTitle}">
+                        <Path Data="{StaticResource IconPower}" Fill="{StaticResource PrimaryTextBrush}" Width="14" Height="14" Stretch="Uniform"/>
                     </Button>
                 </StackPanel>
             </Grid>
@@ -973,6 +1108,7 @@
                                         <MultiDataTrigger.Conditions>
                                             <Condition Binding="{Binding ShowsHeroStage}" Value="True"/>
                                             <Condition Binding="{Binding HasActiveHeroContent}" Value="True"/>
+                                            <Condition Binding="{Binding IsLibraryLoading}" Value="False"/>
                                         </MultiDataTrigger.Conditions>
                                         <Setter Property="Visibility" Value="Visible"/>
                                     </MultiDataTrigger>
@@ -998,10 +1134,51 @@
                                                    Foreground="{StaticResource PrimaryTextBrush}" VerticalAlignment="Center"/>
                                     </StackPanel>
                                 </Border>
-                                <Border Background="{Binding SelectedGame.Status, Converter={StaticResource InstanceStatusToBgBrushConverter}}"
-                                        CornerRadius="7" Padding="10,4" Margin="0,0,8,0">
-                                    <TextBlock Text="{Binding ActiveFocusStatusText}" FontSize="11.5" FontWeight="Bold"
-                                               Foreground="{Binding SelectedGame.Status, Converter={StaticResource InstanceStatusToBrushConverter}}"/>
+                                <Border CornerRadius="7" Padding="10,4" Margin="0,0,8,0">
+                                    <Border.Style>
+                                        <Style TargetType="Border">
+                                            <Setter Property="Background" Value="{Binding SelectedGame.Status, Converter={StaticResource InstanceStatusToBgBrushConverter}}"/>
+                                            <Style.Triggers>
+                                                <MultiDataTrigger>
+                                                    <MultiDataTrigger.Conditions>
+                                                        <Condition Binding="{Binding ActiveFocusIsOwned}" Value="True"/>
+                                                        <Condition Binding="{Binding IsSelectedGameLaunching}" Value="True"/>
+                                                    </MultiDataTrigger.Conditions>
+                                                    <Setter Property="Background" Value="{StaticResource WarningBgBrush}"/>
+                                                </MultiDataTrigger>
+                                                <MultiDataTrigger>
+                                                    <MultiDataTrigger.Conditions>
+                                                        <Condition Binding="{Binding ActiveFocusIsOwned}" Value="True"/>
+                                                        <Condition Binding="{Binding IsSelectedGameRunning}" Value="True"/>
+                                                    </MultiDataTrigger.Conditions>
+                                                    <Setter Property="Background" Value="{StaticResource SuccessBgBrush}"/>
+                                                </MultiDataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Border.Style>
+                                    <TextBlock Text="{Binding ActiveFocusStatusText}" FontSize="11.5" FontWeight="Bold">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="Foreground" Value="{Binding SelectedGame.Status, Converter={StaticResource InstanceStatusToBrushConverter}}"/>
+                                                <Style.Triggers>
+                                                    <MultiDataTrigger>
+                                                        <MultiDataTrigger.Conditions>
+                                                            <Condition Binding="{Binding ActiveFocusIsOwned}" Value="True"/>
+                                                            <Condition Binding="{Binding IsSelectedGameLaunching}" Value="True"/>
+                                                        </MultiDataTrigger.Conditions>
+                                                        <Setter Property="Foreground" Value="{StaticResource WarningBrush}"/>
+                                                    </MultiDataTrigger>
+                                                    <MultiDataTrigger>
+                                                        <MultiDataTrigger.Conditions>
+                                                            <Condition Binding="{Binding ActiveFocusIsOwned}" Value="True"/>
+                                                            <Condition Binding="{Binding IsSelectedGameRunning}" Value="True"/>
+                                                        </MultiDataTrigger.Conditions>
+                                                        <Setter Property="Foreground" Value="{StaticResource SuccessBrush}"/>
+                                                    </MultiDataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
                                 </Border>
                                 <Border Background="#24FFFFFF" BorderBrush="#36FFFFFF"
                                         BorderThickness="1" CornerRadius="7" Padding="10,4"
@@ -1020,51 +1197,114 @@
                         </StackPanel>
 
                         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Bottom">
-                            <Button Command="{Binding ActivatePrimaryCommand}" Padding="26,12" Margin="0,0,10,0">
-                                <Button.Style>
-                                    <Style TargetType="Button" BasedOn="{StaticResource PrimaryButton}">
-                                        <Setter Property="Background" Value="{DynamicResource BpAdaptiveAccentBrush}"/>
-                                        <Setter Property="Foreground" Value="{DynamicResource BpAdaptiveOnAccentBrush}"/>
-                                    </Style>
-                                </Button.Style>
+                            <Button Command="{Binding ActivatePrimaryCommand}"
+                                    Style="{StaticResource BpPlayActionButtonStyle}"
+                                    IsEnabled="{Binding IsPlayActionEnabled}"
+                                    Padding="26,12" Margin="0,0,10,0">
                                 <StackPanel Orientation="Horizontal">
-                                    <Path Data="{StaticResource IconPlay}" Fill="{DynamicResource BpAdaptiveOnAccentBrush}" Width="12" Height="12" Stretch="Uniform" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                                    <Path Data="{Binding ActiveFocusPrimaryIconKey, Converter={StaticResource ResourceKeyConverter}}"
+                                          Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}" Width="12" Height="12" Stretch="Uniform" Margin="0,0,8,0" VerticalAlignment="Center"/>
                                     <TextBlock Text="{Binding ActiveFocusPrimaryLabel}" FontSize="14.5" FontWeight="Bold"/>
                                 </StackPanel>
                             </Button>
 
-                            <Button Style="{StaticResource BpIconCircleButton}" Width="44" Height="44" Margin="0,0,8,0"
-                                    Command="{Binding OpenInstanceDrawerCommand}"
-                                    Visibility="{Binding ActiveFocusIsOwned, Converter={StaticResource BoolToVisibilityConverter}}"
-                                    ToolTip="{DynamicResource String_BigPictureDrawerTitle}">
-                                <Path Data="{StaticResource IconSliders}" Fill="{StaticResource PrimaryTextBrush}" Width="15" Height="15" Stretch="Uniform"/>
-                            </Button>
+                            <Grid Margin="0,0,8,0">
+                                <Button Width="44" Height="44"
+                                        Command="{Binding OpenContextDrawerCommand}"
+                                        ToolTip="{Binding ContextDrawerTooltip}">
+                                    <Button.Style>
+                                        <Style TargetType="Button" BasedOn="{StaticResource BpIconCircleButton}">
+                                            <Setter Property="Visibility" Value="{Binding HasActiveHeroContent, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding ShowContextDrawerActiveDot}" Value="True">
+                                                    <Setter Property="BorderBrush" Value="{DynamicResource BpAdaptiveAccentBrush}"/>
+                                                    <Setter Property="BorderThickness" Value="2"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </Button.Style>
+                                    <Path Fill="{StaticResource PrimaryTextBrush}" Width="15" Height="15" Stretch="Uniform">
+                                        <Path.Style>
+                                            <Style TargetType="Path">
+                                                <Setter Property="Data" Value="{StaticResource IconFilter}"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding ActiveFocusIsOwned}" Value="True">
+                                                        <Setter Property="Data" Value="{StaticResource IconSliders}"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Path.Style>
+                                    </Path>
+                                </Button>
+                                <Ellipse Width="9" Height="9" Fill="{DynamicResource BpAdaptiveAccentBrush}"
+                                         Stroke="{StaticResource SurfaceCardBrush}" StrokeThickness="1.5"
+                                         HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,2,2,0"
+                                         IsHitTestVisible="False"
+                                         Visibility="{Binding ShowContextDrawerActiveDot, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                            </Grid>
 
                             <Button Style="{StaticResource BpIconCircleButton}" Width="44" Height="44"
                                     Command="{Binding FindSimilarToGameCommand}"
-                                    Visibility="{Binding SelectedGame.AppId, Converter={StaticResource ZeroToVisibilityConverter}}"
+                                    Visibility="{Binding ActiveFocusIsOwned, Converter={StaticResource BoolToVisibilityConverter}}"
                                     ToolTip="{DynamicResource String_BigPictureFindSimilar}">
                                 <Path Data="{StaticResource IconSimilar}" Fill="{StaticResource PrimaryTextBrush}" Width="15" Height="15" Stretch="Uniform"/>
                             </Button>
                         </StackPanel>
                     </Grid>
 
-                    <!-- LIBRARY LOADING SKELETON -->
-                    <ItemsControl ItemsSource="{Binding RecentSkeletonSlots}" Margin="0,0,0,26"
-                                  Visibility="{Binding IsLibraryLoading, Converter={StaticResource BoolToVisibilityConverter}}">
-                        <ItemsControl.ItemsPanel>
-                            <ItemsPanelTemplate><StackPanel Orientation="Horizontal"/></ItemsPanelTemplate>
-                        </ItemsControl.ItemsPanel>
-                        <ItemsControl.ItemTemplate>
-                            <DataTemplate>
-                                <Border Width="168" Height="232" Margin="0,12,16,12" Style="{StaticResource BpSkeletonTileStyle}"/>
-                            </DataTemplate>
-                        </ItemsControl.ItemTemplate>
-                    </ItemsControl>
+                    <!-- HERO & LIBRARY LOADING SKELETONS -->
+                    <StackPanel Visibility="{Binding IsLibraryLoading, Converter={StaticResource BoolToVisibilityConverter}}" Margin="0,8,0,26">
+                        <Grid Margin="0,0,0,22">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" VerticalAlignment="Bottom">
+                                <Border Width="140" Height="22" CornerRadius="7" Margin="0,0,0,10" HorizontalAlignment="Left" Style="{StaticResource BpSkeletonTileStyle}"/>
+                                <Border Width="380" Height="40" CornerRadius="10" Margin="0,0,0,8" HorizontalAlignment="Left" Style="{StaticResource BpSkeletonTileStyle}"/>
+                                <Border Width="260" Height="16" CornerRadius="6" HorizontalAlignment="Left" Style="{StaticResource BpSkeletonTileStyle}"/>
+                            </StackPanel>
+                            <Border Grid.Column="1" Width="136" Height="44" CornerRadius="10" VerticalAlignment="Bottom" Style="{StaticResource BpSkeletonTileStyle}"/>
+                        </Grid>
+
+                        <ItemsControl ItemsSource="{Binding RecentSkeletonSlots}" Margin="0,0,0,22">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate><StackPanel Orientation="Horizontal"/></ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Border Width="168" Height="232" Margin="0,8,16,8" Padding="14" Style="{StaticResource BpSkeletonTileStyle}">
+                                        <StackPanel VerticalAlignment="Bottom">
+                                            <Border Height="13" Width="116" CornerRadius="4" Background="#28FFFFFF" HorizontalAlignment="Left" Margin="0,0,0,6"/>
+                                            <Border Height="10" Width="76" CornerRadius="4" Background="#1AFFFFFF" HorizontalAlignment="Left"/>
+                                        </StackPanel>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+
+                        <ItemsControl ItemsSource="{Binding InstalledSkeletonSlots}" Margin="-9,0,-9,0">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <UniformGrid Columns="{Binding DataContext.InstalledGridColumns, RelativeSource={RelativeSource AncestorType=Window}}"/>
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Border Height="306" Margin="9" Padding="14" Style="{StaticResource BpSkeletonTileStyle}">
+                                        <StackPanel VerticalAlignment="Bottom">
+                                            <Border Height="13" Width="128" CornerRadius="4" Background="#28FFFFFF" HorizontalAlignment="Left" Margin="0,0,0,6"/>
+                                            <Border Height="10" Width="84" CornerRadius="4" Background="#1AFFFFFF" HorizontalAlignment="Left"/>
+                                        </StackPanel>
+                                    </Border>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </StackPanel>
 
                     <!-- BLOCK 1: RECIENTES -->
                     <StackPanel x:Name="SecRecent" Margin="-10,0,-10,22" ClipToBounds="False"
-                                Visibility="{Binding HasRecentGames, Converter={StaticResource BoolToVisibilityConverter}}">
+                                Visibility="{Binding ShowRecentSection, Converter={StaticResource BoolToVisibilityConverter}}">
                         <StackPanel Orientation="Horizontal" Margin="10,0,10,4">
                             <Path Data="{StaticResource IconClock}" Fill="{DynamicResource BpAdaptiveAccentBrush}"
                                   Width="15" Height="15" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
@@ -1089,9 +1329,8 @@
                                  ClipToBounds="False"
                                  Background="Transparent" BorderThickness="0"
                                  ScrollViewer.CanContentScroll="False"
-                                 ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Hidden"
                                  ScrollViewer.VerticalScrollBarVisibility="Disabled"
-                                 PreviewMouseWheel="OnNestedListBoxPreviewMouseWheel"
                                  SelectionChanged="OnListBoxSelectionChanged"
                                  MouseDoubleClick="OnOwnedCardDoubleClick">
                             <ListBox.ItemsPanel>
@@ -1104,7 +1343,7 @@
 
                     <!-- BLOCK 2: BIBLIOTECA INSTALADA -->
                     <StackPanel x:Name="SecInstalled" Margin="-9,0,-9,28" ClipToBounds="False"
-                                Visibility="{Binding HasInstalledGames, Converter={StaticResource BoolToVisibilityConverter}}">
+                                Visibility="{Binding ShowInstalledSection, Converter={StaticResource BoolToVisibilityConverter}}">
                         <StackPanel Orientation="Horizontal" Margin="9,0,9,8">
                             <Path Data="{StaticResource IconGamepad}" Fill="{DynamicResource BpAdaptiveAccentBrush}"
                                   Width="15" Height="15" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,8,0"/>
@@ -1126,7 +1365,6 @@
                                  ClipToBounds="False"
                                  Background="Transparent" BorderThickness="0"
                                  ScrollViewer.VerticalScrollBarVisibility="Disabled"
-                                 PreviewMouseWheel="OnNestedListBoxPreviewMouseWheel"
                                  SizeChanged="OnInstalledGridSizeChanged"
                                  SelectionChanged="OnListBoxSelectionChanged"
                                  MouseDoubleClick="OnOwnedCardDoubleClick">
@@ -1147,7 +1385,7 @@
                                             <Setter Property="ItemContainerStyle" Value="{StaticResource BpRecentCardItemStyle}"/>
                                             <Setter Property="ItemTemplate" Value="{StaticResource BpRecentMorphCardTemplate}"/>
                                             <Setter Property="ScrollViewer.CanContentScroll" Value="False"/>
-                                            <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Auto"/>
+                                            <Setter Property="ScrollViewer.HorizontalScrollBarVisibility" Value="Hidden"/>
                                             <Setter Property="ItemsPanel">
                                                 <Setter.Value>
                                                     <ItemsPanelTemplate>
@@ -1269,70 +1507,126 @@
                                 </ItemsControl>
                             </WrapPanel>
 
-                            <!-- POPULAR NEW CAROUSEL SKELETON -->
-                            <ItemsControl ItemsSource="{Binding PopularSkeletonSlots}" Margin="0,0,0,22"
+                            <!-- POPULAR NEW 3-ROW CAROUSEL SKELETON -->
+                            <ItemsControl ItemsSource="{Binding PopularSkeletonSlots}" Margin="-8,0,-8,22"
                                           Visibility="{Binding ShowPopularSkeletons, Converter={StaticResource BoolToVisibilityConverter}}">
                                 <ItemsControl.ItemsPanel>
-                                    <ItemsPanelTemplate><StackPanel Orientation="Horizontal"/></ItemsPanelTemplate>
+                                    <ItemsPanelTemplate><UniformGrid Rows="3" HorizontalAlignment="Left"/></ItemsPanelTemplate>
                                 </ItemsControl.ItemsPanel>
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate>
-                                        <Border Width="378" Height="218" Margin="0,8,16,8" Style="{StaticResource BpSkeletonTileStyle}"/>
+                                        <Border Width="340" Height="162" Margin="8,7,8,7" Padding="14" Style="{StaticResource BpSkeletonTileStyle}">
+                                            <StackPanel VerticalAlignment="Bottom">
+                                                <Border Height="14" Width="170" CornerRadius="4" Background="#28FFFFFF" HorizontalAlignment="Left" Margin="0,0,0,6"/>
+                                                <Border Height="11" Width="110" CornerRadius="4" Background="#1AFFFFFF" HorizontalAlignment="Left"/>
+                                            </StackPanel>
+                                        </Border>
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>
 
-                            <!-- Sub-block 3A: Novedosos más populares (15-item Interactive Horizontal Carousel) -->
+                            <!-- Sub-block 3A: Novedosos más populares (3-Row Auto-scrolling Carousel matching HomeView, zero scrollbar) -->
                             <StackPanel Margin="-10,0,-10,24" ClipToBounds="False"
                                         Visibility="{Binding HasPopularNewItems, Converter={StaticResource BoolToVisibilityConverter}}">
-                                <Grid Margin="10,0,10,6">
-                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                                        <TextBlock Text="{DynamicResource String_BigPictureSecPopularNew}" FontSize="15.5" FontWeight="Bold"
-                                                   Foreground="{StaticResource PrimaryTextBrush}" VerticalAlignment="Center"/>
-                                        <Border Background="#20FFFFFF" CornerRadius="6" Padding="8,2" Margin="10,0,0,0" VerticalAlignment="Center">
-                                            <TextBlock Text="{Binding PopularNewCarouselStatusText}" FontSize="11.5" FontWeight="Bold"
-                                                       Foreground="#E2E2EA" Typography.NumeralAlignment="Tabular"/>
-                                        </Border>
-                                    </StackPanel>
+                                <StackPanel Orientation="Horizontal" Margin="10,0,10,6" VerticalAlignment="Center">
+                                    <TextBlock Text="{DynamicResource String_BigPictureSecPopularNew}" FontSize="15.5" FontWeight="Bold"
+                                               Foreground="{StaticResource PrimaryTextBrush}" VerticalAlignment="Center"/>
+                                    <Border Background="#20FFFFFF" CornerRadius="6" Padding="8,2" Margin="10,0,0,0" VerticalAlignment="Center">
+                                        <TextBlock Text="{Binding PopularNewCarouselStatusText}" FontSize="11.5" FontWeight="Bold"
+                                                   Foreground="#E2E2EA" Typography.NumeralAlignment="Tabular"/>
+                                    </Border>
+                                </StackPanel>
 
-                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
-                                        <Button Style="{StaticResource BpIconCircleButton}" Width="34" Height="34" Margin="0,0,8,0"
-                                                Command="{Binding ScrollPopularCarouselLeftCommand}"
-                                                ToolTip="{DynamicResource String_BigPictureCarouselPrev}">
-                                            <Path Data="{StaticResource IconChevronLeft}" Fill="{StaticResource PrimaryTextBrush}" Width="12" Height="12" Stretch="Uniform"/>
-                                        </Button>
-                                        <Button Style="{StaticResource BpIconCircleButton}" Width="34" Height="34"
-                                                Command="{Binding ScrollPopularCarouselRightCommand}"
-                                                ToolTip="{DynamicResource String_BigPictureCarouselNext}">
-                                            <Path Data="{StaticResource IconChevronRight}" Fill="{StaticResource PrimaryTextBrush}" Width="12" Height="12" Stretch="Uniform"/>
-                                        </Button>
-                                    </StackPanel>
+                                <Grid x:Name="PopularCarouselContainer"
+                                      ClipToBounds="False"
+                                      MouseEnter="OnPopularCarouselMouseEnter"
+                                      MouseLeave="OnPopularCarouselMouseLeave">
+                                    <ListBox x:Name="PopularNewListBox"
+                                             ItemsSource="{Binding PopularNewItems}"
+                                             SelectedIndex="{Binding SelectedPopularNewIndex, Mode=TwoWay}"
+                                             ItemContainerStyle="{StaticResource BpPopularCarouselCardItemStyle}"
+                                             ItemTemplate="{StaticResource BpExploreCardTemplate}"
+                                             Padding="14,0"
+                                             IsTabStop="False"
+                                             Focusable="False"
+                                             KeyboardNavigation.DirectionalNavigation="None"
+                                             ClipToBounds="False"
+                                             Background="Transparent" BorderThickness="0"
+                                             ScrollViewer.CanContentScroll="False"
+                                             ScrollViewer.HorizontalScrollBarVisibility="Hidden"
+                                             ScrollViewer.VerticalScrollBarVisibility="Disabled"
+                                             SizeChanged="OnPopularNewGridSizeChanged"
+                                             SelectionChanged="OnListBoxSelectionChanged"
+                                             MouseDoubleClick="OnExploreCardDoubleClick">
+                                        <ListBox.ItemsPanel>
+                                            <ItemsPanelTemplate>
+                                                <UniformGrid Rows="3" HorizontalAlignment="Left"/>
+                                            </ItemsPanelTemplate>
+                                        </ListBox.ItemsPanel>
+                                    </ListBox>
+
+                                    <!-- Left Lateral Carousel Arrow (fades in on hover like HomeView GameCategoryCarousel) -->
+                                    <Button HorizontalAlignment="Left" VerticalAlignment="Center"
+                                            Margin="12,0,0,0" Width="38" Height="38"
+                                            Click="OnPopularPrevClick"
+                                            ToolTip="{DynamicResource String_BigPictureCarouselPrev}">
+                                        <Button.Style>
+                                            <Style TargetType="Button" BasedOn="{StaticResource CarouselArrowButton}">
+                                                <Setter Property="Opacity" Value="0.0"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsMouseOver, ElementName=PopularCarouselContainer}" Value="True">
+                                                        <DataTrigger.EnterActions>
+                                                            <BeginStoryboard>
+                                                                <Storyboard>
+                                                                    <DoubleAnimation Storyboard.TargetProperty="Opacity" To="1.0" Duration="0:0:0.18"/>
+                                                                </Storyboard>
+                                                            </BeginStoryboard>
+                                                        </DataTrigger.EnterActions>
+                                                        <DataTrigger.ExitActions>
+                                                            <BeginStoryboard>
+                                                                <Storyboard>
+                                                                    <DoubleAnimation Storyboard.TargetProperty="Opacity" To="0.0" Duration="0:0:0.22"/>
+                                                                </Storyboard>
+                                                            </BeginStoryboard>
+                                                        </DataTrigger.ExitActions>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Button.Style>
+                                        <Path Data="{StaticResource IconChevronLeft}" Fill="{StaticResource PrimaryTextBrush}" Stretch="Uniform" Width="13" Height="13"/>
+                                    </Button>
+
+                                    <!-- Right Lateral Carousel Arrow -->
+                                    <Button HorizontalAlignment="Right" VerticalAlignment="Center"
+                                            Margin="0,0,12,0" Width="38" Height="38"
+                                            Click="OnPopularNextClick"
+                                            ToolTip="{DynamicResource String_BigPictureCarouselNext}">
+                                        <Button.Style>
+                                            <Style TargetType="Button" BasedOn="{StaticResource CarouselArrowButton}">
+                                                <Setter Property="Opacity" Value="0.0"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsMouseOver, ElementName=PopularCarouselContainer}" Value="True">
+                                                        <DataTrigger.EnterActions>
+                                                            <BeginStoryboard>
+                                                                <Storyboard>
+                                                                    <DoubleAnimation Storyboard.TargetProperty="Opacity" To="1.0" Duration="0:0:0.18"/>
+                                                                </Storyboard>
+                                                            </BeginStoryboard>
+                                                        </DataTrigger.EnterActions>
+                                                        <DataTrigger.ExitActions>
+                                                            <BeginStoryboard>
+                                                                <Storyboard>
+                                                                    <DoubleAnimation Storyboard.TargetProperty="Opacity" To="0.0" Duration="0:0:0.22"/>
+                                                                </Storyboard>
+                                                            </BeginStoryboard>
+                                                        </DataTrigger.ExitActions>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Button.Style>
+                                        <Path Data="{StaticResource IconChevronRight}" Fill="{StaticResource PrimaryTextBrush}" Stretch="Uniform" Width="13" Height="13"/>
+                                    </Button>
                                 </Grid>
-
-                                <ListBox x:Name="PopularNewListBox"
-                                         ItemsSource="{Binding PopularNewItems}"
-                                         SelectedIndex="{Binding SelectedPopularNewIndex, Mode=TwoWay}"
-                                         ItemContainerStyle="{StaticResource BpPopularCarouselCardItemStyle}"
-                                         ItemTemplate="{StaticResource BpExploreCardTemplate}"
-                                         Padding="6,0"
-                                         IsTabStop="False"
-                                         Focusable="False"
-                                         KeyboardNavigation.DirectionalNavigation="None"
-                                         ClipToBounds="False"
-                                         Background="Transparent" BorderThickness="0"
-                                         ScrollViewer.CanContentScroll="False"
-                                         ScrollViewer.HorizontalScrollBarVisibility="Auto"
-                                         ScrollViewer.VerticalScrollBarVisibility="Disabled"
-                                         PreviewMouseWheel="OnNestedListBoxPreviewMouseWheel"
-                                         SizeChanged="OnPopularNewGridSizeChanged"
-                                         SelectionChanged="OnListBoxSelectionChanged"
-                                         MouseDoubleClick="OnExploreCardDoubleClick">
-                                    <ListBox.ItemsPanel>
-                                        <ItemsPanelTemplate>
-                                            <VirtualizingStackPanel Orientation="Horizontal"/>
-                                        </ItemsPanelTemplate>
-                                    </ListBox.ItemsPanel>
-                                </ListBox>
                             </StackPanel>
 
                             <!-- Sub-block 3B: Resto del catálogo -->
@@ -1355,7 +1649,12 @@
                                 </ItemsControl.ItemsPanel>
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate>
-                                        <Border Height="174" Margin="9" Style="{StaticResource BpSkeletonTileStyle}"/>
+                                        <Border Height="174" Margin="9" Padding="14" Style="{StaticResource BpSkeletonTileStyle}">
+                                            <StackPanel VerticalAlignment="Bottom">
+                                                <Border Height="14" Width="160" CornerRadius="4" Background="#28FFFFFF" HorizontalAlignment="Left" Margin="0,0,0,6"/>
+                                                <Border Height="11" Width="100" CornerRadius="4" Background="#1AFFFFFF" HorizontalAlignment="Left"/>
+                                            </StackPanel>
+                                        </Border>
                                     </DataTemplate>
                                 </ItemsControl.ItemTemplate>
                             </ItemsControl>
@@ -1373,7 +1672,6 @@
                                      Background="Transparent" BorderThickness="0"
                                      ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                                      ScrollViewer.VerticalScrollBarVisibility="Disabled"
-                                     PreviewMouseWheel="OnNestedListBoxPreviewMouseWheel"
                                      SizeChanged="OnCatalogGridSizeChanged"
                                      SelectionChanged="OnListBoxSelectionChanged"
                                      MouseDoubleClick="OnExploreCardDoubleClick">
@@ -1430,32 +1728,28 @@
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>
                                 <StackPanel Orientation="Horizontal" Margin="0,2,18,2" VerticalAlignment="Center">
-                                    <Border Background="#24FFFFFF" BorderBrush="#48FFFFFF" BorderThickness="1"
-                                            Padding="7,2" Margin="0,0,7,0" VerticalAlignment="Center">
+                                    <Border Background="{Binding BadgeBgHex}" BorderBrush="{Binding BadgeBorderHex}"
+                                            Margin="0,0,7,0" VerticalAlignment="Center" SnapsToDevicePixels="True">
                                         <Border.Style>
                                             <Style TargetType="Border">
                                                 <Setter Property="CornerRadius" Value="5"/>
+                                                <Setter Property="Padding" Value="7,2"/>
+                                                <Setter Property="BorderThickness" Value="1,1,1,2"/>
+                                                <Setter Property="Height" Value="22"/>
                                                 <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding IsGamepad}" Value="True">
+                                                    <DataTrigger Binding="{Binding IsCircular}" Value="True">
                                                         <Setter Property="CornerRadius" Value="11"/>
-                                                        <Setter Property="Background" Value="{DynamicResource BpAdaptiveAccentBrush}"/>
-                                                        <Setter Property="BorderBrush" Value="{DynamicResource BpAdaptiveAccentBrush}"/>
+                                                        <Setter Property="Padding" Value="0"/>
+                                                        <Setter Property="MinWidth" Value="22"/>
+                                                        <Setter Property="BorderThickness" Value="1.5"/>
                                                     </DataTrigger>
                                                 </Style.Triggers>
                                             </Style>
                                         </Border.Style>
-                                        <TextBlock Text="{Binding KeyCap}" FontSize="11" FontWeight="Bold">
-                                            <TextBlock.Style>
-                                                <Style TargetType="TextBlock">
-                                                    <Setter Property="Foreground" Value="{StaticResource PrimaryTextBrush}"/>
-                                                    <Style.Triggers>
-                                                        <DataTrigger Binding="{Binding IsGamepad}" Value="True">
-                                                            <Setter Property="Foreground" Value="{DynamicResource BpAdaptiveOnAccentBrush}"/>
-                                                        </DataTrigger>
-                                                    </Style.Triggers>
-                                                </Style>
-                                            </TextBlock.Style>
-                                        </TextBlock>
+                                        <TextBlock Text="{Binding KeyCap}" FontSize="11" FontWeight="Bold"
+                                                   Foreground="{Binding BadgeFgHex}"
+                                                   HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                   TextAlignment="Center"/>
                                     </Border>
                                     <TextBlock Text="{Binding Label}" FontSize="12.5" FontWeight="Medium"
                                                Foreground="#DFDFE8" VerticalAlignment="Center"/>
@@ -1465,19 +1759,9 @@
                     </ItemsControl>
 
                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                        <Border Background="#1CFFFFFF" BorderBrush="#34FFFFFF" BorderThickness="1"
-                                CornerRadius="8" Padding="9,4" Margin="0,0,10,0"
-                                Visibility="{Binding IsControllerConnected, Converter={StaticResource BoolToVisibilityConverter}}">
-                            <StackPanel Orientation="Horizontal">
-                                <Path Data="{StaticResource IconGamepad}" Fill="{DynamicResource BpAdaptiveAccentBrush}"
-                                      Width="13" Height="13" Stretch="Uniform" Margin="0,0,6,0" VerticalAlignment="Center"/>
-                                <TextBlock Text="{DynamicResource String_BigPictureControllerConnected}" FontSize="11.5" FontWeight="SemiBold"
-                                           Foreground="{StaticResource PrimaryTextBrush}" VerticalAlignment="Center"/>
-                            </StackPanel>
-                        </Border>
                         <TextBlock Text="{Binding StatusMessage}" FontSize="12" FontWeight="SemiBold"
                                    Foreground="{DynamicResource BpAdaptiveAccentBrush}" VerticalAlignment="Center"
-                                   MaxWidth="320" TextTrimming="CharacterEllipsis"/>
+                                   MaxWidth="360" TextTrimming="CharacterEllipsis"/>
                     </StackPanel>
                 </Grid>
             </Border>
@@ -1714,18 +1998,9 @@
                         <ItemsControl.ItemTemplate>
                             <DataTemplate>
                                 <Button Command="{Binding DataContext.ExecuteInstanceActionByIdCommand, RelativeSource={RelativeSource AncestorType=Window}}"
-                                        CommandParameter="{Binding Id}" HorizontalContentAlignment="Stretch" Margin="0,0,0,8" Padding="15,12">
-                                    <Button.Style>
-                                        <Style TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
-                                            <Style.Triggers>
-                                                <DataTrigger Binding="{Binding IsFocused}" Value="True">
-                                                    <Setter Property="Background" Value="{DynamicResource BpAdaptiveAccentBrush}"/>
-                                                    <Setter Property="Foreground" Value="{DynamicResource BpAdaptiveOnAccentBrush}"/>
-                                                    <Setter Property="BorderBrush" Value="{StaticResource PrimaryTextBrush}"/>
-                                                </DataTrigger>
-                                            </Style.Triggers>
-                                        </Style>
-                                    </Button.Style>
+                                        CommandParameter="{Binding Id}"
+                                        Style="{StaticResource BpSemanticActionButtonStyle}"
+                                        HorizontalContentAlignment="Stretch" Margin="0,0,0,8" Padding="15,12">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
                                             <ColumnDefinition Width="Auto"/>
@@ -1746,6 +2021,169 @@
                     </ItemsControl>
                 </StackPanel>
             </ScrollViewer>
+        </Border>
+
+        <!-- ═══ OVERLAY 1B: EXPLORE FILTER DRAWER (CATEGORIES & TAGS) ═══ -->
+        <Border x:Name="ExploreFilterDrawerBorder" Background="{StaticResource SurfaceCardBrush}" BorderBrush="{DynamicResource BpAdaptiveAccentBrush}"
+                Padding="24" Panel.ZIndex="50"
+                Visibility="{Binding IsExploreFilterDrawerOpen, Converter={StaticResource BoolToVisibilityConverter}}">
+            <Border.RenderTransform>
+                <TranslateTransform x:Name="ExploreFilterDrawerTranslate"/>
+            </Border.RenderTransform>
+            <Border.Style>
+                <Style TargetType="Border">
+                    <Setter Property="Width" Value="450"/>
+                    <Setter Property="HorizontalAlignment" Value="Right"/>
+                    <Setter Property="VerticalAlignment" Value="Stretch"/>
+                    <Setter Property="BorderThickness" Value="2,0,0,0"/>
+                    <Setter Property="CornerRadius" Value="0"/>
+                    <Style.Triggers>
+                        <DataTrigger Binding="{Binding UsesCenterModal}" Value="True">
+                            <Setter Property="Width" Value="560"/>
+                            <Setter Property="MaxHeight" Value="680"/>
+                            <Setter Property="HorizontalAlignment" Value="Center"/>
+                            <Setter Property="VerticalAlignment" Value="Center"/>
+                            <Setter Property="BorderThickness" Value="2"/>
+                            <Setter Property="CornerRadius" Value="{StaticResource RadiusLg}"/>
+                        </DataTrigger>
+                        <DataTrigger Binding="{Binding UsesBottomSheet}" Value="True">
+                            <Setter Property="Width" Value="840"/>
+                            <Setter Property="MaxHeight" Value="560"/>
+                            <Setter Property="HorizontalAlignment" Value="Center"/>
+                            <Setter Property="VerticalAlignment" Value="Bottom"/>
+                            <Setter Property="Margin" Value="0,0,0,58"/>
+                            <Setter Property="BorderThickness" Value="2"/>
+                            <Setter Property="CornerRadius" Value="{StaticResource RadiusLg}"/>
+                        </DataTrigger>
+                    </Style.Triggers>
+                </Style>
+            </Border.Style>
+
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto"/>
+                    <RowDefinition Height="*"/>
+                    <RowDefinition Height="Auto"/>
+                </Grid.RowDefinitions>
+
+                <Grid Grid.Row="0" Margin="0,0,0,16">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Border Width="34" Height="34" CornerRadius="9" Background="#1EFFFFFF" Margin="0,0,12,0">
+                            <Path Data="{StaticResource IconFilter}" Fill="{DynamicResource BpAdaptiveAccentBrush}" Width="15" Height="15" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <StackPanel VerticalAlignment="Center">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <TextBlock Text="{DynamicResource String_BigPictureExploreFiltersTitle}" FontSize="18" FontWeight="Bold" VerticalAlignment="Center"/>
+                                <Border Background="{DynamicResource BpAdaptiveAccentBrush}" CornerRadius="6" Padding="7,2" Margin="10,0,0,0" VerticalAlignment="Center"
+                                        Visibility="{Binding HasActiveExploreFilters, Converter={StaticResource BoolToVisibilityConverter}}">
+                                    <TextBlock Text="{Binding ActiveExploreFilterCount}" FontSize="11" FontWeight="Bold"
+                                               Foreground="{DynamicResource BpAdaptiveOnAccentBrush}" Typography.NumeralAlignment="Tabular"/>
+                                </Border>
+                            </StackPanel>
+                        </StackPanel>
+                    </StackPanel>
+                    <Button Style="{StaticResource BpIconCircleButton}" Width="32" Height="32" HorizontalAlignment="Right"
+                            Command="{Binding CloseOverlayCommand}">
+                        <Path Data="{StaticResource IconClose}" Fill="{StaticResource PrimaryTextBrush}" Width="10" Height="10" Stretch="Uniform"/>
+                    </Button>
+                </Grid>
+
+                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,0,4,0">
+                    <StackPanel>
+                        <TextBlock Text="{DynamicResource String_BigPictureExploreCategories}" FontSize="11.5" FontWeight="Bold"
+                                   Foreground="{StaticResource SecondaryTextBrush}" Margin="0,0,0,10"/>
+
+                        <ItemsControl ItemsSource="{Binding ExploreCategoryOptions}" Margin="0,0,0,18">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <WrapPanel/>
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Button Command="{Binding DataContext.ToggleExploreFilterItemCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                            CommandParameter="{Binding}" Margin="0,0,8,8">
+                                        <Button.Style>
+                                            <Style TargetType="Button" BasedOn="{StaticResource BpChipButton}">
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsSelected}" Value="True">
+                                                        <Setter Property="Background" Value="{DynamicResource BpAdaptiveAccentBrush}"/>
+                                                        <Setter Property="Foreground" Value="{DynamicResource BpAdaptiveOnAccentBrush}"/>
+                                                        <Setter Property="BorderBrush" Value="{DynamicResource BpAdaptiveAccentBrush}"/>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding IsFocused}" Value="True">
+                                                        <Setter Property="BorderBrush" Value="#FFFFFF"/>
+                                                        <Setter Property="BorderThickness" Value="2"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Button.Style>
+                                        <StackPanel Orientation="Horizontal">
+                                            <Path Data="{StaticResource IconCheck}" Width="11" Height="11" Stretch="Uniform" Margin="0,0,6,0" VerticalAlignment="Center"
+                                                  Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                  Visibility="{Binding IsSelected, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                            <TextBlock Text="{Binding Label}"/>
+                                        </StackPanel>
+                                    </Button>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+
+                        <Border Height="1" Background="#1EFFFFFF" Margin="0,0,0,16"/>
+
+                        <TextBlock Text="{DynamicResource String_BigPictureExploreTags}" FontSize="11.5" FontWeight="Bold"
+                                   Foreground="{StaticResource SecondaryTextBrush}" Margin="0,0,0,10"/>
+
+                        <ItemsControl ItemsSource="{Binding ExploreTagOptions}">
+                            <ItemsControl.ItemsPanel>
+                                <ItemsPanelTemplate>
+                                    <WrapPanel/>
+                                </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate>
+                                    <Button Command="{Binding DataContext.ToggleExploreFilterItemCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                            CommandParameter="{Binding}" Margin="0,0,8,8">
+                                        <Button.Style>
+                                            <Style TargetType="Button" BasedOn="{StaticResource BpChipButton}">
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding IsSelected}" Value="True">
+                                                        <Setter Property="Background" Value="{DynamicResource BpAdaptiveAccentBrush}"/>
+                                                        <Setter Property="Foreground" Value="{DynamicResource BpAdaptiveOnAccentBrush}"/>
+                                                        <Setter Property="BorderBrush" Value="{DynamicResource BpAdaptiveAccentBrush}"/>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding IsFocused}" Value="True">
+                                                        <Setter Property="BorderBrush" Value="#FFFFFF"/>
+                                                        <Setter Property="BorderThickness" Value="2"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Button.Style>
+                                        <StackPanel Orientation="Horizontal">
+                                            <Path Data="{StaticResource IconCheck}" Width="10" Height="10" Stretch="Uniform" Margin="0,0,6,0" VerticalAlignment="Center"
+                                                  Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                                  Visibility="{Binding IsSelected, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                            <TextBlock Text="{Binding Label}"/>
+                                        </StackPanel>
+                                    </Button>
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                    </StackPanel>
+                </ScrollViewer>
+
+                <Border Grid.Row="2" BorderBrush="#1EFFFFFF" BorderThickness="0,1,0,0" Padding="0,14,0,0" Margin="0,12,0,0"
+                        Visibility="{Binding HasActiveExploreFilters, Converter={StaticResource BoolToVisibilityConverter}}">
+                    <Button Command="{Binding ClearExploreFiltersCommand}"
+                            Style="{StaticResource BpSemanticActionButtonStyle}"
+                            HorizontalContentAlignment="Center" Padding="14,10">
+                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                            <Path Data="{StaticResource IconClose}" Fill="{StaticResource DangerBrush}" Width="11" Height="11" Stretch="Uniform" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                            <TextBlock Text="{DynamicResource String_BigPictureExploreClearFilters}" Foreground="{StaticResource DangerBrush}" FontSize="13" FontWeight="SemiBold"/>
+                        </StackPanel>
+                    </Button>
+                </Border>
+            </Grid>
         </Border>
 
         <!-- ═══ OVERLAY 2: EXPLORE INSTALL SHEET ═══ -->
@@ -1890,6 +2328,106 @@
                         </DataTemplate>
                     </ItemsControl.ItemTemplate>
                 </ItemsControl>
+            </StackPanel>
+        </Border>
+
+        <!-- ═══ OVERLAY 4: STEAM-STYLE POWER & EXIT MENU ═══ -->
+        <Border x:Name="PowerMenuBorder" Width="460" HorizontalAlignment="Center" VerticalAlignment="Center" Panel.ZIndex="60"
+                Background="{StaticResource SurfaceCardBrush}" BorderBrush="{DynamicResource BpAdaptiveAccentBrush}"
+                BorderThickness="2" CornerRadius="{StaticResource RadiusLg}" Padding="24"
+                Visibility="{Binding IsPowerMenuOpen, Converter={StaticResource BoolToVisibilityConverter}}">
+            <Border.RenderTransform>
+                <TranslateTransform x:Name="PowerMenuTranslate"/>
+            </Border.RenderTransform>
+            <Border.Effect>
+                <DropShadowEffect BlurRadius="32" ShadowDepth="10" Opacity="0.62" Color="#000000"/>
+            </Border.Effect>
+            <StackPanel>
+                <Grid Margin="0,0,0,16">
+                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                        <Path Data="{StaticResource IconPower}" Fill="{DynamicResource BpAdaptiveAccentBrush}"
+                              Width="16" Height="16" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                        <TextBlock Text="{DynamicResource String_BigPicturePowerMenuTitle}" FontSize="17" FontWeight="Bold" VerticalAlignment="Center"/>
+                    </StackPanel>
+                    <Button Style="{StaticResource BpIconCircleButton}" Width="30" Height="30" HorizontalAlignment="Right"
+                            Command="{Binding CloseOverlayCommand}">
+                        <Path Data="{StaticResource IconClose}" Fill="{StaticResource PrimaryTextBrush}" Width="10" Height="10" Stretch="Uniform"/>
+                    </Button>
+                </Grid>
+
+                <ItemsControl ItemsSource="{Binding PowerMenuActions}"
+                              Visibility="{Binding IsPowerMenuListVisible, Converter={StaticResource BoolToVisibilityConverter}}">
+                    <ItemsControl.ItemTemplate>
+                        <DataTemplate>
+                            <Button Command="{Binding DataContext.ExecutePowerMenuActionCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                    CommandParameter="{Binding}"
+                                    Style="{StaticResource BpSemanticActionButtonStyle}"
+                                    HorizontalContentAlignment="Stretch" Margin="0,0,0,10" Padding="15,12">
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Path Grid.Column="0" Data="{Binding IconKey, Converter={StaticResource ResourceKeyConverter}}"
+                                          Fill="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"
+                                          Width="15" Height="15" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,12,0"/>
+                                    <StackPanel Grid.Column="1">
+                                        <TextBlock Text="{Binding Label}" FontSize="14" FontWeight="SemiBold"/>
+                                        <TextBlock Text="{Binding Subtitle}" FontSize="11.5" Opacity="0.86" TextWrapping="Wrap"
+                                                   Visibility="{Binding HasSubtitle, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                                    </StackPanel>
+                                </Grid>
+                            </Button>
+                        </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                </ItemsControl>
+
+                <!-- Hold-to-Confirm PC Shutdown Panel -->
+                <StackPanel Visibility="{Binding IsShutdownConfirmOpen, Converter={StaticResource BoolToVisibilityConverter}}">
+                    <Border Background="{StaticResource DangerBgBrush}" BorderBrush="{StaticResource DangerBorderBrush}"
+                            BorderThickness="1" CornerRadius="{StaticResource RadiusMd}" Padding="14,12" Margin="0,0,0,14">
+                        <TextBlock Text="{DynamicResource String_BigPicturePowerShutdownHoldDesc}"
+                                   FontSize="13" Foreground="#FEE2E2" TextWrapping="Wrap"/>
+                    </Border>
+
+                    <Border x:Name="ShutdownHoldButton"
+                            Height="54" CornerRadius="10" Background="#2AEF4444"
+                            BorderBrush="{StaticResource DangerBrush}" BorderThickness="2"
+                            ClipToBounds="True" Cursor="Hand" SnapsToDevicePixels="True"
+                            PreviewMouseLeftButtonDown="OnShutdownHoldMouseDown"
+                            PreviewMouseLeftButtonUp="OnShutdownHoldMouseUp"
+                            MouseLeave="OnShutdownHoldMouseLeave"
+                            LostMouseCapture="OnShutdownHoldLostCapture">
+                        <Grid>
+                            <Border HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+                                    Background="{StaticResource DangerBrush}" RenderTransformOrigin="0,0.5"
+                                    IsHitTestVisible="False">
+                                <Border.RenderTransform>
+                                    <ScaleTransform ScaleX="{Binding ShutdownHoldProgressFraction}" ScaleY="1"/>
+                                </Border.RenderTransform>
+                            </Border>
+
+                            <Grid Margin="16,0" IsHitTestVisible="False">
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" HorizontalAlignment="Left">
+                                    <Path Data="{StaticResource IconPower}" Fill="#FFFFFF"
+                                          Width="16" Height="16" Stretch="Uniform" VerticalAlignment="Center" Margin="0,0,10,0"/>
+                                    <TextBlock Text="{Binding ShutdownHoldButtonPrompt}"
+                                               FontSize="14" FontWeight="Bold" Foreground="#FFFFFF" VerticalAlignment="Center"/>
+                                </StackPanel>
+                                <TextBlock Text="{Binding ShutdownHoldPercentText}"
+                                           FontSize="13" FontWeight="Bold" Foreground="#FFFFFF"
+                                           Typography.NumeralAlignment="Tabular"
+                                           HorizontalAlignment="Right" VerticalAlignment="Center"
+                                           Visibility="{Binding HasShutdownHoldProgress, Converter={StaticResource BoolToVisibilityConverter}}"/>
+                            </Grid>
+                        </Grid>
+                    </Border>
+
+                    <Button Style="{StaticResource SecondaryButton}"
+                            Command="{Binding CancelShutdownConfirmCommand}"
+                            Content="{DynamicResource String_BigPictureHoldCancel}"
+                            HorizontalAlignment="Stretch" Padding="14,11" Margin="0,12,0,0" FontWeight="SemiBold"/>
+                </StackPanel>
             </StackPanel>
         </Border>
     </Grid>

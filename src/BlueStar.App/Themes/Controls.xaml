@@ -876,16 +876,19 @@
             <Setter.Value>
                 <ControlTemplate TargetType="Thumb">
                     <Border x:Name="ThumbBorder"
-                            Background="#2C3246"
+                            Background="#3A435C"
+                            Opacity="0.72"
                             CornerRadius="4"
-                            Margin="1,2"
+                            Margin="1,0"
                             SnapsToDevicePixels="True"/>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
-                            <Setter TargetName="ThumbBorder" Property="Background" Value="#444E6D"/>
+                            <Setter TargetName="ThumbBorder" Property="Background" Value="#556386"/>
+                            <Setter TargetName="ThumbBorder" Property="Opacity" Value="0.95"/>
                         </Trigger>
                         <Trigger Property="IsDragging" Value="True">
-                            <Setter TargetName="ThumbBorder" Property="Background" Value="#5C6993"/>
+                            <Setter TargetName="ThumbBorder" Property="Background" Value="#6F80AD"/>
+                            <Setter TargetName="ThumbBorder" Property="Opacity" Value="1.0"/>
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -900,16 +903,19 @@
             <Setter.Value>
                 <ControlTemplate TargetType="Thumb">
                     <Border x:Name="ThumbBorder"
-                            Background="#2C3246"
+                            Background="#3A435C"
+                            Opacity="0.72"
                             CornerRadius="4"
-                            Margin="2,1"
+                            Margin="0,1"
                             SnapsToDevicePixels="True"/>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsMouseOver" Value="True">
-                            <Setter TargetName="ThumbBorder" Property="Background" Value="#444E6D"/>
+                            <Setter TargetName="ThumbBorder" Property="Background" Value="#556386"/>
+                            <Setter TargetName="ThumbBorder" Property="Opacity" Value="0.95"/>
                         </Trigger>
                         <Trigger Property="IsDragging" Value="True">
-                            <Setter TargetName="ThumbBorder" Property="Background" Value="#5C6993"/>
+                            <Setter TargetName="ThumbBorder" Property="Background" Value="#6F80AD"/>
+                            <Setter TargetName="ThumbBorder" Property="Opacity" Value="1.0"/>
                         </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -918,18 +924,8 @@
     </Style>
 
     <ControlTemplate x:Key="VerticalScrollBarTemplate" TargetType="ScrollBar">
-        <Grid Background="#0E1017" Width="10" SnapsToDevicePixels="True">
-            <Grid.RowDefinitions>
-                <RowDefinition Height="12"/>
-                <RowDefinition Height="*"/>
-                <RowDefinition Height="12"/>
-            </Grid.RowDefinitions>
-            <RepeatButton Grid.Row="0"
-                          Style="{StaticResource ModernScrollBarArrowButton}"
-                          Command="ScrollBar.LineUpCommand"
-                          Content="M 0 4 L 4 0 L 8 4 Z"
-                          Height="12"/>
-            <Track x:Name="PART_Track" Grid.Row="1" IsDirectionReversed="True">
+        <Grid Background="Transparent" Width="8" SnapsToDevicePixels="True">
+            <Track x:Name="PART_Track" IsDirectionReversed="True">
                 <Track.DecreaseRepeatButton>
                     <RepeatButton Style="{StaticResource ModernScrollBarPageButton}" Command="ScrollBar.PageUpCommand"/>
                 </Track.DecreaseRepeatButton>
@@ -940,27 +936,12 @@
                     <RepeatButton Style="{StaticResource ModernScrollBarPageButton}" Command="ScrollBar.PageDownCommand"/>
                 </Track.IncreaseRepeatButton>
             </Track>
-            <RepeatButton Grid.Row="2"
-                          Style="{StaticResource ModernScrollBarArrowButton}"
-                          Command="ScrollBar.LineDownCommand"
-                          Content="M 0 0 L 4 4 L 8 0 Z"
-                          Height="12"/>
         </Grid>
     </ControlTemplate>
 
     <ControlTemplate x:Key="HorizontalScrollBarTemplate" TargetType="ScrollBar">
-        <Grid Background="#0E1017" Height="10" SnapsToDevicePixels="True">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="12"/>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="12"/>
-            </Grid.ColumnDefinitions>
-            <RepeatButton Grid.Column="0"
-                          Style="{StaticResource ModernScrollBarArrowButton}"
-                          Command="ScrollBar.LineLeftCommand"
-                          Content="M 4 0 L 0 4 L 4 8 Z"
-                          Width="12"/>
-            <Track x:Name="PART_Track" Grid.Column="1" IsDirectionReversed="False">
+        <Grid Background="Transparent" Height="8" SnapsToDevicePixels="True">
+            <Track x:Name="PART_Track" IsDirectionReversed="False">
                 <Track.DecreaseRepeatButton>
                     <RepeatButton Style="{StaticResource ModernScrollBarPageButton}" Command="ScrollBar.PageLeftCommand"/>
                 </Track.DecreaseRepeatButton>
@@ -971,11 +952,6 @@
                     <RepeatButton Style="{StaticResource ModernScrollBarPageButton}" Command="ScrollBar.PageRightCommand"/>
                 </Track.IncreaseRepeatButton>
             </Track>
-            <RepeatButton Grid.Column="2"
-                          Style="{StaticResource ModernScrollBarArrowButton}"
-                          Command="ScrollBar.LineRightCommand"
-                          Content="M 0 0 L 4 4 L 0 8 Z"
-                          Width="12"/>
         </Grid>
     </ControlTemplate>
 
@@ -989,12 +965,12 @@
         <Style.Triggers>
             <Trigger Property="Orientation" Value="Horizontal">
                 <Setter Property="Template" Value="{StaticResource HorizontalScrollBarTemplate}"/>
-                <Setter Property="Height" Value="10"/>
+                <Setter Property="Height" Value="8"/>
                 <Setter Property="Width" Value="Auto"/>
             </Trigger>
             <Trigger Property="Orientation" Value="Vertical">
                 <Setter Property="Template" Value="{StaticResource VerticalScrollBarTemplate}"/>
-                <Setter Property="Width" Value="10"/>
+                <Setter Property="Width" Value="8"/>
                 <Setter Property="Height" Value="Auto"/>
             </Trigger>
         </Style.Triggers>

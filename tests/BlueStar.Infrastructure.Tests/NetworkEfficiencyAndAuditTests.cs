@@ -27,6 +27,7 @@ namespace BlueStar.Infrastructure.Tests;
 /// Unit and integration test suite verifying network efficiency, deduplication,
 /// caching resilience, circuit-breaker behavior, and zero redundant traffic in BlueStar v1.3.
 /// </summary>
+[Collection("CommunityStatsEnv")]
 public class NetworkEfficiencyAndAuditTests : IDisposable
 {
     private readonly string _testDir;
@@ -1184,15 +1185,26 @@ public class NetworkEfficiencyAndAuditTests : IDisposable
                 };
             }
 
-            // 2. Cloudflare Worker (Explore feeds)
-            if (uri.Contains("bluestar-api-worker.blustar.workers.dev/api/stats/trending") ||
-                uri.Contains("bluestar-api-worker.blustar.workers.dev/api/stats/most-played") ||
-                uri.Contains("bluestar-api-worker.blustar.workers.dev/api/steam/lists"))
+            // 2. Cloudflare Worker (Community trending & most-played feeds only; Steam lists go directly to Steam)
+            if (uri.Contains("/api/stats/trending") ||
+                uri.Contains("/api/stats/most-played"))
             {
                 var dummyItems = string.Join(",", Enumerable.Range(1, 25).Select(i => $"{{\"appId\":{700 + i},\"name\":\"Game {i}\"}}"));
                 return new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StringContent($"{{\"success\":true,\"results\":[{dummyItems}]}}", Encoding.UTF8, "application/json")
+                };
+            }
+
+            // 2b. Steam Store direct search lists (0 Cloudflare Worker calls)
+            if (uri.Contains("store.steampowered.com/search/results"))
+            {
+                var htmlItems = string.Concat(Enumerable.Range(1, 25).Select(i =>
+                    $"<a data-ds-appid=\"{700 + i}\"><span class=\"title\">Game {i}</span><span class=\"platform_img win\"></span></a>"));
+                var json = System.Text.Json.JsonSerializer.Serialize(new { results_html = htmlItems });
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(json, Encoding.UTF8, "application/json")
                 };
             }
 
@@ -1257,7 +1269,23 @@ public class NetworkEfficiencyAndAuditTests : IDisposable
         var archiveParser = new Mock<IDepotBoxArchiveParser>();
 
         var updateService = new BlueStar.Infrastructure.Update.GitHubUpdateService(httpClient, NullLogger<BlueStar.Infrastructure.Update.GitHubUpdateService>.Instance, cacheService, coordinator, metrics);
-        var communityStats = new CommunityStatsService(httpClient, cacheService, settingsService, NullLogger<CommunityStatsService>.Instance);
+        CommunityStatsService communityStats;
+        var origStatsUrl = Environment.GetEnvironmentVariable("BLUESTAR_COMMUNITY_STATS_URL");
+        Environment.SetEnvironmentVariable("BLUESTAR_COMMUNITY_STATS_URL", "https://bluestar-api-worker.blustar.workers.dev");
+        try
+        {
+            CommunityStatsService.ResetCircuit();
+            communityStats = new CommunityStatsService(
+                httpClient,
+                cacheService,
+                settingsService,
+                NullLogger<CommunityStatsService>.Instance,
+                recommendedStorePath: Path.Combine(testDir, "community_recommended.json"));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("BLUESTAR_COMMUNITY_STATS_URL", origStatsUrl);
+        }
         var steamClient = new SteamStoreApiClient(httpClient, NullLogger<SteamStoreApiClient>.Instance, cacheService, coordinator, metrics);
         var depotBox = new BlueStar.Infrastructure.DepotBox.DepotBoxApiClient(httpClient, authService.Object, NullLogger<BlueStar.Infrastructure.DepotBox.DepotBoxApiClient>.Instance, null, cacheService, coordinator, metrics);
         var onlineFix = new BlueStar.Infrastructure.Providers.Fixes.OnlineFixProvider(httpClient, NullLogger<BlueStar.Infrastructure.Providers.Fixes.OnlineFixProvider>.Instance, cacheService, coordinator, metrics);
@@ -1289,7 +1317,10 @@ public class NetworkEfficiencyAndAuditTests : IDisposable
         await communityStats.GetSteamDbListAsync("trending");
         await communityStats.GetSteamDbListAsync("top_sellers");
         await communityStats.GetSteamDbListAsync("top_rated");
-        (handler.Requests.Count - startHttp).Should().Be(6, "Cold Explore: 6 category requests to Cloudflare worker");
+        var coldExploreRequests = handler.Requests.Skip(startHttp).Select(r => r.RequestUri?.ToString() ?? string.Empty).ToList();
+        coldExploreRequests.Count.Should().Be(6, "Cold Explore: 2 Worker community feeds + 4 direct Steam lists");
+        coldExploreRequests.Count(r => r.Contains("/api/steam/lists", StringComparison.OrdinalIgnoreCase)).Should().Be(0, "Steam lists must bypass Cloudflare Workers");
+        coldExploreRequests.Count(r => r.Contains("/api/stats/", StringComparison.OrdinalIgnoreCase)).Should().BeLessThanOrEqualTo(2);
 
         startHttp = handler.Requests.Count;
         await communityStats.GetTrendingBlueStarAsync();

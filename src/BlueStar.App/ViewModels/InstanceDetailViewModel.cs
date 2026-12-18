@@ -3347,8 +3347,11 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             }
             else
             {
+                bool actuallyRunning = _gameLauncher.IsRunning(targetId);
+                if (!actuallyRunning && refreshed.Status == InstanceStatus.Running)
+                    refreshed = refreshed with { Status = InstanceStatus.Ready };
                 Instance = refreshed;
-                IsGameRunning = _gameLauncher.IsRunning(targetId) || refreshed.Status == InstanceStatus.Running;
+                IsGameRunning = actuallyRunning;
                 NotifyOverviewProps();
             }
             ActiveJob = _downloadQueueManager.Queue.FirstOrDefault(j => j.Instance.Id == Instance.Id);
@@ -4036,6 +4039,11 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
             }
 
             IsGameRunning = _gameLauncher.IsRunning(Instance.Id);
+            if (!IsGameRunning && Instance.Status == InstanceStatus.Running)
+            {
+                Instance = Instance with { Status = InstanceStatus.Ready };
+                _ = _instanceManager.UpdateAsync(Instance, CancellationToken.None);
+            }
             ActiveJob = _downloadQueueManager.Queue.FirstOrDefault(j => j.Instance.Id == Instance.Id);
             NotifyDownloadProps();
         }

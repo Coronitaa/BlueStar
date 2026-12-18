@@ -74,8 +74,18 @@ public partial class BigPictureWindow : Window
     }
 
     private readonly BigPictureViewModel _vm;
+    private readonly System.Windows.Threading.DispatcherTimer _popularAutoScrollTimer;
+    private readonly System.Windows.Threading.DispatcherTimer _popularResumeTimer;
+    private readonly System.Windows.Threading.DispatcherTimer _shutdownHoldTimer;
+    private long _lastShutdownTickMs;
+    private bool _isPopularHovered;
+    private bool _isPopularInteractionPause;
+    private bool _isPopularFocusPaused;
+    private bool _suppressExploreFocusPause;
+    private bool _isPopularInViewport;
     private long _lastNavKeyTickMs;
     private Point _lastMousePt = new(-100, -100);
+    private bool _hasInitialMousePt;
     private bool _isClosingAnimated;
 
     public BigPictureWindow(BigPictureViewModel vm)
@@ -84,20 +94,58 @@ public partial class BigPictureWindow : Window
         _vm = vm;
         DataContext = vm;
         BindAdaptiveResources();
+
+        _popularAutoScrollTimer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Render)
+        {
+            Interval = TimeSpan.FromMilliseconds(25)
+        };
+        _popularAutoScrollTimer.Tick += OnPopularAutoScrollTick;
+
+        _popularResumeTimer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Normal)
+        {
+            Interval = TimeSpan.FromMilliseconds(1600)
+        };
+        _popularResumeTimer.Tick += (_, _) =>
+        {
+            _popularResumeTimer.Stop();
+            _isPopularInteractionPause = false;
+            EvaluatePopularAutoScroll();
+        };
+
+        _shutdownHoldTimer = new System.Windows.Threading.DispatcherTimer(System.Windows.Threading.DispatcherPriority.Render)
+        {
+            Interval = TimeSpan.FromMilliseconds(16)
+        };
+        _shutdownHoldTimer.Tick += OnShutdownHoldTick;
+
         vm.OnExitRequested = RequestAnimatedClose;
         vm.OnScrollToSectionRequested = ScrollToSection;
         vm.OnScrollItemIntoViewRequested = ScrollItemIntoView;
         vm.OnScrollPopularCarouselRequested = idx => ScrollHorizontalContainerToIndex(PopularNewListBox, idx);
         vm.PropertyChanged += OnViewModelPropertyChanged;
 
+        StateChanged += (_, _) => EvaluatePopularAutoScroll();
+        SizeChanged += (_, _) => UpdatePopularViewportState();
+        IsVisibleChanged += (_, _) => EvaluatePopularAutoScroll();
+        Activated += (_, _) => _vm.IsWindowActive = true;
+        Deactivated += (_, _) =>
+        {
+            _vm.IsWindowActive = false;
+            _vm.SetShutdownHoldActive(false);
+        };
+
         Loaded += async (_, _) =>
         {
             ApplyAdaptiveColors(immediate: true);
             AnimateWindowEntrance();
             await vm.InitializeAsync().ConfigureAwait(true);
+            UpdatePopularViewportState();
         };
         Closed += (_, _) =>
         {
+            _popularAutoScrollTimer.Stop();
+            _popularResumeTimer.Stop();
+            _shutdownHoldTimer.Stop();
             vm.OnScrollToSectionRequested = null;
             vm.OnScrollItemIntoViewRequested = null;
             vm.OnScrollPopularCarouselRequested = null;
@@ -202,9 +250,45 @@ public partial class BigPictureWindow : Window
         else if (e.PropertyName == nameof(BigPictureViewModel.ActiveOverlay))
         {
             if (!Dispatcher.CheckAccess())
-                Dispatcher.BeginInvoke(AnimateActiveOverlayEntrance);
+                Dispatcher.BeginInvoke(() =>
+                {
+                    AnimateActiveOverlayEntrance();
+                    EvaluatePopularAutoScroll();
+                });
             else
+            {
                 AnimateActiveOverlayEntrance();
+                EvaluatePopularAutoScroll();
+            }
+        }
+        else if (e.PropertyName is nameof(BigPictureViewModel.ActiveFocusZone) or nameof(BigPictureViewModel.HasPopularNewItems))
+        {
+            if (!Dispatcher.CheckAccess())
+                Dispatcher.BeginInvoke(() =>
+                {
+                    if (_vm.ActiveFocusZone != "PopularNew")
+                    {
+                        _isPopularFocusPaused = false;
+                        if (!_isPopularHovered) _isPopularInteractionPause = false;
+                    }
+                    UpdatePopularViewportState();
+                });
+            else
+            {
+                if (_vm.ActiveFocusZone != "PopularNew")
+                {
+                    _isPopularFocusPaused = false;
+                    if (!_isPopularHovered) _isPopularInteractionPause = false;
+                }
+                UpdatePopularViewportState();
+            }
+        }
+        else if (e.PropertyName is nameof(BigPictureViewModel.IsShutdownHoldActive) or nameof(BigPictureViewModel.IsShutdownConfirmOpen))
+        {
+            if (!Dispatcher.CheckAccess())
+                Dispatcher.BeginInvoke(UpdateShutdownHoldTimer);
+            else
+                UpdateShutdownHoldTimer();
         }
         else if (e.PropertyName == nameof(BigPictureViewModel.IsActivityDropdownOpen) && _vm.IsActivityDropdownOpen)
         {
@@ -218,11 +302,29 @@ public partial class BigPictureWindow : Window
     private void AnimateActiveOverlayEntrance()
     {
         if (_vm.IsInstanceDrawerOpen)
-            AnimateElementPop(InstanceDrawerBorder, InstanceDrawerTranslate, fromX: _vm.UsesRightDrawer ? 36 : 0, fromY: _vm.UsesBottomSheet ? 32 : 12);
+        {
+            double fromX = _vm.UsesRightDrawer ? 48 : 0;
+            double fromY = _vm.UsesRightDrawer ? 0 : (_vm.UsesBottomSheet ? 36 : 14);
+            AnimateElementPop(InstanceDrawerBorder, InstanceDrawerTranslate, fromX: fromX, fromY: fromY);
+        }
+        else if (_vm.IsExploreFilterDrawerOpen)
+        {
+            double fromX = _vm.UsesRightDrawer ? 48 : 0;
+            double fromY = _vm.UsesRightDrawer ? 0 : (_vm.UsesBottomSheet ? 36 : 14);
+            AnimateElementPop(ExploreFilterDrawerBorder, ExploreFilterDrawerTranslate, fromX: fromX, fromY: fromY);
+        }
         else if (_vm.IsCatalogSheetOpen)
+        {
             AnimateElementPop(CatalogSheetBorder, CatalogSheetTranslate, fromY: 16);
+        }
         else if (_vm.IsVirtualKeyboardOpen)
+        {
             AnimateElementPop(OskBorder, OskTranslate, fromY: 28);
+        }
+        else if (_vm.IsPowerMenuOpen)
+        {
+            AnimateElementPop(PowerMenuBorder, PowerMenuTranslate, fromY: 16);
+        }
     }
 
     private void AnimateElementPop(UIElement target, TranslateTransform? translate, double fromX = 0, double fromY = 0)
@@ -230,7 +332,13 @@ public partial class BigPictureWindow : Window
         if (!_vm.BackdropAnimated || !MotionPolicy.IsEnabled)
         {
             target.Opacity = 1.0;
-            if (translate != null) { translate.X = 0; translate.Y = 0; }
+            if (translate != null)
+            {
+                translate.BeginAnimation(TranslateTransform.XProperty, null);
+                translate.BeginAnimation(TranslateTransform.YProperty, null);
+                translate.X = 0;
+                translate.Y = 0;
+            }
             return;
         }
 
@@ -240,9 +348,24 @@ public partial class BigPictureWindow : Window
         if (translate != null)
         {
             if (Math.Abs(fromX) > 0.1)
+            {
                 translate.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(fromX, 0.0, dur) { EasingFunction = ease });
+            }
+            else
+            {
+                translate.BeginAnimation(TranslateTransform.XProperty, null);
+                translate.X = 0;
+            }
+
             if (Math.Abs(fromY) > 0.1)
+            {
                 translate.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(fromY, 0.0, dur) { EasingFunction = ease });
+            }
+            else
+            {
+                translate.BeginAnimation(TranslateTransform.YProperty, null);
+                translate.Y = 0;
+            }
         }
     }
 
@@ -295,6 +418,9 @@ public partial class BigPictureWindow : Window
 
     private void ScrollToSection(string section)
     {
+        if (section == "explore")
+            _suppressExploreFocusPause = true;
+
         FrameworkElement? target = section switch
         {
             "installed" => SecInstalled.Visibility == Visibility.Visible ? SecInstalled : SecRecent,
@@ -330,7 +456,24 @@ public partial class BigPictureWindow : Window
             if (lb == null) return;
 
             if (zone is "Recent" or "PopularNew")
-                ScrollHorizontalContainerToIndex(lb, index);
+            {
+                if (zone == "PopularNew")
+                {
+                    if (_suppressExploreFocusPause)
+                    {
+                        _suppressExploreFocusPause = false;
+                    }
+                    else
+                    {
+                        _isPopularFocusPaused = true;
+                        ScrollHorizontalContainerToIndex(lb, index);
+                    }
+                }
+                else
+                {
+                    ScrollHorizontalContainerToIndex(lb, index);
+                }
+            }
 
             if (zone == "Recent")
             {
@@ -368,30 +511,45 @@ public partial class BigPictureWindow : Window
 
     private void ScrollHorizontalContainerToIndex(ListBox lb, int index)
     {
+        if (ReferenceEquals(lb, PopularNewListBox))
+            _popularAutoScrollTimer.Stop();
+
         var innerSv = FindVisualChild<ScrollViewer>(lb);
         if (innerSv == null) return;
 
+        lb.UpdateLayout();
         FrameworkElement? container = lb.ItemContainerGenerator.ContainerFromIndex(index) as FrameworkElement;
         double targetX;
-        if (container != null && container.ActualWidth > 0)
+        if (container != null && container.ActualWidth > 0 && innerSv.ViewportWidth > 0)
         {
-            double relX = container.TranslatePoint(new Point(0, 0), innerSv).X;
-            targetX = innerSv.HorizontalOffset + relX - Math.Max(24, (innerSv.ViewportWidth - container.ActualWidth) * 0.35);
+            double relLeft = container.TranslatePoint(new Point(0, 0), innerSv).X;
+            double relRight = relLeft + container.ActualWidth;
+            const double pad = 28.0;
+
+            if (relLeft < pad)
+                targetX = innerSv.HorizontalOffset + relLeft - pad;
+            else if (relRight > innerSv.ViewportWidth - pad)
+                targetX = innerSv.HorizontalOffset + (relRight - innerSv.ViewportWidth + pad);
+            else
+                targetX = innerSv.HorizontalOffset;
         }
         else
         {
-            targetX = Math.Max(0, index * 220.0 - 120.0);
+            targetX = Math.Max(0, index * 450.0 - 140.0);
         }
 
         targetX = Math.Clamp(targetX, 0, Math.Max(0, innerSv.ScrollableWidth));
+        if (Math.Abs(targetX - innerSv.HorizontalOffset) < 1.0)
+            return;
+
         if (!_vm.BackdropAnimated || !MotionPolicy.IsEnabled || !IsVisible)
         {
-            innerSv.BeginAnimation(AnimatedHorizontalOffsetProperty, null);
+            DetachHorizontalAnimation(innerSv);
             innerSv.ScrollToHorizontalOffset(targetX);
             return;
         }
 
-        var anim = new DoubleAnimation(innerSv.HorizontalOffset, targetX, TimeSpan.FromMilliseconds(210))
+        var anim = new DoubleAnimation(innerSv.HorizontalOffset, targetX, TimeSpan.FromMilliseconds(220))
         {
             EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
         };
@@ -403,7 +561,7 @@ public partial class BigPictureWindow : Window
         double clamped = Math.Clamp(targetY, 0, Math.Max(0, MainScrollViewer.ScrollableHeight));
         if (!_vm.BackdropAnimated || !MotionPolicy.IsEnabled || !IsVisible)
         {
-            MainScrollViewer.BeginAnimation(AnimatedVerticalOffsetProperty, null);
+            DetachVerticalAnimation(MainScrollViewer);
             MainScrollViewer.ScrollToVerticalOffset(clamped);
             return;
         }
@@ -413,6 +571,22 @@ public partial class BigPictureWindow : Window
             EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
         };
         MainScrollViewer.BeginAnimation(AnimatedVerticalOffsetProperty, anim);
+    }
+
+    private static void DetachHorizontalAnimation(ScrollViewer sv)
+    {
+        double current = sv.HorizontalOffset;
+        sv.SetValue(AnimatedHorizontalOffsetProperty, current);
+        sv.BeginAnimation(AnimatedHorizontalOffsetProperty, null);
+        sv.ScrollToHorizontalOffset(current);
+    }
+
+    private static void DetachVerticalAnimation(ScrollViewer sv)
+    {
+        double current = sv.VerticalOffset;
+        sv.SetValue(AnimatedVerticalOffsetProperty, current);
+        sv.BeginAnimation(AnimatedVerticalOffsetProperty, null);
+        sv.ScrollToVerticalOffset(current);
     }
 
     private static T? FindVisualChild<T>(DependencyObject root) where T : DependencyObject
@@ -444,24 +618,148 @@ public partial class BigPictureWindow : Window
             _vm.ActiveScrollSection = "installed";
         else
             _vm.ActiveScrollSection = "recent";
+
+        UpdatePopularViewportState();
+    }
+
+    private void UpdatePopularViewportState()
+    {
+        if (!IsLoaded || PopularCarouselContainer == null || MainScrollViewer.ActualHeight <= 0)
+        {
+            _isPopularInViewport = false;
+            EvaluatePopularAutoScroll();
+            return;
+        }
+
+        try
+        {
+            if (PopularCarouselContainer.Visibility != Visibility.Visible || !_vm.HasPopularNewItems)
+            {
+                _isPopularInViewport = false;
+                EvaluatePopularAutoScroll();
+                return;
+            }
+
+            var topLeft = PopularCarouselContainer.TranslatePoint(new Point(0, 0), MainScrollViewer);
+            double h = Math.Max(PopularCarouselContainer.ActualHeight, 234);
+            _isPopularInViewport = (topLeft.Y + h) > 0 && topLeft.Y < MainScrollViewer.ActualHeight;
+        }
+        catch
+        {
+            _isPopularInViewport = false;
+        }
+
+        EvaluatePopularAutoScroll();
+    }
+
+    private void EvaluatePopularAutoScroll()
+    {
+        bool shouldRun = IsLoaded
+            && IsVisible
+            && WindowState != WindowState.Minimized
+            && !_isClosingAnimated
+            && !_vm.HasOverlay
+            && _vm.HasPopularNewItems
+            && _vm.PopularNewItems.Count > 1
+            && _isPopularInViewport
+            && !_isPopularHovered
+            && !_isPopularInteractionPause
+            && !_isPopularFocusPaused;
+
+        if (shouldRun)
+        {
+            var innerSv = FindVisualChild<ScrollViewer>(PopularNewListBox);
+            if (innerSv != null)
+                DetachHorizontalAnimation(innerSv);
+            if (!_popularAutoScrollTimer.IsEnabled)
+                _popularAutoScrollTimer.Start();
+        }
+        else if (_popularAutoScrollTimer.IsEnabled)
+        {
+            _popularAutoScrollTimer.Stop();
+        }
+    }
+
+    private void OnPopularAutoScrollTick(object? sender, EventArgs e)
+    {
+        var innerSv = FindVisualChild<ScrollViewer>(PopularNewListBox);
+        if (innerSv == null || innerSv.ScrollableWidth <= 0) return;
+
+        double next = innerSv.HorizontalOffset + 0.85;
+        if (next >= innerSv.ScrollableWidth)
+            next = 0;
+
+        innerSv.ScrollToHorizontalOffset(next);
+    }
+
+    private void OnPopularCarouselMouseEnter(object sender, MouseEventArgs e)
+    {
+        _isPopularHovered = true;
+        _popularResumeTimer.Stop();
+        EvaluatePopularAutoScroll();
+    }
+
+    private void OnPopularCarouselMouseLeave(object sender, MouseEventArgs e)
+    {
+        _isPopularHovered = false;
+        if (!_isPopularFocusPaused)
+        {
+            _popularResumeTimer.Stop();
+            _popularResumeTimer.Start();
+        }
+    }
+
+    private void OnPopularPrevClick(object sender, RoutedEventArgs e)
+    {
+        StepPopularCarousel(-1);
+    }
+
+    private void OnPopularNextClick(object sender, RoutedEventArgs e)
+    {
+        StepPopularCarousel(1);
+    }
+
+    private void StepPopularCarousel(int direction)
+    {
+        _isPopularInteractionPause = true;
+        _popularAutoScrollTimer.Stop();
+        _popularResumeTimer.Stop();
+
+        var innerSv = FindVisualChild<ScrollViewer>(PopularNewListBox);
+        if (innerSv == null) return;
+
+        double target = Math.Clamp(innerSv.HorizontalOffset + (direction * 450.0), 0, Math.Max(0, innerSv.ScrollableWidth));
+        if (_vm.BackdropAnimated && MotionPolicy.IsEnabled && IsVisible)
+        {
+            var anim = new DoubleAnimation(innerSv.HorizontalOffset, target, TimeSpan.FromMilliseconds(220))
+            {
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            };
+            innerSv.BeginAnimation(AnimatedHorizontalOffsetProperty, anim);
+        }
+        else
+        {
+            innerSv.ScrollToHorizontalOffset(target);
+        }
+
+        if (!_isPopularHovered && !_isPopularFocusPaused)
+            _popularResumeTimer.Start();
     }
 
     private void OnMainScrollViewerPreviewMouseWheel(object sender, MouseWheelEventArgs e)
     {
-        MainScrollViewer.BeginAnimation(AnimatedVerticalOffsetProperty, null);
+        if (_vm.HasOverlay) return;
+        _vm.NotifyKeyboardOrMouseInput();
+        DetachVerticalAnimation(MainScrollViewer);
+        double step = -e.Delta * 0.75;
+        double next = Math.Clamp(MainScrollViewer.VerticalOffset + step, 0, Math.Max(0, MainScrollViewer.ScrollableHeight));
+        MainScrollViewer.ScrollToVerticalOffset(next);
+        e.Handled = true;
     }
 
-    private void OnNestedListBoxPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    private void OnWindowPreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
-        if (e.Handled) return;
-        e.Handled = true;
-        MainScrollViewer.BeginAnimation(AnimatedVerticalOffsetProperty, null);
-        var wheelArgs = new MouseWheelEventArgs(e.MouseDevice, e.Timestamp, e.Delta)
-        {
-            RoutedEvent = MouseWheelEvent,
-            Source = sender
-        };
-        MainScrollViewer.RaiseEvent(wheelArgs);
+        _vm.NotifyKeyboardOrMouseInput();
     }
 
     private void OnListBoxSelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -507,7 +805,13 @@ public partial class BigPictureWindow : Window
     private void OnWindowPreviewMouseMove(object sender, MouseEventArgs e)
     {
         var pt = e.GetPosition(this);
-        if (Math.Abs(pt.X - _lastMousePt.X) > 16 || Math.Abs(pt.Y - _lastMousePt.Y) > 16)
+        if (!_hasInitialMousePt)
+        {
+            _lastMousePt = pt;
+            _hasInitialMousePt = true;
+            return;
+        }
+        if (Math.Abs(pt.X - _lastMousePt.X) > 24 || Math.Abs(pt.Y - _lastMousePt.Y) > 24)
         {
             _lastMousePt = pt;
             _vm.NotifyKeyboardOrMouseInput();
@@ -525,9 +829,87 @@ public partial class BigPictureWindow : Window
         }
     }
 
+    private void UpdateShutdownHoldTimer()
+    {
+        bool needTimer = _vm.IsPowerMenuOpen && _vm.IsShutdownConfirmOpen && (_vm.IsShutdownHoldActive || _vm.ShutdownHoldProgress > 0.0);
+        if (needTimer)
+        {
+            if (!_shutdownHoldTimer.IsEnabled)
+            {
+                _lastShutdownTickMs = Environment.TickCount64;
+                _shutdownHoldTimer.Start();
+            }
+        }
+        else if (_shutdownHoldTimer.IsEnabled)
+        {
+            _shutdownHoldTimer.Stop();
+        }
+    }
+
+    private void OnShutdownHoldTick(object? sender, EventArgs e)
+    {
+        long now = Environment.TickCount64;
+        long dt = Math.Max(0, now - _lastShutdownTickMs);
+        _lastShutdownTickMs = now;
+        _vm.StepShutdownHold(dt);
+        if (!_vm.IsShutdownHoldActive && _vm.ShutdownHoldProgress <= 0.0)
+            _shutdownHoldTimer.Stop();
+    }
+
+    private void OnShutdownHoldMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is UIElement el) el.CaptureMouse();
+        _vm.NotifyKeyboardOrMouseInput();
+        _vm.SetShutdownHoldActive(true);
+        e.Handled = true;
+    }
+
+    private void OnShutdownHoldMouseUp(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is UIElement el && el.IsMouseCaptured) el.ReleaseMouseCapture();
+        _vm.SetShutdownHoldActive(false);
+        e.Handled = true;
+    }
+
+    private void OnShutdownHoldMouseLeave(object sender, MouseEventArgs e)
+    {
+        if (Mouse.LeftButton != MouseButtonState.Pressed)
+            _vm.SetShutdownHoldActive(false);
+    }
+
+    private void OnShutdownHoldLostCapture(object sender, MouseEventArgs e)
+    {
+        _vm.SetShutdownHoldActive(false);
+    }
+
+    private void OnWindowPreviewKeyUp(object sender, KeyEventArgs e)
+    {
+        if (_vm.IsPowerMenuOpen && _vm.IsShutdownConfirmOpen && e.Key is Key.Enter or Key.Space)
+        {
+            _vm.SetShutdownHoldActive(false);
+            e.Handled = true;
+        }
+    }
+
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
     {
         _vm.NotifyKeyboardOrMouseInput();
+
+        if (_vm.IsPowerMenuOpen && _vm.IsShutdownConfirmOpen)
+        {
+            if (e.Key is Key.Enter or Key.Space)
+            {
+                if (!e.IsRepeat) _vm.SetShutdownHoldActive(true);
+                e.Handled = true;
+                return;
+            }
+            if (e.Key is Key.Escape or Key.Back)
+            {
+                _vm.CancelShutdownConfirmCommand.Execute(null);
+                e.Handled = true;
+                return;
+            }
+        }
 
         if (_vm.IsVirtualKeyboardOpen)
         {
@@ -593,8 +975,8 @@ public partial class BigPictureWindow : Window
                 break;
             case Key.X:
             case Key.I:
-                if (!_vm.HasOverlay && _vm.SelectedGame != null)
-                    _vm.OpenInstanceDrawerCommand.Execute(null);
+                if (!_vm.HasOverlay)
+                    _vm.OpenContextDrawerCommand.Execute(null);
                 e.Handled = true;
                 break;
             case Key.Y:

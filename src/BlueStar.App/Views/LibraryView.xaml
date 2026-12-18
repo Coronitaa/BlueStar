@@ -75,25 +75,27 @@
                                          VerticalContentAlignment="Center"/>
                             </Grid>
                             <Button Grid.Column="2"
-                                    Content="✕"
                                     Style="{StaticResource GhostButton}"
-                                    Padding="4,2"
-                                    FontSize="11"
-                                    Foreground="{StaticResource MutedTextBrush}"
+                                    Padding="6"
+                                    VerticalAlignment="Center"
                                     Command="{Binding ClearSearchCommand}"
-                                    Visibility="{Binding SearchFilter, Converter={StaticResource NullToVisibilityConverter}}"/>
+                                    Visibility="{Binding SearchFilter, Converter={StaticResource NullToVisibilityConverter}}">
+                                <Path Data="{StaticResource IconClose}" Fill="{StaticResource MutedTextBrush}"
+                                      Stretch="Uniform" Width="10" Height="10"/>
+                            </Button>
                         </Grid>
                     </Border>
 
                     <!-- "+ New group" Button -->
                     <Button Grid.Column="2"
                             Style="{StaticResource SecondaryButton}"
-                            Padding="14,9"
+                            Height="38"
+                            Padding="14,0"
                             Command="{Binding OpenCreateGroupCommand}">
-                        <StackPanel Orientation="Horizontal">
-                            <Path Data="{StaticResource IconPlus}" Fill="{StaticResource SecondaryTextBrush}"
-                                  Stretch="Uniform" Width="12" Height="12" Margin="0,0,8,0" VerticalAlignment="Center"/>
-                            <TextBlock Text="{DynamicResource String_NewGroup}" FontWeight="SemiBold" FontSize="13"/>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Path Data="{StaticResource IconPlus}" Fill="{StaticResource AccentBrush}"
+                                  Stretch="Uniform" Width="11" Height="11" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                            <TextBlock Text="{DynamicResource String_NewGroup}" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Button>
 
@@ -102,19 +104,20 @@
                             Style="{StaticResource PrimaryButton}"
                             Background="#10B981"
                             BorderBrush="#059669"
-                            Padding="16,9"
+                            Height="38"
+                            Padding="16,0"
                             Command="{Binding OpenAddInstanceModalCommand}">
-                        <StackPanel Orientation="Horizontal">
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                             <Path Data="{StaticResource IconPlus}" Fill="{StaticResource InverseTextBrush}"
-                                  Stretch="Uniform" Width="13" Height="13" Margin="0,0,8,0"
+                                  Stretch="Uniform" Width="12" Height="12" Margin="0,0,8,0"
                                   VerticalAlignment="Center"/>
-                            <TextBlock Text="{DynamicResource String_NewInstance}" FontWeight="Bold" FontSize="13"/>
+                            <TextBlock Text="{DynamicResource String_NewInstance}" FontWeight="Bold" FontSize="13" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Button>
                 </Grid>
 
                 <!-- ── COMPACT FILTERS & SELECTION TOOLBAR ROW ── -->
-                <DockPanel Margin="0,0,0,24" LastChildFill="False">
+                <DockPanel Margin="0,0,0,22" LastChildFill="False">
                     <!-- Right Actions Bar (Anchored to the right, visible when IsSelectionModeActive) -->
                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center"
                                 Visibility="{Binding IsSelectionModeActive, Converter={StaticResource BoolToVisibilityConverter}}">
@@ -122,9 +125,10 @@
                         <Border Background="{StaticResource SurfaceInputBrush}"
                                 BorderBrush="{StaticResource SubtleBorderBrush}"
                                 BorderThickness="1"
-                                CornerRadius="{StaticResource RadiusMd}"
-                                Padding="12,6"
-                                Margin="0,0,10,0"
+                                CornerRadius="9"
+                                Height="34"
+                                Padding="12,0"
+                                Margin="0,0,8,0"
                                 VerticalAlignment="Center">
                             <TextBlock Text="{Binding SelectedInstancesCountText}"
                                        FontWeight="SemiBold"
@@ -135,15 +139,16 @@
 
                         <!-- Delete Button (active/enabled only if has at least 1 selected) -->
                         <Button Style="{StaticResource DangerButton}"
-                                Padding="14,7"
+                                Height="34"
+                                Padding="14,0"
                                 Margin="0,0,8,0"
                                 VerticalAlignment="Center"
                                 IsEnabled="{Binding HasSelectedInstances}"
                                 Command="{Binding OpenBulkDeleteModalCommand}">
-                            <StackPanel Orientation="Horizontal">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                 <Path Data="{StaticResource IconTrash}" Fill="#FFFFFF"
-                                      Stretch="Uniform" Width="13" Height="13"
-                                      Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                      Stretch="Uniform" Width="12" Height="12"
+                                      Margin="0,0,7,0" VerticalAlignment="Center"/>
                                 <TextBlock Text="{DynamicResource String_DeleteSelected}"
                                            FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center"/>
                             </StackPanel>
@@ -151,21 +156,21 @@
 
                         <!-- Cancel cross button (anchored to the far right) -->
                         <Button Style="{StaticResource GhostButton}"
-                                Padding="9,7"
+                                Width="34" Height="34"
+                                Padding="0"
                                 ToolTip="{DynamicResource String_CancelSelection}"
                                 Command="{Binding ExitSelectionModeCommand}"
                                 VerticalAlignment="Center">
-                            <TextBlock Text="✕" FontSize="13" FontWeight="Bold"
-                                       Foreground="{StaticResource MutedTextBrush}"
-                                       VerticalAlignment="Center"/>
+                            <Path Data="{StaticResource IconClose}" Fill="{StaticResource MutedTextBrush}"
+                                  Stretch="Uniform" Width="11" Height="11"/>
                         </Button>
                     </StackPanel>
 
-                                        <!-- View Mode Toggle Button (Anchored right, visible when NOT in selection mode) -->
+                    <!-- View Mode Toggle Button (Anchored right, visible when NOT in selection mode) -->
                     <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center"
                                 Visibility="{Binding IsSelectionModeActive, Converter={StaticResource InverseBoolToVisibilityConverter}}">
                         <Button Style="{StaticResource SecondaryButton}"
-                                Padding="10,7"
+                                Width="36" Height="34" Padding="0"
                                 Command="{Binding CycleColumnCountCommand}"
                                 ToolTip="{DynamicResource String_UiToggleLayout}">
                             <Path Stretch="Uniform" Width="14" Height="14" Fill="{StaticResource SecondaryTextBrush}">
@@ -190,79 +195,87 @@
                     <WrapPanel DockPanel.Dock="Left" Orientation="Horizontal" VerticalAlignment="Center">
                     <!-- 1. Sort Controls: Invert Sort Button + Sort Dropdown -->
                     <StackPanel Orientation="Horizontal" Margin="0,0,10,0">
-                        <!-- Invert Sort Direction Button (⇅) -->
+                        <!-- Invert Sort Direction Button -->
                         <Button Style="{StaticResource SecondaryButton}"
-                                Padding="9,7"
-                                Margin="0,0,4,0"
+                                Width="34" Height="34"
+                                Padding="0"
+                                Margin="0,0,6,0"
                                 ToolTip="{DynamicResource String_InvertSortOrder}"
                                 Command="{Binding ToggleSortDirectionCommand}">
-                            <TextBlock Text="⇅" FontWeight="Bold" FontSize="12" Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center"/>
+                            <Path Data="{StaticResource IconSwitchVersion}" Stretch="Uniform" Width="14" Height="14"
+                                  Fill="{StaticResource AccentBrush}" VerticalAlignment="Center" HorizontalAlignment="Center"/>
                         </Button>
 
-                        <!-- Sort Dropdown Pill Button (Name ⌄) -->
+                        <!-- Sort Dropdown Pill Button -->
                         <Grid>
                             <Button Style="{StaticResource SecondaryButton}"
-                                    Padding="12,7"
+                                    Height="34"
+                                    Padding="12,0"
                                     Command="{Binding ToggleSortDropdownCommand}">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="{Binding SelectedSortDisplayName}" FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center"/>
-                                    <TextBlock Text=" ⌄" FontWeight="Bold" Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center"/>
+                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <TextBlock Text="{Binding SelectedSortDisplayName}" FontWeight="SemiBold" FontSize="12.5" VerticalAlignment="Center"/>
+                                    <Path Data="{StaticResource IconChevronDown}" Fill="{StaticResource MutedTextBrush}"
+                                          Stretch="Uniform" Width="9" Height="6" Margin="8,1,0,0" VerticalAlignment="Center"/>
                                 </StackPanel>
                             </Button>
 
                             <Popup IsOpen="{Binding IsSortDropdownOpen, Mode=TwoWay}"
                                    StaysOpen="False"
                                    Placement="Bottom"
-                                   VerticalOffset="4"
+                                   VerticalOffset="6"
                                    AllowsTransparency="True">
                                 <Border Background="{StaticResource SurfaceCardElevatedBrush}"
                                         BorderBrush="{StaticResource StrongBorderBrush}"
                                         BorderThickness="1"
-                                        CornerRadius="{StaticResource RadiusMd}"
-                                        Padding="6"
-                                        MinWidth="170"
+                                        CornerRadius="12"
+                                        Padding="8"
+                                        MinWidth="196"
+                                        Margin="0,0,8,12"
                                         SnapsToDevicePixels="True"
                                         UseLayoutRounding="True"
                                         TextOptions.TextFormattingMode="Display"
                                         TextOptions.TextRenderingMode="ClearType">
+                                    <Border.Effect>
+                                        <DropShadowEffect BlurRadius="22" ShadowDepth="6" Opacity="0.48" Color="#000000"/>
+                                    </Border.Effect>
                                     <StackPanel>
                                         <TextBlock Text="{DynamicResource String_SortByTitle}" Style="{StaticResource CaptionBold}"
                                                    Foreground="{StaticResource MutedTextBrush}"
-                                                   Margin="8,4,8,6" FontSize="10"/>
+                                                   Margin="10,4,10,6" FontSize="10"/>
 
-                                        <Button Style="{StaticResource GhostButton}" HorizontalContentAlignment="Left" Padding="10,6" Margin="0,1"
+                                        <Button Style="{StaticResource GhostButton}" HorizontalContentAlignment="Left" Padding="10,7" Margin="0,1"
                                                 Command="{Binding SelectSortCommand}" CommandParameter="Alphabetical">
-                                            <TextBlock Text="{DynamicResource String_SortName}" FontSize="12" FontWeight="SemiBold"/>
+                                            <TextBlock Text="{DynamicResource String_SortName}" FontSize="12.5" FontWeight="SemiBold"/>
                                         </Button>
 
-                                        <Button Style="{StaticResource GhostButton}" HorizontalContentAlignment="Left" Padding="10,6" Margin="0,1"
+                                        <Button Style="{StaticResource GhostButton}" HorizontalContentAlignment="Left" Padding="10,7" Margin="0,1"
                                                 Command="{Binding SelectSortCommand}" CommandParameter="Recent">
-                                            <TextBlock Text="{DynamicResource String_SortLastPlayed}" FontSize="12" FontWeight="SemiBold"/>
+                                            <TextBlock Text="{DynamicResource String_SortLastPlayed}" FontSize="12.5" FontWeight="SemiBold"/>
                                         </Button>
 
-                                        <Button Style="{StaticResource GhostButton}" HorizontalContentAlignment="Left" Padding="10,6" Margin="0,1"
+                                        <Button Style="{StaticResource GhostButton}" HorizontalContentAlignment="Left" Padding="10,7" Margin="0,1"
                                                 Command="{Binding SelectSortCommand}" CommandParameter="PlayTime">
-                                            <TextBlock Text="{DynamicResource String_SortHoursPlayed}" FontSize="12" FontWeight="SemiBold"/>
+                                            <TextBlock Text="{DynamicResource String_SortHoursPlayed}" FontSize="12.5" FontWeight="SemiBold"/>
                                         </Button>
 
-                                        <Button Style="{StaticResource GhostButton}" HorizontalContentAlignment="Left" Padding="10,6" Margin="0,1"
+                                        <Button Style="{StaticResource GhostButton}" HorizontalContentAlignment="Left" Padding="10,7" Margin="0,1"
                                                 Command="{Binding SelectSortCommand}" CommandParameter="Oldest">
-                                            <TextBlock Text="{DynamicResource String_SortDateCreated}" FontSize="12" FontWeight="SemiBold"/>
+                                            <TextBlock Text="{DynamicResource String_SortDateCreated}" FontSize="12.5" FontWeight="SemiBold"/>
                                         </Button>
 
-                                        <Button Style="{StaticResource GhostButton}" HorizontalContentAlignment="Left" Padding="10,6" Margin="0,1"
+                                        <Button Style="{StaticResource GhostButton}" HorizontalContentAlignment="Left" Padding="10,7" Margin="0,1"
                                                 Command="{Binding SelectSortCommand}" CommandParameter="AlphabeticalDesc">
-                                            <TextBlock Text="{DynamicResource String_SortDateModified}" FontSize="12" FontWeight="SemiBold"/>
+                                            <TextBlock Text="{DynamicResource String_SortDateModified}" FontSize="12.5" FontWeight="SemiBold"/>
                                         </Button>
 
-                                        <Button Style="{StaticResource GhostButton}" HorizontalContentAlignment="Left" Padding="10,6" Margin="0,1"
+                                        <Button Style="{StaticResource GhostButton}" HorizontalContentAlignment="Left" Padding="10,7" Margin="0,1"
                                                 Command="{Binding SelectSortCommand}" CommandParameter="Loader">
-                                            <TextBlock Text="{DynamicResource String_SortLoader}" FontSize="12" FontWeight="SemiBold"/>
+                                            <TextBlock Text="{DynamicResource String_SortLoader}" FontSize="12.5" FontWeight="SemiBold"/>
                                         </Button>
 
-                                        <Button Style="{StaticResource GhostButton}" HorizontalContentAlignment="Left" Padding="10,6" Margin="0,1"
+                                        <Button Style="{StaticResource GhostButton}" HorizontalContentAlignment="Left" Padding="10,7" Margin="0,1"
                                                 Command="{Binding SelectSortCommand}" CommandParameter="GameVersion">
-                                            <TextBlock Text="{DynamicResource String_SortGameVersion}" FontSize="12" FontWeight="SemiBold"/>
+                                            <TextBlock Text="{DynamicResource String_SortGameVersion}" FontSize="12.5" FontWeight="SemiBold"/>
                                         </Button>
                                     </StackPanel>
                                 </Border>
@@ -270,41 +283,48 @@
                         </Grid>
                     </StackPanel>
 
-                    <!-- 2. Custom Group Dropdown Pill Button (⊞ Custom group ⌄) -->
+                    <!-- 2. Custom Group Dropdown Pill Button -->
                     <Grid Margin="0,0,10,0">
                         <Button Style="{StaticResource SecondaryButton}"
-                                Padding="12,7"
+                                Height="34"
+                                Padding="12,0"
                                 Command="{Binding ToggleGroupDropdownCommand}">
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="⊞ " FontWeight="Bold" Foreground="{StaticResource AccentBrush}" VerticalAlignment="Center"/>
-                                <TextBlock Text="{Binding SelectedGroupDisplayName}" FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center"/>
-                                <TextBlock Text=" ⌄" FontWeight="Bold" Foreground="{StaticResource MutedTextBrush}" VerticalAlignment="Center"/>
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Path Data="{StaticResource IconGridView}" Fill="{StaticResource AccentBrush}"
+                                      Stretch="Uniform" Width="12" Height="12" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                                <TextBlock Text="{Binding SelectedGroupDisplayName}" FontWeight="SemiBold" FontSize="12.5" VerticalAlignment="Center"/>
+                                <Path Data="{StaticResource IconChevronDown}" Fill="{StaticResource MutedTextBrush}"
+                                      Stretch="Uniform" Width="9" Height="6" Margin="8,1,0,0" VerticalAlignment="Center"/>
                             </StackPanel>
                         </Button>
 
                         <Popup IsOpen="{Binding IsGroupDropdownOpen, Mode=TwoWay}"
                                StaysOpen="False"
                                Placement="Bottom"
-                               VerticalOffset="4"
+                               VerticalOffset="6"
                                AllowsTransparency="True">
                             <Border Background="{StaticResource SurfaceCardElevatedBrush}"
                                     BorderBrush="{StaticResource StrongBorderBrush}"
                                     BorderThickness="1"
-                                    CornerRadius="{StaticResource RadiusMd}"
-                                    Padding="6"
-                                    MinWidth="180"
+                                    CornerRadius="12"
+                                    Padding="8"
+                                    MinWidth="210"
+                                    Margin="0,0,8,12"
                                     SnapsToDevicePixels="True"
                                     UseLayoutRounding="True"
                                     TextOptions.TextFormattingMode="Display"
                                     TextOptions.TextRenderingMode="ClearType">
+                                <Border.Effect>
+                                    <DropShadowEffect BlurRadius="22" ShadowDepth="6" Opacity="0.48" Color="#000000"/>
+                                </Border.Effect>
                                 <StackPanel>
                                     <TextBlock Text="{DynamicResource String_CustomGroupTitle}" Style="{StaticResource CaptionBold}"
                                                Foreground="{StaticResource MutedTextBrush}"
-                                               Margin="8,4,8,6" FontSize="10"/>
+                                               Margin="10,4,10,6" FontSize="10"/>
 
-                                    <Button Style="{StaticResource GhostButton}" HorizontalContentAlignment="Left" Padding="10,6" Margin="0,1"
+                                    <Button Style="{StaticResource GhostButton}" HorizontalContentAlignment="Left" Padding="10,7" Margin="0,1"
                                             Command="{Binding SelectGroupCommand}" CommandParameter="All">
-                                        <TextBlock Text="{DynamicResource String_AllInstances}" FontSize="12" FontWeight="SemiBold"/>
+                                        <TextBlock Text="{DynamicResource String_AllInstances}" FontSize="12.5" FontWeight="SemiBold"/>
                                     </Button>
 
                                     <ItemsControl ItemsSource="{Binding CustomGroups}">
@@ -315,28 +335,31 @@
                                                         <ColumnDefinition Width="*"/>
                                                         <ColumnDefinition Width="Auto"/>
                                                     </Grid.ColumnDefinitions>
-                                                    <Button Grid.Column="0" Style="{StaticResource GhostButton}" HorizontalContentAlignment="Left" Padding="10,6"
+                                                    <Button Grid.Column="0" Style="{StaticResource GhostButton}" HorizontalContentAlignment="Left" Padding="10,7"
                                                             Command="{Binding DataContext.SelectGroupCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
                                                             CommandParameter="{Binding}">
-                                                        <TextBlock Text="{Binding}" FontSize="12" FontWeight="SemiBold"/>
+                                                        <TextBlock Text="{Binding}" FontSize="12.5" FontWeight="SemiBold"/>
                                                     </Button>
-                                                    <Button Grid.Column="1" Style="{StaticResource GhostButton}" Padding="6,4" ToolTip="{DynamicResource String_DeleteGroupTooltip}"
+                                                    <Button Grid.Column="1" Style="{StaticResource GhostButton}" Width="26" Height="26" Padding="0"
+                                                            ToolTip="{DynamicResource String_DeleteGroupTooltip}"
                                                             Command="{Binding DataContext.DeleteGroupCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
                                                             CommandParameter="{Binding}">
-                                                        <TextBlock Text="✕" FontSize="10" Foreground="{StaticResource MutedTextBrush}"/>
+                                                        <Path Data="{StaticResource IconClose}" Fill="{StaticResource MutedTextBrush}"
+                                                              Stretch="Uniform" Width="9" Height="9"/>
                                                     </Button>
                                                 </Grid>
                                             </DataTemplate>
                                         </ItemsControl.ItemTemplate>
                                     </ItemsControl>
 
-                                    <Border Height="1" Background="{StaticResource SubtleBorderBrush}" Margin="4,4"/>
+                                    <Border Height="1" Background="{StaticResource SubtleBorderBrush}" Margin="6,6"/>
 
-                                    <Button Style="{StaticResource GhostButton}" HorizontalContentAlignment="Left" Padding="10,6"
+                                    <Button Style="{StaticResource GhostButton}" HorizontalContentAlignment="Left" Padding="10,7"
                                             Command="{Binding OpenCreateGroupCommand}">
-                                        <StackPanel Orientation="Horizontal">
-                                            <TextBlock Text="+ " FontWeight="Bold" Foreground="{StaticResource SuccessBrush}"/>
-                                            <TextBlock Text="{DynamicResource String_NewGroup}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource SuccessBrush}"/>
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Path Data="{StaticResource IconPlus}" Fill="{StaticResource SuccessBrush}"
+                                                  Stretch="Uniform" Width="11" Height="11" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                                            <TextBlock Text="{DynamicResource String_NewGroup}" FontSize="12.5" FontWeight="SemiBold" Foreground="{StaticResource SuccessBrush}"/>
                                         </StackPanel>
                                     </Button>
                                 </StackPanel>
@@ -344,12 +367,13 @@
                         </Popup>
                     </Grid>
 
-                    <!-- Divider Separator | -->
+                    <!-- Divider Separator -->
                     <Border Width="1" Height="20" Background="{StaticResource SubtleBorderBrush}" Margin="2,0,10,0" VerticalAlignment="Center"/>
 
-                    <!-- 3. Add Filter Dropdown Pill Button (▼ + Add filter) -->
-                    <Grid Margin="0,0,10,0">
-                        <Button Padding="12,7"
+                    <!-- 3. Add Filter Dropdown Pill Button -->
+                    <Grid Margin="0,0,8,0">
+                        <Button Height="34"
+                                Padding="12,0"
                                 Command="{Binding ToggleFilterDropdownCommand}">
                             <Button.Style>
                                 <Style TargetType="Button" BasedOn="{StaticResource SecondaryButton}">
@@ -361,10 +385,11 @@
                                     </Style.Triggers>
                                 </Style>
                             </Button.Style>
-                            <StackPanel Orientation="Horizontal">
-                                <TextBlock Text="▼ + " FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center"/>
-                                <TextBlock Text="{DynamicResource String_AddFilter}" FontWeight="SemiBold" FontSize="12" VerticalAlignment="Center"/>
-                                <Border Width="6" Height="6" CornerRadius="3" Background="#10B981" Margin="6,0,0,0" VerticalAlignment="Center"
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Path Data="{StaticResource IconFilter}" Fill="{StaticResource SecondaryTextBrush}"
+                                      Stretch="Uniform" Width="12" Height="10" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                                <TextBlock Text="{DynamicResource String_AddFilter}" FontWeight="SemiBold" FontSize="12.5" VerticalAlignment="Center"/>
+                                <Border Width="6" Height="6" CornerRadius="3" Background="#10B981" Margin="8,0,0,0" VerticalAlignment="Center"
                                         Visibility="{Binding HasActiveFilter, Converter={StaticResource BoolToVisibilityConverter}}"/>
                             </StackPanel>
                         </Button>
@@ -372,23 +397,27 @@
                         <Popup IsOpen="{Binding IsFilterDropdownOpen, Mode=TwoWay}"
                                StaysOpen="False"
                                Placement="Bottom"
-                               VerticalOffset="4"
+                               VerticalOffset="6"
                                AllowsTransparency="True">
                             <Border Background="{StaticResource SurfaceCardElevatedBrush}"
                                     BorderBrush="{StaticResource StrongBorderBrush}"
                                     BorderThickness="1"
-                                    CornerRadius="{StaticResource RadiusMd}"
-                                    Padding="10"
-                                    Width="260"
+                                    CornerRadius="12"
+                                    Padding="12"
+                                    Width="276"
+                                    Margin="0,0,8,12"
                                     SnapsToDevicePixels="True"
                                     UseLayoutRounding="True"
                                     TextOptions.TextFormattingMode="Display"
                                     TextOptions.TextRenderingMode="ClearType">
+                                <Border.Effect>
+                                    <DropShadowEffect BlurRadius="22" ShadowDepth="6" Opacity="0.48" Color="#000000"/>
+                                </Border.Effect>
                                 <StackPanel>
                                     <!-- Engine Section -->
                                     <TextBlock Text="{DynamicResource String_EngineSection}" Style="{StaticResource CaptionBold}"
                                                Foreground="{StaticResource MutedTextBrush}"
-                                               Margin="4,0,4,6" FontSize="10"/>
+                                               Margin="4,0,4,8" FontSize="10"/>
 
                                     <WrapPanel Margin="0,0,0,10">
                                         <RadioButton GroupName="DropdownEngineFilters" Style="{StaticResource FilterChipRadioButton}" Content="{DynamicResource String_FilterAll}"
@@ -416,7 +445,7 @@
                                     <!-- Status Section -->
                                     <TextBlock Text="{DynamicResource String_StatusSection}" Style="{StaticResource CaptionBold}"
                                                Foreground="{StaticResource MutedTextBrush}"
-                                               Margin="4,0,4,6" FontSize="10"/>
+                                               Margin="4,0,4,8" FontSize="10"/>
 
                                     <WrapPanel Margin="0,0,0,10">
                                         <RadioButton GroupName="DropdownStatusFilters" Style="{StaticResource FilterChipRadioButton}" Content="{DynamicResource String_FilterAll}"
@@ -437,12 +466,13 @@
                                     </WrapPanel>
 
                                     <!-- Clear Filters Button -->
-                                    <Button Style="{StaticResource GhostButton}" HorizontalContentAlignment="Center" Padding="8,5"
+                                    <Button Style="{StaticResource GhostButton}" HorizontalContentAlignment="Center" Padding="8,6"
                                             Command="{Binding ClearFiltersCommand}"
                                             Visibility="{Binding HasActiveFilter, Converter={StaticResource BoolToVisibilityConverter}}">
-                                        <StackPanel Orientation="Horizontal">
-                                            <TextBlock Text="✕ " FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DangerBrush}"/>
-                                            <TextBlock Text="{DynamicResource String_ClearFilters}" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource DangerBrush}"/>
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <Path Data="{StaticResource IconClose}" Fill="{StaticResource DangerBrush}"
+                                                  Stretch="Uniform" Width="9" Height="9" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                            <TextBlock Text="{DynamicResource String_ClearFilters}" FontSize="11.5" FontWeight="SemiBold" Foreground="{StaticResource DangerBrush}"/>
                                         </StackPanel>
                                     </Button>
                                 </StackPanel>
@@ -450,9 +480,10 @@
                         </Popup>
                     </Grid>
 
-                    <!-- 4. Select Mode Toggle Button (tick with box icon only) -->
-                    <Button Margin="0,0,10,0"
-                            Padding="10,7"
+                    <!-- 4. Select Mode Toggle Button -->
+                    <Button Margin="0,0,8,0"
+                            Width="36" Height="34"
+                            Padding="0"
                             ToolTip="{DynamicResource String_SelectInstances}"
                             Command="{Binding ToggleSelectionModeCommand}">
                         <Button.Style>
@@ -481,16 +512,18 @@
                         </Path>
                     </Button>
 
-                    <!-- 5. Clear Selection Button (red cross + "clear selection" / "borrar selección", visible when active) -->
+                    <!-- 5. Clear Selection Button -->
                     <Button Style="{StaticResource GhostButton}"
-                            Margin="0,0,10,0"
-                            Padding="10,7"
+                            Margin="0,0,8,0"
+                            Height="34"
+                            Padding="10,0"
                             VerticalAlignment="Center"
                             ToolTip="{DynamicResource String_ClearSelection}"
                             Command="{Binding ClearSelectionCommand}"
                             Visibility="{Binding IsSelectionModeActive, Converter={StaticResource BoolToVisibilityConverter}}">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="✕ " FontSize="12" FontWeight="Bold" Foreground="{StaticResource DangerBrush}" VerticalAlignment="Center"/>
+                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                            <Path Data="{StaticResource IconClose}" Fill="{StaticResource DangerBrush}"
+                                  Stretch="Uniform" Width="9" Height="9" Margin="0,0,6,0" VerticalAlignment="Center"/>
                             <TextBlock Text="{DynamicResource String_ClearSelection}" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource DangerBrush}" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Button>
@@ -512,61 +545,150 @@
                         </Grid.ColumnDefinitions>
                         <TextBlock Text="{Binding ErrorMessage}" Foreground="{StaticResource DangerBrush}"
                                    Style="{StaticResource BodyMedium}" VerticalAlignment="Center"/>
-                        <Button Grid.Column="1" Content="✕" Style="{StaticResource GhostButton}"
-                                Command="{Binding LoadInstancesCommand}"/>
+                        <Button Grid.Column="1" Style="{StaticResource GhostButton}" Padding="6"
+                                Command="{Binding LoadInstancesCommand}">
+                            <Path Data="{StaticResource IconClose}" Fill="{StaticResource DangerBrush}"
+                                  Stretch="Uniform" Width="10" Height="10"/>
+                        </Button>
                     </Grid>
                 </Border>
 
-                <!-- ── SKELETON LOADING PLACEHOLDERS (Pulsing shimmer while loading) ── -->
-                <ItemsControl Visibility="{Binding IsLoading, Converter={StaticResource BoolToVisibilityConverter}}"
-                              HorizontalAlignment="Center">
-                    <ItemsControl.ItemsSource>
-                        <x:Array Type="{x:Type sys:Int32}">
-                            <sys:Int32>1</sys:Int32>
-                            <sys:Int32>2</sys:Int32>
-                            <sys:Int32>3</sys:Int32>
-                            <sys:Int32>4</sys:Int32>
-                            <sys:Int32>5</sys:Int32>
-                            <sys:Int32>6</sys:Int32>
-                        </x:Array>
-                    </ItemsControl.ItemsSource>
-                    <ItemsControl.ItemsPanel>
-                        <ItemsPanelTemplate>
-                            <WrapPanel Orientation="Horizontal" HorizontalAlignment="Center"/>
-                        </ItemsPanelTemplate>
-                    </ItemsControl.ItemsPanel>
-                    <ItemsControl.ItemTemplate>
-                        <DataTemplate>
-                            <Border Style="{StaticResource SkeletonCard}" Width="360" Margin="0,0,16,16">
-                                <StackPanel>
-                                    <!-- Banner Placeholder -->
-                                    <Border Style="{StaticResource SkeletonBlock}" Height="168" Margin="-16,-16,-16,12" CornerRadius="8,8,0,0"/>
-                                    
-                                    <!-- Title & AppId Placeholder -->
-                                    <Border Style="{StaticResource SkeletonBlock}" Height="18" Width="180" HorizontalAlignment="Left" Margin="0,0,0,6"/>
-                                    <Border Style="{StaticResource SkeletonBlock}" Height="12" Width="100" HorizontalAlignment="Left" Margin="0,0,0,12"/>
-                                    
-                                    <!-- Badge Pills Placeholder -->
-                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,16">
-                                        <Border Style="{StaticResource SkeletonBlock}" Height="20" Width="70" Margin="0,0,8,0" CornerRadius="4"/>
-                                        <Border Style="{StaticResource SkeletonBlock}" Height="20" Width="60" CornerRadius="4"/>
-                                    </StackPanel>
-                                    
-                                    <!-- Action Buttons Placeholder -->
+                <!-- ── LAYOUT-MATCHED SKELETON LOADING PLACEHOLDERS ── -->
+                <StackPanel Visibility="{Binding IsLoading, Converter={StaticResource BoolToVisibilityConverter}}">
+                    <!-- Mode 0: Vertical List Rows Skeleton (Default) -->
+                    <ItemsControl Visibility="{Binding IsListLayout, Converter={StaticResource BoolToVisibilityConverter}}"
+                                  HorizontalAlignment="Stretch">
+                        <ItemsControl.ItemsSource>
+                            <x:Array Type="{x:Type sys:Int32}">
+                                <sys:Int32>1</sys:Int32>
+                                <sys:Int32>2</sys:Int32>
+                                <sys:Int32>3</sys:Int32>
+                                <sys:Int32>4</sys:Int32>
+                                <sys:Int32>5</sys:Int32>
+                                <sys:Int32>6</sys:Int32>
+                            </x:Array>
+                        </ItemsControl.ItemsSource>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Border Style="{StaticResource SkeletonCard}" Padding="0" Height="94" Margin="0,0,0,10" CornerRadius="12" HorizontalAlignment="Stretch">
                                     <Grid>
                                         <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="200"/>
                                             <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="10"/>
-                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="Auto"/>
                                         </Grid.ColumnDefinitions>
-                                        <Border Grid.Column="0" Style="{StaticResource SkeletonBlock}" Height="34" CornerRadius="6"/>
-                                        <Border Grid.Column="2" Style="{StaticResource SkeletonBlock}" Height="34" CornerRadius="6"/>
+                                        <Border Grid.Column="0" Style="{StaticResource SkeletonBlock}" CornerRadius="11,0,0,11"/>
+                                        <StackPanel Grid.Column="1" Margin="16,12" VerticalAlignment="Center">
+                                            <Border Style="{StaticResource SkeletonBlock}" Height="16" Width="210" HorizontalAlignment="Left" CornerRadius="4" Margin="0,0,0,7"/>
+                                            <Border Style="{StaticResource SkeletonBlock}" Height="11" Width="140" HorizontalAlignment="Left" CornerRadius="4" Margin="0,0,0,8"/>
+                                            <StackPanel Orientation="Horizontal">
+                                                <Border Style="{StaticResource SkeletonBlock}" Height="18" Width="62" CornerRadius="4" Margin="0,0,6,0"/>
+                                                <Border Style="{StaticResource SkeletonBlock}" Height="18" Width="74" CornerRadius="4"/>
+                                            </StackPanel>
+                                        </StackPanel>
+                                        <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="16" VerticalAlignment="Center">
+                                            <Border Style="{StaticResource SkeletonBlock}" Width="88" Height="34" CornerRadius="8" Margin="0,0,8,0"/>
+                                            <Border Style="{StaticResource SkeletonBlock}" Width="36" Height="34" CornerRadius="8"/>
+                                        </StackPanel>
                                     </Grid>
-                                </StackPanel>
-                            </Border>
-                        </DataTemplate>
-                    </ItemsControl.ItemTemplate>
-                </ItemsControl>
+                                </Border>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <!-- Mode -1: Compact Poster Grid Skeleton -->
+                    <ItemsControl Visibility="{Binding IsPosterGridLayout, Converter={StaticResource BoolToVisibilityConverter}}"
+                                  HorizontalAlignment="Stretch">
+                        <ItemsControl.ItemsSource>
+                            <x:Array Type="{x:Type sys:Int32}">
+                                <sys:Int32>1</sys:Int32>
+                                <sys:Int32>2</sys:Int32>
+                                <sys:Int32>3</sys:Int32>
+                                <sys:Int32>4</sys:Int32>
+                                <sys:Int32>5</sys:Int32>
+                                <sys:Int32>6</sys:Int32>
+                                <sys:Int32>7</sys:Int32>
+                                <sys:Int32>8</sys:Int32>
+                                <sys:Int32>9</sys:Int32>
+                                <sys:Int32>10</sys:Int32>
+                            </x:Array>
+                        </ItemsControl.ItemsSource>
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <UniformGrid Columns="{Binding EffectiveColumnCount}"/>
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Viewbox Stretch="Uniform" HorizontalAlignment="Stretch" VerticalAlignment="Top" Margin="8,0,8,16">
+                                    <Border Style="{StaticResource SkeletonCard}" Width="200" Height="300" Padding="0" CornerRadius="{StaticResource RadiusMd}">
+                                        <Grid>
+                                            <Border Style="{StaticResource SkeletonBlock}" CornerRadius="{StaticResource RadiusMd}"/>
+                                            <StackPanel VerticalAlignment="Bottom" Margin="12,0,12,14">
+                                                <Border Style="{StaticResource SkeletonBlock}" Height="14" Width="136" HorizontalAlignment="Left" CornerRadius="4" Margin="0,0,0,8"/>
+                                                <Border Style="{StaticResource SkeletonBlock}" Height="26" Width="76" HorizontalAlignment="Right" CornerRadius="6"/>
+                                            </StackPanel>
+                                        </Grid>
+                                    </Border>
+                                </Viewbox>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+
+                    <!-- Mode 3: Large Cards Grid Skeleton -->
+                    <ItemsControl Visibility="{Binding IsLargeCardLayout, Converter={StaticResource BoolToVisibilityConverter}}"
+                                  HorizontalAlignment="Stretch">
+                        <ItemsControl.ItemsSource>
+                            <x:Array Type="{x:Type sys:Int32}">
+                                <sys:Int32>1</sys:Int32>
+                                <sys:Int32>2</sys:Int32>
+                                <sys:Int32>3</sys:Int32>
+                                <sys:Int32>4</sys:Int32>
+                                <sys:Int32>5</sys:Int32>
+                                <sys:Int32>6</sys:Int32>
+                            </x:Array>
+                        </ItemsControl.ItemsSource>
+                        <ItemsControl.ItemsPanel>
+                            <ItemsPanelTemplate>
+                                <UniformGrid Columns="{Binding EffectiveColumnCount}"/>
+                            </ItemsPanelTemplate>
+                        </ItemsControl.ItemsPanel>
+                        <ItemsControl.ItemTemplate>
+                            <DataTemplate>
+                                <Viewbox Stretch="Uniform" HorizontalAlignment="Stretch" VerticalAlignment="Top" Margin="8,0,8,16">
+                                    <Border Style="{StaticResource SkeletonCard}" Width="360" Height="308" Padding="0" CornerRadius="12">
+                                        <Grid>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="168"/>
+                                                <RowDefinition Height="Auto"/>
+                                                <RowDefinition Height="*"/>
+                                                <RowDefinition Height="Auto"/>
+                                            </Grid.RowDefinitions>
+                                            <Border Grid.Row="0" Style="{StaticResource SkeletonBlock}" CornerRadius="11,11,0,0"/>
+                                            <StackPanel Grid.Row="1" Margin="16,12,16,0">
+                                                <Border Style="{StaticResource SkeletonBlock}" Height="16" Width="190" HorizontalAlignment="Left" CornerRadius="4" Margin="0,0,0,7"/>
+                                                <Border Style="{StaticResource SkeletonBlock}" Height="11" Width="120" HorizontalAlignment="Left" CornerRadius="4"/>
+                                            </StackPanel>
+                                            <StackPanel Grid.Row="2" Orientation="Horizontal" Margin="16,12,16,0" VerticalAlignment="Top">
+                                                <Border Style="{StaticResource SkeletonBlock}" Height="18" Width="64" CornerRadius="4" Margin="0,0,6,0"/>
+                                                <Border Style="{StaticResource SkeletonBlock}" Height="18" Width="76" CornerRadius="4"/>
+                                            </StackPanel>
+                                            <Grid Grid.Row="3" Margin="16,0,16,14">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="10"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <Border Grid.Column="0" Style="{StaticResource SkeletonBlock}" Height="32" CornerRadius="7"/>
+                                                <Border Grid.Column="2" Style="{StaticResource SkeletonBlock}" Width="34" Height="32" CornerRadius="7"/>
+                                            </Grid>
+                                        </Grid>
+                                    </Border>
+                                </Viewbox>
+                            </DataTemplate>
+                        </ItemsControl.ItemTemplate>
+                    </ItemsControl>
+                </StackPanel>
 
                 <!-- ── LOADED STATE CONTAINER (Hidden while loading) ── -->
                 <StackPanel Visibility="{Binding IsLoading, Converter={StaticResource InverseBoolToVisibilityConverter}}">
@@ -1620,79 +1742,155 @@
             <Border Background="{StaticResource SurfaceCardElevatedBrush}"
                     BorderBrush="{StaticResource StrongBorderBrush}"
                     BorderThickness="1"
-                    CornerRadius="{StaticResource RadiusLg}"
+                    CornerRadius="16"
                     Padding="24"
-                    Width="460"
+                    Width="492"
                     HorizontalAlignment="Center"
                     VerticalAlignment="Center">
+                <Border.Effect>
+                    <DropShadowEffect BlurRadius="28" ShadowDepth="8" Opacity="0.52" Color="#000000"/>
+                </Border.Effect>
                 <StackPanel>
                     <Grid Margin="0,0,0,18">
                         <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto"/>
                             <ColumnDefinition Width="*"/>
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
-                        <TextBlock Text="{DynamicResource String_UiCreateGroup}" Style="{StaticResource H2}"/>
-                        <Button Grid.Column="1" Content="✕" Style="{StaticResource GhostButton}"
-                                Command="{Binding CloseCreateGroupCommand}"/>
+                        <Border Grid.Column="0" Width="38" Height="38" CornerRadius="10"
+                                Background="#1A3B82F6" BorderBrush="#383B82F6" BorderThickness="1"
+                                Margin="0,0,12,0" VerticalAlignment="Center">
+                            <Path Data="{StaticResource IconGridView}" Fill="{StaticResource AccentBrush}"
+                                  Stretch="Uniform" Width="15" Height="15" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                            <TextBlock Text="{DynamicResource String_UiCreateGroup}" Style="{StaticResource H2}" FontSize="17"/>
+                            <TextBlock Text="{DynamicResource String_CreateGroupSubtitle}" Style="{StaticResource Muted}" FontSize="11.5" Margin="0,2,0,0"/>
+                        </StackPanel>
+                        <Button Grid.Column="2" Style="{StaticResource GhostButton}" Width="32" Height="32" Padding="0"
+                                VerticalAlignment="Top" Command="{Binding CloseCreateGroupCommand}">
+                            <Path Data="{StaticResource IconClose}" Fill="{StaticResource SecondaryTextBrush}"
+                                  Stretch="Uniform" Width="11" Height="11"/>
+                        </Button>
                     </Grid>
 
                     <!-- Group Name Input -->
-                    <TextBlock Text="{DynamicResource String_UiGroupName}" Style="{StaticResource CaptionBold}" Margin="0,0,0,6"/>
+                    <TextBlock Text="{DynamicResource String_UiGroupName}" Style="{StaticResource CaptionBold}"
+                               Foreground="{StaticResource SecondaryTextBrush}" Margin="0,0,0,6"/>
                     <TextBox Style="{StaticResource DarkTextBox}"
                              Text="{Binding NewGroupName, UpdateSourceTrigger=PropertyChanged}"
+                             Padding="12,9"
                              Margin="0,0,0,16"/>
 
-                    <!-- Instances Checklist -->
-                    <TextBlock Text="{DynamicResource String_UiAddInstancesToGroup}" Style="{StaticResource CaptionBold}" Margin="0,0,0,6"/>
+                    <!-- Instances Checklist Header + Selected Counter -->
+                    <DockPanel Margin="0,0,0,6" LastChildFill="False">
+                        <TextBlock DockPanel.Dock="Left" Text="{DynamicResource String_UiAddInstancesToGroup}"
+                                   Style="{StaticResource CaptionBold}" Foreground="{StaticResource SecondaryTextBrush}" VerticalAlignment="Center"/>
+                        <Border DockPanel.Dock="Right" Background="#1E10B981" BorderBrush="#4010B981" BorderThickness="1"
+                                CornerRadius="6" Padding="8,2" VerticalAlignment="Center"
+                                Visibility="{Binding HasSelectedGroupInstances, Converter={StaticResource BoolToVisibilityConverter}}">
+                            <TextBlock Text="{Binding SelectedGroupCountText}" FontSize="11" FontWeight="SemiBold" Foreground="#10B981"
+                                       Typography.NumeralAlignment="Tabular"/>
+                        </Border>
+                    </DockPanel>
+
                     <Border Background="{StaticResource SurfaceInputBrush}"
                             BorderBrush="{StaticResource SubtleBorderBrush}"
                             BorderThickness="1"
-                            CornerRadius="{StaticResource RadiusMd}"
-                            MaxHeight="220"
+                            CornerRadius="12"
+                            MaxHeight="248"
                             Padding="8"
                             Margin="0,0,0,20">
                         <ScrollViewer VerticalScrollBarVisibility="Auto">
                             <ItemsControl ItemsSource="{Binding GroupSelectableInstances}">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate>
-                                        <Border Padding="8,6" Margin="0,0,0,4"
-                                                Background="{StaticResource SurfaceCardBrush}"
-                                                CornerRadius="{StaticResource RadiusSm}">
+                                        <Border Padding="8,7" Margin="0,0,0,5" Cursor="Hand" CornerRadius="9" BorderThickness="1">
+                                            <Border.Style>
+                                                <Style TargetType="Border">
+                                                    <Setter Property="Background" Value="{StaticResource SurfaceCardBrush}"/>
+                                                    <Setter Property="BorderBrush" Value="Transparent"/>
+                                                    <Style.Triggers>
+                                                        <Trigger Property="IsMouseOver" Value="True">
+                                                            <Setter Property="Background" Value="{StaticResource SurfaceCardHoverBrush}"/>
+                                                            <Setter Property="BorderBrush" Value="{StaticResource SubtleBorderBrush}"/>
+                                                        </Trigger>
+                                                        <DataTrigger Binding="{Binding IsSelected}" Value="True">
+                                                            <Setter Property="Background" Value="#1410B981"/>
+                                                            <Setter Property="BorderBrush" Value="#5510B981"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </Border.Style>
+                                            <Border.InputBindings>
+                                                <MouseBinding MouseAction="LeftClick"
+                                                              Command="{Binding DataContext.ToggleGroupItemSelectionCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
+                                                              CommandParameter="{Binding}"/>
+                                            </Border.InputBindings>
                                             <Grid>
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="52"/>
                                                     <ColumnDefinition Width="*"/>
                                                     <ColumnDefinition Width="Auto"/>
                                                 </Grid.ColumnDefinitions>
-                                                
+
                                                 <!-- Game Cover Thumbnail -->
-                                                <Border Grid.Column="0" Width="44" Height="26" CornerRadius="4" Background="#161822" ClipToBounds="True">
+                                                <Border Grid.Column="0" Width="46" Height="28" CornerRadius="5" Background="#161822" ClipToBounds="True">
                                                     <Grid>
-                                                        <TextBlock Text="🎮" FontSize="10" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                        <Path Data="{StaticResource IconGamepad}" Fill="{StaticResource MutedTextBrush}"
+                                                              Stretch="Uniform" Width="14" Height="14" HorizontalAlignment="Center" VerticalAlignment="Center"/>
                                                         <Image controls:AsyncImage.Url="{Binding Instance.HeaderImageUrl}" Stretch="UniformToFill" RenderOptions.BitmapScalingMode="HighQuality"/>
                                                     </Grid>
                                                 </Border>
 
-                                                <TextBlock Grid.Column="1" Text="{Binding Instance.Name}" Style="{StaticResource BodySmall}" FontWeight="SemiBold" VerticalAlignment="Center" Margin="6,0,0,0" TextTrimming="CharacterEllipsis"/>
-                                                <Button Grid.Column="2"
-                                                        Padding="10,4" FontSize="11"
+                                                <TextBlock Grid.Column="1" Text="{Binding Instance.Name}" Style="{StaticResource BodySmall}"
+                                                           FontWeight="SemiBold" VerticalAlignment="Center" Margin="8,0,8,0" TextTrimming="CharacterEllipsis"/>
+
+                                                <Button Grid.Column="2" Height="28" Padding="10,0" FontSize="11.5"
                                                         Command="{Binding DataContext.ToggleGroupItemSelectionCommand, RelativeSource={RelativeSource AncestorType=ItemsControl}}"
                                                         CommandParameter="{Binding}">
                                                     <Button.Style>
                                                         <Style TargetType="Button" BasedOn="{StaticResource GhostButton}">
-                                                            <Setter Property="Content" Value="{DynamicResource String_AddToGroup}"/>
-                                                            <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}"/>
+                                                            <Setter Property="BorderThickness" Value="1"/>
+                                                            <Setter Property="BorderBrush" Value="{StaticResource SubtleBorderBrush}"/>
                                                             <Style.Triggers>
                                                                 <DataTrigger Binding="{Binding IsSelected}" Value="True">
-                                                                    <Setter Property="Content" Value="{DynamicResource String_AddedToGroup}"/>
-                                                                    <Setter Property="Foreground" Value="#10B981"/>
-                                                                    <Setter Property="Background" Value="#2610B981"/>
+                                                                    <Setter Property="Background" Value="#2410B981"/>
                                                                     <Setter Property="BorderBrush" Value="#10B981"/>
-                                                                    <Setter Property="BorderThickness" Value="1"/>
                                                                 </DataTrigger>
                                                             </Style.Triggers>
                                                         </Style>
                                                     </Button.Style>
+                                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                                        <Path Stretch="Uniform" Width="10" Height="10" Margin="0,0,5,0" VerticalAlignment="Center">
+                                                            <Path.Style>
+                                                                <Style TargetType="Path">
+                                                                    <Setter Property="Data" Value="{StaticResource IconPlus}"/>
+                                                                    <Setter Property="Fill" Value="{StaticResource SecondaryTextBrush}"/>
+                                                                    <Style.Triggers>
+                                                                        <DataTrigger Binding="{Binding IsSelected}" Value="True">
+                                                                            <Setter Property="Data" Value="{StaticResource IconCheck}"/>
+                                                                            <Setter Property="Fill" Value="#10B981"/>
+                                                                        </DataTrigger>
+                                                                    </Style.Triggers>
+                                                                </Style>
+                                                            </Path.Style>
+                                                        </Path>
+                                                        <TextBlock FontWeight="SemiBold" VerticalAlignment="Center">
+                                                            <TextBlock.Style>
+                                                                <Style TargetType="TextBlock">
+                                                                    <Setter Property="Text" Value="{DynamicResource String_AddToGroup}"/>
+                                                                    <Setter Property="Foreground" Value="{StaticResource SecondaryTextBrush}"/>
+                                                                    <Style.Triggers>
+                                                                        <DataTrigger Binding="{Binding IsSelected}" Value="True">
+                                                                            <Setter Property="Text" Value="{DynamicResource String_AddedToGroup}"/>
+                                                                            <Setter Property="Foreground" Value="#10B981"/>
+                                                                        </DataTrigger>
+                                                                    </Style.Triggers>
+                                                                </Style>
+                                                            </TextBlock.Style>
+                                                        </TextBlock>
+                                                    </StackPanel>
                                                 </Button>
                                             </Grid>
                                         </Border>
@@ -1709,11 +1907,18 @@
                             <ColumnDefinition Width="12"/>
                             <ColumnDefinition Width="*"/>
                         </Grid.ColumnDefinitions>
-                        <Button Grid.Column="0" Content="{DynamicResource String_UiCancelX}" Style="{StaticResource SecondaryButton}"
-                                Padding="16,10" Command="{Binding CloseCreateGroupCommand}"/>
-                        <Button Grid.Column="2" Content="{DynamicResource String_UiCreateGroupPlus}" Style="{StaticResource PrimaryButton}"
+                        <Button Grid.Column="0" Content="{DynamicResource String_Cancel}" Style="{StaticResource SecondaryButton}"
+                                Height="38" Command="{Binding CloseCreateGroupCommand}"/>
+                        <Button Grid.Column="2" Style="{StaticResource PrimaryButton}"
+                                Height="38"
                                 Background="#10B981" BorderBrush="#059669"
-                                Padding="16,10" Command="{Binding SaveNewGroupCommand}"/>
+                                Command="{Binding SaveNewGroupCommand}">
+                            <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" VerticalAlignment="Center">
+                                <Path Data="{StaticResource IconPlus}" Fill="{StaticResource InverseTextBrush}"
+                                      Stretch="Uniform" Width="12" Height="12" Margin="0,0,7,0" VerticalAlignment="Center"/>
+                                <TextBlock Text="{DynamicResource String_UiCreateGroup}" FontWeight="Bold" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Button>
                     </Grid>
                 </StackPanel>
             </Border>

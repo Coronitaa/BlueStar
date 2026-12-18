@@ -47,6 +47,10 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
 
     private readonly EventHandler? _settingsChangedHandler;
     private readonly System.Collections.Specialized.NotifyCollectionChangedEventHandler _queueCollectionChangedHandler;
+    private bool _lastShowNsfw;
+    private bool _lastShowDrm = true;
+    private CancellationTokenSource? _instancesDebounceCts;
+    private readonly object _instancesDebounceLock = new();
 
     [ObservableProperty]
     private string _greetingText = "Welcome to BlueStar";
@@ -412,13 +416,22 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
 
         if (_settingsService != null)
         {
+            _lastShowNsfw = _settingsService.ShowNsfwContent;
+            _lastShowDrm = _settingsService.ShowDrmContent;
             _settingsChangedHandler = (_, _) =>
             {
                 App.Current?.Dispatcher?.Invoke(() =>
                 {
                     if (_isDisposed) return;
                     SetTimeBasedGreeting();
-                    _ = LoadCategoryFeedsAsync();
+                    bool nextNsfw = _settingsService.ShowNsfwContent;
+                    bool nextDrm = _settingsService.ShowDrmContent;
+                    if (nextNsfw != _lastShowNsfw || nextDrm != _lastShowDrm)
+                    {
+                        _lastShowNsfw = nextNsfw;
+                        _lastShowDrm = nextDrm;
+                        _ = LoadCategoryFeedsAsync();
+                    }
                 });
             };
             _settingsService.SettingsChanged += _settingsChangedHandler;
@@ -440,10 +453,35 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
     private void OnInstancesChanged(object? sender, EventArgs e)
     {
         if (_isDisposed) return;
-        App.Current?.Dispatcher?.InvokeAsync(async () =>
+
+        CancellationTokenSource cts;
+        lock (_instancesDebounceLock)
         {
-            if (_isDisposed) return;
-            await LoadDashboardDataAsync().ConfigureAwait(true);
+            _instancesDebounceCts?.Cancel();
+            _instancesDebounceCts?.Dispose();
+            cts = new CancellationTokenSource();
+            _instancesDebounceCts = cts;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(150, cts.Token).ConfigureAwait(false);
+                if (cts.Token.IsCancellationRequested || _isDisposed) return;
+
+                var dispatcher = App.Current?.Dispatcher;
+                if (dispatcher != null)
+                {
+                    await dispatcher.InvokeAsync(async () =>
+                    {
+                        if (!_isDisposed)
+                            await LoadDashboardDataAsync().ConfigureAwait(true);
+                    });
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch { }
         });
     }
 
@@ -679,7 +717,7 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
                 .Take(6)
                 .ToList();
 
-            RecentInstances = new ObservableCollection<GameInstance>(sorted);
+            SyncRecentInstancesInPlace(RecentInstances, sorted);
             UpdateActiveDownload();
 
             if (_statsService != null && instances.Count > 0 && !_hasTriggeredSyncThisSession)
@@ -2130,6 +2168,80 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
         }
     }
 
+    private static void SyncRecentInstancesInPlace(
+        ObservableCollection<GameInstance> collection,
+        IReadOnlyList<GameInstance> target)
+    {
+        static bool VisualMatches(GameInstance a, GameInstance b) =>
+            a.Id == b.Id
+            && a.Name == b.Name
+            && a.Status == b.Status
+            && a.TotalPlayTime == b.TotalPlayTime
+            && a.LastPlayedAt == b.LastPlayedAt
+            && a.CreatedAt == b.CreatedAt
+            && a.HasUpdateAvailable == b.HasUpdateAvailable
+            && a.FeaturedImageUrl == b.FeaturedImageUrl
+            && a.HeaderImageUrl == b.HeaderImageUrl
+            && a.Origin == b.Origin;
+
+        for (int i = 0; i < target.Count; i++)
+        {
+            var desired = target[i];
+            if (i < collection.Count)
+            {
+                if (collection[i].Id == desired.Id)
+                {
+                    if (!VisualMatches(collection[i], desired))
+                        collection[i] = desired;
+                    continue;
+                }
+
+                int existingIdx = -1;
+                for (int j = i + 1; j < collection.Count; j++)
+                {
+                    if (collection[j].Id == desired.Id)
+                    {
+                        existingIdx = j;
+                        break;
+                    }
+                }
+
+                if (existingIdx > i)
+                {
+                    collection.Move(existingIdx, i);
+                    if (!VisualMatches(collection[i], desired))
+                        collection[i] = desired;
+                }
+                else
+                {
+                    bool neededLater = false;
+                    for (int k = i + 1; k < target.Count; k++)
+                    {
+                        if (target[k].Id == collection[i].Id)
+                        {
+                            neededLater = true;
+                            break;
+                        }
+                    }
+
+                    if (neededLater)
+                        collection.Insert(i, desired);
+                    else
+                        collection[i] = desired;
+                }
+            }
+            else
+            {
+                collection.Add(desired);
+            }
+        }
+
+        while (collection.Count > target.Count)
+        {
+            collection.RemoveAt(collection.Count - 1);
+        }
+    }
+
     /// <summary>
     /// Releases all event subscriptions and cancels active operations.
     /// </summary>
@@ -2140,6 +2252,12 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
 
         try
         {
+            lock (_instancesDebounceLock)
+            {
+                _instancesDebounceCts?.Cancel();
+                _instancesDebounceCts?.Dispose();
+                _instancesDebounceCts = null;
+            }
             _cts.Cancel();
             _cts.Dispose();
         }

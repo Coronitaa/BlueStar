@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "1.8.1",
+    [string]$Version = "1.9.0",
     [string]$ApiKey = "",
     [ValidateSet("linux-x64", "linux-arm64")]
     [string]$Rid = "linux-x64"
@@ -25,7 +25,7 @@ if (Test-Path $depotKeyFile) {
     } catch { }
 }
 if (-not $resolvedApiKey) {
-    $resolvedApiKey = "5d5e7161-0368-439a-8bc6-764b9a254c07"
+    $resolvedApiKey = $env:BLUESTAR_DEPOTBOX_API_KEY
 }
 
 Write-Host "================================================" -ForegroundColor Cyan

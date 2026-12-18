@@ -74,19 +74,30 @@ public sealed partial class BigPictureActionItem : ObservableObject
     public string? Subtitle { get; }
     public string IconKey { get; }
     public bool IsPrimary { get; }
+    public bool IsDanger { get; }
+    public string Tone { get; }
 
     [ObservableProperty]
     private bool _isFocused;
 
     public bool HasSubtitle => !string.IsNullOrWhiteSpace(Subtitle);
 
-    public BigPictureActionItem(string id, string label, string? subtitle, string iconKey, bool isPrimary = false)
+    public BigPictureActionItem(
+        string id,
+        string label,
+        string? subtitle,
+        string iconKey,
+        bool isPrimary = false,
+        bool isDanger = false,
+        string? tone = null)
     {
         Id = id;
         Label = label;
         Subtitle = subtitle;
         IconKey = iconKey;
         IsPrimary = isPrimary;
+        Tone = tone ?? (isDanger ? "Danger" : (isPrimary ? "Accent" : "Default"));
+        IsDanger = isDanger || Tone == "Danger";
     }
 }
 
@@ -162,4 +173,53 @@ public sealed partial class BigPictureCatalogItem : ObservableObject
     }
 }
 
-public sealed record BigPictureHintItem(string KeyCap, string Label, bool IsGamepad = false);
+public sealed record BigPictureHintItem(
+    string KeyCap,
+    string Label,
+    bool IsGamepad = false,
+    string BadgeBgHex = "#222633",
+    string BadgeBorderHex = "#4A5268",
+    string BadgeFgHex = "#F4F4F8",
+    bool IsCircular = false);
+
+public sealed partial class BigPictureExploreFilterItem : ObservableObject
+{
+    public string Id { get; }
+    public string Label { get; }
+    public string Kind { get; } // "Category" | "Tag" | "Clear"
+    public int? TagId { get; }
+    public string? SortBy { get; }
+    public int? MaxPriceCents { get; }
+    public int? MaxSizeMb { get; }
+    public bool ControllerFriendly { get; }
+
+    [ObservableProperty]
+    private bool _isSelected;
+
+    [ObservableProperty]
+    private bool _isFocused;
+
+    public bool IsClearAction => Kind == "Clear";
+
+    public BigPictureExploreFilterItem(
+        string id,
+        string label,
+        string kind,
+        int? tagId = null,
+        string? sortBy = null,
+        int? maxPriceCents = null,
+        int? maxSizeMb = null,
+        bool controllerFriendly = false,
+        bool isSelected = false)
+    {
+        Id = id;
+        Label = label;
+        Kind = kind;
+        TagId = tagId;
+        SortBy = sortBy;
+        MaxPriceCents = maxPriceCents;
+        MaxSizeMb = maxSizeMb;
+        ControllerFriendly = controllerFriendly;
+        _isSelected = isSelected;
+    }
+}

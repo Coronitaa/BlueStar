@@ -499,15 +499,11 @@ public sealed class AppSettingsService
         await SaveAsync().ConfigureAwait(false);
     }
 
-    /// <summary>Whether Big Picture controller mode is enabled (default false).</summary>
-    public bool EnableBigPicture => _current.EnableBigPicture;
+    /// <summary>Big Picture controller mode is permanently enabled.</summary>
+    public bool EnableBigPicture => true;
 
-    /// <summary>Sets and persists whether Big Picture controller mode is enabled.</summary>
-    public async Task SetEnableBigPictureAsync(bool enabled)
-    {
-        lock (_updateGate) _current = _current with { EnableBigPicture = enabled };
-        await SaveAsync().ConfigureAwait(false);
-    }
+    /// <summary>Kept for compatibility; Big Picture controller mode is always enabled.</summary>
+    public Task SetEnableBigPictureAsync(bool enabled) => Task.CompletedTask;
 
     /// <summary>Hardware requirements comparison in Explore is natively enabled.</summary>
     public bool EnableRequirementsComparison => true;
@@ -740,7 +736,7 @@ public sealed class AppSettingsService
         public bool CheckSystemRequirementsOnStartup { get; init; } = true;
         public bool EnableAdvancedBuildOptions { get; init; } = false;
         public bool EnableDebugSystem { get; init; } = false;
-        public bool EnableBigPicture { get; init; } = false;
+        public bool EnableBigPicture { get; init; } = true;
         public bool EnableRequirementsComparison { get; init; } = true;
         public bool HasAcceptedImportDlcsDisclaimer { get; init; } = false;
         public bool EnableCommunityTelemetry { get; init; } = false;
@@ -755,7 +751,7 @@ public sealed class AppSettingsService
     public string? DefaultApiUrl { get; init; } = "https://depotbox.lol";
     public string? DefaultApiKey { get; init; } = "YOUR-API-KEY";
     public bool HideForceDlcWarning { get; init; } = false;
-    public int InstancesColumnCount { get; init; } = -1;
+    public int InstancesColumnCount { get; init; } = 0;
         public int DownloadServerCellId { get; init; } = 0;
     public ModApiKeys? ModApiKeys { get; init; }
 }

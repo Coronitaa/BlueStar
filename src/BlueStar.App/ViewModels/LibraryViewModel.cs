@@ -45,7 +45,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     private bool _isDisposed;
 
     [ObservableProperty]
-    private int _columnCount = -1;
+    private int _columnCount = 0;
 
     [ObservableProperty]
     private int _responsiveColumnCount = 5;
@@ -53,8 +53,11 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     [ObservableProperty]
     private int _largeColumnCount = 3;
 
-    // Three modes: 3 = large cards, -1 = compact grid, 0 = list. Older files may hold 4 or 5 (large cards).
+    // Three modes: 0 = list (default), -1 = compact grid, 3 = large cards. Older files may hold 4 or 5 (large cards).
     public int EffectiveColumnCount => ColumnCount switch { -1 => ResponsiveColumnCount, 0 => 1, _ => LargeColumnCount };
+    public bool IsListLayout => ColumnCount == 0;
+    public bool IsPosterGridLayout => ColumnCount == -1;
+    public bool IsLargeCardLayout => ColumnCount != 0 && ColumnCount != -1;
 
     private static int NormalizeMode(int saved) => saved is -1 or 0 ? saved : 3;
 
@@ -73,6 +76,9 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
         foreach (var card in FilteredInstances) card.LayoutMode = value;
         OnPropertyChanged(nameof(EffectiveColumnCount));
         OnPropertyChanged(nameof(IsCompactGrid));
+        OnPropertyChanged(nameof(IsListLayout));
+        OnPropertyChanged(nameof(IsPosterGridLayout));
+        OnPropertyChanged(nameof(IsLargeCardLayout));
     }
 
     [ObservableProperty]
@@ -1029,6 +1035,12 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
         }
     }
 
+    public int SelectedGroupInstancesCount => GroupSelectableInstances.Count(g => g.IsSelected);
+    public bool HasSelectedGroupInstances => SelectedGroupInstancesCount > 0;
+    public string SelectedGroupCountText => SelectedGroupInstancesCount > 0
+        ? string.Format(Res("SelectedCountFormat", "{0} selected"), SelectedGroupInstancesCount)
+        : string.Empty;
+
     [RelayCommand]
     public void OpenCreateGroup()
     {
@@ -1037,6 +1049,9 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
             Instances.Select(i => new GroupItemSelection { Instance = i, IsSelected = false }));
         IsCreateGroupOpen = true;
         IsGroupDropdownOpen = false;
+        OnPropertyChanged(nameof(SelectedGroupInstancesCount));
+        OnPropertyChanged(nameof(HasSelectedGroupInstances));
+        OnPropertyChanged(nameof(SelectedGroupCountText));
     }
 
     [RelayCommand]
@@ -1048,6 +1063,9 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
         if (item != null)
         {
             item.IsSelected = !item.IsSelected;
+            OnPropertyChanged(nameof(SelectedGroupInstancesCount));
+            OnPropertyChanged(nameof(HasSelectedGroupInstances));
+            OnPropertyChanged(nameof(SelectedGroupCountText));
         }
     }
 

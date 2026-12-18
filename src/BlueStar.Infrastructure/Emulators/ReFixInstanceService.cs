@@ -33,7 +33,13 @@ public sealed class ReFixInstanceService
         var version = !string.IsNullOrWhiteSpace(instance.InstalledEmulatorVersion)
             ? instance.InstalledEmulatorVersion
             : _updates?.GetCurrentInstalledVersion() ?? ReFixEmulator.GetCurrentVersion(instance);
-        var updated = instance with { EmulatorEnabled = true, EmulatorId = optionId, InstalledEmulatorVersion = version };
+        var updated = instance with
+        {
+            Status = instance.Status == InstanceStatus.Running ? InstanceStatus.Ready : instance.Status,
+            EmulatorEnabled = true,
+            EmulatorId = optionId,
+            InstalledEmulatorVersion = version
+        };
         updated = updated with { ExecutablePath = await DetectGameExeAsync(updated, ct).ConfigureAwait(false) ?? updated.ExecutablePath };
         return await _instances.UpdateAsync(updated, ct).ConfigureAwait(false);
     }

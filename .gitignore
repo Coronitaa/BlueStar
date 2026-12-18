@@ -95,3 +95,8 @@ graphify-out/
 # Secretos locales
 BluKeys/
 Blu-*.zip
+token_admin.json
+
+# AI harness / temporary worktrees
+anti-slop/
+worktrees/

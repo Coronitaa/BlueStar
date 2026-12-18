@@ -91,7 +91,10 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
     private CancellationTokenSource? _detailsCts;
     private int _catalogOffset;
     private int _discoveryCursor;
+    private int _pendingRepeatNav;
     private bool _disposed;
+
+    public bool IsWindowActive { get; set; } = true;
 
     // ── Unified Collections ────────────────────────────────────────────────────
     public ObservableCollection<GameInstance> Games { get; } = [];
@@ -101,6 +104,11 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
     public ObservableCollection<BackgroundTaskItem> BackgroundTasks { get; } = [];
     public ObservableCollection<ReFixProfileInfo> Profiles { get; } = [];
     public ObservableCollection<BigPictureCatalogPreset> CatalogPresets { get; } = [];
+    public ObservableCollection<BigPictureExploreFilterItem> ExploreCategoryOptions { get; } = [];
+    public ObservableCollection<BigPictureExploreFilterItem> ExploreTagOptions { get; } = [];
+    private readonly List<BigPictureExploreFilterItem> _exploreDrawerFlatItems = [];
+    private readonly HashSet<int> _selectedExploreTagIds = [];
+    private string _selectedExploreCategoryId = "all";
     public ObservableCollection<BigPictureCatalogItem> PopularNewItems { get; } = [];
     public ObservableCollection<BigPictureCatalogItem> CatalogItems { get; } = [];
     public ObservableCollection<BigPictureActionItem> InstanceActions { get; } = [];
@@ -109,7 +117,8 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
     public ObservableCollection<BigPictureHintItem> NavigationHints { get; } = [];
 
     public int[] RecentSkeletonSlots { get; } = [0, 1, 2, 3, 4, 5];
-    public int[] PopularSkeletonSlots { get; } = [0, 1, 2, 3];
+    public int[] InstalledSkeletonSlots { get; } = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    public int[] PopularSkeletonSlots { get; } = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
     public int[] CatalogSkeletonSlots { get; } = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
 
     // ── BLU Layout Variant (All 5 Packs) ───────────────────────────────────────
@@ -161,11 +170,17 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(ActiveFocusIsOwned))]
     [NotifyPropertyChangedFor(nameof(ActiveFocusHasPrimaryAction))]
     [NotifyPropertyChangedFor(nameof(ActiveFocusPrimaryLabel))]
+    [NotifyPropertyChangedFor(nameof(ActiveFocusPrimaryIconKey))]
+    [NotifyPropertyChangedFor(nameof(ContextDrawerTooltip))]
+    [NotifyPropertyChangedFor(nameof(ShowContextDrawerActiveDot))]
     private string _activeFocusZone = "Recent"; // "Recent" | "Installed" | "PopularNew" | "Catalog"
+
+    partial void OnActiveFocusZoneChanged(string value) => RebuildNavigationHints();
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasSelectedGame))]
     [NotifyPropertyChangedFor(nameof(SelectedGamePlayActionLabel))]
+    [NotifyPropertyChangedFor(nameof(SelectedGamePlayIconKey))]
     [NotifyPropertyChangedFor(nameof(ActiveFocusTitle))]
     [NotifyPropertyChangedFor(nameof(ActiveFocusSubtitle))]
     [NotifyPropertyChangedFor(nameof(ActiveFocusStatusText))]
@@ -173,6 +188,9 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
     [NotifyPropertyChangedFor(nameof(ActiveFocusIsOwned))]
     [NotifyPropertyChangedFor(nameof(ActiveFocusHasPrimaryAction))]
     [NotifyPropertyChangedFor(nameof(ActiveFocusPrimaryLabel))]
+    [NotifyPropertyChangedFor(nameof(ActiveFocusPrimaryIconKey))]
+    [NotifyPropertyChangedFor(nameof(ContextDrawerTooltip))]
+    [NotifyPropertyChangedFor(nameof(ShowContextDrawerActiveDot))]
     private GameInstance? _selectedGame;
 
     public bool HasSelectedGame => SelectedGame != null;
@@ -207,8 +225,11 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
 
     public bool HasRecentGames => RecentGames.Count > 0;
     public bool HasInstalledGames => InstalledGames.Count > 0;
+    public bool ShowRecentSection => !IsLibraryLoading && RecentGames.Count > 0;
+    public bool ShowInstalledSection => !IsLibraryLoading && InstalledGames.Count > 0;
     public bool IsLibraryEmpty => !IsLibraryLoading && _allGames.Count == 0;
     public bool HasPopularNewItems => PopularNewItems.Count > 0;
+    public int PopularNewCarouselColumns => Math.Max(1, (int)Math.Ceiling(PopularNewItems.Count / 3.0));
     public string InstallNowLabel => L("String_BigPictureInstallNowBtn", "Install Now");
     public string InLibraryLabel => L("String_BigPictureInLibraryBadge", "In Library");
     public string PopularNewCarouselStatusText => PopularNewItems.Count > 0
@@ -217,6 +238,8 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsLibraryEmpty))]
+    [NotifyPropertyChangedFor(nameof(ShowRecentSection))]
+    [NotifyPropertyChangedFor(nameof(ShowInstalledSection))]
     private bool _isLibraryLoading = true;
 
     [ObservableProperty]
@@ -224,6 +247,33 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     private bool _isControllerConnected;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsPlayStationController))]
+    [NotifyPropertyChangedFor(nameof(ShutdownHoldButtonPrompt))]
+    private GamepadControllerType _activeControllerType = GamepadControllerType.Generic;
+
+    public bool IsPlayStationController => ActiveControllerType == GamepadControllerType.PlayStation;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SelectedGamePlayActionLabel))]
+    [NotifyPropertyChangedFor(nameof(SelectedGamePlayIconKey))]
+    [NotifyPropertyChangedFor(nameof(ActiveFocusPrimaryLabel))]
+    [NotifyPropertyChangedFor(nameof(ActiveFocusPrimaryIconKey))]
+    private bool _isSelectedGameRunning;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(SelectedGamePlayActionLabel))]
+    [NotifyPropertyChangedFor(nameof(SelectedGamePlayIconKey))]
+    [NotifyPropertyChangedFor(nameof(ActiveFocusPrimaryLabel))]
+    [NotifyPropertyChangedFor(nameof(ActiveFocusPrimaryIconKey))]
+    [NotifyPropertyChangedFor(nameof(IsPlayActionEnabled))]
+    private bool _isSelectedGameLaunching;
+
+    [ObservableProperty]
+    private string _playFeedbackState = "Idle"; // "Idle" | "Launching" | "Running" | "Stopping" | "Error"
+
+    public bool IsPlayActionEnabled => !IsSelectedGameLaunching;
 
     public bool HasActiveHeroContent => ActiveFocusZone is "PopularNew" or "Catalog"
         ? SelectedCatalogItem != null || SelectedGame != null
@@ -263,9 +313,18 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
 
     public bool ActiveFocusIsOwned => ActiveFocusZone is "Recent" or "Installed" && SelectedGame != null;
     public bool ActiveFocusHasPrimaryAction => ActiveFocusIsOwned || SelectedCatalogItem != null;
+    public bool HasActiveExploreFilters => _selectedExploreTagIds.Count > 0 || _selectedExploreCategoryId != "all";
+    public int ActiveExploreFilterCount => _selectedExploreTagIds.Count + (_selectedExploreCategoryId != "all" ? 1 : 0);
+    public bool ShowContextDrawerActiveDot => !ActiveFocusIsOwned && HasActiveExploreFilters;
+    public string ContextDrawerTooltip => ActiveFocusIsOwned
+        ? L("String_BigPictureDrawerTitle", "Game Instance")
+        : L("String_BigPictureExploreFiltersTitle", "Categories & Tags");
     public string ActiveFocusPrimaryLabel => ActiveFocusIsOwned
         ? SelectedGamePlayActionLabel
         : L("String_BigPictureInstallNowBtn", "Install Now");
+    public string ActiveFocusPrimaryIconKey => ActiveFocusIsOwned
+        ? SelectedGamePlayIconKey
+        : "IconDownload";
 
     // Kept for backward compatibility with existing tests and navigation APIs
     [ObservableProperty]
@@ -274,14 +333,20 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(HasOverlay))]
     [NotifyPropertyChangedFor(nameof(IsInstanceDrawerOpen))]
+    [NotifyPropertyChangedFor(nameof(IsExploreFilterDrawerOpen))]
     [NotifyPropertyChangedFor(nameof(IsCatalogSheetOpen))]
     [NotifyPropertyChangedFor(nameof(IsVirtualKeyboardOpen))]
-    private string _activeOverlay = "None"; // "None" | "InstanceDrawer" | "CatalogSheet" | "VirtualKeyboard"
+    [NotifyPropertyChangedFor(nameof(IsPowerMenuOpen))]
+    [NotifyPropertyChangedFor(nameof(IsPowerMenuListVisible))]
+    [NotifyPropertyChangedFor(nameof(ControllerHintsText))]
+    private string _activeOverlay = "None"; // "None" | "InstanceDrawer" | "ExploreFilterDrawer" | "CatalogSheet" | "VirtualKeyboard" | "PowerMenu"
 
     public bool HasOverlay => ActiveOverlay != "None";
     public bool IsInstanceDrawerOpen => ActiveOverlay == "InstanceDrawer";
+    public bool IsExploreFilterDrawerOpen => ActiveOverlay == "ExploreFilterDrawer";
     public bool IsCatalogSheetOpen => ActiveOverlay == "CatalogSheet";
     public bool IsVirtualKeyboardOpen => ActiveOverlay == "VirtualKeyboard";
+    public bool IsPowerMenuOpen => ActiveOverlay == "PowerMenu";
 
     [ObservableProperty]
     private string _activeProfileBadgeText = string.Empty;
@@ -314,9 +379,33 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
 
     [ObservableProperty] private string _selectedGameStatusText = string.Empty;
 
-    public string SelectedGamePlayActionLabel => SelectedGame?.Status == InstanceStatus.NotInstalled
-        ? L("String_BigPictureInstallBtn", "Install")
-        : L("String_BigPicturePlayBtn", "Play");
+    public string SelectedGamePlayActionLabel
+    {
+        get
+        {
+            if (IsSelectedGameLaunching)
+                return L("String_BigPictureLaunchingBtn", "Launching...");
+            if (IsSelectedGameRunning)
+                return L("String_StopProcess", "Stop");
+            return SelectedGame?.Status == InstanceStatus.NotInstalled
+                ? L("String_BigPictureInstallBtn", "Install")
+                : L("String_BigPicturePlayBtn", "Play");
+        }
+    }
+
+    public string SelectedGamePlayIconKey
+    {
+        get
+        {
+            if (IsSelectedGameRunning)
+                return "IconStop";
+            if (IsSelectedGameLaunching)
+                return "IconRefresh";
+            return SelectedGame?.Status == InstanceStatus.NotInstalled
+                ? "IconDownload"
+                : "IconPlay";
+        }
+    }
 
     // ── Adaptive Morph & BLU Theme Integration ─────────────────────────────────
     public Appearance Backdrop => AppearanceService.Applied;
@@ -396,18 +485,61 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
     public bool HasCatalogSearchTerm => !string.IsNullOrWhiteSpace(CatalogSearchTerm);
 
     [ObservableProperty] private int _selectedInstanceActionIndex;
+    [ObservableProperty] private int _selectedExploreFilterIndex;
     [ObservableProperty] private int _selectedCatalogSheetActionIndex;
+    [ObservableProperty] private int _selectedPowerMenuActionIndex;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsPowerMenuListVisible))]
+    [NotifyPropertyChangedFor(nameof(IsShutdownConfirmArmed))]
+    private bool _isShutdownConfirmOpen;
+
+    public bool IsShutdownConfirmArmed => IsShutdownConfirmOpen;
+    public bool IsPowerMenuListVisible => IsPowerMenuOpen && !IsShutdownConfirmOpen;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(ShutdownHoldProgressFraction))]
+    [NotifyPropertyChangedFor(nameof(ShutdownHoldPercentText))]
+    [NotifyPropertyChangedFor(nameof(HasShutdownHoldProgress))]
+    private double _shutdownHoldProgress;
+
+    [ObservableProperty]
+    private bool _isShutdownHoldActive;
+
+    public double ShutdownHoldProgressFraction => Math.Clamp(ShutdownHoldProgress / 100.0, 0.0, 1.0);
+    public bool HasShutdownHoldProgress => ShutdownHoldProgress > 0.5;
+    public string ShutdownHoldPercentText => $"{ShutdownHoldProgress:F0}%";
+
+    public string ShutdownHoldButtonPrompt
+    {
+        get
+        {
+            if (IsGamepadMode)
+            {
+                return IsPlayStationController
+                    ? L("String_BigPictureHoldConfirmPs", "Hold Cross to Shut Down")
+                    : L("String_BigPictureHoldConfirmXbox", "Hold A to Shut Down");
+            }
+            return L("String_BigPictureHoldConfirmMouseKey", "Hold Click or Enter to Shut Down");
+        }
+    }
+
+    public ObservableCollection<BigPictureActionItem> PowerMenuActions { get; } = [];
 
     public string ControllerHintsText => ActiveOverlay switch
     {
         "VirtualKeyboard" => L("String_BigPictureHintsOsk", "D-Pad / Arrows move · A / Enter type · X backspace · Y space · Start search · B / Esc close"),
         "InstanceDrawer" => L("String_BigPictureHintsDrawer", "Up/Down select action · A / Enter confirm · B / Esc close"),
+        "ExploreFilterDrawer" => L("String_BigPictureHintsDrawer", "Up/Down select · A / Enter toggle · B / Esc close"),
         "CatalogSheet" => L("String_BigPictureHintsSheet", "Up/Down select · A / Enter confirm · B / Esc close"),
+        "PowerMenu" => L("String_BigPictureHintsPower", "Up/Down select · Enter confirm · Esc back"),
         _ => L("String_BigPictureHintsUnified", "Arrows navigate · Enter play/install · X instance · Y search · D activity · Q/E jump block · Esc close")
     };
 
     // ── Host Callbacks ─────────────────────────────────────────────────────────
     public Action? OnExitRequested { get; set; }
+    public Action? OnOpenDesktopSettingsRequested { get; set; }
+    public Action? OnShutdownPcRequested { get; set; }
     public Action<GameInstance>? OnOpenDesktopInstanceRequested { get; set; }
     public Action<string>? OnScrollToSectionRequested { get; set; }
     public Action<string, int>? OnScrollItemIntoViewRequested { get; set; }
@@ -461,15 +593,20 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
         }
 
         _instanceManager.InstancesChanged += OnInstancesChanged;
+        _gameLauncher.RunningStateChanged += OnGameRunningStateChanged;
         AppearanceService.AppliedChanged += OnAppearanceAppliedChanged;
         PageLayoutState.Current.PropertyChanged += OnPageLayoutStateChanged;
 
         if (_gamepad != null)
         {
             _isControllerConnected = _gamepad.IsControllerConnected;
-            _isGamepadMode = _gamepad.IsControllerConnected;
+            _activeControllerType = _gamepad.ActiveControllerType;
+            _isGamepadMode = false;
             _gamepad.ButtonPressed += OnGamepadButtonPressed;
+            _gamepad.ButtonReleased += OnGamepadButtonReleased;
+            _gamepad.InputActivityDetected += OnGamepadInputActivity;
             _gamepad.ConnectionChanged += OnGamepadConnectionChanged;
+            _gamepad.ControllerTypeChanged += OnGamepadControllerTypeChanged;
             _gamepad.Start();
         }
 
@@ -479,7 +616,12 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
     }
 
     partial void OnActiveOverlayChanged(string value) => RebuildNavigationHints();
-    partial void OnIsGamepadModeChanged(bool value) => RebuildNavigationHints();
+    partial void OnIsGamepadModeChanged(bool value)
+    {
+        OnPropertyChanged(nameof(ShutdownHoldButtonPrompt));
+        RebuildNavigationHints();
+    }
+    partial void OnActiveControllerTypeChanged(GamepadControllerType value) => RebuildNavigationHints();
 
     public void NotifyKeyboardOrMouseInput()
     {
@@ -497,68 +639,165 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
         });
     }
 
+    private void OnGamepadControllerTypeChanged(object? sender, GamepadControllerType controllerType)
+    {
+        PostToUi(() =>
+        {
+            if (_disposed) return;
+            ActiveControllerType = controllerType;
+        });
+    }
+
+    private void OnGamepadInputActivity(object? sender, EventArgs e)
+    {
+        if (IsGamepadMode && IsControllerConnected) return;
+        PostToUi(() =>
+        {
+            if (_disposed) return;
+            IsControllerConnected = true;
+            if (!IsGamepadMode) IsGamepadMode = true;
+        });
+    }
+
+    private static BigPictureHintItem MakeHint(string keyCap, string label, bool isGamepad, string tone = "neutral", bool circular = false)
+    {
+        return tone switch
+        {
+            // Authentic face-button & semantic key colors
+            "ps_cross"    => new(keyCap, label, isGamepad, "#1E3A5F", "#60A5FA", "#7DD3FC", true),
+            "ps_circle"   => new(keyCap, label, isGamepad, "#4C1D24", "#F87171", "#FCA5A5", true),
+            "ps_square"   => new(keyCap, label, isGamepad, "#4A1D4E", "#E879F9", "#F5D0FE", true),
+            "ps_triangle" => new(keyCap, label, isGamepad, "#134E4A", "#34D399", "#6EE7B7", true),
+            "xb_a"        => new(keyCap, label, isGamepad, "#15803D", "#4ADE80", "#FFFFFF", true),
+            "xb_b"        => new(keyCap, label, isGamepad, "#B91C1C", "#F87171", "#FFFFFF", true),
+            "xb_x"        => new(keyCap, label, isGamepad, "#1D4ED8", "#60A5FA", "#FFFFFF", true),
+            "xb_y"        => new(keyCap, label, isGamepad, "#B45309", "#FBBF24", "#FFFBEB", true),
+            "kb_confirm"  => new(keyCap, label, isGamepad, "#172E4F", "#3B82F6", "#DBEAFE", circular),
+            "kb_back"     => new(keyCap, label, isGamepad, "#3A1C22", "#EF4444", "#FECACA", circular),
+            "kb_info"     => new(keyCap, label, isGamepad, "#1E2A45", "#60A5FA", "#DBEAFE", circular),
+            "kb_warn"     => new(keyCap, label, isGamepad, "#3B2C16", "#F59E0B", "#FEF3C7", circular),
+            "danger"      => new(keyCap, label, isGamepad, "#7F1D1D", "#EF4444", "#FECACA", circular),
+            _             => new(keyCap, label, isGamepad, "#232630", "#525A70", "#F4F4F8", circular)
+        };
+    }
+
     private void RebuildNavigationHints()
     {
         NavigationHints.Clear();
         bool pad = IsGamepadMode;
+        bool ps = IsPlayStationController;
 
         switch (ActiveOverlay)
         {
             case "VirtualKeyboard":
-                if (pad)
+                if (pad && ps)
                 {
-                    NavigationHints.Add(new("D-Pad", L("String_BigPictureHintMove", "Move"), true));
-                    NavigationHints.Add(new("A", L("String_BigPictureHintLetter", "Type"), true));
-                    NavigationHints.Add(new("X", L("String_BigPictureHintDelete", "Backspace"), true));
-                    NavigationHints.Add(new("Y", L("String_BigPictureHintSpace", "Space"), true));
-                    NavigationHints.Add(new("Start", L("String_BigPictureOskSearch", "Search"), true));
-                    NavigationHints.Add(new("B", L("String_BigPictureHintClose", "Close"), true));
+                    NavigationHints.Add(MakeHint("D-Pad", L("String_BigPictureHintMove", "Move"), true));
+                    NavigationHints.Add(MakeHint("✕", L("String_BigPictureHintLetter", "Type"), true, "ps_cross"));
+                    NavigationHints.Add(MakeHint("□", L("String_BigPictureHintDelete", "Backspace"), true, "ps_square"));
+                    NavigationHints.Add(MakeHint("△", L("String_BigPictureHintSpace", "Space"), true, "ps_triangle"));
+                    NavigationHints.Add(MakeHint("Options", L("String_BigPictureOskSearch", "Search"), true));
+                    NavigationHints.Add(MakeHint("○", L("String_BigPictureHintClose", "Close"), true, "ps_circle"));
+                }
+                else if (pad)
+                {
+                    NavigationHints.Add(MakeHint("D-Pad", L("String_BigPictureHintMove", "Move"), true));
+                    NavigationHints.Add(MakeHint("A", L("String_BigPictureHintLetter", "Type"), true, "xb_a"));
+                    NavigationHints.Add(MakeHint("X", L("String_BigPictureHintDelete", "Backspace"), true, "xb_x"));
+                    NavigationHints.Add(MakeHint("Y", L("String_BigPictureHintSpace", "Space"), true, "xb_y"));
+                    NavigationHints.Add(MakeHint("Start", L("String_BigPictureOskSearch", "Search"), true));
+                    NavigationHints.Add(MakeHint("B", L("String_BigPictureHintClose", "Close"), true, "xb_b"));
                 }
                 else
                 {
-                    NavigationHints.Add(new("Type", L("String_BigPictureHintType", "Type text"), false));
-                    NavigationHints.Add(new("Enter", L("String_BigPictureOskSearch", "Search"), false));
-                    NavigationHints.Add(new("Backspace", L("String_BigPictureHintDelete", "Backspace"), false));
-                    NavigationHints.Add(new("Esc", L("String_BigPictureHintClose", "Close"), false));
+                    NavigationHints.Add(MakeHint("Type", L("String_BigPictureHintType", "Type text"), false));
+                    NavigationHints.Add(MakeHint("Enter", L("String_BigPictureOskSearch", "Search"), false, "kb_confirm"));
+                    NavigationHints.Add(MakeHint("Backspace", L("String_BigPictureHintDelete", "Backspace"), false, "kb_warn"));
+                    NavigationHints.Add(MakeHint("Esc", L("String_BigPictureHintClose", "Close"), false, "kb_back"));
+                }
+                break;
+
+            case "PowerMenu" when IsShutdownConfirmOpen:
+                if (pad && ps)
+                {
+                    NavigationHints.Add(MakeHint("Hold ✕", L("String_BigPictureHintHoldConfirm", "Hold to shut down"), true, "danger"));
+                    NavigationHints.Add(MakeHint("○", L("String_BigPictureHoldCancel", "Cancel"), true, "ps_circle"));
+                }
+                else if (pad)
+                {
+                    NavigationHints.Add(MakeHint("Hold A", L("String_BigPictureHintHoldConfirm", "Hold to shut down"), true, "danger"));
+                    NavigationHints.Add(MakeHint("B", L("String_BigPictureHoldCancel", "Cancel"), true, "xb_b"));
+                }
+                else
+                {
+                    NavigationHints.Add(MakeHint("Hold Enter", L("String_BigPictureHintHoldConfirm", "Hold to shut down"), false, "danger"));
+                    NavigationHints.Add(MakeHint("Esc", L("String_BigPictureHoldCancel", "Cancel"), false, "kb_back"));
                 }
                 break;
 
             case "InstanceDrawer":
+            case "ExploreFilterDrawer":
             case "CatalogSheet":
-                if (pad)
+            case "PowerMenu":
+                if (pad && ps)
                 {
-                    NavigationHints.Add(new("D-Pad", L("String_BigPictureHintChoose", "Select"), true));
-                    NavigationHints.Add(new("A", L("String_BigPictureHintConfirm", "Confirm"), true));
-                    NavigationHints.Add(new("B", L("String_BigPictureHintClose", "Close"), true));
+                    NavigationHints.Add(MakeHint("D-Pad", L("String_BigPictureHintChoose", "Select"), true));
+                    NavigationHints.Add(MakeHint("✕", ActiveOverlay == "ExploreFilterDrawer"
+                        ? L("String_BigPictureHintToggle", "Toggle")
+                        : L("String_BigPictureHintConfirm", "Confirm"), true, "ps_cross"));
+                    NavigationHints.Add(MakeHint("○", L("String_BigPictureHintClose", "Close"), true, "ps_circle"));
+                }
+                else if (pad)
+                {
+                    NavigationHints.Add(MakeHint("D-Pad", L("String_BigPictureHintChoose", "Select"), true));
+                    NavigationHints.Add(MakeHint("A", ActiveOverlay == "ExploreFilterDrawer"
+                        ? L("String_BigPictureHintToggle", "Toggle")
+                        : L("String_BigPictureHintConfirm", "Confirm"), true, "xb_a"));
+                    NavigationHints.Add(MakeHint("B", L("String_BigPictureHintClose", "Close"), true, "xb_b"));
                 }
                 else
                 {
-                    NavigationHints.Add(new("↑↓", L("String_BigPictureHintChoose", "Select"), false));
-                    NavigationHints.Add(new("Enter", L("String_BigPictureHintConfirm", "Confirm"), false));
-                    NavigationHints.Add(new("Esc", L("String_BigPictureHintClose", "Close"), false));
+                    NavigationHints.Add(MakeHint("↑↓", L("String_BigPictureHintChoose", "Select"), false));
+                    NavigationHints.Add(MakeHint("Enter", ActiveOverlay == "ExploreFilterDrawer"
+                        ? L("String_BigPictureHintToggle", "Toggle")
+                        : L("String_BigPictureHintConfirm", "Confirm"), false, "kb_confirm"));
+                    NavigationHints.Add(MakeHint("Esc", L("String_BigPictureHintClose", "Close"), false, "kb_back"));
                 }
                 break;
 
             default:
-                if (pad)
+                string contextHintLabel = ActiveFocusIsOwned
+                    ? L("String_BigPictureHintInstance", "Instance")
+                    : L("String_BigPictureHintFilters", "Filters");
+                if (pad && ps)
                 {
-                    NavigationHints.Add(new("LS / D-Pad", L("String_BigPictureHintNavigate", "Navigate"), true));
-                    NavigationHints.Add(new("A", L("String_BigPictureHintPlayInstall", "Play / Install"), true));
-                    NavigationHints.Add(new("X", L("String_BigPictureHintInstance", "Instance"), true));
-                    NavigationHints.Add(new("Y", L("String_BigPictureHintSearch", "Search"), true));
-                    NavigationHints.Add(new("LB / RB", L("String_BigPictureHintSection", "Section"), true));
-                    NavigationHints.Add(new("View", L("String_BigPictureHintActivity", "Activity"), true));
-                    NavigationHints.Add(new("B", L("String_BigPictureHintBack", "Back / Exit"), true));
+                    NavigationHints.Add(MakeHint("L / D-Pad", L("String_BigPictureHintNavigate", "Navigate"), true));
+                    NavigationHints.Add(MakeHint("✕", L("String_BigPictureHintPlayInstall", "Play / Install"), true, "ps_cross"));
+                    NavigationHints.Add(MakeHint("□", contextHintLabel, true, "ps_square"));
+                    NavigationHints.Add(MakeHint("△", L("String_BigPictureHintSearch", "Search"), true, "ps_triangle"));
+                    NavigationHints.Add(MakeHint("L1 / R1", L("String_BigPictureHintSection", "Section"), true));
+                    NavigationHints.Add(MakeHint("Create", L("String_BigPictureHintActivity", "Activity"), true));
+                    NavigationHints.Add(MakeHint("○", L("String_BigPictureHintBack", "Back / Exit"), true, "ps_circle"));
+                }
+                else if (pad)
+                {
+                    NavigationHints.Add(MakeHint("LS / D-Pad", L("String_BigPictureHintNavigate", "Navigate"), true));
+                    NavigationHints.Add(MakeHint("A", L("String_BigPictureHintPlayInstall", "Play / Install"), true, "xb_a"));
+                    NavigationHints.Add(MakeHint("X", contextHintLabel, true, "xb_x"));
+                    NavigationHints.Add(MakeHint("Y", L("String_BigPictureHintSearch", "Search"), true, "xb_y"));
+                    NavigationHints.Add(MakeHint("LB / RB", L("String_BigPictureHintSection", "Section"), true));
+                    NavigationHints.Add(MakeHint("View", L("String_BigPictureHintActivity", "Activity"), true));
+                    NavigationHints.Add(MakeHint("B", L("String_BigPictureHintBack", "Back / Exit"), true, "xb_b"));
                 }
                 else
                 {
-                    NavigationHints.Add(new("↑↓←→", L("String_BigPictureHintNavigate", "Navigate"), false));
-                    NavigationHints.Add(new("Enter", L("String_BigPictureHintPlayInstall", "Play / Install"), false));
-                    NavigationHints.Add(new("X", L("String_BigPictureHintInstance", "Instance"), false));
-                    NavigationHints.Add(new("Y", L("String_BigPictureHintSearch", "Search"), false));
-                    NavigationHints.Add(new("Q / E", L("String_BigPictureHintSection", "Section"), false));
-                    NavigationHints.Add(new("D", L("String_BigPictureHintActivity", "Activity"), false));
-                    NavigationHints.Add(new("Esc", L("String_BigPictureHintBack", "Back / Exit"), false));
+                    NavigationHints.Add(MakeHint("↑↓←→", L("String_BigPictureHintNavigate", "Navigate"), false));
+                    NavigationHints.Add(MakeHint("Enter", L("String_BigPictureHintPlayInstall", "Play / Install"), false, "kb_confirm"));
+                    NavigationHints.Add(MakeHint("X", contextHintLabel, false, "kb_info"));
+                    NavigationHints.Add(MakeHint("Y", L("String_BigPictureHintSearch", "Search"), false, "kb_warn"));
+                    NavigationHints.Add(MakeHint("Q / E", L("String_BigPictureHintSection", "Section"), false));
+                    NavigationHints.Add(MakeHint("D", L("String_BigPictureHintActivity", "Activity"), false));
+                    NavigationHints.Add(MakeHint("Esc", L("String_BigPictureHintBack", "Back / Exit"), false, "kb_back"));
                 }
                 break;
         }
@@ -624,6 +863,8 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
 
             OnPropertyChanged(nameof(HasRecentGames));
             OnPropertyChanged(nameof(HasInstalledGames));
+            OnPropertyChanged(nameof(ShowRecentSection));
+            OnPropertyChanged(nameof(ShowInstalledSection));
             OnPropertyChanged(nameof(IsLibraryEmpty));
 
             if (Games.Count > 0)
@@ -897,13 +1138,33 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
         }
 
         SimilarSourceGame = null;
+        if (preset.TagId.HasValue)
+        {
+            _selectedExploreCategoryId = "all";
+            _selectedExploreTagIds.Clear();
+            _selectedExploreTagIds.Add(preset.TagId.Value);
+        }
+        else
+        {
+            _selectedExploreCategoryId = preset.Id;
+            _selectedExploreTagIds.Clear();
+        }
+
         for (int i = 0; i < CatalogPresets.Count; i++)
         {
             bool match = ReferenceEquals(CatalogPresets[i], preset) || CatalogPresets[i].Id == preset.Id;
             CatalogPresets[i].IsSelected = match;
             if (match) SelectedPresetIndex = i;
         }
+        NotifyExploreFilterState();
         await LoadExploreFeedAsync(reset: true).ConfigureAwait(true);
+    }
+
+    private void NotifyExploreFilterState()
+    {
+        OnPropertyChanged(nameof(HasActiveExploreFilters));
+        OnPropertyChanged(nameof(ActiveExploreFilterCount));
+        OnPropertyChanged(nameof(ShowContextDrawerActiveDot));
     }
 
     [RelayCommand]
@@ -994,6 +1255,8 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
         _catalogCts = cts;
 
         IsCatalogLoading = true;
+        OnPropertyChanged(nameof(ShowPopularSkeletons));
+        OnPropertyChanged(nameof(ShowCatalogSkeletons));
         HasCatalogError = false;
         CatalogErrorMessage = null;
         IsCatalogEmpty = false;
@@ -1105,6 +1368,8 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
         }
 
         IsCatalogLoading = true;
+        OnPropertyChanged(nameof(ShowPopularSkeletons));
+        OnPropertyChanged(nameof(ShowCatalogSkeletons));
         HasCatalogError = false;
         CatalogErrorMessage = null;
         IsCatalogEmpty = false;
@@ -1115,8 +1380,19 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
                 ? CatalogPresets[SelectedPresetIndex]
                 : CatalogPresets[0];
 
+            var effectiveCategory = _selectedExploreCategoryId;
+            var (catSortBy, catMaxPrice, catMaxSize, catController) = effectiveCategory switch
+            {
+                "toprated" => ("reviews", preset.MaxPriceCents, preset.MaxSizeMb, preset.ControllerFriendly),
+                "new" => ("released", (int?)null, (int?)null, false),
+                "free" => ("reviewcount", (int?)0, (int?)null, false),
+                "compact" => ("reviews", (int?)null, (int?)5120, false),
+                "deck" => ("reviews", (int?)null, (int?)null, true),
+                _ => (preset.SortBy ?? "reviewcount", preset.MaxPriceCents, preset.MaxSizeMb, preset.ControllerFriendly)
+            };
+
             var term = string.IsNullOrWhiteSpace(CatalogSearchTerm) ? null : CatalogSearchTerm.Trim();
-            bool showPopularNewRow = reset && term == null && SimilarSourceGame == null && preset.Id == "all";
+            bool showPopularNewRow = reset && term == null && SimilarSourceGame == null && !HasActiveExploreFilters && preset.Id == "all";
 
             var popularAppIds = new HashSet<uint>();
             if (showPopularNewRow && _localCatalog != null)
@@ -1131,7 +1407,7 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
                     Released = true,
                     SortBy = "reviewcount",
                     Descending = true,
-                    Limit = 15
+                    Limit = 24
                 }, cts.Token).ConfigureAwait(true);
 
                 if (popItems.Count == 0)
@@ -1143,7 +1419,7 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
                         Released = true,
                         SortBy = "released",
                         Descending = true,
-                        Limit = 15
+                        Limit = 24
                     }, cts.Token).ConfigureAwait(true);
                     popItems = fallbackPop;
                 }
@@ -1161,7 +1437,7 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
                 var popPage = await _steamCatalogSearch.SearchAsync(new SteamSearchQuery
                 {
                     SortBy = "Released_DESC",
-                    Count = 15
+                    Count = 24
                 }, cts.Token).ConfigureAwait(true);
 
                 if (cts.IsCancellationRequested || _disposed) return;
@@ -1174,6 +1450,7 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
             }
 
             OnPropertyChanged(nameof(HasPopularNewItems));
+            OnPropertyChanged(nameof(PopularNewCarouselColumns));
             OnPropertyChanged(nameof(PopularNewCarouselStatusText));
             OnPropertyChanged(nameof(ShowPopularSkeletons));
 
@@ -1182,22 +1459,22 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
 
             if (_localCatalog != null)
             {
-                List<int>? includeTags = null;
-                if (preset.TagId.HasValue)
-                    includeTags = [preset.TagId.Value];
-                else if (preset.ControllerFriendly)
-                    includeTags = [7481];
+                var includeTags = new List<int>(_selectedExploreTagIds);
+                if (includeTags.Count == 0 && preset.TagId.HasValue)
+                    includeTags.Add(preset.TagId.Value);
+                if (catController && !includeTags.Contains(7481))
+                    includeTags.Add(7481);
 
                 var query = new LocalCatalogQuery
                 {
                     Term = term,
-                    IncludedTagIds = includeTags,
+                    IncludedTagIds = includeTags.Count > 0 ? includeTags : null,
                     AppTypes = SteamStoreFacets.AppTypeGames,
-                    MaxPriceCents = preset.MaxPriceCents,
-                    MaxSizeMb = preset.MaxSizeMb,
+                    MaxPriceCents = catMaxPrice,
+                    MaxSizeMb = catMaxSize,
                     HideAdult = true,
                     Released = true,
-                    SortBy = preset.SortBy ?? "reviewcount",
+                    SortBy = catSortBy,
                     Descending = true,
                     Offset = _catalogOffset,
                     Limit = CatalogPageSize
@@ -1292,6 +1569,8 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
             HasActiveMods = false;
             ActiveModsText = string.Empty;
             SelectedGameStatusText = string.Empty;
+            IsSelectedGameRunning = false;
+            PlayFeedbackState = IsSelectedGameLaunching ? "Launching" : "Idle";
             return;
         }
 
@@ -1372,18 +1651,26 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
         HasActiveDlcs = activeDlcs > 0;
         ActiveDlcsText = activeDlcs > 0 ? activeDlcs.ToString() : string.Empty;
 
-        // 6. Status text
-        SelectedGameStatusText = game.HasUpdateAvailable
-            ? L("String_BigPictureStatusUpdate", "Update Available")
-            : game.Status switch
-            {
-                InstanceStatus.Ready => L("String_BigPictureStatusReady", "Ready to Play"),
-                InstanceStatus.Running => L("String_BigPictureStatusRunning", "Running"),
-                InstanceStatus.Downloading => L("String_BigPictureStatusDownloading", "Downloading"),
-                InstanceStatus.Updating => L("String_BigPictureStatusUpdating", "Updating"),
-                InstanceStatus.NotInstalled => L("String_BigPictureStatusNotInstalled", "Not Installed"),
-                _ => game.Status.ToString()
-            };
+        // 6. Status text + live running feedback sync
+        bool isRunningNow = _gameLauncher.IsRunning(game.Id);
+        IsSelectedGameRunning = isRunningNow;
+        PlayFeedbackState = IsSelectedGameLaunching ? "Launching" : (isRunningNow ? "Running" : "Idle");
+
+        SelectedGameStatusText = IsSelectedGameLaunching
+            ? L("String_BigPictureStatusLaunching", "Launching...")
+            : isRunningNow
+                ? L("String_BigPictureStatusRunning", "Running")
+                : game.HasUpdateAvailable
+                    ? L("String_BigPictureStatusUpdate", "Update Available")
+                    : game.Status switch
+                    {
+                        InstanceStatus.Ready => L("String_BigPictureStatusReady", "Ready to Play"),
+                        InstanceStatus.Running => L("String_BigPictureStatusReady", "Ready to Play"),
+                        InstanceStatus.Downloading => L("String_BigPictureStatusDownloading", "Downloading"),
+                        InstanceStatus.Updating => L("String_BigPictureStatusUpdating", "Updating"),
+                        InstanceStatus.NotInstalled => L("String_BigPictureStatusNotInstalled", "Not Installed"),
+                        _ => game.Status.ToString()
+                    };
 
         // 7. Active Mods / Mod Loader / Native Mod Support (async check, hidden if none & unsupported)
         HasActiveMods = false;
@@ -1567,47 +1854,61 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
 
     // ── Unified Keyboard & Gamepad Navigation ──────────────────────────────────
     [RelayCommand]
-    public void MoveLeft()
+    public void MoveLeft() => MoveLeftInternal(allowWrap: true);
+
+    private void MoveLeftInternal(bool allowWrap)
     {
         if (ActiveOverlay == "VirtualKeyboard") { MoveOsk(0, -1); return; }
+        if (ActiveOverlay == "ExploreFilterDrawer") { StepExploreFilterFocus(-1); return; }
         if (HasOverlay) return;
 
         switch (ActiveFocusZone)
         {
             case "Recent" when RecentGames.Count > 0:
-                SelectedRecentIndex = SelectedRecentIndex > 0 ? SelectedRecentIndex - 1 : RecentGames.Count - 1;
+                if (SelectedRecentIndex > 0) SelectedRecentIndex--;
+                else if (allowWrap) SelectedRecentIndex = RecentGames.Count - 1;
                 break;
             case "Installed" when InstalledGames.Count > 0:
-                SelectedInstalledIndex = SelectedInstalledIndex > 0 ? SelectedInstalledIndex - 1 : InstalledGames.Count - 1;
+                if (SelectedInstalledIndex > 0) SelectedInstalledIndex--;
+                else if (allowWrap) SelectedInstalledIndex = InstalledGames.Count - 1;
                 break;
             case "PopularNew" when PopularNewItems.Count > 0:
-                SelectedPopularNewIndex = SelectedPopularNewIndex > 0 ? SelectedPopularNewIndex - 1 : PopularNewItems.Count - 1;
+                if (SelectedPopularNewIndex > 0) SelectedPopularNewIndex--;
+                else if (allowWrap) SelectedPopularNewIndex = PopularNewItems.Count - 1;
                 break;
             case "Catalog" when CatalogItems.Count > 0:
-                SelectedCatalogIndex = SelectedCatalogIndex > 0 ? SelectedCatalogIndex - 1 : CatalogItems.Count - 1;
+                if (SelectedCatalogIndex > 0) SelectedCatalogIndex--;
+                else if (allowWrap) SelectedCatalogIndex = CatalogItems.Count - 1;
                 break;
         }
     }
 
     [RelayCommand]
-    public void MoveRight()
+    public void MoveRight() => MoveRightInternal(allowWrap: true);
+
+    private void MoveRightInternal(bool allowWrap)
     {
         if (ActiveOverlay == "VirtualKeyboard") { MoveOsk(0, 1); return; }
+        if (ActiveOverlay == "ExploreFilterDrawer") { StepExploreFilterFocus(1); return; }
         if (HasOverlay) return;
 
         switch (ActiveFocusZone)
         {
             case "Recent" when RecentGames.Count > 0:
-                SelectedRecentIndex = (SelectedRecentIndex + 1) % RecentGames.Count;
+                if (SelectedRecentIndex < RecentGames.Count - 1) SelectedRecentIndex++;
+                else if (allowWrap) SelectedRecentIndex = 0;
                 break;
             case "Installed" when InstalledGames.Count > 0:
-                SelectedInstalledIndex = (SelectedInstalledIndex + 1) % InstalledGames.Count;
+                if (SelectedInstalledIndex < InstalledGames.Count - 1) SelectedInstalledIndex++;
+                else if (allowWrap) SelectedInstalledIndex = 0;
                 break;
             case "PopularNew" when PopularNewItems.Count > 0:
-                SelectedPopularNewIndex = (SelectedPopularNewIndex + 1) % PopularNewItems.Count;
+                if (SelectedPopularNewIndex < PopularNewItems.Count - 1) SelectedPopularNewIndex++;
+                else if (allowWrap) SelectedPopularNewIndex = 0;
                 break;
             case "Catalog" when CatalogItems.Count > 0:
-                SelectedCatalogIndex = (SelectedCatalogIndex + 1) % CatalogItems.Count;
+                if (SelectedCatalogIndex < CatalogItems.Count - 1) SelectedCatalogIndex++;
+                else if (allowWrap) SelectedCatalogIndex = 0;
                 break;
         }
     }
@@ -1622,9 +1923,16 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
                 if (InstanceActions.Count > 0)
                     SetFocusedAction(InstanceActions, SelectedInstanceActionIndex > 0 ? SelectedInstanceActionIndex - 1 : InstanceActions.Count - 1, v => SelectedInstanceActionIndex = v);
                 return;
+            case "ExploreFilterDrawer":
+                StepExploreFilterFocus(-1);
+                return;
             case "CatalogSheet":
                 if (CatalogSheetActions.Count > 0)
                     SetFocusedAction(CatalogSheetActions, SelectedCatalogSheetActionIndex > 0 ? SelectedCatalogSheetActionIndex - 1 : CatalogSheetActions.Count - 1, v => SelectedCatalogSheetActionIndex = v);
+                return;
+            case "PowerMenu":
+                if (PowerMenuActions.Count > 0)
+                    SetFocusedAction(PowerMenuActions, SelectedPowerMenuActionIndex > 0 ? SelectedPowerMenuActionIndex - 1 : PowerMenuActions.Count - 1, v => SelectedPowerMenuActionIndex = v);
                 return;
         }
 
@@ -1641,6 +1949,12 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
         }
         else if (ActiveFocusZone == "PopularNew")
         {
+            int cols = PopularNewCarouselColumns;
+            if (SelectedPopularNewIndex >= cols)
+            {
+                SelectedPopularNewIndex -= cols;
+                return;
+            }
             if (InstalledGames.Count > 0) { SelectedInstalledIndex = 0; OnScrollToSectionRequested?.Invoke("installed"); return; }
             if (RecentGames.Count > 0) { SelectedRecentIndex = 0; OnScrollToSectionRequested?.Invoke("recent"); }
         }
@@ -1685,9 +1999,16 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
                 if (InstanceActions.Count > 0)
                     SetFocusedAction(InstanceActions, (SelectedInstanceActionIndex + 1) % InstanceActions.Count, v => SelectedInstanceActionIndex = v);
                 return;
+            case "ExploreFilterDrawer":
+                StepExploreFilterFocus(1);
+                return;
             case "CatalogSheet":
                 if (CatalogSheetActions.Count > 0)
                     SetFocusedAction(CatalogSheetActions, (SelectedCatalogSheetActionIndex + 1) % CatalogSheetActions.Count, v => SelectedCatalogSheetActionIndex = v);
+                return;
+            case "PowerMenu":
+                if (PowerMenuActions.Count > 0)
+                    SetFocusedAction(PowerMenuActions, (SelectedPowerMenuActionIndex + 1) % PowerMenuActions.Count, v => SelectedPowerMenuActionIndex = v);
                 return;
         }
 
@@ -1706,6 +2027,9 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
         }
         else if (ActiveFocusZone == "PopularNew")
         {
+            int cols = PopularNewCarouselColumns;
+            int next = SelectedPopularNewIndex + cols;
+            if (next < PopularNewItems.Count) { SelectedPopularNewIndex = next; return; }
             if (CatalogItems.Count > 0) { SelectedCatalogIndex = 0; }
         }
         else if (ActiveFocusZone == "Catalog")
@@ -1721,12 +2045,32 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
         ActiveOverlay = "None";
         IsActivityDropdownOpen = false;
         ActiveScrollSection = section;
-        if (section == "recent" && RecentGames.Count > 0) SelectedRecentIndex = Math.Max(0, SelectedRecentIndex);
-        else if (section == "installed" && InstalledGames.Count > 0) SelectedInstalledIndex = Math.Max(0, SelectedInstalledIndex);
+        if (section == "recent" && RecentGames.Count > 0)
+        {
+            ActiveFocusZone = "Recent";
+            SelectedRecentIndex = Math.Max(0, SelectedRecentIndex);
+        }
+        else if (section == "installed" && InstalledGames.Count > 0)
+        {
+            ActiveFocusZone = "Installed";
+            SelectedInstalledIndex = Math.Max(0, SelectedInstalledIndex);
+        }
         else if (section == "explore")
         {
-            if (PopularNewItems.Count > 0) SelectedPopularNewIndex = Math.Max(0, SelectedPopularNewIndex);
-            else if (CatalogItems.Count > 0) SelectedCatalogIndex = Math.Max(0, SelectedCatalogIndex);
+            if (PopularNewItems.Count > 0)
+            {
+                ActiveFocusZone = "PopularNew";
+                SelectedPopularNewIndex = Math.Max(0, SelectedPopularNewIndex);
+            }
+            else if (CatalogItems.Count > 0)
+            {
+                ActiveFocusZone = "Catalog";
+                SelectedCatalogIndex = Math.Max(0, SelectedCatalogIndex);
+            }
+            else
+            {
+                ActiveFocusZone = "Catalog";
+            }
         }
         OnScrollToSectionRequested?.Invoke(section);
     }
@@ -1789,8 +2133,16 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
             case "InstanceDrawer":
                 await ExecuteInstanceActionAsync(SelectedInstanceActionIndex).ConfigureAwait(true);
                 return;
+            case "ExploreFilterDrawer":
+                if (SelectedExploreFilterIndex >= 0 && SelectedExploreFilterIndex < _exploreDrawerFlatItems.Count)
+                    await ToggleExploreFilterItemAsync(_exploreDrawerFlatItems[SelectedExploreFilterIndex]).ConfigureAwait(true);
+                return;
             case "CatalogSheet":
                 await ExecuteCatalogSheetActionAsync(SelectedCatalogSheetActionIndex).ConfigureAwait(true);
+                return;
+            case "PowerMenu":
+                if (SelectedPowerMenuActionIndex >= 0 && SelectedPowerMenuActionIndex < PowerMenuActions.Count)
+                    ExecutePowerMenuAction(PowerMenuActions[SelectedPowerMenuActionIndex]);
                 return;
         }
 
@@ -1812,7 +2164,30 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
             return;
         }
 
-        if (SelectedGame == null) return;
+        if (SelectedGame == null || IsSelectedGameLaunching) return;
+
+        if (_gameLauncher.IsRunning(SelectedGame.Id) || IsSelectedGameRunning)
+        {
+            IsSelectedGameLaunching = true;
+            PlayFeedbackState = "Stopping";
+            StatusMessage = string.Format(L("String_BigPictureStoppingFormat", "Stopping {0}..."), SelectedGame.Name);
+            if (IsInstanceDrawerOpen) BuildInstanceActions();
+
+            try
+            {
+                await _gameLauncher.KillAsync(SelectedGame.Id).ConfigureAwait(true);
+                IsSelectedGameRunning = _gameLauncher.IsRunning(SelectedGame.Id);
+                PlayFeedbackState = IsSelectedGameRunning ? "Running" : "Idle";
+                StatusMessage = L("String_BigPictureStoppedMsg", "Game stopped");
+            }
+            finally
+            {
+                IsSelectedGameLaunching = false;
+                RefreshSelectedInstanceDetails(SelectedGame);
+                if (IsInstanceDrawerOpen) BuildInstanceActions();
+            }
+            return;
+        }
 
         if (SelectedGame.Status == InstanceStatus.NotInstalled)
         {
@@ -1821,9 +2196,29 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
             return;
         }
 
+        IsSelectedGameLaunching = true;
+        PlayFeedbackState = "Launching";
         StatusMessage = string.Format(L("String_LaunchingGameFormat", "Launching {0}..."), SelectedGame.Name);
-        var res = await _gameLauncher.LaunchAsync(SelectedGame, null, _cts.Token).ConfigureAwait(true);
-        StatusMessage = res.Success ? SelectedGame.Name : res.Message;
+        SelectedGameStatusText = L("String_BigPictureStatusLaunching", "Launching...");
+        OnPropertyChanged(nameof(ActiveFocusStatusText));
+        if (IsInstanceDrawerOpen) BuildInstanceActions();
+
+        try
+        {
+            var res = await _gameLauncher.LaunchAsync(SelectedGame, null, _cts.Token).ConfigureAwait(true);
+            bool runningNow = _gameLauncher.IsRunning(SelectedGame.Id);
+            IsSelectedGameRunning = runningNow;
+            PlayFeedbackState = res.Success ? (runningNow ? "Running" : "Idle") : "Error";
+            StatusMessage = res.Success
+                ? string.Format(L("String_BigPictureRunningFormat", "Running: {0}"), SelectedGame.Name)
+                : res.Message;
+        }
+        finally
+        {
+            IsSelectedGameLaunching = false;
+            RefreshSelectedInstanceDetails(SelectedGame);
+            if (IsInstanceDrawerOpen) BuildInstanceActions();
+        }
     }
 
     [RelayCommand]
@@ -1850,6 +2245,196 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
             BuildInstanceActions();
     }
 
+    // ── Context Drawer (Instance on Library / Filters & Tags on Explore) ──────
+    [RelayCommand]
+    public void OpenContextDrawer()
+    {
+        if (ActiveFocusIsOwned && SelectedGame != null)
+        {
+            OpenInstanceDrawer();
+            return;
+        }
+        OpenExploreFilterDrawer();
+    }
+
+    [RelayCommand]
+    public void OpenExploreFilterDrawer()
+    {
+        BuildExploreFilterDrawerOptions();
+        IsActivityDropdownOpen = false;
+        ActiveOverlay = "ExploreFilterDrawer";
+    }
+
+    private void BuildExploreFilterDrawerOptions()
+    {
+        ExploreCategoryOptions.Clear();
+        ExploreTagOptions.Clear();
+        _exploreDrawerFlatItems.Clear();
+
+        var categories = new (string Id, string Label, string SortBy, int? MaxPrice, int? MaxSize, bool Controller)[]
+        {
+            ("all", L("String_BigPicturePresetPopular", "Popular"), "reviewcount", null, null, false),
+            ("toprated", L("String_BigPicturePresetTopRated", "Top Rated"), "reviews", null, null, false),
+            ("new", L("String_BigPicturePresetNew", "New Releases"), "released", null, null, false),
+            ("free", L("String_BigPicturePresetFree", "Free"), "reviewcount", 0, null, false),
+            ("compact", L("String_BigPicturePresetCompact", "Under 5 GB"), "reviews", null, 5120, false),
+            ("deck", L("String_BigPicturePresetController", "Controller & Deck"), "reviews", null, null, true)
+        };
+
+        foreach (var c in categories)
+        {
+            var item = new BigPictureExploreFilterItem(
+                c.Id,
+                c.Label,
+                "Category",
+                sortBy: c.SortBy,
+                maxPriceCents: c.MaxPrice,
+                maxSizeMb: c.MaxSize,
+                controllerFriendly: c.Controller,
+                isSelected: string.Equals(_selectedExploreCategoryId, c.Id, StringComparison.OrdinalIgnoreCase));
+            ExploreCategoryOptions.Add(item);
+            _exploreDrawerFlatItems.Add(item);
+        }
+
+        // Put user's personal frequented tags first, then curate from cached catalog or fallback tags
+        var addedTagIds = new HashSet<int>();
+        foreach (var preset in CatalogPresets)
+        {
+            if (preset.TagId.HasValue && addedTagIds.Add(preset.TagId.Value))
+            {
+                var tagItem = new BigPictureExploreFilterItem(
+                    $"tag_{preset.TagId.Value}",
+                    preset.Label,
+                    "Tag",
+                    tagId: preset.TagId.Value,
+                    isSelected: _selectedExploreTagIds.Contains(preset.TagId.Value));
+                ExploreTagOptions.Add(tagItem);
+                _exploreDrawerFlatItems.Add(tagItem);
+            }
+        }
+
+        if (_cachedTagCatalog != null)
+        {
+            foreach (var kv in _cachedTagCatalog.OrderBy(k => k.Value.Name))
+            {
+                if (ExploreTagOptions.Count >= 22) break;
+                if (string.IsNullOrWhiteSpace(kv.Value.Name) || kv.Key is 4182) continue;
+                if (addedTagIds.Add(kv.Key))
+                {
+                    var tagItem = new BigPictureExploreFilterItem(
+                        $"tag_{kv.Key}",
+                        kv.Value.Name,
+                        "Tag",
+                        tagId: kv.Key,
+                        isSelected: _selectedExploreTagIds.Contains(kv.Key));
+                    ExploreTagOptions.Add(tagItem);
+                    _exploreDrawerFlatItems.Add(tagItem);
+                }
+            }
+        }
+
+        foreach (var kv in FallbackTagNames)
+        {
+            if (ExploreTagOptions.Count >= 22) break;
+            if (kv.Key == 4182 || !addedTagIds.Add(kv.Key)) continue;
+            var tagItem = new BigPictureExploreFilterItem(
+                $"tag_{kv.Key}",
+                kv.Value,
+                "Tag",
+                tagId: kv.Key,
+                isSelected: _selectedExploreTagIds.Contains(kv.Key));
+            ExploreTagOptions.Add(tagItem);
+            _exploreDrawerFlatItems.Add(tagItem);
+        }
+
+        if (HasActiveExploreFilters)
+        {
+            _exploreDrawerFlatItems.Add(new BigPictureExploreFilterItem(
+                "clear",
+                L("String_BigPictureExploreClearFilters", "Clear All Filters"),
+                "Clear"));
+        }
+
+        int focusIdx = _exploreDrawerFlatItems.Count > 0 ? Math.Clamp(SelectedExploreFilterIndex, 0, _exploreDrawerFlatItems.Count - 1) : 0;
+        ApplyExploreFilterFocus(focusIdx);
+    }
+
+    private void StepExploreFilterFocus(int delta)
+    {
+        if (_exploreDrawerFlatItems.Count == 0) return;
+        int next = SelectedExploreFilterIndex + delta;
+        if (next < 0) next = _exploreDrawerFlatItems.Count - 1;
+        else if (next >= _exploreDrawerFlatItems.Count) next = 0;
+        ApplyExploreFilterFocus(next);
+    }
+
+    private void ApplyExploreFilterFocus(int index)
+    {
+        SelectedExploreFilterIndex = index;
+        for (int i = 0; i < _exploreDrawerFlatItems.Count; i++)
+            _exploreDrawerFlatItems[i].IsFocused = i == index;
+    }
+
+    [RelayCommand]
+    public async Task ToggleExploreFilterItemAsync(BigPictureExploreFilterItem? item)
+    {
+        if (item == null) return;
+
+        if (item.Kind == "Clear")
+        {
+            await ClearExploreFiltersAsync().ConfigureAwait(true);
+            return;
+        }
+
+        SimilarSourceGame = null;
+        if (item.Kind == "Category")
+        {
+            _selectedExploreCategoryId = item.Id;
+            foreach (var c in ExploreCategoryOptions)
+                c.IsSelected = c.Id == item.Id;
+            for (int i = 0; i < CatalogPresets.Count; i++)
+            {
+                bool match = CatalogPresets[i].Id == item.Id;
+                CatalogPresets[i].IsSelected = match;
+                if (match) SelectedPresetIndex = i;
+            }
+            if (!CatalogPresets.Any(p => p.IsSelected) && CatalogPresets.Count > 0)
+            {
+                CatalogPresets[0].IsSelected = true;
+                SelectedPresetIndex = 0;
+            }
+        }
+        else if (item.Kind == "Tag" && item.TagId.HasValue)
+        {
+            if (!_selectedExploreTagIds.Remove(item.TagId.Value))
+                _selectedExploreTagIds.Add(item.TagId.Value);
+
+            item.IsSelected = _selectedExploreTagIds.Contains(item.TagId.Value);
+        }
+
+        NotifyExploreFilterState();
+        RebuildNavigationHints();
+        await LoadExploreFeedAsync(reset: true).ConfigureAwait(true);
+    }
+
+    [RelayCommand]
+    public async Task ClearExploreFiltersAsync()
+    {
+        _selectedExploreCategoryId = "all";
+        _selectedExploreTagIds.Clear();
+        SimilarSourceGame = null;
+        for (int i = 0; i < CatalogPresets.Count; i++)
+        {
+            bool match = i == 0;
+            CatalogPresets[i].IsSelected = match;
+            if (match) SelectedPresetIndex = 0;
+        }
+        NotifyExploreFilterState();
+        BuildExploreFilterDrawerOptions();
+        RebuildNavigationHints();
+        await LoadExploreFeedAsync(reset: true).ConfigureAwait(true);
+    }
+
     // ── Simplified Instance Drawer / Modal / Sheet ─────────────────────────────
     [RelayCommand]
     public void OpenInstanceDrawer()
@@ -1867,14 +2452,25 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
         InstanceActions.Clear();
         if (SelectedGame == null) return;
 
-        InstanceActions.Add(new("play", SelectedGamePlayActionLabel, SelectedGameStatusText, "IconPlay", isPrimary: true));
+        string playTone = IsSelectedGameRunning
+            ? "Danger"
+            : (IsSelectedGameLaunching ? "Warning" : "Success");
+
+        InstanceActions.Add(new("play",
+            SelectedGamePlayActionLabel,
+            SelectedGameStatusText,
+            SelectedGamePlayIconKey,
+            isPrimary: true,
+            isDanger: IsSelectedGameRunning,
+            tone: playTone));
 
         if (SelectedGame.AppId > 0)
         {
             InstanceActions.Add(new("similar",
                 L("String_BigPictureFindSimilar", "Find Similar"),
                 null,
-                "IconSimilar"));
+                "IconSimilar",
+                tone: "Info"));
         }
 
         if (_refixProfiles != null && Profiles.Count > 0)
@@ -1882,7 +2478,8 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
             InstanceActions.Add(new("profile",
                 L("String_BigPictureDrawerSwitchProfile", "Switch ReFix Profile"),
                 string.IsNullOrWhiteSpace(ActiveProfileBadgeText) ? L("String_UiDefault", "Default") : ActiveProfileBadgeText,
-                "IconRefresh"));
+                "IconRefresh",
+                tone: "Accent"));
         }
 
         if (SelectedGame.HasUpdateAvailable)
@@ -1890,7 +2487,8 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
             InstanceActions.Add(new("update",
                 L("String_BigPictureDrawerUpdateGame", "Update Game"),
                 SelectedGame.UpdateDescription ?? L("String_BigPictureStatusUpdate", "Update Available"),
-                "IconDownload"));
+                "IconDownload",
+                tone: "Warning"));
         }
 
         if (!string.IsNullOrWhiteSpace(SelectedGame.InstallPath) && Directory.Exists(SelectedGame.InstallPath))
@@ -1898,7 +2496,8 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
             InstanceActions.Add(new("folder",
                 L("String_BigPictureDrawerOpenFolder", "Open Install Folder"),
                 null,
-                "IconFolder"));
+                "IconFolder",
+                tone: "Default"));
         }
 
         if (OnOpenDesktopInstanceRequested != null)
@@ -1906,7 +2505,8 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
             InstanceActions.Add(new("desktop",
                 L("String_BigPictureDrawerFullView", "Open Full Instance View"),
                 null,
-                "IconSettings"));
+                "IconSettings",
+                tone: "Default"));
         }
 
         SetFocusedAction(InstanceActions, Math.Clamp(SelectedInstanceActionIndex, 0, Math.Max(0, InstanceActions.Count - 1)), v => SelectedInstanceActionIndex = v);
@@ -2352,6 +2952,9 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
     [RelayCommand]
     public void CloseOverlay()
     {
+        IsShutdownConfirmOpen = false;
+        IsShutdownHoldActive = false;
+        ShutdownHoldProgress = 0;
         ActiveOverlay = "None";
         IsActivityDropdownOpen = false;
     }
@@ -2360,8 +2963,138 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
     public void BackOrExit()
     {
         if (IsActivityDropdownOpen) { IsActivityDropdownOpen = false; return; }
+        if (ActiveOverlay == "PowerMenu")
+        {
+            if (IsShutdownConfirmOpen)
+            {
+                CancelShutdownConfirm();
+                return;
+            }
+            ActiveOverlay = "None";
+            return;
+        }
         if (ActiveOverlay != "None") { ActiveOverlay = "None"; return; }
-        ExitBigPicture();
+        OpenPowerMenu();
+    }
+
+    [RelayCommand]
+    public void OpenPowerMenu()
+    {
+        IsActivityDropdownOpen = false;
+        IsShutdownConfirmOpen = false;
+        IsShutdownHoldActive = false;
+        ShutdownHoldProgress = 0;
+        RebuildPowerMenuActions(focusIndex: 0);
+        ActiveOverlay = "PowerMenu";
+    }
+
+    [RelayCommand]
+    public void CancelShutdownConfirm()
+    {
+        IsShutdownHoldActive = false;
+        ShutdownHoldProgress = 0;
+        IsShutdownConfirmOpen = false;
+        RebuildNavigationHints();
+        RebuildPowerMenuActions(focusIndex: PowerMenuActions.Count > 0 ? PowerMenuActions.Count - 1 : 0);
+    }
+
+    public void SetShutdownHoldActive(bool active)
+    {
+        bool next = active && IsPowerMenuOpen && IsShutdownConfirmOpen;
+        if (IsShutdownHoldActive == next) return;
+        IsShutdownHoldActive = next;
+    }
+
+    public bool StepShutdownHold(double deltaMs)
+    {
+        if (_disposed || !IsPowerMenuOpen || !IsShutdownConfirmOpen)
+        {
+            IsShutdownHoldActive = false;
+            if (ShutdownHoldProgress > 0) ShutdownHoldProgress = 0;
+            return false;
+        }
+
+        double clampedDelta = Math.Clamp(deltaMs, 0.0, 2000.0);
+        if (IsShutdownHoldActive)
+        {
+            double next = Math.Min(100.0, ShutdownHoldProgress + (clampedDelta / 1500.0) * 100.0);
+            ShutdownHoldProgress = next;
+            if (next >= 100.0)
+            {
+                CloseOverlay();
+                OnShutdownPcRequested?.Invoke();
+                return true;
+            }
+        }
+        else if (ShutdownHoldProgress > 0.0)
+        {
+            ShutdownHoldProgress = Math.Max(0.0, ShutdownHoldProgress - (clampedDelta / 350.0) * 100.0);
+        }
+
+        return false;
+    }
+
+    [RelayCommand]
+    public void ExecutePowerMenuAction(BigPictureActionItem? item)
+    {
+        if (item == null) return;
+        ExecutePowerMenuActionById(item.Id);
+    }
+
+    [RelayCommand]
+    public void ExecutePowerMenuActionById(string? id)
+    {
+        switch (id)
+        {
+            case "back":
+                CloseOverlay();
+                break;
+            case "settings":
+                CloseOverlay();
+                OnOpenDesktopSettingsRequested?.Invoke();
+                break;
+            case "exit":
+                CloseOverlay();
+                ExitBigPicture();
+                break;
+            case "shutdown":
+                IsShutdownHoldActive = false;
+                ShutdownHoldProgress = 0;
+                IsShutdownConfirmOpen = true;
+                OnPropertyChanged(nameof(ShutdownHoldButtonPrompt));
+                RebuildNavigationHints();
+                break;
+        }
+    }
+
+    private void RebuildPowerMenuActions(int focusIndex)
+    {
+        PowerMenuActions.Clear();
+        PowerMenuActions.Add(new("back",
+            L("String_BigPicturePowerBack", "Return to Big Picture"),
+            L("String_BigPicturePowerBackDesc", "Continue browsing your library"),
+            "IconArrowLeft",
+            isPrimary: true,
+            tone: "Accent"));
+        PowerMenuActions.Add(new("settings",
+            L("String_BigPicturePowerSettings", "Settings"),
+            L("String_BigPicturePowerSettingsDesc", "Open BlueStar desktop settings"),
+            "IconSettings",
+            tone: "Info"));
+        PowerMenuActions.Add(new("exit",
+            L("String_BigPicturePowerExit", "Exit Big Picture"),
+            L("String_BigPicturePowerExitDesc", "Return to BlueStar desktop mode"),
+            "IconExit",
+            tone: "Warning"));
+        PowerMenuActions.Add(new("shutdown",
+            L("String_BigPicturePowerShutdown", "Shut Down PC"),
+            L("String_BigPicturePowerShutdownDesc", "Close apps and power off this computer"),
+            "IconPower",
+            isDanger: true,
+            tone: "Danger"));
+
+        int clamped = PowerMenuActions.Count > 0 ? Math.Clamp(focusIndex, 0, PowerMenuActions.Count - 1) : 0;
+        SetFocusedAction(PowerMenuActions, clamped, v => SelectedPowerMenuActionIndex = v);
     }
 
     [RelayCommand]
@@ -2370,9 +3103,25 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
     // ── Controller & Event Plumbing ────────────────────────────────────────────
     private void OnGamepadButtonPressed(object? sender, GamepadButtonEventArgs e)
     {
+        if (_disposed || !IsWindowActive) return;
+
+        bool isRepeatNav = e.IsRepeat && e.Button is GamepadButton.DPadUp or GamepadButton.DPadDown or GamepadButton.DPadLeft or GamepadButton.DPadRight;
+        if (isRepeatNav && _uiContext != null && !ReferenceEquals(SynchronizationContext.Current, _uiContext))
+        {
+            if (Interlocked.CompareExchange(ref _pendingRepeatNav, 1, 0) != 0)
+                return;
+        }
+        else
+        {
+            isRepeatNav = false;
+        }
+
         PostToUi(() =>
         {
-            if (_disposed) return;
+            if (isRepeatNav)
+                Interlocked.Exchange(ref _pendingRepeatNav, 0);
+
+            if (_disposed || !IsWindowActive) return;
             IsControllerConnected = true;
             if (!IsGamepadMode) IsGamepadMode = true;
 
@@ -2395,18 +3144,29 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
                 return;
             }
 
+            if (ActiveOverlay == "PowerMenu" && IsShutdownConfirmOpen)
+            {
+                switch (e.Button)
+                {
+                    case GamepadButton.A: SetShutdownHoldActive(true); break;
+                    case GamepadButton.B: CancelShutdownConfirm(); break;
+                    case GamepadButton.Start: CloseOverlay(); break;
+                }
+                return;
+            }
+
             switch (e.Button)
             {
                 case GamepadButton.DPadUp: MoveUp(); break;
                 case GamepadButton.DPadDown: MoveDown(); break;
-                case GamepadButton.DPadLeft: MoveLeft(); break;
-                case GamepadButton.DPadRight: MoveRight(); break;
+                case GamepadButton.DPadLeft: MoveLeftInternal(allowWrap: !e.IsRepeat); break;
+                case GamepadButton.DPadRight: MoveRightInternal(allowWrap: !e.IsRepeat); break;
                 case GamepadButton.LeftShoulder: PreviousSection(); break;
                 case GamepadButton.RightShoulder: NextSection(); break;
                 case GamepadButton.A: _ = ActivatePrimaryAsync(); break;
                 case GamepadButton.B: BackOrExit(); break;
                 case GamepadButton.X:
-                    if (!HasOverlay && SelectedGame != null) OpenInstanceDrawer();
+                    if (!HasOverlay) OpenContextDrawer();
                     break;
                 case GamepadButton.Y:
                     if (!HasOverlay) OpenVirtualKeyboard();
@@ -2414,7 +3174,34 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
                 case GamepadButton.Back:
                     ToggleActivityDropdown();
                     break;
+                case GamepadButton.Start:
+                    if (ActiveOverlay == "PowerMenu") CloseOverlay();
+                    else if (!HasOverlay) OpenPowerMenu();
+                    break;
             }
+        });
+    }
+
+    private void OnGamepadButtonReleased(object? sender, GamepadButtonEventArgs e)
+    {
+        if (e.Button != GamepadButton.A) return;
+        PostToUi(() =>
+        {
+            if (!_disposed && IsShutdownHoldActive)
+                SetShutdownHoldActive(false);
+        });
+    }
+
+    private void OnGameRunningStateChanged(object? sender, (Guid InstanceId, bool IsRunning) e)
+    {
+        PostToUi(() =>
+        {
+            if (_disposed || SelectedGame?.Id != e.InstanceId) return;
+            IsSelectedGameLaunching = false;
+            IsSelectedGameRunning = e.IsRunning;
+            PlayFeedbackState = e.IsRunning ? "Running" : "Idle";
+            RefreshSelectedInstanceDetails(SelectedGame);
+            if (IsInstanceDrawerOpen) BuildInstanceActions();
         });
     }
 
@@ -2526,13 +3313,17 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
         _trackedTasks.Clear();
 
         _instanceManager.InstancesChanged -= OnInstancesChanged;
+        _gameLauncher.RunningStateChanged -= OnGameRunningStateChanged;
         AppearanceService.AppliedChanged -= OnAppearanceAppliedChanged;
         PageLayoutState.Current.PropertyChanged -= OnPageLayoutStateChanged;
 
         if (_gamepad != null)
         {
             _gamepad.ButtonPressed -= OnGamepadButtonPressed;
+            _gamepad.ButtonReleased -= OnGamepadButtonReleased;
+            _gamepad.InputActivityDetected -= OnGamepadInputActivity;
             _gamepad.ConnectionChanged -= OnGamepadConnectionChanged;
+            _gamepad.ControllerTypeChanged -= OnGamepadControllerTypeChanged;
         }
 
         _morphCts?.Cancel();

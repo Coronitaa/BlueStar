@@ -85,9 +85,10 @@ public sealed class EmulatorLifecycleService : IEmulatorLifecycleService
             ? instance.InstalledEmulatorVersion 
             : ReFixEmulator.GetCurrentVersion(instance);
 
-        // 4. Update instance emulator state
+        // 4. Update instance emulator state (clear stale Running status if persisted on disk)
         var updatedInstance = instance with
         {
+            Status = instance.Status == InstanceStatus.Running ? InstanceStatus.Ready : instance.Status,
             EmulatorEnabled = true,
             EmulatorId = emulatorOptionId,
             InstalledEmulatorVersion = installedVersion,

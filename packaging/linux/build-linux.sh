@@ -45,7 +45,7 @@ if [ -n "$secrets_key" ]; then
 import base64, hmac, hashlib, json, os, subprocess
 mod = json.loads(os.environ.get("BLUESTAR_MODKEYS_JSON") or "{}")
 clean = lambda v: v.strip() if isinstance(v, str) and v.strip() and v.strip() != "YOUR-API-KEY" else None
-data = {k: clean(mod.get(k)) for k in ["curseForge", "nexusMods", "modIo", "thunderstore", "modIoApiUrl"]}
+data = {k: clean(mod.get(k)) for k in ["curseForge", "nexusMods", "modIo", "thunderstore", "modIoApiUrl", "communityStatsUrl", "emulatorRatingsUrl", "bluActivateUrl", "workshopWorkerUrl"]}
 data["defaultApiKey"] = (os.environ.get("BLUESTAR_DEPOTBOX_API_KEY") or "").strip() or None
 key = open(os.environ["KEY_FILE"], "rb").read()
 iv = os.urandom(16)
