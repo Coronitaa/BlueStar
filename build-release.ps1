@@ -282,7 +282,7 @@ if (Test-Path $publishDir) {
     Remove-Item -Path $publishDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 if (Test-Path $distDir) {
-    Remove-Item -Path (Join-Path $distDir "*$targetRid*") -Force -ErrorAction SilentlyContinue
+    Get-ChildItem -Path $distDir -Filter "*$targetRid*" -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
     Remove-Item -Path (Join-Path $distDir "msix") -Recurse -Force -ErrorAction SilentlyContinue
 }
 New-Item -ItemType Directory -Path $publishDir -Force | Out-Null
