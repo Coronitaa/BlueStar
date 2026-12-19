@@ -8,6 +8,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using BlueStar.Core.Interfaces;
 using BlueStar.Core.Models;
+using BlueStar.Infrastructure.Services;
 using Microsoft.Extensions.Logging;
 
 namespace BlueStar.Infrastructure.Emulators;
@@ -17,15 +18,27 @@ namespace BlueStar.Infrastructure.Emulators;
 /// </summary>
 public sealed class EmulatorRatingService : IEmulatorRatingService
 {
+    private const string CircuitScope = "ratings";
+    private static readonly TimeSpan RemoteVoteCooldown = TimeSpan.FromHours(24);
+    private static readonly TimeSpan RemoteVoteTimeout = TimeSpan.FromSeconds(5);
+
     private readonly HttpClient _http;
     private readonly string _workerBaseUrl;
     private readonly ILogger<EmulatorRatingService> _logger;
     private readonly string _ratingsFilePath;
     private readonly string _userVotesFilePath;
+    private readonly string _snapshotPath;
+    private readonly WorkerCircuitBreaker _circuitBreaker;
     private readonly ConcurrentDictionary<string, RatingData> _ratings = new();
     private readonly ConcurrentDictionary<string, bool> _userVotes = new();
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _remoteVoteTimestamps = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, bool> _resetEmulators = new(StringComparer.OrdinalIgnoreCase);
     private readonly SemaphoreSlim _fileLock = new(1, 1);
+    private readonly object _snapshotLock = new();
+    private CommunityStatsSnapshot? _cachedSnapshot;
+    private DateTime _cachedSnapshotMtimeUtc = DateTime.MinValue;
+
+    internal Task? LastRemoteSyncTask { get; private set; }
 
     private class VersionVoteData
     {
@@ -70,6 +83,8 @@ public sealed class EmulatorRatingService : IEmulatorRatingService
 
         _ratingsFilePath = Path.Combine(appData, "emulator_ratings.json");
         _userVotesFilePath = Path.Combine(appData, "user_votes.json");
+        _snapshotPath = Path.Combine(appData, "community_stats.json");
+        _circuitBreaker = new WorkerCircuitBreaker(Path.Combine(appData, "worker_circuit_state.json"));
 
         LoadData();
     }
@@ -218,19 +233,37 @@ public sealed class EmulatorRatingService : IEmulatorRatingService
         return sorted.AsReadOnly();
     }
 
+    private async Task<CommunityStatsSnapshot?> GetCachedSnapshotAsync(CancellationToken ct)
+    {
+        if (!File.Exists(_snapshotPath)) return null;
+
+        var mtimeUtc = File.GetLastWriteTimeUtc(_snapshotPath);
+        lock (_snapshotLock)
+        {
+            if (_cachedSnapshot != null && _cachedSnapshotMtimeUtc == mtimeUtc)
+                return _cachedSnapshot;
+        }
+
+        var json = await File.ReadAllTextAsync(_snapshotPath, ct).ConfigureAwait(false);
+        var snapshot = JsonSerializer.Deserialize<CommunityStatsSnapshot>(json);
+        if (snapshot == null) return null;
+
+        lock (_snapshotLock)
+        {
+            _cachedSnapshot = snapshot;
+            _cachedSnapshotMtimeUtc = mtimeUtc;
+        }
+        return snapshot;
+    }
+
     private async Task FetchRemoteRatingsAsync(uint appId, CancellationToken ct)
     {
         if (appId == 0) return;
 
-        // Read from the weekly GitHub community-stats snapshot instead of querying Cloudflare on every game open.
+        // Read from the cached GitHub community-stats snapshot instead of querying Cloudflare on every game open.
         try
         {
-            var appData = Path.GetDirectoryName(_ratingsFilePath)!;
-            var snapshotPath = Path.Combine(appData, "community_stats.json");
-            if (!File.Exists(snapshotPath)) return;
-
-            var json = await File.ReadAllTextAsync(snapshotPath, ct).ConfigureAwait(false);
-            var snapshot = JsonSerializer.Deserialize<CommunityStatsSnapshot>(json);
+            var snapshot = await GetCachedSnapshotAsync(ct).ConfigureAwait(false);
             if (snapshot?.EmulatorRatings == null || snapshot.EmulatorRatings.Count == 0) return;
 
             var prefix = $"{appId}_";
@@ -310,33 +343,67 @@ public sealed class EmulatorRatingService : IEmulatorRatingService
         await SaveDataAsync(ct).ConfigureAwait(false);
         _logger.LogInformation("Voted locally for {Key}: Positive={Pos}, Negative={Neg} (Ver={Ver})", key, stats.Positive, stats.Negative, normVer ?? "n/a");
 
-        // Asynchronously post to Cloudflare Worker
-        _ = Task.Run(async () =>
+        // Asynchronously post to Cloudflare Worker with circuit breaker and 24h dedup per (appId, optionId, version).
+        var dedupKey = $"{appId}_{optionId}_{normVer ?? "default"}";
+        if (!string.IsNullOrWhiteSpace(_workerBaseUrl) && !_circuitBreaker.IsOpen(CircuitScope))
         {
-            if (string.IsNullOrWhiteSpace(_workerBaseUrl)) return;
-            try
+            var now = DateTimeOffset.UtcNow;
+            var shouldPost = !_remoteVoteTimestamps.TryGetValue(dedupKey, out var lastSent) || (now - lastSent) >= RemoteVoteCooldown;
+            if (shouldPost)
             {
-                var payload = new
+                _remoteVoteTimestamps[dedupKey] = now;
+                LastRemoteSyncTask = Task.Run(async () =>
                 {
-                    appId = appId,
-                    optionId = optionId,
-                    isPositive = isPositive,
-                    emulatorVersion = normVer
-                };
-                var json = JsonSerializer.Serialize(payload);
-                using var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
-                var url = $"{_workerBaseUrl.TrimEnd('/')}/vote";
-                using var resp = await _http.PostAsync(url, content).ConfigureAwait(false);
-                if (resp.IsSuccessStatusCode)
-                {
-                    _logger.LogInformation("Successfully synced vote to Cloudflare Worker for AppID {AppId} ({OptionId})", appId, optionId);
-                }
+                    if (_circuitBreaker.IsOpen(CircuitScope))
+                    {
+                        _remoteVoteTimestamps.TryRemove(dedupKey, out _);
+                        return;
+                    }
+
+                    using var voteCts = new CancellationTokenSource(RemoteVoteTimeout);
+                    try
+                    {
+                        var payload = new
+                        {
+                            appId = appId,
+                            optionId = optionId,
+                            isPositive = isPositive,
+                            emulatorVersion = normVer
+                        };
+                        var json = JsonSerializer.Serialize(payload);
+                        using var content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
+                        var url = $"{_workerBaseUrl.TrimEnd('/')}/vote";
+                        using var resp = await _http.PostAsync(url, content, voteCts.Token).ConfigureAwait(false);
+                        if (resp.IsSuccessStatusCode)
+                        {
+                            _logger.LogInformation("Successfully synced vote to Cloudflare Worker for AppID {AppId} ({OptionId})", appId, optionId);
+                            return;
+                        }
+
+                        string? body = null;
+                        if ((int)resp.StatusCode >= 500)
+                        {
+                            try { body = await resp.Content.ReadAsStringAsync(voteCts.Token).ConfigureAwait(false); } catch { }
+                        }
+
+                        if (WorkerCircuitBreaker.IsQuotaExhaustionResponse(resp.StatusCode, body))
+                        {
+                            _logger.LogWarning("Ratings worker KV limit hit (HTTP {Status}). Opening persistent circuit breaker.", (int)resp.StatusCode);
+                            _circuitBreaker.TripForQuotaExhaustion(CircuitScope, resp, body);
+                        }
+                        else if ((int)resp.StatusCode >= 500)
+                        {
+                            _circuitBreaker.Trip(CircuitScope, TimeSpan.FromMinutes(30), $"HTTP {(int)resp.StatusCode}");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _circuitBreaker.Trip(CircuitScope, TimeSpan.FromMinutes(15), "Ratings worker unreachable or timed out");
+                        _logger.LogWarning("Failed to sync vote to Cloudflare Worker: {Message}", ex.Message);
+                    }
+                });
             }
-            catch (Exception ex)
-            {
-                _logger.LogWarning("Failed to sync vote to Cloudflare Worker: {Message}", ex.Message);
-            }
-        });
+        }
 
         return true;
     }

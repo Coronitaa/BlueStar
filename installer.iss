@@ -2,7 +2,7 @@
 ; SEE THE DOCUMENTATION FOR DETAILS ON CREATING INNO SETUP SCRIPT FILES!
 
 #define MyAppName "BlueStar"
-#define MyAppVersion "1.9.0"
+#define MyAppVersion "1.9.1"
 #define MyAppPublisher "BlueStar Devs"
 #define MyAppURL "https://github.com/Coronitaa/BlueStar"
 #define MyAppExeName "BlueStar.exe"
@@ -96,6 +96,10 @@ Root: HKA; Subkey: "Software\Classes\nxm"; ValueType: string; ValueName: ""; Val
 Root: HKA; Subkey: "Software\Classes\nxm"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Flags: noerror
 Root: HKA; Subkey: "Software\Classes\nxm\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Flags: noerror
 Root: HKA; Subkey: "Software\Classes\nxm\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: noerror
+Root: HKA; Subkey: "Software\Classes\bluestar"; ValueType: string; ValueName: ""; ValueData: "URL:BlueStar Protocol"; Flags: uninsdeletekey noerror
+Root: HKA; Subkey: "Software\Classes\bluestar"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Flags: noerror
+Root: HKA; Subkey: "Software\Classes\bluestar\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"; Flags: noerror
+Root: HKA; Subkey: "Software\Classes\bluestar\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Flags: noerror
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runasoriginaluser

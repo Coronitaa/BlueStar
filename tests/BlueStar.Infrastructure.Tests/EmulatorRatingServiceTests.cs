@@ -1,6 +1,10 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
+using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using BlueStar.Core.Models;
 using BlueStar.Infrastructure.Emulators;
@@ -10,6 +14,7 @@ using Xunit;
 
 namespace BlueStar.Infrastructure.Tests;
 
+[Collection("CommunityStatsEnv")]
 public class EmulatorRatingServiceTests : IDisposable
 {
     private readonly string _tempDir;
@@ -245,5 +250,75 @@ public class EmulatorRatingServiceTests : IDisposable
         resetGoldbergPos.Should().Be(1);
         resetFixPos.Should().Be(1);
         intactOtherPos.Should().Be(1);
+    }
+
+    [Fact]
+    public async Task SubmitVote_TripsPersistentCircuitBreakerOn429_AndSkipsSubsequentRemotePosts()
+    {
+        int remoteCalls = 0;
+        using var http = new HttpClient(new StubHandler(_ =>
+        {
+            Interlocked.Increment(ref remoteCalls);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.TooManyRequests));
+        }));
+
+        var origEnv = Environment.GetEnvironmentVariable("BLUESTAR_RATINGS_URL");
+        Environment.SetEnvironmentVariable("BLUESTAR_RATINGS_URL", "https://ratings.example.workers.dev");
+        try
+        {
+            var svc = new EmulatorRatingService(NullLogger<EmulatorRatingService>.Instance, http, _tempDir);
+
+            await svc.SubmitVoteAsync(1001, "refix_goldberg", isPositive: true, emulatorVersion: "2.7.3");
+            svc.LastRemoteSyncTask.Should().NotBeNull();
+            await svc.LastRemoteSyncTask!;
+            remoteCalls.Should().Be(1);
+
+            await svc.SubmitVoteAsync(2002, "refix_goldberg", isPositive: true, emulatorVersion: "2.7.3");
+            remoteCalls.Should().Be(1, "429 must open the persistent ratings circuit breaker");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("BLUESTAR_RATINGS_URL", origEnv);
+        }
+    }
+
+    [Fact]
+    public async Task FetchRemoteRatings_ReadsCommunityStatsSnapshot_AndCachesInMemory()
+    {
+        var snapshot = new CommunityStatsSnapshot
+        {
+            GeneratedAtUtc = DateTimeOffset.UtcNow,
+            EmulatorRatings = new(StringComparer.OrdinalIgnoreCase)
+            {
+                ["33333_refix_goldberg"] = new EmulatorRatingSnapshotEntry
+                {
+                    Positive = 42,
+                    Negative = 3,
+                    LastWeekPositive = 5,
+                    LastWeekNegative = 1
+                }
+            }
+        };
+        await File.WriteAllTextAsync(Path.Combine(_tempDir, "community_stats.json"), JsonSerializer.Serialize(snapshot));
+
+        var svc = CreateService();
+        var instance = new GameInstance
+        {
+            Id = Guid.NewGuid(),
+            AppId = 33333,
+            Name = "Snapshot Game",
+            InstallPath = _tempDir
+        };
+
+        var options = await svc.GetOptionsForInstanceAsync(instance);
+        var mixed = options.Single(o => o.Id == "refix_goldberg");
+        mixed.PositiveVotes.Should().Be(42);
+        mixed.NegativeVotes.Should().Be(3);
+    }
+
+    private sealed class StubHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => responder(request);
     }
 }

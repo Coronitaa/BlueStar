@@ -8,6 +8,8 @@ public static class LinuxDesktopIntegration
 {
     public const string NxmDesktopFile = "bluestar-nxm.desktop";
     public static readonly string[] NxmSchemes = ["nxm", "vortex", "nxm-protocol"];
+    public const string BlueStarDesktopFile = "bluestar-uri.desktop";
+    public const string BlueStarScheme = "bluestar";
 
     /// <summary>
     /// What a .desktop file or Steam shortcut must run. Inside an AppImage, ProcessPath points into a temporary
@@ -55,5 +57,29 @@ public static class LinuxDesktopIntegration
             using var p = Process.Start(new ProcessStartInfo("xdg-mime", ["default", NxmDesktopFile, "x-scheme-handler/" + scheme]) { UseShellExecute = false });
             p?.WaitForExit(5000);
         }
+    }
+
+    public static string BuildBlueStarDesktopEntry(string launcher) =>
+        $"""
+        [Desktop Entry]
+        Type=Application
+        Name=BlueStar (Deep Links)
+        Exec={QuoteExec(launcher)} %u
+        NoDisplay=true
+        Terminal=false
+        MimeType=x-scheme-handler/{BlueStarScheme};
+
+        """;
+
+    /// <summary>Writes ~/.local/share/applications/bluestar-uri.desktop and makes it the default for bluestar:// links.</summary>
+    public static void RegisterBlueStarHandler(string home)
+    {
+        var dataHome = Environment.GetEnvironmentVariable("XDG_DATA_HOME") is { Length: > 0 } xdg ? xdg : Path.Combine(home, ".local", "share");
+        var apps = Path.Combine(dataHome, "applications");
+        Directory.CreateDirectory(apps);
+        File.WriteAllText(Path.Combine(apps, BlueStarDesktopFile), BuildBlueStarDesktopEntry(LauncherPath()));
+
+        using var p = Process.Start(new ProcessStartInfo("xdg-mime", ["default", BlueStarDesktopFile, "x-scheme-handler/" + BlueStarScheme]) { UseShellExecute = false });
+        p?.WaitForExit(5000);
     }
 }

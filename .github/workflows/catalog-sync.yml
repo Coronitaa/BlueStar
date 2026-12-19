@@ -34,6 +34,8 @@ jobs:
       - name: Ingest Steam Catalog and Generate Snapshot
         env:
           STEAM_API_KEY: ${{ secrets.STEAM_API_KEY || inputs.steam_api_key }}
+          BLUESTAR_COMMUNITY_STATS_URL: ${{ secrets.BLUESTAR_COMMUNITY_STATS_URL }}
+          BLUESTAR_RATINGS_URL: ${{ secrets.BLUESTAR_RATINGS_URL }}
         run: |
           dotnet run --project src/BlueStar.CatalogBuilder/BlueStar.CatalogBuilder.csproj -c Release -- \
             --out catalog-dist \

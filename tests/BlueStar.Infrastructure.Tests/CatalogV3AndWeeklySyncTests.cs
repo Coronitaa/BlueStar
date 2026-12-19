@@ -100,9 +100,62 @@ public sealed class CatalogV3AndWeeklySyncTests : IDisposable
         (await svc.IsWeeklySyncDueAsync(new DateTimeOffset(2026, 12, 2, 12, 0, 0, TimeSpan.Zero))).Should().BeTrue();
     }
 
+    [Fact]
+    public async Task EnsureCommunityStatsSnapshotAsync_DownloadsValidSnapshot_SkipsWhenFresh_AndRefusesEmptyOverwrite()
+    {
+        using var repo = new LocalCatalogRepository(NullLogger<LocalCatalogRepository>.Instance, _dbPath);
+        await repo.InitializeAsync();
+
+        var statsPath = Path.Combine(_dir, "community_stats.json");
+        int httpCalls = 0;
+        string responseJson = """
+            {
+              "generatedAtUtc": "2026-12-18T06:00:00Z",
+              "mostPlayed": [{ "appId": 730, "name": "CS2", "downloadCount": 100 }],
+              "trending": [],
+              "emulatorRatings": {}
+            }
+            """;
+
+        using var http = new HttpClient(new DynamicStubHandler(_ =>
+        {
+            httpCalls++;
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(responseJson)
+            };
+        }));
+
+        var svc = new SteamCatalogSnapshotService(http, repo, NullLogger<SteamCatalogSnapshotService>.Instance, _dir, statsPath);
+        const string manifestUrl = "https://github.com/Coronitaa/BlueStar-Catalog/releases/latest/download/catalog-manifest.json";
+
+        (await svc.EnsureCommunityStatsSnapshotAsync(manifestUrl)).Should().BeTrue();
+        httpCalls.Should().Be(1);
+        File.Exists(statsPath).Should().BeTrue();
+
+        // Calling again while fresh (<12h) must skip network completely.
+        (await svc.EnsureCommunityStatsSnapshotAsync(manifestUrl)).Should().BeFalse();
+        httpCalls.Should().Be(1);
+
+        // Age file beyond 12h and return empty snapshot: must NOT overwrite existing valid file.
+        var originalContent = await File.ReadAllTextAsync(statsPath);
+        File.SetLastWriteTimeUtc(statsPath, DateTime.UtcNow.AddHours(-13));
+        responseJson = """{"generatedAtUtc":"2026-12-18T06:00:00Z","mostPlayed":[],"trending":[],"emulatorRatings":{}}""";
+
+        (await svc.EnsureCommunityStatsSnapshotAsync(manifestUrl)).Should().BeFalse();
+        httpCalls.Should().Be(2);
+        (await File.ReadAllTextAsync(statsPath)).Should().Be(originalContent);
+    }
+
     private sealed class StubHandler : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
             => Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+    }
+
+    private sealed class DynamicStubHandler(Func<HttpRequestMessage, HttpResponseMessage> responder) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(responder(request));
     }
 }

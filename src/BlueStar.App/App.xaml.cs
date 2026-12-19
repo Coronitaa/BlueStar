@@ -51,6 +51,12 @@ public partial class App : Application
     /// </summary>
     public static void SetTestServices(IServiceProvider services) => Services = services;
 
+    private static bool IsProtocolArg(string value) =>
+        value.StartsWith("nxm://", StringComparison.OrdinalIgnoreCase) ||
+        value.StartsWith("vortex://", StringComparison.OrdinalIgnoreCase) ||
+        value.StartsWith("nxm-protocol://", StringComparison.OrdinalIgnoreCase) ||
+        BlueStar.Core.Helpers.BlueStarUriParser.IsBlueStarUri(value);
+
     /// <inheritdoc />
     protected override void OnStartup(StartupEventArgs e)
     {
@@ -58,18 +64,15 @@ public partial class App : Application
         _singleInstanceMutex = new Mutex(true, MutexId, out bool isFirstInstance);
         if (!isFirstInstance)
         {
-            var nxmArg = e.Args.FirstOrDefault(a =>
-                a.StartsWith("nxm://", StringComparison.OrdinalIgnoreCase) ||
-                a.StartsWith("vortex://", StringComparison.OrdinalIgnoreCase) ||
-                a.StartsWith("nxm-protocol://", StringComparison.OrdinalIgnoreCase));
-            if (!string.IsNullOrEmpty(nxmArg))
+            var protocolArg = e.Args.FirstOrDefault(IsProtocolArg);
+            if (!string.IsNullOrEmpty(protocolArg))
             {
                 try
                 {
                     using var client = new System.IO.Pipes.NamedPipeClientStream(".", IpcPipeName, System.IO.Pipes.PipeDirection.Out);
                     client.Connect(1500);
                     using var writer = new System.IO.StreamWriter(client) { AutoFlush = true };
-                    writer.WriteLine(nxmArg);
+                    writer.WriteLine(protocolArg);
                 }
                 catch
                 {
@@ -343,12 +346,9 @@ public partial class App : Application
             Log.Warning(ex, "Failed to register nxm:// protocol handler");
         }
 
-        // Handle cold start NXM argument if present
-        var coldNxmArg = e.Args.FirstOrDefault(a =>
-            a.StartsWith("nxm://", StringComparison.OrdinalIgnoreCase) ||
-            a.StartsWith("vortex://", StringComparison.OrdinalIgnoreCase) ||
-            a.StartsWith("nxm-protocol://", StringComparison.OrdinalIgnoreCase));
-        if (!string.IsNullOrEmpty(coldNxmArg))
+        // Handle cold start protocol argument (bluestar:// or nxm://) if present
+        var coldProtocolArg = e.Args.FirstOrDefault(IsProtocolArg);
+        if (!string.IsNullOrEmpty(coldProtocolArg))
         {
             _ = Dispatcher.InvokeAsync(async () =>
             {
@@ -357,12 +357,19 @@ public partial class App : Application
                     await Task.Delay(1500);
                     if (MainWindow?.DataContext is ViewModels.MainViewModel mainVm)
                     {
-                        await mainVm.HandleNxmUrlAsync(coldNxmArg);
+                        if (BlueStar.Core.Helpers.BlueStarUriParser.IsBlueStarUri(coldProtocolArg))
+                        {
+                            await mainVm.HandleBlueStarUrlAsync(coldProtocolArg);
+                        }
+                        else
+                        {
+                            await mainVm.HandleNxmUrlAsync(coldProtocolArg);
+                        }
                     }
                 }
                 catch (Exception ex)
                 {
-                    Log.Warning(ex, "Failed to process cold start NXM argument");
+                    Log.Warning(ex, "Failed to process cold start protocol argument");
                 }
             });
         }
@@ -442,6 +449,25 @@ public partial class App : Application
             catch (Exception ex)
             {
                 Log.Warning(ex, "Background ReFix update check failed");
+            }
+        });
+
+        // Background lightweight community-stats.json sync from GitHub Releases (runs immediately, outside weekly catalog gate, 0 KV cost)
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var snapshotService = Services.GetService<ICatalogSnapshotService>();
+                var settings = Services.GetService<BlueStar.Infrastructure.Storage.AppSettingsService>();
+                var manifestUrl = settings?.CatalogManifestUrl;
+                if (snapshotService != null && !string.IsNullOrWhiteSpace(manifestUrl))
+                {
+                    await snapshotService.EnsureCommunityStatsSnapshotAsync(manifestUrl).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Debug(ex, "Background community stats snapshot sync skipped or failed");
             }
         });
 
@@ -631,7 +657,14 @@ public partial class App : Application
 
                                     if (MainWindow.DataContext is ViewModels.MainViewModel mainVm)
                                     {
-                                        _ = mainVm.HandleNxmUrlAsync(nxmUrl);
+                                        if (BlueStar.Core.Helpers.BlueStarUriParser.IsBlueStarUri(nxmUrl))
+                                        {
+                                            _ = mainVm.HandleBlueStarUrlAsync(nxmUrl);
+                                        }
+                                        else
+                                        {
+                                            _ = mainVm.HandleNxmUrlAsync(nxmUrl);
+                                        }
                                     }
                                 }
                             }

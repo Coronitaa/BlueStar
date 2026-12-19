@@ -18,6 +18,7 @@ public partial class BluCardViewModel : ObservableObject, IDisposable
 {
     private static readonly TimeSpan DefaultDebounce = TimeSpan.FromMilliseconds(400);
     private static readonly TimeSpan PaintDebounce = TimeSpan.FromMilliseconds(60);
+    private static readonly TimeSpan VerifyCooldown = TimeSpan.FromMinutes(30);
 
     private readonly IBluMembership _membership;
     private readonly IBluActivation _activation;
@@ -28,6 +29,8 @@ public partial class BluCardViewModel : ObservableObject, IDisposable
     private string _styleId = AppearanceService.Free.Style.Id;
     private BluActivationResult? _lastResult;
     private CancellationTokenSource? _paintCts;
+    private DateTimeOffset _lastServerVerifyUtc = DateTimeOffset.MinValue;
+    private int _verifyInFlight;
 
     [ObservableProperty]
     private bool _isMember;
@@ -151,13 +154,17 @@ public partial class BluCardViewModel : ObservableObject, IDisposable
 
     private string L(string key) => _localization.GetString(key, key);
 
-    // Read on every opening and check server status in case the licence was revoked or renewed.
+    // Read on every opening and check server status with a 30m cooldown in case the licence was revoked or renewed.
     partial void OnIsExpandedChanged(bool value)
     {
         if (value)
         {
             Refresh();
-            _ = VerifyWithServerAsync();
+            if ((_lastServerVerifyUtc == DateTimeOffset.MinValue || DateTimeOffset.UtcNow - _lastServerVerifyUtc >= VerifyCooldown)
+                && Interlocked.CompareExchange(ref _verifyInFlight, 1, 0) == 0)
+            {
+                _ = VerifyWithServerAsync();
+            }
         }
     }
 
@@ -166,6 +173,7 @@ public partial class BluCardViewModel : ObservableObject, IDisposable
         try
         {
             var result = await Task.Run(() => _activation.VerifyWithServerAsync()).ConfigureAwait(true);
+            _lastServerVerifyUtc = DateTimeOffset.UtcNow;
             if (result == BluActivationResult.Revoked)
             {
                 SetResult(BluActivationResult.Revoked);
@@ -177,6 +185,10 @@ public partial class BluCardViewModel : ObservableObject, IDisposable
             }
         }
         catch { }
+        finally
+        {
+            Interlocked.Exchange(ref _verifyInFlight, 0);
+        }
     }
 
     public void Refresh()

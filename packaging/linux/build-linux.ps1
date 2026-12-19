@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$Version = "1.9.0",
+    [string]$Version = "1.9.1",
     [string]$ApiKey = "",
     [ValidateSet("linux-x64", "linux-arm64")]
     [string]$Rid = "linux-x64"
@@ -100,6 +100,16 @@ if (Test-Path $modKeysFile) {
             if ($v -and $v.Trim() -and $v.Trim() -ne "YOUR-API-KEY") { $modKeys[$name] = $v.Trim() }
         }
     } catch { }
+}
+$modKeyEnvVars = @{
+    curseForge = "BLUESTAR_CURSEFORGE_API_KEY"; nexusMods = "BLUESTAR_NEXUSMODS_API_KEY";
+    modIo = "BLUESTAR_MODIO_API_KEY"; thunderstore = "BLUESTAR_THUNDERSTORE_API_KEY"; modIoApiUrl = "BLUESTAR_MODIO_API_URL";
+    communityStatsUrl = "BLUESTAR_COMMUNITY_STATS_URL"; emulatorRatingsUrl = "BLUESTAR_RATINGS_URL";
+    bluActivateUrl = "BLUESTAR_BLU_ACTIVATE_URL"; workshopWorkerUrl = "BLUESTAR_WORKSHOP_WORKER_URL"
+}
+foreach ($name in @($modKeys.Keys)) {
+    $envValue = [Environment]::GetEnvironmentVariable($modKeyEnvVars[$name])
+    if ($envValue -and $envValue.Trim()) { $modKeys[$name] = $envValue.Trim() }
 }
 
 $bundledSecrets = [ordered]@{

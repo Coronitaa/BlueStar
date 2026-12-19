@@ -14,9 +14,11 @@ public sealed class BluActivationService : IBluActivation
     internal const string HttpClientName = "bluestar-blu";
 
     private const int MaxReply = 4096, WriteAttempts = 10;
-    private const long RenewAfter = 24 * 60 * 60;
+    private const long RenewAfter = 48 * 60 * 60;
     private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
     private static readonly TimeSpan WriteRetryDelay = TimeSpan.FromMilliseconds(50);
+    private static readonly TimeSpan QuotaBackoffFallback = TimeSpan.FromHours(1);
+    private static readonly TimeSpan ServerErrorBackoff = TimeSpan.FromMinutes(15);
     private static Uri? ResolveActivateUri()
     {
         var raw = Environment.GetEnvironmentVariable("BLUESTAR_BLU_ACTIVATE_URL")
@@ -30,6 +32,9 @@ public sealed class BluActivationService : IBluActivation
     private readonly Func<byte[]?> _machineId;
     private readonly byte[] _publicKey;
     private readonly object _writeGate = new();
+    private readonly object _refreshGate = new();
+    private Task<BluActivationResult?>? _inFlightRefresh;
+    private DateTimeOffset _refreshBackoffUntilUtc = DateTimeOffset.MinValue;
 
     public BluActivationService(HttpClient http)
         : this(http, BluMembershipService.DefaultPath(), () => DateTimeOffset.UtcNow,
@@ -85,7 +90,27 @@ public sealed class BluActivationService : IBluActivation
     public Task<BluActivationResult?> VerifyWithServerAsync(CancellationToken cancellationToken = default)
         => RefreshSavedAsync(forceServerCheck: true, cancellationToken);
 
-    private async Task<BluActivationResult?> RefreshSavedAsync(bool forceServerCheck, CancellationToken cancellationToken)
+    private Task<BluActivationResult?> RefreshSavedAsync(bool forceServerCheck, CancellationToken cancellationToken)
+    {
+        lock (_refreshGate)
+        {
+            if (_now() < _refreshBackoffUntilUtc)
+            {
+                return Task.FromResult<BluActivationResult?>(BluActivationResult.Offline);
+            }
+
+            if (_inFlightRefresh is { IsCompleted: false } existing)
+            {
+                return existing;
+            }
+
+            var task = RefreshSavedCoreAsync(forceServerCheck, cancellationToken);
+            _inFlightRefresh = task;
+            return task;
+        }
+    }
+
+    private async Task<BluActivationResult?> RefreshSavedCoreAsync(bool forceServerCheck, CancellationToken cancellationToken)
     {
         try
         {
@@ -102,7 +127,7 @@ public sealed class BluActivationService : IBluActivation
                 || (state == BluMembershipState.Active && now - issued >= RenewAfter);
             if (!due) return null;
 
-            var reply = await RequestAsync(saved.Code, device, refresh: true, cancellationToken).ConfigureAwait(false);
+            var reply = await RequestAsync(saved.Code, device, refresh: true, cancellationToken, applyBackoffOnTransient: true).ConfigureAwait(false);
             if (reply.Result == BluActivationResult.Revoked)
             {
                 DeleteIfMatching(saved.Code, saved.Token);
@@ -130,6 +155,13 @@ public sealed class BluActivationService : IBluActivation
         {
             // Offline or unreadable: nothing changes, and the next start tries again.
             return BluActivationResult.Offline;
+        }
+        finally
+        {
+            lock (_refreshGate)
+            {
+                _inFlightRefresh = null;
+            }
         }
     }
 
@@ -161,7 +193,7 @@ public sealed class BluActivationService : IBluActivation
     private long Now() => _now().ToUnixTimeSeconds();
 
     private async Task<(BluActivationResult Result, string Token, int Slots)> RequestAsync(
-        string code, string device, bool refresh, CancellationToken cancellationToken)
+        string code, string device, bool refresh, CancellationToken cancellationToken, bool applyBackoffOnTransient = false)
     {
         var activateUri = ResolveActivateUri();
         if (activateUri == null) return (BluActivationResult.Offline, "", 0);
@@ -169,36 +201,103 @@ public sealed class BluActivationService : IBluActivation
         var body = $"{{\"code\":\"{code}\",\"device\":\"{device}\"{(refresh ? ",\"refresh\":true" : "")}}}";
         using var content = new StringContent(body, new MediaTypeHeaderValue("application/json"));
         using var response = await _http.PostAsync(activateUri, content, cancellationToken).ConfigureAwait(false);
-        // As in ReFix, the body decides whatever the status code.
-        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false));
-        var root = json.RootElement;
-
-        string Text(string name) =>
-            root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString()! : "";
-
-        var token = Text("token");
-        if (token.Length > 0)
+        var rawText = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        // As in ReFix, the body decides whatever the status code for known JSON replies (e.g. 400 BadRequest).
+        JsonDocument? json = null;
+        try
         {
-            // Nothing is stored unless it is a genuine, current licence for this PC.
-            var state = BluMembershipService.Verify(token, device, _publicKey, Now(), 0).State;
-            // A fresh token that is already expired or "from the future" means this PC's clock is off.
-            if (state is BluMembershipState.ClockWrong or BluMembershipState.Expired)
-                return (BluActivationResult.ClockWrong, "", 0);
-            if (state != BluMembershipState.Active)
-                return (BluActivationResult.ServerError, "", 0);
-            var slots = root.TryGetProperty("slots_used", out var used) && int.TryParse(used.ToString(), out var n) ? n : 0;
-            return (BluActivationResult.Success, token, slots);
+            if (!string.IsNullOrWhiteSpace(rawText))
+            {
+                json = JsonDocument.Parse(rawText);
+            }
+        }
+        catch (JsonException)
+        {
+            if (applyBackoffOnTransient &&
+                (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests || (int)response.StatusCode >= 500))
+            {
+                ApplyTransientBackoff(response, rawText);
+                return (BluActivationResult.Offline, "", 0);
+            }
+            throw;
         }
 
-        var result = Text("error") switch
+        using (json)
         {
-            "unknown" => BluActivationResult.UnknownCode,
-            "slot_lost" => BluActivationResult.SlotLost,
-            "expired" => BluActivationResult.Expired,
-            "revoked" => BluActivationResult.Revoked,
-            _ => BluActivationResult.ServerError
-        };
-        return (result, "", 0);
+            if (json == null)
+            {
+                if (applyBackoffOnTransient &&
+                    (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests || (int)response.StatusCode >= 500))
+                {
+                    ApplyTransientBackoff(response, rawText);
+                    return (BluActivationResult.Offline, "", 0);
+                }
+                return (BluActivationResult.ServerError, "", 0);
+            }
+
+            var root = json.RootElement;
+            string Text(string name) =>
+                root.ValueKind == JsonValueKind.Object && root.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+                    ? value.GetString()!
+                    : "";
+
+            var token = Text("token");
+            if (token.Length > 0)
+            {
+                // Nothing is stored unless it is a genuine, current licence for this PC.
+                var state = BluMembershipService.Verify(token, device, _publicKey, Now(), 0).State;
+                // A fresh token that is already expired or "from the future" means this PC's clock is off.
+                if (state is BluMembershipState.ClockWrong or BluMembershipState.Expired)
+                    return (BluActivationResult.ClockWrong, "", 0);
+                if (state != BluMembershipState.Active)
+                    return (BluActivationResult.ServerError, "", 0);
+                var slots = root.TryGetProperty("slots_used", out var used) && int.TryParse(used.ToString(), out var n) ? n : 0;
+                return (BluActivationResult.Success, token, slots);
+            }
+
+            var error = Text("error");
+            var knownResult = error switch
+            {
+                "unknown" => (BluActivationResult?)BluActivationResult.UnknownCode,
+                "slot_lost" => BluActivationResult.SlotLost,
+                "expired" => BluActivationResult.Expired,
+                "revoked" => BluActivationResult.Revoked,
+                _ => null
+            };
+            if (knownResult.HasValue)
+                return (knownResult.Value, "", 0);
+
+            if (applyBackoffOnTransient &&
+                (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests || (int)response.StatusCode >= 500))
+            {
+                ApplyTransientBackoff(response, rawText);
+                return (BluActivationResult.Offline, "", 0);
+            }
+
+            return (BluActivationResult.ServerError, "", 0);
+        }
+    }
+
+    private void ApplyTransientBackoff(HttpResponseMessage response, string? rawText)
+    {
+        TimeSpan backoff;
+        if (WorkerCircuitBreaker.IsQuotaExhaustionResponse(response.StatusCode, rawText))
+        {
+            backoff = WorkerCircuitBreaker.ResolveRetryAfterDuration(response) ?? QuotaBackoffFallback;
+        }
+        else
+        {
+            backoff = WorkerCircuitBreaker.ResolveRetryAfterDuration(response) ?? ServerErrorBackoff;
+        }
+
+        lock (_refreshGate)
+        {
+            var candidate = _now().Add(backoff);
+            if (candidate > _refreshBackoffUntilUtc)
+            {
+                _refreshBackoffUntilUtc = candidate;
+            }
+        }
     }
 
     private (string Code, string Token, long LastSeen, int Slots)? Read()

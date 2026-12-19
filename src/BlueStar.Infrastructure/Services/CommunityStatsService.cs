@@ -31,12 +31,32 @@ public class CommunityStatsService : ICommunityStatsService
 
     private readonly ConcurrentDictionary<uint, DateTimeOffset> _reportedInstances = new();
     private readonly ConcurrentDictionary<int, DateTimeOffset> _reportedPlaytime = new();
+    private readonly ConcurrentDictionary<int, byte> _inFlightPlaytimeReports = new();
     private readonly ConcurrentDictionary<uint, bool> _permanentRecommendedApps = new();
     private readonly ConcurrentDictionary<uint, bool> _reportedAddedAppIds = new();
+    private readonly ConcurrentDictionary<uint, string> _pendingInstanceReports = new();
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _depotBoxFeedLocks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _depotBoxNegativeCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly string _recommendedStorePath;
     private readonly string _reportedAddedStorePath;
+    private readonly string _reportedPlaytimeStorePath;
     private readonly string _weeklyStatsSnapshotPath;
+    private readonly WorkerCircuitBreaker _circuitBreaker;
+    private readonly TimeSpan _instanceReportDebounce;
     private readonly object _recommendedSaveLock = new();
+    private readonly object _snapshotCacheLock = new();
+    private readonly object _flushScheduleLock = new();
+    private readonly SemaphoreSlim _flushLock = new(1, 1);
+    private readonly SemaphoreSlim _syncInstancesLock = new(1, 1);
+    private CommunityStatsSnapshot? _cachedSnapshot;
+    private DateTime _cachedSnapshotLastWriteUtc = DateTime.MinValue;
+    private Timer? _flushTimer;
+
+    private const string CircuitScope = "community";
+    private const int MaxSyncBatchSize = 50;
+    private static readonly TimeSpan PlaytimeReportCooldown = TimeSpan.FromHours(24);
+    private static readonly TimeSpan SyncInstancesInterval = TimeSpan.FromHours(72);
+    private static readonly TimeSpan DepotBoxNegativeCacheTtl = TimeSpan.FromMinutes(30);
 
     /// <summary>Community download count at or above which an app permanently earns Recommended.</summary>
     public const long RecommendedDownloadThreshold = 25;
@@ -59,13 +79,15 @@ public class CommunityStatsService : ICommunityStatsService
         AppSettingsService settingsService,
         ILogger<CommunityStatsService> logger,
         ILocalCatalogRepository? localCatalog = null,
-        string? recommendedStorePath = null)
+        string? recommendedStorePath = null,
+        TimeSpan? instanceReportDebounce = null)
     {
         _httpClient = httpClient;
         _cacheService = cacheService;
         _settingsService = settingsService;
         _logger = logger;
         _localCatalog = localCatalog;
+        _instanceReportDebounce = instanceReportDebounce ?? TimeSpan.FromSeconds(8);
         _workerBaseUrl = (Environment.GetEnvironmentVariable("BLUESTAR_COMMUNITY_STATS_URL")
             ?? BundledSecrets.Load()?.CommunityStatsUrl
             ?? string.Empty).Trim().TrimEnd('/');
@@ -78,9 +100,54 @@ public class CommunityStatsService : ICommunityStatsService
         var baseDir = Path.GetDirectoryName(_recommendedStorePath)
             ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BlueStar");
         _reportedAddedStorePath = Path.Combine(baseDir, "reported_added_apps.json");
+        _reportedPlaytimeStorePath = Path.Combine(baseDir, "reported_playtime.json");
         _weeklyStatsSnapshotPath = Path.Combine(baseDir, "community_stats.json");
+        _circuitBreaker = new WorkerCircuitBreaker(Path.Combine(baseDir, "worker_circuit_state.json"));
         LoadPermanentRecommended();
         LoadReportedAddedApps();
+        LoadReportedPlaytime();
+    }
+
+    private CommunityStatsSnapshot? TryLoadCachedSnapshot()
+    {
+        try
+        {
+            if (!File.Exists(_weeklyStatsSnapshotPath)) return null;
+            var writeUtc = File.GetLastWriteTimeUtc(_weeklyStatsSnapshotPath);
+
+            lock (_snapshotCacheLock)
+            {
+                if (_cachedSnapshot != null && _cachedSnapshotLastWriteUtc == writeUtc)
+                    return _cachedSnapshot;
+            }
+
+            var json = File.ReadAllText(_weeklyStatsSnapshotPath);
+            var snapshot = JsonSerializer.Deserialize<CommunityStatsSnapshot>(json);
+            if (snapshot == null) return null;
+
+            lock (_snapshotCacheLock)
+            {
+                _cachedSnapshot = snapshot;
+                _cachedSnapshotLastWriteUtc = writeUtc;
+            }
+            return snapshot;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private bool HasFreshSnapshotFile()
+    {
+        try
+        {
+            return File.Exists(_weeklyStatsSnapshotPath) && new FileInfo(_weeklyStatsSnapshotPath).Length > 20;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private async Task<IReadOnlyList<SearchResult>?> TryReadWeeklyStatsListAsync(
@@ -89,10 +156,7 @@ public class CommunityStatsService : ICommunityStatsService
     {
         try
         {
-            if (!File.Exists(_weeklyStatsSnapshotPath)) return null;
-
-            var json = await File.ReadAllTextAsync(_weeklyStatsSnapshotPath, ct).ConfigureAwait(false);
-            var snapshot = JsonSerializer.Deserialize<CommunityStatsSnapshot>(json);
+            var snapshot = TryLoadCachedSnapshot();
             var items = snapshot != null ? selector(snapshot) : null;
             if (items == null || items.Count == 0) return null;
 
@@ -240,6 +304,55 @@ public class CommunityStatsService : ICommunityStatsService
         }
     }
 
+    private void LoadReportedPlaytime()
+    {
+        try
+        {
+            if (!File.Exists(_reportedPlaytimeStorePath)) return;
+            var json = File.ReadAllText(_reportedPlaytimeStorePath);
+            var map = JsonSerializer.Deserialize<Dictionary<int, DateTimeOffset>>(json);
+            if (map == null) return;
+            var cutoff = DateTimeOffset.UtcNow - PlaytimeReportCooldown;
+            foreach (var kvp in map)
+            {
+                if (kvp.Key > 0 && kvp.Value > cutoff)
+                {
+                    _reportedPlaytime[kvp.Key] = kvp.Value;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not load reported playtime map");
+        }
+    }
+
+    private void SaveReportedPlaytime()
+    {
+        try
+        {
+            lock (_recommendedSaveLock)
+            {
+                var dir = Path.GetDirectoryName(_reportedPlaytimeStorePath);
+                if (!string.IsNullOrWhiteSpace(dir)) Directory.CreateDirectory(dir);
+                var cutoff = DateTimeOffset.UtcNow - PlaytimeReportCooldown;
+                var pruned = _reportedPlaytime
+                    .Where(kvp => kvp.Key > 0 && kvp.Value > cutoff)
+                    .ToDictionary(kvp => kvp.Key, kvp => kvp.Value);
+                var json = JsonSerializer.Serialize(pruned);
+                var tmp = _reportedPlaytimeStorePath + ".tmp";
+                File.WriteAllText(tmp, json);
+                File.Move(tmp, _reportedPlaytimeStorePath, overwrite: true);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Could not save reported playtime map");
+        }
+    }
+
+    private bool IsEffectiveCircuitOpen() => IsCircuitOpen() || _circuitBreaker.IsOpen(CircuitScope);
+
     public static bool IsCircuitOpen()
     {
         lock (_circuitLock)
@@ -258,7 +371,11 @@ public class CommunityStatsService : ICommunityStatsService
     {
         lock (_circuitLock)
         {
-            _circuitOpenUntil = DateTimeOffset.UtcNow.Add(duration);
+            var candidate = DateTimeOffset.UtcNow.Add(duration);
+            if (!_circuitOpenUntil.HasValue || candidate > _circuitOpenUntil.Value)
+            {
+                _circuitOpenUntil = candidate;
+            }
         }
     }
 
@@ -268,6 +385,21 @@ public class CommunityStatsService : ICommunityStatsService
         {
             _circuitOpenUntil = null;
         }
+    }
+
+    private void TripBothCircuits(TimeSpan duration, string reason)
+    {
+        TripCircuit(duration, reason);
+        _circuitBreaker.Trip(CircuitScope, duration, reason);
+    }
+
+    private void TripBothCircuitsForQuota(HttpResponseMessage? response, string? bodySnippet)
+    {
+        _circuitBreaker.TripForQuotaExhaustion(CircuitScope, response, bodySnippet);
+        var openUntil = _circuitBreaker.GetOpenUntil(CircuitScope);
+        var duration = openUntil.HasValue ? openUntil.Value - DateTimeOffset.UtcNow : TimeSpan.FromHours(1);
+        if (duration < TimeSpan.FromMinutes(5)) duration = TimeSpan.FromMinutes(5);
+        TripCircuit(duration, "Cloudflare KV quota exhausted");
     }
 
     private async Task<string> ResolveCanonicalGameNameAsync(uint appId, string candidateName, CancellationToken ct = default)
@@ -307,18 +439,18 @@ public class CommunityStatsService : ICommunityStatsService
 
     /// <summary>
     /// Calls the community worker a single time with a bounded timeout (no retry amplification).
-    /// Automatically trips circuit breaker on 429 quota exhaustion, 5xx errors, or timeout.
+    /// Automatically trips both the in-memory and disk-persisted circuit breakers on 429 quota exhaustion,
+    /// quota error payloads, 5xx errors, or timeout.
     /// </summary>
-    private async Task<T?> CallWorkerAsync<T>(
-        string what, Func<CancellationToken, Task<T?>> call, CancellationToken ct)
-        where T : class
+    private async Task<HttpResponseMessage?> CallWorkerHttpAsync(
+        string what, Func<CancellationToken, Task<HttpResponseMessage>> call, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(_workerBaseUrl))
         {
             return null;
         }
 
-        if (IsCircuitOpen())
+        if (IsEffectiveCircuitOpen())
         {
             _logger.LogDebug("{What}: Community worker circuit breaker is open. Skipping call.", what);
             return null;
@@ -329,26 +461,42 @@ public class CommunityStatsService : ICommunityStatsService
 
         try
         {
-            var result = await call(cts.Token).ConfigureAwait(false);
-            if (result is HttpResponseMessage httpResp)
+            var httpResp = await call(cts.Token).ConfigureAwait(false);
+            if (httpResp.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
             {
-                if (httpResp.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
+                _logger.LogWarning("{What}: Cloudflare KV limit hit (HTTP 429). Opening persistent circuit breaker.", what);
+                TripBothCircuitsForQuota(httpResp, null);
+                httpResp.Dispose();
+                return null;
+            }
+
+            if ((int)httpResp.StatusCode >= 500)
+            {
+                string? body = null;
+                try
                 {
-                    _logger.LogWarning("{What}: Cloudflare KV limit hit (HTTP 429). Opening circuit breaker for 1 hour.", what);
-                    TripCircuit(TimeSpan.FromHours(1), "HTTP 429 Too Many Requests");
-                    return null;
+                    body = await httpResp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
                 }
-                if ((int)httpResp.StatusCode >= 500)
+                catch { }
+
+                if (WorkerCircuitBreaker.IsQuotaExhaustionResponse(httpResp.StatusCode, body))
+                {
+                    _logger.LogWarning("{What}: Cloudflare KV quota error detected (HTTP {Status}). Opening persistent circuit breaker.", what, httpResp.StatusCode);
+                    TripBothCircuitsForQuota(httpResp, body);
+                }
+                else
                 {
                     _logger.LogDebug("{What}: Cloudflare worker server error {Status}", what, httpResp.StatusCode);
-                    TripCircuit(TimeSpan.FromMinutes(15), $"HTTP {httpResp.StatusCode}");
+                    TripBothCircuits(TimeSpan.FromMinutes(15), $"HTTP {httpResp.StatusCode}");
                 }
+                httpResp.Dispose();
+                return null;
             }
-            return result;
+
+            return httpResp;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            // The app is closing, or the caller lost interest. Nothing to report.
             return null;
         }
         catch (OperationCanceledException)
@@ -356,7 +504,7 @@ public class CommunityStatsService : ICommunityStatsService
             _logger.LogDebug(
                 "{What}: the community worker did not answer within {Seconds:0}s. Opening circuit breaker.",
                 what, WorkerTimeout.TotalSeconds);
-            TripCircuit(TimeSpan.FromMinutes(10), "Worker timeout");
+            TripBothCircuits(TimeSpan.FromMinutes(10), "Worker timeout");
             return null;
         }
         catch (HttpRequestException ex)
@@ -364,18 +512,38 @@ public class CommunityStatsService : ICommunityStatsService
             _logger.LogDebug("{What}: the community worker is unreachable ({Message}).", what, ex.Message);
             if (ex.StatusCode == System.Net.HttpStatusCode.TooManyRequests)
             {
-                _logger.LogWarning("{What}: Cloudflare worker returned 429. Opening circuit breaker for 1 hour.", what);
-                TripCircuit(TimeSpan.FromHours(1), "HTTP 429 Too Many Requests");
+                _logger.LogWarning("{What}: Cloudflare worker returned 429. Opening persistent circuit breaker.", what);
+                TripBothCircuitsForQuota(null, ex.Message);
             }
             else
             {
-                TripCircuit(TimeSpan.FromMinutes(5), "Worker unreachable");
+                TripBothCircuits(TimeSpan.FromMinutes(5), "Worker unreachable");
             }
             return null;
         }
         catch (JsonException ex)
         {
             _logger.LogDebug("{What}: the community worker answered with something unreadable ({Message}).", what, ex.Message);
+            return null;
+        }
+    }
+
+    private async Task<T?> CallWorkerGetJsonAsync<T>(string what, string workerUrl, CancellationToken ct)
+        where T : class
+    {
+        using var resp = await CallWorkerHttpAsync(
+            what,
+            token => _httpClient.GetAsync(workerUrl, token),
+            ct).ConfigureAwait(false);
+        if (resp is null || !resp.IsSuccessStatusCode) return null;
+
+        try
+        {
+            return await resp.Content.ReadFromJsonAsync<T>(cancellationToken: ct).ConfigureAwait(false);
+        }
+        catch (JsonException ex)
+        {
+            _logger.LogDebug("{What}: unreadable JSON ({Message}).", what, ex.Message);
             return null;
         }
     }
@@ -418,23 +586,31 @@ public class CommunityStatsService : ICommunityStatsService
 
     private IReadOnlyList<SearchResult>? _sessionTrending;
     private IReadOnlyList<SearchResult>? _sessionMostPlayed;
+    private bool _sessionTrendingIsFallback;
+    private bool _sessionMostPlayedIsFallback;
     private readonly SemaphoreSlim _sessionFeedsLock = new(1, 1);
 
     /// <inheritdoc />
     public async Task PreloadBlueStarFeedsAsync(CancellationToken ct = default)
     {
-        if (_sessionTrending != null && _sessionMostPlayed != null) return;
+        var canReuseTrending = _sessionTrending != null && (!_sessionTrendingIsFallback || !HasFreshSnapshotFile());
+        var canReuseMostPlayed = _sessionMostPlayed != null && (!_sessionMostPlayedIsFallback || !HasFreshSnapshotFile());
+        if (canReuseTrending && canReuseMostPlayed) return;
 
         await _sessionFeedsLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var trendingTask = _sessionTrending != null ? Task.FromResult(_sessionTrending) : FetchTrendingInternalAsync(ct);
-            var mostPlayedTask = _sessionMostPlayed != null ? Task.FromResult(_sessionMostPlayed) : FetchMostPlayedInternalAsync(ct);
+            var trendingTask = (_sessionTrending != null && (!_sessionTrendingIsFallback || !HasFreshSnapshotFile()))
+                ? Task.FromResult((_sessionTrending, _sessionTrendingIsFallback))
+                : FetchTrendingInternalAsync(ct);
+            var mostPlayedTask = (_sessionMostPlayed != null && (!_sessionMostPlayedIsFallback || !HasFreshSnapshotFile()))
+                ? Task.FromResult((_sessionMostPlayed, _sessionMostPlayedIsFallback))
+                : FetchMostPlayedInternalAsync(ct);
 
             await Task.WhenAll(trendingTask, mostPlayedTask).ConfigureAwait(false);
 
-            _sessionTrending = await trendingTask.ConfigureAwait(false);
-            _sessionMostPlayed = await mostPlayedTask.ConfigureAwait(false);
+            (_sessionTrending, _sessionTrendingIsFallback) = await trendingTask.ConfigureAwait(false);
+            (_sessionMostPlayed, _sessionMostPlayedIsFallback) = await mostPlayedTask.ConfigureAwait(false);
         }
         finally
         {
@@ -445,13 +621,15 @@ public class CommunityStatsService : ICommunityStatsService
     /// <inheritdoc />
     public async Task<IReadOnlyList<SearchResult>> GetTrendingBlueStarAsync(CancellationToken ct = default)
     {
-        if (_sessionTrending != null) return _sessionTrending;
+        if (_sessionTrending != null && (!_sessionTrendingIsFallback || !HasFreshSnapshotFile()))
+            return _sessionTrending;
 
         await _sessionFeedsLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (_sessionTrending != null) return _sessionTrending;
-            _sessionTrending = await FetchTrendingInternalAsync(ct).ConfigureAwait(false);
+            if (_sessionTrending != null && (!_sessionTrendingIsFallback || !HasFreshSnapshotFile()))
+                return _sessionTrending;
+            (_sessionTrending, _sessionTrendingIsFallback) = await FetchTrendingInternalAsync(ct).ConfigureAwait(false);
             return _sessionTrending;
         }
         finally
@@ -463,13 +641,15 @@ public class CommunityStatsService : ICommunityStatsService
     /// <inheritdoc />
     public async Task<IReadOnlyList<SearchResult>> GetMostPlayedBlueStarAsync(CancellationToken ct = default)
     {
-        if (_sessionMostPlayed != null) return _sessionMostPlayed;
+        if (_sessionMostPlayed != null && (!_sessionMostPlayedIsFallback || !HasFreshSnapshotFile()))
+            return _sessionMostPlayed;
 
         await _sessionFeedsLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (_sessionMostPlayed != null) return _sessionMostPlayed;
-            _sessionMostPlayed = await FetchMostPlayedInternalAsync(ct).ConfigureAwait(false);
+            if (_sessionMostPlayed != null && (!_sessionMostPlayedIsFallback || !HasFreshSnapshotFile()))
+                return _sessionMostPlayed;
+            (_sessionMostPlayed, _sessionMostPlayedIsFallback) = await FetchMostPlayedInternalAsync(ct).ConfigureAwait(false);
             return _sessionMostPlayed;
         }
         finally
@@ -478,9 +658,18 @@ public class CommunityStatsService : ICommunityStatsService
         }
     }
 
-    private async Task<IReadOnlyList<SearchResult>> FetchTrendingInternalAsync(CancellationToken ct)
+    private async Task<(IReadOnlyList<SearchResult> Items, bool IsFallback)> FetchTrendingInternalAsync(CancellationToken ct)
     {
         const string cacheKey = "bluestar_trending_7d_v8";
+
+        // 1. Snapshot-first: GitHub Releases community_stats.json costs 0 Cloudflare KV reads.
+        var weeklyTrending = await TryReadWeeklyStatsListAsync(s => s.Trending, ct).ConfigureAwait(false);
+        if (weeklyTrending is { Count: > 0 })
+        {
+            return (weeklyTrending, false);
+        }
+
+        // 2. L1/L2 local cache.
         try
         {
             var cached = await _cacheService.GetAsync<List<SearchResult>>(cacheKey, ct).ConfigureAwait(false);
@@ -491,28 +680,19 @@ public class CommunityStatsService : ICommunityStatsService
                     if (item.Version != null && (item.Version.Contains("community instances", StringComparison.OrdinalIgnoreCase) || item.Version.Contains("added this week", StringComparison.OrdinalIgnoreCase)))
                         item.Version = null;
                 }
-                return Deduplicate(cached);
+                return (Deduplicate(cached), false);
             }
         }
         catch { }
 
-        var weeklyTrending = await TryReadWeeklyStatsListAsync(s => s.Trending, ct).ConfigureAwait(false);
-        if (weeklyTrending is { Count: > 0 })
+        // 3. Respect circuit breaker before touching Worker.
+        if (IsEffectiveCircuitOpen())
         {
-            return weeklyTrending;
-        }
-
-        if (IsCircuitOpen())
-        {
-            return DefaultCommunityTrendingFallback;
+            return (DefaultCommunityTrendingFallback, true);
         }
 
         var workerUrl = $"{GetWorkerBaseUrl()}/api/stats/trending";
-
-        var response = await CallWorkerAsync(
-            "Community trending",
-            token => _httpClient.GetFromJsonAsync<StatsApiResponse>(workerUrl, token),
-            ct).ConfigureAwait(false);
+        var response = await CallWorkerGetJsonAsync<StatsApiResponse>("Community trending", workerUrl, ct).ConfigureAwait(false);
 
         if (response?.Results is { Count: > 0 })
         {
@@ -546,22 +726,37 @@ public class CommunityStatsService : ICommunityStatsService
 
             try
             {
-                await _cacheService.SetAsync(cacheKey, distinct, TimeSpan.FromHours(6), ct).ConfigureAwait(false);
+                await _cacheService.SetAsync(cacheKey, distinct, TimeSpan.FromHours(24), ct).ConfigureAwait(false);
             }
             catch
             {
                 // A cache write that fails is not worth losing the list over.
             }
 
-            return distinct;
+            return (distinct, false);
         }
 
-        return DefaultCommunityTrendingFallback;
+        return (DefaultCommunityTrendingFallback, true);
     }
 
-    private async Task<IReadOnlyList<SearchResult>> FetchMostPlayedInternalAsync(CancellationToken ct)
+    private async Task<(IReadOnlyList<SearchResult> Items, bool IsFallback)> FetchMostPlayedInternalAsync(CancellationToken ct)
     {
         const string cacheKey = "bluestar_most_played_alltime_v8";
+
+        // 1. Snapshot-first: GitHub Releases community_stats.json costs 0 Cloudflare KV reads.
+        var weeklyMostPlayed = await TryReadWeeklyStatsListAsync(s => s.MostPlayed, ct).ConfigureAwait(false);
+        if (weeklyMostPlayed is { Count: > 0 })
+        {
+            return (weeklyMostPlayed, false);
+        }
+
+        var weeklyTrending = await TryReadWeeklyStatsListAsync(s => s.Trending, ct).ConfigureAwait(false);
+        if (weeklyTrending is { Count: > 0 })
+        {
+            return (weeklyTrending, false);
+        }
+
+        // 2. L1/L2 local cache.
         try
         {
             var cached = await _cacheService.GetAsync<List<SearchResult>>(cacheKey, ct).ConfigureAwait(false);
@@ -572,34 +767,19 @@ public class CommunityStatsService : ICommunityStatsService
                     if (item.Version != null && (item.Version.Contains("community instances", StringComparison.OrdinalIgnoreCase) || item.Version.Contains("added this week", StringComparison.OrdinalIgnoreCase)))
                         item.Version = null;
                 }
-                return Deduplicate(cached);
+                return (Deduplicate(cached), false);
             }
         }
         catch { }
 
-        var weeklyMostPlayed = await TryReadWeeklyStatsListAsync(s => s.MostPlayed, ct).ConfigureAwait(false);
-        if (weeklyMostPlayed is { Count: > 0 })
+        // 3. Respect circuit breaker before touching Worker.
+        if (IsEffectiveCircuitOpen())
         {
-            return weeklyMostPlayed;
-        }
-
-        var weeklyTrending = await TryReadWeeklyStatsListAsync(s => s.Trending, ct).ConfigureAwait(false);
-        if (weeklyTrending is { Count: > 0 })
-        {
-            return weeklyTrending;
-        }
-
-        if (IsCircuitOpen())
-        {
-            return DefaultCommunityMostPlayedFallback;
+            return (DefaultCommunityMostPlayedFallback, true);
         }
 
         var workerUrl = $"{GetWorkerBaseUrl()}/api/stats/most-played";
-
-        var response = await CallWorkerAsync(
-            "Community most added",
-            token => _httpClient.GetFromJsonAsync<StatsApiResponse>(workerUrl, token),
-            ct).ConfigureAwait(false);
+        var response = await CallWorkerGetJsonAsync<StatsApiResponse>("Community most added", workerUrl, ct).ConfigureAwait(false);
 
         if (response?.Results is { Count: > 0 })
         {
@@ -633,17 +813,17 @@ public class CommunityStatsService : ICommunityStatsService
 
             try
             {
-                await _cacheService.SetAsync(cacheKey, distinct, TimeSpan.FromHours(12), ct).ConfigureAwait(false);
+                await _cacheService.SetAsync(cacheKey, distinct, TimeSpan.FromHours(24), ct).ConfigureAwait(false);
             }
             catch
             {
                 // A cache write that fails is not worth losing the list over.
             }
 
-            return distinct;
+            return (distinct, false);
         }
 
-        return DefaultCommunityMostPlayedFallback;
+        return (DefaultCommunityMostPlayedFallback, true);
     }
 
     /// <inheritdoc />
@@ -708,29 +888,59 @@ public class CommunityStatsService : ICommunityStatsService
         }
         catch { }
 
-        if (string.IsNullOrWhiteSpace(_workerBaseUrl) || IsCircuitOpen())
+        if (_depotBoxNegativeCache.TryGetValue(feedType, out var negUntil) && DateTimeOffset.UtcNow < negUntil)
         {
             return Array.Empty<SearchResult>();
         }
 
-        var workerUrl = $"{GetWorkerBaseUrl()}/api/feed/depotbox/{feedType}";
-        var response = await CallWorkerAsync(
-            $"DepotBox feed ({feedType})",
-            token => _httpClient.GetFromJsonAsync<StatsApiResponse>(workerUrl, token),
-            ct).ConfigureAwait(false);
-
-        if (response?.Results != null && response.Results.Count > 0)
+        if (string.IsNullOrWhiteSpace(_workerBaseUrl) || IsEffectiveCircuitOpen())
         {
-            var list = Deduplicate(response.Results.Select(r => r.ToSearchResult()));
-            try
-            {
-                await _cacheService.SetAsync(cacheKey, list, TimeSpan.FromMinutes(30), ct).ConfigureAwait(false);
-            }
-            catch { }
-            return list;
+            return Array.Empty<SearchResult>();
         }
 
-        return Array.Empty<SearchResult>();
+        var feedLock = _depotBoxFeedLocks.GetOrAdd(feedType, _ => new SemaphoreSlim(1, 1));
+        await feedLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            try
+            {
+                var cached = await _cacheService.GetAsync<List<SearchResult>>(cacheKey, ct).ConfigureAwait(false);
+                if (cached != null) return Deduplicate(cached);
+            }
+            catch { }
+
+            if (_depotBoxNegativeCache.TryGetValue(feedType, out var recheckUntil) && DateTimeOffset.UtcNow < recheckUntil)
+            {
+                return Array.Empty<SearchResult>();
+            }
+
+            if (IsEffectiveCircuitOpen())
+            {
+                return Array.Empty<SearchResult>();
+            }
+
+            var workerUrl = $"{GetWorkerBaseUrl()}/api/feed/depotbox/{feedType}";
+            var response = await CallWorkerGetJsonAsync<StatsApiResponse>($"DepotBox feed ({feedType})", workerUrl, ct).ConfigureAwait(false);
+
+            if (response?.Results != null && response.Results.Count > 0)
+            {
+                var list = Deduplicate(response.Results.Select(r => r.ToSearchResult()));
+                _depotBoxNegativeCache.TryRemove(feedType, out _);
+                try
+                {
+                    await _cacheService.SetAsync(cacheKey, list, TimeSpan.FromHours(6), ct).ConfigureAwait(false);
+                }
+                catch { }
+                return list;
+            }
+
+            _depotBoxNegativeCache[feedType] = DateTimeOffset.UtcNow.Add(DepotBoxNegativeCacheTtl);
+            return Array.Empty<SearchResult>();
+        }
+        finally
+        {
+            feedLock.Release();
+        }
     }
 
     public async Task<IReadOnlyList<SearchResult>> FetchSteamSearchResultsAsync(string filterOrQuery, int start, int count, CancellationToken ct)
@@ -842,7 +1052,7 @@ public class CommunityStatsService : ICommunityStatsService
     /// <inheritdoc />
     public async Task ReportInstanceAddedAsync(uint appId, string name, CancellationToken ct = default)
     {
-        if (!_settingsService.EnableCommunityTelemetry || appId <= 0 || IsCircuitOpen() || string.IsNullOrWhiteSpace(_workerBaseUrl)) return;
+        if (!_settingsService.EnableCommunityTelemetry || appId <= 0 || IsEffectiveCircuitOpen() || string.IsNullOrWhiteSpace(_workerBaseUrl)) return;
 
         // Only report new games for this user; re-adding or re-downloading the same AppId does not count twice.
         if (_reportedAddedAppIds.ContainsKey(appId))
@@ -859,27 +1069,96 @@ public class CommunityStatsService : ICommunityStatsService
         }
 
         var canonicalName = await ResolveCanonicalGameNameAsync(appId, name, ct).ConfigureAwait(false);
-        var workerUrl = $"{GetWorkerBaseUrl()}/api/stats/report-instance";
-        var payload = new { appId, name = canonicalName };
-
-        var resp = await CallWorkerAsync(
-            "Community instance report",
-            async token => (HttpResponseMessage?)await _httpClient
-                .PostAsJsonAsync(workerUrl, payload, token).ConfigureAwait(false),
-            ct).ConfigureAwait(false);
-
-        if (resp is null) return;
-
-        using (resp)
+        if (!_pendingInstanceReports.TryAdd(appId, canonicalName))
         {
-            if (resp.IsSuccessStatusCode)
+            return;
+        }
+
+        ScheduleInstanceReportFlush();
+    }
+
+    private void ScheduleInstanceReportFlush()
+    {
+        lock (_flushScheduleLock)
+        {
+            if (_flushTimer == null)
             {
-                _reportedInstances[appId] = DateTimeOffset.UtcNow;
-                if (_reportedAddedAppIds.TryAdd(appId, true))
+                _flushTimer = new Timer(_ => _ = FlushPendingInstanceReportsAsync(CancellationToken.None), null, _instanceReportDebounce, Timeout.InfiniteTimeSpan);
+            }
+            else
+            {
+                _flushTimer.Change(_instanceReportDebounce, Timeout.InfiniteTimeSpan);
+            }
+        }
+    }
+
+    internal async Task FlushPendingInstanceReportsAsync(CancellationToken ct = default)
+    {
+        if (_pendingInstanceReports.IsEmpty || !_settingsService.EnableCommunityTelemetry || IsEffectiveCircuitOpen() || string.IsNullOrWhiteSpace(_workerBaseUrl))
+            return;
+
+        await _flushLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (_pendingInstanceReports.IsEmpty || IsEffectiveCircuitOpen()) return;
+
+            var batch = new List<(uint AppId, string Name)>(MaxSyncBatchSize);
+            foreach (var kvp in _pendingInstanceReports)
+            {
+                if (batch.Count >= MaxSyncBatchSize) break;
+                if (_reportedAddedAppIds.ContainsKey(kvp.Key))
                 {
-                    SaveReportedAddedApps();
+                    _pendingInstanceReports.TryRemove(kvp.Key, out _);
+                    continue;
                 }
-                _logger.LogInformation("Reported instance to Cloudflare: {Name} (AppId={AppId}), Status={Status}", canonicalName, appId, resp.StatusCode);
+                if (_pendingInstanceReports.TryRemove(kvp.Key, out var removedName))
+                {
+                    batch.Add((kvp.Key, removedName));
+                }
+            }
+
+            if (batch.Count == 0) return;
+
+            var workerUrl = $"{GetWorkerBaseUrl()}/api/stats/sync-instances";
+            var payload = new
+            {
+                instances = batch.Select(x => new { appId = x.AppId, name = x.Name }).ToList()
+            };
+
+            var resp = await CallWorkerHttpAsync(
+                "Community instance batch report",
+                token => _httpClient.PostAsJsonAsync(workerUrl, payload, token),
+                ct).ConfigureAwait(false);
+
+            if (resp is null)
+            {
+                // Leave items un-marked so the next SyncInstancesAsync catches them if needed.
+                return;
+            }
+
+            using (resp)
+            {
+                if (resp.IsSuccessStatusCode)
+                {
+                    bool addedAny = false;
+                    var now = DateTimeOffset.UtcNow;
+                    foreach (var item in batch)
+                    {
+                        _reportedInstances[item.AppId] = now;
+                        if (_reportedAddedAppIds.TryAdd(item.AppId, true))
+                            addedAny = true;
+                    }
+                    if (addedAny) SaveReportedAddedApps();
+                    _logger.LogInformation("Reported batch of {Count} instances to Cloudflare: Status={Status}", batch.Count, resp.StatusCode);
+                }
+            }
+        }
+        finally
+        {
+            _flushLock.Release();
+            if (!_pendingInstanceReports.IsEmpty && !IsEffectiveCircuitOpen())
+            {
+                ScheduleInstanceReportFlush();
             }
         }
     }
@@ -887,20 +1166,25 @@ public class CommunityStatsService : ICommunityStatsService
     /// <inheritdoc />
     public async Task ReportGamePlayAsync(int appId, string name, TimeSpan duration, CancellationToken ct = default)
     {
-        if (!_settingsService.EnableCommunityTelemetry || appId <= 0 || IsCircuitOpen()) return;
+        if (!_settingsService.EnableCommunityTelemetry || appId <= 0 || IsEffectiveCircuitOpen() || string.IsNullOrWhiteSpace(_workerBaseUrl)) return;
 
-        // Rate limit & filter: ignore short test launches under 3 minutes
-        if (duration.TotalMinutes < 3)
+        // Rate limit & filter: ignore short launches under 10 minutes
+        if (duration.TotalMinutes < 10)
         {
-            _logger.LogDebug("Skipping playtime report for AppId {AppId}: session duration ({Duration}) is under 3 minutes", appId, duration);
+            _logger.LogDebug("Skipping playtime report for AppId {AppId}: session duration ({Duration}) is under 10 minutes", appId, duration);
             return;
         }
 
-        // Rate limit: at most once per AppId per 6 hours
+        // Rate limit: at most once per AppId per 24 hours (persisted across restarts)
         if (_reportedPlaytime.TryGetValue(appId, out var lastPlay) &&
-            DateTimeOffset.UtcNow - lastPlay < TimeSpan.FromHours(6))
+            DateTimeOffset.UtcNow - lastPlay < PlaytimeReportCooldown)
         {
-            _logger.LogDebug("Skipping playtime report for AppId {AppId} (reported within last 6h)", appId);
+            _logger.LogDebug("Skipping playtime report for AppId {AppId} (reported within last 24h)", appId);
+            return;
+        }
+
+        if (!_inFlightPlaytimeReports.TryAdd(appId, 1))
+        {
             return;
         }
 
@@ -915,10 +1199,9 @@ public class CommunityStatsService : ICommunityStatsService
                 durationMinutes = Math.Max(1, (int)duration.TotalMinutes)
             };
 
-            var resp = await CallWorkerAsync(
+            var resp = await CallWorkerHttpAsync(
                 "Community playtime report",
-                async token => (HttpResponseMessage?)await _httpClient
-                    .PostAsJsonAsync(workerUrl, payload, token).ConfigureAwait(false),
+                token => _httpClient.PostAsJsonAsync(workerUrl, payload, token),
                 ct).ConfigureAwait(false);
 
             if (resp != null)
@@ -928,74 +1211,89 @@ public class CommunityStatsService : ICommunityStatsService
                     if (resp.IsSuccessStatusCode)
                     {
                         _reportedPlaytime[appId] = DateTimeOffset.UtcNow;
+                        SaveReportedPlaytime();
                     }
                 }
             }
         }
         catch { }
+        finally
+        {
+            _inFlightPlaytimeReports.TryRemove(appId, out _);
+        }
     }
 
     /// <inheritdoc />
     public async Task SyncInstancesAsync(IEnumerable<GameInstance> instances, CancellationToken ct = default)
     {
-        if (!_settingsService.EnableCommunityTelemetry || instances == null || IsCircuitOpen() || string.IsNullOrWhiteSpace(_workerBaseUrl)) return;
+        if (!_settingsService.EnableCommunityTelemetry || instances == null || IsEffectiveCircuitOpen() || string.IsNullOrWhiteSpace(_workerBaseUrl)) return;
 
-        // 24-hour rate limit on instance syncing to protect Cloudflare KV free tier
-        var lastSync = _settingsService.LastCommunitySyncUtc;
-        if (lastSync.HasValue && DateTimeOffset.UtcNow - lastSync.Value < TimeSpan.FromHours(24))
+        await _syncInstancesLock.WaitAsync(ct).ConfigureAwait(false);
+        try
         {
-            _logger.LogDebug("Skipping instance sync: already synced at {LastSync} (rate limit: 24h)", lastSync.Value);
-            return;
-        }
+            if (IsEffectiveCircuitOpen()) return;
 
-        var deltaInstances = instances
-            .Where(i => i.AppId > 0 && !_reportedAddedAppIds.ContainsKey(i.AppId))
-            .GroupBy(i => i.AppId)
-            .Select(g => g.First())
-            .ToList();
-
-        if (deltaInstances.Count == 0)
-        {
-            await _settingsService.SetLastCommunitySyncUtcAsync(DateTimeOffset.UtcNow).ConfigureAwait(false);
-            return;
-        }
-
-        var payloadItems = new List<object>(deltaInstances.Count);
-        foreach (var inst in deltaInstances)
-        {
-            var canonicalName = !string.IsNullOrWhiteSpace(inst.Metadata?.Name)
-                ? inst.Metadata.Name
-                : await ResolveCanonicalGameNameAsync(inst.AppId, inst.Name, ct).ConfigureAwait(false);
-
-            payloadItems.Add(new { appId = inst.AppId, name = canonicalName });
-        }
-
-        var workerUrl = $"{GetWorkerBaseUrl()}/api/stats/sync-instances";
-        var payload = new { instances = payloadItems };
-
-        var resp = await CallWorkerAsync(
-            "Community instance sync",
-            async token => (HttpResponseMessage?)await _httpClient
-                .PostAsJsonAsync(workerUrl, payload, token).ConfigureAwait(false),
-            ct).ConfigureAwait(false);
-
-        if (resp is null) return;
-
-        using (resp)
-        {
-            if (resp.IsSuccessStatusCode)
+            // 72-hour rate limit on instance syncing to protect Cloudflare KV free tier
+            var lastSync = _settingsService.LastCommunitySyncUtc;
+            if (lastSync.HasValue && DateTimeOffset.UtcNow - lastSync.Value < SyncInstancesInterval)
             {
-                bool addedAny = false;
-                foreach (var inst in deltaInstances)
-                {
-                    if (_reportedAddedAppIds.TryAdd(inst.AppId, true))
-                        addedAny = true;
-                }
-                if (addedAny) SaveReportedAddedApps();
-
-                _logger.LogInformation("Synced {Count} delta instances to Cloudflare: Status={Status}", payloadItems.Count, resp.StatusCode);
-                await _settingsService.SetLastCommunitySyncUtcAsync(DateTimeOffset.UtcNow).ConfigureAwait(false);
+                _logger.LogDebug("Skipping instance sync: already synced at {LastSync} (rate limit: 72h)", lastSync.Value);
+                return;
             }
+
+            var deltaInstances = instances
+                .Where(i => i.AppId > 0 && !_reportedAddedAppIds.ContainsKey(i.AppId) && !_pendingInstanceReports.ContainsKey(i.AppId))
+                .GroupBy(i => i.AppId)
+                .Select(g => g.First())
+                .Take(MaxSyncBatchSize)
+                .ToList();
+
+            if (deltaInstances.Count == 0)
+            {
+                await _settingsService.SetLastCommunitySyncUtcAsync(DateTimeOffset.UtcNow).ConfigureAwait(false);
+                return;
+            }
+
+            var payloadItems = new List<object>(deltaInstances.Count);
+            foreach (var inst in deltaInstances)
+            {
+                var canonicalName = !string.IsNullOrWhiteSpace(inst.Metadata?.Name)
+                    ? inst.Metadata.Name
+                    : await ResolveCanonicalGameNameAsync(inst.AppId, inst.Name, ct).ConfigureAwait(false);
+
+                payloadItems.Add(new { appId = inst.AppId, name = canonicalName });
+            }
+
+            var workerUrl = $"{GetWorkerBaseUrl()}/api/stats/sync-instances";
+            var payload = new { instances = payloadItems };
+
+            var resp = await CallWorkerHttpAsync(
+                "Community instance sync",
+                token => _httpClient.PostAsJsonAsync(workerUrl, payload, token),
+                ct).ConfigureAwait(false);
+
+            if (resp is null) return;
+
+            using (resp)
+            {
+                if (resp.IsSuccessStatusCode)
+                {
+                    bool addedAny = false;
+                    foreach (var inst in deltaInstances)
+                    {
+                        if (_reportedAddedAppIds.TryAdd(inst.AppId, true))
+                            addedAny = true;
+                    }
+                    if (addedAny) SaveReportedAddedApps();
+
+                    _logger.LogInformation("Synced {Count} delta instances to Cloudflare: Status={Status}", payloadItems.Count, resp.StatusCode);
+                    await _settingsService.SetLastCommunitySyncUtcAsync(DateTimeOffset.UtcNow).ConfigureAwait(false);
+                }
+            }
+        }
+        finally
+        {
+            _syncInstancesLock.Release();
         }
     }
 

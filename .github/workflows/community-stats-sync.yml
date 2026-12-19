@@ -1,0 +1,71 @@
+name: Sync Daily Community Stats Snapshot
+
+on:
+  schedule:
+    - cron: '0 6 * * *' # Daily at 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-community-stats:
+    name: Build & Publish Community Stats Snapshot
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build CatalogBuilder Tool
+        run: dotnet build src/BlueStar.CatalogBuilder/BlueStar.CatalogBuilder.csproj -c Release
+
+      - name: Generate Community Stats Snapshot
+        env:
+          BLUESTAR_COMMUNITY_STATS_URL: ${{ secrets.BLUESTAR_COMMUNITY_STATS_URL }}
+          BLUESTAR_RATINGS_URL: ${{ secrets.BLUESTAR_RATINGS_URL }}
+        run: |
+          dotnet run --project src/BlueStar.CatalogBuilder/BlueStar.CatalogBuilder.csproj -c Release -- \
+            --community-stats-only \
+            --out catalog-dist \
+            --download-url "https://github.com/Coronitaa/BlueStar-Catalog/releases/latest/download/catalog.sqlite.zst" \
+            --community-stats-out catalog-dist/community-stats.json
+
+      - name: Validate and Publish Community Stats Release Asset
+        env:
+          GH_TOKEN: ${{ secrets.CATALOG_PUBLISH_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          FILE="catalog-dist/community-stats.json"
+          if [ ! -s "$FILE" ]; then
+            echo "ERROR: $FILE is missing or empty."
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json, sys
+          with open("catalog-dist/community-stats.json", "r", encoding="utf-8") as f:
+              data = json.load(f)
+          mp = len(data.get("mostPlayed") or [])
+          tr = len(data.get("trending") or [])
+          rt = len(data.get("emulatorRatings") or {})
+          print(f"Snapshot stats: mostPlayed={mp}, trending={tr}, emulatorRatings={rt}")
+          if mp == 0 and tr == 0 and rt == 0:
+              print("WARNING: Snapshot contains no entries; skipping upload.")
+              sys.exit(2)
+          PY
+          STATUS=$?
+          if [ "$STATUS" -eq 2 ]; then
+            echo "Skipping upload of empty snapshot."
+            exit 0
+          fi
+          if [ "$STATUS" -ne 0 ]; then
+            exit "$STATUS"
+          fi
+          TARGET_REPO="Coronitaa/BlueStar-Catalog"
+          RELEASE_TAG="catalog-latest"
+          gh release upload "$RELEASE_TAG" "$FILE" --repo "$TARGET_REPO" --clobber

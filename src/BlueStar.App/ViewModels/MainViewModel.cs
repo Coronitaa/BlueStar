@@ -1336,6 +1336,29 @@ public partial class MainViewModel : ObservableObject, IDisposable
     /// Opens the instance dashboard for a specific game instance.
     /// </summary>
     /// <summary>
+    /// Handles an incoming <c>bluestar://</c> deep link (e.g. <c>bluestar://explore/{appId}</c> from the website).
+    /// </summary>
+    public async Task HandleBlueStarUrlAsync(string url)
+    {
+        var target = BlueStar.Core.Helpers.BlueStarUriParser.TryParse(url);
+        if (target == null) return;
+
+        if (target.Action == BlueStar.Core.Helpers.BlueStarLinkAction.InstanceOrExploreGame)
+        {
+            var instances = await _instanceManager.GetAllAsync().ConfigureAwait(true);
+            var existing = instances.FirstOrDefault(i => i.AppId == target.AppId);
+            if (existing != null)
+            {
+                OpenInstanceDetail(existing);
+                return;
+            }
+        }
+
+        Navigate("Explore");
+        await GetExploreView().ViewModel.OpenGameByAppIdAsync(target.AppId).ConfigureAwait(true);
+    }
+
+    /// <summary>
     /// Handles an incoming nxm:// URL, finding the matching installed game instance,
     /// opening its detail view, and triggering the mod download and installation.
     /// </summary>

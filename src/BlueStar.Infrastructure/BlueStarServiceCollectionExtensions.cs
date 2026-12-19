@@ -62,13 +62,20 @@ public static class BlueStarServiceCollectionExtensions
         services.AddSingleton<IUpdateService, BlueStar.Infrastructure.Update.GitHubUpdateService>();
         const string BrowserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
-        services.AddHttpClient<BlueStar.Infrastructure.Services.CommunityStatsService>(client =>
+        services.AddHttpClient("bluestar-community", client =>
         {
             client.Timeout = TimeSpan.FromSeconds(10);
             client.DefaultRequestHeaders.UserAgent.ParseAdd(BrowserUserAgent);
             client.DefaultRequestHeaders.Accept.ParseAdd("application/json, text/html, */*");
             client.DefaultRequestHeaders.AcceptLanguage.ParseAdd("en-US,en;q=0.9,es;q=0.8");
         });
+        services.AddSingleton<BlueStar.Infrastructure.Services.CommunityStatsService>(sp =>
+            new BlueStar.Infrastructure.Services.CommunityStatsService(
+                sp.GetRequiredService<System.Net.Http.IHttpClientFactory>().CreateClient("bluestar-community"),
+                sp.GetRequiredService<ICacheService>(),
+                sp.GetRequiredService<AppSettingsService>(),
+                sp.GetRequiredService<ILogger<BlueStar.Infrastructure.Services.CommunityStatsService>>(),
+                sp.GetService<ILocalCatalogRepository>()));
         services.AddSingleton<ICommunityStatsService>(sp => sp.GetRequiredService<BlueStar.Infrastructure.Services.CommunityStatsService>());
 
         // HTTP clients
@@ -120,11 +127,16 @@ public static class BlueStarServiceCollectionExtensions
             "catalog.db");
         services.AddSingleton<ILocalCatalogRepository>(sp =>
             new LocalCatalogRepository(sp.GetRequiredService<ILogger<LocalCatalogRepository>>(), catalogDbPath));
-        services.AddHttpClient<ICatalogSnapshotService, SteamCatalogSnapshotService>((sp, client) =>
+        services.AddHttpClient("bluestar-catalog-snapshot", client =>
         {
             client.Timeout = TimeSpan.FromMinutes(3);
             client.DefaultRequestHeaders.UserAgent.ParseAdd(BrowserUserAgent);
         });
+        services.AddSingleton<ICatalogSnapshotService>(sp =>
+            new SteamCatalogSnapshotService(
+                sp.GetRequiredService<System.Net.Http.IHttpClientFactory>().CreateClient("bluestar-catalog-snapshot"),
+                sp.GetRequiredService<ILocalCatalogRepository>(),
+                sp.GetRequiredService<ILogger<SteamCatalogSnapshotService>>()));
         services.AddSingleton<SteamResponseValidator>();
         services.AddSingleton<ISearchPipeline, SearchPipeline>();
 
@@ -168,7 +180,14 @@ public static class BlueStarServiceCollectionExtensions
         services.AddSingleton<IEmulator, BlueStar.Infrastructure.Emulators.ReFixEmulator>();
         services.AddSingleton<IEmulator, BlueStar.Infrastructure.Emulators.SmokeApiEmulator>();
         services.AddSingleton<IEmulatorRegistry, BlueStar.Infrastructure.Emulators.EmulatorRegistry>();
-        services.AddHttpClient<IEmulatorRatingService, BlueStar.Infrastructure.Emulators.EmulatorRatingService>();
+        services.AddHttpClient("bluestar-ratings", client =>
+        {
+            client.Timeout = TimeSpan.FromSeconds(5);
+        });
+        services.AddSingleton<IEmulatorRatingService>(sp =>
+            new BlueStar.Infrastructure.Emulators.EmulatorRatingService(
+                sp.GetRequiredService<ILogger<BlueStar.Infrastructure.Emulators.EmulatorRatingService>>(),
+                sp.GetRequiredService<System.Net.Http.IHttpClientFactory>().CreateClient("bluestar-ratings")));
         services.AddHttpClient<IReFixUpdateService, BlueStar.Infrastructure.Emulators.ReFixUpdateService>();
         if (OperatingSystem.IsWindows())
             services.AddHttpClient<IPrerequisiteService, BlueStar.Infrastructure.Services.PrerequisiteService>();

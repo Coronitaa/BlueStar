@@ -475,6 +475,26 @@ public sealed class BluCardViewModelTests : IDisposable
     }
 
     [Fact]
+    public async Task ExpandingCardRepeatedly_WithinCooldown_OnlyVerifiesServerOnce()
+    {
+        Current(BluMembershipState.Active);
+        _activation.Setup(a => a.VerifyWithServerAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(BluActivationResult.Success);
+
+        var card = Card();
+        card.IsExpanded = true;
+        await Task.Delay(80);
+        card.IsExpanded = false;
+        card.IsExpanded = true;
+        await Task.Delay(40);
+        card.IsExpanded = false;
+        card.IsExpanded = true;
+        await Task.Delay(40);
+
+        _activation.Verify(a => a.VerifyWithServerAsync(It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Fact]
     public void SettingsView_PlacesHubcapInsideCommunityApiExpander()
     {
         StaTestHelper.Run(() =>

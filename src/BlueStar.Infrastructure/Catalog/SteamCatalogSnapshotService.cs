@@ -24,7 +24,9 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
     private readonly ILocalCatalogRepository _catalogRepo;
     private readonly ILogger<SteamCatalogSnapshotService> _logger;
     private readonly string _stateFilePath;
+    private readonly string _communityStatsPath;
     private readonly SemaphoreSlim _syncLock = new(1, 1);
+    private readonly SemaphoreSlim _statsSyncLock = new(1, 1);
 
     private volatile bool _isSyncing;
     private CatalogSyncProgress? _latestProgress;
@@ -39,7 +41,8 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
         HttpClient http,
         ILocalCatalogRepository catalogRepo,
         ILogger<SteamCatalogSnapshotService> logger,
-        string? stateDir = null)
+        string? stateDir = null,
+        string? communityStatsPath = null)
     {
         _http = http ?? throw new ArgumentNullException(nameof(http));
         _catalogRepo = catalogRepo ?? throw new ArgumentNullException(nameof(catalogRepo));
@@ -50,6 +53,12 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
             "BlueStar", "catalog");
         Directory.CreateDirectory(dir);
         _stateFilePath = Path.Combine(dir, "catalog-state.json");
+        _communityStatsPath = !string.IsNullOrWhiteSpace(communityStatsPath)
+            ? communityStatsPath
+            : Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "BlueStar",
+                "community_stats.json");
     }
 
     private void ReportProgress(IProgress<CatalogSyncProgress>? progress, CatalogSyncProgress payload)
@@ -311,43 +320,73 @@ public sealed class SteamCatalogSnapshotService : ICatalogSnapshotService
         }
     }
 
-    private async Task EnsureFreshCommunityStatsSnapshotAsync(string manifestUrl, CancellationToken ct)
+    public async Task<bool> EnsureCommunityStatsSnapshotAsync(string manifestUrl, CancellationToken ct = default)
     {
+        if (string.IsNullOrWhiteSpace(manifestUrl)) return false;
+
+        await _statsSyncLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var targetPath = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                "BlueStar",
-                "community_stats.json");
-            if (File.Exists(targetPath) && DateTime.UtcNow - File.GetLastWriteTimeUtc(targetPath) < TimeSpan.FromHours(24))
-                return;
+            try
+            {
+                if (File.Exists(_communityStatsPath))
+                {
+                    var info = new FileInfo(_communityStatsPath);
+                    if (info.Length > 20 && DateTime.UtcNow - info.LastWriteTimeUtc < TimeSpan.FromHours(12))
+                        return false;
+                }
+            }
+            catch { }
 
-            await DownloadCommunityStatsSnapshotAsync(manifestUrl, ct).ConfigureAwait(false);
+            return await DownloadCommunityStatsSnapshotAsync(manifestUrl, ct).ConfigureAwait(false);
         }
-        catch { }
+        finally
+        {
+            _statsSyncLock.Release();
+        }
     }
 
-    private async Task DownloadCommunityStatsSnapshotAsync(string manifestUrl, CancellationToken ct)
+    private Task EnsureFreshCommunityStatsSnapshotAsync(string manifestUrl, CancellationToken ct)
+        => EnsureCommunityStatsSnapshotAsync(manifestUrl, ct);
+
+    private async Task<bool> DownloadCommunityStatsSnapshotAsync(string manifestUrl, CancellationToken ct)
     {
         try
         {
             var statsUrl = manifestUrl.Replace("catalog-manifest.json", "community-stats.json", StringComparison.OrdinalIgnoreCase);
             using var resp = await _http.GetAsync(statsUrl, ct).ConfigureAwait(false);
-            if (!resp.IsSuccessStatusCode) return;
+            if (!resp.IsSuccessStatusCode) return false;
 
             var json = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            if (string.IsNullOrWhiteSpace(json) || !json.TrimStart().StartsWith('{')) return;
+            if (string.IsNullOrWhiteSpace(json) || !json.TrimStart().StartsWith('{')) return false;
 
-            var targetPath = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                "BlueStar",
-                "community_stats.json");
-            Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
-            await File.WriteAllTextAsync(targetPath, json, ct).ConfigureAwait(false);
+            CommunityStatsSnapshot? snapshot;
+            try
+            {
+                snapshot = JsonSerializer.Deserialize<CommunityStatsSnapshot>(json);
+            }
+            catch (JsonException)
+            {
+                return false;
+            }
+
+            if (snapshot == null ||
+                (snapshot.MostPlayed.Count == 0 && snapshot.Trending.Count == 0 && snapshot.EmulatorRatings.Count == 0))
+            {
+                return false;
+            }
+
+            var targetDir = Path.GetDirectoryName(_communityStatsPath);
+            if (!string.IsNullOrWhiteSpace(targetDir)) Directory.CreateDirectory(targetDir);
+            var tmpPath = _communityStatsPath + ".tmp";
+            await File.WriteAllTextAsync(tmpPath, json, ct).ConfigureAwait(false);
+            File.Move(tmpPath, _communityStatsPath, overwrite: true);
+            return true;
         }
         catch (Exception ex)
         {
             _logger.LogDebug(ex, "Weekly community-stats.json download skipped");
+            return false;
         }
     }
 

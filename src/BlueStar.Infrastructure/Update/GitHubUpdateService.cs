@@ -178,7 +178,7 @@ public class GitHubUpdateService : IUpdateService
             catch { }
         }
 
-        rawCurrent ??= new Version(1, 9, 0);
+        rawCurrent ??= new Version(1, 9, 1);
 
         return new Version(
             Math.Max(0, rawCurrent.Major),
@@ -264,7 +264,7 @@ public class GitHubUpdateService : IUpdateService
                 _metrics?.OnProviderRequest("GitHub", GitHubReleasesUrl);
 
                 GitHubRelease? release = null;
-                const string updaterUserAgent = "BlueStar-Updater/1.9.0";
+                const string updaterUserAgent = "BlueStar-Updater/1.9.1";
                 try
                 {
                     var request = new HttpRequestMessage(HttpMethod.Get, GitHubReleasesUrl);

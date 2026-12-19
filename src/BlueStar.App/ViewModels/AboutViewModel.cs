@@ -13,7 +13,7 @@ namespace BlueStar.App.ViewModels;
 public partial class AboutViewModel : ObservableObject, ISharedViewModel
 {
     [ObservableProperty]
-    private string _appVersion = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.9.0";
+    private string _appVersion = System.Reflection.Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.9.1";
 
     [ObservableProperty]
     private ObservableCollection<ProjectCredit> _projects = [];

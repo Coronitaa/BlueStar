@@ -57,6 +57,13 @@ public interface ICatalogSnapshotService
         CancellationToken ct = default);
 
     /// <summary>
+    /// Ensures the lightweight community-stats.json snapshot from GitHub Releases is present and fresh locally
+    /// without triggering a full SQLite catalog download.
+    /// </summary>
+    Task<bool> EnsureCommunityStatsSnapshotAsync(string manifestUrl, CancellationToken ct = default)
+        => Task.FromResult(false);
+
+    /// <summary>
     /// Notifies subscribers that local catalog specs/rows were enriched in-place.
     /// </summary>
     Task NotifyCatalogEnrichedAsync(CancellationToken ct = default);

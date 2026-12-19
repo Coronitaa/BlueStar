@@ -29,6 +29,7 @@ public static class Program
         int? limit = null;
         int? enrichLimit = null;
         bool skipEnrich = false;
+        bool communityStatsOnly = false;
         int version = int.Parse(DateTime.UtcNow.ToString("yyyyMMdd"));
         string downloadUrl = "https://github.com/Coronitaa/BlueStar-Catalog/releases/latest/download/catalog.sqlite.zst";
 
@@ -40,12 +41,26 @@ public static class Program
             else if (args[i] == "--limit" && i + 1 < args.Length && int.TryParse(args[++i], out var lim)) limit = lim;
             else if (args[i] == "--enrich-limit" && i + 1 < args.Length && int.TryParse(args[++i], out var elim)) enrichLimit = elim;
             else if (args[i] == "--no-enrich") skipEnrich = true;
+            else if (args[i] == "--community-stats-only") communityStatsOnly = true;
             else if (args[i] == "--version" && i + 1 < args.Length && int.TryParse(args[++i], out var ver)) version = ver;
             else if (args[i] == "--download-url" && i + 1 < args.Length) downloadUrl = args[++i];
             else if (args[i] == "--community-stats-out" && i + 1 < args.Length) communityStatsOut = Path.GetFullPath(args[++i]);
         }
 
         Directory.CreateDirectory(outputDir);
+        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("BlueStar-CatalogBuilder/1.0 (+https://github.com/Coronitaa/BlueStar)");
+
+        if (communityStatsOnly)
+        {
+            var outPath = communityStatsOut ?? Path.Combine(outputDir, "community-stats.json");
+            await BuildCommunityStatsSnapshotAsync(http, downloadUrl, outPath).ConfigureAwait(false);
+            Console.WriteLine("==================================================");
+            Console.WriteLine("ACTUALIZACIÓN DE COMMUNITY STATS FINALIZADA");
+            Console.WriteLine("==================================================");
+            return 0;
+        }
+
         string sqlitePath = Path.Combine(outputDir, "catalog.sqlite");
         string zstdPath = Path.Combine(outputDir, "catalog.sqlite.zst");
         string manifestPath = Path.Combine(outputDir, "catalog-manifest.json");
@@ -55,8 +70,6 @@ public static class Program
         if (File.Exists(manifestPath)) File.Delete(manifestPath);
 
         int totalApps = 0;
-        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("BlueStar-CatalogBuilder/1.0 (+https://github.com/Coronitaa/BlueStar)");
 
         if (!string.IsNullOrWhiteSpace(fromExisting))
         {
@@ -270,6 +283,7 @@ public static class Program
 
         async Task<List<CommunityStatSnapshotItem>> FetchStatsListAsync(string endpoint)
         {
+            if (string.IsNullOrWhiteSpace(statsBase)) return [];
             try
             {
                 using var resp = await http.GetAsync($"{statsBase.TrimEnd('/')}{endpoint}").ConfigureAwait(false);
@@ -278,13 +292,23 @@ public static class Program
                 if (!doc.RootElement.TryGetProperty("results", out var results) || results.ValueKind != JsonValueKind.Array)
                     return [];
 
+                static long? TryReadCount(JsonElement el, params string[] names)
+                {
+                    foreach (var name in names)
+                    {
+                        if (el.TryGetProperty(name, out var prop) && prop.TryGetInt64(out var val))
+                            return val;
+                    }
+                    return null;
+                }
+
                 var list = new List<CommunityStatSnapshotItem>();
                 foreach (var el in results.EnumerateArray())
                 {
                     uint appId = el.TryGetProperty("appId", out var a) && a.TryGetUInt32(out var id) ? id : 0;
                     if (appId == 0) continue;
                     string? name = el.TryGetProperty("name", out var n) ? n.GetString() : null;
-                    long? dl = el.TryGetProperty("downloadCount", out var d) && d.TryGetInt64(out var dc) ? dc : null;
+                    long? dl = TryReadCount(el, "downloadCount", "downloads", "instances", "count", "total");
                     long? pt = el.TryGetProperty("playtimeSeconds", out var p) && p.TryGetInt64(out var ps) ? ps : null;
                     list.Add(new CommunityStatSnapshotItem { AppId = appId, Name = name, DownloadCount = dl, PlaytimeSeconds = pt });
                 }
@@ -296,38 +320,58 @@ public static class Program
         var mostPlayed = await FetchStatsListAsync("/api/stats/most-played").ConfigureAwait(false);
         var trending = await FetchStatsListAsync("/api/stats/trending").ConfigureAwait(false);
 
-        var ratings = new Dictionary<string, EmulatorRatingSnapshotEntry>(StringComparer.OrdinalIgnoreCase);
-        try
+        if (mostPlayed.Count == 0 && prevSnapshot?.MostPlayed is { Count: > 0 })
         {
-            using var resp = await http.GetAsync($"{ratingsBase.TrimEnd('/')}/ratings/all").ConfigureAwait(false);
-            if (resp.IsSuccessStatusCode)
+            Console.WriteLine($"  ! Conservando mostPlayed previo ({prevSnapshot.MostPlayed.Count} items) porque la respuesta remota vino vacía.");
+            mostPlayed = prevSnapshot.MostPlayed;
+        }
+        if (trending.Count == 0 && prevSnapshot?.Trending is { Count: > 0 })
+        {
+            Console.WriteLine($"  ! Conservando trending previo ({prevSnapshot.Trending.Count} items) porque la respuesta remota vino vacía.");
+            trending = prevSnapshot.Trending;
+        }
+
+        var ratings = new Dictionary<string, EmulatorRatingSnapshotEntry>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(ratingsBase))
+        {
+            try
             {
-                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync().ConfigureAwait(false));
-                if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                using var resp = await http.GetAsync($"{ratingsBase.TrimEnd('/')}/ratings/all").ConfigureAwait(false);
+                if (resp.IsSuccessStatusCode)
                 {
-                    foreach (var prop in doc.RootElement.EnumerateObject())
+                    using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync().ConfigureAwait(false));
+                    if (doc.RootElement.ValueKind == JsonValueKind.Object)
                     {
-                        if (prop.Value.ValueKind != JsonValueKind.Object) continue;
-                        int pos = prop.Value.TryGetProperty("positive", out var pEl) && pEl.TryGetInt32(out var pv) ? pv : 0;
-                        int neg = prop.Value.TryGetProperty("negative", out var nEl) && nEl.TryGetInt32(out var nv) ? nv : 0;
-                        int prevPos = 0, prevNeg = 0;
-                        if (prevSnapshot?.EmulatorRatings != null && prevSnapshot.EmulatorRatings.TryGetValue(prop.Name, out var prevEntry))
+                        foreach (var prop in doc.RootElement.EnumerateObject())
                         {
-                            prevPos = prevEntry.Positive;
-                            prevNeg = prevEntry.Negative;
+                            if (prop.Value.ValueKind != JsonValueKind.Object) continue;
+                            int pos = prop.Value.TryGetProperty("positive", out var pEl) && pEl.TryGetInt32(out var pv) ? pv : 0;
+                            int neg = prop.Value.TryGetProperty("negative", out var nEl) && nEl.TryGetInt32(out var nv) ? nv : 0;
+                            int prevPos = 0, prevNeg = 0;
+                            if (prevSnapshot?.EmulatorRatings != null && prevSnapshot.EmulatorRatings.TryGetValue(prop.Name, out var prevEntry))
+                            {
+                                prevPos = prevEntry.Positive;
+                                prevNeg = prevEntry.Negative;
+                            }
+                            ratings[prop.Name] = new EmulatorRatingSnapshotEntry
+                            {
+                                Positive = pos,
+                                Negative = neg,
+                                LastWeekPositive = Math.Max(0, pos - prevPos),
+                                LastWeekNegative = Math.Max(0, neg - prevNeg)
+                            };
                         }
-                        ratings[prop.Name] = new EmulatorRatingSnapshotEntry
-                        {
-                            Positive = pos,
-                            Negative = neg,
-                            LastWeekPositive = Math.Max(0, pos - prevPos),
-                            LastWeekNegative = Math.Max(0, neg - prevNeg)
-                        };
                     }
                 }
             }
+            catch { }
         }
-        catch { }
+
+        if (ratings.Count == 0 && prevSnapshot?.EmulatorRatings is { Count: > 0 })
+        {
+            Console.WriteLine($"  ! Conservando emulatorRatings previo ({prevSnapshot.EmulatorRatings.Count} entradas) porque la respuesta remota vino vacía.");
+            ratings = new Dictionary<string, EmulatorRatingSnapshotEntry>(prevSnapshot.EmulatorRatings, StringComparer.OrdinalIgnoreCase);
+        }
 
         var snapshot = new CommunityStatsSnapshot
         {
@@ -336,8 +380,11 @@ public static class Program
             Trending = trending,
             EmulatorRatings = ratings
         };
-        Directory.CreateDirectory(Path.GetDirectoryName(outPath)!);
-        await File.WriteAllTextAsync(outPath, JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true })).ConfigureAwait(false);
+        var outDir = Path.GetDirectoryName(outPath);
+        if (!string.IsNullOrWhiteSpace(outDir)) Directory.CreateDirectory(outDir);
+        var tmpPath = outPath + ".tmp";
+        await File.WriteAllTextAsync(tmpPath, JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true })).ConfigureAwait(false);
+        File.Move(tmpPath, outPath, overwrite: true);
         Console.WriteLine($"✓ community-stats.json generado ({mostPlayed.Count} most-played, {trending.Count} trending, {ratings.Count} ratings)");
     }
 }

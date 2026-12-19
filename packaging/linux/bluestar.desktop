@@ -6,3 +6,4 @@ Exec=BlueStar %U
 Icon=bluestar
 Categories=Game;
 Terminal=false
+MimeType=x-scheme-handler/bluestar;

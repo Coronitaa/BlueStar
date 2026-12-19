@@ -1253,7 +1253,6 @@ public partial class HomeViewModel : ObservableObject, ISharedViewModel, IDispos
         _notificationService?.ShowSuccess(
             Localize("InstanceCreatedTitle", "Instance Created"),
             string.Format(Localize("InstanceCreatedConfiguredFormat", "Configured {0} with {1} depot(s)."), newInstance.Name, newInstance.Depots.Count));
-        _ = _statsService?.ReportInstanceAddedAsync(created.AppId, created.Name);
 
         progress.Report(new BackgroundTaskProgress(100, $"Ready ({newInstance.Depots.Count} depots configured)", "Complete"));
 

@@ -428,12 +428,14 @@ public sealed class NexusModsService : INexusModsService
         {
             try
             {
-                BlueStar.Infrastructure.Platform.LinuxDesktopIntegration.RegisterNxmHandler(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
-                _logger.LogInformation("Registered nxm/vortex handlers through xdg-mime");
+                var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                BlueStar.Infrastructure.Platform.LinuxDesktopIntegration.RegisterNxmHandler(home);
+                BlueStar.Infrastructure.Platform.LinuxDesktopIntegration.RegisterBlueStarHandler(home);
+                _logger.LogInformation("Registered bluestar/nxm/vortex handlers through xdg-mime");
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
             {
-                _logger.LogWarning(ex, "Could not register the nxm:// handler (.desktop + xdg-mime)");
+                _logger.LogWarning(ex, "Could not register URL scheme handlers (.desktop + xdg-mime)");
             }
             return;
         }
@@ -445,12 +447,13 @@ public sealed class NexusModsService : INexusModsService
             var exePath = Environment.ProcessPath ?? System.Diagnostics.Process.GetCurrentProcess().MainModule?.FileName;
             if (string.IsNullOrEmpty(exePath)) return;
 
-            string[] schemes = ["nxm", "vortex", "nxm-protocol"];
+            string[] schemes = ["nxm", "vortex", "nxm-protocol", "bluestar"];
             foreach (var scheme in schemes)
             {
                 using var key = Microsoft.Win32.Registry.CurrentUser.CreateSubKey($@"Software\Classes\{scheme}");
                 if (key == null) continue;
-                key.SetValue("", $"URL:{scheme.ToUpperInvariant()} Protocol");
+                var label = scheme == "bluestar" ? "URL:BlueStar Protocol" : $"URL:{scheme.ToUpperInvariant()} Protocol";
+                key.SetValue("", label);
                 key.SetValue("URL Protocol", "");
 
                 using var iconKey = key.CreateSubKey("DefaultIcon");
@@ -460,11 +463,11 @@ public sealed class NexusModsService : INexusModsService
                 cmdKey?.SetValue("", $"\"{exePath}\" \"%1\"");
             }
 
-            _logger.LogInformation("Successfully registered nxm/vortex protocol handlers for BlueStar");
+            _logger.LogInformation("Successfully registered bluestar/nxm/vortex protocol handlers for BlueStar");
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "Could not register nxm/vortex protocol handlers in registry");
+            _logger.LogWarning(ex, "Could not register bluestar/nxm/vortex protocol handlers in registry");
         }
     }
 

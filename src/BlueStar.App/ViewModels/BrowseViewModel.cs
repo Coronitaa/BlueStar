@@ -3422,6 +3422,116 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
     }
 
     /// <summary>
+    /// Opens the detail panel for a specific Steam AppID (used by <c>bluestar://explore/{appId}</c> deep links).
+    /// </summary>
+    public async Task OpenGameByAppIdAsync(uint appId)
+    {
+        if (appId == 0 || _isDisposed) return;
+
+        if (_initTask != null)
+        {
+            try
+            {
+                await Task.WhenAny(_initTask, Task.Delay(3000)).ConfigureAwait(true);
+            }
+            catch { }
+        }
+
+        SearchResult? resolved = null;
+        if (_localRepo != null)
+        {
+            try
+            {
+                var cat = await _localRepo.GetByAppIdAsync(appId, _cts.Token).ConfigureAwait(true);
+                if (cat != null)
+                {
+                    resolved = new SearchResult
+                    {
+                        AppId = cat.AppId,
+                        Name = !string.IsNullOrWhiteSpace(cat.Name) ? cat.Name : $"App {appId}",
+                        StorePageUrl = $"https://store.steampowered.com/app/{appId}/",
+                        HeaderImageUrl = cat.HeaderImageUrl ?? $"https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/{appId}/header.jpg",
+                        ReleaseDateText = cat.ReleaseDateText,
+                        PriceText = cat.PriceText,
+                        PriceCents = cat.PriceCents,
+                        ReviewPercent = cat.ReviewPercent,
+                        ReviewSummary = cat.ReviewPercent.HasValue ? BlueStar.Core.Helpers.RatingEngine.GetReviewSummary(cat.ReviewPercent.Value, cat.ReviewCount ?? 100) : null,
+                        HasWindows = cat.HasWindows,
+                        HasMac = cat.HasMac,
+                        HasLinux = cat.HasLinux,
+                        IsNsfw = cat.IsNsfw,
+                        HasDrm = cat.HasDrm,
+                        DrmName = cat.DrmName,
+                        HasAntiCheat = cat.HasAntiCheat,
+                        AntiCheatName = cat.AntiCheatName,
+                        HasExternalLauncher = cat.HasExternalLauncher,
+                        LauncherName = cat.LauncherName,
+                        HasAccount = cat.HasAccount,
+                        AccountName = cat.AccountName,
+                        HasEula = cat.HasEula,
+                        EulaName = cat.EulaName,
+                        DlcCount = cat.DlcCount,
+                        TagIds = cat.TagIds
+                    };
+
+                    if (cat.TagIds.Count > 0 && _tagCatalog != null)
+                    {
+                        try
+                        {
+                            var names = await _tagCatalog.ResolveNamesAsync(cat.TagIds, _cts.Token).ConfigureAwait(true);
+                            resolved.StoreTags = names.Take(8).Select(n => new StoreTagRef(n, _activeTagNames.Contains(n))).ToList();
+                        }
+                        catch { }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Failed to resolve app {AppId} from local catalog for deep link", appId);
+            }
+        }
+
+        bool needsMetadataName = resolved is null;
+        resolved ??= new SearchResult
+        {
+            AppId = appId,
+            Name = $"App {appId}",
+            StorePageUrl = $"https://store.steampowered.com/app/{appId}/",
+            HeaderImageUrl = $"https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/{appId}/header.jpg"
+        };
+
+        Dispatch(() => OpenDetail(resolved));
+
+        if (needsMetadataName && _metadataProvider != null)
+        {
+            try
+            {
+                var meta = await _metadataProvider.GetMetadataAsync(appId, _cts.Token).ConfigureAwait(true);
+                if (meta != null && !string.IsNullOrWhiteSpace(meta.Name) && DetailTarget?.AppId == appId)
+                {
+                    Dispatch(() =>
+                    {
+                        if (DetailTarget?.AppId == appId)
+                        {
+                            DetailTarget = new SearchResult
+                            {
+                                AppId = appId,
+                                Name = meta.Name,
+                                StorePageUrl = DetailTarget.StorePageUrl,
+                                HeaderImageUrl = meta.HeaderImageUrl ?? DetailTarget.HeaderImageUrl
+                            };
+                        }
+                    });
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Metadata enrichment failed for deep link AppId {AppId}", appId);
+            }
+        }
+    }
+
+    /// <summary>
     /// Opens the store page of a result inside the app.
     /// </summary>
     [RelayCommand]
@@ -4111,7 +4221,6 @@ public partial class BrowseViewModel : ObservableObject, ISharedViewModel, IDisp
         _notificationService?.ShowSuccess(
             Localize("InstanceCreatedTitle", "Instance Created"),
             string.Format(Localize("InstanceCreatedAvailableConfiguredFormat", "Configured {0} with {1} available depot(s)."), newInstance.Name, newInstance.Depots.Count));
-        _ = _statsService?.ReportInstanceAddedAsync(created.AppId, created.Name);
 
         progress.Report(new BackgroundTaskProgress(100, $"Ready ({newInstance.Depots.Count} depots configured)", "Complete"));
 

@@ -25,6 +25,16 @@ public sealed class LinuxPlatformTests : IDisposable
     }
 
     [Fact]
+    public void BlueStarDesktopEntry_QuotesTheLauncherAndClaimsBlueStarScheme()
+    {
+        var entry = LinuxDesktopIntegration.BuildBlueStarDesktopEntry("/home/me/Apps/BlueStar.AppImage");
+
+        entry.Should().Contain("Exec=\"/home/me/Apps/BlueStar.AppImage\" %u");
+        entry.Should().Contain("MimeType=x-scheme-handler/bluestar;");
+        entry.Should().StartWith("[Desktop Entry]");
+    }
+
+    [Fact]
     public void SteamCmdLinux_RejectsTamperedDownloads()
     {
         SteamCmdWorkshopClient.HasExpectedHash([1, 2, 3]).Should().BeFalse();
