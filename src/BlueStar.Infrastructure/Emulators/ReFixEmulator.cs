@@ -923,6 +923,18 @@ public sealed partial class ReFixEmulator : IEmulator
             catch { }
         }
 
+        // A redistributable installer (e.g. _CommonRedist\DotNet\4.8\NDP48-...exe) is never
+        // the game, even if an older detection stored it as the configured exe (issue #4).
+        if (ShortcutHelper.IsInRedistributableDirectory(gameExePath, targetDir))
+        {
+            gameExePath = null;
+            exeDir = targetDir;
+        }
+        if (ShortcutHelper.IsInRedistributableDirectory(configuredExePath, targetDir))
+        {
+            configuredExePath = null;
+        }
+
         // Fallback detection if script was unavailable or did not find an executable
         if (string.IsNullOrWhiteSpace(gameExePath) || !File.Exists(gameExePath))
         {
@@ -935,19 +947,15 @@ public sealed partial class ReFixEmulator : IEmulator
             {
                 try
                 {
-                    var allExes = Directory.GetFiles(targetDir, "*.exe", SafeEnumOptions)
-                        .Where(f => !f.Contains("crashpad", StringComparison.OrdinalIgnoreCase) &&
-                                    !f.Contains("UnityCrashHandler", StringComparison.OrdinalIgnoreCase) &&
-                                    !f.Contains("unins", StringComparison.OrdinalIgnoreCase) &&
-                                    !f.Contains("setup", StringComparison.OrdinalIgnoreCase) &&
-                                    !f.Contains("redist", StringComparison.OrdinalIgnoreCase) &&
-                                    !f.Contains("dxsetup", StringComparison.OrdinalIgnoreCase) &&
-                                    !f.Contains("vcredist", StringComparison.OrdinalIgnoreCase))
-                        .ToList();
+                    // Same ranking/exclusions as the rest of BlueStar (redist folders,
+                    // runtime installers, crash handlers, game-name match, root bonus).
+                    var detectedExe = ShortcutHelper
+                        .FindGameExecutables(targetDir, Path.GetFileName(targetDir))
+                        .FirstOrDefault();
 
-                    if (allExes.Count > 0)
+                    if (!string.IsNullOrWhiteSpace(detectedExe))
                     {
-                        gameExePath = allExes.OrderByDescending(f => f.Contains("Shipping", StringComparison.OrdinalIgnoreCase) ? 100 : 50).First();
+                        gameExePath = detectedExe;
                         exeDir = Path.GetDirectoryName(gameExePath) ?? targetDir;
                     }
                 }

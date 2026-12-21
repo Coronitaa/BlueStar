@@ -20,7 +20,8 @@ if (-not (Test-Path -LiteralPath $target)) {
 
 $ignorePatterns = @(
     "*crashpad*", "*UnityCrashHandler*", "*unins*", "*setup*", "*updater*",
-    "*vcredist*", "*dxsetup*", "*dotnet*", "*prereq*", "*F10.exe*",
+    "*vcredist*", "*vc_redist*", "*dxsetup*", "*dxwebsetup*", "*dotnet*", "*NDP*.exe",
+    "*windowsdesktop*", "*aspnetcore*", "*oalinst*", "*xnafx*", "*webview2*", "*prereq*", "*F10.exe*",
     "*.unpacked.exe*", "*.steamstub.exe*", "*.original.exe*", "*redist*",
     "*EasyAntiCheat*", "*eac_server*", "*BEService*", "*BattlEye*", "*cefprocess*",
     "*CefSharp*", "*QtWebEngineProcess*", "*createdump*",
@@ -100,10 +101,18 @@ $steamDlls = Get-ChildItem -LiteralPath $target -Filter "steam_api*.dll" -Recurs
 $allExes = Get-ChildItem -LiteralPath $target -Filter "*.exe" -Recurse -File -ErrorAction SilentlyContinue
 $validExes = @()
 
+# Prerequisite installers live under redist folders (_CommonRedist\DotNet\4.8\NDP48-...exe);
+# their file names do not always say so, so exclude by path segment too (BlueStar issue #4).
+$redistSegmentPattern = '(?i)[\\/](_commonredist|commonredist|_redist|redist|redists|redistributables?|prerequisites?|prereqs?|dotnet|directx|vcredist)[\\/]'
+
 foreach ($e in $allExes) {
     $isIgnored = $false
-    foreach ($pat in $ignorePatterns) {
-        if ($e.Name -like $pat) { $isIgnored = $true; break }
+    $relativeExePath = $e.FullName.Substring($target.Length)
+    if ($relativeExePath -match $redistSegmentPattern) { $isIgnored = $true }
+    if (-not $isIgnored) {
+        foreach ($pat in $ignorePatterns) {
+            if ($e.Name -like $pat) { $isIgnored = $true; break }
+        }
     }
     if (-not $isIgnored) {
         $validExes += $e
@@ -230,7 +239,9 @@ foreach ($f in $appIdFiles) {
 
 # B. Scan for ReFix.ini RealAppId
 if (-not $detectedAppId -or $detectedAppId -eq "480") {
-    $reFixInis = Get-ChildItem -LiteralPath $target -Filter "ReFix.ini" -Recurse -File -ErrorAction SilentlyContinue
+    $reFixInis = Get-ChildItem -LiteralPath $target -Filter "ReFix.ini" -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName.Substring($target.Length) -notmatch $redistSegmentPattern } |
+        Sort-Object { ($_.FullName.Substring($target.Length) -split '[\\/]').Count }
     foreach ($ini in $reFixInis) {
         $lines = Get-Content -LiteralPath $ini.FullName -ErrorAction SilentlyContinue
         foreach ($line in $lines) {

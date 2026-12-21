@@ -52,6 +52,45 @@ public class ShortcutHelperTests
     }
 
     [Fact]
+    public void FindGameExecutables_IgnoresCommonRedistInstallers_Issue4()
+    {
+        // Overcooked! All You Can Eat layout: real exe in root, .NET installer under
+        // _CommonRedist\DotNet\4.8 whose name mentions neither "dotnet" nor "redist".
+        var tempDir = Path.Combine(Path.GetTempPath(), "BlueStar_ShortcutTest_" + Guid.NewGuid());
+        var redistDir = Path.Combine(tempDir, "_CommonRedist", "DotNet", "4.8");
+        Directory.CreateDirectory(redistDir);
+        Directory.CreateDirectory(Path.Combine(tempDir, "_CommonRedist", "vcredist", "2022"));
+
+        try
+        {
+            File.WriteAllText(Path.Combine(tempDir, "Overcooked All You Can Eat.exe"), "dummy");
+            File.WriteAllText(Path.Combine(redistDir, "NDP48-x86-x64-AllOS-ENU.exe"), "dummy");
+            File.WriteAllText(Path.Combine(redistDir, "ReFix.ini"), "dummy");
+            File.WriteAllText(Path.Combine(tempDir, "_CommonRedist", "vcredist", "2022", "VC_redist.x64.exe"), "dummy");
+            File.WriteAllText(Path.Combine(tempDir, "windowsdesktop-runtime-8.0.0-win-x64.exe"), "dummy");
+
+            var results = ShortcutHelper.FindGameExecutables(tempDir, "Overcooked! All You Can Eat");
+
+            results.Should().ContainSingle()
+                .Which.Should().EndWith("Overcooked All You Can Eat.exe");
+            ShortcutHelper.IsInRedistributableDirectory(
+                Path.Combine(redistDir, "NDP48-x86-x64-AllOS-ENU.exe"), tempDir).Should().BeTrue();
+            ShortcutHelper.IsInRedistributableDirectory(
+                Path.Combine(tempDir, "Overcooked All You Can Eat.exe"), tempDir).Should().BeFalse();
+            // A parent folder above the install root must not disqualify the game.
+            ShortcutHelper.IsInRedistributableDirectory(
+                Path.Combine(tempDir, "Game.exe"), tempDir).Should().BeFalse();
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
     public void CreateShortcuts_NonExistentTarget_ReturnsFailure()
     {
         // Act

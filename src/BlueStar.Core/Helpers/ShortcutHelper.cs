@@ -50,8 +50,57 @@ public static class ShortcutHelper
         "cleanup",
         "touchup",
         "support",
-        "redist"
+        "redist",
+        // .NET / runtime installers shipped under _CommonRedist (e.g. Overcooked AYCE, issue #4):
+        // NDP48-x86-x64-AllOS-ENU.exe, windowsdesktop-runtime-*.exe, dotnet-*-win-x64.exe
+        "ndp4",
+        "ndp35",
+        "dotnet",
+        "windowsdesktop",
+        "aspnetcore",
+        "dxwebsetup",
+        "oalinst",
+        "xnafx",
+        "vc_redist",
+        "webview2"
     ];
+
+    // Directory names that only ever hold prerequisite installers, never the game itself.
+    // Matching by path segment (not substring) so a game folder like "Redistopia" stays valid.
+    private static readonly HashSet<string> RedistributableDirectoryNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "_commonredist", "commonredist", "_redist", "redist", "redists",
+        "redistributable", "redistributables", "prerequisite", "prerequisites",
+        "prereq", "prereqs", "dotnet", "directx", "vcredist"
+    };
+
+    /// <summary>
+    /// True when <paramref name="path"/> lives inside a prerequisite/redistributable folder
+    /// (e.g. <c>_CommonRedist\DotNet\4.8\NDP48-...exe</c>). Such executables and any stray
+    /// ReFix.ini next to them must never be treated as the game (BlueStar issue #4).
+    /// When <paramref name="installPath"/> is given only segments below it are considered,
+    /// so a game installed under a folder literally named e.g. "DotNet" is unaffected.
+    /// </summary>
+    public static bool IsInRedistributableDirectory(string? path, string? installPath = null)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        var candidate = path;
+        if (!string.IsNullOrWhiteSpace(installPath))
+        {
+            try { candidate = Path.GetRelativePath(installPath, path); }
+            catch { candidate = path; }
+        }
+        var segments = candidate.Split(
+            [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar, '\\', '/'],
+            StringSplitOptions.RemoveEmptyEntries);
+        // The last segment is the file name itself; only directory segments count.
+        for (var i = 0; i < segments.Length - 1; i++)
+        {
+            if (RedistributableDirectoryNames.Contains(segments[i]))
+                return true;
+        }
+        return false;
+    }
 
     /// <summary>
     /// Optional platform-specific delegate to convert image bytes (PNG, JPG, BMP, etc.) into a valid multi-size Windows .ico container.
@@ -148,6 +197,11 @@ public static class ShortcutHelper
 
             foreach (var exePath in exeFiles)
             {
+                if (IsInRedistributableDirectory(exePath, installPath))
+                {
+                    continue;
+                }
+
                 var fileName = Path.GetFileNameWithoutExtension(exePath).ToLowerInvariant();
                 if (ExcludedExePrefixes.Any(prefix => fileName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ||
                                                       fileName.Contains(prefix, StringComparison.OrdinalIgnoreCase)))

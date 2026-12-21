@@ -26,9 +26,20 @@ $ensureScript = Join-Path $PSScriptRoot "ensure_dlc_tools.ps1"
 if (Test-Path -LiteralPath $ensureScript) { . $ensureScript }
 $studioName = "Cor$([char]0x00F8)na's Studios"
 
+# Prerequisite folders (_CommonRedist\DotNet\4.8) can hold a stray ReFix.ini from an older
+# wrong deploy; never treat it as the game's config (BlueStar issue #4).
+$script:redistSegmentPattern = '(?i)[\\/](_commonredist|commonredist|_redist|redist|redists|redistributables?|prerequisites?|prereqs?|dotnet|directx|vcredist)[\\/]'
+function Find-GameReFixIni {
+    param([string]$Root)
+    Get-ChildItem -Path $Root -Filter "ReFix.ini" -Recurse -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName.Substring($Root.Length) -notmatch $script:redistSegmentPattern } |
+        Sort-Object { ($_.FullName.Substring($Root.Length) -split '[\\/]').Count }, FullName |
+        Select-Object -First 1
+}
+
 # --- 1. Locate all directories with steam_api*.dll ---
 $targetDlls = Get-ChildItem -Path $target -Filter "steam_api*.dll" -Recurse -File -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -notlike "*_o.dll*" -and $_.Name -notlike "*_valve.dll*" -and $_.Name -notlike "*_goldberg.dll*" }
+    Where-Object { $_.Name -notlike "*_o.dll*" -and $_.Name -notlike "*_valve.dll*" -and $_.Name -notlike "*_goldberg.dll*" -and $_.FullName.Substring($target.Length) -notmatch $script:redistSegmentPattern }
 
 $targetDirs = @()
 foreach ($dll in $targetDlls) {
@@ -44,7 +55,7 @@ if ($targetDirs.Count -eq 0) {
 # --- Action: STATUS ---
 if ($Action -eq "status") {
     Write-Host "`n=== Import DLCs Status for $target ===" -ForegroundColor Cyan
-    $reFixIni = Get-ChildItem -Path $target -Filter "ReFix.ini" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+    $reFixIni = Find-GameReFixIni -Root $target
     if ($reFixIni) {
         $iniContent = Get-Content -LiteralPath $reFixIni.FullName -Raw -ErrorAction SilentlyContinue
         $bypass = ($iniContent -match "(?m)^\s*BypassLicenseCheck\s*=\s*true")
@@ -184,7 +195,7 @@ Write-Host "   accepts no liability for misuse or unauthorized declarations." -F
 Write-Host "============================================================" -ForegroundColor Cyan
 
 # Check if ReFix is already deployed in this game (Steam, Epic, or MS Store).
-$existingReFixIni = Get-ChildItem -Path $target -Filter "ReFix.ini" -Recurse -File -ErrorAction SilentlyContinue | Select-Object -First 1
+$existingReFixIni = Find-GameReFixIni -Root $target
 if ($existingReFixIni) {
     $iniText = Get-Content -LiteralPath $existingReFixIni.FullName -Raw -ErrorAction SilentlyContinue
     $effMode = $DLCMode.ToLower()
