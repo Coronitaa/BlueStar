@@ -1,0 +1,86 @@
+name: Build and Publish Steam Catalog Snapshot
+
+# Blood version of .github/workflows/catalog-sync.yml (slice 7).
+# Same cron, dispatch input, secrets, assets and release target;
+# only the generator changes: the pinned Blood toolchain builds
+# blood/src/catalog_builder.blood instead of the .NET
+# CatalogBuilder. Do not copy this over .github/workflows/ until
+# the HTTP/Steam slice lands: ingestion (GetAppList), Store Browse
+# enrichment, PICS and community-stats fetching are not ported yet
+# and the Blood generator fails honestly (exit 1) instead of
+# publishing an incomplete snapshot. Packaging from an existing
+# seed (--from-existing --no-enrich) is verified equivalent.
+
+on:
+  schedule:
+    - cron: '0 4 * * 0' # Every Sunday at 04:00 UTC
+  workflow_dispatch:
+    inputs:
+      steam_api_key:
+        description: 'Optional Steam Web API Key override (leave empty to use secret)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  build-and-publish:
+    name: Build & Publish Catalog Snapshot
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install pinned Blood toolchain
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version "$BLOOD_VERSION" --root "$HOME/.blood-toolchain"
+          echo "$HOME/.blood-toolchain/bin" >> "$GITHUB_PATH"
+
+      - name: Build CatalogBuilder Tool (Blood)
+        working-directory: blood
+        env:
+          BLOOD_TOOLCHAIN: local
+        run: |
+          blood --version
+          blood build bluestar.catalog_builder.main -o ./catalog-builder
+
+      - name: Ingest Steam Catalog and Generate Snapshot
+        env:
+          STEAM_API_KEY: ${{ inputs.steam_api_key || secrets.STEAM_API_KEY }}
+          BLUESTAR_COMMUNITY_STATS_URL: ${{ secrets.BLUESTAR_COMMUNITY_STATS_URL }}
+          BLUESTAR_RATINGS_URL: ${{ secrets.BLUESTAR_RATINGS_URL }}
+        run: |
+          ./blood/catalog-builder \
+            --out catalog-dist \
+            --download-url "https://github.com/Coronitaa/BlueStar-Catalog/releases/latest/download/catalog.sqlite.zst" \
+            --community-stats-out catalog-dist/community-stats.json
+
+      - name: Publish Catalog Release
+        env:
+          GH_TOKEN: ${{ secrets.CATALOG_PUBLISH_TOKEN }}
+        run: |
+          TARGET_REPO="Coronitaa/BlueStar-Catalog"
+          RELEASE_TAG="catalog-latest"
+          RELEASE_DATE=$(date -u +"%Y-%m-%d")
+          if gh release view "$RELEASE_TAG" --repo "$TARGET_REPO" >/dev/null 2>&1; then
+            echo "Updating existing release $RELEASE_TAG in $TARGET_REPO..."
+            gh release upload "$RELEASE_TAG" catalog-dist/catalog.sqlite.zst catalog-dist/catalog-manifest.json catalog-dist/community-stats.json --repo "$TARGET_REPO" --clobber
+            gh release edit "$RELEASE_TAG" --repo "$TARGET_REPO" --title "Steam Catalog Snapshot ($RELEASE_DATE)"
+          else
+            echo "Creating new release $RELEASE_TAG in $TARGET_REPO..."
+            gh release create "$RELEASE_TAG" \
+              catalog-dist/catalog.sqlite.zst \
+              catalog-dist/catalog-manifest.json \
+              catalog-dist/community-stats.json \
+              --repo "$TARGET_REPO" \
+              --target main \
+              --title "Steam Catalog Snapshot ($RELEASE_DATE)" \
+              --notes "Automated snapshot containing the complete Steam catalog indexed for BlueStar. Compressed with Zstandard."
+          fi
