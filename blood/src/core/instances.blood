@@ -256,6 +256,30 @@ pub fn InstanceStore.register(mut store: InstanceStore, id: str) -> () fails { T
     store.version += 1
 }
 
+/// Registers an instance with the status it was persisted with, so a
+/// head loading `instance.json` records into the store keeps update
+/// semantics (a cancelled update returns to Ready, a cancelled new
+/// install does not). Percent reads 100 only for Ready.
+pub fn InstanceStore.seed(
+    mut store: InstanceStore,
+    id: str,
+    status: InstanceStatus,
+) -> () fails { TransitionError } {
+    if store.index_of(id).is_some() {
+        fail .DuplicateInstance
+    }
+    store.records.push(InstanceRecord {
+        id: id.clone(),
+        status: status,
+        phase: .None,
+        percent: if status is .Ready { 100 } else { 0 },
+        depots_installed: 0,
+        depots_total: 0,
+        version: 0,
+    })
+    store.version += 1
+}
+
 /// Removes an instance. A running game cannot be removed under itself.
 pub fn InstanceStore.remove(mut store: InstanceStore, id: str) -> () fails { TransitionError } {
     let .Some(index) = store.index_of(id) else {

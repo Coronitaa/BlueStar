@@ -34,13 +34,13 @@ pub fn url_encode(text: str) -> str {
             || byte == 46
             || byte == 126
         if unreserved {
-            out.push_byte(byte)
+            out.push_byte(byte & 127)
         } else {
             out.push("%")
             let hi = byte / 16
             let lo = byte % 16
-            out.push_byte(if hi < 10 { 48 + hi } else { 55 + hi })
-            out.push_byte(if lo < 10 { 48 + lo } else { 55 + lo })
+            out.push_byte((if hi < 10 { 48 + hi } else { 55 + hi }) & 127)
+            out.push_byte((if lo < 10 { 48 + lo } else { 55 + lo }) & 127)
         }
     }
     move out

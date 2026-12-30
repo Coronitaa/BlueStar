@@ -1,0 +1,1581 @@
+/// Direct-download runner: the execution half of `downloads start` for
+/// the DirectHttp/file path, ported from `DirectHttpDownloadProvider`,
+/// `CompositeDownloadProvider` (routing) and the run loop of
+/// `DownloadQueueManager` in BlueStar.Infrastructure/Downloader.
+///
+/// Routing mirrors the composite provider exactly: an instance is
+/// direct when `sourceKind == DirectArchive` (code 1) and it carries a
+/// non-blank `directSourceUrl`. Everything else is the Steam depot
+/// path, whose engine is not ported; the CLI keeps answering
+/// `not_ported` for it instead of pretending. Manifest providers
+/// (DepotBox/Hubcap/ManifestHub) belong to that depot path in .NET
+/// too — a direct archive never consults them.
+///
+/// The runner is synchronous and in-process, like the .NET queue: the
+/// caller owns the `Queue` and the instance `InstanceStore` (so a GUI
+/// head can keep both alive across pause/resume/retry) and drives one
+/// job at a time through the queue's concurrency-1 gate. Pause and
+/// cancel arrive through the progress callback, checked between body
+/// chunks: pause settles the job Paused with the `.part` file kept and
+/// no history entry (pause is cancel+resume, as in .NET), cancel
+/// settles Canceled with a history entry and the instance reverted.
+/// Resuming re-probes the server and continues with an HTTP `Range`
+/// request when the server advertises ranges, exactly the
+/// single-stream resume of the .NET provider; a server that ignores
+/// the range (answers 200) restarts the file from byte 0. The .NET
+/// 4-connection segmented path for archives of 8 MiB and up is not
+/// ported yet: this runner is single-stream at any size, which is a
+/// throughput difference, not a correctness one.
+///
+/// Integrity: SHA-256 is verified when the instance carries
+/// `directSourceSha256` (mismatch deletes the `.part`, as in .NET).
+/// Size is validated against `directSourceSizeBytes` and the
+/// advertised content length when known — .NET only used the size as
+/// a fallback total, so a short or oversized body could slip through
+/// to extraction; failing here is deliberate. A short body (cut
+/// connection) keeps the `.part` so retry resumes instead of
+/// restarting.
+///
+/// Install: `.zip` archives extract into the install path with
+/// Zip-Slip confinement (absolute, drive-letter and `..` entries are
+/// refused before anything is written); any other file is moved into
+/// place under its URL file name. Extraction reads the archive
+/// through `pkg/zip`, which works in memory, so very large archives
+/// need RAM proportional to the archive plus the largest entry; the
+/// reader limits are raised far above the package defaults but the
+/// in-memory shape is a real limit versus the streaming .NET
+/// extractor.
+///
+/// On completion the instance store moves to Ready in the same step
+/// (subscribers observe it without a restart) and the returned record
+/// copy carries `status_code` Ready. Persisting that status back to
+/// `instance.json` is NOT done here: the storage writer still needs a
+/// proven byte-compatible round-trip (see the storage slice), so a
+/// fresh process re-reads the old status until that lands. The
+/// download history, whose writer is ported, is persisted on every
+/// terminal outcome.
+namespace bluestar.downloads.runner
+
+/// What the progress callback asks the runner to do next.
+@derive(Copy, Eq, Show)
+pub enum Control {
+    Continue
+    Pause
+    Cancel
+}
+
+/// Caller-supplied run parameters. `history` is the persisted history
+/// snapshot the new terminal entry is prepended to; `timestamp` is
+/// the already-formatted round-trip time stamped on that entry.
+pub struct RunConfig {
+    pub separator: str
+    pub history_path: Option<str>
+    pub history: Vec<bluestar.downloads.history.HistoryRecord>
+    pub timestamp: str
+    pub max_speed_kbps: u64
+    pub schedule_enabled: bool
+    pub schedule_start_minute: u64
+    pub schedule_end_minute: u64
+    pub now_minute: u64
+    pub progress_to_stderr: bool
+}
+
+/// How one run settled. `job` is the last job card seen (the queue
+/// removes the card on completion, as in .NET, so this snapshot is
+/// the only copy); `instance` is the record copy with the store's
+/// status applied; `history` is the merged history after this run.
+pub struct RunOutcome {
+    pub status: bluestar.downloads.queue.JobStatus
+    pub job: Option<bluestar.downloads.queue.Job>
+    pub instance_status: bluestar.core.instances.InstanceStatus
+    pub instance: bluestar.storage.GameInstanceRecord
+    pub history: Vec<bluestar.downloads.history.HistoryRecord>
+    pub downloaded_bytes: u64
+    pub total_bytes: u64
+    pub resumed_from_bytes: u64
+    pub range_used: bool
+    pub installed_files: Vec<str>
+    pub error: Option<str>
+    pub progress_lines: Vec<str>
+}
+
+/// Composite-provider routing: direct archive instances only.
+pub fn is_direct(instance: bluestar.storage.GameInstanceRecord) -> bool {
+    if instance.source_kind_code != 1 {
+        return false
+    }
+    match instance.direct_source_url {
+        .Some(url) => url.trim().len() > 0
+        .None => false
+    }
+}
+
+priv fn join(separator: str, root: str, leaf: str) -> str {
+    if root.len() == 0 {
+        return leaf.clone()
+    }
+    if root.ends_with(separator) {
+        return "${root}${leaf}"
+    }
+    "${root}${separator}${leaf}"
+}
+
+/// File name of a direct URL: last path segment, query stripped,
+/// `game_<appId>.zip` when the path has none (the .NET fallback).
+pub fn direct_file_name(url: str, app_id: u64) -> str {
+    let path = url.trim()
+    let query = find_opt(path, "?")
+    if query is .Some(at) {
+        path = path[0..at].clone()
+    }
+    let fragment = find_opt(path, "#")
+    if fragment is .Some(at) {
+        path = path[0..at].clone()
+    }
+    let slash = last_index_of(path, "/")
+    let name = if slash is .Some(at) {
+        path[at + 1..path.len()].clone()
+    } else {
+        path.clone()
+    }
+    if name.trim().len() == 0 {
+        return "game_${app_id}.zip"
+    }
+    move name
+}
+
+priv fn find_opt(text: str, needle: str) -> Option<u64> {
+    try { .Some(text.find(needle)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn last_index_of(text: str, needle: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let from: u64 = 0
+    loop {
+        if from >= text.len() {
+            break
+        }
+        let rest = text[from..text.len()].clone()
+        match find_opt(rest, needle) {
+            .Some(at) => {
+                found = .Some(from + at)
+                from = from + at + needle.len()
+            }
+            .None => break
+        }
+    }
+    found
+}
+
+/// True when a zip entry path stays inside the install root: relative,
+/// no drive letter, no `..` segment on either separator. The .NET
+/// extractor compares full paths case-insensitively even on Linux;
+/// refusing the dangerous shapes outright is stricter and portable.
+pub fn entry_path_is_safe(path: str) -> bool {
+    if path.len() == 0 {
+        return false
+    }
+    if path.starts_with("/") || path.starts_with("\\") {
+        return false
+    }
+    if path.len() >= 2 && path.byte(1) == 58 {
+        return false
+    }
+    for segment in path.split("/") {
+        if segment == ".." {
+            return false
+        }
+        for part in segment.split("\\") {
+            if part == ".." {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Removes the direct-source URL from a transport error message:
+/// the URL may carry a token query and must never reach logs,
+/// history or CLI output.
+pub fn redact_url(message: str, url: str) -> str {
+    if url.len() == 0 {
+        return message.clone()
+    }
+    std.text.join(message.split(url), "<direct-source>")
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+priv fn file_len(path: str) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => stat.len
+        .Err(_) => 0
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn header_u64(headers: http.ClientHeaders, name: str) -> u64 {
+    match headers.get(name) {
+        .Some(text) => bluestar.storage.parse_decimal_u64(text.trim()) ?? 0
+        .None => 0
+    }
+}
+
+/// Total from a `Content-Range: bytes <a>-<b>/<total>` header, 0 when
+/// absent or `*`.
+priv fn content_range_total(headers: http.ClientHeaders) -> u64 {
+    match headers.get("content-range") {
+        .Some(text) => {
+            match find_opt(text, "/") {
+                .Some(at) => {
+                    bluestar.storage.parse_decimal_u64(text[at + 1..text.len()].trim()) ?? 0
+                }
+                .None => 0
+            }
+        }
+        .None => 0
+    }
+}
+
+priv fn build_request(
+    method: str,
+    url: str,
+    range_from: Option<u64>,
+    max_bytes: u64,
+) -> http.ClientRequest fails { bluestar.downloads.transport.TransportError } {
+    let request = if method == "HEAD" {
+        http.ClientRequest.head(url)
+    } else {
+        http.ClientRequest.get(url)
+    }
+    request = match (try request.with_header("User-Agent", "BlueStar/1.7")) {
+        .Ok(next) => next
+        .Err(_) => {
+            fail bluestar.downloads.transport.TransportError {
+                message: "invalid User-Agent header",
+            }
+        }
+    }
+    if range_from is .Some(from) {
+        request = match (try request.with_header("Range", "bytes=${from}-")) {
+            .Ok(next) => next
+            .Err(_) => {
+                fail bluestar.downloads.transport.TransportError {
+                    message: "invalid Range header",
+                }
+            }
+        }
+    }
+    move request
+        .with_timeout(http.ClientTimeout.streaming())
+        .with_max_response_bytes(max_bytes)
+}
+
+@derive(Copy)
+priv struct Probe {
+    pub total_bytes: u64
+    pub supports_range: bool
+    pub status: u64
+}
+
+/// HEAD probe, then the .NET `Range: bytes=0-0` fallback. A probe that
+/// cannot learn anything answers total 0 / no ranges and lets the GET
+/// decide; a hard HTTP error status is reported to the caller.
+priv fn probe_remote(
+    url: str,
+) -> Probe needs { http.Client } fails { bluestar.downloads.transport.TransportError } {
+    let head = build_request("HEAD", url, .None, 1024 * 1024)?
+    match (try http.Client.open(head)) {
+        .Ok(opened) => {
+            let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+            http.Client.close_body_quiet(move body)
+            if status >= 200 && status < 300 {
+                let ranges = match headers.get("accept-ranges") {
+                    .Some(text) => std.text.ascii_lower_str(text).contains("bytes")
+                    .None => false
+                }
+                return Probe {
+                    total_bytes: header_u64(headers, "content-length"),
+                    supports_range: ranges,
+                    status: status.to_u64(),
+                }
+            }
+            if status != 405 && status != 501 {
+                return Probe {
+                    total_bytes: 0,
+                    supports_range: false,
+                    status: status.to_u64(),
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    let ranged = build_request("GET", url, .Some(0), 1024 * 1024)?
+    match (try http.Client.open(ranged)) {
+        .Ok(opened) => {
+            let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+            http.Client.close_body_quiet(move body)
+            if status == 206 {
+                return Probe {
+                    total_bytes: content_range_total(headers),
+                    supports_range: true,
+                    status: 200,
+                }
+            }
+            if status >= 200 && status < 300 {
+                return Probe {
+                    total_bytes: header_u64(headers, "content-length"),
+                    supports_range: false,
+                    status: status.to_u64(),
+                }
+            }
+            Probe { total_bytes: 0, supports_range: false, status: status.to_u64() }
+        }
+        // A failed probe never fails the run (.NET parity): the GET
+        // that follows surfaces the real transport error or status.
+        .Err(_) => Probe { total_bytes: 0, supports_range: false, status: 0 }
+    }
+}
+
+priv fn merged_history(
+    queue: bluestar.downloads.queue.Queue,
+    history_before: u64,
+    config: RunConfig,
+) -> Vec<bluestar.downloads.history.HistoryRecord> needs { std.sys.Fs } {
+    let merged: Vec<bluestar.downloads.history.HistoryRecord> = []
+    let fresh = queue.history.len() - history_before
+    for i in 0..fresh {
+        let entry = queue.history[i].clone()
+        merged.push(bluestar.downloads.history.HistoryRecord {
+            game_name: entry.game_name,
+            status_code: entry.status.code().to_i64(),
+            message: entry.message,
+            timestamp: entry.timestamp,
+            instance_id: .Some(entry.instance_id),
+        })
+    }
+    for record in config.history {
+        if merged.len() < bluestar.downloads.history.HISTORY_LIMIT {
+            merged.push(record.clone())
+        }
+    }
+    if fresh > 0 {
+        if config.history_path is .Some(path) {
+            // History persistence is best-effort like SaveHistory in
+            // .NET, which logs and continues; the run outcome stands.
+            match (try bluestar.downloads.history.save_history(path, merged)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+    move merged
+}
+
+priv fn outcome(
+    status: bluestar.downloads.queue.JobStatus,
+    job: Option<bluestar.downloads.queue.Job>,
+    store: bluestar.core.instances.InstanceStore,
+    instance: bluestar.storage.GameInstanceRecord,
+    history: Vec<bluestar.downloads.history.HistoryRecord>,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    resumed_from_bytes: u64,
+    range_used: bool,
+    installed_files: Vec<str>,
+    error: Option<str>,
+    progress_lines: Vec<str>,
+) -> RunOutcome {
+    let instance_status = store.status_of(instance.id)
+        ?? bluestar.core.instances.InstanceStatus.NotInstalled
+    let updated = instance.clone()
+    updated.status_code = instance_status.code().to_i64()
+    RunOutcome {
+        status: status,
+        job: job.clone(),
+        instance_status: instance_status,
+        instance: updated,
+        history: history.clone(),
+        downloaded_bytes: downloaded_bytes,
+        total_bytes: total_bytes,
+        resumed_from_bytes: resumed_from_bytes,
+        range_used: range_used,
+        installed_files: installed_files.clone(),
+        error: error.clone(),
+        progress_lines: progress_lines.clone(),
+    }
+}
+
+/// Runs one direct download to a settled state (Completed, Failed,
+/// Canceled or Paused), or returns Queued when another job holds the
+/// single download slot. Validation failures settle Failed with the
+/// .NET provider's message; nothing here fails as a Blood failure, so
+/// the CLI can map the outcome to its exit codes directly.
+pub fn run_direct(
+    mut queue: bluestar.downloads.queue.Queue,
+    mut store: bluestar.core.instances.InstanceStore,
+    instance: bluestar.storage.GameInstanceRecord,
+    config: RunConfig,
+    on_progress: (bluestar.downloads.queue.Job) -> Control,
+) -> RunOutcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let history_before = queue.history.len()
+    let lines: Vec<str> = []
+    let installed: Vec<str> = []
+    let last_job: Option<bluestar.downloads.queue.Job> = .None
+    let downloaded: u64 = 0
+    let total: u64 = 0
+    let resumed_from: u64 = 0
+    let range_used: bool = false
+
+    // Seed the store from the persisted status so update semantics
+    // (cancel returns to Ready) survive a fresh process.
+    if store.status_of(instance.id) is .None {
+        let seeded = bluestar.core.instances.InstanceStatus.from_code(
+            if instance.status_code < 0 { 0 } else { instance.status_code.to_u64() },
+        ) ?? bluestar.core.instances.InstanceStatus.NotInstalled
+        match (try store.seed(instance.id, seeded)) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+
+    // Enqueue / resume / retry through the ported queue machine.
+    let existing = queue.get(instance.id)
+    if existing is .Some(job) {
+        if job.status.is_active() {
+            return outcome(
+                job.status, .Some(job.clone()), store, instance, config.history,
+                job.downloaded_bytes, job.total_bytes, 0, false, installed,
+                .Some("A download for '${instance.name}' is already active."), lines,
+            )
+        }
+        if job.status is .Paused {
+            queue.resume(instance.id)
+        } else if job.status.can_retry() {
+            queue.retry(instance.id)
+        } else {
+            queue.start(instance.id, instance.name)
+        }
+    } else {
+        queue.start(instance.id, instance.name)
+    }
+    let taken = queue.take_next()
+    if taken is .None || taken != .Some(instance.id.clone()) {
+        // Another job holds the slot; this one stays Queued, exactly
+        // the gate wait of the .NET runner, surfaced to the caller.
+        return outcome(
+            .Queued, queue.get(instance.id), store, instance,
+            config.history, 0, 0, 0, false, installed, .None, lines,
+        )
+    }
+    last_job = queue.get(instance.id)
+
+    // Instance store transition: Ready re-downloads are updates.
+    let store_status = store.status_of(instance.id)
+        ?? bluestar.core.instances.InstanceStatus.NotInstalled
+    let begun = if store_status is .Ready {
+        try store.begin_update(instance.id, 1)
+    } else {
+        try store.begin_install(instance.id, 1)
+    }
+    if begun is .Err(_) {
+        let message = "Instance '${instance.name}' cannot start a download from state ${store_status.name()}."
+        queue.fail(instance.id, message, false, config.timestamp)
+        return outcome(
+            .Failed, queue.get(instance.id), store, instance,
+            merged_history(queue, history_before, config), 0, 0, 0, false,
+            installed, .Some(message), lines,
+        )
+    }
+
+    // Schedule window: outside it the job goes back to Queued and the
+    // instance store reverts, instead of the .NET 10-second poll loop
+    // a synchronous CLI cannot afford to spin in.
+    if !bluestar.downloads.queue.within_schedule_window(
+        config.schedule_enabled,
+        config.schedule_start_minute,
+        config.schedule_end_minute,
+        config.now_minute,
+    ) {
+        queue.pause(instance.id)
+        match (try store.cancel_install(instance.id)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+        let message = "Waiting for scheduled download window..."
+        return outcome(
+            .Paused, queue.get(instance.id), store, instance,
+            config.history, 0, 0, 0, false, installed,
+            .Some(message), lines,
+        )
+    }
+
+    run_body(
+        mut queue, mut store, instance, config, on_progress,
+        history_before, mut lines, mut installed, last_job,
+        downloaded, total, resumed_from, range_used,
+    )
+}
+
+priv fn entry_segments(path: str) -> Vec<str> {
+    let segments: Vec<str> = []
+    for segment in path.split("/") {
+        for part in segment.split("\\") {
+            if part.len() > 0 && part != "." {
+                segments.push(part.clone())
+            }
+        }
+    }
+    move segments
+}
+
+priv fn zip_options() -> zip.Options {
+    // pkg/zip defaults (256 MiB archive, 64 MiB entry) are far below
+    // game-archive sizes; raise them and let memory be the limit.
+    zip.Options {
+        max_entries: 1000000,
+        max_archive_bytes: 64 * 1024 * 1024 * 1024,
+        max_entry_bytes: 64 * 1024 * 1024 * 1024,
+        max_inflated_bytes: 256 * 1024 * 1024 * 1024,
+        max_inflate_bytes: 64 * 1024 * 1024 * 1024,
+    }
+}
+
+/// Installs the downloaded `.part`: zip extraction with Zip-Slip
+/// confinement, or a plain move for any other file. Returns the
+/// installed relative paths. Every entry is validated before the
+/// first byte is written, so an unsafe archive installs nothing.
+priv fn install_archive(
+    part_path: str,
+    install_path: str,
+    file_name: str,
+    separator: str,
+) -> Vec<str> needs { std.sys.Fs } fails { bluestar.downloads.transport.TransportError } {
+    let installed: Vec<str> = []
+    if !std.text.ascii_lower_str(file_name).ends_with(".zip") {
+        let dest = join(separator, install_path, file_name)
+        remove_quiet(dest)
+        match (try std.sys.Fs.rename(part_path, dest)) {
+            .Ok(_) => {
+                installed.push(file_name.clone())
+                return move installed
+            }
+            .Err(error) => {
+                fail bluestar.downloads.transport.TransportError {
+                    message: "cannot install '${file_name}': ${error}",
+                }
+            }
+        }
+    }
+    let bytes = match (try std.sys.Fs.read(part_path)) {
+        .Ok(data) => data
+        .Err(error) => {
+            fail bluestar.downloads.transport.TransportError {
+                message: "cannot read downloaded archive: ${error}",
+            }
+        }
+    }
+    let options = zip_options()
+    let archive = match (try zip.Archive.from_bytes_with(bytes.view_of(), options)) {
+        .Ok(value) => value
+        .Err(error) => {
+            fail bluestar.downloads.transport.TransportError {
+                message: "downloaded archive is not a valid zip: ${error}",
+            }
+        }
+    }
+    let entries = archive.entries()
+    for entry in entries {
+        if !entry_path_is_safe(entry.path) {
+            fail bluestar.downloads.transport.TransportError {
+                message: "Blocked unsafe Zip-Slip entry path: ${entry.path}",
+            }
+        }
+    }
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        let segments = entry_segments(entry.path)
+        if segments.len() == 0 {
+            continue
+        }
+        let dest = install_path.clone()
+        for segment in segments {
+            dest = join(separator, dest, segment)
+        }
+        if entry.path.ends_with("/") || entry.path.ends_with("\\") {
+            match (try std.sys.Fs.make_dir_all(dest)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            continue
+        }
+        let parent = install_path.clone()
+        for j in 0..segments.len() - 1 {
+            parent = join(separator, parent, segments[j].clone())
+        }
+        match (try std.sys.Fs.make_dir_all(parent)) {
+            .Ok(_) => {}
+            .Err(error) => {
+                fail bluestar.downloads.transport.TransportError {
+                    message: "cannot create '${parent}': ${error}",
+                }
+            }
+        }
+        let data = match (try archive.bytes_at(i, options)) {
+            .Ok(value) => value
+            .Err(error) => {
+                fail bluestar.downloads.transport.TransportError {
+                    message: "cannot extract '${entry.path}': ${error}",
+                }
+            }
+        }
+        match (try std.sys.Fs.write(dest, data)) {
+            .Ok(_) => installed.push(entry.path.clone())
+            .Err(error) => {
+                fail bluestar.downloads.transport.TransportError {
+                    message: "cannot write '${dest}': ${error}",
+                }
+            }
+        }
+    }
+    move installed
+}
+
+priv fn status_failure_message(status: u64) -> str {
+    let reason = match status {
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        408 => "Request Timeout"
+        410 => "Gone"
+        416 => "Range Not Satisfiable"
+        429 => "Too Many Requests"
+        500 => "Internal Server Error"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        _ => "Error"
+    }
+    "Response status code does not indicate success: ${status} (${reason})."
+}
+
+/// Applies one provider progress report to the queue and the instance
+/// store, records/prints the CLI progress line at most once a second
+/// (the .NET `--progress` poll; phase reports always print), and asks
+/// the caller whether to pause or cancel. Returns the control, the
+/// job snapshot and the last print time.
+priv fn report_progress(
+    mut queue: bluestar.downloads.queue.Queue,
+    mut store: bluestar.core.instances.InstanceStore,
+    instance: bluestar.storage.GameInstanceRecord,
+    config: RunConfig,
+    on_progress: (bluestar.downloads.queue.Job) -> Control,
+    mut lines: Vec<str>,
+    last_print_ms: u64,
+    downloaded: u64,
+    total: u64,
+    phase: str,
+    pct_x10: u64,
+    speed: u64,
+    eta: Option<u64>,
+    file: str,
+) -> (Control, Option<bluestar.downloads.queue.Job>, u64)
+needs { std.sys.Clock, std.sys.Stdio } {
+    queue.apply_progress(instance.id, bluestar.downloads.queue.Progress {
+        total_bytes: total,
+        downloaded_bytes: downloaded,
+        percentage_x10: pct_x10,
+        current_file: .Some(file.clone()),
+        speed_bytes_per_sec: speed,
+        eta_seconds: eta,
+        phase: phase.clone(),
+    })
+    let store_phase = match phase {
+        "Initializing" => bluestar.core.instances.JobPhase.Preparing
+        "Verifying" | "Validating" => bluestar.core.instances.JobPhase.Validating
+        "Extracting" | "Installing" | "Completed" => {
+            bluestar.core.instances.JobPhase.Installing
+        }
+        _ => bluestar.core.instances.JobPhase.Downloading
+    }
+    match (try store.advance_phase(instance.id, store_phase, pct_x10 / 10)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    let snapshot = queue.get(instance.id)
+    let printed_at = last_print_ms
+    if snapshot is .Some(job) {
+        let now = now_ms()
+        if phase != "Downloading" || now >= last_print_ms + 1000 || last_print_ms == 0 {
+            printed_at = now
+            lines.push(job.progress_line())
+            if config.progress_to_stderr {
+                std.sys.Stdio.eprintln(job.progress_line())
+            }
+        }
+        return (on_progress(job), snapshot, printed_at)
+    }
+    (Control.Continue, snapshot, printed_at)
+}
+
+priv fn settle_fail(
+    mut queue: bluestar.downloads.queue.Queue,
+    mut store: bluestar.core.instances.InstanceStore,
+    instance: bluestar.storage.GameInstanceRecord,
+    config: RunConfig,
+    history_before: u64,
+    downloaded: u64,
+    total: u64,
+    resumed_from: u64,
+    range_used: bool,
+    installed: Vec<str>,
+    lines: Vec<str>,
+    message: str,
+) -> RunOutcome needs { std.sys.Fs } {
+    queue.fail(instance.id, message, false, config.timestamp)
+    match (try store.fail_install(instance.id)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    outcome(
+        .Failed, queue.get(instance.id), store, instance,
+        merged_history(queue, history_before, config), downloaded, total,
+        resumed_from, range_used, installed, .Some(message.clone()),
+        lines,
+    )
+}
+
+priv fn settle_pause(
+    mut queue: bluestar.downloads.queue.Queue,
+    mut store: bluestar.core.instances.InstanceStore,
+    instance: bluestar.storage.GameInstanceRecord,
+    config: RunConfig,
+    downloaded: u64,
+    total: u64,
+    resumed_from: u64,
+    range_used: bool,
+    installed: Vec<str>,
+    lines: Vec<str>,
+) -> RunOutcome {
+    queue.paused_by_cancel(instance.id)
+    match (try store.cancel_install(instance.id)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    outcome(
+        .Paused, queue.get(instance.id), store, instance,
+        config.history, downloaded, total, resumed_from,
+        range_used, installed, .None, lines,
+    )
+}
+
+priv fn settle_cancel(
+    mut queue: bluestar.downloads.queue.Queue,
+    mut store: bluestar.core.instances.InstanceStore,
+    instance: bluestar.storage.GameInstanceRecord,
+    config: RunConfig,
+    history_before: u64,
+    downloaded: u64,
+    total: u64,
+    resumed_from: u64,
+    range_used: bool,
+    installed: Vec<str>,
+    lines: Vec<str>,
+) -> RunOutcome needs { std.sys.Fs } {
+    queue.cancel(instance.id, config.timestamp)
+    match (try store.cancel_install(instance.id)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    outcome(
+        .Canceled, queue.get(instance.id), store, instance,
+        merged_history(queue, history_before, config), downloaded, total,
+        resumed_from, range_used, installed, .None, lines,
+    )
+}
+
+priv fn run_body(
+    mut queue: bluestar.downloads.queue.Queue,
+    mut store: bluestar.core.instances.InstanceStore,
+    instance: bluestar.storage.GameInstanceRecord,
+    config: RunConfig,
+    on_progress: (bluestar.downloads.queue.Job) -> Control,
+    history_before: u64,
+    mut lines: Vec<str>,
+    mut installed: Vec<str>,
+    last_job: Option<bluestar.downloads.queue.Job>,
+    downloaded_start: u64,
+    total_start: u64,
+    resumed_start: u64,
+    range_start: bool,
+) -> RunOutcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let separator = config.separator.clone()
+    let downloaded = downloaded_start
+    let total = total_start
+    let resumed_from = resumed_start
+    let range_used = range_start
+    let job_snapshot = last_job.clone()
+    let last_print_ms: u64 = 0
+
+    // Validation, .NET provider order: URL, install path, scheme.
+    if !is_direct(instance) {
+        return settle_fail(
+            mut queue, mut store, instance, config, history_before,
+            downloaded, total, resumed_from, range_used, installed, lines,
+            "DirectHttpDownloadProvider requires DirectSourceUrl.",
+        )
+    }
+    let url = (instance.direct_source_url ?? "").trim()
+    if instance.install_path.trim().len() == 0 {
+        return settle_fail(
+            mut queue, mut store, instance, config, history_before,
+            downloaded, total, resumed_from, range_used, installed, lines,
+            "Instance InstallPath cannot be empty.",
+        )
+    }
+    if !bluestar.downloads.transport.direct_url_allowed(url) {
+        // The URL itself is never echoed: it may carry a token query.
+        return settle_fail(
+            mut queue, mut store, instance, config, history_before,
+            downloaded, total, resumed_from, range_used, installed, lines,
+            "Unsupported direct source URI scheme.",
+        )
+    }
+    let expected_size: u64 = match instance.direct_source_size_bytes {
+        .Some(size) => if size > 0 { size.to_u64() } else { 0 }
+        .None => 0
+    }
+    let file_name = direct_file_name(url, instance.app_id)
+    let staging = join(separator, instance.install_path, ".bluestar_dl")
+    let part_path = join(separator, staging, "${file_name}.part")
+    let meta_path = "${part_path}.meta"
+    match (try std.sys.Fs.make_dir_all(staging)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            return settle_fail(
+                mut queue, mut store, instance, config, history_before,
+                downloaded, total, resumed_from, range_used, installed, lines,
+                "cannot create '${staging}': ${error}",
+            )
+        }
+    }
+
+    // A .part from a different URL must never be resumed into this
+    // download. The meta file stores the URL hash, not the URL.
+    let url_hash = bluestar.catalog.sha256_hex(std.bytes.of_str(url))
+    if file_len(part_path) > 0 {
+        let meta: Option<str> = try { std.sys.Fs.read_text(meta_path)? }
+        if meta is .Some(text) {
+            if !text.contains("url-sha256=${url_hash}") {
+                remove_quiet(part_path)
+                remove_quiet(meta_path)
+            }
+        }
+    }
+    match (try std.sys.Fs.write(meta_path, std.bytes.of_str("url-sha256=${url_hash}\n"))) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+
+    let (control, snapshot, printed) = report_progress(
+        mut queue, mut store, instance, config, on_progress, mut lines,
+        last_print_ms, downloaded, total, "Initializing", 0, 0, .None,
+        "Connecting...",
+    )
+    job_snapshot = snapshot
+    last_print_ms = printed
+    if control is .Pause {
+        return settle_pause(
+            mut queue, mut store, instance, config, downloaded, total,
+            resumed_from, range_used, installed, lines,
+        )
+    }
+    if control is .Cancel {
+        return settle_cancel(
+            mut queue, mut store, instance, config, history_before,
+            downloaded, total, resumed_from, range_used, installed, lines,
+        )
+    }
+
+    let probe = match (try probe_remote(url)) {
+        .Ok(value) => value
+        .Err(error) => {
+            return settle_fail(
+                mut queue, mut store, instance, config, history_before,
+                downloaded, total, resumed_from, range_used, installed, lines,
+                error.message,
+            )
+        }
+    }
+    total = if probe.total_bytes > 0 { probe.total_bytes } else { expected_size }
+    if total > 0 && file_len(part_path) > total {
+        // Oversized stale part: restart instead of extracting garbage.
+        remove_quiet(part_path)
+    }
+    let existing_now = file_len(part_path)
+
+    if total > 0 && existing_now >= total {
+        downloaded = total
+        let (done_control, done_snapshot, done_printed) = report_progress(
+            mut queue, mut store, instance, config, on_progress, mut lines,
+            last_print_ms, downloaded, total, "Downloading", 900, 0, .None,
+            file_name,
+        )
+        job_snapshot = done_snapshot
+        last_print_ms = done_printed
+        if done_control is .Pause {
+            return settle_pause(
+                mut queue, mut store, instance, config, downloaded, total,
+                resumed_from, range_used, installed, lines,
+            )
+        }
+        if done_control is .Cancel {
+            return settle_cancel(
+                mut queue, mut store, instance, config, history_before,
+                downloaded, total, resumed_from, range_used, installed, lines,
+            )
+        }
+    } else {
+        let want_range = probe.supports_range && existing_now > 0
+        let max_bytes = if expected_size > 0 {
+            expected_size + 1024 * 1024
+        } else if total > 0 {
+            total + 1024 * 1024
+        } else {
+            64 * 1024 * 1024 * 1024
+        }
+        let request = match (try build_request(
+            "GET", url, if want_range { .Some(existing_now) } else { .None },
+            max_bytes,
+        )) {
+            .Ok(value) => value
+            .Err(error) => {
+                return settle_fail(
+                    mut queue, mut store, instance, config, history_before,
+                    downloaded, total, resumed_from, range_used, installed,
+                    lines, error.message,
+                )
+            }
+        }
+        let opened = match (try http.Client.open(request)) {
+            .Ok(value) => value
+            .Err(error) => {
+                return settle_fail(
+                    mut queue, mut store, instance, config, history_before,
+                    downloaded, total, resumed_from, range_used, installed,
+                    lines, redact_url(error.describe(), url),
+                )
+            }
+        }
+        let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+        if status != 200 && status != 206 {
+            http.Client.close_body_quiet(move body)
+            return settle_fail(
+                mut queue, mut store, instance, config, history_before,
+                downloaded, total, resumed_from, range_used, installed, lines,
+                status_failure_message(status.to_u64()),
+            )
+        }
+        let partial = status == 206 && want_range
+        if partial {
+            resumed_from = existing_now
+            range_used = true
+            downloaded = existing_now
+            let ranged_total = content_range_total(headers)
+            if ranged_total > 0 {
+                total = ranged_total
+            } else if header_u64(headers, "content-length") > 0 {
+                total = existing_now + header_u64(headers, "content-length")
+            }
+        } else {
+            // 200 to a Range request (or a fresh download): restart.
+            resumed_from = 0
+            range_used = false
+            downloaded = 0
+            if header_u64(headers, "content-length") > 0 {
+                total = header_u64(headers, "content-length")
+            }
+        }
+        if expected_size > 0 && total > 0 && expected_size != total {
+            http.Client.close_body_quiet(move body)
+            return settle_fail(
+                mut queue, mut store, instance, config, history_before,
+                downloaded, total, resumed_from, range_used, installed, lines,
+                "Direct source size mismatch: expected ${expected_size} bytes, server reports ${total} bytes.",
+            )
+        }
+        let fd = match (try std.sys.Fs.open(
+            part_path,
+            if partial { std.sys.OpenHow.Append } else { std.sys.OpenHow.Truncate },
+        )) {
+            .Ok(value) => value
+            .Err(error) => {
+                http.Client.close_body_quiet(move body)
+                return settle_fail(
+                    mut queue, mut store, instance, config, history_before,
+                    downloaded, total, resumed_from, range_used, installed,
+                    lines, "cannot open '${part_path}': ${error}",
+                )
+            }
+        }
+        let window = bluestar.downloads.queue.SpeedWindow.new()
+        window.push(now_ms(), downloaded)
+        let limiter = bluestar.downloads.queue.BandwidthLimiter.new(
+            config.max_speed_kbps,
+        )
+        let stream_error: Option<str> = .None
+        let interrupted: Option<Control> = .None
+        loop {
+            match (try http.Client.read_body(mut body, 65536u64)) {
+                .Ok(chunk) => {
+                    if chunk.data.len() > 0 {
+                        let wait = limiter.wait_ms(now_ms(), chunk.data.len())
+                        let guard: u64 = 0
+                        loop {
+                            if wait == 0 || guard > 10000 {
+                                break
+                            }
+                            std.sys.Clock.sleep(std.time.nanos(wait * 1000000))
+                            wait = limiter.wait_ms(now_ms(), chunk.data.len())
+                            guard += 1
+                        }
+                        match (try std.sys.Fs.write_all(fd, chunk.data.view_of())) {
+                            .Ok(_) => {}
+                            .Err(error) => {
+                                stream_error = .Some(
+                                    "cannot write '${part_path}': ${error}",
+                                )
+                                break
+                            }
+                        }
+                        downloaded += chunk.data.len()
+                        let at = now_ms()
+                        window.push(at, downloaded)
+                        let speed = window.speed(at)
+                        let eta: Option<u64> = if speed > 1024 {
+                            bluestar.downloads.queue.eta_seconds(
+                                downloaded, total, speed,
+                            )
+                        } else {
+                            .None
+                        }
+                        let pct = bluestar.downloads.queue.direct_http_percentage_x10(
+                            "Downloading", downloaded, total,
+                        )
+                        let (next, next_snapshot, next_printed) = report_progress(
+                            mut queue, mut store, instance, config, on_progress,
+                            mut lines, last_print_ms, downloaded, total,
+                            "Downloading", pct, speed, eta, file_name,
+                        )
+                        job_snapshot = next_snapshot
+                        last_print_ms = next_printed
+                        if !(next is .Continue) {
+                            interrupted = .Some(next)
+                            break
+                        }
+                    }
+                    if chunk.done {
+                        break
+                    }
+                }
+                .Err(error) => {
+                    stream_error = .Some(redact_url(error.describe(), url))
+                    break
+                }
+            }
+        }
+        http.Client.close_body_quiet(move body)
+        std.sys.Fs.close_quiet(move fd)
+        if interrupted is .Some(.Pause) {
+            return settle_pause(
+                mut queue, mut store, instance, config, downloaded, total,
+                resumed_from, range_used, installed, lines,
+            )
+        }
+        if interrupted is .Some(.Cancel) {
+            return settle_cancel(
+                mut queue, mut store, instance, config, history_before,
+                downloaded, total, resumed_from, range_used, installed, lines,
+            )
+        }
+        if stream_error is .Some(message) {
+            // Cut connection / transport failure: .part stays for resume.
+            return settle_fail(
+                mut queue, mut store, instance, config, history_before,
+                downloaded, total, resumed_from, range_used, installed, lines,
+                message,
+            )
+        }
+    }
+
+    // Size validation before integrity/install.
+    if total > 0 && downloaded < total {
+        return settle_fail(
+            mut queue, mut store, instance, config, history_before,
+            downloaded, total, resumed_from, range_used, installed, lines,
+            "Download incomplete: received ${downloaded} of ${total} bytes. Retry to resume.",
+        )
+    }
+    if expected_size > 0 && downloaded != expected_size {
+        if downloaded > expected_size {
+            remove_quiet(part_path)
+            remove_quiet(meta_path)
+        }
+        return settle_fail(
+            mut queue, mut store, instance, config, history_before,
+            downloaded, total, resumed_from, range_used, installed, lines,
+            "Direct source size mismatch: expected ${expected_size} bytes, downloaded ${downloaded} bytes.",
+        )
+    }
+    if total == 0 {
+        total = downloaded
+    }
+
+    // SHA-256 verification (only when the instance pins one).
+    let expected_hash = match instance.direct_source_sha256 {
+        .Some(hash) => hash.trim().clone()
+        .None => ""
+    }
+    if expected_hash.len() > 0 {
+        let (verify_control, verify_snapshot, verify_printed) = report_progress(
+            mut queue, mut store, instance, config, on_progress, mut lines,
+            last_print_ms, downloaded, total, "Verifying", 880, 0, .None,
+            "Verifying SHA-256 checksum...",
+        )
+        job_snapshot = verify_snapshot
+        last_print_ms = verify_printed
+        if verify_control is .Pause {
+            return settle_pause(
+                mut queue, mut store, instance, config, downloaded, total,
+                resumed_from, range_used, installed, lines,
+            )
+        }
+        if verify_control is .Cancel {
+            return settle_cancel(
+                mut queue, mut store, instance, config, history_before,
+                downloaded, total, resumed_from, range_used, installed, lines,
+            )
+        }
+        let actual = match (try bluestar.downloads.transport.file_sha256_hex(part_path)) {
+            .Ok(value) => value
+            .Err(error) => {
+                return settle_fail(
+                    mut queue, mut store, instance, config, history_before,
+                    downloaded, total, resumed_from, range_used, installed,
+                    lines, error.message,
+                )
+            }
+        }
+        if std.text.ascii_lower_str(actual) != std.text.ascii_lower_str(expected_hash) {
+            remove_quiet(part_path)
+            remove_quiet(meta_path)
+            return settle_fail(
+                mut queue, mut store, instance, config, history_before,
+                downloaded, total, resumed_from, range_used, installed, lines,
+                "SHA-256 verification failed: expected ${expected_hash}, got ${actual}.",
+            )
+        }
+    }
+
+    // Extract / move into place.
+    let (extract_control, extract_snapshot, extract_printed) = report_progress(
+        mut queue, mut store, instance, config, on_progress, mut lines,
+        last_print_ms, downloaded, total, "Extracting", 920, 0, .None,
+        "Extracting game archive...",
+    )
+    job_snapshot = extract_snapshot
+    last_print_ms = extract_printed
+    if extract_control is .Pause {
+        return settle_pause(
+            mut queue, mut store, instance, config, downloaded, total,
+            resumed_from, range_used, installed, lines,
+        )
+    }
+    if extract_control is .Cancel {
+        return settle_cancel(
+            mut queue, mut store, instance, config, history_before,
+            downloaded, total, resumed_from, range_used, installed, lines,
+        )
+    }
+    match (try install_archive(part_path, instance.install_path, file_name, separator)) {
+        .Ok(files) => {
+            for file in files {
+                installed.push(file.clone())
+            }
+        }
+        .Err(error) => {
+            return settle_fail(
+                mut queue, mut store, instance, config, history_before,
+                downloaded, total, resumed_from, range_used, installed, lines,
+                error.message,
+            )
+        }
+    }
+    remove_quiet(part_path)
+    remove_quiet(meta_path)
+    remove_quiet(staging)
+
+    let (_, final_snapshot, _) = report_progress(
+        mut queue, mut store, instance, config, on_progress, mut lines,
+        last_print_ms, downloaded, total, "Installing", 1000, 0, .None,
+        "Direct archive ready",
+    )
+    job_snapshot = final_snapshot
+    // Instance Ready first, then the job card completes and history
+    // records it — the .NET completion order.
+    match (try store.complete_install(instance.id, 1)) {
+        .Ok(_) => {}
+        .Err(_) => {
+            return settle_fail(
+                mut queue, mut store, instance, config, history_before,
+                downloaded, total, resumed_from, range_used, installed, lines,
+                "Download finished but the instance could not be marked Ready.",
+            )
+        }
+    }
+    queue.complete(instance.id, config.timestamp)
+    outcome(
+        .Completed, job_snapshot, store, instance,
+        merged_history(queue, history_before, config), downloaded, total,
+        resumed_from, range_used, installed, .None, lines,
+    )
+}
+
+priv fn test_instance(url: str) -> bluestar.storage.GameInstanceRecord {
+    let instance = bluestar.storage.empty_instance()
+    instance.id = "11111111-2222-3333-4444-555555555555"
+    instance.name = "Fixture Game"
+    instance.app_id = 4242
+    instance.install_path = "/games/fixture"
+    instance.source_kind_code = 1
+    instance.direct_source_url = .Some(url.clone())
+    move instance
+}
+
+priv fn test_config() -> RunConfig {
+    RunConfig {
+        separator: "/",
+        history_path: .Some("/data/download_history.json"),
+        history: [],
+        timestamp: "2026-12-30T10:15:30.0000000-03:00",
+        max_speed_kbps: 0,
+        schedule_enabled: false,
+        schedule_start_minute: 0,
+        schedule_end_minute: 360,
+        now_minute: 720,
+        progress_to_stderr: false,
+    }
+}
+
+priv fn stub_route(
+    method: http.Method,
+    path: str,
+    status: u16,
+    total: u64,
+    ranges: bool,
+    content_range: Option<str>,
+    body: Vec<u8>,
+) needs { http.ClientStubCtrl } {
+    let headers = http.ClientHeaders.new()
+    if total > 0 {
+        headers.set("Content-Length", "${total}") ?? ()
+    }
+    if ranges {
+        headers.set("Accept-Ranges", "bytes") ?? ()
+    }
+    if content_range is .Some(value) {
+        headers.set("Content-Range", value) ?? ()
+    }
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(
+        method,
+        http.StubMatch.Exact { path: path.clone() },
+        status,
+        headers,
+        body.clone(),
+    ))
+}
+
+test "direct routing, file names and zip entry safety" {
+    let direct = test_instance("https://example.com/files/game.zip?token=x")
+    assert is_direct(direct)
+    assert direct_file_name("https://example.com/files/game.zip?token=x", 1) == "game.zip"
+    assert direct_file_name("https://example.com/", 4242) == "game_4242.zip"
+    let depot = test_instance("https://example.com/game.zip")
+    depot.source_kind_code = 0
+    assert !is_direct(depot)
+    let blank = test_instance("   ")
+    assert !is_direct(blank)
+    assert entry_path_is_safe("game.exe")
+    assert entry_path_is_safe("data/level 1.txt")
+    assert !entry_path_is_safe("../evil.txt")
+    assert !entry_path_is_safe("data/../../evil.txt")
+    assert !entry_path_is_safe("/etc/passwd")
+    assert !entry_path_is_safe("C:\\evil.txt")
+    assert !entry_path_is_safe("data\\..\\evil.txt")
+    assert redact_url(
+        "GET https://example.com/g.zip?token=secret: timed out",
+        "https://example.com/g.zip?token=secret",
+    ) == "GET <direct-source>: timed out"
+}
+
+test "zip download verifies, extracts and lands Ready with history" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        let archive = zip.Archive.new()
+        archive.put("game.exe", b"fake-exe-bytes", .Deflated)?
+        archive.put("data/level.txt", b"level-one", .Stored)?
+        let wire = zip.Archive.to_bytes(archive)
+        let instance = test_instance("https://example.com/game.zip")
+        instance.direct_source_size_bytes = .Some(wire.len().to_i64())
+        instance.direct_source_sha256 = .Some(bluestar.catalog.sha256_hex(wire))
+        stub_route(http.Method.Head, "/game.zip", 200, wire.len(), true, .None, [])
+        stub_route(http.Method.Get, "/game.zip", 200, wire.len(), true, .None, wire)
+        let queue = bluestar.downloads.queue.Queue.new()
+        let store = bluestar.core.instances.InstanceStore.new()
+        let outcome = run_direct(
+            mut queue, mut store, instance, test_config(),
+            { job => if job.downloaded_bytes > 1000000 { Control.Cancel } else { Control.Continue } },
+        )
+        assert outcome.status == .Completed
+        assert outcome.instance_status == .Ready
+        assert outcome.instance.status_code == 2
+        assert store.status_of(instance.id) == .Some(.Ready)
+        assert queue.jobs.len() == 0
+        assert outcome.installed_files.len() == 2
+        assert std.sys.Fs.read_text("/games/fixture/game.exe")? == "fake-exe-bytes"
+        assert std.sys.Fs.read_text("/games/fixture/data/level.txt")? == "level-one"
+        assert outcome.history.len() == 1
+        assert outcome.history[0].status_code == 3
+        let persisted = bluestar.downloads.history.load_history(
+            "/data/download_history.json",
+        )?
+        assert persisted.len() == 1
+        assert persisted[0].game_name == "Fixture Game"
+        let phases = std.text.join(outcome.progress_lines, "\n")
+        assert phases.contains("[Verifying] 88.0%")
+        assert phases.contains("[Extracting] 92.0%")
+        assert phases.contains("[Installing] 100.0%")
+    }
+}
+
+test "pause keeps the part and resume continues with Range" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        http.ClientStubCtrl.set_chunk_size(4)
+        let body = "0123456789abcdefghijklmnopqrstuvwxyzABCD"
+        let instance = test_instance("https://example.com/game.bin")
+        instance.direct_source_size_bytes = .Some(body.len().to_i64())
+        stub_route(http.Method.Head, "/game.bin", 200, body.len(), true, .None, [])
+        stub_route(
+            http.Method.Get, "/game.bin", 200, body.len(), true, .None,
+            std.bytes.of_str(body),
+        )
+        let queue = bluestar.downloads.queue.Queue.new()
+        let store = bluestar.core.instances.InstanceStore.new()
+        let paused = run_direct(
+            mut queue, mut store, instance.clone(), test_config(),
+            { job => if job.downloaded_bytes >= 16 { Control.Pause } else { Control.Continue } },
+        )
+        assert paused.status == .Paused
+        assert paused.downloaded_bytes == 16
+        assert paused.history.len() == 0
+        assert store.status_of(instance.id) == .Some(.NotInstalled)
+        assert file_len("/games/fixture/.bluestar_dl/game.bin.part") == 16
+        if queue.get(instance.id) is .Some(job) {
+            assert job.status == .Paused
+            assert job.downloaded_bytes == 16
+        }
+        // Resume: the server answers the Range request with 206.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        stub_route(http.Method.Head, "/game.bin", 200, body.len(), true, .None, [])
+        stub_route(
+            http.Method.Get, "/game.bin", 206, body.len() - 16, true,
+            .Some("bytes 16-${body.len() - 1}/${body.len()}"),
+            std.bytes.of_str(body[16..body.len()].clone()),
+        )
+        let config = test_config()
+        config.history = paused.history.clone()
+        let done = run_direct(
+            mut queue, mut store, instance.clone(), config,
+            { job => if job.downloaded_bytes > 1000000 { Control.Cancel } else { Control.Continue } },
+        )
+        assert done.status == .Completed
+        assert done.range_used
+        assert done.resumed_from_bytes == 16
+        assert done.instance_status == .Ready
+        assert std.sys.Fs.read_text("/games/fixture/game.bin")? == body
+        let requests = http.ClientStubCtrl.requests()
+        let range_header: Option<str> = .None
+        for request in requests {
+            if request.headers.get("range") is .Some(value) {
+                range_header = .Some(value.clone())
+            }
+        }
+        assert range_header == .Some("bytes=16-")
+        assert done.history.len() == 1
+        assert done.history[0].status_code == 3
+    }
+}
+
+test "cancel records history and retry completes from the part" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        http.ClientStubCtrl.set_chunk_size(4)
+        let body = "cancel-me-then-retry-me-please-0123456789"
+        let instance = test_instance("https://example.com/game.bin")
+        stub_route(http.Method.Head, "/game.bin", 200, body.len(), true, .None, [])
+        stub_route(
+            http.Method.Get, "/game.bin", 200, body.len(), true, .None,
+            std.bytes.of_str(body),
+        )
+        let queue = bluestar.downloads.queue.Queue.new()
+        let store = bluestar.core.instances.InstanceStore.new()
+        let canceled = run_direct(
+            mut queue, mut store, instance.clone(), test_config(),
+            { job => if job.downloaded_bytes >= 8 { Control.Cancel } else { Control.Continue } },
+        )
+        assert canceled.status == .Canceled
+        assert canceled.history.len() == 1
+        assert canceled.history[0].status_code == 5
+        assert store.status_of(instance.id) == .Some(.NotInstalled)
+        let part_len = file_len("/games/fixture/.bluestar_dl/game.bin.part")
+        assert part_len == 8
+        http.ClientStubCtrl.clear_routes()
+        stub_route(http.Method.Head, "/game.bin", 200, body.len(), true, .None, [])
+        stub_route(
+            http.Method.Get, "/game.bin", 206, body.len() - part_len, true,
+            .Some("bytes ${part_len}-${body.len() - 1}/${body.len()}"),
+            std.bytes.of_str(body[part_len..body.len()].clone()),
+        )
+        let config = test_config()
+        config.history = canceled.history.clone()
+        let done = run_direct(
+            mut queue, mut store, instance.clone(), config,
+            { job => if job.downloaded_bytes > 1000000 { Control.Cancel } else { Control.Continue } },
+        )
+        assert done.status == .Completed
+        assert done.range_used
+        assert std.sys.Fs.read_text("/games/fixture/game.bin")? == body
+        assert done.history.len() == 2
+        assert done.history[0].status_code == 3
+        assert done.history[1].status_code == 5
+    }
+}
+
+test "404 fails with history and retry succeeds once fixed" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        let instance = test_instance("https://example.com/game.bin")
+        stub_route(http.Method.Head, "/game.bin", 404, 0, false, .None, [])
+        stub_route(http.Method.Get, "/game.bin", 404, 0, false, .None, [])
+        let queue = bluestar.downloads.queue.Queue.new()
+        let store = bluestar.core.instances.InstanceStore.new()
+        let failed = run_direct(
+            mut queue, mut store, instance.clone(), test_config(),
+            { job => if job.downloaded_bytes > 1000000 { Control.Cancel } else { Control.Continue } },
+        )
+        assert failed.status == .Failed
+        assert (failed.error ?? "").contains("404")
+        assert failed.history.len() == 1
+        assert failed.history[0].status_code == 4
+        assert store.status_of(instance.id) == .Some(.Error)
+        http.ClientStubCtrl.clear_routes()
+        stub_route(http.Method.Head, "/game.bin", 200, 5, false, .None, [])
+        stub_route(
+            http.Method.Get, "/game.bin", 200, 5, false, .None,
+            std.bytes.of_str("hello"),
+        )
+        let config = test_config()
+        config.history = failed.history.clone()
+        let done = run_direct(
+            mut queue, mut store, instance.clone(), config,
+            { job => if job.downloaded_bytes > 1000000 { Control.Cancel } else { Control.Continue } },
+        )
+        assert done.status == .Completed
+        assert done.instance_status == .Ready
+        assert std.sys.Fs.read_text("/games/fixture/game.bin")? == "hello"
+    }
+}
+
+test "hash and size mismatches fail without installing" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        let instance = test_instance("https://example.com/game.bin")
+        instance.direct_source_sha256 = .Some(
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        )
+        stub_route(http.Method.Head, "/game.bin", 200, 5, false, .None, [])
+        stub_route(
+            http.Method.Get, "/game.bin", 200, 5, false, .None,
+            std.bytes.of_str("hello"),
+        )
+        let queue = bluestar.downloads.queue.Queue.new()
+        let store = bluestar.core.instances.InstanceStore.new()
+        let failed = run_direct(
+            mut queue, mut store, instance.clone(), test_config(),
+            { job => if job.downloaded_bytes > 1000000 { Control.Cancel } else { Control.Continue } },
+        )
+        assert failed.status == .Failed
+        assert (failed.error ?? "").contains("SHA-256 verification failed")
+        assert file_len("/games/fixture/.bluestar_dl/game.bin.part") == 0
+        assert !(std.sys.Fs.exists("/games/fixture/game.bin")?)
+        assert store.status_of(instance.id) == .Some(.Error)
+
+        let sized = test_instance("https://example.com/other.bin")
+        sized.id = "22222222-3333-4444-5555-666666666666"
+        sized.direct_source_size_bytes = .Some(999)
+        stub_route(http.Method.Head, "/other.bin", 200, 5, false, .None, [])
+        stub_route(
+            http.Method.Get, "/other.bin", 200, 5, false, .None,
+            std.bytes.of_str("hello"),
+        )
+        let queue2 = bluestar.downloads.queue.Queue.new()
+        let store2 = bluestar.core.instances.InstanceStore.new()
+        let mismatch = run_direct(
+            mut queue2, mut store2, sized, test_config(),
+            { job => if job.downloaded_bytes > 1000000 { Control.Cancel } else { Control.Continue } },
+        )
+        assert mismatch.status == .Failed
+        assert (mismatch.error ?? "").contains("size mismatch")
+    }
+}
+
+test "schedule window pauses and the single slot queues" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        let instance = test_instance("https://example.com/game.bin")
+        let config = test_config()
+        config.schedule_enabled = true
+        config.schedule_start_minute = 1320
+        config.schedule_end_minute = 360
+        config.now_minute = 720
+        let queue = bluestar.downloads.queue.Queue.new()
+        let store = bluestar.core.instances.InstanceStore.new()
+        let paused = run_direct(
+            mut queue, mut store, instance.clone(), config,
+            { job => if job.downloaded_bytes > 1000000 { Control.Cancel } else { Control.Continue } },
+        )
+        assert paused.status == .Paused
+        assert http.ClientStubCtrl.request_count() == 0
+
+        let queue2 = bluestar.downloads.queue.Queue.new()
+        queue2.start("other", "Other Game")
+        assert queue2.take_next() == .Some("other")
+        let store2 = bluestar.core.instances.InstanceStore.new()
+        let queued = run_direct(
+            mut queue2, mut store2, instance.clone(), test_config(),
+            { job => if job.downloaded_bytes > 1000000 { Control.Cancel } else { Control.Continue } },
+        )
+        assert queued.status == .Queued
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}

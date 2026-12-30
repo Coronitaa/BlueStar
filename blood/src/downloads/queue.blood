@@ -1223,6 +1223,7 @@ test "bandwidth limiter bursts, waits and clamps like .NET" {
 test "operation phase and label follow the .NET normalization" {
     let queue = Queue.new()
     queue.start("a", "Game A")
+    assert queue.get("a").is_some()
     if queue.get("a") is .Some(job) {
         assert job.operation_phase() == "Queued"
         assert !job.is_non_download_operation()
@@ -1289,6 +1290,7 @@ test "speed and eta formatting match the .NET thresholds" {
 test "progress line is the exact CLI format" {
     let queue = Queue.new()
     queue.start("a", "Game A")
+    assert queue.get("a").is_some()
     queue.take_next()
     queue.apply_progress("a", Progress {
         total_bytes: 2000,

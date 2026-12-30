@@ -11,7 +11,9 @@
 /// `bluestar.catalog`) and the download surface that does not need the
 /// depot engine (`downloads list`, `downloads history`,
 /// `downloads clear-completed`, pause/resume/retry/cancel no-op
-/// parity, and `downloads start` validation) are ported. Every other known command answers a
+/// parity, and `downloads start` for direct-archive instances) are
+/// ported. Steam depot downloads still answer `not_ported`. Every
+/// other known command answers a
 /// structured `not_ported` error with a non-zero exit code: a command
 /// that does not exist yet in Blood never reports false success.
 ///
@@ -1133,13 +1135,41 @@ priv fn downloads_resolve(
     resolve_or_failure(json, command, available ?? [], parse_options(tail))
 }
 
+/// Local minute of day for the download schedule window, from the
+/// context clock plus the host zone offset (UTC when unavailable).
+priv fn local_minute_of_day(context: Context) -> u64 needs { std.sys.Clock } {
+    let offset: Option<i64> = try {
+        std.sys.Clock.zone_offset(
+            std.time.Timestamp { ns: context.now_unix * 1000000000 },
+        )?
+    }
+    let local_seconds = context.now_unix + (offset ?? 0)
+    let minute = local_seconds / 60
+    let wrapped = minute % 1440
+    if wrapped < 0 { (wrapped + 1440).to_u64() } else { wrapped.to_u64() }
+}
+
+priv fn clamp_u64(value: i64) -> u64 {
+    if value < 0 { 0 } else { value.to_u64() }
+}
+
 /// `downloads start`: validation parity with the .NET CLI (dry-run
 /// before depot validation, `--depots` filtering with its exact
-/// errors, `no_depots` when nothing is resolved). Execution itself
-/// needs the depot engine / direct-download runner wiring, which is
-/// not ported yet, so a valid start answers `not_ported` instead of
-/// pretending a download began.
-priv fn downloads_start_outcome(json: bool, tail: Vec<str>, context: Context) -> Outcome {
+/// errors, `no_depots` when nothing is resolved). Direct-archive
+/// instances then run for real through the download runner,
+/// synchronously in this process: the queue lives here, so unlike
+/// the .NET CLI there is no background job to abandon on exit, and
+/// `--wait` only changes the reported shape, not whether the
+/// download finishes. Steam depot instances answer `not_ported`
+/// (engine pending) instead of pretending a download began. One
+/// deliberate validation divergence: a direct-archive instance with
+/// no depots is downloadable here, where the .NET CLI's `no_depots`
+/// check (which only exempts source archives) rejects it.
+priv fn downloads_start_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let command = "downloads start"
     let options = parse_options(tail)
     let resolved = downloads_resolve(json, command, tail, context)
@@ -1201,7 +1231,8 @@ priv fn downloads_start_outcome(json: bool, tail: Vec<str>, context: Context) ->
     } else {
         false
     }
-    if instance.depots.len() == 0 && !has_archive {
+    if instance.depots.len() == 0 && !has_archive
+        && !bluestar.downloads.runner.is_direct(instance) {
         return failure(
             json,
             command,
@@ -1210,13 +1241,69 @@ priv fn downloads_start_outcome(json: bool, tail: Vec<str>, context: Context) ->
             "{\"instance\":${instance_summary_json(instance)}}",
         )
     }
-    failure(
-        json,
-        command,
-        "not_ported",
-        "Download execution is not ported to Blood yet (depot engine pending); validation passed for '${instance.name}'.",
-        "{\"command\":\"downloads start\",\"ported\":false,\"instance\":${instance_summary_json(instance)}}",
+    if !bluestar.downloads.runner.is_direct(instance) {
+        return failure(
+            json,
+            command,
+            "not_ported",
+            "Steam depot download execution is not ported to Blood yet (depot engine pending); validation passed for '${instance.name}'.",
+            "{\"command\":\"downloads start\",\"ported\":false,\"instance\":${instance_summary_json(instance)}}",
+        )
+    }
+    let settings = context.settings ?? bluestar.storage.default_settings()
+    let queue = bluestar.downloads.queue.Queue.new()
+    let store = bluestar.core.instances.InstanceStore.new()
+    let waited = has_flag(options, "wait")
+    let outcome = bluestar.downloads.runner.run_direct(
+        mut queue,
+        mut store,
+        instance.clone(),
+        bluestar.downloads.runner.RunConfig {
+            separator: context.separator.clone(),
+            history_path: context.download_history_path.clone(),
+            history: context.download_history.clone(),
+            timestamp: bluestar.storage.timestamp_from_unix_utc(context.now_unix),
+            max_speed_kbps: clamp_u64(settings.max_download_speed_kbps),
+            schedule_enabled: settings.download_schedule_enabled,
+            schedule_start_minute: clamp_u64(settings.download_schedule_start_minute),
+            schedule_end_minute: clamp_u64(settings.download_schedule_end_minute),
+            now_minute: local_minute_of_day(context),
+            progress_to_stderr: has_flag(options, "progress"),
+        },
+        { job => if job.instance_id.len() == 0 {
+            bluestar.downloads.runner.Control.Cancel
+        } else {
+            bluestar.downloads.runner.Control.Continue
+        } },
     )
+    let final_status = outcome.status.name()
+    if outcome.status is .Failed || outcome.status is .Canceled {
+        let job_json = match outcome.job {
+            .Some(job) => job_summary_json(job)
+            .None => "null"
+        }
+        return failure(
+            json,
+            command,
+            "download_failed",
+            outcome.error ?? "Download ${final_status} for '${instance.name}'.",
+            "{\"instance\":${instance_summary_json(outcome.instance)},\"job\":${job_json}}",
+        )
+    }
+    let note = if outcome.status is .Paused {
+        "Waiting for the scheduled download window; run downloads start again inside the window."
+    } else {
+        "Download ran synchronously in this process and the instance is Ready in memory; persisting instance.json status is pending the storage writer."
+    }
+    let data = "{\"started\":true,\"instance\":${instance_summary_json(outcome.instance)},\"waitedForCompletion\":${waited},\"finalStatus\":${json_string(final_status)},\"note\":${json_string(note)},\"downloadedBytes\":${outcome.downloaded_bytes},\"totalBytes\":${outcome.total_bytes},\"installedFiles\":${json_string_array(outcome.installed_files)},\"instanceStatus\":${json_string(outcome.instance_status.name())},\"instancePersisted\":false}"
+    let human = if outcome.status is .Paused {
+        "Download of ${instance.name} paused: waiting for the scheduled download window."
+    } else if waited {
+        "Download of ${instance.name} finished: ${final_status}."
+    } else {
+        "Started downloading ${instance.name}."
+    }
+    success(json, command, data, human)
 }
 
 /// `downloads pause|resume|retry|cancel`: dry-run and resolution
@@ -1454,7 +1541,7 @@ priv fn catalog_explore_outcome(
 /// Runs one CLI invocation. A leading `cli`/`--cli` is accepted like the
 /// current executable, `--json` may appear anywhere, and the hosted
 /// `--depotdownloader` mode answers `not_ported` until the engine lands.
-pub fn dispatch(args: Vec<str>, context: Context) -> Outcome needs { std.sys.Fs } {
+pub fn dispatch(args: Vec<str>, context: Context) -> Outcome needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Stdio } {
     let json: bool = false
     for arg in args {
         if arg == "--json" {
@@ -1589,7 +1676,12 @@ priv fn fixture_context() -> Context fails { bluestar.storage.StorageError } {
 /// Dispatch under an in-memory filesystem for tests: catalog
 /// commands see no catalog file unless a test creates one.
 priv fn dispatch_test(args: Vec<str>, context: Context) -> Outcome {
-    provide { std.sys.MemFs } {
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+    } {
         dispatch(args, context)
     }
 }
@@ -1957,4 +2049,57 @@ test "downloads control is a no-op success without a job" {
     let clear = dispatch_test(["downloads", "clear-completed", "--dry-run", "--json"], context)
     assert clear.exit_code == 0
     assert clear.stdout.contains("\"cleared\":0")
+}
+
+test "downloads start runs a direct archive end to end" {
+    let instance = bluestar.storage.empty_instance()
+    instance.id = "11111111-2222-3333-4444-555555555555"
+    instance.name = "Direct Fixture"
+    instance.app_id = 4242
+    instance.install_path = "/games/direct"
+    instance.source_kind_code = 1
+    instance.direct_source_url = .Some("https://example.com/game.bin")
+    instance.direct_source_size_bytes = .Some(5)
+    let context = test_context()
+    context.instances = .Some([instance])
+    context.download_history_path = .Some("/data/download_history.json")
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+    } {
+        std.sys.Fs.make_dir_all("/data")?
+        let headers = http.ClientHeaders.new()
+        headers.set("Content-Length", "5") ?? ()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Head,
+            http.StubMatch.Exact { path: "/game.bin" },
+            200,
+            headers.clone(),
+            [],
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/game.bin" },
+            200,
+            headers,
+            std.bytes.of_str("hello"),
+        ))
+        let outcome = dispatch(
+            ["downloads", "start", "Direct Fixture", "--wait", "--json"],
+            context,
+        )
+        assert outcome.exit_code == 0
+        assert outcome.stdout.contains("\"finalStatus\":\"Completed\"")
+        assert outcome.stdout.contains("\"instanceStatus\":\"Ready\"")
+        assert outcome.stdout.contains("\"status\":\"Ready\"")
+        assert outcome.stdout.contains("\"instancePersisted\":false")
+        assert std.sys.Fs.read_text("/games/direct/game.bin")? == "hello"
+        let history = bluestar.downloads.history.load_history(
+            "/data/download_history.json",
+        )?
+        assert history.len() == 1
+        assert history[0].status_code == 3
+    }
 }

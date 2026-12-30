@@ -4,7 +4,8 @@ Blood port of BlueStar, built slice by slice next to the .NET code. This
 package currently holds the domain core, the CLI shell, read-only
 JSON storage, the SQLite catalog (reader, local CLI commands and
 the snapshot generator) and the download subsystem without the depot
-engine (queue, manifest providers, HTTP transport, history); the GUI
+engine (queue, manifest providers, HTTP transport, history and the
+direct-archive runner behind `downloads start`); the GUI
 heads, depot engine and services land in later
 slices. Anything not ported yet fails loudly (`not_ported`) instead of
 pretending to work.
@@ -93,6 +94,7 @@ each file; the directory tree mirrors them.
 | `src/downloads/transport.blood` | `bluestar.downloads.transport` | Real HTTP transport over `pkg/http`: buffered provider requests, streamed atomic file download with progress samples |
 | `src/downloads/history.blood` | `bluestar.downloads.history` | `download_history.json` DTO reader/writer (PascalCase, numeric status, cap 100, atomic save) |
 | `src/downloads/ingest_http.blood` | `bluestar.downloads.ingest_http` | HTTP-pure catalog ingest: GetAppList/GetItems/appdetails/community-stats/GitHub-release builders and parsers |
+| `src/downloads/runner.blood` | `bluestar.downloads.runner` | Direct-archive download runner: probe/Range resume, size+SHA-256 validation, Zip-Slip-safe extraction, queue/store/history settlement |
 
 Tests are inline `test` blocks in each file; `blood test` runs all of
 them.
@@ -160,12 +162,27 @@ them.
   than the .NET level-19 one). Updated workflow copies live in
   `docs/ci/catalog-sync.yml` and `docs/ci/community-stats-sync.yml`.
 
+- Downloads: `downloads start` runs direct-archive instances
+  (`sourceKind` DirectArchive) end to end — HEAD/Range probe,
+  single-stream download with `.part` resume (pause/cancel through
+  the runner callback, retry after failure), size and SHA-256
+  validation, Zip-Slip-safe extraction or plain-file install,
+  progress/speed/ETA through the queue machine, terminal history
+  persisted, and the instance store landing on Ready in the same
+  step. The CLI runs it synchronously in-process (`--wait` only
+  changes the reported shape; `--progress` prints the .NET progress
+  lines to stderr). Steam depot instances still answer `not_ported`.
+  Not yet: the .NET 4-connection segmented path for large archives,
+  and persisting the Ready status back to `instance.json` (the
+  storage writer still needs a proven byte-compatible round-trip;
+  the CLI reports `instancePersisted: false`).
+
 ## Not ported yet
 
 - The online `catalog suggest/metadata/dlc/events/tags` commands
   (the .NET `catalog` group talks to Steam, not SQLite; the local
   commands above are reconciled with it in the HTTP slice) and every
-  other grouped CLI command (instance mutations, `downloads`,
+  other grouped CLI command (instance mutations,
   `emulator`, `refix`, `dlc status/install/uninstall`,
   `mods`, `workshop`, `blu`, `shortcuts`, `settings set`, `updates`,
   `engine`, `prerequisites`) answers `not_ported` with exit code 1. The
@@ -180,10 +197,11 @@ them.
   and exits 1 instead of publishing an incomplete snapshot, so the
   `docs/ci/` workflows must not replace the live ones until the
   HTTP/Steam slice lands.
-- No JSON storage writing, networking, Steam protocol, GUI, gamepad
-  reading or process execution anywhere in this package yet. A
-  storage writer needs proven byte-compatible round-trips first.
-- `package.lock` for the `bsqlite` dependency is not committed yet:
+- No JSON storage writing (download history excepted), Steam
+  protocol, GUI, gamepad reading or process execution anywhere in
+  this package yet. A storage writer needs proven byte-compatible
+  round-trips first.
+- `package.lock` for the `bsqlite`/`http`/`tls`/`zip` dependencies is not committed yet:
   generating it needs a full package fetch that timed out in the
   migration workspace; CI (or the coordinator) should generate and
   verify it with normal network access.

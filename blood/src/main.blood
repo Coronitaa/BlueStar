@@ -86,7 +86,29 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         download_history: download_history,
         download_history_path: download_history_path,
     }
-    let outcome = bluestar.cli.dispatch(std.os.args(), context)
+    // HTTP wiring for `downloads start` (direct archives). The runner
+    // itself enforces the DirectHttp URL rule (HTTPS anywhere, plain
+    // HTTP only on loopback) before any request, which is why the
+    // client may allow HTTP and private addresses here: loopback is a
+    // supported direct source, and no other command issues requests.
+    // No decompression layer: the .NET handler does not auto-decode
+    // content-encoding either, and an archive must land byte-exact.
+    // TLS is `tls.Unaudited` until the `tls.awslc` backend is verified
+    // per target; direct downloads carry no credentials, and pinned
+    // SHA-256 verification still applies.
+    let outcome = provide {
+        std.sys.Host,
+        http.DnsLookup,
+        tls.Unaudited,
+        std.tasks.PoolTasks,
+        http.Client.Reactor(http.ClientReactorConfig {
+            allow_http: true,
+            allow_private_ips: true,
+        }),
+        http.Client.Redirects(http.RedirectConfig {}),
+    } {
+        bluestar.cli.dispatch(std.os.args(), context)
+    }
     if outcome.stderr.len() > 0 {
         std.sys.Stdio.eprintln(outcome.stderr)
     }
