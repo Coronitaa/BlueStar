@@ -528,6 +528,7 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     private readonly CancellationTokenSource _cts = new();
     private CancellationTokenSource? _instanceLoadCts;
     private bool _isDisposed;
+    private long _instanceRefreshSequence;
     private readonly EventHandler _settingsChangedHandler;
     private readonly ILocalizationService? _localizationService;
     private readonly EventHandler? _languageChangedHandler;
@@ -3290,11 +3291,15 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     private void OnQueueChanged(object? sender, EventArgs e)
     {
         if (_isDisposed || Instance is null) return;
+        long seq = Interlocked.Increment(ref _instanceRefreshSequence);
         Action updateAction = async () =>
         {
             if (_isDisposed || Instance is null) return;
             ActiveJob = _downloadQueueManager.Queue.FirstOrDefault(j => j.Instance.Id == Instance.Id);
             var refreshed = await _instanceManager.GetByIdAsync(Instance.Id, CancellationToken.None).ConfigureAwait(true);
+            // A newer refresh already ran: never let this older one restore a stale
+            // pre-install snapshot over the Ready state.
+            if (seq != Interlocked.Read(ref _instanceRefreshSequence)) return;
             if (refreshed != null)
             {
                 HasGameUpdateAvailable = refreshed.HasUpdateAvailable;
@@ -3328,10 +3333,12 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     {
         if (_isDisposed || Instance is null) return;
         var targetId = Instance.Id;
+        long seq = Interlocked.Increment(ref _instanceRefreshSequence);
         Action updateAction = async () =>
         {
             if (_isDisposed || Instance is null || Instance.Id != targetId) return;
             var refreshed = await _instanceManager.GetByIdAsync(targetId, CancellationToken.None).ConfigureAwait(true);
+            if (seq != Interlocked.Read(ref _instanceRefreshSequence)) return;
             if (_isDisposed || Instance is null || Instance.Id != targetId || refreshed == null) return;
 
             HasGameUpdateAvailable = refreshed.HasUpdateAvailable;
@@ -3662,6 +3669,22 @@ public partial class InstanceDetailViewModel : ObservableObject, ISharedViewMode
     private async Task LoadInstanceAsync(GameInstance instance, bool autoCheckDepotUpdates, bool alreadyReset)
     {
         if (_isDisposed) return;
+        // Callers may pass a stale immutable snapshot (sidebar shortcut, palette cache,
+        // download history). The persisted record is the truth for install state: if it
+        // disagrees on status/depots, load that instead of showing "Install" for an
+        // already-installed instance until the app restarts.
+        try
+        {
+            var persisted = await _instanceManager.GetByIdAsync(instance.Id, CancellationToken.None).ConfigureAwait(true);
+            if (persisted != null
+                && (persisted.Status != instance.Status
+                    || persisted.Depots.Count(d => d.IsDownloaded) != instance.Depots.Count(d => d.IsDownloaded)))
+            {
+                instance = persisted;
+                alreadyReset = false;
+            }
+        }
+        catch { }
         if (!alreadyReset || Instance?.Id != instance.Id)
         {
             ResetForNewInstance(instance);

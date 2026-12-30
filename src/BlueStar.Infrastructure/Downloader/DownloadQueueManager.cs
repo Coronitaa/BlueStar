@@ -1204,7 +1204,10 @@ public class DownloadQueueManager
                 return d;
             }).ToList();
 
-            bool hasAnyInstalledState = restoredDepots.Any(d => d.IsDownloaded) || restoredManifestMap.Count > 0;
+            // InstalledManifestMap is saved before downloading (one-click installer), so
+            // its presence alone does not mean files exist: cancelling a fresh install
+            // must stay NotInstalled, never Ready without downloaded depots.
+            bool hasAnyInstalledState = restoredDepots.Any(d => d.IsDownloaded);
             var reverted = existing with
             {
                 AwaitingPostUpdateRedeploy = false,

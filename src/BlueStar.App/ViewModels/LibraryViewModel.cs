@@ -43,6 +43,7 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     private readonly SynchronizationContext _uiContext;
     private readonly CancellationTokenSource _cts = new();
     private bool _isDisposed;
+    private long _instancesRefreshSequence;
 
     [ObservableProperty]
     private int _columnCount = 0;
@@ -441,12 +442,14 @@ public partial class LibraryViewModel : ObservableObject, ISharedViewModel, IDis
     private void OnInstancesChanged(object? sender, EventArgs e)
     {
         if (_isDisposed) return;
+        long seq = Interlocked.Increment(ref _instancesRefreshSequence);
         Action refreshAction = async () =>
         {
             if (_isDisposed) return;
             try
             {
                 var all = await _instanceManager.GetAllAsync(CancellationToken.None).ConfigureAwait(true);
+                if (seq != Interlocked.Read(ref _instancesRefreshSequence)) return;
                 var sanitized = all.Select(i =>
                 {
                     var status = i.Status;

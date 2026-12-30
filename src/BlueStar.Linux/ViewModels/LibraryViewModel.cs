@@ -29,6 +29,7 @@ public sealed partial class LibraryViewModel : ObservableObject
         _import = import;
         _refix = refix;
         _options = options;
+        _instances.InstancesChanged += (_, _) => Dispatcher.UIThread.Post(() => _ = LoadAsync());
         _launcher.RunningStateChanged += (_, e) => Dispatcher.UIThread.Post(() =>
         {
             var game = Games.FirstOrDefault(g => g.Instance.Id == e.InstanceId);

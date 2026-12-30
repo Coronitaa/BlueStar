@@ -1733,7 +1733,12 @@ public partial class MainViewModel : ObservableObject, IDisposable
         SyncInstanceCollectionInPlace(
             RecentShortcuts,
             target,
-            static (a, b) => a.Id == b.Id && a.Name == b.Name && a.NavLogoUrl == b.NavLogoUrl);
+            // Status/depots must be part of the match: GameInstance is an immutable
+            // snapshot, so ignoring them kept the pre-install "NotInstalled" object in
+            // the sidebar (and opened the detail on "Install") until app restart.
+            static (a, b) => a.Id == b.Id && a.Name == b.Name && a.NavLogoUrl == b.NavLogoUrl
+                && a.Status == b.Status
+                && a.Depots.Count(d => d.IsDownloaded) == b.Depots.Count(d => d.IsDownloaded));
     }
 
     private static void SyncInstanceCollectionInPlace(

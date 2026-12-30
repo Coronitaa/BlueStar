@@ -93,6 +93,7 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
     private int _discoveryCursor;
     private int _pendingRepeatNav;
     private bool _disposed;
+    private long _libraryReloadSequence;
 
     public bool IsWindowActive { get; set; } = true;
 
@@ -826,10 +827,12 @@ public partial class BigPictureViewModel : ObservableObject, IDisposable
 
     private async Task ReloadLibraryAsync()
     {
+        long seq = Interlocked.Increment(ref _libraryReloadSequence);
         var all = await _instanceManager.GetAllAsync(_cts.Token).ConfigureAwait(false);
         void Apply()
         {
-            if (_disposed) return;
+            // Older reload finishing last must not restore pre-install snapshots.
+            if (_disposed || seq != Interlocked.Read(ref _libraryReloadSequence)) return;
             IsLibraryLoading = false;
             var prevId = SelectedGame?.Id;
             _allGames = all.ToList();

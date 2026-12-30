@@ -36,6 +36,23 @@ public sealed class InstanceManager : IInstanceManager
     private readonly IReFixManager _refixManager;
     private readonly SemaphoreSlim _lock = new(1, 1);
 
+    /// <summary>
+    /// Raises <see cref="InstancesChanged"/> isolating each subscriber: a handler that throws
+    /// must not stop the remaining subscribers (views) from learning the new persisted state,
+    /// and must not fail the write that already succeeded. This is what left instances stuck
+    /// showing "Install" after a finished installation until the app was restarted.
+    /// </summary>
+    private void RaiseInstancesChanged()
+    {
+        var handlers = InstancesChanged;
+        if (handlers is null) return;
+        foreach (EventHandler handler in handlers.GetInvocationList())
+        {
+            try { handler(this, EventArgs.Empty); }
+            catch (Exception ex) { _logger.LogWarning(ex, "InstancesChanged subscriber failed"); }
+        }
+    }
+
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -196,10 +213,11 @@ public sealed class InstanceManager : IInstanceManager
         ArgumentNullException.ThrowIfNull(instance);
 
         await _lock.WaitAsync(ct).ConfigureAwait(false);
+        GameInstance newInstance;
         try
         {
             var now = DateTimeOffset.UtcNow;
-            var newInstance = instance with
+            newInstance = instance with
             {
                 Id = instance.Id == Guid.Empty ? Guid.NewGuid() : instance.Id,
                 CreatedAt = now,
@@ -215,47 +233,45 @@ public sealed class InstanceManager : IInstanceManager
 
             _logger.LogInformation("Created instance {Id}: {Name} (AppId={AppId})",
                 newInstance.Id, newInstance.Name, newInstance.AppId);
-
-            _lock.Release();
-            InstancesChanged?.Invoke(this, EventArgs.Empty);
-
-            if (_statsService != null && newInstance.AppId > 0)
-            {
-                var reportedName = !string.IsNullOrWhiteSpace(newInstance.Metadata?.Name)
-                    ? newInstance.Metadata.Name
-                    : newInstance.Name;
-                _ = _statsService.ReportInstanceAddedAsync(newInstance.AppId, reportedName, CancellationToken.None);
-            }
-
-            if (newInstance.AppId > 0)
-            {
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        await InstanceArtworkService.DownloadArtworkForInstanceAsync(
-                            newInstance.Id,
-                            newInstance.AppId,
-                            newInstance.HeaderImageUrl,
-                            newInstance.Metadata?.CapsuleImageUrl,
-                            newInstance.ExecutablePath,
-                            newInstance.Name,
-                            CancellationToken.None).ConfigureAwait(false);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogWarning(ex, "Failed to download initial artworks for instance {Id} (AppId={AppId})", newInstance.Id, newInstance.AppId);
-                    }
-                });
-            }
-
-            return newInstance;
         }
-        catch
+        finally
         {
             _lock.Release();
-            throw;
         }
+
+        RaiseInstancesChanged();
+
+        if (_statsService != null && newInstance.AppId > 0)
+        {
+            var reportedName = !string.IsNullOrWhiteSpace(newInstance.Metadata?.Name)
+                ? newInstance.Metadata.Name
+                : newInstance.Name;
+            _ = _statsService.ReportInstanceAddedAsync(newInstance.AppId, reportedName, CancellationToken.None);
+        }
+
+        if (newInstance.AppId > 0)
+        {
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    await InstanceArtworkService.DownloadArtworkForInstanceAsync(
+                        newInstance.Id,
+                        newInstance.AppId,
+                        newInstance.HeaderImageUrl,
+                        newInstance.Metadata?.CapsuleImageUrl,
+                        newInstance.ExecutablePath,
+                        newInstance.Name,
+                        CancellationToken.None).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed to download initial artworks for instance {Id} (AppId={AppId})", newInstance.Id, newInstance.AppId);
+                }
+            });
+        }
+
+        return newInstance;
     }
 
     /// <inheritdoc />
@@ -329,7 +345,7 @@ public sealed class InstanceManager : IInstanceManager
         _logger.LogInformation("Successfully deployed zero-copy game instance {Id} ({Name}) from depot {Depot}",
             newId, instanceName, depotPath);
 
-        InstancesChanged?.Invoke(this, EventArgs.Empty);
+        RaiseInstancesChanged();
 
         if (appId > 0)
         {
@@ -459,7 +475,7 @@ public sealed class InstanceManager : IInstanceManager
 
         _logger.LogInformation("Cloned instance {SourceId} into {NewId} ({Name})", sourceInstanceId, newId, newInstanceName);
 
-        InstancesChanged?.Invoke(this, EventArgs.Empty);
+        RaiseInstancesChanged();
         return clonedInstance;
     }
 
@@ -469,6 +485,7 @@ public sealed class InstanceManager : IInstanceManager
         ArgumentNullException.ThrowIfNull(instance);
 
         await _lock.WaitAsync(ct).ConfigureAwait(false);
+        GameInstance persisted;
         try
         {
             var instanceDir = Path.Combine(_rootPath, instance.Id.ToString());
@@ -491,6 +508,22 @@ public sealed class InstanceManager : IInstanceManager
                     {
                         updatedInstance = updatedInstance with { TotalPlayTime = existing.TotalPlayTime };
                     }
+                    // Never let a stale pre-install snapshot downgrade a persisted Ready
+                    // instance back to NotInstalled/Downloading (install state stuck on
+                    // "Install" until restart). A real uninstall clears depots first.
+                    if (existing != null
+                        && existing.Status is InstanceStatus.Ready or InstanceStatus.Running
+                        && updatedInstance.Status is InstanceStatus.NotInstalled or InstanceStatus.Downloading
+                        && existing.Depots.Any(d => d.IsDownloaded)
+                        && !updatedInstance.Depots.Any(d => d.IsDownloaded))
+                    {
+                        updatedInstance = updatedInstance with
+                        {
+                            Status = existing.Status,
+                            Depots = existing.Depots,
+                            InstalledManifestMap = existing.InstalledManifestMap
+                        };
+                    }
                 }
                 catch { }
             }
@@ -499,28 +532,27 @@ public sealed class InstanceManager : IInstanceManager
             await File.WriteAllTextAsync(instanceFile, json, ct).ConfigureAwait(false);
 
             _logger.LogInformation("Updated instance {Id}: {Name}", instance.Id, instance.Name);
-
-            _lock.Release();
-            InstancesChanged?.Invoke(this, EventArgs.Empty);
-            return updatedInstance;
+            persisted = updatedInstance;
         }
-        catch
+        finally
         {
             _lock.Release();
-            throw;
         }
+
+        RaiseInstancesChanged();
+        return persisted;
     }
 
     /// <inheritdoc />
     public async Task<bool> DeleteAsync(Guid id, CancellationToken ct = default)
     {
         await _lock.WaitAsync(ct).ConfigureAwait(false);
+        bool deleted = false;
         try
         {
             var instanceDir = Path.Combine(_rootPath, id.ToString());
             if (!Directory.Exists(instanceDir))
             {
-                _lock.Release();
                 return false;
             }
 
@@ -547,16 +579,16 @@ public sealed class InstanceManager : IInstanceManager
             }
 
             _logger.LogInformation("Deleted instance {Id}", id);
-
-            _lock.Release();
-            InstancesChanged?.Invoke(this, EventArgs.Empty);
-            return true;
+            deleted = true;
         }
-        catch
+        finally
         {
             _lock.Release();
-            throw;
         }
+
+        if (deleted)
+            RaiseInstancesChanged();
+        return deleted;
     }
 
     /// <inheritdoc />

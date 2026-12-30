@@ -613,9 +613,15 @@ public partial class DownloadsViewModel : ObservableObject, ISharedViewModel
     }
 
     [RelayCommand]
-    private void RetryHistoryEntry(DownloadLogEntry? entry)
+    private async Task RetryHistoryEntryAsync(DownloadLogEntry? entry)
     {
-        if (entry?.Instance != null) _ = _queueManager.StartDownloadAsync(entry.Instance);
+        if (entry?.Instance == null) return;
+        // History entries hold the snapshot from when the job ran; retry from the
+        // persisted record so a finished install is not treated as not-installed.
+        var target = _instanceManager != null
+            ? (await _instanceManager.GetByIdAsync(entry.Instance.Id).ConfigureAwait(true) ?? entry.Instance)
+            : entry.Instance;
+        await _queueManager.StartDownloadAsync(target).ConfigureAwait(true);
     }
 
     [RelayCommand]
