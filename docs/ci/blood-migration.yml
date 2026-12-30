@@ -1,0 +1,82 @@
+name: Blood migration
+
+# Builds and tests the Blood tree (blood/) on the migration targets.
+# Linux x64/arm64 are the supported targets; Windows x64 is experimental
+# in Blood 0.x, so that job is allowed to fail without masking the rest.
+# Windows arm64 is cross-compile/ABI-check only in Blood and is not a
+# delivery target (see docs/BLOOD_MIGRATION.md).
+
+on:
+  push:
+    branches: [feat/blood-migration]
+    paths:
+      - "blood/**"
+      - ".github/workflows/blood-migration.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Blood toolchain
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version "$BLOOD_VERSION" --root "$HOME/.blood-toolchain"
+          echo "$HOME/.blood-toolchain/bin" >> "$GITHUB_PATH"
+      - name: Check, test, lint, build (blood/)
+        working-directory: blood
+        env:
+          BLOOD_TOOLCHAIN: local
+        run: |
+          blood --version
+          blood check
+          blood test
+          blood lint
+          blood build bluestar.main -o ./bluestar-blood
+          ./bluestar-blood version --json
+          ./bluestar-blood doctor --json
+
+  windows-x64:
+    name: Windows x64 (experimental)
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Blood checkouts on Windows need LF endings and no symlinks.
+          # (core.autocrlf is set via git config before checkout in the
+          # Blood docs; actions/checkout uses the repo attributes.)
+          fetch-depth: 1
+      - name: Install pinned Blood toolchain
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile install.ps1
+          pwsh -File install.ps1 -Version $env:BLOOD_VERSION -NoPathUpdate
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+      - name: Check, test, build (blood/)
+        working-directory: blood
+        shell: pwsh
+        env:
+          BLOOD_TOOLCHAIN: local
+        run: |
+          blood --version
+          blood check
+          blood test
+          blood build bluestar.main -o .\bluestar-blood.exe
+          .\bluestar-blood.exe version --json

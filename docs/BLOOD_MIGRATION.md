@@ -45,10 +45,14 @@ Piso de CPU por defecto Haswell/Zen+ (x64) y Graviton2/RPi5+ (arm64);
 `BLOOD_CPU=generic` para CPUs más viejas. Regla de código: sin
 supuestos x64/Windows-only fuera de la capa de plataforma.
 
-CI de la rama (`.github/workflows/blood-migration.yml`): Linux x64 y
-Linux arm64 compilan/testean el árbol `blood/`; Windows x64 corre como
-experimental. Lo que CI no cubre queda como pendiente de prueba en
-hardware/Windows real, declarado como tal.
+CI de la rama: Linux x64 y Linux arm64 compilan/testean el árbol
+`blood/`; Windows x64 corre como experimental. El workflow está en
+`docs/ci/blood-migration.yml` porque el conector de GitHub no puede
+crear archivos de workflow (403 «Resource not accessible by
+integration» al pushear `.github/workflows/blood-migration.yml`,
+2026-12-30): hay que moverlo a `.github/workflows/` con una sesión
+que tenga ese permiso. Hasta entonces arm64/Windows no tienen
+verificación CI y quedan pendientes de hardware/Windows real.
 
 ## Superficie actual (inventario 2026-12-30, `main` 702f6b4)
 
@@ -165,7 +169,7 @@ regresión propios. No se corrió `analyze`: no hay salida que citar.
    exit 0 (3 advice), build Linux x64 corrido; IR linux-arm64 y
    windows-x64 emitidos (link cross sin sysroot/SDK en la VM).
 5. CI Linux x64/arm64 + Windows x64 experimental
-   (`.github/workflows/blood-migration.yml`).
+   (YAML en `docs/ci/`, pendiente de mover a `.github/workflows/`).
 6. Storage JSON compatible (instancias/settings) + CLI de lectura real.
 7. Catálogo SQLite (`bsqlite`) + CatalogBuilder.
 8. HTTP/proveedores de manifests + cola de descargas sin motor.
