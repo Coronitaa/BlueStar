@@ -1,0 +1,374 @@
+/// Blood port of `BlueStar.CatalogBuilder` (the tool the weekly
+/// `catalog-sync` and daily `community-stats-sync` workflows run).
+/// Same flags, same output assets (`catalog.sqlite`,
+/// `catalog.sqlite.zst`, `catalog-manifest.json`,
+/// `community-stats.json`), same exit codes for the modes that are
+/// implemented.
+///
+/// Implemented and fixture-verified against the .NET builder:
+/// `--from-existing <seed> --no-enrich` packaging (clone, schema
+/// migration, metadata, header nulling, FTS rebuild, zstd,
+/// manifest) and `--community-stats-only` with no stats bases
+/// configured (empty snapshot, like .NET).
+///
+/// Declared, not faked: Steam GetAppList ingestion (needs
+/// `STEAM_API_KEY` + HTTP), Store Browse enrichment, PICS/SteamKit2
+/// specs, and community-stats fetching from the configured bases.
+/// Those modes fail with an explicit not-ported message and exit 1
+/// until the HTTP/Steam slice lands; they never emit a partial or
+/// empty asset pretending to be a fresh catalog. The API key is
+/// read from the environment (the `--api-key` flag is accepted for
+/// workflow compatibility but never logged or retained).
+namespace bluestar.catalog_builder
+
+pub struct BuilderOptions {
+    pub out_dir: str
+    pub from_existing: Option<str>
+    pub community_stats_out: Option<str>
+    pub download_url: str
+    pub version: Option<i64>
+    pub no_enrich: bool
+    pub community_stats_only: bool
+    pub api_key_present: bool
+}
+
+priv const DEFAULT_DOWNLOAD_URL: str = "https://github.com/Coronitaa/BlueStar-Catalog/releases/latest/download/catalog.sqlite.zst"
+
+/// Flag parsing mirrors `Program.Main`: unknown arguments are
+/// ignored, value flags consume the next argument, `--limit` is
+/// parsed and discarded (dead in the .NET builder too).
+pub fn parse_options(args: Vec<str>, env_api_key: bool) -> BuilderOptions {
+    let options = BuilderOptions {
+        out_dir: "catalog-dist",
+        from_existing: .None,
+        community_stats_out: .None,
+        download_url: DEFAULT_DOWNLOAD_URL,
+        version: .None,
+        no_enrich: false,
+        community_stats_only: false,
+        api_key_present: env_api_key,
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--out" && i + 1 < args.len() {
+            options.out_dir = args[i + 1].clone()
+            i += 2
+        } else if arg == "--api-key" && i + 1 < args.len() {
+            options.api_key_present = args[i + 1].trim().len() > 0
+            i += 2
+        } else if arg == "--from-existing" && i + 1 < args.len() {
+            options.from_existing = .Some(args[i + 1].clone())
+            i += 2
+        } else if arg == "--community-stats-out" && i + 1 < args.len() {
+            options.community_stats_out = .Some(args[i + 1].clone())
+            i += 2
+        } else if arg == "--download-url" && i + 1 < args.len() {
+            options.download_url = args[i + 1].clone()
+            i += 2
+        } else if arg == "--version" && i + 1 < args.len() {
+            options.version = parse_i64(args[i + 1])
+            i += 2
+        } else if (arg == "--limit" || arg == "--enrich-limit") && i + 1 < args.len() {
+            i += 2
+        } else if arg == "--no-enrich" {
+            options.no_enrich = true
+            i += 1
+        } else if arg == "--community-stats-only" {
+            options.community_stats_only = true
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    move options
+}
+
+priv fn parse_i64(text: str) -> Option<i64> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let start: u64 = 0
+    let negative = false
+    if trimmed.byte(0) == 45 {
+        negative = true
+        start = 1
+    }
+    if start >= trimmed.len() {
+        return .None
+    }
+    let value: i64 = 0
+    for i in start..trimmed.len() {
+        let byte = trimmed.byte(i)
+        if byte < 48 || byte > 57 {
+            return .None
+        }
+        value = value * 10 + (byte - 48).to_i64()
+    }
+    .Some(if negative { -value } else { value })
+}
+
+priv fn pad2(value: i64) -> str {
+    if value < 10 { "0${value}" } else { "${value}" }
+}
+
+/// Round-trip UTC timestamp (`DateTimeOffset.ToString("O")` shape)
+/// for `last_sync_at`/`created_at`/`generatedAtUtc`.
+pub fn iso_utc(now_unix: i64) -> str {
+    let (year, month, day) = bluestar.catalog.civil_from_unix(now_unix)
+    let day_seconds = now_unix - bluestar.catalog.unix_from_civil(year, month, day)
+    let hour = day_seconds / 3600
+    let minute = (day_seconds % 3600) / 60
+    let second = day_seconds % 60
+    "${year}-${pad2(month)}-${pad2(day)}T${pad2(hour)}:${pad2(minute)}:${pad2(second)}.0000000+00:00"
+}
+
+/// Default snapshot version: `yyyyMMdd` UTC, like the .NET builder.
+pub fn version_for(now_unix: i64) -> i64 {
+    let (year, month, day) = bluestar.catalog.civil_from_unix(now_unix)
+    year * 10000 + month * 100 + day
+}
+
+priv fn env_present(name: str) -> bool needs { std.sys.Env } {
+    let value: Option<str> = try { std.os.env(name)? }
+    match value {
+        .Some(text) => text.trim().len() > 0
+        .None => false
+    }
+}
+
+priv fn print_line(text: str) needs { std.sys.Stdio } {
+    match (try std.sys.Stdio.write_out("${text}\n")) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn join(dir: str, leaf: str, separator: str) -> str {
+    if dir.ends_with(separator) {
+        "${dir}${leaf}"
+    } else {
+        "${dir}${separator}${leaf}"
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn write_text_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let bytes: Vec<u8> = []
+    for i in 0..text.len() {
+        bytes.push(text.byte(i))
+    }
+    match (try std.sys.Fs.write(path, bytes)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Community-stats snapshot write. Fetching from configured bases
+/// is the network slice: when bases are configured this refuses
+/// (returns false) instead of publishing an empty snapshot over a
+/// good one. With no bases, .NET writes an empty snapshot and so
+/// does this.
+priv fn build_community_stats(
+    out_path: str,
+    now_unix: i64,
+) -> bool needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    print_line("[+] Generando snapshot semanal de estadísticas comunitarias...")
+    if env_present("BLUESTAR_COMMUNITY_STATS_URL") || env_present("BLUESTAR_RATINGS_URL") {
+        std.sys.Stdio.eprintln(
+            "Error: community-stats fetching is not ported yet (HTTP slice); refusing to overwrite ${out_path} with an empty snapshot.",
+        )
+        return false
+    }
+    let json = bluestar.catalog.community_stats_json(iso_utc(now_unix), [], [], [])
+    let tmp_path = "${out_path}.tmp"
+    if !write_text_file(tmp_path, json) {
+        std.sys.Stdio.eprintln("Error: could not write ${tmp_path}.")
+        return false
+    }
+    match (try std.sys.Fs.rename(tmp_path, out_path)) {
+        .Ok(_) => {
+            print_line("✓ community-stats.json generado (0 most-played, 0 trending, 0 ratings)")
+            true
+        }
+        .Err(_) => {
+            std.sys.Stdio.eprintln("Error: could not move ${tmp_path} to ${out_path}.")
+            false
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    print_line("==================================================")
+    print_line("   BlueStar Steam Catalog Builder & Snapshotter   ")
+    print_line("==================================================")
+    let now_unix = std.sys.Clock.wall().ns / 1000000000
+    let options = parse_options(std.os.args(), env_present("STEAM_API_KEY"))
+    let separator = bluestar.platform.current_os().separator()
+    match (try std.sys.Fs.make_dir_all(options.out_dir)) {
+        .Ok(_) => {}
+        .Err(_) => {
+            std.sys.Stdio.eprintln("Error: could not create output directory ${options.out_dir}.")
+            return 1
+        }
+    }
+
+    if options.community_stats_only {
+        let out_path = match options.community_stats_out {
+            .Some(path) => path.clone()
+            .None => join(options.out_dir, "community-stats.json", separator)
+        }
+        if !build_community_stats(out_path, now_unix) {
+            return 1
+        }
+        print_line("==================================================")
+        print_line("ACTUALIZACIÓN DE COMMUNITY STATS FINALIZADA")
+        print_line("==================================================")
+        return 0
+    }
+
+    let sqlite_path = join(options.out_dir, "catalog.sqlite", separator)
+    let zstd_path = join(options.out_dir, "catalog.sqlite.zst", separator)
+    let manifest_path = join(options.out_dir, "catalog-manifest.json", separator)
+
+    let seed = match options.from_existing {
+        .Some(path) => path.clone()
+        .None => {
+            if !options.api_key_present {
+                print_line("Aviso: No se proporcionó una Steam Web API Key.")
+                print_line("Valve retiró el endpoint público sin autenticación (ISteamApps/GetAppList/v2).")
+                print_line("Para descargar el catálogo completo de 150.000+ juegos directamente de Valve en segundos,")
+                print_line("se requiere una clave gratuita de Steam (https://steamcommunity.com/dev/apikey).")
+                print_line("")
+                print_line("Uso:")
+                print_line("  STEAM_API_KEY=<TU_STEAM_KEY> catalog-builder")
+                print_line("  O empaquetar una base existente:")
+                print_line("  catalog-builder --from-existing <PATH_TO_SQLITE> --no-enrich")
+                return 1
+            }
+            std.sys.Stdio.eprintln(
+                "Error: Steam GetAppList ingestion is not ported yet (HTTP slice); use --from-existing with a seed catalog.",
+            )
+            return 1
+        }
+    }
+    if !options.no_enrich {
+        std.sys.Stdio.eprintln(
+            "Error: Store Browse/PICS enrichment is not ported yet (HTTP/Steam slice); re-run with --no-enrich to package the seed as-is.",
+        )
+        return 1
+    }
+    let seed_exists = match (try std.sys.Fs.exists(seed)) {
+        .Ok(found) => found
+        .Err(_) => false
+    }
+    if !seed_exists {
+        print_line("Error: Archivo de base de datos no encontrado: ${seed}")
+        return 1
+    }
+
+    remove_quiet(sqlite_path)
+    remove_quiet("${sqlite_path}-wal")
+    remove_quiet("${sqlite_path}-shm")
+    remove_quiet(zstd_path)
+    remove_quiet(manifest_path)
+
+    print_line("[1/6] Clonando base de datos existente desde: ${seed}")
+    match (try std.sys.Fs.copy_file_with(seed, sqlite_path, std.sys.CopyOptions {})) {
+        .Ok(_) => {}
+        .Err(_) => {
+            std.sys.Stdio.eprintln("Error: could not copy ${seed} to ${sqlite_path}.")
+            return 1
+        }
+    }
+    match (try bluestar.catalog.initialize_catalog(sqlite_path)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            std.sys.Stdio.eprintln("Error: ${error.message}")
+            return 1
+        }
+    }
+    let total_apps = match (try bluestar.catalog.count(sqlite_path)) {
+        .Ok(n) => n
+        .Err(error) => {
+            std.sys.Stdio.eprintln("Error: ${error.message}")
+            return 1
+        }
+    }
+    print_line("✓ Base clonada con ${total_apps} apps existentes.")
+    print_line("[3/6] Omitiendo fase de enriquecimiento (--no-enrich).")
+    print_line("[4/6] Estableciendo metadatos, optimizando SQLite e índices FTS5...")
+    let version = options.version ?? version_for(now_unix)
+    let packaged = match (try bluestar.catalog.package_snapshot(
+        sqlite_path,
+        zstd_path,
+        manifest_path,
+        version,
+        total_apps,
+        options.download_url,
+        iso_utc(now_unix),
+    )) {
+        .Ok(result) => result
+        .Err(error) => {
+            std.sys.Stdio.eprintln("Error: ${error.message}")
+            return 1
+        }
+    }
+    print_line("✓ Base SQLite optimizada. Tamaño: ${packaged.sqlite_bytes} bytes")
+    print_line("[5/6] Comprimiendo con Zstandard...")
+    print_line("✓ Comprimido Zstandard generado. Tamaño: ${packaged.compressed_bytes} bytes")
+    print_line("[6/6] Calculando SHA-256 y generando catalog-manifest.json...")
+
+    if options.community_stats_out is .Some(stats_path) {
+        if !build_community_stats(stats_path, now_unix) {
+            return 1
+        }
+    }
+
+    print_line("✓ Manifest generado en: ${manifest_path}")
+    print_line("  - Versión: ${version}")
+    print_line("  - Total Apps: ${total_apps}")
+    print_line("  - SHA256: ${packaged.manifest.sha256}")
+    print_line("  - URL de descarga: ${options.download_url}")
+    print_line("==================================================")
+    print_line("COMPILACIÓN DE SNAPSHOT FINALIZADA CON ÉXITO")
+    print_line("==================================================")
+    0
+}
+
+test "builder options parse like the .NET flags" {
+    let options = parse_options(
+        [
+            "--out", "dist", "--from-existing", "seed.sqlite", "--no-enrich",
+            "--version", "20261230", "--download-url", "https://example.invalid/x.zst",
+            "--community-stats-out", "dist/community-stats.json", "--unknown", "ignored",
+        ],
+        false,
+    )
+    assert options.out_dir == "dist"
+    assert options.from_existing == .Some("seed.sqlite")
+    assert options.no_enrich
+    assert options.version == .Some(20261230)
+    assert options.download_url == "https://example.invalid/x.zst"
+    assert !options.community_stats_only
+    assert !options.api_key_present
+    let stats_only = parse_options(["--community-stats-only"], true)
+    assert stats_only.community_stats_only
+    assert stats_only.api_key_present
+    assert stats_only.out_dir == "catalog-dist"
+}
+
+test "builder timestamps and version" {
+    // 2026-12-30T00:00:00Z
+    let now = bluestar.catalog.unix_from_civil(2026, 12, 30)
+    assert iso_utc(now) == "2026-12-30T00:00:00.0000000+00:00"
+    assert version_for(now) == 20261230
+    assert iso_utc(now + 3661) == "2026-12-30T01:01:01.0000000+00:00"
+}

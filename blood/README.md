@@ -1,8 +1,10 @@
 # BlueStar in Blood
 
 Blood port of BlueStar, built slice by slice next to the .NET code. This
-package currently holds the domain core, the CLI shell and read-only
-JSON storage; the GUI heads, download engine and services land in later
+package currently holds the domain core, the CLI shell, read-only
+JSON storage and the SQLite catalog (reader, local CLI commands and
+the snapshot generator); the GUI heads, download engine and services
+land in later
 slices. Anything not ported yet fails loudly (`not_ported`) instead of
 pretending to work.
 
@@ -80,6 +82,11 @@ each file; the directory tree mirrors them.
 | `src/storage/settings.blood` | `bluestar.storage` | `settings.json` reader with .NET defaults; secrets reduced to configured flags |
 | `src/storage/mods.blood` | `bluestar.storage` | `mods.json` ledger reader (storage only; mods commands stay gated and unported) |
 | `src/storage/fixtures.blood` | `bluestar.storage.fixtures` | Storage fixtures generated with the current .NET code, embedded for tests |
+| `src/catalog/normalize.blood` | `bluestar.catalog` | Name normalizer/compact key, AppID parsing, taxonomy, release-date parsing |
+| `src/catalog/catalog.blood` | `bluestar.catalog` | Read-only catalog.db reader (metadata, by-id, search candidates, faceted query) over `bsqlite` |
+| `src/catalog/builder.blood` | `bluestar.catalog` | Price/date parsing, tag CSV, header-URL rules, sha256/manifest, zstd, community-stats deltas |
+| `src/catalog/generator.blood` | `bluestar.catalog` | Schema create/migrate, upserts, metadata, snapshot packaging, community-stats JSON |
+| `src/catalog_builder.blood` | `bluestar.catalog_builder` | CatalogBuilder tool entry point (same flags/assets as the .NET builder) |
 
 Tests are inline `test` blocks in each file; `blood test` runs all of
 them.
@@ -123,10 +130,37 @@ them.
   `~/.config/BlueStar`); `BLUESTAR_DATA_DIR` overrides it, a Blood-only
   convenience with the default unchanged.
 
+- Catalog: the production `catalog.db` (42-column `apps`, FTS5
+  external-content `unicode61 remove_diacritics 2`, triggers,
+  `user_version` 3) read read-only through the `bsqlite` dependency:
+  metadata, get-by-id, the three-stage search (AppID, exact
+  normalized/compact/raw, FTS, LIKE prefix) and the faceted query with
+  its filters and sorts. Two engine substitutions, both verified
+  against the .NET repository on a generated fixture: FTS `rank`
+  becomes `bm25(apps_fts)` (bsqlite rejects `rank`), and the
+  `bs_released` UDF becomes an equivalent Blood-side filter. CLI:
+  `catalog search` (same contract/shape as the .NET command, answered
+  locally), plus local-only `catalog show` and `catalog explore`;
+  `doctor` reports catalog count and snapshot version.
+- Catalog generator: `blood build bluestar.catalog_builder.main`
+  produces the same release assets as the .NET CatalogBuilder
+  (`catalog.sqlite`, `catalog.sqlite.zst`, `catalog-manifest.json`,
+  `community-stats.json`) with the same flags. Verified on a fixture
+  seed: `--from-existing --no-enrich` output is logically identical
+  to the .NET builder's (schema, rows, tags, metadata, manifest
+  fields), passes `quick_check`, is readable by the .NET repository,
+  and the zstd frames decompress cross-implementation both ways
+  (Blood has no compression level, so the `.zst` is slightly larger
+  than the .NET level-19 one). Updated workflow copies live in
+  `docs/ci/catalog-sync.yml` and `docs/ci/community-stats-sync.yml`.
+
 ## Not ported yet
 
-- Every other grouped CLI command (instance mutations, `downloads`,
-  `catalog`, `emulator`, `refix`, `dlc status/install/uninstall`,
+- The online `catalog suggest/metadata/dlc/events/tags` commands
+  (the .NET `catalog` group talks to Steam, not SQLite; the local
+  commands above are reconciled with it in the HTTP slice) and every
+  other grouped CLI command (instance mutations, `downloads`,
+  `emulator`, `refix`, `dlc status/install/uninstall`,
   `mods`, `workshop`, `blu`, `shortcuts`, `settings set`, `updates`,
   `engine`, `prerequisites`) answers `not_ported` with exit code 1. The
   interactive REPL and the hosted `--depotdownloader` engine do the
@@ -134,6 +168,16 @@ them.
 - `doctor` reports version, OS, architecture, app-data path and real
   instance counts; Steam detection and BLU state are `null` with a
   `ported` map until those services land.
-- No storage writing, networking, Steam protocol, GUI, gamepad reading
-  or process execution anywhere in this package yet. A storage writer
-  needs proven byte-compatible round-trips first.
+- Catalog ingestion/enrichment that needs the network: Steam
+  GetAppList (API key), Store Browse metadata, PICS/SteamKit2 specs
+  and community-stats fetching. The generator declares those modes
+  and exits 1 instead of publishing an incomplete snapshot, so the
+  `docs/ci/` workflows must not replace the live ones until the
+  HTTP/Steam slice lands.
+- No JSON storage writing, networking, Steam protocol, GUI, gamepad
+  reading or process execution anywhere in this package yet. A
+  storage writer needs proven byte-compatible round-trips first.
+- `package.lock` for the `bsqlite` dependency is not committed yet:
+  generating it needs a full package fetch that timed out in the
+  migration workspace; CI (or the coordinator) should generate and
+  verify it with normal network access.

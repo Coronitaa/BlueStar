@@ -4,14 +4,23 @@
 /// details}}` with errors on stderr, and exit codes 0 success, 1 error,
 /// 2 usage or confirmation required, 3 not found or ambiguous.
 ///
-/// `help`, `version`, `doctor` and the storage reading commands
+/// `help`, `version`, `doctor`, the storage reading commands
 /// (`instances list`, `instances show`, `depots list`, `dlc list`,
-/// `settings show`) are ported, over a storage snapshot the entry point
-/// loads through `bluestar.storage`. Every other known command answers a
+/// `settings show`) and the local catalog commands (`catalog search`,
+/// `catalog show`, `catalog explore`, over `catalog.db` through
+/// `bluestar.catalog`) are ported. Every other known command answers a
 /// structured `not_ported` error with a non-zero exit code: a command
 /// that does not exist yet in Blood never reports false success.
-/// Dispatch is pure (arguments, environment and snapshot in, outcome
-/// out) so the whole contract is unit-tested without a terminal.
+///
+/// Catalog divergence, deliberate and temporary: in the .NET CLI the
+/// `catalog *` commands query Steam online and never touch the local
+/// database. The Blood `catalog search` keeps the same arguments,
+/// envelope, result shape and exit codes but answers from the local
+/// catalog (offline-first), and `catalog show`/`catalog explore` are
+/// new local surfaces with no .NET counterpart. The online commands
+/// (`suggest`, `metadata`, `dlc`, `events`, `tags`) stay `not_ported`
+/// until the HTTP/Steam slice reconciles the two surfaces; nothing
+/// here pretends a local answer came from Steam.
 namespace bluestar.cli
 
 /// Product version, kept in step with `Directory.Build.props` and
@@ -32,7 +41,7 @@ pub const EXIT_NOT_FOUND: u8 = 3
 pub fn exit_code_for(code: str) -> u8 {
     match code {
         "usage" | "unknown_command" | "confirmation_required" | "missing_argument"
-        | "invalid_option" => EXIT_USAGE
+        | "invalid_option" | "invalid_argument" => EXIT_USAGE
         "not_found" | "ambiguous" | "ambiguous_instance" => EXIT_NOT_FOUND
         _ => {
             if code.ends_with("_not_found") {
@@ -58,6 +67,16 @@ pub struct Context {
     pub instances: Option<Vec<bluestar.storage.GameInstanceRecord>>
     pub instances_error: Option<str>
     pub settings: Option<bluestar.storage.SettingsRecord>
+    /// Local catalog file (`<appData>/catalog.db`), `None` without an
+    /// app-data directory. The file may still be absent; catalog
+    /// commands report that as `unavailable`.
+    pub catalog_path: Option<str>
+    /// App count / snapshot version the entry point read for
+    /// `doctor`, `None` when the catalog is absent or unreadable.
+    pub catalog_count: Option<i64>
+    pub catalog_snapshot_version: Option<str>
+    /// Current Unix time (seconds, UTC) for release-window queries.
+    pub now_unix: i64
 }
 
 /// Result of one invocation: exit code plus exactly what goes to stdout
@@ -98,9 +117,10 @@ pub fn usage_lines() -> Vec<str> {
         "  downloads pause|resume|retry|cancel <ref> [--dry-run]",
         "  downloads clear-completed [--dry-run]",
         "",
-        "Catalog (Steam store):",
-        "  catalog search <query...> [--limit <n>] | catalog suggest <term...>",
-        "  catalog metadata <appId> | catalog dlc <appId> | catalog events | catalog tags [--group <key>]",
+        "Catalog (local catalog.db; online Steam commands not ported yet):",
+        "  catalog search <query...> [--limit <n>] | catalog show <appId>",
+        "  catalog explore [query...] [--sort <sort>] [--limit <n>] [--offset <n>] [--type games|software|all]",
+        "  catalog suggest <term...> | catalog metadata <appId> | catalog dlc <appId> | catalog events | catalog tags [--group <key>]",
         "",
         "Emulator / ReFix:",
         "  emulator options <ref>                 ranked emulator options for the instance",
@@ -130,7 +150,8 @@ pub fn usage_lines() -> Vec<str> {
     ]
 }
 
-/// Every grouped command of the current CLI (52), canonical spelling.
+/// Every grouped command of the current CLI (52) plus the two local
+/// catalog surfaces Blood adds (`catalog show`, `catalog explore`).
 /// Meta commands (help, version, doctor) are handled separately.
 pub fn known_commands() -> Vec<str> {
     [
@@ -141,7 +162,7 @@ pub fn known_commands() -> Vec<str> {
         "downloads resume", "downloads retry", "downloads cancel", "downloads clear-completed",
         "depots list",
         "catalog search", "catalog suggest", "catalog metadata", "catalog dlc",
-        "catalog events", "catalog tags",
+        "catalog events", "catalog tags", "catalog show", "catalog explore",
         "emulator options", "emulator deploy", "emulator uninstall",
         "refix show", "refix check-update", "refix releases", "refix update-outdated",
         "dlc list", "dlc status", "dlc install", "dlc uninstall",
@@ -320,8 +341,21 @@ priv fn doctor_outcome(json: bool, context: Context) -> Outcome {
         instances_human = "Instances: ${instances.len()} (${ready} ready)"
         instances_ported = "true"
     }
-    let data = "{\"version\":${json_string(VERSION)},\"os\":${json_string(context.os_name)},\"architecture\":${json_string(context.architecture)},\"appData\":${app_data_json},\"steamInstalled\":null,\"steamPath\":null,\"instanceCount\":${instance_count_json},\"readyCount\":${ready_count_json},\"blu\":null,\"ported\":{\"steam\":false,\"instances\":${instances_ported},\"blu\":false}}"
-    let human = "BlueStar ${VERSION} on ${context.os_name} (${context.architecture})\nApp data: ${app_data_human}\nSteam: not ported yet\n${instances_human}\nBLU: not ported yet"
+    let catalog_count_json = match context.catalog_count {
+        .Some(n) => "${n}"
+        .None => "null"
+    }
+    let catalog_version_json = match context.catalog_snapshot_version {
+        .Some(version) => json_string(version)
+        .None => "null"
+    }
+    let catalog_human = if context.catalog_count is .Some(n) {
+        "Catalog: ${n} apps (local catalog.db)"
+    } else {
+        "Catalog: not available (no local catalog.db)"
+    }
+    let data = "{\"version\":${json_string(VERSION)},\"os\":${json_string(context.os_name)},\"architecture\":${json_string(context.architecture)},\"appData\":${app_data_json},\"steamInstalled\":null,\"steamPath\":null,\"instanceCount\":${instance_count_json},\"readyCount\":${ready_count_json},\"catalogCount\":${catalog_count_json},\"catalogSnapshotVersion\":${catalog_version_json},\"blu\":null,\"ported\":{\"steam\":false,\"instances\":${instances_ported},\"catalog\":true,\"blu\":false}}"
+    let human = "BlueStar ${VERSION} on ${context.os_name} (${context.architecture})\nApp data: ${app_data_human}\nSteam: not ported yet\n${instances_human}\n${catalog_human}\nBLU: not ported yet"
     success(json, "doctor", data, human)
 }
 
@@ -342,7 +376,9 @@ priv struct ParsedOptions {
 priv fn flag_takes_value(name: str) -> bool {
     match std.text.ascii_lower_str(name) {
         "search" | "status" | "name" | "limit" | "app-id" | "exe" | "launch-args"
-        | "option" | "group" | "depots" | "install-dir" => true
+        | "option" | "group" | "depots" | "install-dir" | "sort" | "offset"
+        | "type" | "min-rating" | "max-rating" | "max-price-cents"
+        | "max-size-mb" | "tag" | "exclude-tag" | "released" => true
         _ => false
     }
 }
@@ -784,10 +820,412 @@ priv fn settings_show_outcome(json: bool, context: Context) -> Outcome {
     success(json, command, data, human)
 }
 
+/// Catalog summary shape: exactly the .NET `catalog search` result
+/// fields, so local and (future) online answers share one contract.
+priv fn catalog_summary_json(app: bluestar.catalog.CatalogApp) -> str {
+    let price_cents = match app.price_cents {
+        .Some(n) => "${n}"
+        .None => "null"
+    }
+    let review_percent = match app.review_percent {
+        .Some(n) => "${n}"
+        .None => "null"
+    }
+    "{\"appId\":${app.app_id},\"name\":${json_string(app.name)},\"type\":${json_string(app.app_type)},\"priceCents\":${price_cents},\"discountPercent\":${app.discount_percent},\"reviewPercent\":${review_percent},\"releaseDate\":${opt_json_string(bluestar.catalog.effective_release_date_text(app))}}"
+}
+
+priv fn opt_i64_json(value: Option<i64>) -> str {
+    match value {
+        .Some(n) => "${n}"
+        .None => "null"
+    }
+}
+
+/// Full local detail for `catalog show` (no .NET counterpart; field
+/// names follow the CLI camelCase convention).
+priv fn catalog_detail_json(app: bluestar.catalog.CatalogApp) -> str {
+    let tags: Vec<str> = []
+    for tag_id in app.tag_ids {
+        tags.push("${tag_id}")
+    }
+    "{\"appId\":${app.app_id},\"name\":${json_string(app.name)},\"type\":${json_string(app.app_type)},\"normalizedName\":${json_string(app.normalized_name)},\"compactName\":${json_string(app.compact_name)},\"lastModified\":${app.last_modified},\"priceChangeNumber\":${app.price_change_number},\"reviewPercent\":${opt_i64_json(app.review_percent)},\"reviewCount\":${opt_i64_json(app.review_count)},\"positiveReviews\":${opt_i64_json(app.positive_reviews)},\"negativeReviews\":${opt_i64_json(app.negative_reviews)},\"ratingUpdatedAt\":${opt_i64_json(app.rating_updated_at)},\"headerImageUrl\":${opt_json_string(app.header_image_url)},\"priceText\":${opt_json_string(bluestar.catalog.effective_price_text(app))},\"priceCents\":${opt_i64_json(app.price_cents)},\"discountPercent\":${app.discount_percent},\"releaseDate\":${opt_json_string(bluestar.catalog.effective_release_date_text(app))},\"releaseDateUtc\":${opt_i64_json(app.release_date_utc)},\"hasWindows\":${app.has_windows},\"hasMac\":${app.has_mac},\"hasLinux\":${app.has_linux},\"isNsfw\":${app.is_nsfw},\"hasDrm\":${app.has_drm},\"drmName\":${opt_json_string(app.drm_name)},\"hasAntiCheat\":${app.has_anticheat},\"anticheatName\":${opt_json_string(app.anticheat_name)},\"hasExternalLauncher\":${app.has_external_launcher},\"launcherName\":${opt_json_string(app.launcher_name)},\"hasAccount\":${app.has_account},\"accountName\":${opt_json_string(app.account_name)},\"hasEula\":${app.has_eula},\"eulaName\":${opt_json_string(app.eula_name)},\"dlcCount\":${opt_i64_json(app.dlc_count)},\"storageMb\":${opt_i64_json(app.storage_mb)},\"minRamMb\":${opt_i64_json(app.min_ram_mb)},\"recRamMb\":${opt_i64_json(app.rec_ram_mb)},\"minVramMb\":${opt_i64_json(app.min_vram_mb)},\"recVramMb\":${opt_i64_json(app.rec_vram_mb)},\"minCpuScore\":${opt_i64_json(app.min_cpu_score)},\"recCpuScore\":${opt_i64_json(app.rec_cpu_score)},\"minGpuScore\":${opt_i64_json(app.min_gpu_score)},\"recGpuScore\":${opt_i64_json(app.rec_gpu_score)},\"steamDeckCompat\":${app.steam_deck_compat},\"isEnriched\":${app.is_enriched},\"tagIds\":[${std.text.join(tags, ",")}]}"
+}
+
+priv fn catalog_line(app: bluestar.catalog.CatalogApp) -> str {
+    if bluestar.catalog.effective_price_text(app) is .Some(price) {
+        return "${app.app_id}  ${app.name}  ${price}"
+    }
+    "${app.app_id}  ${app.name}"
+}
+
+priv fn catalog_path_or_failure(
+    json: bool,
+    command: str,
+    context: Context,
+) -> Option<str> {
+    context.catalog_path.clone()
+}
+
+priv fn catalog_unavailable(json: bool, command: str) -> Outcome {
+    failure(
+        json,
+        command,
+        "unavailable",
+        "Local catalog is not available (no app data directory).",
+        "null",
+    )
+}
+
+priv fn catalog_error_outcome(
+    json: bool,
+    command: str,
+    error: bluestar.catalog.CatalogError,
+) -> Outcome {
+    failure(json, command, error.code, error.message, "null")
+}
+
+priv fn parse_i64_text(text: str) -> Option<i64> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let negative = trimmed.starts_with("-")
+    let digits = if negative { trimmed[1..trimmed.len()].clone() } else { trimmed.clone() }
+    if digits.len() == 0 {
+        return .None
+    }
+    let value: i64 = 0
+    for i in 0..digits.len() {
+        let byte = digits.byte(i)
+        if byte < 48 || byte > 57 {
+            return .None
+        }
+        value = value * 10 + (byte - 48).to_i64()
+    }
+    .Some(if negative { -value } else { value })
+}
+
+/// `catalog search <query...> [--limit <n>]`: same contract as the
+/// .NET command (validation order query -> availability -> limit,
+/// limit 1-50 default 10, summary shape, human lines), answered
+/// from the local catalog via `SearchCandidates`. `totalCount` is
+/// the number of local results returned; the .NET online command
+/// reports Steam's total instead (see the module header).
+priv fn catalog_search_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "catalog search"
+    let options = parse_options(tail)
+    let query = std.text.join(options.positional, " ")
+    if query.trim().len() == 0 {
+        return failure(
+            json,
+            command,
+            "missing_argument",
+            "catalog search needs a query, e.g. catalog search hades.",
+            "null",
+        )
+    }
+    let path = catalog_path_or_failure(json, command, context)
+    if path is .None {
+        return catalog_unavailable(json, command)
+    }
+    let limit: i64 = 10
+    if option_value(options, "limit") is .Some(text) {
+        match parse_i64_text(text) {
+            .Some(n) => {
+                if n < 1 || n > 50 {
+                    return failure(json, command, "invalid_option", "--limit must be between 1 and 50.", "null")
+                }
+                limit = n
+            }
+            .None => {
+                return failure(json, command, "invalid_option", "--limit must be between 1 and 50.", "null")
+            }
+        }
+    }
+    let catalog_file = path ?? ""
+    match (try bluestar.catalog.search_candidates(catalog_file, query, limit)) {
+        .Err(error) => catalog_error_outcome(json, command, error)
+        .Ok(apps) => {
+            let items: Vec<str> = []
+            let lines: Vec<str> = []
+            for app in apps {
+                items.push(catalog_summary_json(app))
+                lines.push(catalog_line(app))
+            }
+            let data = "{\"query\":${json_string(query)},\"totalCount\":${apps.len()},\"results\":[${std.text.join(items, ",")}]}"
+            let human = if apps.len() == 0 {
+                "No results for '${query}'."
+            } else {
+                std.text.join(lines, "\n")
+            }
+            success(json, command, data, human)
+        }
+    }
+}
+
+/// `catalog show <appId>`: full local detail. Validation mirrors
+/// `catalog metadata` (missing -> invalid -> unavailable ->
+/// not_found exit 3), over the local catalog.
+priv fn catalog_show_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "catalog show"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(json, command, "missing_argument", "Missing appId.", "null")
+    }
+    let text = std.text.join(options.positional, " ")
+    let app_id = bluestar.catalog.parse_app_id(text)
+    // `catalog show` takes a bare AppID, like `catalog metadata`:
+    // URLs and prefixes are not accepted here.
+    let bare = parse_i64_text(text.trim())
+    if app_id is .None || bare is .None {
+        return failure(
+            json,
+            command,
+            "invalid_argument",
+            "'${text}' is not a valid appId.",
+            "null",
+        )
+    }
+    let id = app_id ?? 0
+    let path = catalog_path_or_failure(json, command, context)
+    if path is .None {
+        return catalog_unavailable(json, command)
+    }
+    match (try bluestar.catalog.get_by_app_id(path ?? "", id)) {
+        .Err(error) => catalog_error_outcome(json, command, error)
+        .Ok(.None) => failure(
+            json,
+            command,
+            "not_found",
+            "No catalog app ${id}.",
+            "null",
+        )
+        .Ok(.Some(app)) => {
+            let release = bluestar.catalog.effective_release_date_text(app) ?? "unknown"
+            let price = bluestar.catalog.effective_price_text(app) ?? "unknown"
+            let reviews = if app.review_percent is .Some(percent) {
+                "${percent}% (${app.review_count ?? 0})"
+            } else {
+                "no reviews"
+            }
+            let human = "${app.name} (${app.app_id})\n  Type: ${app.app_type}   Release: ${release}\n  Reviews: ${reviews}   Price: ${price}"
+            success(json, command, catalog_detail_json(app), human)
+        }
+    }
+}
+
+priv fn has_flag(options: ParsedOptions, name: str) -> bool {
+    for flag in options.flags {
+        if std.text.ascii_lower_str(flag.name) == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_tag_list(text: str) -> Option<Vec<i64>> {
+    let tags: Vec<i64> = []
+    for part in text.split(",") {
+        if part.trim().len() == 0 {
+            continue
+        }
+        match parse_i64_text(part) {
+            .Some(n) => tags.push(n)
+            .None => return .None
+        }
+    }
+    .Some(tags)
+}
+
+/// `catalog explore [query...] [filters]`: faceted local query
+/// (`QueryAsync`) with the sorts and filters the catalog module
+/// supports. Usage errors are validated before availability.
+priv fn catalog_explore_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "catalog explore"
+    let options = parse_options(tail)
+    let query = bluestar.catalog.default_query(context.now_unix)
+    let term = std.text.join(options.positional, " ")
+    if term.trim().len() > 0 {
+        query.term = .Some(term)
+    }
+    if option_value(options, "sort") is .Some(sort) {
+        let normalized = std.text.ascii_lower_str(sort.trim())
+        match normalized {
+            "relevance" => query.sort_by = ""
+            "reviews" | "rating" | "reviewcount" | "released" | "modified"
+            | "name" | "price" | "discount" | "hiddengems" | "deck"
+            | "appid" | "downloads" => query.sort_by = normalized
+            _ => {
+                return failure(
+                    json,
+                    command,
+                    "invalid_option",
+                    "Unknown sort '${sort}'. Valid: relevance, reviews, reviewcount, released, modified, name, price, discount, hiddengems, deck, appid, downloads.",
+                    "null",
+                )
+            }
+        }
+    }
+    if has_flag(options, "ascending") {
+        query.descending = false
+    }
+    if option_value(options, "limit") is .Some(text) {
+        match parse_i64_text(text) {
+            .Some(n) => {
+                if n < 1 || n > 100 {
+                    return failure(json, command, "invalid_option", "--limit must be between 1 and 100.", "null")
+                }
+                query.limit = n
+            }
+            .None => {
+                return failure(json, command, "invalid_option", "--limit must be between 1 and 100.", "null")
+            }
+        }
+    }
+    if option_value(options, "offset") is .Some(text) {
+        match parse_i64_text(text) {
+            .Some(n) => {
+                if n < 0 {
+                    return failure(json, command, "invalid_option", "--offset must be 0 or greater.", "null")
+                }
+                query.offset = n
+            }
+            .None => {
+                return failure(json, command, "invalid_option", "--offset must be 0 or greater.", "null")
+            }
+        }
+    }
+    if option_value(options, "type") is .Some(kind) {
+        match std.text.ascii_lower_str(kind.trim()) {
+            "games" | "game" => query.app_types = "998"
+            "software" => query.app_types = "994"
+            "all" => query.app_types = "998,994"
+            _ => {
+                return failure(
+                    json,
+                    command,
+                    "invalid_option",
+                    "Unknown type '${kind}'. Valid: games, software, all.",
+                    "null",
+                )
+            }
+        }
+    }
+    if option_value(options, "min-rating") is .Some(text) {
+        match parse_i64_text(text) {
+            .Some(n) => query.min_rating_percent = .Some(n)
+            .None => {
+                return failure(json, command, "invalid_option", "--min-rating must be a number.", "null")
+            }
+        }
+    }
+    if option_value(options, "max-rating") is .Some(text) {
+        match parse_i64_text(text) {
+            .Some(n) => query.max_rating_percent = .Some(n)
+            .None => {
+                return failure(json, command, "invalid_option", "--max-rating must be a number.", "null")
+            }
+        }
+    }
+    if option_value(options, "max-price-cents") is .Some(text) {
+        match parse_i64_text(text) {
+            .Some(n) => query.max_price_cents = .Some(n)
+            .None => {
+                return failure(json, command, "invalid_option", "--max-price-cents must be a number.", "null")
+            }
+        }
+    }
+    if option_value(options, "max-size-mb") is .Some(text) {
+        match parse_i64_text(text) {
+            .Some(n) => query.max_size_mb = .Some(n)
+            .None => {
+                return failure(json, command, "invalid_option", "--max-size-mb must be a number.", "null")
+            }
+        }
+    }
+    if option_value(options, "tag") is .Some(text) {
+        match parse_tag_list(text) {
+            .Some(tags) => query.included_tag_ids = tags
+            .None => {
+                return failure(json, command, "invalid_option", "--tag must be a comma-separated list of tag ids.", "null")
+            }
+        }
+    }
+    if option_value(options, "exclude-tag") is .Some(text) {
+        match parse_tag_list(text) {
+            .Some(tags) => query.excluded_tag_ids = tags
+            .None => {
+                return failure(json, command, "invalid_option", "--exclude-tag must be a comma-separated list of tag ids.", "null")
+            }
+        }
+    }
+    if option_value(options, "released") is .Some(text) {
+        match std.text.ascii_lower_str(text.trim()) {
+            "true" => query.released = .Some(true)
+            "false" => query.released = .Some(false)
+            _ => {
+                return failure(json, command, "invalid_option", "--released must be true or false.", "null")
+            }
+        }
+    }
+    if has_flag(options, "hide-adult") {
+        query.hide_adult = .Some(true)
+    }
+    if has_flag(options, "no-drm") {
+        query.no_drm = .Some(true)
+    }
+    if has_flag(options, "discounted") {
+        query.discounted_only = .Some(true)
+    }
+    if has_flag(options, "windows") {
+        query.has_windows = .Some(true)
+    }
+    if has_flag(options, "mac") {
+        query.has_mac = .Some(true)
+    }
+    if has_flag(options, "linux") {
+        query.has_linux = .Some(true)
+    }
+    let path = catalog_path_or_failure(json, command, context)
+    if path is .None {
+        return catalog_unavailable(json, command)
+    }
+    match (try bluestar.catalog.query(path ?? "", query)) {
+        .Err(error) => catalog_error_outcome(json, command, error)
+        .Ok(result) => {
+            let items: Vec<str> = []
+            let lines: Vec<str> = []
+            for app in result.items {
+                items.push(catalog_summary_json(app))
+                lines.push(catalog_line(app))
+            }
+            let data = "{\"totalCount\":${result.total_count},\"hiddenCount\":${result.hidden_count},\"offset\":${query.offset},\"limit\":${query.limit},\"results\":[${std.text.join(items, ",")}]}"
+            let human = if result.items.len() == 0 {
+                "No results."
+            } else {
+                std.text.join(lines, "\n")
+            }
+            success(json, command, data, human)
+        }
+    }
+}
+
 /// Runs one CLI invocation. A leading `cli`/`--cli` is accepted like the
 /// current executable, `--json` may appear anywhere, and the hosted
 /// `--depotdownloader` mode answers `not_ported` until the engine lands.
-pub fn dispatch(args: Vec<str>, context: Context) -> Outcome {
+pub fn dispatch(args: Vec<str>, context: Context) -> Outcome needs { std.sys.Fs } {
     let json: bool = false
     for arg in args {
         if arg == "--json" {
@@ -831,7 +1269,8 @@ pub fn dispatch(args: Vec<str>, context: Context) -> Outcome {
         _ => {
             if canonical_command(group, verb) is .Some(command) {
                 let tail: Vec<str> = []
-                for i in 2..rest.len() {
+                let tail_start: u64 = if group == "search" { 1 } else { 2 }
+                for i in tail_start..rest.len() {
                     tail.push(rest[i].clone())
                 }
                 match command {
@@ -840,6 +1279,9 @@ pub fn dispatch(args: Vec<str>, context: Context) -> Outcome {
                     "depots list" => return depots_list_outcome(json, tail, context)
                     "dlc list" => return dlc_list_outcome(json, tail, context)
                     "settings show" => return settings_show_outcome(json, context)
+                    "catalog search" => return catalog_search_outcome(json, tail, context)
+                    "catalog show" => return catalog_show_outcome(json, tail, context)
+                    "catalog explore" => return catalog_explore_outcome(json, tail, context)
                     _ => {}
                 }
                 if command == "blu activate" {
@@ -874,6 +1316,10 @@ priv fn test_context() -> Context {
         instances: .Some([]),
         instances_error: .None,
         settings: .Some(bluestar.storage.default_settings()),
+        catalog_path: .None,
+        catalog_count: .None,
+        catalog_snapshot_version: .None,
+        now_unix: 1798588800,
     }
 }
 
@@ -892,6 +1338,18 @@ priv fn fixture_context() -> Context fails { bluestar.storage.StorageError } {
         ]),
         instances_error: .None,
         settings: .Some(bluestar.storage.parse_settings(bluestar.storage.fixtures.SETTINGS_JSON)?),
+        catalog_path: .None,
+        catalog_count: .None,
+        catalog_snapshot_version: .None,
+        now_unix: 1798588800,
+    }
+}
+
+/// Dispatch under an in-memory filesystem for tests: catalog
+/// commands see no catalog file unless a test creates one.
+priv fn dispatch_test(args: Vec<str>, context: Context) -> Outcome {
+    provide { std.sys.MemFs } {
+        dispatch(args, context)
     }
 }
 
@@ -910,44 +1368,44 @@ test "exit codes follow the contract" {
 }
 
 test "version human and json" {
-    let human = dispatch(["version"], test_context())
+    let human = dispatch_test(["version"], test_context())
     assert human.exit_code == 0
     assert human.stdout == "BlueStar 1.9.1 (cli v1)"
     assert human.stderr == ""
-    let json = dispatch(["cli", "version", "--json"], test_context())
+    let json = dispatch_test(["cli", "version", "--json"], test_context())
     assert json.exit_code == 0
     assert json.stdout == "{\"ok\":true,\"command\":\"version\",\"data\":{\"blueStar\":\"1.9.1\",\"cli\":1}}"
-    let flag = dispatch(["--version", "--json"], test_context())
+    let flag = dispatch_test(["--version", "--json"], test_context())
     assert flag.stdout == json.stdout
 }
 
 test "help lists every group" {
-    let human = dispatch(["help"], test_context())
+    let human = dispatch_test(["help"], test_context())
     assert human.exit_code == 0
     assert human.stdout.contains("instances list")
     assert human.stdout.contains("blu status | blu activate")
     assert human.stdout.contains("Exit codes: 0 ok, 1 error, 2 usage/confirmation required, 3 not found/ambiguous.")
-    let json = dispatch(["--help", "--json"], test_context())
+    let json = dispatch_test(["--help", "--json"], test_context())
     assert json.exit_code == 0
     assert json.stdout.starts_with("{\"ok\":true,\"command\":\"help\",\"data\":{\"usage\":[")
-    assert known_commands().len() == 52
+    assert known_commands().len() == 54
 }
 
 test "doctor reports real fields and nulls for unported ones" {
-    let human = dispatch(["doctor"], test_context())
+    let human = dispatch_test(["doctor"], test_context())
     assert human.exit_code == 0
     assert human.stdout.contains("BlueStar 1.9.1 on Linux (X64)")
     assert human.stdout.contains("App data: /home/valen/.config/BlueStar")
     assert human.stdout.contains("Steam: not ported yet")
     assert human.stdout.contains("Instances: 0 (0 ready)")
-    let json = dispatch(["doctor", "--json"], test_context())
+    let json = dispatch_test(["doctor", "--json"], test_context())
     assert json.stdout.contains("\"appData\":\"/home/valen/.config/BlueStar\"")
     assert json.stdout.contains("\"steamInstalled\":null")
     assert json.stdout.contains("\"instanceCount\":0")
     assert json.stdout.contains("\"readyCount\":0")
     assert json.stdout.contains("\"instances\":true")
     assert json.stdout.contains("\"blu\":null")
-    let no_home = dispatch(["doctor", "--json"], Context {
+    let no_home = dispatch_test(["doctor", "--json"], Context {
         os_name: "Windows",
         architecture: "X64",
         app_data: .None,
@@ -956,6 +1414,10 @@ test "doctor reports real fields and nulls for unported ones" {
         instances: .None,
         instances_error: .None,
         settings: .None,
+        catalog_path: .None,
+        catalog_count: .None,
+        catalog_snapshot_version: .None,
+        now_unix: 1798588800,
     })
     assert no_home.stdout.contains("\"appData\":null")
     assert no_home.stdout.contains("\"instanceCount\":null")
@@ -964,21 +1426,21 @@ test "doctor reports real fields and nulls for unported ones" {
 
 test "known but unported commands fail structured, never false success" {
     let groups: Vec<str> = [
-        "instances launch", "downloads start", "catalog search", "emulator deploy",
+        "instances launch", "downloads start", "catalog suggest", "catalog metadata", "emulator deploy",
         "dlc status", "mods list", "blu status", "shortcuts add", "settings set",
         "updates check", "engine detect", "prerequisites check", "downloads list",
         "refix show", "workshop info",
     ]
     for command in groups {
         let parts = command.split(" ")
-        let outcome = dispatch([parts[0].clone(), parts[1].clone(), "--json"], test_context())
+        let outcome = dispatch_test([parts[0].clone(), parts[1].clone(), "--json"], test_context())
         assert outcome.exit_code == 1
         assert outcome.stdout == ""
         assert outcome.stderr.contains("\"ok\":false")
         assert outcome.stderr.contains("\"code\":\"not_ported\"")
         assert outcome.stderr.contains("\"command\":\"${command}\"")
     }
-    let human = dispatch(["downloads", "list"], test_context())
+    let human = dispatch_test(["downloads", "list"], test_context())
     assert human.exit_code == 1
     assert human.stderr == "error [not_ported]: Command 'downloads list' is not ported to Blood yet."
 }
@@ -990,37 +1452,37 @@ test "aliases resolve to canonical commands" {
     assert canonical_command("shortcut", "add") == .Some("shortcuts add")
     assert canonical_command("search", "") == .Some("catalog search")
     assert canonical_command("instances", "explode") == .None
-    let outcome = dispatch(["search", "half-life", "--json"], test_context())
+    let outcome = dispatch_test(["search", "half-life", "--json"], test_context())
     assert outcome.stderr.contains("\"command\":\"catalog search\"")
 }
 
 test "unknown command is a usage error" {
-    let outcome = dispatch(["frobnicate", "now", "--json"], test_context())
+    let outcome = dispatch_test(["frobnicate", "now", "--json"], test_context())
     assert outcome.exit_code == 2
     assert outcome.stderr.contains("\"code\":\"unknown_command\"")
     assert outcome.stderr.contains("Unknown command 'frobnicate now'. Run 'BlueStar cli help' for the command list.")
-    let human = dispatch(["frobnicate"], test_context())
+    let human = dispatch_test(["frobnicate"], test_context())
     assert human.exit_code == 2
     assert human.stderr.starts_with("error [unknown_command]:")
 }
 
 test "blu activate rejects codes as arguments before anything else" {
-    let with_code = dispatch(["blu", "activate", "ABCD-1234", "--json"], test_context())
+    let with_code = dispatch_test(["blu", "activate", "ABCD-1234", "--json"], test_context())
     assert with_code.exit_code == 2
     assert with_code.stderr.contains("\"code\":\"usage\"")
     assert with_code.stderr.contains("Codes are never accepted as arguments")
-    let clean = dispatch(["blu", "activate", "--json"], test_context())
+    let clean = dispatch_test(["blu", "activate", "--json"], test_context())
     assert clean.exit_code == 1
     assert clean.stderr.contains("\"code\":\"not_ported\"")
 }
 
 test "repl and depotdownloader modes are honestly not ported" {
-    let repl = dispatch([], test_context())
+    let repl = dispatch_test([], test_context())
     assert repl.exit_code == 1
     assert repl.stderr.contains("not_ported")
-    let repl_json = dispatch(["cli", "--json"], test_context())
+    let repl_json = dispatch_test(["cli", "--json"], test_context())
     assert repl_json.stderr.contains("\"code\":\"not_ported\"")
-    let engine = dispatch(["--depotdownloader", "-app", "730"], test_context())
+    let engine = dispatch_test(["--depotdownloader", "-app", "730"], test_context())
     assert engine.exit_code == 1
     assert engine.stderr.contains("DepotDownloader engine is not ported")
 }
@@ -1036,7 +1498,7 @@ test "json escaping" {
 
 test "instances list reads the storage snapshot" {
     let context = fixture_context()?
-    let json = dispatch(["instances", "list", "--json"], context)
+    let json = dispatch_test(["instances", "list", "--json"], context)
     assert json.exit_code == 0
     assert json.stdout.contains("\"count\":3")
     // Sorted by name, summary shape matches the .NET CLI.
@@ -1045,17 +1507,17 @@ test "instances list reads the storage snapshot" {
     assert json.stdout.contains("\"status\":\"Error\"")
     // The depot key never reaches CLI output.
     assert !json.stdout.contains("0000000000000000000000000000000000000000000000000000000000000000")
-    let human = dispatch(["instances", "list"], context)
+    let human = dispatch_test(["instances", "list"], context)
     assert human.stdout.contains("Fixture Ready Game  (app 999001, Ready, 26.1h played)")
     assert human.stdout.contains("Fixture Roto Ñandú  (app 999201, Error, 42m played)")
-    let filtered = dispatch(["instances", "list", "--status", "ready", "--json"], context)
+    let filtered = dispatch_test(["instances", "list", "--status", "ready", "--json"], context)
     assert filtered.stdout.contains("\"count\":1")
-    let searched = dispatch(["instances", "list", "--search=roto", "--json"], context)
+    let searched = dispatch_test(["instances", "list", "--search=roto", "--json"], context)
     assert searched.stdout.contains("\"count\":1")
     assert searched.stdout.contains("Fixture Roto")
-    let empty = dispatch(["instances", "list", "--search", "nothing", "--json"], context)
+    let empty = dispatch_test(["instances", "list", "--search", "nothing", "--json"], context)
     assert empty.stdout.contains("\"count\":0")
-    let bad_status = dispatch(["instances", "list", "--status", "Bogus", "--json"], context)
+    let bad_status = dispatch_test(["instances", "list", "--status", "Bogus", "--json"], context)
     assert bad_status.exit_code == 2
     assert bad_status.stderr.contains("\"code\":\"invalid_option\"")
     assert bad_status.stderr.contains("Valid: NotInstalled, Downloading, Ready, Error, Updating, Running.")
@@ -1063,7 +1525,7 @@ test "instances list reads the storage snapshot" {
 
 test "instances show resolves id, exact name and substring" {
     let context = fixture_context()?
-    let by_name = dispatch(["instances", "show", "Fixture Ready Game", "--json"], context)
+    let by_name = dispatch_test(["instances", "show", "Fixture Ready Game", "--json"], context)
     assert by_name.exit_code == 0
     assert by_name.stdout.contains("\"installPath\":\"/home/fixture/Games/Fixture Ready Game\"")
     assert by_name.stdout.contains("\"executablePath\":\"FixtureReady.exe\"")
@@ -1071,62 +1533,62 @@ test "instances show resolves id, exact name and substring" {
     assert by_name.stdout.contains("\"createdAt\":\"2026-12-01T10:30:00.0000000+00:00\"")
     assert by_name.stdout.contains("\"updatedAt\":\"2026-12-20T18:45:30.0000000-03:00\"")
     assert by_name.stdout.contains("\"running\":false,\"processId\":null")
-    let by_id = dispatch(
+    let by_id = dispatch_test(
         ["games", "show", "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", "--json"],
         context,
     )
     assert by_id.exit_code == 0
     assert by_id.stdout.contains("Fixture Pending Game")
-    let human = dispatch(["instances", "show", "Fixture Ready"], context)
+    let human = dispatch_test(["instances", "show", "Fixture Ready"], context)
     assert human.stdout.contains("Fixture Ready Game (11111111-2222-3333-4444-555555555555)")
     assert human.stdout.contains("Playtime: 26.1h played   Last played: 2026-12-29 21:15:00Z")
-    let ambiguous = dispatch(["instances", "show", "Fixture", "--json"], context)
+    let ambiguous = dispatch_test(["instances", "show", "Fixture", "--json"], context)
     assert ambiguous.exit_code == 3
     assert ambiguous.stderr.contains("\"code\":\"ambiguous_instance\"")
     assert ambiguous.stderr.contains("matches 3 instances")
     assert ambiguous.stderr.contains("\"candidates\":[")
-    let missing = dispatch(["instances", "show", "Nope", "--json"], context)
+    let missing = dispatch_test(["instances", "show", "Nope", "--json"], context)
     assert missing.exit_code == 3
     assert missing.stderr.contains("\"code\":\"instance_not_found\"")
-    let no_ref = dispatch(["instances", "show"], context)
+    let no_ref = dispatch_test(["instances", "show"], context)
     assert no_ref.exit_code == 2
     assert no_ref.stderr == "error [missing_argument]: Missing instance ref."
 }
 
 test "depots list and dlc list read the instance record" {
     let context = fixture_context()?
-    let depots = dispatch(["depots", "list", "Fixture Ready", "--json"], context)
+    let depots = dispatch_test(["depots", "list", "Fixture Ready", "--json"], context)
     assert depots.exit_code == 0
     assert depots.stdout.contains("\"count\":2")
     assert depots.stdout.contains("\"depotId\":999002,\"manifestId\":\"12345678901234567890\"")
     assert depots.stdout.contains("\"preselected\":true")
     assert depots.stdout.contains("downloads start 11111111-2222-3333-4444-555555555555 --wait")
     assert !depots.stdout.contains("depotKey")
-    let depots_human = dispatch(["depots", "list", "Fixture Ready"], context)
+    let depots_human = dispatch_test(["depots", "list", "Fixture Ready"], context)
     assert depots_human.stdout.contains("[x] 999002  Fixture Ready Game Base  Windows  5368709120 bytes")
     assert depots_human.stdout.contains("[ ] 999003  DLC  Linux  104857600 bytes")
-    let no_depots = dispatch(["depots", "list", "Fixture Pending"], context)
+    let no_depots = dispatch_test(["depots", "list", "Fixture Pending"], context)
     assert no_depots.stdout == "Fixture Pending Game: no depots resolved yet."
-    let dlc = dispatch(["dlc", "list", "Fixture Ready", "--json"], context)
+    let dlc = dispatch_test(["dlc", "list", "Fixture Ready", "--json"], context)
     assert dlc.exit_code == 0
     assert dlc.stdout.contains("\"appId\":999010,\"name\":\"Fixture Ready Game - Expansion\",\"isInstalled\":true")
     assert dlc.stdout.contains("\"dlcUnlockerInstalled\":true,\"dlcUnlockerMethod\":\"SmokeAPI\"")
-    let dlc_human = dispatch(["dlc", "list", "Fixture Ready"], context)
+    let dlc_human = dispatch_test(["dlc", "list", "Fixture Ready"], context)
     assert dlc_human.stdout == "999010  Fixture Ready Game - Expansion  (installed)"
-    let no_dlc = dispatch(["dlc", "list", "Fixture Pending"], context)
+    let no_dlc = dispatch_test(["dlc", "list", "Fixture Pending"], context)
     assert no_dlc.stdout == "No DLC recorded for Fixture Pending Game."
 }
 
 test "settings show redacts secrets" {
     let context = fixture_context()?
-    let json = dispatch(["settings", "show", "--json"], context)
+    let json = dispatch_test(["settings", "show", "--json"], context)
     assert json.exit_code == 0
     assert json.stdout == "{\"ok\":true,\"command\":\"settings show\",\"data\":{\"language\":\"es\",\"lastInstallDirectory\":\"/home/fixture/Games\",\"defaultDownloadDirectory\":\"/home/fixture/Games\",\"deleteDepotsAfterInstall\":false,\"showNsfwContent\":true,\"showDrmContent\":false,\"apiKeyConfigured\":true}}"
     assert !json.stdout.contains("FIXTURE-FAKE")
-    let human = dispatch(["settings", "show"], context)
+    let human = dispatch_test(["settings", "show"], context)
     assert human.stdout == "Language: es\nDownload directory: /home/fixture/Games\nAPI key configured: yes"
     assert !human.stdout.contains("FIXTURE-FAKE")
-    let doctor = dispatch(["doctor", "--json"], context)
+    let doctor = dispatch_test(["doctor", "--json"], context)
     assert doctor.stdout.contains("\"instanceCount\":3")
     assert doctor.stdout.contains("\"readyCount\":1")
 }
@@ -1141,11 +1603,47 @@ test "reading commands without a snapshot fail honestly" {
         instances: .None,
         instances_error: .None,
         settings: .None,
+        catalog_path: .None,
+        catalog_count: .None,
+        catalog_snapshot_version: .None,
+        now_unix: 1798588800,
     }
-    let list = dispatch(["instances", "list", "--json"], context)
+    let list = dispatch_test(["instances", "list", "--json"], context)
     assert list.exit_code == 1
     assert list.stderr.contains("\"code\":\"unavailable\"")
-    let settings = dispatch(["settings", "show", "--json"], context)
+    let settings = dispatch_test(["settings", "show", "--json"], context)
     assert settings.exit_code == 1
     assert settings.stderr.contains("Settings are not available in this host.")
+}
+
+test "catalog commands without a catalog fail unavailable, online stay not_ported" {
+    let search = dispatch_test(["catalog", "search", "hades", "--json"], test_context())
+    assert search.exit_code == 1
+    assert search.stderr.contains("\"code\":\"unavailable\"")
+    assert search.stderr.contains("\"command\":\"catalog search\"")
+    let no_query = dispatch_test(["catalog", "search", "--json"], test_context())
+    assert no_query.exit_code == 2
+    assert no_query.stderr.contains("catalog search needs a query, e.g. catalog search hades.")
+    let show = dispatch_test(["catalog", "show", "730", "--json"], test_context())
+    assert show.exit_code == 1
+    assert show.stderr.contains("\"code\":\"unavailable\"")
+    let bad_show = dispatch_test(["catalog", "show", "abc", "--json"], test_context())
+    assert bad_show.exit_code == 2
+    assert bad_show.stderr.contains("\"code\":\"invalid_argument\"")
+    assert bad_show.stderr.contains("'abc' is not a valid appId.")
+    let no_show = dispatch_test(["catalog", "show"], test_context())
+    assert no_show.exit_code == 2
+    assert no_show.stderr == "error [missing_argument]: Missing appId."
+    let explore = dispatch_test(["catalog", "explore", "--sort", "bogus", "--json"], test_context())
+    assert explore.exit_code == 2
+    assert explore.stderr.contains("\"code\":\"invalid_option\"")
+    for command in ["catalog suggest", "catalog metadata", "catalog dlc", "catalog events", "catalog tags"] {
+        let parts = command.split(" ")
+        let outcome = dispatch_test([parts[0].clone(), parts[1].clone(), "--json"], test_context())
+        assert outcome.exit_code == 1
+        assert outcome.stderr.contains("\"code\":\"not_ported\"")
+    }
+    let doctor = dispatch_test(["doctor", "--json"], test_context())
+    assert doctor.stdout.contains("\"catalogCount\":null")
+    assert doctor.stdout.contains("\"catalog\":true")
 }

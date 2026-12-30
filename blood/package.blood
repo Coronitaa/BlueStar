@@ -4,6 +4,9 @@ Package {
     src: "src"
     entry: "bluestar.main"
     toolchain: "0.0.28"
-    caps: [.Env, .Fs, .Stdio]
-    test_caps: [.Env, .Fs, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Random, .Stdio]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
 }

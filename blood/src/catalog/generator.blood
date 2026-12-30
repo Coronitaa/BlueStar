@@ -1,0 +1,742 @@
+/// Catalog generator (writer side), ported from
+/// `LocalCatalogRepository.InitializeAsync`/`UpsertAppsAsync`/
+/// `SetMetadataAsync` and the packaging phases of
+/// `BlueStar.CatalogBuilder`: schema creation/migration, upserts
+/// with the same conflict rules, metadata, header-URL nulling, FTS
+/// rebuild, journal-mode switch, zstd compression and manifest
+/// emission. The output assets are the ones the weekly workflow
+/// publishes (`catalog.sqlite`, `catalog.sqlite.zst`,
+/// `catalog-manifest.json`) and the .NET app consumes unchanged.
+///
+/// Ingestion/enrichment that needs the network (Steam GetAppList,
+/// Store Browse, PICS/SteamKit2, community-stats fetching) is not
+/// in this module: the builder tool declares those modes and fails
+/// honestly until the HTTP/Steam slice lands. Everything that
+/// turns already-fetched data into assets lives here and is
+/// fixture-tested against the .NET generator.
+namespace bluestar.catalog
+
+priv fn write_failure(message: str) -> CatalogError {
+    CatalogError { code: "error", message: message.clone() }
+}
+
+priv fn open_writer(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { CatalogError } {
+    match (try bsqlite.Database.open_rw(path)) {
+        .Ok(db) => db
+        .Err(error) => fail write_failure("Catalog database could not be opened for writing: ${error}")
+    }
+}
+
+priv fn exec_sql(
+    mut db: bsqlite.Database,
+    sql: str,
+) needs { std.sys.Fs } fails { CatalogError } {
+    match (try db.exec(sql)) {
+        .Ok(_) => {}
+        .Err(error) => fail write_failure("Catalog SQL failed: ${error}")
+    }
+}
+
+priv fn exec_sql_label(
+    mut db: bsqlite.Database,
+    label: str,
+    sql: str,
+) needs { std.sys.Fs } fails { CatalogError } {
+    match (try db.exec(sql)) {
+        .Ok(_) => {}
+        .Err(error) => fail write_failure("Catalog SQL failed (${label}): ${error}")
+    }
+}
+
+priv fn exec_params_sql(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: Vec<bsqlite.OwnedVal>,
+) needs { std.sys.Fs } fails { CatalogError } {
+    match (try db.exec_params(sql, params.view_of())) {
+        .Ok(_) => {}
+        .Err(error) => fail write_failure("Catalog SQL failed: ${error}")
+    }
+}
+
+priv const SCHEMA_TABLES: str = "
+CREATE TABLE IF NOT EXISTS apps (
+    app_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    normalized_name TEXT NOT NULL,
+    compact_name TEXT NOT NULL,
+    app_type TEXT NOT NULL,
+    last_modified INTEGER NOT NULL,
+    price_change_number INTEGER NOT NULL DEFAULT 0,
+    review_percent INTEGER,
+    review_count INTEGER,
+    positive_reviews INTEGER,
+    negative_reviews INTEGER,
+    rating_updated_at INTEGER,
+    header_image_url TEXT,
+    price_text TEXT,
+    discount_percent INTEGER NOT NULL DEFAULT 0,
+    release_date_text TEXT,
+    has_windows INTEGER NOT NULL DEFAULT 1,
+    has_mac INTEGER NOT NULL DEFAULT 0,
+    has_linux INTEGER NOT NULL DEFAULT 0,
+    is_nsfw INTEGER NOT NULL DEFAULT 0,
+    has_drm INTEGER NOT NULL DEFAULT 0,
+    has_external_launcher INTEGER NOT NULL DEFAULT 0,
+    tag_ids TEXT,
+    release_date_utc INTEGER,
+    price_cents INTEGER,
+    drm_name TEXT,
+    launcher_name TEXT,
+    dlc_count INTEGER NOT NULL DEFAULT 0,
+    anticheat_name TEXT,
+    account_name TEXT,
+    eula_name TEXT,
+    is_enriched INTEGER NOT NULL DEFAULT 0,
+    storage_mb INTEGER,
+    min_ram_mb INTEGER,
+    rec_ram_mb INTEGER,
+    min_vram_mb INTEGER,
+    rec_vram_mb INTEGER,
+    min_cpu_score INTEGER,
+    rec_cpu_score INTEGER,
+    min_gpu_score INTEGER,
+    rec_gpu_score INTEGER,
+    steam_deck_compat INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS catalog_metadata (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS app_tags (
+    tag_id INTEGER NOT NULL,
+    app_id INTEGER NOT NULL,
+    PRIMARY KEY (tag_id, app_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_app_tags_app ON app_tags(app_id);
+"
+
+priv const SCHEMA_INDEXES_FTS: str = "
+CREATE INDEX IF NOT EXISTS idx_apps_normalized ON apps(normalized_name);
+CREATE INDEX IF NOT EXISTS idx_apps_compact ON apps(compact_name);
+CREATE INDEX IF NOT EXISTS idx_apps_review_percent ON apps(review_percent);
+CREATE INDEX IF NOT EXISTS idx_apps_last_modified ON apps(last_modified);
+CREATE INDEX IF NOT EXISTS idx_apps_release_utc ON apps(release_date_utc);
+CREATE INDEX IF NOT EXISTS idx_apps_price_cents ON apps(price_cents);
+CREATE INDEX IF NOT EXISTS idx_apps_type ON apps(app_type);
+CREATE INDEX IF NOT EXISTS idx_apps_windows ON apps(has_windows);
+CREATE INDEX IF NOT EXISTS idx_apps_nsfw ON apps(is_nsfw);
+CREATE INDEX IF NOT EXISTS idx_apps_drm ON apps(has_drm);
+CREATE INDEX IF NOT EXISTS idx_apps_review_count ON apps(review_count);
+CREATE INDEX IF NOT EXISTS idx_apps_discount ON apps(discount_percent);
+CREATE INDEX IF NOT EXISTS idx_apps_storage_mb ON apps(storage_mb);
+CREATE INDEX IF NOT EXISTS idx_apps_min_ram_mb ON apps(min_ram_mb);
+CREATE INDEX IF NOT EXISTS idx_apps_min_gpu_score ON apps(min_gpu_score);
+CREATE INDEX IF NOT EXISTS idx_apps_rec_ram_mb ON apps(rec_ram_mb);
+CREATE INDEX IF NOT EXISTS idx_apps_rec_gpu_score ON apps(rec_gpu_score);
+CREATE INDEX IF NOT EXISTS idx_apps_has_min_specs ON apps(app_id) WHERE min_ram_mb IS NOT NULL OR min_gpu_score IS NOT NULL OR min_cpu_score IS NOT NULL OR min_vram_mb IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_apps_has_rec_specs ON apps(app_id) WHERE rec_ram_mb IS NOT NULL OR rec_gpu_score IS NOT NULL OR rec_cpu_score IS NOT NULL OR rec_vram_mb IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_apps_deck_compat ON apps(steam_deck_compat);
+CREATE VIRTUAL TABLE IF NOT EXISTS apps_fts USING fts5(
+    name,
+    normalized_name,
+    compact_name,
+    content='apps',
+    content_rowid='app_id',
+    tokenize = 'unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER IF NOT EXISTS apps_ai AFTER INSERT ON apps BEGIN
+    INSERT INTO apps_fts(rowid, name, normalized_name, compact_name)
+    VALUES (new.app_id, new.name, new.normalized_name, new.compact_name);
+END;
+CREATE TRIGGER IF NOT EXISTS apps_ad AFTER DELETE ON apps BEGIN
+    INSERT INTO apps_fts(apps_fts, rowid, name, normalized_name, compact_name)
+    VALUES ('delete', old.app_id, old.name, old.normalized_name, old.compact_name);
+END;
+CREATE TRIGGER IF NOT EXISTS apps_au AFTER UPDATE ON apps BEGIN
+    INSERT INTO apps_fts(apps_fts, rowid, name, normalized_name, compact_name)
+    VALUES ('delete', old.app_id, old.name, old.normalized_name, old.compact_name);
+    INSERT INTO apps_fts(rowid, name, normalized_name, compact_name)
+    VALUES (new.app_id, new.name, new.normalized_name, new.compact_name);
+END;
+"
+
+/// Columns added by the `user_version < 3` migration, with the exact
+/// .NET ALTER spellings (note: no NOT NULL on three of them, unlike
+/// the fresh CREATE; preserved so migrated files match).
+priv fn migration_columns() -> Vec<str> {
+    [
+        "release_date_utc INTEGER", "price_cents INTEGER", "drm_name TEXT",
+        "launcher_name TEXT", "dlc_count INTEGER DEFAULT 0",
+        "anticheat_name TEXT", "account_name TEXT", "eula_name TEXT",
+        "is_enriched INTEGER DEFAULT 0", "storage_mb INTEGER",
+        "min_ram_mb INTEGER", "rec_ram_mb INTEGER", "min_vram_mb INTEGER",
+        "rec_vram_mb INTEGER", "min_cpu_score INTEGER",
+        "rec_cpu_score INTEGER", "min_gpu_score INTEGER",
+        "rec_gpu_score INTEGER", "steam_deck_compat INTEGER DEFAULT 0",
+    ]
+}
+
+/// FTS rebuild. bsqlite 0.0.28 rejects the FTS5 special command
+/// `INSERT INTO apps_fts(apps_fts) VALUES('rebuild')` with
+/// `Error.Unsupported` (verified against the fixture), so the
+/// equivalent is drop + recreate + populate from `apps`. The
+/// sync triggers live on `apps` and survive the drop; no app rows
+/// are written while the index is absent.
+priv fn rebuild_fts(
+    mut db: bsqlite.Database,
+) needs { std.sys.Fs } fails { CatalogError } {
+    exec_sql_label(mut db, "fts drop", "DROP TABLE IF EXISTS apps_fts")?
+    exec_sql_label(mut db, "fts create", "
+CREATE VIRTUAL TABLE apps_fts USING fts5(
+    name,
+    normalized_name,
+    compact_name,
+    content='apps',
+    content_rowid='app_id',
+    tokenize = 'unicode61 remove_diacritics 2'
+)")?
+    exec_sql_label(mut db, "fts populate", "
+INSERT INTO apps_fts(rowid, name, normalized_name, compact_name)
+SELECT app_id, name, normalized_name, compact_name FROM apps
+")?
+}
+
+/// `InitializeAsync`: create/migrate the schema in place (WAL,
+/// `user_version` 3, indexes, FTS5 + triggers, legacy backfills).
+/// Idempotent; safe on a fresh path, a current catalog, or a
+/// pre-v3 seed.
+pub fn initialize_catalog(path: str) needs { std.sys.Fs } fails { CatalogError } {
+    let db = open_writer(path)?
+    defer bsqlite.Database.close(move db)
+    exec_sql(mut db, "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?
+    exec_sql(mut db, SCHEMA_TABLES)?
+    let version_rows = run_query(mut db, "PRAGMA user_version", [])?
+    let user_version: i64 = 0
+    if version_rows.rows.len() > 0 {
+        user_version = cell_int(version_rows.rows[0], 0) ?? 0
+    }
+    if user_version < 3 {
+        for column in migration_columns() {
+            // Each ALTER is best-effort in the .NET code too (the
+            // column may already exist on a partially migrated DB).
+            match (try db.exec("ALTER TABLE apps ADD COLUMN ${column}")) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+        backfill_legacy(mut db)?
+        backfill_app_tags(mut db)?
+        exec_sql(mut db, "PRAGMA user_version = 3")?
+    }
+    exec_sql(mut db, SCHEMA_INDEXES_FTS)?
+    // Rebuild FTS when it exists but holds no documents while apps
+    // does (the .NET conditional rebuild; errors swallowed there
+    // and here).
+    let counts = run_query(
+        mut db,
+        "SELECT (SELECT COUNT(*) FROM apps), (SELECT COUNT(*) FROM apps_fts_docsize)",
+        [],
+    )?
+    if counts.rows.len() > 0 {
+        let apps_count = cell_int(counts.rows[0], 0) ?? 0
+        let fts_count = cell_int(counts.rows[0], 1) ?? 0
+        if apps_count > 0 && fts_count == 0 {
+            match (try rebuild_fts(mut db)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+}
+
+/// Legacy backfill: derive `release_date_utc`/`price_cents` from
+/// their text forms where missing (both fields are written, as in
+/// the .NET migration).
+priv fn backfill_legacy(
+    mut db: bsqlite.Database,
+) needs { std.sys.Fs } fails { CatalogError } {
+    // .NET quirk preserved: both columns are re-derived from their
+    // text forms and overwritten, even the one that was already set.
+    let rows = run_query(
+        mut db,
+        "SELECT app_id, release_date_text, price_text FROM apps WHERE (release_date_utc IS NULL AND release_date_text IS NOT NULL AND release_date_text != '') OR (price_cents IS NULL AND price_text IS NOT NULL AND price_text != '')",
+        [],
+    )?
+    for row in rows.rows {
+        let app_id = cell_int(row, 0) ?? 0
+        let derived_release = parse_release_utc(cell_text(row, 1))
+        let derived_price = parse_price_cents(cell_text(row, 2))
+        exec_params_sql(
+            mut db,
+            "UPDATE apps SET release_date_utc = ?, price_cents = ? WHERE app_id = ?",
+            [
+                opt_int_val(derived_release),
+                opt_int_val(derived_price),
+                bsqlite.OwnedVal.Int(app_id),
+            ],
+        )?
+    }
+}
+
+/// `BackfillAppTagsIfNeededAsync`: fill `app_tags` from the CSV
+/// column, only when the table is empty.
+priv fn backfill_app_tags(
+    mut db: bsqlite.Database,
+) needs { std.sys.Fs } fails { CatalogError } {
+    let existing = run_query(mut db, "SELECT COUNT(*) FROM app_tags", [])?
+    if existing.rows.len() > 0 && (cell_int(existing.rows[0], 0) ?? 0) > 0 {
+        return
+    }
+    let rows = run_query(
+        mut db,
+        "SELECT app_id, tag_ids FROM apps WHERE tag_ids IS NOT NULL AND tag_ids != ''",
+        [],
+    )?
+    for row in rows.rows {
+        let app_id = cell_int(row, 0) ?? 0
+        for tag_id in parse_tag_csv(cell_text(row, 1)) {
+            exec_params_sql(
+                mut db,
+                "INSERT OR IGNORE INTO app_tags(tag_id, app_id) VALUES (?, ?)",
+                [bsqlite.OwnedVal.Int(tag_id), bsqlite.OwnedVal.Int(app_id)],
+            )?
+        }
+    }
+}
+
+priv fn opt_int_val(value: Option<i64>) -> bsqlite.OwnedVal {
+    match value {
+        .Some(n) => bsqlite.OwnedVal.Int(n)
+        .None => bsqlite.OwnedVal.Null
+    }
+}
+
+priv fn opt_text_val(value: Option<str>) -> bsqlite.OwnedVal {
+    match value {
+        .Some(text) => bsqlite.OwnedVal.text(text)
+        .None => bsqlite.OwnedVal.Null
+    }
+}
+
+priv const UPSERT_SQL: str = "
+INSERT INTO apps (
+    app_id, name, normalized_name, compact_name, app_type, last_modified,
+    price_change_number, review_percent, review_count, positive_reviews,
+    negative_reviews, rating_updated_at, header_image_url, price_text,
+    discount_percent, release_date_text, has_windows, has_mac, has_linux,
+    is_nsfw, has_drm, has_external_launcher, tag_ids, release_date_utc, price_cents,
+    drm_name, launcher_name, dlc_count, anticheat_name, account_name, eula_name, is_enriched
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(app_id) DO UPDATE SET
+    name = excluded.name,
+    normalized_name = excluded.normalized_name,
+    compact_name = excluded.compact_name,
+    app_type = excluded.app_type,
+    last_modified = excluded.last_modified,
+    price_change_number = excluded.price_change_number,
+    review_percent = COALESCE(excluded.review_percent, apps.review_percent),
+    review_count = COALESCE(excluded.review_count, apps.review_count),
+    positive_reviews = COALESCE(excluded.positive_reviews, apps.positive_reviews),
+    negative_reviews = COALESCE(excluded.negative_reviews, apps.negative_reviews),
+    rating_updated_at = COALESCE(excluded.rating_updated_at, apps.rating_updated_at),
+    header_image_url = COALESCE(excluded.header_image_url, apps.header_image_url),
+    price_text = COALESCE(excluded.price_text, apps.price_text),
+    discount_percent = excluded.discount_percent,
+    release_date_text = COALESCE(excluded.release_date_text, apps.release_date_text),
+    has_windows = excluded.has_windows,
+    has_mac = excluded.has_mac,
+    has_linux = excluded.has_linux,
+    is_nsfw = excluded.is_nsfw,
+    has_drm = CASE WHEN excluded.has_drm = 1 OR (excluded.drm_name IS NOT NULL AND excluded.drm_name != '') THEN 1 ELSE apps.has_drm END,
+    has_external_launcher = CASE WHEN excluded.has_external_launcher = 1 OR (excluded.launcher_name IS NOT NULL AND excluded.launcher_name != '') THEN 1 ELSE apps.has_external_launcher END,
+    drm_name = COALESCE(excluded.drm_name, apps.drm_name),
+    launcher_name = COALESCE(excluded.launcher_name, apps.launcher_name),
+    dlc_count = CASE WHEN excluded.dlc_count > 0 THEN excluded.dlc_count ELSE apps.dlc_count END,
+    anticheat_name = COALESCE(excluded.anticheat_name, apps.anticheat_name),
+    account_name = COALESCE(excluded.account_name, apps.account_name),
+    eula_name = COALESCE(excluded.eula_name, apps.eula_name),
+    is_enriched = CASE WHEN excluded.is_enriched = 1 THEN 1 ELSE apps.is_enriched END,
+    tag_ids = COALESCE(excluded.tag_ids, apps.tag_ids),
+    release_date_utc = COALESCE(excluded.release_date_utc, apps.release_date_utc),
+    price_cents = COALESCE(excluded.price_cents, apps.price_cents)
+"
+
+/// `UpsertAppsAsync`: one transaction, identical conflict rules
+/// (identity fields overwrite, enrichment is preserved via COALESCE,
+/// DRM/launcher flags only rise, tag table resynced when tags are
+/// present). Name keys, release UTC and price cents are derived
+/// when the caller leaves them empty, exactly like the .NET code.
+/// Specs/deck columns are not touched (separate update paths).
+pub fn upsert_apps(
+    path: str,
+    apps: Vec<CatalogApp>,
+) needs { std.sys.Fs } fails { CatalogError } {
+    initialize_catalog(path)?
+    let db = open_writer(path)?
+    defer bsqlite.Database.close(move db)
+    exec_sql(mut db, "BEGIN")?
+    for app in apps {
+        let normalized = if app.normalized_name.trim().len() > 0 {
+            app.normalized_name.clone()
+        } else {
+            normalize_name(app.name)
+        }
+        let compact = if app.compact_name.trim().len() > 0 {
+            app.compact_name.clone()
+        } else {
+            compact_key(app.name)
+        }
+        let release_utc = if app.release_date_utc is .Some(_) {
+            app.release_date_utc
+        } else {
+            parse_release_utc(app.release_date_text)
+        }
+        let price_cents = if app.price_cents is .Some(_) {
+            app.price_cents
+        } else {
+            parse_price_cents(app.price_text)
+        }
+        exec_params_sql(mut db, UPSERT_SQL, [
+            bsqlite.OwnedVal.Int(app.app_id.to_i64()),
+            bsqlite.OwnedVal.text(app.name),
+            bsqlite.OwnedVal.text(normalized),
+            bsqlite.OwnedVal.text(compact),
+            bsqlite.OwnedVal.text(app.app_type),
+            bsqlite.OwnedVal.Int(app.last_modified),
+            bsqlite.OwnedVal.Int(app.price_change_number.to_i64()),
+            opt_int_val(app.review_percent),
+            opt_int_val(app.review_count),
+            opt_int_val(app.positive_reviews),
+            opt_int_val(app.negative_reviews),
+            opt_int_val(app.rating_updated_at),
+            opt_text_val(app.header_image_url),
+            opt_text_val(app.price_text),
+            bsqlite.OwnedVal.Int(app.discount_percent),
+            opt_text_val(app.release_date_text),
+            bsqlite.OwnedVal.bool(app.has_windows),
+            bsqlite.OwnedVal.bool(app.has_mac),
+            bsqlite.OwnedVal.bool(app.has_linux),
+            bsqlite.OwnedVal.bool(app.is_nsfw),
+            bsqlite.OwnedVal.bool(app.has_drm || non_empty(app.drm_name)),
+            bsqlite.OwnedVal.bool(app.has_external_launcher || non_empty(app.launcher_name)),
+            opt_text_val(tag_csv(app.tag_ids)),
+            opt_int_val(release_utc),
+            opt_int_val(price_cents),
+            opt_text_val(app.drm_name),
+            opt_text_val(app.launcher_name),
+            bsqlite.OwnedVal.Int(app.dlc_count ?? 0),
+            opt_text_val(app.anticheat_name),
+            opt_text_val(app.account_name),
+            opt_text_val(app.eula_name),
+            bsqlite.OwnedVal.bool(app.is_enriched),
+        ])?
+        if app.tag_ids.len() > 0 {
+            exec_params_sql(
+                mut db,
+                "DELETE FROM app_tags WHERE app_id = ?",
+                [bsqlite.OwnedVal.Int(app.app_id.to_i64())],
+            )?
+            for tag_id in app.tag_ids {
+                exec_params_sql(
+                    mut db,
+                    "INSERT OR IGNORE INTO app_tags(tag_id, app_id) VALUES (?, ?)",
+                    [
+                        bsqlite.OwnedVal.Int(tag_id),
+                        bsqlite.OwnedVal.Int(app.app_id.to_i64()),
+                    ],
+                )?
+            }
+        }
+    }
+    exec_sql(mut db, "COMMIT")?
+}
+
+/// `SetMetadataAsync`: upsert one `catalog_metadata` key.
+pub fn set_metadata(
+    path: str,
+    key: str,
+    value: str,
+) needs { std.sys.Fs } fails { CatalogError } {
+    let db = open_writer(path)?
+    defer bsqlite.Database.close(move db)
+    exec_params_sql(
+        mut db,
+        "INSERT INTO catalog_metadata(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [bsqlite.OwnedVal.text(key), bsqlite.OwnedVal.text(value)],
+    )?
+}
+
+/// Packaging outcome: the manifest that was written, plus sizes.
+pub struct PackageResult {
+    pub manifest: SnapshotManifest
+    pub sqlite_bytes: u64
+    pub compressed_bytes: u64
+}
+
+/// CatalogBuilder phases 4-6 over an already-built `catalog.sqlite`:
+/// stamp metadata, null canonical header URLs, rebuild FTS, switch
+/// to DELETE journal, optimize/vacuum when the engine supports it,
+/// compress with zstd, write the manifest. `now_iso` is the
+/// round-trip timestamp string for `last_sync_at`/`created_at`
+/// (caller-supplied clock, like the query release window).
+pub fn package_snapshot(
+    sqlite_path: str,
+    zstd_path: str,
+    manifest_path: str,
+    version: i64,
+    total_apps: i64,
+    download_url: str,
+    now_iso: str,
+) -> PackageResult needs { std.sys.Fs } fails { CatalogError } {
+    initialize_catalog(sqlite_path)?
+    set_metadata(sqlite_path, "snapshot_version", "${version}")?
+    set_metadata(sqlite_path, "identity_complete", "1")?
+    set_metadata(sqlite_path, "expected_app_count", "${total_apps}")?
+    set_metadata(sqlite_path, "last_sync_at", now_iso)?
+    {
+        let db = open_writer(sqlite_path)?
+        defer bsqlite.Database.close(move db)
+        exec_sql_label(mut db, "null canonical headers", "
+UPDATE apps SET header_image_url = NULL
+WHERE header_image_url LIKE 'https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/%/header.jpg'
+   OR header_image_url LIKE 'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/%/header.jpg'
+")?
+        rebuild_fts(mut db)?
+    // PRAGMA optimize / VACUUM / journal switch: best-effort here,
+    // with the outcome recorded by the caller through the file
+    // itself (journal mode is checked in the gate). A failure must
+    // not silently ship a WAL snapshot, so journal_mode is strict.
+        match (try db.exec("PRAGMA optimize")) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        exec_sql_label(mut db, "journal delete", "PRAGMA journal_mode = DELETE")?
+        match (try db.exec("VACUUM")) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    let sqlite_bytes = read_file_bytes(sqlite_path)?
+    let compressed = zstd_compress(sqlite_bytes)
+    write_file_bytes(zstd_path, compressed)?
+    let manifest = SnapshotManifest {
+        version: version,
+        created_at: now_iso.clone(),
+        app_count: total_apps,
+        sha256: sha256_hex(compressed),
+        download_url: download_url.clone(),
+        compressed_size_bytes: compressed.len().to_i64(),
+        schema_version: "1.0",
+    }
+    write_file_bytes(manifest_path, text_bytes(manifest_json(manifest)))?
+    PackageResult {
+        manifest: manifest,
+        sqlite_bytes: sqlite_bytes.len(),
+        compressed_bytes: compressed.len(),
+    }
+}
+
+priv fn text_bytes(text: str) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for i in 0..text.len() {
+        bytes.push(text.byte(i))
+    }
+    move bytes
+}
+
+priv fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { CatalogError } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => bytes
+        .Err(_) => fail write_failure("Could not read ${path}.")
+    }
+}
+
+priv fn write_file_bytes(
+    path: str,
+    bytes: Vec<u8>,
+) needs { std.sys.Fs } fails { CatalogError } {
+    match (try std.sys.Fs.write(path, bytes)) {
+        .Ok(_) => {}
+        .Err(_) => fail write_failure("Could not write ${path}.")
+    }
+}
+
+/// One community-stats list entry (`CommunityStatSnapshotItem`).
+pub struct CommunityStatItem {
+    pub app_id: u64
+    pub name: Option<str>
+    pub download_count: Option<i64>
+    pub playtime_seconds: Option<i64>
+}
+
+/// One emulator rating entry with its weekly deltas.
+pub struct EmulatorRating {
+    pub key: str
+    pub positive: i64
+    pub negative: i64
+    pub last_week_positive: i64
+    pub last_week_negative: i64
+}
+
+/// `community-stats.json` content, serialized indented with the
+/// exact property names/order of `CommunityStatsSnapshot`.
+/// Fetching the inputs is the network slice; the anti-empty
+/// fallback and delta rules are applied by the caller through
+/// `weekly_delta` and plain list choice, as in the .NET builder.
+pub fn community_stats_json(
+    generated_at_utc: str,
+    most_played: Vec<CommunityStatItem>,
+    trending: Vec<CommunityStatItem>,
+    ratings: Vec<EmulatorRating>,
+) -> str {
+    let out = "{\n  \"generatedAtUtc\": ${json_escape(generated_at_utc)},\n  \"mostPlayed\": ${community_items_json(most_played)},\n  \"trending\": ${community_items_json(trending)},\n  \"emulatorRatings\": {"
+    for i in 0..ratings.len() {
+        let rating = ratings[i]
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("\n    ${json_escape(rating.key)}: {\n      \"positive\": ${rating.positive},\n      \"negative\": ${rating.negative},\n      \"lastWeekPositive\": ${rating.last_week_positive},\n      \"lastWeekNegative\": ${rating.last_week_negative}\n    }")
+    }
+    if ratings.len() > 0 {
+        out.push("\n  ")
+    }
+    out.push("}\n}")
+    move out
+}
+
+priv fn community_items_json(items: Vec<CommunityStatItem>) -> str {
+    if items.len() == 0 {
+        return "[]"
+    }
+    let out = "["
+    for i in 0..items.len() {
+        let item = items[i]
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("\n    {\n      \"appId\": ${item.app_id},\n      \"name\": ${opt_json_text(item.name)},\n      \"downloadCount\": ${opt_i64_text(item.download_count)},\n      \"playtimeSeconds\": ${opt_i64_text(item.playtime_seconds)}\n    }")
+    }
+    out.push("\n  ]")
+    move out
+}
+
+priv fn opt_json_text(value: Option<str>) -> str {
+    match value {
+        .Some(text) => json_escape(text)
+        .None => "null"
+    }
+}
+
+priv fn opt_i64_text(value: Option<i64>) -> str {
+    match value {
+        .Some(n) => "${n}"
+        .None => "null"
+    }
+}
+
+test "generator creates, upserts and packages a catalog" {
+    provide { std.sys.MemFs } {
+        initialize_catalog("/data/catalog.sqlite")?
+        assert count("/data/catalog.sqlite")? == 0
+        let app = CatalogApp {
+            app_id: 730,
+            name: "Counter-Strike 2",
+            normalized_name: "",
+            compact_name: "",
+            app_type: "game",
+            last_modified: 1735689600,
+            price_change_number: 7,
+            review_percent: .Some(88),
+            review_count: .Some(1200000),
+            positive_reviews: .None,
+            negative_reviews: .None,
+            rating_updated_at: .None,
+            header_image_url: .Some(
+                "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/730/header.jpg",
+            ),
+            price_text: .Some("Free"),
+            price_cents: .None,
+            discount_percent: 0,
+            release_date_text: .Some("Sep 27, 2023"),
+            release_date_utc: .None,
+            has_windows: true,
+            has_mac: false,
+            has_linux: true,
+            is_nsfw: false,
+            has_drm: false,
+            drm_name: .None,
+            has_anticheat: true,
+            anticheat_name: .Some("VAC"),
+            has_external_launcher: false,
+            launcher_name: .None,
+            has_account: false,
+            account_name: .None,
+            has_eula: false,
+            eula_name: .None,
+            dlc_count: .Some(0),
+            storage_mb: .None,
+            min_ram_mb: .None,
+            rec_ram_mb: .None,
+            min_vram_mb: .None,
+            rec_vram_mb: .None,
+            min_cpu_score: .None,
+            rec_cpu_score: .None,
+            min_gpu_score: .None,
+            rec_gpu_score: .None,
+            steam_deck_compat: 0,
+            is_enriched: false,
+            tag_ids: [19, 3859],
+        }
+        upsert_apps("/data/catalog.sqlite", [app])?
+        let stored = get_by_app_id("/data/catalog.sqlite", 730)?
+        assert stored is .Some(row)
+            && row.normalized_name == "counter strike 2"
+            && row.compact_name == "counterstrike2"
+            && row.price_cents == .Some(0)
+            && row.release_date_utc == .Some(unix_from_civil(2023, 9, 27))
+            && row.tag_ids == [19, 3859]
+        let result = package_snapshot(
+            "/data/catalog.sqlite",
+            "/data/catalog.sqlite.zst",
+            "/data/catalog-manifest.json",
+            20261230,
+            1,
+            "https://example.invalid/catalog.sqlite.zst",
+            "2026-12-30T00:00:00.0000000+00:00",
+        )?
+        assert result.manifest.app_count == 1
+        assert result.compressed_bytes > 0
+        let after = get_by_app_id("/data/catalog.sqlite", 730)?
+        assert after is .Some(row) && row.header_image_url == .None
+        assert metadata_value("/data/catalog.sqlite", "snapshot_version")? == .Some("20261230")
+        let found = search_candidates("/data/catalog.sqlite", "counter strike", 10)?
+        assert found.len() == 1 && found[0].app_id == 730
+    }
+}
+
+test "community stats json shape" {
+    let json = community_stats_json(
+        "2026-12-30T00:00:00+00:00",
+        [CommunityStatItem {
+            app_id: 730,
+            name: .Some("Ñandú Épico"),
+            download_count: .Some(42),
+            playtime_seconds: .Some(3600),
+        }],
+        [],
+        [EmulatorRating {
+            key: "730",
+            positive: 10,
+            negative: 2,
+            last_week_positive: 3,
+            last_week_negative: 1,
+        }],
+    )
+    assert json.contains("\"generatedAtUtc\": \"2026-12-30T00:00:00+00:00\"")
+    assert json.contains("\"mostPlayed\": [")
+    assert json.contains("\"appId\": 730")
+    assert json.contains("Ñandú Épico")
+    assert json.contains("\"trending\": []")
+    assert json.contains("\"lastWeekPositive\": 3")
+}

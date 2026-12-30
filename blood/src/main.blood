@@ -18,7 +18,7 @@ priv fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
     value
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let os = bluestar.platform.current_os()
     let separator = os.separator()
     let home = env_value("HOME")
@@ -45,6 +45,21 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         let settings_path = bluestar.platform.join_path(os, dir, "settings.json")
         settings = .Some(bluestar.storage.load_settings(settings_path).settings)
     }
+    let catalog_path: Option<str> = .None
+    let catalog_count: Option<i64> = .None
+    let catalog_snapshot_version: Option<str> = .None
+    if app_data is .Some(dir) {
+        let path = bluestar.catalog.catalog_path(dir, separator)
+        catalog_path = .Some(path.clone())
+        match (try bluestar.catalog.count(path)) {
+            .Ok(n) => catalog_count = .Some(n)
+            .Err(_) => {}
+        }
+        match (try bluestar.catalog.metadata_value(path, "snapshot_version")) {
+            .Ok(version) => catalog_snapshot_version = version
+            .Err(_) => {}
+        }
+    }
     let context = bluestar.cli.Context {
         os_name: os.display_name(),
         architecture: bluestar.platform.current_arch(),
@@ -54,6 +69,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
         instances: instances,
         instances_error: instances_error,
         settings: settings,
+        catalog_path: catalog_path,
+        catalog_count: catalog_count,
+        catalog_snapshot_version: catalog_snapshot_version,
+        now_unix: std.sys.Clock.wall().ns / 1000000000,
     }
     let outcome = bluestar.cli.dispatch(std.os.args(), context)
     if outcome.stderr.len() > 0 {

@@ -1,0 +1,1119 @@
+/// Read-only local catalog (`catalog.db`) over `bsqlite`, ported from
+/// `LocalCatalogRepository` (the read paths: metadata, count,
+/// `GetByAppIdAsync`, `SearchCandidatesAsync`, `QueryAsync`,
+/// `GetTagCountsAsync`). The database file is the one the .NET app
+/// keeps at `<appData>/BlueStar/catalog.db` (schema `user_version` 3,
+/// FTS5 external-content `apps_fts` with
+/// `unicode61 remove_diacritics 2`, `app_tags` WITHOUT ROWID); this
+/// module only reads it, with `bsqlite.Database.open` (pinned reader,
+/// WAL frames included), and never creates or migrates it. A missing
+/// file is `unavailable`, not an empty catalog: creating the schema
+/// is the writer/snapshot-import slice, not this one.
+///
+/// Two deliberate SQL substitutions, both verified against SQLite C
+/// on the fixture (see the slice report):
+/// - `rank ASC` becomes `bm25(apps_fts) ASC`: bsqlite 0.0.28 does not
+///   resolve the FTS5 `rank` column (`Error.NotFound`), and in SQLite
+///   `rank` is exactly the default `bm25()` ordering.
+/// - The `bs_released` UDF does not exist in bsqlite. When a query
+///   filters by release window, the other filters and the sort still
+///   run in SQL, and the release predicate is applied in Blood with
+///   the identical semantics: `release_date_utc` decides when present
+///   (that is what the .NET clause does), otherwise
+///   `is_released(release_date_text, ...)` decides. Total/hidden
+///   counts and paging are then computed over the filtered rows, so
+///   results match the .NET query row for row.
+namespace bluestar.catalog
+
+/// Why a catalog read failed. `code` is the CLI error code
+/// (`unavailable` when there is no catalog file to read, `error`
+/// otherwise); `message` is human-facing.
+pub struct CatalogError {
+    pub code: str
+    pub message: str
+}
+
+priv fn unavailable(message: str) -> CatalogError {
+    CatalogError { code: "unavailable", message: message.clone() }
+}
+
+priv fn catalog_failure(message: str) -> CatalogError {
+    CatalogError { code: "error", message: message.clone() }
+}
+
+/// One `apps` row, field for field with `CatalogAppItem`, including
+/// the derivations `ReadApp` applies (`has_drm` also true when a DRM
+/// name is present, `has_account` from the raw launcher flag,
+/// `is_enriched` when storage is known, tag ids parsed from the CSV).
+/// `price_text`/`release_date_text` are the raw stored values; use
+/// `effective_price_text`/`effective_release_date_text` for the
+/// model getters.
+pub struct CatalogApp {
+    pub app_id: u64
+    pub name: str
+    pub normalized_name: str
+    pub compact_name: str
+    pub app_type: str
+    pub last_modified: i64
+    pub price_change_number: u64
+    pub review_percent: Option<i64>
+    pub review_count: Option<i64>
+    pub positive_reviews: Option<i64>
+    pub negative_reviews: Option<i64>
+    pub rating_updated_at: Option<i64>
+    pub header_image_url: Option<str>
+    pub price_text: Option<str>
+    pub price_cents: Option<i64>
+    pub discount_percent: i64
+    pub release_date_text: Option<str>
+    pub release_date_utc: Option<i64>
+    pub has_windows: bool
+    pub has_mac: bool
+    pub has_linux: bool
+    pub is_nsfw: bool
+    pub has_drm: bool
+    pub drm_name: Option<str>
+    pub has_anticheat: bool
+    pub anticheat_name: Option<str>
+    pub has_external_launcher: bool
+    pub launcher_name: Option<str>
+    pub has_account: bool
+    pub account_name: Option<str>
+    pub has_eula: bool
+    pub eula_name: Option<str>
+    pub dlc_count: Option<i64>
+    pub storage_mb: Option<i64>
+    pub min_ram_mb: Option<i64>
+    pub rec_ram_mb: Option<i64>
+    pub min_vram_mb: Option<i64>
+    pub rec_vram_mb: Option<i64>
+    pub min_cpu_score: Option<i64>
+    pub rec_cpu_score: Option<i64>
+    pub min_gpu_score: Option<i64>
+    pub rec_gpu_score: Option<i64>
+    pub steam_deck_compat: i64
+    pub is_enriched: bool
+    pub tag_ids: Vec<i64>
+}
+
+/// `CatalogAppItem.PriceText` getter: stored text, else "Free" when
+/// the price is exactly zero cents, else null.
+pub fn effective_price_text(app: CatalogApp) -> Option<str> {
+    if app.price_text is .Some(text) {
+        if text.trim().len() > 0 {
+            return .Some(text.clone())
+        }
+    }
+    if app.price_cents is .Some(0) {
+        return .Some("Free")
+    }
+    .None
+}
+
+/// `CatalogAppItem.ReleaseDateText` getter: stored text, else the
+/// UTC timestamp formatted `MMM d, yyyy` (invariant), else null.
+pub fn effective_release_date_text(app: CatalogApp) -> Option<str> {
+    if app.release_date_text is .Some(text) {
+        if text.trim().len() > 0 {
+            return .Some(text.clone())
+        }
+    }
+    if app.release_date_utc is .Some(utc) {
+        if utc > 0 {
+            let (year, month, day) = civil_from_unix(utc)
+            let months: Vec<str> = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ]
+            return .Some("${months[(month - 1).to_u64()]} ${day}, ${year}")
+        }
+    }
+    .None
+}
+
+/// Production catalog path under the app-data directory:
+/// `<appData>/catalog.db` (the DI registration in the .NET heads;
+/// note `app_data` already ends in `BlueStar`).
+pub fn catalog_path(app_data: str, separator: str) -> str {
+    if app_data.ends_with(separator) {
+        return "${app_data}catalog.db"
+    }
+    "${app_data}${separator}catalog.db"
+}
+
+priv const APP_COLUMNS: str = "app_id, name, normalized_name, compact_name, app_type, last_modified, price_change_number, review_percent, review_count, positive_reviews, negative_reviews, rating_updated_at, header_image_url, price_text, discount_percent, release_date_text, has_windows, has_mac, has_linux, is_nsfw, has_drm, has_external_launcher, tag_ids, release_date_utc, price_cents, drm_name, launcher_name, dlc_count, anticheat_name, account_name, eula_name, is_enriched, storage_mb, min_ram_mb, rec_ram_mb, min_vram_mb, rec_vram_mb, min_cpu_score, rec_cpu_score, min_gpu_score, rec_gpu_score, steam_deck_compat"
+
+priv fn open_reader(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { CatalogError } {
+    let exists = match (try std.sys.Fs.exists(path)) {
+        .Ok(found) => found
+        .Err(_) => false
+    }
+    if !exists {
+        fail unavailable("Local catalog is not available (catalog.db not found).")
+    }
+    match (try bsqlite.Database.open(path)) {
+        .Ok(db) => db
+        .Err(error) => fail catalog_failure("Local catalog could not be opened: ${error}")
+    }
+}
+
+priv fn run_query(
+    mut db: bsqlite.Database,
+    sql: str,
+    params: Vec<bsqlite.OwnedVal>,
+) -> bsqlite.RowSet needs { std.sys.Fs } fails { CatalogError } {
+    match (try db.query_params(sql, params.view_of())) {
+        .Ok(rows) => rows
+        .Err(error) => fail catalog_failure("Local catalog query failed: ${error}")
+    }
+}
+
+priv fn cell_int(row: bsqlite.OutRow, index: u64) -> Option<i64> {
+    if index >= row.vals.len() {
+        return .None
+    }
+    row.vals[index].clone().as_i64()
+}
+
+priv fn cell_text(row: bsqlite.OutRow, index: u64) -> Option<str> {
+    if index >= row.vals.len() {
+        return .None
+    }
+    row.vals[index].clone().as_str()
+}
+
+priv fn cell_bool(row: bsqlite.OutRow, index: u64) -> bool {
+    cell_int(row, index) is .Some(1)
+}
+
+priv fn non_empty(text: Option<str>) -> bool {
+    if text is .Some(value) {
+        return value.trim().len() > 0
+    }
+    false
+}
+
+priv fn parse_tag_csv(text: Option<str>) -> Vec<i64> {
+    let tags: Vec<i64> = []
+    if text is .Some(csv) {
+        for part in csv.split(",") {
+            let trimmed = part.trim()
+            if trimmed.len() == 0 {
+                continue
+            }
+            let negative = trimmed.starts_with("-")
+            let digits = if negative { trimmed[1..trimmed.len()].clone() } else { trimmed.clone() }
+            let value: i64 = 0
+            let valid = digits.len() > 0
+            for i in 0..digits.len() {
+                let byte = digits.byte(i)
+                if byte < 48 || byte > 57 {
+                    valid = false
+                    break
+                }
+                value = value * 10 + (byte - 48).to_i64()
+            }
+            if valid {
+                tags.push(if negative { -value } else { value })
+            }
+        }
+    }
+    move tags
+}
+
+/// Row mapping with the exact column order of `APP_COLUMNS` and the
+/// `ReadApp` derivations.
+priv fn read_app(row: bsqlite.OutRow) -> CatalogApp {
+    let drm_name = cell_text(row, 25)
+    let launcher_name = cell_text(row, 26)
+    let anticheat_name = cell_text(row, 28)
+    let account_name = cell_text(row, 29)
+    let eula_name = cell_text(row, 30)
+    let raw_launcher = cell_bool(row, 21)
+    let storage_mb = cell_int(row, 32)
+    CatalogApp {
+        app_id: (cell_int(row, 0) ?? 0).to_u64(),
+        name: cell_text(row, 1) ?? "",
+        normalized_name: cell_text(row, 2) ?? "",
+        compact_name: cell_text(row, 3) ?? "",
+        app_type: cell_text(row, 4) ?? "",
+        last_modified: cell_int(row, 5) ?? 0,
+        price_change_number: (cell_int(row, 6) ?? 0).to_u64(),
+        review_percent: cell_int(row, 7),
+        review_count: cell_int(row, 8),
+        positive_reviews: cell_int(row, 9),
+        negative_reviews: cell_int(row, 10),
+        rating_updated_at: cell_int(row, 11),
+        header_image_url: cell_text(row, 12),
+        price_text: cell_text(row, 13),
+        discount_percent: cell_int(row, 14) ?? 0,
+        release_date_text: cell_text(row, 15),
+        has_windows: cell_bool(row, 16),
+        has_mac: cell_bool(row, 17),
+        has_linux: cell_bool(row, 18),
+        is_nsfw: cell_bool(row, 19),
+        has_drm: cell_bool(row, 20) || non_empty(drm_name),
+        drm_name: drm_name,
+        has_external_launcher: raw_launcher || non_empty(launcher_name),
+        launcher_name: launcher_name,
+        tag_ids: parse_tag_csv(cell_text(row, 22)),
+        release_date_utc: cell_int(row, 23),
+        price_cents: cell_int(row, 24),
+        dlc_count: cell_int(row, 27),
+        has_anticheat: non_empty(anticheat_name),
+        anticheat_name: anticheat_name,
+        has_account: non_empty(account_name) || raw_launcher,
+        account_name: account_name,
+        has_eula: non_empty(eula_name),
+        eula_name: eula_name,
+        is_enriched: cell_bool(row, 31) || storage_mb is .Some(_),
+        storage_mb: storage_mb,
+        min_ram_mb: cell_int(row, 33),
+        rec_ram_mb: cell_int(row, 34),
+        min_vram_mb: cell_int(row, 35),
+        rec_vram_mb: cell_int(row, 36),
+        min_cpu_score: cell_int(row, 37),
+        rec_cpu_score: cell_int(row, 38),
+        min_gpu_score: cell_int(row, 39),
+        rec_gpu_score: cell_int(row, 40),
+        steam_deck_compat: cell_int(row, 41) ?? 0,
+    }
+}
+
+priv fn prefixed_columns(prefix: str) -> str {
+    let parts: Vec<str> = []
+    for column in APP_COLUMNS.split(", ") {
+        parts.push("${prefix}${column}")
+    }
+    std.text.join(parts, ", ")
+}
+
+/// One `catalog_metadata` entry (`snapshot_version`,
+/// `expected_app_count`, `identity_complete`, `last_sync_at`, ...).
+pub struct MetadataEntry {
+    pub key: str
+    pub value: str
+}
+
+/// All `catalog_metadata` rows, key order.
+pub fn metadata(path: str) -> Vec<MetadataEntry> needs { std.sys.Fs } fails { CatalogError } {
+    let db = open_reader(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = run_query(mut db, "SELECT key, value FROM catalog_metadata ORDER BY key", [])?
+    let entries: Vec<MetadataEntry> = []
+    for row in rows.rows {
+        entries.push(MetadataEntry {
+            key: cell_text(row, 0) ?? "",
+            value: cell_text(row, 1) ?? "",
+        })
+    }
+    move entries
+}
+
+/// Metadata value by key (`GetMetadataAsync`), `None` when absent.
+pub fn metadata_value(path: str, key: str) -> Option<str> needs { std.sys.Fs } fails { CatalogError } {
+    let db = open_reader(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = run_query(
+        mut db,
+        "SELECT value FROM catalog_metadata WHERE key = ? LIMIT 1",
+        [bsqlite.OwnedVal.text(key)],
+    )?
+    let value: Option<str> = .None
+    if rows.rows.len() > 0 {
+        value = cell_text(rows.rows[0], 0)
+    }
+    value
+}
+
+/// `GetCountAsync`: total apps in the catalog.
+pub fn count(path: str) -> i64 needs { std.sys.Fs } fails { CatalogError } {
+    let db = open_reader(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = run_query(mut db, "SELECT COUNT(*) FROM apps", [])?
+    let total: i64 = 0
+    if rows.rows.len() > 0 {
+        total = cell_int(rows.rows[0], 0) ?? 0
+    }
+    total
+}
+
+/// `GetByAppIdAsync`: one app by AppID, `None` when absent.
+pub fn get_by_app_id(path: str, app_id: u64) -> Option<CatalogApp> needs { std.sys.Fs } fails { CatalogError } {
+    let db = open_reader(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = run_query(
+        mut db,
+        "SELECT ${APP_COLUMNS} FROM apps WHERE app_id = ? LIMIT 1",
+        [bsqlite.OwnedVal.Int(app_id.to_i64())],
+    )?
+    let found: Option<CatalogApp> = .None
+    if rows.rows.len() > 0 {
+        found = .Some(read_app(rows.rows[0]))
+    }
+    found
+}
+
+priv fn fts_query_for(normalized: str) -> str {
+    let tokens: Vec<str> = []
+    for token in normalized.split(" ") {
+        if token.len() > 0 {
+            tokens.push("\"${token.replace("\"", "\"\"")}\"*")
+        }
+    }
+    std.text.join(tokens, " AND ")
+}
+
+/// `SearchCandidatesAsync`: AppID shortcut, exact
+/// normalized/compact/raw match, FTS5 prefix-AND ordered by
+/// popularity then BM25, then LIKE prefix fallback; deduped by
+/// AppID, each stage limited to the remaining slots (including the
+/// .NET quirk that dedupe happens after the LIMIT).
+pub fn search_candidates(
+    path: str,
+    term: str,
+    limit: i64,
+) -> Vec<CatalogApp> needs { std.sys.Fs } fails { CatalogError } {
+    if term.trim().len() == 0 {
+        return []
+    }
+    let db = open_reader(path)?
+    defer bsqlite.Database.close(move db)
+    let results: Vec<CatalogApp> = []
+    let seen: Vec<u64> = []
+    if parse_app_id(term) is .Some(app_id) {
+        let rows = run_query(
+            mut db,
+            "SELECT ${APP_COLUMNS} FROM apps WHERE app_id = ? LIMIT 1",
+            [bsqlite.OwnedVal.Int(app_id.to_i64())],
+        )?
+        if rows.rows.len() > 0 {
+            results.push(read_app(rows.rows[0]))
+            return move results
+        }
+    }
+    let normalized = normalize_name(term)
+    let compact = compact_key(term)
+    let exact = run_query(
+        mut db,
+        "SELECT ${APP_COLUMNS} FROM apps WHERE normalized_name = ? OR compact_name = ? OR name = ? LIMIT ?",
+        [
+            bsqlite.OwnedVal.text(normalized),
+            bsqlite.OwnedVal.text(compact),
+            bsqlite.OwnedVal.text(term.trim()),
+            bsqlite.OwnedVal.Int(limit),
+        ],
+    )?
+    for row in exact.rows {
+        let app = read_app(row)
+        if !seen.contains(app.app_id) {
+            seen.push(app.app_id)
+            results.push(app)
+        }
+    }
+    if results.len().to_i64() < limit {
+        let fts = fts_query_for(normalized)
+        if fts.len() > 0 {
+            // The .NET code swallows FTS errors and falls through to
+            // LIKE; do the same instead of failing the search.
+            let remaining = limit - results.len().to_i64()
+            let sql = "SELECT ${prefixed_columns("a.")} FROM apps_fts f JOIN apps a ON f.rowid = a.app_id WHERE apps_fts MATCH ? ORDER BY (COALESCE(a.review_count, 0) * (COALESCE(CASE WHEN a.review_percent >= 100 THEN 99 ELSE a.review_percent END, 50) / 100.0)) DESC, bm25(apps_fts) ASC, a.app_id ASC LIMIT ?"
+            match (try db.query_params(sql, [bsqlite.OwnedVal.text(fts), bsqlite.OwnedVal.Int(remaining)])) {
+                .Ok(rows) => {
+                    for row in rows.rows {
+                        let app = read_app(row)
+                        if !seen.contains(app.app_id) {
+                            seen.push(app.app_id)
+                            results.push(app)
+                        }
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    if results.len().to_i64() < limit {
+        let remaining = limit - results.len().to_i64()
+        let rows = run_query(
+            mut db,
+            "SELECT ${APP_COLUMNS} FROM apps WHERE normalized_name LIKE ? OR compact_name LIKE ? ORDER BY (COALESCE(review_count, 0) * (COALESCE(CASE WHEN review_percent >= 100 THEN 99 ELSE review_percent END, 50) / 100.0)) DESC, app_id ASC LIMIT ?",
+            [
+                bsqlite.OwnedVal.text("${normalized}%"),
+                bsqlite.OwnedVal.text("${compact}%"),
+                bsqlite.OwnedVal.Int(remaining),
+            ],
+        )?
+        for row in rows.rows {
+            let app = read_app(row)
+            if !seen.contains(app.app_id) {
+                seen.push(app.app_id)
+                results.push(app)
+            }
+        }
+    }
+    move results
+}
+
+/// `LocalCatalogQuery`, field for field. `now_unix` pins the release
+/// window evaluation (the .NET code reads `DateTime.UtcNow` inside
+/// the query; here the caller supplies it so dispatch stays testable).
+pub struct LocalQuery {
+    pub term: Option<str>
+    pub included_tag_ids: Vec<i64>
+    pub excluded_tag_ids: Vec<i64>
+    pub replayability_tag_ids: Vec<i64>
+    pub app_types: str
+    pub has_windows: Option<bool>
+    pub has_mac: Option<bool>
+    pub has_linux: Option<bool>
+    pub min_rating_percent: Option<i64>
+    pub max_rating_percent: Option<i64>
+    pub no_drm: Option<bool>
+    pub no_external_launcher: Option<bool>
+    pub no_anticheat: Option<bool>
+    pub no_account: Option<bool>
+    pub no_eula: Option<bool>
+    pub hide_adult: Option<bool>
+    pub discounted_only: Option<bool>
+    pub max_price_cents: Option<i64>
+    pub max_size_mb: Option<i64>
+    pub meets_minimum: bool
+    pub meets_recommended: bool
+    pub local_ram_mb: i64
+    pub local_vram_mb: i64
+    pub local_cpu_score: i64
+    pub local_gpu_score: i64
+    pub min_release_date_utc: Option<i64>
+    pub sort_by: str
+    pub descending: bool
+    pub offset: i64
+    pub limit: i64
+    pub restrict_to_app_ids: Vec<u64>
+    pub released: Option<bool>
+    pub now_unix: i64
+}
+
+/// Query defaults matching `LocalCatalogQuery` (`app_types` is
+/// `SteamStoreFacets.AppTypeAll` = "998,994", limit 50, descending).
+pub fn default_query(now_unix: i64) -> LocalQuery {
+    LocalQuery {
+        term: .None,
+        included_tag_ids: [],
+        excluded_tag_ids: [],
+        replayability_tag_ids: [],
+        app_types: "998,994",
+        has_windows: .None,
+        has_mac: .None,
+        has_linux: .None,
+        min_rating_percent: .None,
+        max_rating_percent: .None,
+        no_drm: .None,
+        no_external_launcher: .None,
+        no_anticheat: .None,
+        no_account: .None,
+        no_eula: .None,
+        hide_adult: .None,
+        discounted_only: .None,
+        max_price_cents: .None,
+        max_size_mb: .None,
+        meets_minimum: false,
+        meets_recommended: false,
+        local_ram_mb: 0,
+        local_vram_mb: 0,
+        local_cpu_score: 0,
+        local_gpu_score: 0,
+        min_release_date_utc: .None,
+        sort_by: "",
+        descending: true,
+        offset: 0,
+        limit: 50,
+        restrict_to_app_ids: [],
+        released: .None,
+        now_unix: now_unix,
+    }
+}
+
+/// `QueryAsync` result: page, total matching, and how many the
+/// adult/DRM hiding removed from the total.
+pub struct QueryResult {
+    pub items: Vec<CatalogApp>
+    pub total_count: i64
+    pub hidden_count: i64
+}
+
+priv fn sort_sql(query: LocalQuery, has_fts: bool, mut params: Vec<bsqlite.OwnedVal>) -> str {
+    let dir = if query.descending { "DESC" } else { "ASC" }
+    let sort = std.text.ascii_lower_str(query.sort_by)
+    if sort == "downloads" && query.restrict_to_app_ids.len() > 0 {
+        let rank = ","
+        for id in query.restrict_to_app_ids {
+            rank.push("${id},")
+        }
+        params.push(bsqlite.OwnedVal.text(rank))
+        return "ORDER BY instr(?, ',' || a.app_id || ',') ASC, a.app_id ASC"
+    }
+    match sort {
+        "name" => "ORDER BY a.name ${dir}, a.app_id ${dir}"
+        "released" => "ORDER BY a.release_date_utc ${dir} NULLS LAST, a.app_id ${dir}"
+        "modified" | "last_modified" => "ORDER BY a.last_modified ${dir}, a.app_id ${dir}"
+        "reviews" | "rating" =>
+            "ORDER BY (CASE WHEN a.review_percent >= 100 THEN 99 ELSE a.review_percent END) ${dir} NULLS LAST, a.review_count DESC NULLS LAST, a.app_id ${dir}"
+        "hiddengems" => {
+            let replay: Vec<str> = []
+            for id in query.replayability_tag_ids {
+                if id > 0 {
+                    replay.push("${id}")
+                }
+            }
+            let replay_list = if replay.len() > 0 {
+                std.text.join(replay, ",")
+            } else {
+                "1716,3959,42804,1091588,1759,5125,3810,1662,4711,1669,9,1685,3843"
+            }
+            "ORDER BY (CASE WHEN COALESCE(a.review_percent, 0) >= 85 AND COALESCE(a.review_count, 0) BETWEEN 30 AND 8000 AND EXISTS (SELECT 1 FROM app_tags rt WHERE rt.app_id = a.app_id AND rt.tag_id IN (${replay_list})) THEN 0 WHEN COALESCE(a.review_percent, 0) >= 85 AND COALESCE(a.review_count, 0) BETWEEN 30 AND 8000 THEN 1 WHEN COALESCE(a.review_percent, 0) >= 80 AND COALESCE(a.review_count, 0) BETWEEN 15 AND 15000 AND EXISTS (SELECT 1 FROM app_tags rt WHERE rt.app_id = a.app_id AND rt.tag_id IN (${replay_list})) THEN 2 WHEN COALESCE(a.review_percent, 0) >= 80 AND COALESCE(a.review_count, 0) BETWEEN 10 AND 15000 THEN 3 ELSE 4 END) ASC, (CASE WHEN a.review_percent >= 100 THEN 99 ELSE COALESCE(a.review_percent, 0) END) DESC, COALESCE(a.review_count, 0) ASC, a.app_id ASC"
+        }
+        "deckcompatdate" | "deck" =>
+            "ORDER BY a.release_date_utc ${dir} NULLS LAST, a.app_id ${dir}"
+        "reviewcount" | "reviews_count" =>
+            "ORDER BY a.review_count ${dir} NULLS LAST, a.app_id ${dir}"
+        "price" =>
+            "ORDER BY (CASE WHEN a.price_cents IS NOT NULL THEN a.price_cents WHEN a.price_text IS NULL OR a.price_text = '' THEN 999999 WHEN LOWER(a.price_text) LIKE '%free%' OR LOWER(a.price_text) LIKE '%gratis%' THEN 0 ELSE CAST(REPLACE(REPLACE(REPLACE(a.price_text, '$', ''), '€', ''), ',', '.') AS REAL) * 100 END) ${dir}, a.release_date_utc DESC NULLS LAST, a.app_id ${dir}"
+        "discount" => "ORDER BY a.discount_percent ${dir}, a.app_id ${dir}"
+        "appid" => "ORDER BY a.app_id ${dir}"
+        _ => {
+            if has_fts {
+                "ORDER BY (CASE WHEN a.compact_name = ? THEN 1 WHEN a.normalized_name = ? THEN 2 WHEN a.compact_name LIKE ? THEN 3 WHEN a.normalized_name LIKE ? THEN 4 ELSE 5 END) ASC, (COALESCE(a.review_count, 0) * (COALESCE(CASE WHEN a.review_percent >= 100 THEN 99 ELSE a.review_percent END, 50) / 100.0)) DESC, bm25(apps_fts) ASC, a.app_id ASC"
+            } else {
+                "ORDER BY a.app_id ASC"
+            }
+        }
+    }
+}
+
+/// Release predicate with the exact .NET clause semantics (see the
+/// module header): timestamp decides when present.
+priv fn released_matches(app: CatalogApp, released: bool, now_unix: i64) -> bool {
+    let is_out = if app.release_date_utc is .Some(utc) {
+        utc <= now_unix
+    } else {
+        is_released(app.release_date_text, .None, now_unix)
+    }
+    is_out == released
+}
+
+/// `QueryAsync`: faceted filters, FTS term, the eleven sorts,
+/// total/hidden counts and offset/limit paging, mirroring the .NET
+/// SQL clause for clause (including its hidden-count quirks).
+pub fn query(path: str, q: LocalQuery) -> QueryResult needs { std.sys.Fs } fails { CatalogError } {
+    let db = open_reader(path)?
+    defer bsqlite.Database.close(move db)
+    let clauses: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    let has_fts = false
+    let term_norm = ""
+    let term_compact = ""
+    if q.term is .Some(term) {
+        if term.trim().len() > 0 {
+            if parse_app_id(term) is .Some(app_id) {
+                clauses.push("a.app_id = ?")
+                params.push(bsqlite.OwnedVal.Int(app_id.to_i64()))
+            } else {
+                term_norm = normalize_name(term)
+                term_compact = compact_key(term)
+                let fts = fts_query_for(term_norm)
+                if fts.len() > 0 {
+                    has_fts = true
+                    clauses.push("apps_fts MATCH ?")
+                    params.push(bsqlite.OwnedVal.text(fts))
+                }
+            }
+        }
+    }
+    if q.has_windows is .Some(true) {
+        clauses.push("a.has_windows = 1")
+    }
+    if q.has_mac is .Some(true) {
+        clauses.push("a.has_mac = 1")
+    }
+    if q.has_linux is .Some(true) {
+        clauses.push("a.has_linux = 1")
+    }
+    if q.app_types.trim().len() > 0 {
+        let has_games = false
+        let has_software = false
+        for part in q.app_types.split(",") {
+            let token = std.text.ascii_lower_str(part.trim())
+            if token == "998" || token == "game" {
+                has_games = true
+            }
+            if token == "994" || token == "software" {
+                has_software = true
+            }
+        }
+        if has_games && !has_software {
+            clauses.push("(LOWER(a.app_type) = 'game' AND NOT EXISTS (SELECT 1 FROM app_tags t WHERE t.app_id = a.app_id AND t.tag_id IN (8013, 87, 84, 872, 1027)))")
+        } else if has_software && !has_games {
+            clauses.push("(LOWER(a.app_type) IN ('software', 'application', 'tool', 'utility') OR EXISTS (SELECT 1 FROM app_tags t WHERE t.app_id = a.app_id AND t.tag_id IN (8013, 87, 84, 872, 1027, 784, 1445)))")
+        }
+    }
+    if q.no_drm is .Some(true) {
+        clauses.push("a.has_drm = 0 AND (a.drm_name IS NULL OR a.drm_name = '')")
+    } else if q.no_drm is .Some(false) {
+        clauses.push("(a.has_drm = 1 OR (a.drm_name IS NOT NULL AND a.drm_name != ''))")
+    }
+    if q.no_external_launcher is .Some(true) {
+        clauses.push("a.has_external_launcher = 0 AND (a.launcher_name IS NULL OR a.launcher_name = '')")
+    } else if q.no_external_launcher is .Some(false) {
+        clauses.push("(a.has_external_launcher = 1 OR (a.launcher_name IS NOT NULL AND a.launcher_name != ''))")
+    }
+    if q.no_anticheat is .Some(true) {
+        clauses.push("(a.anticheat_name IS NULL OR a.anticheat_name = '')")
+    } else if q.no_anticheat is .Some(false) {
+        clauses.push("(a.anticheat_name IS NOT NULL AND a.anticheat_name != '')")
+    }
+    if q.no_account is .Some(true) {
+        clauses.push("(a.account_name IS NULL OR a.account_name = '') AND a.has_external_launcher = 0")
+    } else if q.no_account is .Some(false) {
+        clauses.push("((a.account_name IS NOT NULL AND a.account_name != '') OR a.has_external_launcher = 1)")
+    }
+    if q.no_eula is .Some(true) {
+        clauses.push("(a.eula_name IS NULL OR a.eula_name = '')")
+    } else if q.no_eula is .Some(false) {
+        clauses.push("(a.eula_name IS NOT NULL AND a.eula_name != '')")
+    }
+    if q.hide_adult is .Some(true) {
+        clauses.push("a.is_nsfw = 0")
+    }
+    if q.discounted_only is .Some(true) {
+        clauses.push("a.discount_percent > 0")
+    }
+    if q.max_price_cents is .Some(max_price) {
+        clauses.push("(a.price_cents IS NOT NULL AND a.price_cents <= ?)")
+        params.push(bsqlite.OwnedVal.Int(max_price))
+    }
+    if q.min_rating_percent is .Some(min_rating) {
+        clauses.push("a.review_percent >= ?")
+        params.push(bsqlite.OwnedVal.Int(min_rating))
+    }
+    if q.max_rating_percent is .Some(max_rating) {
+        clauses.push("a.review_percent < ?")
+        params.push(bsqlite.OwnedVal.Int(max_rating))
+    }
+    for tag_id in q.included_tag_ids {
+        clauses.push("EXISTS (SELECT 1 FROM app_tags t WHERE t.app_id = a.app_id AND t.tag_id = ?)")
+        params.push(bsqlite.OwnedVal.Int(tag_id))
+    }
+    for tag_id in q.excluded_tag_ids {
+        clauses.push("NOT EXISTS (SELECT 1 FROM app_tags t WHERE t.app_id = a.app_id AND t.tag_id = ?)")
+        params.push(bsqlite.OwnedVal.Int(tag_id))
+    }
+    if q.restrict_to_app_ids.len() > 0 {
+        let ids: Vec<str> = []
+        for id in q.restrict_to_app_ids {
+            ids.push("${id}")
+        }
+        clauses.push("a.app_id IN (${std.text.join(ids, ",")})")
+    }
+    if q.min_release_date_utc is .Some(min_release) {
+        clauses.push("(a.release_date_utc IS NOT NULL AND a.release_date_utc >= ?)")
+        params.push(bsqlite.OwnedVal.Int(min_release))
+    }
+    if q.max_size_mb is .Some(max_size) {
+        if max_size > 0 {
+            clauses.push("(a.storage_mb IS NOT NULL AND a.storage_mb > 0 AND a.storage_mb <= ?)")
+            params.push(bsqlite.OwnedVal.Int(max_size))
+        }
+    }
+    if q.meets_recommended {
+        clauses.push("(a.rec_ram_mb IS NOT NULL OR a.rec_gpu_score IS NOT NULL OR a.rec_cpu_score IS NOT NULL OR a.rec_vram_mb IS NOT NULL)")
+        if q.local_ram_mb > 0 {
+            clauses.push("(a.rec_ram_mb IS NULL OR a.rec_ram_mb <= ?)")
+            params.push(bsqlite.OwnedVal.Int(q.local_ram_mb))
+        }
+        if q.local_vram_mb > 0 {
+            clauses.push("(a.rec_vram_mb IS NULL OR a.rec_vram_mb <= ?)")
+            params.push(bsqlite.OwnedVal.Int(q.local_vram_mb))
+        }
+        if q.local_cpu_score > 0 {
+            clauses.push("(a.rec_cpu_score IS NULL OR a.rec_cpu_score <= ?)")
+            params.push(bsqlite.OwnedVal.Int(q.local_cpu_score))
+        }
+        if q.local_gpu_score > 0 {
+            clauses.push("(a.rec_gpu_score IS NULL OR a.rec_gpu_score <= ?)")
+            params.push(bsqlite.OwnedVal.Int(q.local_gpu_score))
+        }
+    } else if q.meets_minimum {
+        clauses.push("(a.min_ram_mb IS NOT NULL OR a.min_gpu_score IS NOT NULL OR a.min_cpu_score IS NOT NULL OR a.min_vram_mb IS NOT NULL)")
+        if q.local_ram_mb > 0 {
+            clauses.push("(a.min_ram_mb IS NULL OR a.min_ram_mb <= ?)")
+            params.push(bsqlite.OwnedVal.Int(q.local_ram_mb))
+        }
+        if q.local_vram_mb > 0 {
+            clauses.push("(a.min_vram_mb IS NULL OR a.min_vram_mb <= ?)")
+            params.push(bsqlite.OwnedVal.Int(q.local_vram_mb))
+        }
+        if q.local_cpu_score > 0 {
+            clauses.push("(a.min_cpu_score IS NULL OR a.min_cpu_score <= ?)")
+            params.push(bsqlite.OwnedVal.Int(q.local_cpu_score))
+        }
+        if q.local_gpu_score > 0 {
+            clauses.push("(a.min_gpu_score IS NULL OR a.min_gpu_score <= ?)")
+            params.push(bsqlite.OwnedVal.Int(q.local_gpu_score))
+        }
+    }
+    let from_clause = if has_fts {
+        "FROM apps_fts f JOIN apps a ON f.rowid = a.app_id"
+    } else {
+        "FROM apps a"
+    }
+    let compute_hidden = q.hide_adult is .Some(true) || q.no_drm is .Some(true)
+    let sort_params = params.clone()
+    let order = sort_sql(q, has_fts, mut sort_params)
+    // Relevance sort binds the term keys; downloads binds its rank.
+    // sort_sql appended the downloads rank; relevance keys go here,
+    // after every WHERE parameter, matching placeholder order.
+    if has_fts && order.contains("a.compact_name = ?") {
+        sort_params.push(bsqlite.OwnedVal.text(term_compact))
+        sort_params.push(bsqlite.OwnedVal.text(term_norm))
+        sort_params.push(bsqlite.OwnedVal.text("${term_compact}%"))
+        sort_params.push(bsqlite.OwnedVal.text("${term_norm}%"))
+    }
+    if q.released is .Some(released) {
+        // Release window in Blood (no UDF in bsqlite): fetch the
+        // sorted base set, then filter/count/page identically.
+        let base_clauses: Vec<str> = []
+        let base_params: Vec<bsqlite.OwnedVal> = []
+        // Params align with clauses except the parameterless ones;
+        // rebuild by walking both lists with the same rule the .NET
+        // hidden-count uses (drop the nsfw clause and any clause
+        // mentioning a.has_drm) when hiding is active.
+        let param_index: u64 = 0
+        for clause in clauses {
+            let takes_param = clause.contains("?")
+            let drop = compute_hidden
+                && (clause == "a.is_nsfw = 0" || clause.contains("a.has_drm"))
+            if !drop {
+                base_clauses.push(clause.clone())
+                if takes_param {
+                    base_params.push(params[param_index].clone())
+                }
+            }
+            if takes_param {
+                param_index += 1
+            }
+        }
+        let base_where = if base_clauses.len() > 0 {
+            "WHERE ${std.text.join(base_clauses, " AND ")}"
+        } else {
+            ""
+        }
+        let base_sort_params = base_params.clone()
+        let base_order = sort_sql(q, has_fts, mut base_sort_params)
+        if has_fts && base_order.contains("a.compact_name = ?") {
+            base_sort_params.push(bsqlite.OwnedVal.text(term_compact))
+            base_sort_params.push(bsqlite.OwnedVal.text(term_norm))
+            base_sort_params.push(bsqlite.OwnedVal.text("${term_compact}%"))
+            base_sort_params.push(bsqlite.OwnedVal.text("${term_norm}%"))
+        }
+        let rows = run_query(
+            mut db,
+            "SELECT ${prefixed_columns("a.")} ${from_clause} ${base_where} ${base_order}",
+            base_sort_params,
+        )?
+        let filtered: Vec<CatalogApp> = []
+        let unfiltered_total: i64 = 0
+        for row in rows.rows {
+            let app = read_app(row)
+            if !released_matches(app, released, q.now_unix) {
+                continue
+            }
+            unfiltered_total += 1
+            if compute_hidden {
+                if q.hide_adult is .Some(true) && app.is_nsfw {
+                    continue
+                }
+                if q.no_drm is .Some(true) && app.has_drm {
+                    continue
+                }
+                // .NET quirk: with hiding active the NoDrm=false
+                // clause leaves the count but still filters items.
+                if q.no_drm is .Some(false) && !app.has_drm {
+                    continue
+                }
+            }
+            filtered.push(app)
+        }
+        let total = filtered.len().to_i64()
+        let hidden = if compute_hidden {
+            let h = unfiltered_total - total
+            if h > 0 { h } else { 0 }
+        } else {
+            0
+        }
+        let items: Vec<CatalogApp> = []
+        let start = if q.offset > 0 { q.offset } else { 0 }
+        let i = start
+        loop {
+            if i >= total || items.len().to_i64() >= q.limit {
+                break
+            }
+            items.push(filtered[i.to_u64()].clone())
+            i += 1
+        }
+        return QueryResult { items: items, total_count: total, hidden_count: hidden }
+    }
+    let where_sql = if clauses.len() > 0 {
+        "WHERE ${std.text.join(clauses, " AND ")}"
+    } else {
+        ""
+    }
+    let total_count: i64 = 0
+    let hidden_count: i64 = 0
+    if compute_hidden {
+        let base_clauses: Vec<str> = []
+        let base_params: Vec<bsqlite.OwnedVal> = []
+        let param_index: u64 = 0
+        for clause in clauses {
+            let takes_param = clause.contains("?")
+            let drop = clause == "a.is_nsfw = 0" || clause.contains("a.has_drm")
+            if !drop {
+                base_clauses.push(clause.clone())
+                if takes_param {
+                    base_params.push(params[param_index].clone())
+                }
+            }
+            if takes_param {
+                param_index += 1
+            }
+        }
+        let base_where = if base_clauses.len() > 0 {
+            "WHERE ${std.text.join(base_clauses, " AND ")}"
+        } else {
+            ""
+        }
+        let pass_parts: Vec<str> = []
+        if q.hide_adult is .Some(true) {
+            pass_parts.push("a.is_nsfw = 0")
+        }
+        if q.no_drm is .Some(true) {
+            pass_parts.push("(a.has_drm = 0 AND (a.drm_name IS NULL OR a.drm_name = ''))")
+        }
+        let pass = std.text.join(pass_parts, " AND ")
+        let rows = run_query(
+            mut db,
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN ${pass} THEN 1 ELSE 0 END), 0) ${from_clause} ${base_where}",
+            base_params,
+        )?
+        if rows.rows.len() > 0 {
+            let unfiltered = cell_int(rows.rows[0], 0) ?? 0
+            total_count = cell_int(rows.rows[0], 1) ?? 0
+            let h = unfiltered - total_count
+            hidden_count = if h > 0 { h } else { 0 }
+        }
+    } else {
+        let rows = run_query(mut db, "SELECT COUNT(*) ${from_clause} ${where_sql}", params)?
+        if rows.rows.len() > 0 {
+            total_count = cell_int(rows.rows[0], 0) ?? 0
+        }
+    }
+    let rows = run_query(
+        mut db,
+        "SELECT ${prefixed_columns("a.")} ${from_clause} ${where_sql} ${order} LIMIT ${q.limit} OFFSET ${q.offset}",
+        sort_params,
+    )?
+    let items: Vec<CatalogApp> = []
+    for row in rows.rows {
+        items.push(read_app(row))
+    }
+    QueryResult { items: items, total_count: total_count, hidden_count: hidden_count }
+}
+
+/// One tag with its catalog count (`GetTagCountsAsync`).
+@derive(Copy)
+pub struct TagCount {
+    pub tag_id: i64
+    pub count: i64
+}
+
+/// Counts for the requested tags, zero-filled, in request order.
+pub fn tag_counts(
+    path: str,
+    tag_ids: Vec<i64>,
+) -> Vec<TagCount> needs { std.sys.Fs } fails { CatalogError } {
+    let counts: Vec<TagCount> = []
+    for tag_id in tag_ids {
+        counts.push(TagCount { tag_id: tag_id, count: 0 })
+    }
+    if tag_ids.len() == 0 {
+        return move counts
+    }
+    let db = open_reader(path)?
+    defer bsqlite.Database.close(move db)
+    let placeholders: Vec<str> = []
+    let params: Vec<bsqlite.OwnedVal> = []
+    for tag_id in tag_ids {
+        placeholders.push("?")
+        params.push(bsqlite.OwnedVal.Int(tag_id))
+    }
+    let rows = run_query(
+        mut db,
+        "SELECT tag_id, COUNT(*) FROM app_tags WHERE tag_id IN (${std.text.join(placeholders, ",")}) GROUP BY tag_id",
+        params,
+    )?
+    for row in rows.rows {
+        let tag_id = cell_int(row, 0) ?? 0
+        let n = cell_int(row, 1) ?? 0
+        for i in 0..counts.len() {
+            if counts[i].tag_id == tag_id {
+                counts[i] = TagCount { tag_id: tag_id, count: n }
+            }
+        }
+    }
+    move counts
+}
+
+test "catalog path joins with the platform separator" {
+    assert catalog_path("/home/valen/.config/BlueStar", "/")
+        == "/home/valen/.config/BlueStar/catalog.db"
+    assert catalog_path("/home/valen/.config/BlueStar/", "/")
+        == "/home/valen/.config/BlueStar/catalog.db"
+    assert catalog_path("C:\\Users\\valen\\AppData\\Roaming\\BlueStar", "\\")
+        == "C:\\Users\\valen\\AppData\\Roaming\\BlueStar\\catalog.db"
+}
+
+test "missing catalog is unavailable, not empty" {
+    provide { std.sys.MemFs } {
+    let outcome = try count("/definitely/not/here/catalog.db")
+    assert outcome is .Err(_)
+    match outcome {
+        .Err(error) => assert error.code == "unavailable"
+        .Ok(_) => assert false
+    }
+    }
+}
+
+/// Test fixture: a real catalog file (schema v3 shape, FTS5
+/// external-content + triggers, app_tags WITHOUT ROWID) created
+/// through bsqlite's writer in the in-memory filesystem.
+priv fn create_test_catalog(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    db.exec("
+PRAGMA journal_mode = WAL;
+PRAGMA user_version = 3;
+CREATE TABLE apps (
+    app_id INTEGER PRIMARY KEY, name TEXT NOT NULL, normalized_name TEXT NOT NULL,
+    compact_name TEXT NOT NULL, app_type TEXT NOT NULL, last_modified INTEGER NOT NULL,
+    price_change_number INTEGER NOT NULL DEFAULT 0, review_percent INTEGER,
+    review_count INTEGER, positive_reviews INTEGER, negative_reviews INTEGER,
+    rating_updated_at INTEGER, header_image_url TEXT, price_text TEXT,
+    discount_percent INTEGER NOT NULL DEFAULT 0, release_date_text TEXT,
+    has_windows INTEGER NOT NULL DEFAULT 1, has_mac INTEGER NOT NULL DEFAULT 0,
+    has_linux INTEGER NOT NULL DEFAULT 0, is_nsfw INTEGER NOT NULL DEFAULT 0,
+    has_drm INTEGER NOT NULL DEFAULT 0, has_external_launcher INTEGER NOT NULL DEFAULT 0,
+    tag_ids TEXT, release_date_utc INTEGER, price_cents INTEGER, drm_name TEXT,
+    launcher_name TEXT, dlc_count INTEGER NOT NULL DEFAULT 0, anticheat_name TEXT,
+    account_name TEXT, eula_name TEXT, is_enriched INTEGER NOT NULL DEFAULT 0,
+    storage_mb INTEGER, min_ram_mb INTEGER, rec_ram_mb INTEGER, min_vram_mb INTEGER,
+    rec_vram_mb INTEGER, min_cpu_score INTEGER, rec_cpu_score INTEGER,
+    min_gpu_score INTEGER, rec_gpu_score INTEGER,
+    steam_deck_compat INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE catalog_metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE app_tags (tag_id INTEGER NOT NULL, app_id INTEGER NOT NULL,
+    PRIMARY KEY (tag_id, app_id)) WITHOUT ROWID;
+CREATE VIRTUAL TABLE apps_fts USING fts5(name, normalized_name, compact_name,
+    content='apps', content_rowid='app_id',
+    tokenize = 'unicode61 remove_diacritics 2');
+CREATE TRIGGER apps_ai AFTER INSERT ON apps BEGIN
+    INSERT INTO apps_fts(rowid, name, normalized_name, compact_name)
+    VALUES (new.app_id, new.name, new.normalized_name, new.compact_name);
+END;
+CREATE TRIGGER apps_ad AFTER DELETE ON apps BEGIN
+    INSERT INTO apps_fts(apps_fts, rowid, name, normalized_name, compact_name)
+    VALUES ('delete', old.app_id, old.name, old.normalized_name, old.compact_name);
+END;
+CREATE TRIGGER apps_au AFTER UPDATE ON apps BEGIN
+    INSERT INTO apps_fts(apps_fts, rowid, name, normalized_name, compact_name)
+    VALUES ('delete', old.app_id, old.name, old.normalized_name, old.compact_name);
+    INSERT INTO apps_fts(rowid, name, normalized_name, compact_name)
+    VALUES (new.app_id, new.name, new.normalized_name, new.compact_name);
+END;
+INSERT INTO catalog_metadata(key, value) VALUES ('snapshot_version', '20261230'), ('expected_app_count', '5');
+")?
+    let insert = "INSERT INTO apps(app_id, name, normalized_name, compact_name, app_type, last_modified, review_percent, review_count, price_text, discount_percent, release_date_text, has_windows, has_linux, is_nsfw, has_drm, tag_ids, release_date_utc, price_cents, drm_name, dlc_count, storage_mb, steam_deck_compat) VALUES (?, ?, ?, ?, ?, 1735689600, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, 0, ?, 3)"
+    db.exec_params(insert, [bsqlite.OwnedVal.Int(1145360), bsqlite.OwnedVal.text("Hades"), bsqlite.OwnedVal.text("hades"), bsqlite.OwnedVal.text("hades"), bsqlite.OwnedVal.text("game"), bsqlite.OwnedVal.Int(98), bsqlite.OwnedVal.Int(250000), bsqlite.OwnedVal.text("$24.99"), bsqlite.OwnedVal.Int(0), bsqlite.OwnedVal.text("Sep 17, 2020"), bsqlite.OwnedVal.Int(0), bsqlite.OwnedVal.Int(0), bsqlite.OwnedVal.Int(0), bsqlite.OwnedVal.text(",1716,3959,"), bsqlite.OwnedVal.Int(1600300800), bsqlite.OwnedVal.Int(2499), bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Int(15000)])?
+    db.exec_params(insert, [bsqlite.OwnedVal.Int(999001), bsqlite.OwnedVal.text("Ñandú Épico"), bsqlite.OwnedVal.text("nandu epico"), bsqlite.OwnedVal.text("nanduepico"), bsqlite.OwnedVal.text("game"), bsqlite.OwnedVal.Int(99), bsqlite.OwnedVal.Int(4200), bsqlite.OwnedVal.text("$14.99"), bsqlite.OwnedVal.Int(25), bsqlite.OwnedVal.text("Mar 3, 2024"), bsqlite.OwnedVal.Int(1), bsqlite.OwnedVal.Int(0), bsqlite.OwnedVal.Int(0), bsqlite.OwnedVal.text(",19,4182,"), bsqlite.OwnedVal.Int(1709424000), bsqlite.OwnedVal.Int(1499), bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Int(4000)])?
+    db.exec_params(insert, [bsqlite.OwnedVal.Int(999041), bsqlite.OwnedVal.text("Nsfw Drm Nights"), bsqlite.OwnedVal.text("nsfw drm nights"), bsqlite.OwnedVal.text("nsfwdrmnights"), bsqlite.OwnedVal.text("game"), bsqlite.OwnedVal.Int(91), bsqlite.OwnedVal.Int(22000), bsqlite.OwnedVal.text("$29.99"), bsqlite.OwnedVal.Int(0), bsqlite.OwnedVal.text("Feb 14, 2025"), bsqlite.OwnedVal.Int(0), bsqlite.OwnedVal.Int(1), bsqlite.OwnedVal.Int(1), bsqlite.OwnedVal.text(",12095,"), bsqlite.OwnedVal.Int(1739491200), bsqlite.OwnedVal.Int(2999), bsqlite.OwnedVal.text("Custom DRM"), bsqlite.OwnedVal.Int(9000)])?
+    db.exec_params(insert, [bsqlite.OwnedVal.Int(999010), bsqlite.OwnedVal.text("Coming Soon Adventure"), bsqlite.OwnedVal.text("coming soon adventure"), bsqlite.OwnedVal.text("comingsoonadventure"), bsqlite.OwnedVal.text("game"), bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Int(0), bsqlite.OwnedVal.text("Coming soon"), bsqlite.OwnedVal.Int(0), bsqlite.OwnedVal.Int(0), bsqlite.OwnedVal.Int(0), bsqlite.OwnedVal.text(",122,"), bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Null])?
+    db.exec_params(insert, [bsqlite.OwnedVal.Int(999020), bsqlite.OwnedVal.text("Software Suite Pro"), bsqlite.OwnedVal.text("software suite pro"), bsqlite.OwnedVal.text("softwaresuitepro"), bsqlite.OwnedVal.text("software"), bsqlite.OwnedVal.Int(85), bsqlite.OwnedVal.Int(12000), bsqlite.OwnedVal.text("$49.99"), bsqlite.OwnedVal.Int(0), bsqlite.OwnedVal.text("Apr 1, 2022"), bsqlite.OwnedVal.Int(0), bsqlite.OwnedVal.Int(0), bsqlite.OwnedVal.Int(0), bsqlite.OwnedVal.text(",87,"), bsqlite.OwnedVal.Int(1648771200), bsqlite.OwnedVal.Int(4999), bsqlite.OwnedVal.Null, bsqlite.OwnedVal.Int(2000)])?
+    let _ = db.exec("INSERT INTO app_tags(tag_id, app_id) VALUES (1716, 1145360), (3959, 1145360), (19, 999001), (4182, 999001), (12095, 999041), (122, 999010), (87, 999020)")?
+}
+
+test "catalog reads over a real bsqlite file" {
+    provide { std.sys.MemFs } {
+        create_test_catalog("/data/catalog.db")?
+        assert count("/data/catalog.db")? == 5
+        assert metadata_value("/data/catalog.db", "snapshot_version")? == .Some("20261230")
+        assert metadata_value("/data/catalog.db", "nope")? == .None
+        let entries = metadata("/data/catalog.db")?
+        assert entries.len() == 2
+        let hades = get_by_app_id("/data/catalog.db", 1145360)?
+        assert hades is .Some(app) && app.name == "Hades" && app.tag_ids == [1716, 3959]
+        assert get_by_app_id("/data/catalog.db", 424242)? is .None
+        let tags = tag_counts("/data/catalog.db", [1716, 19, 777])?
+        assert tags[0].count == 1 && tags[1].count == 1 && tags[2].count == 0
+    }
+}
+
+test "search candidates stages" {
+    provide { std.sys.MemFs } {
+        create_test_catalog("/data/catalog.db")?
+        let by_id = search_candidates("/data/catalog.db", "1145360", 10)?
+        assert by_id.len() == 1 && by_id[0].name == "Hades"
+        let exact = search_candidates("/data/catalog.db", "Hades", 10)?
+        assert exact.len() >= 1 && exact[0].app_id == 1145360
+        let diacritic = search_candidates("/data/catalog.db", "ñandú", 10)?
+        assert diacritic.len() == 1 && diacritic[0].app_id == 999001
+        let prefix = search_candidates("/data/catalog.db", "softw", 10)?
+        assert prefix.len() == 1 && prefix[0].app_id == 999020
+        let none = search_candidates("/data/catalog.db", "zzzznope", 10)?
+        assert none.len() == 0
+        assert search_candidates("/data/catalog.db", "  ", 10)?.len() == 0
+    }
+}
+
+test "query filters, sorts, hidden and released" {
+    provide { std.sys.MemFs } {
+        create_test_catalog("/data/catalog.db")?
+        let now = unix_from_civil(2026, 12, 30)
+        let all = query("/data/catalog.db", default_query(now))?
+        assert all.total_count == 5 && all.items.len() == 5 && all.hidden_count == 0
+        let games_query = default_query(now)
+        games_query.app_types = "998"
+        let games = query("/data/catalog.db", games_query)?
+        assert games.total_count == 4
+        let hidden_query = default_query(now)
+        hidden_query.hide_adult = .Some(true)
+        hidden_query.no_drm = .Some(true)
+        let hidden = query("/data/catalog.db", hidden_query)?
+        assert hidden.total_count == 4 && hidden.hidden_count == 1
+        let released_query = default_query(now)
+        released_query.released = .Some(true)
+        let released = query("/data/catalog.db", released_query)?
+        assert released.total_count == 4
+        let unreleased_query = default_query(now)
+        unreleased_query.released = .Some(false)
+        let unreleased = query("/data/catalog.db", unreleased_query)?
+        assert unreleased.total_count == 1 && unreleased.items[0].app_id == 999010
+        let reviews_query = default_query(now)
+        reviews_query.sort_by = "reviews"
+        reviews_query.limit = 2
+        let reviews = query("/data/catalog.db", reviews_query)?
+        assert reviews.items[0].app_id == 999001 && reviews.items[1].app_id == 1145360
+        let term_query = default_query(now)
+        term_query.term = .Some("nandu")
+        let term = query("/data/catalog.db", term_query)?
+        assert term.total_count == 1 && term.items[0].app_id == 999001
+    }
+}

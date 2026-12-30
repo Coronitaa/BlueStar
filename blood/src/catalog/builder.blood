@@ -1,0 +1,312 @@
+/// Portable, offline pieces of CatalogBuilder and the snapshot
+/// packaging path: price/date parsing used by upserts, tag CSV
+/// encoding, canonical header-URL detection, SHA-256 + manifest
+/// emission, zstd compression/decompression, and the pure
+/// community-stats delta / snapshot-update decisions.
+///
+/// What is deliberately not here (network/Steam slices): GetAppList
+/// ingestion, Store Browse enrichment, PICS/SteamKit2 specs, and the
+/// community-stats fetching. Those need HTTP/Steam protocol work;
+/// their data transformations that are pure live here or in
+/// `normalize.blood` (taxonomy, name keys) so the network slice only
+/// has to move bytes.
+///
+/// zstd note: `std.compress.zstd.compress` takes no level in Blood
+/// 0.0.28, while the .NET builder compresses at level 19. The frame
+/// format is standard zstd either way, so a Blood-produced
+/// `catalog.sqlite.zst` decompresses with ZstdSharp and vice versa;
+/// only the compressed size differs. That compatibility is exercised
+/// in the slice gate, not assumed.
+namespace bluestar.catalog
+
+/// `LocalCatalogRepository.ParsePriceToCents`: free/gratis/$0 -> 0,
+/// otherwise digits with `.`/`,` as decimal separator, rounded to
+/// cents. `None` when there is no parseable price.
+pub fn parse_price_cents(text: Option<str>) -> Option<i64> {
+    let raw = match text {
+        .Some(value) => value.trim()
+        .None => ""
+    }
+    if raw.len() == 0 {
+        return .None
+    }
+    let lower = std.text.ascii_lower_str(raw)
+    if lower.contains("free") || lower.contains("gratis") || lower == "$0"
+        || lower == "$0.00" || lower == "0€" {
+        return .Some(0)
+    }
+    let cleaned = ""
+    for i in 0..raw.len() {
+        let byte = raw.byte(i)
+        if (byte >= 48 && byte <= 57) || byte == 46 {
+            cleaned.push_byte(byte)
+        } else if byte == 44 {
+            cleaned.push_byte(46)
+        }
+    }
+    // decimal.TryParse with invariant culture over digits and dots:
+    // at most one dot, at least one digit.
+    let whole: i64 = 0
+    let fraction: i64 = 0
+    let fraction_digits: i64 = 0
+    let seen_dot = false
+    let seen_digit = false
+    for i in 0..cleaned.len() {
+        let byte = cleaned.byte(i)
+        if byte == 46 {
+            if seen_dot {
+                return .None
+            }
+            seen_dot = true
+        } else {
+            seen_digit = true
+            if seen_dot {
+                if fraction_digits < 3 {
+                    fraction = fraction * 10 + (byte - 48).to_i64()
+                    fraction_digits += 1
+                }
+            } else {
+                whole = whole * 10 + (byte - 48).to_i64()
+            }
+        }
+    }
+    if !seen_digit {
+        return .None
+    }
+    // Round half away from zero at the cent, like Math.Round on the
+    // non-negative values a price can take here.
+    let cents = whole * 100
+    if fraction_digits == 1 {
+        cents += fraction * 10
+    } else if fraction_digits == 2 {
+        cents += fraction
+    } else if fraction_digits >= 3 {
+        cents += (fraction + 5) / 10
+    }
+    .Some(cents)
+}
+
+/// `LocalCatalogRepository.ParseReleaseDateToUtcSeconds`:
+/// `ParseReleaseDate` at 00:00 UTC, `None` when unparseable.
+pub fn parse_release_utc(text: Option<str>) -> Option<i64> {
+    let raw = match text {
+        .Some(value) => value
+        .None => return .None
+    }
+    match parse_release_date(raw) {
+        .Some(date) => .Some(unix_from_civil(date.year, date.month, date.day))
+        .None => .None
+    }
+}
+
+/// Stored `tag_ids` encoding: `,19,4182,` with wrapping commas, or
+/// `None` for no tags (the upsert rule).
+pub fn tag_csv(tag_ids: Vec<i64>) -> Option<str> {
+    if tag_ids.len() == 0 {
+        return .None
+    }
+    let out = ","
+    for tag_id in tag_ids {
+        out.push("${tag_id},")
+    }
+    .Some(out)
+}
+
+/// Whether a header image URL is the canonical Steam CDN pattern the
+/// builder nulls out before packaging (the client reconstructs it):
+/// `https://shared.{cloudflare,fastly}.steamstatic.com/store_item_assets/steam/apps/<id>/header.jpg`.
+pub fn header_url_is_canonical(url: str) -> bool {
+    for host in ["shared.cloudflare.steamstatic.com", "shared.fastly.steamstatic.com"] {
+        let prefix = "https://${host}/store_item_assets/steam/apps/"
+        if url.starts_with(prefix) && url.ends_with("/header.jpg") {
+            let middle = url[prefix.len()..url.len() - 11]
+            if middle.len() > 0 && !middle.contains("/") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Canonical header URL the client reconstructs for an app.
+pub fn canonical_header_url(app_id: u64) -> str {
+    "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${app_id}/header.jpg"
+}
+
+/// SHA-256 of `data` as lowercase hex (manifest `sha256`).
+pub fn sha256_hex(data: Vec<u8>) -> str {
+    let digest = std.crypto.sha256(data.view_of())
+    let out = ""
+    for i in 0..digest.len() {
+        let byte = digest[i]
+        out.push_byte(hex_digit(byte / 16) & 127)
+        out.push_byte(hex_digit(byte % 16) & 127)
+    }
+    move out
+}
+
+priv fn hex_digit(nibble: u8) -> u8 {
+    if nibble < 10 {
+        return 48 + nibble
+    }
+    87 + nibble
+}
+
+priv fn json_escape(text: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        match c {
+            34 => out.push("\\\"")
+            92 => out.push("\\\\")
+            10 => out.push("\\n")
+            13 => out.push("\\r")
+            9 => out.push("\\t")
+            _ => {
+                if c < 32 {
+                    out.push("\\u00")
+                    out.push_byte(hex_digit((c / 16).to_u8()) & 127)
+                    out.push_byte(hex_digit((c % 16).to_u8()) & 127)
+                } else {
+                    out.push_char(std.text.Char(c))
+                }
+            }
+        }
+    }
+    out.push("\"")
+    move out
+}
+
+/// Snapshot manifest (`CatalogManifest`), serialized the way
+/// CatalogBuilder writes `catalog-manifest.json`: indented JSON,
+/// fields `version`, `created_at`, `app_count`, `sha256`,
+/// `download_url`, `compressed_size_bytes`, `schema_version`.
+/// `created_at` is the caller's ISO-8601 timestamp string.
+pub struct SnapshotManifest {
+    pub version: i64
+    pub created_at: str
+    pub app_count: i64
+    pub sha256: str
+    pub download_url: str
+    pub compressed_size_bytes: i64
+    pub schema_version: str
+}
+
+pub fn manifest_json(manifest: SnapshotManifest) -> str {
+    "{\n  \"version\": ${manifest.version},\n  \"created_at\": ${json_escape(manifest.created_at)},\n  \"app_count\": ${manifest.app_count},\n  \"sha256\": ${json_escape(manifest.sha256)},\n  \"download_url\": ${json_escape(manifest.download_url)},\n  \"compressed_size_bytes\": ${manifest.compressed_size_bytes},\n  \"schema_version\": ${json_escape(manifest.schema_version)}\n}"
+}
+
+/// Compress catalog bytes as a standard zstd frame (see the level
+/// note in the module header).
+pub fn zstd_compress(data: Vec<u8>) -> Vec<u8> {
+    std.compress.zstd.compress(data.view_of())
+}
+
+/// Decompress a zstd frame, refusing output past `max_out` bytes.
+/// `None` on any format error (the .NET import path treats a bad
+/// snapshot the same way: keep the current catalog).
+pub fn zstd_decompress(data: Vec<u8>, max_out: u64) -> Option<Vec<u8>> {
+    match (try std.compress.zstd.decompress(data.view_of(), max_out)) {
+        .Ok(bytes) => .Some(bytes)
+        .Err(_) => .None
+    }
+}
+
+/// Weekly ratings delta with the builder's floor at zero
+/// (`max(0, current - previous)` per side).
+pub fn weekly_delta(current: i64, previous: i64) -> i64 {
+    let delta = current - previous
+    if delta > 0 { delta } else { 0 }
+}
+
+/// Snapshot update decision (`CheckAndUpdateSnapshotAsync`): update
+/// when the remote version is newer or the sha differs from the one
+/// stored locally. An empty local sha counts as different.
+pub fn snapshot_update_needed(
+    local_version: i64,
+    local_sha256: str,
+    remote_version: i64,
+    remote_sha256: str,
+) -> bool {
+    remote_version > local_version || remote_sha256 != local_sha256
+}
+
+test "price parsing mirrors ParsePriceToCents" {
+    assert parse_price_cents(.Some("Free")) == .Some(0)
+    assert parse_price_cents(.Some("Gratis")) == .Some(0)
+    assert parse_price_cents(.Some("$0")) == .Some(0)
+    assert parse_price_cents(.Some("$0.00")) == .Some(0)
+    assert parse_price_cents(.Some("0€")) == .Some(0)
+    assert parse_price_cents(.Some("$39.99")) == .Some(3999)
+    assert parse_price_cents(.Some("19,99€")) == .Some(1999)
+    assert parse_price_cents(.Some("$9.9")) == .Some(990)
+    assert parse_price_cents(.Some("$10")) == .Some(1000)
+    assert parse_price_cents(.None) == .None
+    assert parse_price_cents(.Some("")) == .None
+    assert parse_price_cents(.Some("TBD")) == .None
+}
+
+test "release utc parsing" {
+    assert parse_release_utc(.Some("Sep 27, 2023")) == .Some(unix_from_civil(2023, 9, 27))
+    assert parse_release_utc(.Some("Q1 2027")) == .Some(unix_from_civil(2027, 1, 1))
+    assert parse_release_utc(.Some("Coming soon")) == .None
+    assert parse_release_utc(.None) == .None
+}
+
+test "tag csv and header urls" {
+    assert tag_csv([19, 4182]) == .Some(",19,4182,")
+    assert tag_csv([]) == .None
+    assert header_url_is_canonical(
+        "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/730/header.jpg",
+    )
+    assert header_url_is_canonical(
+        "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/570/header.jpg",
+    )
+    assert !header_url_is_canonical("https://example.invalid/nandu/header.jpg")
+    assert !header_url_is_canonical(
+        "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/570/capsule.jpg",
+    )
+    assert canonical_header_url(730).contains("/apps/730/header.jpg")
+}
+
+test "sha256 and manifest shape" {
+    // SHA-256("abc"), the FIPS 180-4 example vector.
+    assert sha256_hex([97, 98, 99])
+        == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let json = manifest_json(SnapshotManifest {
+        version: 20261230,
+        created_at: "2026-12-30T00:00:00+00:00",
+        app_count: 52,
+        sha256: "abc",
+        download_url: "https://example.invalid/catalog.sqlite.zst",
+        compressed_size_bytes: 1234,
+        schema_version: "1.0",
+    })
+    assert json.contains("\"version\": 20261230")
+    assert json.contains("\"created_at\": \"2026-12-30T00:00:00+00:00\"")
+    assert json.contains("\"app_count\": 52")
+    assert json.contains("\"schema_version\": \"1.0\"")
+}
+
+test "zstd round trip and bad input" {
+    let data: Vec<u8> = []
+    for i in 0..5000 {
+        data.push((i % 251).to_u8())
+    }
+    let compressed = zstd_compress(data)
+    // zstd frame magic 28 b5 2f fd.
+    assert compressed.len() > 4
+    assert compressed[0] == 40 && compressed[1] == 181
+        && compressed[2] == 47 && compressed[3] == 253
+    let restored = zstd_decompress(compressed, 100000)
+    assert restored is .Some(bytes) && bytes == data
+    assert zstd_decompress([1, 2, 3], 1000) == .None
+}
+
+test "deltas and snapshot decision" {
+    assert weekly_delta(10, 4) == 6
+    assert weekly_delta(4, 10) == 0
+    assert snapshot_update_needed(20261229, "a", 20261230, "a")
+    assert snapshot_update_needed(20261230, "a", 20261230, "b")
+    assert !snapshot_update_needed(20261230, "a", 20261230, "a")
+    assert snapshot_update_needed(0, "", 20261230, "a")
+}
