@@ -1,0 +1,496 @@
+/// Command-line interface, mirroring the current CLI contract in
+/// docs/CLI.md: same command groups, `--json` envelope
+/// `{ok, command, data}` / `{ok: false, command, error: {code, message,
+/// details}}` with errors on stderr, and exit codes 0 success, 1 error,
+/// 2 usage or confirmation required, 3 not found or ambiguous.
+///
+/// `help`, `version` and `doctor` are ported. Every other known command
+/// answers a structured `not_ported` error with a non-zero exit code: a
+/// command that does not exist yet in Blood never reports false success.
+/// Dispatch is pure (arguments and environment in, outcome out) so the
+/// whole contract is unit-tested without a terminal.
+namespace bluestar.cli
+
+/// Product version, kept in step with `Directory.Build.props` and
+/// `package.blood` until the Blood build owns versioning.
+pub const VERSION: str = "1.9.1"
+
+/// CLI contract version reported by `version`.
+pub const CLI_VERSION: u64 = 1
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_ERROR: u8 = 1
+pub const EXIT_USAGE: u8 = 2
+pub const EXIT_NOT_FOUND: u8 = 3
+
+/// Exit code for a structured error code, per the contract: usage and
+/// confirmation failures are 2, not-found and ambiguous references are 3,
+/// everything else is 1.
+pub fn exit_code_for(code: str) -> u8 {
+    match code {
+        "usage" | "unknown_command" | "confirmation_required" => EXIT_USAGE
+        "not_found" | "ambiguous" => EXIT_NOT_FOUND
+        _ => {
+            if code.ends_with("_not_found") {
+                return EXIT_NOT_FOUND
+            }
+            EXIT_ERROR
+        }
+    }
+}
+
+/// Environment facts dispatch needs, gathered by the entry point from the
+/// platform layer so dispatch itself stays pure.
+pub struct Context {
+    pub os_name: str
+    pub architecture: str
+    pub app_data: Option<str>
+}
+
+/// Result of one invocation: exit code plus exactly what goes to stdout
+/// and stderr (without trailing newlines; empty means print nothing).
+pub struct Outcome {
+    pub exit_code: u8
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Command list printed by `help`, verbatim from the current CLI.
+pub fn usage_lines() -> Vec<str> {
+    [
+        "BlueStar CLI — agent-native command line (add --json to any command)",
+        "",
+        "Usage: BlueStar cli <group> <command> [options] [--json]",
+        "       BlueStar cli                      start the interactive REPL",
+        "",
+        "Meta:",
+        "  help                                   this help",
+        "  version                                BlueStar and CLI version",
+        "  doctor                                 environment, Steam and library summary",
+        "",
+        "Instances (a <ref> is an instance id, exact name, or unique name substring):",
+        "  instances list [--search <text>] [--status <status>]",
+        "  instances show <ref>",
+        "  instances launch <ref> [--wait] [--allow-multiple] [--dry-run]",
+        "  instances clone <ref> --name <new name> [--dry-run]",
+        "  instances delete <ref> --yes [--delete-files] [--dry-run]",
+        "  instances import <folder> [--name <n>] [--app-id <id>] [--exe <path>] [--dry-run]",
+        "  instances create --app-id <id> [--name <n>] [--install-dir <path>] [--dry-run]",
+        "  instances update <ref> [--name <n>] [--launch-args <args>] [--exe <path>] [--dry-run]",
+        "  instances kill <ref>                   stop a game this process launched",
+        "",
+        "Downloads:",
+        "  downloads list | history",
+        "  downloads start <ref> [--depots <id,id>] [--wait] [--progress] [--dry-run]",
+        "  downloads pause|resume|retry|cancel <ref> [--dry-run]",
+        "  downloads clear-completed [--dry-run]",
+        "",
+        "Catalog (Steam store):",
+        "  catalog search <query...> [--limit <n>] | catalog suggest <term...>",
+        "  catalog metadata <appId> | catalog dlc <appId> | catalog events | catalog tags [--group <key>]",
+        "",
+        "Emulator / ReFix:",
+        "  emulator options <ref>                 ranked emulator options for the instance",
+        "  emulator deploy <ref> --option <id> [--dry-run]",
+        "  emulator uninstall <ref> --yes [--dry-run]",
+        "  refix show <ref> | refix check-update | refix releases",
+        "  refix update-outdated --yes [--dry-run]",
+        "",
+        "Mods / workshop / engine / dlc:",
+        "  mods list <ref> | mods install <ref> <file> [--dry-run]",
+        "  mods uninstall <ref> <modId> --yes [--dry-run] | mods toggle <ref> <modId> --on|--off",
+        "  workshop info <publishedFileId> | workshop support <appId>",
+        "  engine detect <ref> | dlc list|status|install|uninstall <ref> | prerequisites check [<ref>]",
+        "  blu status | blu activate (code via stdin or BLUESTAR_BLU_CODE) | blu verify",
+        "  depots list <ref>   (choose with downloads start --depots <id,id>)",
+        "  mods search <ref|community> [query...] [--limit <n>] | mods communities [--search <text>]",
+        "",
+        "App / shortcuts / settings:",
+        "  updates check                          BlueStar update check",
+        "  shortcuts add <ref> [--steam] [--desktop] [--start-menu] [--dry-run]",
+        "  settings show                          settings (secrets redacted)",
+        "  settings set <key> <value>             language, download-dir, show-nsfw, show-drm,",
+        "                                         delete-depots-after-install, explore-grid-view",
+        "",
+        "Exit codes: 0 ok, 1 error, 2 usage/confirmation required, 3 not found/ambiguous.",
+        "Mutations accept --dry-run to preview without changing anything.",
+    ]
+}
+
+/// Every grouped command of the current CLI (52), canonical spelling.
+/// Meta commands (help, version, doctor) are handled separately.
+pub fn known_commands() -> Vec<str> {
+    [
+        "instances list", "instances show", "instances launch", "instances clone",
+        "instances delete", "instances import", "instances create", "instances update",
+        "instances kill",
+        "downloads list", "downloads history", "downloads start", "downloads pause",
+        "downloads resume", "downloads retry", "downloads cancel", "downloads clear-completed",
+        "depots list",
+        "catalog search", "catalog suggest", "catalog metadata", "catalog dlc",
+        "catalog events", "catalog tags",
+        "emulator options", "emulator deploy", "emulator uninstall",
+        "refix show", "refix check-update", "refix releases", "refix update-outdated",
+        "dlc list", "dlc status", "dlc install", "dlc uninstall",
+        "mods list", "mods install", "mods uninstall", "mods toggle",
+        "mods search", "mods communities",
+        "workshop info", "workshop support",
+        "blu status", "blu activate", "blu verify",
+        "shortcuts add", "settings show", "settings set",
+        "updates check", "engine detect", "prerequisites check",
+    ]
+}
+
+/// Canonical command for a group/verb pair, resolving the current CLI's
+/// aliases (`instance`, `games`, `shortcut`, `instances remove`, and the
+/// bare `search` shortcut). `None` when the pair is not a known command.
+pub fn canonical_command(group: str, verb: str) -> Option<str> {
+    if group == "search" {
+        return .Some("catalog search")
+    }
+    let pair = if verb.len() == 0 { group.clone() } else { "${group} ${verb}" }
+    match pair {
+        "instance list" | "games list" => .Some("instances list")
+        "instance show" | "games show" => .Some("instances show")
+        "instance launch" | "games launch" => .Some("instances launch")
+        "instance clone" => .Some("instances clone")
+        "instance delete" | "instances remove" => .Some("instances delete")
+        "shortcut add" => .Some("shortcuts add")
+        _ => {
+            for known in known_commands() {
+                if known == pair {
+                    return .Some(known.clone())
+                }
+            }
+            .None
+        }
+    }
+}
+
+/// JSON string literal for `text`, escaping quotes, backslashes and
+/// control characters. Non-ASCII text passes through as UTF-8.
+pub fn json_string(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\"")
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        match byte {
+            34 => out.push_str("\\\"")
+            92 => out.push_str("\\\\")
+            10 => out.push_str("\\n")
+            13 => out.push_str("\\r")
+            9 => out.push_str("\\t")
+            _ => {
+                if byte < 32 {
+                    out.push_str("\\u00")
+                    out.push_byte(hex_digit(byte / 16))
+                    out.push_byte(hex_digit(byte % 16))
+                } else {
+                    out.push_byte(byte)
+                }
+            }
+        }
+    }
+    out.push_str("\"")
+    match (try out.to_str()) {
+        .Ok(escaped) => escaped
+        .Err(_) => "\"\""
+    }
+}
+
+priv fn hex_digit(nibble: u8) -> u8 {
+    if nibble < 10 {
+        return 48 + nibble
+    }
+    87 + nibble
+}
+
+/// JSON array of strings.
+pub fn json_string_array(items: Vec<str>) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(json_string(items[i].clone()))
+    }
+    out.push("]")
+    move out
+}
+
+/// Success envelope: `{"ok":true,"command":...,"data":...}` where
+/// `data_json` is already-encoded JSON.
+pub fn ok_envelope(command: str, data_json: str) -> str {
+    "{\"ok\":true,\"command\":${json_string(command)},\"data\":${data_json}}"
+}
+
+/// Error envelope: `{"ok":false,"command":...,"error":{code,message,details}}`.
+pub fn error_envelope(command: str, code: str, message: str, details_json: str) -> str {
+    "{\"ok\":false,\"command\":${json_string(command)},\"error\":{\"code\":${json_string(code)},\"message\":${json_string(message)},\"details\":${details_json}}}"
+}
+
+priv fn success(json: bool, command: str, data_json: str, human: str) -> Outcome {
+    Outcome {
+        exit_code: EXIT_OK,
+        stdout: if json { ok_envelope(command, data_json) } else { human },
+        stderr: "",
+    }
+}
+
+priv fn failure(json: bool, command: str, code: str, message: str, details_json: str) -> Outcome {
+    Outcome {
+        exit_code: exit_code_for(code),
+        stdout: "",
+        stderr: if json {
+            error_envelope(command, code, message, details_json)
+        } else {
+            "error [${code}]: ${message}"
+        },
+    }
+}
+
+priv fn not_ported(json: bool, command: str) -> Outcome {
+    failure(
+        json,
+        command,
+        "not_ported",
+        "Command '${command}' is not ported to Blood yet.",
+        "{\"command\":${json_string(command)},\"ported\":false}",
+    )
+}
+
+priv fn help_outcome(json: bool) -> Outcome {
+    let lines = usage_lines()
+    success(
+        json,
+        "help",
+        "{\"usage\":${json_string_array(lines)}}",
+        std.text.join(lines, "\n"),
+    )
+}
+
+priv fn version_outcome(json: bool) -> Outcome {
+    success(
+        json,
+        "version",
+        "{\"blueStar\":${json_string(VERSION)},\"cli\":${CLI_VERSION}}",
+        "BlueStar ${VERSION} (cli v${CLI_VERSION})",
+    )
+}
+
+/// Doctor reports what this build can actually see. Steam detection, the
+/// library and the BLU licence are not ported yet, so those fields are
+/// null with an explicit `ported` map instead of invented values. Doctor
+/// reports; it never fails.
+priv fn doctor_outcome(json: bool, context: Context) -> Outcome {
+    let app_data_json = match context.app_data {
+        .Some(dir) => json_string(dir)
+        .None => "null"
+    }
+    let app_data_human = match context.app_data {
+        .Some(dir) => dir.clone()
+        .None => "unknown"
+    }
+    let data = "{\"version\":${json_string(VERSION)},\"os\":${json_string(context.os_name)},\"architecture\":${json_string(context.architecture)},\"appData\":${app_data_json},\"steamInstalled\":null,\"steamPath\":null,\"instanceCount\":null,\"readyCount\":null,\"blu\":null,\"ported\":{\"steam\":false,\"instances\":false,\"blu\":false}}"
+    let human = "BlueStar ${VERSION} on ${context.os_name} (${context.architecture})\nApp data: ${app_data_human}\nSteam: not ported yet\nInstances: not ported yet\nBLU: not ported yet"
+    success(json, "doctor", data, human)
+}
+
+/// Runs one CLI invocation. A leading `cli`/`--cli` is accepted like the
+/// current executable, `--json` may appear anywhere, and the hosted
+/// `--depotdownloader` mode answers `not_ported` until the engine lands.
+pub fn dispatch(args: Vec<str>, context: Context) -> Outcome {
+    let json: bool = false
+    for arg in args {
+        if arg == "--json" {
+            json = true
+        }
+    }
+    if args.len() > 0 && args[0] == bluestar.core.depotdownloader.HOST_SWITCH {
+        return failure(
+            json,
+            bluestar.core.depotdownloader.HOST_SWITCH,
+            "not_ported",
+            "The DepotDownloader engine is not ported to Blood yet.",
+            "{\"command\":\"--depotdownloader\",\"ported\":false}",
+        )
+    }
+    let rest: Vec<str> = []
+    for i in 0..args.len() {
+        if args[i] == "--json" {
+            continue
+        }
+        if i == 0 && (args[i] == "cli" || args[i] == "--cli") {
+            continue
+        }
+        rest.push(args[i].clone())
+    }
+    if rest.len() == 0 {
+        return failure(
+            json,
+            "cli",
+            "not_ported",
+            "The interactive REPL is not ported to Blood yet. Run 'help' for the command list.",
+            "{\"command\":\"cli\",\"ported\":false}",
+        )
+    }
+    let group = std.text.ascii_lower_str(rest[0].clone())
+    let verb = if rest.len() > 1 { std.text.ascii_lower_str(rest[1].clone()) } else { "" }
+    match group {
+        "help" | "--help" | "-h" => help_outcome(json)
+        "version" | "--version" => version_outcome(json)
+        "doctor" => doctor_outcome(json, context)
+        _ => {
+            if canonical_command(group, verb) is .Some(command) {
+                if command == "blu activate" {
+                    let tail: Vec<str> = []
+                    for i in 2..rest.len() {
+                        tail.push(rest[i].clone())
+                    }
+                    let checked = try bluestar.core.blu.validate_activation_args(tail)
+                    if checked is .Err(error) {
+                        return failure(json, command, error.code, error.message, "null")
+                    }
+                }
+                not_ported(json, command)
+            } else {
+                let shown = if rest.len() > 1 { "${rest[0]} ${rest[1]}" } else { rest[0].clone() }
+                let command = std.text.ascii_lower_str(shown)
+                failure(
+                    json,
+                    command,
+                    "unknown_command",
+                    "Unknown command '${shown}'. Run 'BlueStar cli help' for the command list.",
+                    "null",
+                )
+            }
+        }
+    }
+}
+
+priv fn test_context() -> Context {
+    Context { os_name: "Linux", architecture: "X64", app_data: .Some("/home/valen/.config/BlueStar") }
+}
+
+test "exit codes follow the contract" {
+    assert exit_code_for("usage") == 2
+    assert exit_code_for("unknown_command") == 2
+    assert exit_code_for("confirmation_required") == 2
+    assert exit_code_for("instance_not_found") == 3
+    assert exit_code_for("ambiguous") == 3
+    assert exit_code_for("blu_required") == 1
+    assert exit_code_for("not_ported") == 1
+    assert exit_code_for("error") == 1
+}
+
+test "version human and json" {
+    let human = dispatch(["version"], test_context())
+    assert human.exit_code == 0
+    assert human.stdout == "BlueStar 1.9.1 (cli v1)"
+    assert human.stderr == ""
+    let json = dispatch(["cli", "version", "--json"], test_context())
+    assert json.exit_code == 0
+    assert json.stdout == "{\"ok\":true,\"command\":\"version\",\"data\":{\"blueStar\":\"1.9.1\",\"cli\":1}}"
+    let flag = dispatch(["--version", "--json"], test_context())
+    assert flag.stdout == json.stdout
+}
+
+test "help lists every group" {
+    let human = dispatch(["help"], test_context())
+    assert human.exit_code == 0
+    assert human.stdout.contains("instances list")
+    assert human.stdout.contains("blu status | blu activate")
+    assert human.stdout.contains("Exit codes: 0 ok, 1 error, 2 usage/confirmation required, 3 not found/ambiguous.")
+    let json = dispatch(["--help", "--json"], test_context())
+    assert json.exit_code == 0
+    assert json.stdout.starts_with("{\"ok\":true,\"command\":\"help\",\"data\":{\"usage\":[")
+    assert known_commands().len() == 52
+}
+
+test "doctor reports real fields and nulls for unported ones" {
+    let human = dispatch(["doctor"], test_context())
+    assert human.exit_code == 0
+    assert human.stdout.contains("BlueStar 1.9.1 on Linux (X64)")
+    assert human.stdout.contains("App data: /home/valen/.config/BlueStar")
+    assert human.stdout.contains("Steam: not ported yet")
+    let json = dispatch(["doctor", "--json"], test_context())
+    assert json.stdout.contains("\"appData\":\"/home/valen/.config/BlueStar\"")
+    assert json.stdout.contains("\"steamInstalled\":null")
+    assert json.stdout.contains("\"instanceCount\":null")
+    assert json.stdout.contains("\"blu\":null")
+    let no_home = dispatch(["doctor", "--json"], Context { os_name: "Windows", architecture: "X64", app_data: .None })
+    assert no_home.stdout.contains("\"appData\":null")
+    assert no_home.exit_code == 0
+}
+
+test "known but unported commands fail structured, never false success" {
+    let groups: Vec<str> = [
+        "instances list", "downloads start", "catalog search", "emulator deploy",
+        "dlc status", "mods list", "blu status", "shortcuts add", "settings show",
+        "updates check", "engine detect", "prerequisites check", "depots list",
+        "refix show", "workshop info",
+    ]
+    for command in groups {
+        let parts = command.split(" ")
+        let outcome = dispatch([parts[0].clone(), parts[1].clone(), "--json"], test_context())
+        assert outcome.exit_code == 1
+        assert outcome.stdout == ""
+        assert outcome.stderr.contains("\"ok\":false")
+        assert outcome.stderr.contains("\"code\":\"not_ported\"")
+        assert outcome.stderr.contains("\"command\":\"${command}\"")
+    }
+    let human = dispatch(["instances", "list"], test_context())
+    assert human.exit_code == 1
+    assert human.stderr == "error [not_ported]: Command 'instances list' is not ported to Blood yet."
+}
+
+test "aliases resolve to canonical commands" {
+    assert canonical_command("instance", "list") == .Some("instances list")
+    assert canonical_command("games", "show") == .Some("instances show")
+    assert canonical_command("instances", "remove") == .Some("instances delete")
+    assert canonical_command("shortcut", "add") == .Some("shortcuts add")
+    assert canonical_command("search", "") == .Some("catalog search")
+    assert canonical_command("instances", "explode") == .None
+    let outcome = dispatch(["search", "half-life", "--json"], test_context())
+    assert outcome.stderr.contains("\"command\":\"catalog search\"")
+}
+
+test "unknown command is a usage error" {
+    let outcome = dispatch(["frobnicate", "now", "--json"], test_context())
+    assert outcome.exit_code == 2
+    assert outcome.stderr.contains("\"code\":\"unknown_command\"")
+    assert outcome.stderr.contains("Unknown command 'frobnicate now'. Run 'BlueStar cli help' for the command list.")
+    let human = dispatch(["frobnicate"], test_context())
+    assert human.exit_code == 2
+    assert human.stderr.starts_with("error [unknown_command]:")
+}
+
+test "blu activate rejects codes as arguments before anything else" {
+    let with_code = dispatch(["blu", "activate", "ABCD-1234", "--json"], test_context())
+    assert with_code.exit_code == 2
+    assert with_code.stderr.contains("\"code\":\"usage\"")
+    assert with_code.stderr.contains("Codes are never accepted as arguments")
+    let clean = dispatch(["blu", "activate", "--json"], test_context())
+    assert clean.exit_code == 1
+    assert clean.stderr.contains("\"code\":\"not_ported\"")
+}
+
+test "repl and depotdownloader modes are honestly not ported" {
+    let repl = dispatch([], test_context())
+    assert repl.exit_code == 1
+    assert repl.stderr.contains("not_ported")
+    let repl_json = dispatch(["cli", "--json"], test_context())
+    assert repl_json.stderr.contains("\"code\":\"not_ported\"")
+    let engine = dispatch(["--depotdownloader", "-app", "730"], test_context())
+    assert engine.exit_code == 1
+    assert engine.stderr.contains("DepotDownloader engine is not ported")
+}
+
+test "json escaping" {
+    assert json_string("plain") == "\"plain\""
+    assert json_string("a\"b\\c") == "\"a\\\"b\\\\c\""
+    assert json_string("line\nbreak\ttab") == "\"line\\nbreak\\ttab\""
+    assert json_string("Importá") == "\"Importá\""
+    assert json_string_array(["a", "b\"c"]) == "[\"a\",\"b\\\"c\"]"
+    assert ok_envelope("version", "{}") == "{\"ok\":true,\"command\":\"version\",\"data\":{}}"
+}

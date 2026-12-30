@@ -1,0 +1,666 @@
+/// Instance lifecycle domain, ported from BlueStar.Core
+/// (`src/BlueStar.Core/Models/InstanceStatus.cs`) and the download job phases
+/// reported by `DownloadQueueManager.OperationPhase` in Infrastructure.
+///
+/// The store is the single writer of instance status. Views never keep a
+/// private copy of a status: they subscribe and re-read a versioned snapshot
+/// when notified. That is the corrected semantics for the install bug where a
+/// finished install stayed displayed as installing until restart: completion
+/// moves the record to `Ready`, bumps the store version and notifies every
+/// subscriber in the same step, and a stale snapshot held by an old view can
+/// never overwrite newer state.
+namespace bluestar.core.instances
+
+/// Lifecycle state of a game instance. Codes match the .NET enum values so
+/// persisted `instance.json` files stay readable across the migration.
+@derive(Copy, Eq, Show)
+pub enum InstanceStatus {
+    NotInstalled
+    Downloading
+    Ready
+    Error
+    Updating
+    Running
+}
+
+/// Persisted numeric code of a status (NotInstalled=0 .. Running=5).
+pub fn InstanceStatus.code(status: InstanceStatus) -> u64 {
+    match status {
+        .NotInstalled => 0
+        .Downloading => 1
+        .Ready => 2
+        .Error => 3
+        .Updating => 4
+        .Running => 5
+    }
+}
+
+/// Status from its persisted numeric code; unknown codes are `None`.
+pub fn InstanceStatus.from_code(code: u64) -> Option<InstanceStatus> {
+    match code {
+        0 => .Some(.NotInstalled)
+        1 => .Some(.Downloading)
+        2 => .Some(.Ready)
+        3 => .Some(.Error)
+        4 => .Some(.Updating)
+        5 => .Some(.Running)
+        _ => .None
+    }
+}
+
+/// Exact status name as used by the CLI `--status` filter and JSON output.
+pub fn InstanceStatus.name(status: InstanceStatus) -> str {
+    match status {
+        .NotInstalled => "NotInstalled"
+        .Downloading => "Downloading"
+        .Ready => "Ready"
+        .Error => "Error"
+        .Updating => "Updating"
+        .Running => "Running"
+    }
+}
+
+/// Parses a status name, case-insensitively (CLI `--status` values).
+pub fn InstanceStatus.parse(text: str) -> Option<InstanceStatus> {
+    match std.text.ascii_lower_str(text.trim()) {
+        "notinstalled" => .Some(.NotInstalled)
+        "downloading" => .Some(.Downloading)
+        "ready" => .Some(.Ready)
+        "error" => .Some(.Error)
+        "updating" => .Some(.Updating)
+        "running" => .Some(.Running)
+        _ => .None
+    }
+}
+
+/// True while a download or update job owns the instance.
+pub fn InstanceStatus.is_busy(status: InstanceStatus) -> bool {
+    status is .Downloading | .Updating
+}
+
+/// Phase of a download job. The percentage always belongs to the current
+/// phase, the same value the GUI bars show (docs/CLI.md).
+@derive(Copy, Eq, Show)
+pub enum JobPhase {
+    Preparing
+    Manifests
+    Downloading
+    Validating
+    Installing
+}
+
+/// Exact phase name as reported in progress output (`[Phase] pct% ...`).
+pub fn JobPhase.name(phase: JobPhase) -> str {
+    match phase {
+        .Preparing => "Preparing"
+        .Manifests => "Manifests"
+        .Downloading => "Downloading"
+        .Validating => "Validating"
+        .Installing => "Installing"
+    }
+}
+
+/// Position in the job sequence; phases never move backwards.
+pub fn JobPhase.order(phase: JobPhase) -> u64 {
+    match phase {
+        .Preparing => 0
+        .Manifests => 1
+        .Downloading => 2
+        .Validating => 3
+        .Installing => 4
+    }
+}
+
+/// True for every phase except the download itself; the GUI colors those
+/// bars differently (`DownloadQueueManager.IsNonDownloadOperation`).
+pub fn JobPhase.is_non_download(phase: JobPhase) -> bool {
+    !(phase is .Downloading)
+}
+
+/// Normalizes a raw engine phase string the way `OperationPhase` does:
+/// `Initializing` is Preparing, `FetchingManifest` is Manifests and the
+/// engine's `Verifying` is the Validating phase. Unknown strings are `None`
+/// instead of being silently shown as Downloading.
+pub fn JobPhase.normalize(raw: str) -> Option<JobPhase> {
+    match raw {
+        "Preparing" | "Initializing" => .Some(.Preparing)
+        "Manifests" | "FetchingManifest" => .Some(.Manifests)
+        "Downloading" => .Some(.Downloading)
+        "Validating" | "Verifying" => .Some(.Validating)
+        "Installing" => .Some(.Installing)
+        _ => .None
+    }
+}
+
+/// One library entry as the store tracks it. `version` counts how many times
+/// this record changed; the store version counts changes across all records.
+pub struct InstanceRecord {
+    pub id: str
+    pub status: InstanceStatus
+    pub phase: Option<JobPhase>
+    pub percent: u64
+    pub depots_installed: u64
+    pub depots_total: u64
+    pub version: u64
+}
+
+/// A consistent, versioned copy of the whole store. A snapshot older than
+/// the store is stale and must never be written back over newer state.
+pub struct Snapshot {
+    pub version: u64
+    pub records: Vec<InstanceRecord>
+}
+
+/// True when this snapshot predates `store_version`.
+pub fn Snapshot.is_stale(snapshot: Snapshot, store_version: u64) -> bool {
+    snapshot.version < store_version
+}
+
+/// Why a transition was refused. A refused transition changes nothing.
+@derive(Copy, Eq, Show)
+pub enum TransitionError {
+    UnknownInstance
+    DuplicateInstance
+    InvalidTransition
+    NoDepotsInstalled
+    IncompleteDepots
+}
+
+/// A view watching the store. `cursor` is the last store version it saw.
+@derive(Copy, Eq, Show)
+pub struct Subscriber {
+    pub id: u64
+    pub cursor: u64
+}
+
+/// Single-writer store of instance records with versioned snapshots and
+/// subscriber notification. Every successful mutation bumps `version` once.
+pub struct InstanceStore {
+    priv records: Vec<InstanceRecord>
+    priv subscribers: Vec<Subscriber>
+    priv next_subscriber: u64
+    priv version: u64
+}
+
+pub fn InstanceStore.new() -> InstanceStore {
+    InstanceStore { records: [], subscribers: [], next_subscriber: 1, version: 0 }
+}
+
+/// Current store version; snapshots and subscriber cursors compare to it.
+pub fn InstanceStore.version(store: InstanceStore) -> u64 {
+    store.version
+}
+
+pub fn InstanceStore.count(store: InstanceStore) -> u64 {
+    store.records.len()
+}
+
+pub fn InstanceStore.ready_count(store: InstanceStore) -> u64 {
+    let n: u64 = 0
+    for r in store.records {
+        if r.status is .Ready {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Copy of one record, or `None` when the id is not registered.
+pub fn InstanceStore.get(store: InstanceStore, id: str) -> Option<InstanceRecord> {
+    for r in store.records {
+        if r.id == id {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+/// Status of one instance, or `None` when the id is not registered.
+pub fn InstanceStore.status_of(store: InstanceStore, id: str) -> Option<InstanceStatus> {
+    for r in store.records {
+        if r.id == id {
+            return .Some(r.status)
+        }
+    }
+    .None
+}
+
+priv fn InstanceStore.index_of(store: InstanceStore, id: str) -> Option<u64> {
+    for i in 0..store.records.len() {
+        if store.records[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn InstanceStore.touch(mut store: InstanceStore, index: u64) {
+    store.records[index].version += 1
+    store.version += 1
+}
+
+/// Registers a new instance as NotInstalled.
+pub fn InstanceStore.register(mut store: InstanceStore, id: str) -> () fails { TransitionError } {
+    if store.index_of(id).is_some() {
+        fail .DuplicateInstance
+    }
+    store.records.push(InstanceRecord {
+        id: id.clone(),
+        status: .NotInstalled,
+        phase: .None,
+        percent: 0,
+        depots_installed: 0,
+        depots_total: 0,
+        version: 0,
+    })
+    store.version += 1
+}
+
+/// Removes an instance. A running game cannot be removed under itself.
+pub fn InstanceStore.remove(mut store: InstanceStore, id: str) -> () fails { TransitionError } {
+    let .Some(index) = store.index_of(id) else {
+        fail .UnknownInstance
+    }
+    if store.records[index].status is .Running {
+        fail .InvalidTransition
+    }
+    let kept: Vec<InstanceRecord> = []
+    for r in store.records {
+        if r.id != id {
+            kept.push(r.clone())
+        }
+    }
+    store.records = move kept
+    store.version += 1
+}
+
+/// Starts installing a NotInstalled (or previously failed) instance.
+pub fn InstanceStore.begin_install(
+    mut store: InstanceStore,
+    id: str,
+    depots_total: u64,
+) -> () fails { TransitionError } {
+    let .Some(index) = store.index_of(id) else {
+        fail .UnknownInstance
+    }
+    if !(store.records[index].status is .NotInstalled | .Error) {
+        fail .InvalidTransition
+    }
+    store.records[index].status = .Downloading
+    store.records[index].phase = .Some(.Preparing)
+    store.records[index].percent = 0
+    store.records[index].depots_installed = 0
+    store.records[index].depots_total = depots_total
+    store.touch(index)
+}
+
+/// Starts updating a Ready instance; the installed depots stay in place.
+pub fn InstanceStore.begin_update(
+    mut store: InstanceStore,
+    id: str,
+    depots_total: u64,
+) -> () fails { TransitionError } {
+    let .Some(index) = store.index_of(id) else {
+        fail .UnknownInstance
+    }
+    if !(store.records[index].status is .Ready) {
+        fail .InvalidTransition
+    }
+    store.records[index].status = .Updating
+    store.records[index].phase = .Some(.Preparing)
+    store.records[index].percent = 0
+    store.records[index].depots_total = depots_total
+    store.touch(index)
+}
+
+/// Advances the job phase and its percentage. Phases never move backwards
+/// and the percentage is clamped to 0..=100 and never decreases inside a
+/// phase, so progress bars cannot jump back.
+pub fn InstanceStore.advance_phase(
+    mut store: InstanceStore,
+    id: str,
+    phase: JobPhase,
+    percent: u64,
+) -> () fails { TransitionError } {
+    let .Some(index) = store.index_of(id) else {
+        fail .UnknownInstance
+    }
+    if !store.records[index].status.is_busy() {
+        fail .InvalidTransition
+    }
+    if store.records[index].phase is .Some(current) {
+        if phase.order() < current.order() {
+            fail .InvalidTransition
+        }
+        if phase.order() == current.order() && percent < store.records[index].percent {
+            store.touch(index)
+            return
+        }
+    }
+    store.records[index].phase = .Some(phase)
+    store.records[index].percent = if percent > 100 { 100 } else { percent }
+    store.touch(index)
+}
+
+/// Records how many depots are on disk so far during a job.
+pub fn InstanceStore.set_depots_installed(
+    mut store: InstanceStore,
+    id: str,
+    depots_installed: u64,
+) -> () fails { TransitionError } {
+    let .Some(index) = store.index_of(id) else {
+        fail .UnknownInstance
+    }
+    if !store.records[index].status.is_busy() {
+        fail .InvalidTransition
+    }
+    store.records[index].depots_installed = depots_installed
+    store.touch(index)
+}
+
+/// Completes an install or update: the record becomes Ready in the store
+/// itself, so every subscribed view observes Ready without a restart.
+/// Refused, leaving the state untouched, when no depot is installed or the
+/// planned depots are not all on disk: never Ready without depots.
+pub fn InstanceStore.complete_install(
+    mut store: InstanceStore,
+    id: str,
+    depots_installed: u64,
+) -> () fails { TransitionError } {
+    let .Some(index) = store.index_of(id) else {
+        fail .UnknownInstance
+    }
+    if !store.records[index].status.is_busy() {
+        fail .InvalidTransition
+    }
+    if depots_installed == 0 {
+        fail .NoDepotsInstalled
+    }
+    let total = store.records[index].depots_total
+    if total > 0 && depots_installed < total {
+        fail .IncompleteDepots
+    }
+    store.records[index].status = .Ready
+    store.records[index].phase = .None
+    store.records[index].percent = 100
+    store.records[index].depots_installed = depots_installed
+    store.touch(index)
+}
+
+/// Cancels a job. A cancelled new install goes back to NotInstalled, never
+/// Ready, however many depots reached disk. A cancelled update returns to
+/// Ready because the previous install is still intact.
+pub fn InstanceStore.cancel_install(mut store: InstanceStore, id: str) -> () fails { TransitionError } {
+    let .Some(index) = store.index_of(id) else {
+        fail .UnknownInstance
+    }
+    match store.records[index].status {
+        .Downloading => {
+            store.records[index].status = .NotInstalled
+            store.records[index].phase = .None
+            store.records[index].percent = 0
+            store.records[index].depots_installed = 0
+        }
+        .Updating => {
+            store.records[index].status = .Ready
+            store.records[index].phase = .None
+            store.records[index].percent = 100
+        }
+        _ => {
+            fail .InvalidTransition
+        }
+    }
+    store.touch(index)
+}
+
+/// Fails a job: the record becomes Error, never Ready, and can be retried
+/// with `begin_install`.
+pub fn InstanceStore.fail_install(mut store: InstanceStore, id: str) -> () fails { TransitionError } {
+    let .Some(index) = store.index_of(id) else {
+        fail .UnknownInstance
+    }
+    if !store.records[index].status.is_busy() {
+        fail .InvalidTransition
+    }
+    store.records[index].status = .Error
+    store.records[index].phase = .None
+    store.touch(index)
+}
+
+/// Marks a Ready instance as Running (launch) and back (game exited).
+pub fn InstanceStore.mark_running(mut store: InstanceStore, id: str) -> () fails { TransitionError } {
+    let .Some(index) = store.index_of(id) else {
+        fail .UnknownInstance
+    }
+    if !(store.records[index].status is .Ready) {
+        fail .InvalidTransition
+    }
+    store.records[index].status = .Running
+    store.touch(index)
+}
+
+pub fn InstanceStore.mark_stopped(mut store: InstanceStore, id: str) -> () fails { TransitionError } {
+    let .Some(index) = store.index_of(id) else {
+        fail .UnknownInstance
+    }
+    if !(store.records[index].status is .Running) {
+        fail .InvalidTransition
+    }
+    store.records[index].status = .Ready
+    store.touch(index)
+}
+
+/// Consistent copy of the store at its current version.
+pub fn InstanceStore.snapshot(store: InstanceStore) -> Snapshot {
+    let records: Vec<InstanceRecord> = []
+    for r in store.records {
+        records.push(r.clone())
+    }
+    Snapshot { version: store.version, records: move records }
+}
+
+/// Writes a snapshot back only when it is newer than the store. A stale
+/// snapshot (an old view saving its copy) is rejected and changes nothing,
+/// so it cannot resurrect a Downloading state over a Ready one.
+/// Returns true when the snapshot was applied.
+pub fn InstanceStore.apply_snapshot(mut store: InstanceStore, move snapshot: Snapshot) -> bool {
+    if snapshot.version <= store.version {
+        return false
+    }
+    store.records = snapshot.records
+    store.version = snapshot.version
+    true
+}
+
+/// Subscribes a view; it is notified about changes after this point only.
+pub fn InstanceStore.subscribe(mut store: InstanceStore) -> u64 {
+    let id = store.next_subscriber
+    store.next_subscriber += 1
+    store.subscribers.push(Subscriber { id: id, cursor: store.version })
+    id
+}
+
+/// Removes a subscription. Returns false when the id was not subscribed.
+pub fn InstanceStore.unsubscribe(mut store: InstanceStore, subscriber: u64) -> bool {
+    let kept: Vec<Subscriber> = []
+    let found: bool = false
+    for s in store.subscribers {
+        if s.id == subscriber {
+            found = true
+        } else {
+            kept.push(s)
+        }
+    }
+    store.subscribers = move kept
+    found
+}
+
+/// Ids of subscribers that have not seen the current version yet. Their
+/// cursors advance, so each change is delivered once and a view re-reads a
+/// fresh snapshot instead of trusting its old copy.
+pub fn InstanceStore.poll_notifications(mut store: InstanceStore) -> Vec<u64> {
+    let notified: Vec<u64> = []
+    for i in 0..store.subscribers.len() {
+        if store.subscribers[i].cursor < store.version {
+            notified.push(store.subscribers[i].id)
+            store.subscribers[i].cursor = store.version
+        }
+    }
+    move notified
+}
+
+test "status codes and names round trip" {
+    assert InstanceStatus.NotInstalled.code() == 0
+    assert InstanceStatus.Running.code() == 5
+    assert InstanceStatus.from_code(2) == .Some(.Ready)
+    assert InstanceStatus.from_code(9) == .None
+    assert InstanceStatus.Ready.name() == "Ready"
+    assert InstanceStatus.parse(" ready ") == .Some(.Ready)
+    assert InstanceStatus.parse("NotInstalled") == .Some(.NotInstalled)
+    assert InstanceStatus.parse("bogus") == .None
+    assert InstanceStatus.Downloading.is_busy()
+    assert !InstanceStatus.Ready.is_busy()
+}
+
+test "job phases normalize engine strings" {
+    assert JobPhase.normalize("Initializing") == .Some(.Preparing)
+    assert JobPhase.normalize("FetchingManifest") == .Some(.Manifests)
+    assert JobPhase.normalize("Verifying") == .Some(.Validating)
+    assert JobPhase.normalize("Downloading") == .Some(.Downloading)
+    assert JobPhase.normalize("whatever") == .None
+    assert JobPhase.Preparing.order() < JobPhase.Installing.order()
+    assert JobPhase.Validating.is_non_download()
+    assert !JobPhase.Downloading.is_non_download()
+    assert JobPhase.Installing.name() == "Installing"
+}
+
+test "completed install becomes Ready and notifies subscribers" {
+    let store = InstanceStore.new()
+    store.register("game-a")?
+    let view = store.subscribe()
+    store.begin_install("game-a", 3)?
+    store.advance_phase("game-a", .Downloading, 40)?
+    assert store.status_of("game-a") == .Some(.Downloading)
+    store.complete_install("game-a", 3)?
+    assert store.status_of("game-a") == .Some(.Ready)
+    let notified = store.poll_notifications()
+    assert notified.len() == 1
+    assert notified[0] == view
+    assert store.poll_notifications().len() == 0
+    let fresh = store.snapshot()
+    assert fresh.records[0].status == .Ready
+    assert fresh.records[0].percent == 100
+    assert store.ready_count() == 1
+}
+
+test "stale snapshot does not overwrite Ready" {
+    let store = InstanceStore.new()
+    store.register("game-a")?
+    store.begin_install("game-a", 2)?
+    let stale = store.snapshot()
+    store.complete_install("game-a", 2)?
+    assert stale.is_stale(store.version())
+    assert !store.apply_snapshot(move stale)
+    assert store.status_of("game-a") == .Some(.Ready)
+}
+
+test "cancelled new install is NotInstalled, never Ready" {
+    let store = InstanceStore.new()
+    store.register("game-a")?
+    store.begin_install("game-a", 4)?
+    store.set_depots_installed("game-a", 2)?
+    store.cancel_install("game-a")?
+    assert store.status_of("game-a") == .Some(.NotInstalled)
+    let record = store.get("game-a")
+    assert record.is_some()
+    if record is .Some(r) {
+        assert r.depots_installed == 0
+        assert r.phase == .None
+    }
+}
+
+test "failed install is Error and can retry" {
+    let store = InstanceStore.new()
+    store.register("game-a")?
+    store.begin_install("game-a", 1)?
+    store.fail_install("game-a")?
+    assert store.status_of("game-a") == .Some(.Error)
+    store.begin_install("game-a", 1)?
+    store.complete_install("game-a", 1)?
+    assert store.status_of("game-a") == .Some(.Ready)
+}
+
+test "completion without depots is refused and changes nothing" {
+    let store = InstanceStore.new()
+    store.register("game-a")?
+    store.begin_install("game-a", 2)?
+    let no_depots = try store.complete_install("game-a", 0)
+    assert no_depots.is_err()
+    assert store.status_of("game-a") == .Some(.Downloading)
+    let incomplete = try store.complete_install("game-a", 1)
+    assert incomplete.is_err()
+    assert store.status_of("game-a") == .Some(.Downloading)
+    store.complete_install("game-a", 2)?
+    assert store.status_of("game-a") == .Some(.Ready)
+}
+
+test "update cancel returns to Ready, update failure does not" {
+    let store = InstanceStore.new()
+    store.register("game-a")?
+    store.begin_install("game-a", 1)?
+    store.complete_install("game-a", 1)?
+    store.begin_update("game-a", 1)?
+    assert store.status_of("game-a") == .Some(.Updating)
+    store.cancel_install("game-a")?
+    assert store.status_of("game-a") == .Some(.Ready)
+    store.begin_update("game-a", 1)?
+    store.fail_install("game-a")?
+    assert store.status_of("game-a") == .Some(.Error)
+}
+
+test "invalid transitions and unknown ids are refused" {
+    let store = InstanceStore.new()
+    store.register("game-a")?
+    let duplicate = try store.register("game-a")
+    assert duplicate.is_err()
+    let launch = try store.mark_running("game-a")
+    assert launch.is_err()
+    let missing = try store.begin_install("nope", 1)
+    assert missing.is_err()
+    store.begin_install("game-a", 1)?
+    store.advance_phase("game-a", .Validating, 10)?
+    let backwards = try store.advance_phase("game-a", .Downloading, 90)
+    assert backwards.is_err()
+    store.advance_phase("game-a", .Validating, 5)?
+    if store.get("game-a") is .Some(r) {
+        assert r.percent == 10
+    }
+    store.advance_phase("game-a", .Installing, 250)?
+    if store.get("game-a") is .Some(r) {
+        assert r.percent == 100
+    }
+}
+
+test "running round trip and removal guard" {
+    let store = InstanceStore.new()
+    store.register("game-a")?
+    store.begin_install("game-a", 1)?
+    store.complete_install("game-a", 1)?
+    store.mark_running("game-a")?
+    assert store.status_of("game-a") == .Some(.Running)
+    let remove_running = try store.remove("game-a")
+    assert remove_running.is_err()
+    store.mark_stopped("game-a")?
+    store.remove("game-a")?
+    assert store.count() == 0
+    assert store.status_of("game-a") == .None
+}
+
+test "unsubscribed views stop receiving notifications" {
+    let store = InstanceStore.new()
+    let view = store.subscribe()
+    assert store.unsubscribe(view)
+    assert !store.unsubscribe(view)
+    store.register("game-a")?
+    assert store.poll_notifications().len() == 0
+}

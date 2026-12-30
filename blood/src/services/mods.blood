@@ -1,0 +1,61 @@
+/// Mods service layer. Mods are a BLU membership feature, and the gate
+/// lives here, in the service every head calls, not in a view model or in
+/// the CLI dispatch: no head can reach mod operations without an active
+/// membership, and the refusal is the same structured `blu_required` error
+/// everywhere. The mod managers themselves (descriptor, generic, Unity,
+/// Unreal, remote catalogs) are not ported yet.
+namespace bluestar.services.mods
+
+/// Operations the mods service exposes. Each one is gated the same way.
+@derive(Copy, Eq, Show)
+pub enum ModOperation {
+    List
+    Install
+    Uninstall
+    Toggle
+    Search
+    Communities
+}
+
+/// CLI verb of an operation (`mods list`, `mods install`, ...).
+pub fn ModOperation.verb(operation: ModOperation) -> str {
+    match operation {
+        .List => "list"
+        .Install => "install"
+        .Uninstall => "uninstall"
+        .Toggle => "toggle"
+        .Search => "search"
+        .Communities => "communities"
+    }
+}
+
+/// Gate checked before any mod operation runs. Without an active BLU
+/// membership this fails with `blu_required` and nothing else happens.
+pub fn authorize(
+    membership: bluestar.core.blu.BluMembership,
+    operation: ModOperation,
+) -> () fails { bluestar.core.blu.GateError } {
+    let _ = operation
+    bluestar.core.blu.require_blu(membership, "Mods")?
+}
+
+test "every mod operation requires active BLU" {
+    let operations: Vec<ModOperation> = [.List, .Install, .Uninstall, .Toggle, .Search, .Communities]
+    let free = bluestar.core.blu.BluMembership.none()
+    for operation in operations {
+        let refused = try authorize(free, operation)
+        assert refused.is_err()
+        if refused is .Err(error) {
+            assert error.code == "blu_required"
+        }
+    }
+    let active = bluestar.core.blu.BluMembership {
+        state: .Active,
+        member_until: .None,
+        slot_lost: false,
+    }
+    for operation in operations {
+        authorize(active, operation)?
+    }
+    assert ModOperation.Install.verb() == "install"
+}

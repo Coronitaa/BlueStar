@@ -1,0 +1,9 @@
+Package {
+    name: "bluestar"
+    version: "1.9.1"
+    src: "src"
+    entry: "bluestar.main"
+    toolchain: "0.0.28"
+    caps: [.Env, .Stdio]
+    test_caps: [.Env, .Stdio]
+}

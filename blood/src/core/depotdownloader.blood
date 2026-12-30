@@ -1,0 +1,282 @@
+/// DepotDownloader domain: exact manifest sizes and command-line argument
+/// construction as data. Ported from `ManifestSizeCalculator` and
+/// `DepotInfo` (Infrastructure/Core) and the argument strings built by
+/// `WorkshopService` / `DepotDownloaderHost`. Nothing here executes a
+/// process or speaks the Steam protocol; the download engine itself is not
+/// ported yet, so these values are what a future engine consumes.
+namespace bluestar.core.depotdownloader
+
+/// One file entry of a depot manifest: uncompressed size plus the
+/// compressed length of each chunk, mirroring the manifest the .NET code
+/// reads through SteamKit2 (`file.TotalSize`, `chunk.CompressedLength`).
+pub struct ManifestFile {
+    pub total_size: u64
+    pub chunk_compressed_lengths: Vec<u64>
+}
+
+/// Exact sizes read from a manifest itself: installed (uncompressed) bytes
+/// and download (compressed chunk) bytes. Depot metadata from archives and
+/// lua scripts is often stale or mixes the two, which made the UI promise
+/// one size and download another; these numbers do not.
+@derive(Copy, Eq, Show)
+pub struct ManifestSizes {
+    pub installed_bytes: u64
+    pub download_bytes: u64
+    pub file_count: u64
+    pub chunk_count: u64
+}
+
+/// Sums a manifest exactly like `ManifestSizeCalculator.TryCalculate`:
+/// installed bytes are the sum of file sizes, download bytes are the sum of
+/// compressed chunk lengths, and a file without chunks still counts toward
+/// the installed size and the file count.
+pub fn calculate_sizes(files: Vec<ManifestFile>) -> ManifestSizes {
+    let installed: u64 = 0
+    let download: u64 = 0
+    let chunks: u64 = 0
+    for file in files {
+        installed += file.total_size
+        for length in file.chunk_compressed_lengths {
+            download += length
+            chunks += 1
+        }
+    }
+    ManifestSizes {
+        installed_bytes: installed,
+        download_bytes: download,
+        file_count: files.len(),
+        chunk_count: chunks,
+    }
+}
+
+/// Sizes of one depot as recorded on an instance (`DepotInfo`): installed
+/// size, and download size where 0 means unknown. The two are never mixed.
+@derive(Copy, Eq, Show)
+pub struct DepotSizes {
+    pub size_bytes: u64
+    pub download_size_bytes: u64
+}
+
+/// Bytes that will actually be downloaded for a depot: the compressed size
+/// when known, the installed size as the fallback estimate.
+pub fn DepotSizes.effective_download_bytes(depot: DepotSizes) -> u64 {
+    if depot.download_size_bytes > 0 {
+        return depot.download_size_bytes
+    }
+    depot.size_bytes
+}
+
+/// Total installed bytes of a depot selection.
+pub fn total_installed_bytes(depots: Vec<DepotSizes>) -> u64 {
+    let total: u64 = 0
+    for depot in depots {
+        total += depot.size_bytes
+    }
+    total
+}
+
+/// Total download bytes of a depot selection, using each depot's effective
+/// download size so known compressed sizes are not replaced by installed
+/// sizes.
+pub fn total_download_bytes(depots: Vec<DepotSizes>) -> u64 {
+    let total: u64 = 0
+    for depot in depots {
+        total += depot.effective_download_bytes()
+    }
+    total
+}
+
+/// Human size with the same thresholds the detail view uses: GB with two
+/// decimals above 1 GiB, MB with one decimal above 1 MiB, whole KB above
+/// zero, and "0 B" for empty.
+pub fn format_bytes(bytes: u64) -> str {
+    let gib: u64 = 1024 * 1024 * 1024
+    let mib: u64 = 1024 * 1024
+    if bytes > gib {
+        let hundredths = bytes * 100 / gib
+        return "${hundredths / 100}.${pad2(hundredths % 100)} GB"
+    }
+    if bytes > mib {
+        let tenths = bytes * 10 / mib
+        return "${tenths / 10}.${tenths % 10} MB"
+    }
+    if bytes > 0 {
+        let rounded = (bytes + 512) / 1024
+        let kb = if rounded == 0 { 1 } else { rounded }
+        return "${kb} KB"
+    }
+    "0 B"
+}
+
+priv fn pad2(value: u64) -> str {
+    if value < 10 {
+        return "0${value}"
+    }
+    "${value}"
+}
+
+/// Switch that makes the BlueStar executable host the DepotDownloader CLI
+/// instead of starting the app (`DepotDownloaderHost.HostSwitch`).
+pub const HOST_SWITCH: str = "--depotdownloader"
+
+/// Arguments for downloading a Workshop published file, as data:
+/// `-app <appId> -pubfile <publishedFileId> -dir <dir>` plus
+/// `-depotkeys <file>` when a depot key file is passed. This is the exact
+/// argument set `WorkshopService` builds today.
+pub fn pubfile_args(
+    app_id: u64,
+    published_file_id: u64,
+    dir: str,
+    depot_keys_file: Option<str>,
+) -> Vec<str> {
+    let args: Vec<str> = ["-app", "${app_id}", "-pubfile", "${published_file_id}", "-dir", dir.clone()]
+    if depot_keys_file is .Some(file) {
+        args.push("-depotkeys")
+        args.push(file.clone())
+    }
+    move args
+}
+
+/// A depot download request. There is deliberately no password field:
+/// secrets are never accepted as arguments, so account credentials cannot
+/// be expressed in this value at all.
+pub struct DepotRequest {
+    pub app_id: u64
+    pub depot_id: Option<u64>
+    pub manifest_id: Option<u64>
+    pub dir: str
+    pub depot_keys_file: Option<str>
+    pub username: Option<str>
+}
+
+/// Arguments for a depot download, as data, in the upstream
+/// DepotDownloader flag spelling (`-app`, `-depot`, `-manifest`, `-dir`,
+/// `-depotkeys`, `-username`). BlueStar currently downloads depots through
+/// the in-process engine; this is the argument form the hosted
+/// `--depotdownloader` mode receives when a depot job runs out of process.
+pub fn depot_args(request: DepotRequest) -> Vec<str> {
+    let args: Vec<str> = ["-app", "${request.app_id}"]
+    if request.depot_id is .Some(depot_id) {
+        args.push("-depot")
+        args.push("${depot_id}")
+    }
+    if request.manifest_id is .Some(manifest_id) {
+        args.push("-manifest")
+        args.push("${manifest_id}")
+    }
+    args.push("-dir")
+    args.push(request.dir.clone())
+    if request.depot_keys_file is .Some(file) {
+        args.push("-depotkeys")
+        args.push(file.clone())
+    }
+    if request.username is .Some(username) {
+        args.push("-username")
+        args.push(username.clone())
+    }
+    move args
+}
+
+/// Prefixes arguments with the host switch, the way the hosted mode is
+/// launched: the same executable re-run as `--depotdownloader <args>`.
+pub fn host_args(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [HOST_SWITCH]
+    for arg in args {
+        out.push(arg.clone())
+    }
+    move out
+}
+
+/// Joins arguments into one display string, quoting values that contain
+/// spaces. Display only: execution always uses the argument list itself, so
+/// quoting can never change what runs.
+pub fn join_args(args: Vec<str>) -> str {
+    let out = ""
+    for i in 0..args.len() {
+        if i > 0 {
+            out.push(" ")
+        }
+        let arg = args[i].clone()
+        if arg.contains(" ") {
+            out.push("\"")
+            out.push(arg)
+            out.push("\"")
+        } else {
+            out.push(arg)
+        }
+    }
+    move out
+}
+
+test "manifest sizes sum installed and compressed bytes separately" {
+    let files: Vec<ManifestFile> = [
+        ManifestFile { total_size: 1000, chunk_compressed_lengths: [400, 350] },
+        ManifestFile { total_size: 500, chunk_compressed_lengths: [200] },
+        ManifestFile { total_size: 42, chunk_compressed_lengths: [] },
+    ]
+    let sizes = calculate_sizes(files)
+    assert sizes.installed_bytes == 1542
+    assert sizes.download_bytes == 950
+    assert sizes.file_count == 3
+    assert sizes.chunk_count == 3
+    let empty = calculate_sizes([])
+    assert empty.installed_bytes == 0
+    assert empty.download_bytes == 0
+    assert empty.file_count == 0
+    assert empty.chunk_count == 0
+}
+
+test "depot totals never mix installed and download sizes" {
+    let depots: Vec<DepotSizes> = [
+        DepotSizes { size_bytes: 1000, download_size_bytes: 600 },
+        DepotSizes { size_bytes: 500, download_size_bytes: 0 },
+    ]
+    assert depots[0].effective_download_bytes() == 600
+    assert depots[1].effective_download_bytes() == 500
+    assert total_installed_bytes(depots) == 1500
+    assert total_download_bytes(depots) == 1100
+}
+
+test "format_bytes thresholds" {
+    assert format_bytes(0) == "0 B"
+    assert format_bytes(512) == "1 KB"
+    assert format_bytes(2048) == "2 KB"
+    assert format_bytes(5 * 1024 * 1024) == "5.0 MB"
+    assert format_bytes(3 * 1024 * 1024 * 1024) == "3.00 GB"
+    assert format_bytes(1536 * 1024 * 1024) == "1.50 GB"
+}
+
+test "pubfile arguments match the workshop download" {
+    let args = pubfile_args(4000, 123456789, "D:/mods", .None)
+    assert args.len() == 6
+    assert join_args(args) == "-app 4000 -pubfile 123456789 -dir D:/mods"
+    let with_keys = pubfile_args(4000, 1, "/tmp/staging folder", .Some("/tmp/keys.txt"))
+    assert join_args(with_keys) ==
+        "-app 4000 -pubfile 1 -dir \"/tmp/staging folder\" -depotkeys /tmp/keys.txt"
+}
+
+test "depot arguments and host switch" {
+    let request = DepotRequest {
+        app_id: 730,
+        depot_id: .Some(731),
+        manifest_id: .Some(987654321),
+        dir: "/games/cs2",
+        depot_keys_file: .None,
+        username: .None,
+    }
+    let args = depot_args(request)
+    assert join_args(args) == "-app 730 -depot 731 -manifest 987654321 -dir /games/cs2"
+    let hosted = host_args(args)
+    assert hosted[0] == "--depotdownloader"
+    assert hosted.len() == 9
+    let anonymous = DepotRequest {
+        app_id: 730,
+        depot_id: .None,
+        manifest_id: .None,
+        dir: "/games/cs2",
+        depot_keys_file: .Some("/tmp/depotkeys.txt"),
+        username: .Some("someone"),
+    }
+    assert join_args(depot_args(anonymous)) ==
+        "-app 730 -dir /games/cs2 -depotkeys /tmp/depotkeys.txt -username someone"
+}

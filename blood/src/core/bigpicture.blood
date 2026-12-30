@@ -1,0 +1,432 @@
+/// BigPicture domain: layouts, focus zones and gamepad/keyboard navigation
+/// as pure logic, ported from `BigPictureViewModel` (layout ids and the
+/// `Uses*`/`Shows*` properties, `ActiveFocusZone`). Rendering, the window
+/// and reading real gamepads are not ported yet; everything here is
+/// testable without a screen or a controller.
+namespace bluestar.core.bigpicture
+
+/// BigPicture layout. Ids are the persisted page-layout values.
+@derive(Copy, Eq, Show)
+pub enum Layout {
+    Horizon
+    Steam
+    Inline
+    Spotlight
+    Dock
+}
+
+/// Persisted layout id (`horizon`, `steam`, `inline`, `spotlight`, `dock`).
+pub fn Layout.id(layout: Layout) -> str {
+    match layout {
+        .Horizon => "horizon"
+        .Steam => "steam"
+        .Inline => "inline"
+        .Spotlight => "spotlight"
+        .Dock => "dock"
+    }
+}
+
+/// Layout from its persisted id; unknown ids are `None` so the caller can
+/// fall back to the default instead of rendering a broken layout.
+pub fn Layout.parse(id: str) -> Option<Layout> {
+    match id {
+        "horizon" => .Some(.Horizon)
+        "steam" => .Some(.Steam)
+        "inline" => .Some(.Inline)
+        "spotlight" => .Some(.Spotlight)
+        "dock" => .Some(.Dock)
+        _ => .None
+    }
+}
+
+/// Layout capabilities, exactly as the view model computes them.
+pub fn Layout.uses_dual_rings(layout: Layout) -> bool {
+    layout is .Horizon | .Inline | .Dock
+}
+
+pub fn Layout.uses_single_ring(layout: Layout) -> bool {
+    layout is .Steam | .Spotlight
+}
+
+pub fn Layout.shows_top_jump_tabs(layout: Layout) -> bool {
+    layout is .Horizon | .Steam | .Inline
+}
+
+pub fn Layout.uses_inline_shelf(layout: Layout) -> bool {
+    layout is .Inline
+}
+
+pub fn Layout.is_morph_recent_enabled(layout: Layout) -> bool {
+    layout is .Horizon | .Inline
+}
+
+pub fn Layout.shows_hero_stage(layout: Layout) -> bool {
+    layout is .Horizon | .Steam | .Dock
+}
+
+pub fn Layout.uses_right_drawer(layout: Layout) -> bool {
+    layout is .Horizon | .Dock
+}
+
+pub fn Layout.uses_center_modal(layout: Layout) -> bool {
+    layout is .Steam | .Inline
+}
+
+pub fn Layout.uses_bottom_sheet(layout: Layout) -> bool {
+    layout is .Spotlight
+}
+
+/// Focus zone of the BigPicture home screen (`ActiveFocusZone`).
+@derive(Copy, Eq, Show)
+pub enum FocusZone {
+    Recent
+    Installed
+    PopularNew
+    Catalog
+}
+
+/// Zone name as the view model stores it.
+pub fn FocusZone.name(zone: FocusZone) -> str {
+    match zone {
+        .Recent => "Recent"
+        .Installed => "Installed"
+        .PopularNew => "PopularNew"
+        .Catalog => "Catalog"
+    }
+}
+
+/// Owned-library zones show the selected instance; catalog zones show store
+/// content (`ActiveFocusIsOwned`).
+pub fn FocusZone.is_owned(zone: FocusZone) -> bool {
+    zone is .Recent | .Installed
+}
+
+pub fn FocusZone.is_catalog(zone: FocusZone) -> bool {
+    zone is .PopularNew | .Catalog
+}
+
+priv fn FocusZone.position(zone: FocusZone) -> u64 {
+    match zone {
+        .Recent => 0
+        .Installed => 1
+        .PopularNew => 2
+        .Catalog => 3
+    }
+}
+
+priv fn zone_at(position: u64) -> FocusZone {
+    match position {
+        0 => .Recent
+        1 => .Installed
+        2 => .PopularNew
+        _ => .Catalog
+    }
+}
+
+/// Moves focus to the next or previous non-empty zone, wrapping around.
+/// `counts` holds the item count of Recent, Installed, PopularNew and
+/// Catalog in that order; empty zones are skipped, and when every other
+/// zone is empty focus stays where it is. `forward` is the jump-tab
+/// direction (RB / Tab forward, LB / Shift+Tab back).
+pub fn move_zone(current: FocusZone, counts: Vec<u64>, forward: bool) -> FocusZone {
+    let start = current.position()
+    for step in 1..=4 {
+        let position = if forward {
+            (start + step) % 4
+        } else {
+            (start + 4 - (step % 4)) % 4
+        }
+        if position < counts.len() && counts[position] > 0 {
+            return zone_at(position)
+        }
+    }
+    current
+}
+
+/// Directional movement inside a zone.
+@derive(Copy, Eq, Show)
+pub enum Direction {
+    Left
+    Right
+    Up
+    Down
+}
+
+/// What an input means, independent of the device that produced it.
+@derive(Copy, Eq, Show)
+pub enum NavAction {
+    MoveLeft
+    MoveRight
+    MoveUp
+    MoveDown
+    Confirm
+    Back
+    JumpForward
+    JumpBack
+    None
+}
+
+/// Direction of a move action, or `None` for non-move actions.
+pub fn NavAction.direction(action: NavAction) -> Option<Direction> {
+    match action {
+        .MoveLeft => .Some(.Left)
+        .MoveRight => .Some(.Right)
+        .MoveUp => .Some(.Up)
+        .MoveDown => .Some(.Down)
+        _ => .None
+    }
+}
+
+/// Raw inputs from gamepad and keyboard. The platform layer translates
+/// device events into these; navigation only sees `NavAction`s, so hints
+/// can swap between keycaps and keyboard labels without changing behavior.
+@derive(Copy, Eq, Show)
+pub enum Input {
+    DpadLeft
+    DpadRight
+    DpadUp
+    DpadDown
+    LeftStickLeft
+    LeftStickRight
+    LeftStickUp
+    LeftStickDown
+    ButtonSouth
+    ButtonEast
+    BumperLeft
+    BumperRight
+    ArrowLeft
+    ArrowRight
+    ArrowUp
+    ArrowDown
+    Enter
+    Escape
+    Tab
+    ShiftTab
+}
+
+/// Maps a raw input to its navigation action: d-pad, left stick and arrow
+/// keys move; south button and Enter confirm; east button and Escape go
+/// back; bumpers and Tab jump between zones.
+pub fn Input.action(input: Input) -> NavAction {
+    match input {
+        .DpadLeft | .LeftStickLeft | .ArrowLeft => .MoveLeft
+        .DpadRight | .LeftStickRight | .ArrowRight => .MoveRight
+        .DpadUp | .LeftStickUp | .ArrowUp => .MoveUp
+        .DpadDown | .LeftStickDown | .ArrowDown => .MoveDown
+        .ButtonSouth | .Enter => .Confirm
+        .ButtonEast | .Escape => .Back
+        .BumperRight | .Tab => .JumpForward
+        .BumperLeft | .ShiftTab => .JumpBack
+    }
+}
+
+/// Focus inside a grid of `count` items laid out in `columns` columns.
+/// Movement is pure: `step` returns the new focus. With `wrap`, moving past
+/// an edge wraps within the row or column; without it, focus clamps at the
+/// edge. The last row may be partial.
+@derive(Copy, Eq, Show)
+pub struct GridFocus {
+    pub index: u64
+    pub columns: u64
+    pub count: u64
+    pub wrap: bool
+}
+
+pub fn GridFocus.new(columns: u64, count: u64, wrap: bool) -> GridFocus {
+    GridFocus { index: 0, columns: columns, count: count, wrap: wrap }
+}
+
+priv fn GridFocus.cols(focus: GridFocus) -> u64 {
+    if focus.columns == 0 {
+        return 1
+    }
+    focus.columns
+}
+
+pub fn GridFocus.row(focus: GridFocus) -> u64 {
+    focus.index / focus.cols()
+}
+
+pub fn GridFocus.column(focus: GridFocus) -> u64 {
+    focus.index % focus.cols()
+}
+
+priv fn GridFocus.at(focus: GridFocus, index: u64) -> GridFocus {
+    GridFocus { index: index, columns: focus.columns, count: focus.count, wrap: focus.wrap }
+}
+
+/// Moves focus one step. An empty grid never moves. Left and right stay in
+/// the current row (wrapping to its other end when `wrap`); up and down
+/// keep the column, landing on the last item when the partial last row has
+/// no cell in that column, and wrapping to the opposite end of the column
+/// when `wrap`.
+pub fn GridFocus.step(focus: GridFocus, direction: Direction) -> GridFocus {
+    if focus.count == 0 {
+        return focus.at(0)
+    }
+    let cols = focus.cols()
+    let index = if focus.index >= focus.count { focus.count - 1 } else { focus.index }
+    let row = index / cols
+    let column = index % cols
+    let last_row = (focus.count - 1) / cols
+    match direction {
+        .Right => {
+            let row_end = if (row + 1) * cols < focus.count { (row + 1) * cols - 1 } else { focus.count - 1 }
+            if index < row_end {
+                focus.at(index + 1)
+            } else if focus.wrap {
+                focus.at(row * cols)
+            } else {
+                focus.at(index)
+            }
+        }
+        .Left => {
+            if column > 0 {
+                focus.at(index - 1)
+            } else if focus.wrap {
+                let row_end = if (row + 1) * cols < focus.count { (row + 1) * cols - 1 } else { focus.count - 1 }
+                focus.at(row_end)
+            } else {
+                focus.at(index)
+            }
+        }
+        .Down => {
+            if index + cols < focus.count {
+                focus.at(index + cols)
+            } else if row < last_row {
+                focus.at(focus.count - 1)
+            } else if focus.wrap {
+                focus.at(column)
+            } else {
+                focus.at(index)
+            }
+        }
+        .Up => {
+            if row > 0 {
+                focus.at(index - cols)
+            } else if focus.wrap {
+                let bottom = last_row * cols + column
+                if bottom < focus.count {
+                    focus.at(bottom)
+                } else {
+                    focus.at(bottom - cols)
+                }
+            } else {
+                focus.at(index)
+            }
+        }
+    }
+}
+
+/// Applies a navigation action to grid focus; non-move actions keep focus.
+pub fn GridFocus.apply(focus: GridFocus, action: NavAction) -> GridFocus {
+    if action.direction() is .Some(direction) {
+        return focus.step(direction)
+    }
+    focus
+}
+
+test "layout ids and capabilities match the view model" {
+    assert Layout.Horizon.id() == "horizon"
+    assert Layout.parse("spotlight") == .Some(.Spotlight)
+    assert Layout.parse("dock") == .Some(.Dock)
+    assert Layout.parse("classic") == .None
+    assert Layout.Horizon.uses_dual_rings()
+    assert Layout.Inline.uses_dual_rings()
+    assert Layout.Dock.uses_dual_rings()
+    assert Layout.Steam.uses_single_ring()
+    assert Layout.Spotlight.uses_single_ring()
+    assert Layout.Horizon.shows_top_jump_tabs()
+    assert !Layout.Spotlight.shows_top_jump_tabs()
+    assert !Layout.Dock.shows_top_jump_tabs()
+    assert Layout.Inline.uses_inline_shelf()
+    assert Layout.Horizon.is_morph_recent_enabled()
+    assert !Layout.Steam.is_morph_recent_enabled()
+    assert Layout.Dock.shows_hero_stage()
+    assert !Layout.Inline.shows_hero_stage()
+    assert Layout.Horizon.uses_right_drawer()
+    assert Layout.Steam.uses_center_modal()
+    assert Layout.Inline.uses_center_modal()
+    assert Layout.Spotlight.uses_bottom_sheet()
+    assert !Layout.Horizon.uses_bottom_sheet()
+}
+
+test "focus zones classify owned and catalog" {
+    assert FocusZone.Recent.name() == "Recent"
+    assert FocusZone.PopularNew.name() == "PopularNew"
+    assert FocusZone.Installed.is_owned()
+    assert FocusZone.Catalog.is_catalog()
+    assert !FocusZone.Recent.is_catalog()
+}
+
+test "zone movement wraps and skips empty zones" {
+    let counts: Vec<u64> = [3, 5, 0, 8]
+    assert move_zone(.Recent, counts, true) == .Installed
+    assert move_zone(.Installed, counts, true) == .Catalog
+    assert move_zone(.Catalog, counts, true) == .Recent
+    assert move_zone(.Recent, counts, false) == .Catalog
+    assert move_zone(.Installed, counts, false) == .Recent
+    let only_recent: Vec<u64> = [2, 0, 0, 0]
+    assert move_zone(.Recent, only_recent, true) == .Recent
+    let empty: Vec<u64> = [0, 0, 0, 0]
+    assert move_zone(.Installed, empty, true) == .Installed
+}
+
+test "gamepad and keyboard inputs map to the same actions" {
+    assert Input.DpadLeft.action() == .MoveLeft
+    assert Input.ArrowLeft.action() == .MoveLeft
+    assert Input.LeftStickDown.action() == .MoveDown
+    assert Input.ButtonSouth.action() == .Confirm
+    assert Input.Enter.action() == .Confirm
+    assert Input.ButtonEast.action() == .Back
+    assert Input.Escape.action() == .Back
+    assert Input.BumperRight.action() == .JumpForward
+    assert Input.ShiftTab.action() == .JumpBack
+    assert NavAction.MoveUp.direction() == .Some(.Up)
+    assert NavAction.Confirm.direction() == .None
+}
+
+test "grid movement clamps at edges without wrap" {
+    let focus = GridFocus.new(3, 7, false)
+    assert focus.step(.Left).index == 0
+    assert focus.step(.Up).index == 0
+    assert focus.step(.Right).index == 1
+    assert focus.step(.Down).index == 3
+    let end_of_row = focus.at(2)
+    assert end_of_row.step(.Right).index == 2
+    let last = focus.at(6)
+    assert last.step(.Right).index == 6
+    assert last.step(.Down).index == 6
+    assert last.row() == 2
+    assert last.column() == 0
+}
+
+test "grid movement wraps within row and column" {
+    let focus = GridFocus.new(3, 7, true)
+    assert focus.at(2).step(.Right).index == 0
+    assert focus.at(3).step(.Left).index == 5
+    assert focus.at(6).step(.Right).index == 6
+    assert focus.at(6).step(.Down).index == 0
+    assert focus.at(1).step(.Up).index == 4
+    assert focus.at(2).step(.Up).index == 5
+}
+
+test "partial last row and empty grid" {
+    let focus = GridFocus.new(3, 7, false)
+    assert focus.at(5).step(.Down).index == 6
+    assert focus.at(4).step(.Down).index == 6
+    let empty = GridFocus.new(4, 0, true)
+    assert empty.step(.Right).index == 0
+    assert empty.step(.Down).index == 0
+    let single_column = GridFocus.new(0, 5, false)
+    assert single_column.step(.Down).index == 1
+    assert single_column.step(.Right).index == 0
+}
+
+test "applying actions moves only on move actions" {
+    let focus = GridFocus.new(2, 4, false)
+    assert focus.apply(.MoveRight).index == 1
+    assert focus.apply(.Confirm).index == 0
+    assert focus.apply(.Back).index == 0
+    assert focus.apply(Input.DpadDown.action()).index == 2
+}

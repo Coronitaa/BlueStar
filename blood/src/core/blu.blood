@@ -1,0 +1,176 @@
+/// BLU membership domain, ported from `BlueStar.Core/Interfaces/IBluMembership.cs`
+/// and the CLI rules in docs/CLI.md. Reading and verifying the licence file
+/// itself (signature, device fingerprint) is not ported yet; this module is
+/// the state model and the gates every feature checks before it runs.
+namespace bluestar.core.blu
+
+/// State of the BLU licence stored on this PC. Only `Active` unlocks
+/// anything; every other state is the free tier.
+@derive(Copy, Eq, Show)
+pub enum BluState {
+    None
+    Active
+    Expired
+    WrongDevice
+    Invalid
+    ClockWrong
+}
+
+/// Exact state name as reported by `blu status`.
+pub fn BluState.name(state: BluState) -> str {
+    match state {
+        .None => "None"
+        .Active => "Active"
+        .Expired => "Expired"
+        .WrongDevice => "WrongDevice"
+        .Invalid => "Invalid"
+        .ClockWrong => "ClockWrong"
+    }
+}
+
+/// Parses a state name exactly as `blu status` prints it.
+pub fn BluState.parse(text: str) -> Option<BluState> {
+    match text {
+        "None" => .Some(.None)
+        "Active" => .Some(.Active)
+        "Expired" => .Some(.Expired)
+        "WrongDevice" => .Some(.WrongDevice)
+        "Invalid" => .Some(.Invalid)
+        "ClockWrong" => .Some(.ClockWrong)
+        _ => .None
+    }
+}
+
+/// Membership snapshot. `member_until` is an ISO-8601 timestamp, present
+/// only when the licence is genuine and belongs to this PC. The activation
+/// code and token are never part of this value.
+pub struct BluMembership {
+    pub state: BluState
+    pub member_until: Option<str>
+    /// The server gave this code's slot to another PC; the token still works
+    /// until its own end.
+    pub slot_lost: bool
+}
+
+/// Free tier: no licence on this PC.
+pub fn BluMembership.none() -> BluMembership {
+    BluMembership { state: .None, member_until: .None, slot_lost: false }
+}
+
+pub fn BluMembership.is_active(membership: BluMembership) -> bool {
+    membership.state is .Active
+}
+
+/// Structured gate failure, shaped like a CLI error: stable `code` for
+/// scripts, human `message`, and the state that caused the refusal.
+pub struct GateError {
+    pub code: str
+    pub message: str
+    pub state: BluState
+}
+
+/// The BLU gate. Every BLU feature calls this in the service layer before
+/// doing any work, so the GUI, the CLI and future heads share one check
+/// instead of each hiding its own tab. Message and code match the current
+/// CLI `RequireBlu` failure (`blu_required`).
+pub fn require_blu(membership: BluMembership, feature: str) -> () fails { GateError } {
+    if membership.is_active() {
+        return
+    }
+    fail GateError {
+        code: "blu_required",
+        message: "${feature} requires an active BLU membership (current state: ${membership.state.name()}). Activate BLU in BlueStar, then retry.",
+        state: membership.state,
+    }
+}
+
+/// Where an activation code may come from. Never an argument: arguments leak
+/// into shell history and process listings.
+@derive(Copy, Eq, Show)
+pub enum CodeSource {
+    Environment
+    Stdin
+    Missing
+}
+
+/// Picks the code source the way `blu activate` does: `BLUESTAR_BLU_CODE`
+/// first, then piped stdin, otherwise the command is a usage error.
+pub fn code_source(env_present: bool, stdin_redirected: bool) -> CodeSource {
+    if env_present {
+        return .Environment
+    }
+    if stdin_redirected {
+        return .Stdin
+    }
+    .Missing
+}
+
+/// Validates `blu activate` arguments: the code is never accepted as an
+/// argument, in any spelling. `--json` is the only flag allowed through,
+/// because the CLI strips it before dispatch. Anything else is the same
+/// usage error the current CLI raises when no code is piped in.
+pub fn validate_activation_args(args: Vec<str>) -> () fails { GateError } {
+    for arg in args {
+        if arg != "--json" {
+            fail GateError {
+                code: "usage",
+                message: "Pipe the BLU code via stdin or set BLUESTAR_BLU_CODE. Codes are never accepted as arguments (they would leak into shell history).",
+                state: .None,
+            }
+        }
+    }
+}
+
+test "only Active unlocks BLU features" {
+    let active = BluMembership { state: .Active, member_until: .Some("2027-01-01T00:00:00Z"), slot_lost: false }
+    assert active.is_active()
+    require_blu(active, "Mods")?
+    let states: Vec<BluState> = [.None, .Expired, .WrongDevice, .Invalid, .ClockWrong]
+    for state in states {
+        let membership = BluMembership { state: state, member_until: .None, slot_lost: false }
+        assert !membership.is_active()
+        let refused = try require_blu(membership, "Mods")
+        assert refused.is_err()
+        if refused is .Err(error) {
+            assert error.code == "blu_required"
+            assert error.state == state
+        }
+    }
+}
+
+test "gate message names the feature and the current state" {
+    let refused = try require_blu(BluMembership.none(), "Mods")
+    if refused is .Err(error) {
+        assert error.message ==
+            "Mods requires an active BLU membership (current state: None). Activate BLU in BlueStar, then retry."
+    } else {
+        assert false
+    }
+}
+
+test "state names round trip" {
+    assert BluState.WrongDevice.name() == "WrongDevice"
+    assert BluState.parse("ClockWrong") == .Some(.ClockWrong)
+    assert BluState.parse("active") == .None
+    assert BluState.parse("") == .None
+}
+
+test "activation code never comes from arguments" {
+    validate_activation_args([])?
+    validate_activation_args(["--json"])?
+    let positional = try validate_activation_args(["ABCD-1234"])
+    assert positional.is_err()
+    let flag = try validate_activation_args(["--code", "ABCD-1234"])
+    assert flag.is_err()
+    let equals = try validate_activation_args(["--code=ABCD-1234"])
+    assert equals.is_err()
+    if positional is .Err(error) {
+        assert error.code == "usage"
+    }
+}
+
+test "code source prefers environment, then stdin" {
+    assert code_source(true, true) == .Environment
+    assert code_source(false, true) == .Stdin
+    assert code_source(false, false) == .Missing
+}

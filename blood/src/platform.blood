@@ -1,0 +1,139 @@
+/// Platform layer: the only module allowed to know which operating system
+/// and architecture the build targets. Everything else receives these
+/// values as data, so domain and CLI code carry no Windows or x64
+/// assumptions. Targets are Linux x64, Linux arm64 and Windows x64.
+namespace bluestar.platform
+
+/// Operating system this build targets.
+@derive(Copy, Eq, Show)
+pub enum TargetOs {
+    Linux
+    Windows
+    MacOs
+    Other
+}
+
+/// Lowercase OS id used in JSON output and paths logic.
+pub fn TargetOs.id(os: TargetOs) -> str {
+    match os {
+        .Linux => "linux"
+        .Windows => "windows"
+        .MacOs => "macos"
+        .Other => "other"
+    }
+}
+
+/// Display name for `doctor` output.
+pub fn TargetOs.display_name(os: TargetOs) -> str {
+    match os {
+        .Linux => "Linux"
+        .Windows => "Windows"
+        .MacOs => "macOS"
+        .Other => "unknown"
+    }
+}
+
+/// Path separator of the target OS.
+pub fn TargetOs.separator(os: TargetOs) -> str {
+    match os {
+        .Windows => "\\"
+        _ => "/"
+    }
+}
+
+/// OS of the current build, folded at compile time by the toolchain.
+pub fn current_os() -> TargetOs {
+    match std.os.target() {
+        .Linux => .Linux
+        .Windows => .Windows
+        .MacOs => .MacOs
+        .Wasm => .Other
+    }
+}
+
+/// Architecture name in the spelling the .NET CLI reports
+/// (`RuntimeInformation.ProcessArchitecture`): `X64`, `Arm64`, or
+/// `unknown` when the toolchain cannot tell.
+pub fn current_arch() -> str {
+    match std.os.host_arch_raw() {
+        .Some(.X86_64) => "X64"
+        .Some(.Aarch64) => "Arm64"
+        .None => "unknown"
+    }
+}
+
+/// Joins a directory and a child name with the target separator, without
+/// doubling a trailing separator.
+pub fn join_path(os: TargetOs, dir: str, child: str) -> str {
+    let separator = os.separator()
+    if dir.ends_with(separator) {
+        return "${dir}${child}"
+    }
+    "${dir}${separator}${child}"
+}
+
+/// BlueStar app-data directory for a target OS, from environment values
+/// passed in as data: `%APPDATA%\BlueStar` on Windows,
+/// `$XDG_CONFIG_HOME/BlueStar` or `~/.config/BlueStar` on Linux,
+/// `~/Library/Application Support/BlueStar` on macOS. `None` when the
+/// needed environment value is missing; the caller reports that instead of
+/// inventing a path.
+pub fn app_data_dir(
+    os: TargetOs,
+    home: Option<str>,
+    appdata: Option<str>,
+    xdg_config_home: Option<str>,
+) -> Option<str> {
+    match os {
+        .Windows => {
+            if appdata is .Some(dir) {
+                return .Some(join_path(os, dir, "BlueStar"))
+            }
+            .None
+        }
+        .Linux => {
+            if xdg_config_home is .Some(dir) {
+                if dir.len() > 0 {
+                    return .Some(join_path(os, dir, "BlueStar"))
+                }
+            }
+            if home is .Some(dir) {
+                return .Some(join_path(os, join_path(os, dir, ".config"), "BlueStar"))
+            }
+            .None
+        }
+        .MacOs => {
+            if home is .Some(dir) {
+                let support = join_path(os, join_path(os, dir, "Library"), "Application Support")
+                return .Some(join_path(os, support, "BlueStar"))
+            }
+            .None
+        }
+        .Other => .None
+    }
+}
+
+test "os ids, names and separators" {
+    assert TargetOs.Linux.id() == "linux"
+    assert TargetOs.Windows.display_name() == "Windows"
+    assert TargetOs.Windows.separator() == "\\"
+    assert TargetOs.Linux.separator() == "/"
+    assert current_os().id().len() > 0
+    assert current_arch().len() > 0
+}
+
+test "app data dir per os" {
+    assert app_data_dir(.Windows, .None, .Some("C:\\Users\\valen\\AppData\\Roaming"), .None) ==
+        .Some("C:\\Users\\valen\\AppData\\Roaming\\BlueStar")
+    assert app_data_dir(.Linux, .Some("/home/valen"), .None, .None) ==
+        .Some("/home/valen/.config/BlueStar")
+    assert app_data_dir(.Linux, .Some("/home/valen"), .None, .Some("/home/valen/.cfg")) ==
+        .Some("/home/valen/.cfg/BlueStar")
+    assert app_data_dir(.Linux, .Some("/home/valen"), .None, .Some("")) ==
+        .Some("/home/valen/.config/BlueStar")
+    assert app_data_dir(.MacOs, .Some("/Users/valen"), .None, .None) ==
+        .Some("/Users/valen/Library/Application Support/BlueStar")
+    assert app_data_dir(.Windows, .Some("/home/valen"), .None, .None) == .None
+    assert app_data_dir(.Linux, .None, .None, .None) == .None
+    assert join_path(.Linux, "/home/valen/", "BlueStar") == "/home/valen/BlueStar"
+}

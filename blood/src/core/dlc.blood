@@ -1,0 +1,187 @@
+/// Import DLCs naming and ownership disclaimer. The feature is always
+/// called "Import DLCs" / "Importar DLCs", and the disclaimer texts below
+/// are copied verbatim from the product strings
+/// (`Themes/Strings.en.xaml`, `Themes/Strings.es.xaml`) and docs/CLI.md.
+/// Installing the wrapper itself (SmokeAPI / CreamAPI deployment) is not
+/// ported yet; the disclaimer gate that must pass first is.
+namespace bluestar.core.dlc
+
+/// UI language for product strings. Spanish is Latin American Spanish.
+@derive(Copy, Eq, Show)
+pub enum Locale {
+    En
+    Es
+}
+
+/// Parses a language tag: `en`, `es`, `es-419`, `en-US`, ... Unknown tags
+/// fall back to English, like the localization service.
+pub fn Locale.parse(tag: str) -> Locale {
+    let lower = std.text.ascii_lower_str(tag.trim())
+    if lower == "es" || lower.starts_with("es-") || lower.starts_with("es_") {
+        return .Es
+    }
+    .En
+}
+
+/// Feature name: "Import DLCs" / "Importar DLCs". Never any other name.
+pub fn feature_name(locale: Locale) -> str {
+    match locale {
+        .En => "Import DLCs"
+        .Es => "Importar DLCs"
+    }
+}
+
+/// Short disclaimer shown wherever Import DLCs is offered
+/// (`String_ImportDlcsDisclaimer`).
+pub fn disclaimer(locale: Locale) -> str {
+    match locale {
+        .En => "Import only DLCs you own; BlueStar's developers are not responsible for misuse of this tool."
+        .Es => "Importá solo los DLC que tengas adquiridos; los desarrolladores de BlueStar no se hacen responsables del mal uso de esta herramienta."
+    }
+}
+
+/// Disclaimer as printed in docs/CLI.md and `dlc status` output.
+pub const CLI_DISCLAIMER: str =
+    "Import DLCs only imports DLCs you own. BlueStar's developers are not responsible for misuse of this tool."
+
+/// First-time ownership gate title (`String_DlcDisclaimerGateTitle`).
+pub fn gate_title(locale: Locale) -> str {
+    match locale {
+        .En => "Import DLCs: Ownership Declaration"
+        .Es => "Importar DLCs: Declaración de propiedad"
+    }
+}
+
+/// First-time ownership gate body (`String_DlcDisclaimerGateBody`).
+pub fn gate_body(locale: Locale) -> str {
+    match locale {
+        .En => "Before using Import DLCs, please read and accept the following terms: you must only declare or import DLCs that you legally own. BlueStar does not promote piracy, and BlueStar's developers accept no responsibility for any misuse of this tool."
+        .Es => "Antes de utilizar Importar DLCs, lee y acepta los siguientes términos: solo debes declarar o importar DLCs que poseas legalmente. BlueStar no promueve la piratería y los desarrolladores de BlueStar no se hacen responsables del mal uso de esta herramienta."
+    }
+}
+
+/// Ownership confirmation checkbox (`String_DlcDisclaimerCheckbox`).
+pub fn gate_checkbox(locale: Locale) -> str {
+    match locale {
+        .En => "I confirm that I will only declare DLCs I legally own and I accept this disclaimer."
+        .Es => "Confirmo que solo declararé DLCs que poseo legalmente y acepto este descargo de responsabilidad."
+    }
+}
+
+/// Gate continue button (`String_DlcDisclaimerContinueBtn`).
+pub fn gate_continue(locale: Locale) -> str {
+    match locale {
+        .En => "Accept and Continue"
+        .Es => "Aceptar y continuar"
+    }
+}
+
+/// Install-modal first-time disclaimer title
+/// (`String_InstallModalDlcFirstTimeTitle`, English; Spanish body below).
+pub fn first_time_title(locale: Locale) -> str {
+    match locale {
+        .En => "First-time Import DLCs disclaimer"
+        .Es => "Descargo de responsabilidad (primera vez)"
+    }
+}
+
+/// Install-modal first-time disclaimer body
+/// (`String_InstallModalDlcFirstTimeBody`).
+pub fn first_time_body(locale: Locale) -> str {
+    match locale {
+        .En => "Only declare DLCs that you legally own. BlueStar does not promote piracy and its developers are not responsible for misuse."
+        .Es => "Solo debes declarar DLCs que poseas legalmente. BlueStar no promueve la piratería y sus desarrolladores no se hacen responsables del mal uso."
+    }
+}
+
+/// Install-modal ownership checkbox (`String_InstallModalDlcFirstTimeCheck`).
+pub fn first_time_checkbox(locale: Locale) -> str {
+    match locale {
+        .En => "I only declare DLCs I own and accept this disclaimer"
+        .Es => "Solo declaro DLCs que poseo y acepto este descargo"
+    }
+}
+
+/// Whether the user has accepted the disclaimer. Persisted as the
+/// `HasAcceptedImportDlcsDisclaimer` setting; until it is accepted, every
+/// Import DLCs surface shows the gate first.
+@derive(Copy, Eq, Show)
+pub struct DisclaimerGate {
+    pub accepted: bool
+}
+
+pub fn DisclaimerGate.new(accepted: bool) -> DisclaimerGate {
+    DisclaimerGate { accepted: accepted }
+}
+
+/// True while the gate still has to be shown (`NeedsImportDlcsDisclaimer`).
+pub fn DisclaimerGate.needs_acceptance(gate: DisclaimerGate) -> bool {
+    !gate.accepted
+}
+
+/// True when an install may proceed: already accepted, or the ownership
+/// checkbox is checked right now.
+pub fn DisclaimerGate.can_proceed(gate: DisclaimerGate, checkbox_checked: bool) -> bool {
+    gate.accepted || checkbox_checked
+}
+
+/// Accepts the disclaimer. Checking the ownership box is required; an
+/// unchecked accept changes nothing and returns the gate as it was.
+pub fn DisclaimerGate.accept(gate: DisclaimerGate, checkbox_checked: bool) -> DisclaimerGate {
+    if checkbox_checked {
+        return DisclaimerGate { accepted: true }
+    }
+    gate
+}
+
+test "feature name and disclaimer are the exact product strings" {
+    assert feature_name(.En) == "Import DLCs"
+    assert feature_name(.Es) == "Importar DLCs"
+    assert disclaimer(.En) ==
+        "Import only DLCs you own; BlueStar's developers are not responsible for misuse of this tool."
+    assert disclaimer(.Es) ==
+        "Importá solo los DLC que tengas adquiridos; los desarrolladores de BlueStar no se hacen responsables del mal uso de esta herramienta."
+    assert CLI_DISCLAIMER ==
+        "Import DLCs only imports DLCs you own. BlueStar's developers are not responsible for misuse of this tool."
+}
+
+test "gate texts are the exact product strings" {
+    assert gate_title(.En) == "Import DLCs: Ownership Declaration"
+    assert gate_title(.Es) == "Importar DLCs: Declaración de propiedad"
+    assert gate_body(.En) ==
+        "Before using Import DLCs, please read and accept the following terms: you must only declare or import DLCs that you legally own. BlueStar does not promote piracy, and BlueStar's developers accept no responsibility for any misuse of this tool."
+    assert gate_body(.Es) ==
+        "Antes de utilizar Importar DLCs, lee y acepta los siguientes términos: solo debes declarar o importar DLCs que poseas legalmente. BlueStar no promueve la piratería y los desarrolladores de BlueStar no se hacen responsables del mal uso de esta herramienta."
+    assert gate_checkbox(.En) ==
+        "I confirm that I will only declare DLCs I legally own and I accept this disclaimer."
+    assert gate_checkbox(.Es) ==
+        "Confirmo que solo declararé DLCs que poseo legalmente y acepto este descargo de responsabilidad."
+    assert gate_continue(.En) == "Accept and Continue"
+    assert gate_continue(.Es) == "Aceptar y continuar"
+    assert first_time_body(.En) ==
+        "Only declare DLCs that you legally own. BlueStar does not promote piracy and its developers are not responsible for misuse."
+    assert first_time_body(.Es) ==
+        "Solo debes declarar DLCs que poseas legalmente. BlueStar no promueve la piratería y sus desarrolladores no se hacen responsables del mal uso."
+    assert first_time_checkbox(.En) == "I only declare DLCs I own and accept this disclaimer"
+    assert first_time_checkbox(.Es) == "Solo declaro DLCs que poseo y acepto este descargo"
+}
+
+test "locale parsing" {
+    assert Locale.parse("es-419") == .Es
+    assert Locale.parse("ES") == .Es
+    assert Locale.parse("en-US") == .En
+    assert Locale.parse("fr") == .En
+    assert Locale.parse("") == .En
+}
+
+test "disclaimer gate blocks until accepted with the checkbox" {
+    let gate = DisclaimerGate.new(false)
+    assert gate.needs_acceptance()
+    assert !gate.can_proceed(false)
+    assert gate.can_proceed(true)
+    let refused = gate.accept(false)
+    assert refused.needs_acceptance()
+    let accepted = gate.accept(true)
+    assert !accepted.needs_acceptance()
+    assert accepted.can_proceed(false)
+}
