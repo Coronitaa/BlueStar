@@ -1,0 +1,175 @@
+# BlueStar → Blood: mapa de migración y paridad
+
+Fuente de verdad del progreso de la migración de BlueStar (.NET 10/WPF) a
+[Blood](https://github.com/anomalyco/blood). Se actualiza en cada slice.
+La app .NET queda intacta en esta rama hasta lograr paridad; la migración
+vive en `blood/`. Rama: `feat/blood-migration`, desde `main` `702f6b4`
+(v1.9.1, 2026-12-18). Sin PR ni merge a `main` sin pedido explícito.
+
+Estados: `pendiente` · `en curso` · `portado` (código Blood escrito) ·
+`verificado` (check/test/build en verde con evidencia) · `bloqueado`
+(con causa concreta).
+
+## Toolchain pineado
+
+- **Blood 0.0.28** (último release oficial al 2026-12-30; el clon de
+  referencia `anomalyco/blood@c0fea66` es post-0.0.28 y no hay release
+  0.0.29). Pin en `blood/package.blood`: `toolchain: "0.0.28"`.
+- Instalación verificada en VM Linux x86_64: instalador oficial
+  `https://blood-lang.org/install.sh` auditado antes de ejecutar
+  (SHA-256 `29e42b57…b526251`); baja el tarball del release de GitHub,
+  verifica SHA-256 fail-closed y no pide sudo. Artefacto
+  `blood-0.0.28-linux-x86_64.tar.gz`, SHA-256
+  `6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b`.
+- Smoke verificado: `blood check` ok, `blood test` 2/2, `blood lint`
+  0 findings, `blood build` + ejecución en Linux x86_64 (binario
+  132.544 B, solo `libc.so.6`).
+- Blood es pre-alpha sin compatibilidad hacia atrás antes de 1.0
+  (ejemplo real: `let mut` dejó de existir en 0.0.28). Mitigación:
+  pin de toolchain + `blood rewrite` al subir de versión. No aceptan
+  PRs externos: un bloqueo del compilador se resuelve esperando
+  release o vendorizando.
+
+## Matriz de plataformas
+
+| Target | Estado en Blood 0.0.28 | Verificado acá |
+|---|---|---|
+| Linux x86_64 (`linux-x64`) | CI + release | ✅ check/test/build/run en VM |
+| Linux arm64 (`linux-arm64`) | release CI (cross + QEMU) | ⚠️ codegen IR ok; link sin sysroot glibc arm64 en la VM (`ld.lld: cannot open Scrt1.o`). Ejecutable y tests: CI arm64 |
+| Windows x86_64 (`windows-x64`) | experimental en todo 0.x | ⚠️ codegen IR ok; link exige libs MSVC/Windows SDK. Build/test: CI Windows |
+| Windows arm64 (`windows-arm64`) | experimental, solo cross-compile + ABI checks, sin CI | ❌ no es target soportado para entregar; límite de Blood, no de BlueStar |
+
+Requisitos de host: Linux glibc 2.27+ y Clang 16+ (x64 y arm64);
+Windows 10/11 x64 con Clang/lld-link + VS Build Tools C++ + SDK.
+Piso de CPU por defecto Haswell/Zen+ (x64) y Graviton2/RPi5+ (arm64);
+`BLOOD_CPU=generic` para CPUs más viejas. Regla de código: sin
+supuestos x64/Windows-only fuera de la capa de plataforma.
+
+CI de la rama (`.github/workflows/blood-migration.yml`): Linux x64 y
+Linux arm64 compilan/testean el árbol `blood/`; Windows x64 corre como
+experimental. Lo que CI no cubre queda como pendiente de prueba en
+hardware/Windows real, declarado como tal.
+
+## Superficie actual (inventario 2026-12-30, `main` 702f6b4)
+
+Producción: 403 archivos .cs / 128.410 líneas + 33 XAML/AXAML /
+~32.859 líneas. Tests: 169 .cs / 39.659 líneas, 1.162 métodos
+`[Fact]/[Theory]` + 546 `[InlineData]`. `tools/` bundleado: 137
+archivos / ~86 MB (ReFix_deploy v2.7.3 + StandardDeploy, ~9.400
+líneas de scripts). i18n: 2.186 claves EN y 2.186 ES. CLI: 55
+comandos. El submódulo DepotDownloader (`13ceb0c`) no estaba
+inicializado en el clon de trabajo: su inventario sale de los
+consumidores, no de su código.
+
+## Mapa de paridad por dominio
+
+| Dominio | Superficie .NET hoy | Estado Blood | Notas / brecha |
+|---|---|---|---|
+| Core: modelos, estados, helpers | `BlueStar.Core` 148 .cs / 15.345, sin NuGet | verificado (slice 1) | `blood/src/core/instances.blood`: `InstanceStatus`, fases de job, máquina de instalación con store versionado |
+| Instancias + storage JSON | `InstanceManager`, `instance.json`/`mods.json`/`settings.json` | pendiente | Debe seguir leyendo el formato actual (enums/TimeSpan/Guid de System.Text.Json) |
+| Bug install→ready | snapshot inmutable + vistas que no refrescan (ver abajo) | fix en rama, sin compilar .NET | Fix .NET + test de regresión escritos; compilación/test .NET bloqueados en la VM por chequeo de riesgo sobre el submódulo DepotDownloader (pendiente OK de Valen). Semántica corregida verificada en Blood (46/46) |
+| Descargas: cola, fases, progreso, límites | `DownloadQueueManager` y afines, ~4.113 líneas | pendiente | Lógica de cola directa; bajar depots bloqueado sin motor |
+| DepotDownloader (motor de depots/workshop) | submódulo `DepotDownloaderMod`, protocolo Steam | bloqueado | Sin reimplementación del protocolo Steam (auth, manifests, chunks) o proceso externo no hay descargas. Slice inicial verificado: cálculo de tamaños de manifest + args `--depotdownloader` como datos (`blood/src/core/depotdownloader.blood`) |
+| Manifests/proveedores (DepotBox, Hubcap, ManifestHub, local) | `Providers/Manifest/*`, `DepotBox/*` 2.400 | pendiente | HTTP + parseo Lua/ZIP; Blood trae HTTP/JSON/zip |
+| Catálogo SQLite + búsqueda | `Catalog/*` 2.855, `catalog.db` WAL/FTS | pendiente | Blood: `bsqlite` (SQLite 3 en Blood, no el C oficial) + `sql`; compatibilidad de esquema a verificar. Ojo: DI usa `catalog.db`, default `catalog/catalog.sqlite`, CatalogBuilder emite `catalog.sqlite[.zst]` |
+| CatalogBuilder (herramienta interna) | 1 archivo / 390 líneas, SQLite+zstd | pendiente | Directa + zstd (`std.compress`) |
+| CLI (55 comandos, `--json`, REPL, dry-run/yes) | `Infrastructure/Cli/*` 2.156, `docs/CLI.md` | verificado (esqueleto) | `help`/`version`/`doctor` reales con sobre JSON y exit codes 0/1/2/3; 52 comandos + alias responden `not_ported` exit 1, nunca éxito falso; REPL/`--depotdownloader` `not_ported` |
+| BLU (membresía, activación, licencia) | `BluMembershipService`, `BluActivationService`, `blu.lic` | verificado (gate/estados) | Gate de mods en servicios (hoy vive en VM/CLI: al portar baja a servicios). Código solo por stdin/env, nunca argumento |
+| Mods + Workshop + Thunderstore/CurseForge/Nexus/mod.io | `Mods/*` 9.658, `Workshop/*` 2.288 | pendiente | Gate BLU obligatorio; workshop bloqueado sin motor de depots/steamcmd; WebView2 en GUI actual |
+| Emulador/ReFix + perfiles/saves | `Emulators/*` 4.320 + scripts `tools/` | pendiente | Deploy de scripts/binarios Windows x86/x64; se empaqueta, no se reescribe en Blood |
+| Import DLCs | `CreamInstallerService` 688 + disclaimer | verificado (nombre/disclaimer/gate) | Nombre y disclaimer EN/ES exactos; scripts sin shortcuts ni elevación, Win+Linux, operaciones entrelazadas |
+| Shortcuts/playtime Steam | `ShortcutHelper` ~1.500, `shortcuts.vdf` binario, COM .lnk | pendiente | VDF directo; .lnk COM solo Windows (FFI) |
+| Launcher/procesos/Proton | `GameLauncherService` 1.046, `Compat/*` | pendiente | Playtime 1x con handoffs; procesos Blood presentes; semántica por SO |
+| GUI principal WPF | App 103 .cs / 56.903 + 31 XAML / 32.711 | bloqueado | Sin toolkit equivalente: Blood `ui` es render GPU propio (draw/on), Linux exige Vulkan+wgpu-native+Wayland/XCB, Windows Win32/D3D12 experimental. InstanceDetail solo: 20.504 líneas vista+VM |
+| BigPicture | ventana 3.451 + VM 3.338, 5 layouts, OSK, power menu | verificado (lógica pura) | Layouts/foco/grilla/gamepad en `blood/src/core/bigpicture.blood`; render bloqueado como la GUI; gamepad XInput/winmm en Windows, evdev/SDL en Linux (FFI) |
+| Head Linux (Avalonia beta) | 631 líneas C# + ~148 AXAML | pendiente | Referencia de superficie Linux actual; en Blood es el mismo binario que Windows |
+| WebView2 (Steam store/sesión, Workshop, Nexus) | App Services + vistas | bloqueado | Blood no trae WebView; alternativa degradada: navegador externo sin sesión integrada |
+| Settings + apariencia BLU + i18n | ~35 campos, 26 estilos, 9 layouts shell, 2.186 claves ×2 | pendiente | Datos directos; aplicación visual bloqueada sin GUI |
+| Secretos (DPAPI, keyring Linux, `bluestar.dat`) | `SecureStorage`, `LinuxSecureStorage`, `BundledSecrets` | bloqueado parcial | DPAPI ilegible fuera de Windows para datos existentes; AES/HMAC y keyring por FFI/proceso |
+| Steam cliente (registry, VDF, sesión, biblioteca) | `Steam/*` 2.637, sin SDK Steamworks enlazado | pendiente | Registry/VDF/sesión por plataforma; token nunca expuesto |
+| Prerequisitos/hardware/engine | `PrerequisiteService` 977, `EngineDetector` 1.179 | pendiente | Detección por SO (FFI) |
+| Update GitHub, notificaciones, fondo | `GitHubUpdateService` 609 y afines | pendiente | HTTP directo |
+| Empaquetado (portable, Inno, MSIX, tar.gz/AppImage x64/arm64) | `build-release.ps1`, `installer.iss`, `packaging/linux/` | pendiente | Se rehace por plataforma sobre binarios Blood |
+| Tests como oráculo | 1.162 métodos xUnit | en curso | Portar primero Core/Infrastructure sin WPF; cada slice Blood con tests propios |
+
+## Bug install→ready: causa raíz
+
+`GameInstance` es un record inmutable sin `INotifyPropertyChanged`:
+cada vista guarda un snapshot y, si no lo reemplaza, muestra el
+estado viejo para siempre. Cadena verificada por lectura de código:
+
+1. `MainViewModel.ApplyVisibleRecentShortcuts` sincroniza la sidebar
+   comparando solo `Id/Name/NavLogoUrl`, sin `Status` ni depots: el
+   shortcut conserva el snapshot `NotInstalled` pre-descarga y abrirlo
+   pasa ese objeto al detalle, que nunca re-lee de disco. Mismo patrón
+   en command palette, historial de Downloads (retry) e `IsInLibrary`
+   de BigPicture. Reiniciar re-lee disco y «se arregla».
+2. Handlers async sin guarda de secuencia en Detail/Library/BigPicture
+   pueden terminar fuera de orden y restaurar el snapshot viejo.
+3. `InstanceManager` invoca `InstancesChanged` dentro del `try` y el
+   `catch` libera el semáforo de nuevo (`SemaphoreFullException`); un
+   handler que lanza corta la cadena multicast para los demás.
+4. `DownloadQueueManager` marca `Completed` fuera del hilo UI y
+   remueve el job: desaparece el fallback y queda el snapshot viejo.
+5. Browse/Explore y el head Linux no escuchan `InstancesChanged`.
+6. Cancelar una instalación nueva puede dejar `Ready` sin archivos
+   (`InstalledManifestMap` se guarda antes de descargar).
+
+Fix en el código .NET de esta rama: evento `InstancesChanged` aislado
+por suscriptor y lock liberado una sola vez (`InstanceManager`),
+snapshot viejo no degrada un `Ready` persistido, match de sidebar con
+`Status`/depots, re-lectura del registro persistido al cargar el
+detalle, guardas de secuencia en Detail/Library/BigPicture, retry de
+Downloads desde el registro persistido, suscripción en el head Linux
+y cancelación de instalación nueva nunca `Ready` sin depots. Test de
+regresión: `tests/BlueStar.Infrastructure.Tests/InstanceInstallStateRefreshTests.cs`.
+**Sin compilar ni correr en la VM**: el chequeo de riesgo de ejecución
+bloqueó procesar el submódulo DepotDownloader (del que depende
+Infrastructure) hasta que Valen apruebe explícitamente compilar/testear
+BlueStar en la VM pese a ese aviso. La misma semántica está portada y
+verificada en Blood (`blood/src/core/instances.blood`, tests de
+regresión de snapshot/cancelación/fallo dentro de los 46/46).
+Browse/Explore sigue sin estado de instalación en su modelo
+(`SearchResult`): no se inventó un badge; queda como brecha de GUI.
+
+## Reglas de producto que la migración preserva
+
+- CLI con paridad de gestión de la GUI, incluida BLU; código de
+  activación por stdin o `BLUESTAR_BLU_CODE`, nunca como argumento.
+- Mods = característica de la membresía BLU, gate en la capa de
+  servicios (no solo UI/CLI): sin BLU activo, `blu_required`.
+- «Import DLCs / Importar DLCs» con su disclaimer (importar solo DLC
+  adquiridos; los desarrolladores no se hacen responsables del mal uso).
+- Scripts de deploy/desinstalador/DLC sin script de shortcuts ni
+  elevación, Windows+Linux, operaciones entrelazadas en cualquier orden.
+- Docs del CLI en inglés, completas y sin relleno.
+
+## blood-anything
+
+Previsto como gate de ports (analyze/record/replay/diff/gate,
+versión 0.5.0 en el clon `agnogad/blood-anything@5660dc6`). En la
+corrida del 2026-12-30 su instalación/ejecución quedó bloqueada por
+un chequeo de riesgo de ejecución sobre su contenido, pendiente de
+aprobación explícita de Valen conociendo ese riesgo. Hasta entonces
+el gate de cada slice es `blood check/test/lint/build` + tests de
+regresión propios. No se corrió `analyze`: no hay salida que citar.
+
+## Orden de slices
+
+1. Toolchain pineado + smoke ✅ verificado (VM Linux x64).
+2. Este mapa de paridad.
+3. Fix install→ready en .NET + test ✅ escrito (compilación pendiente
+   de OK de Valen / CI Windows).
+4. Scaffold `blood/` + dominio puro ✅ verificado: 12 archivos,
+   2.601 líneas, `blood check` ok, `blood test` 46/46, `blood lint`
+   exit 0 (3 advice), build Linux x64 corrido; IR linux-arm64 y
+   windows-x64 emitidos (link cross sin sysroot/SDK en la VM).
+5. CI Linux x64/arm64 + Windows x64 experimental
+   (`.github/workflows/blood-migration.yml`).
+6. Storage JSON compatible (instancias/settings) + CLI de lectura real.
+7. Catálogo SQLite (`bsqlite`) + CatalogBuilder.
+8. HTTP/proveedores de manifests + cola de descargas sin motor.
+9. Motor de depots: decisión de arquitectura (reimplementar
+   protocolo Steam en Blood vs proceso externo) — bloqueante mayor.
+10. GUI/BigPicture render sobre `ui` cuando Windows/Linux lo permitan
+    con evidencia; WebView2 sin reemplazo conocido.
