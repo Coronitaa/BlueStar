@@ -10,9 +10,12 @@
 ///
 /// Contract with the engine (the same one an FFI embedding would
 /// have to honour, minus process boundaries):
-/// - argv: `-app -depot -manifestfile -dir -max-downloads
-///   --json-progress`, plus `-depotkeys <file>` when a depot key is
-///   supplied. The key itself only ever lives in that file, created
+/// - argv: `-app -depot -dir -max-downloads --json-progress` for a
+///   public depot, which the engine resolves over an anonymous Steam
+///   CM session (PICS, depot key, manifest request code, CDN
+///   discovery). A local manifest override inserts
+///   `-manifestfile <file>` after `-depot` (fixture/LanCache runs),
+///   and `-depotkeys <file>` is added when a depot key is supplied. The key itself only ever lives in that file, created
 ///   mode 0600 under a caller-chosen directory and deleted when the
 ///   run settles, whatever the outcome. It never appears in argv,
 ///   the child environment, progress lines, errors or history.
@@ -31,8 +34,9 @@
 ///   cancellation; the engine checks it between chunks and exits 3
 ///   with its resume state persisted.
 /// - exit codes: 0 done, 1 engine error, 2 usage/config, 3
-///   cancelled, 4 not implemented yet (no CM session: the engine
-///   answers honestly instead of pretending). Exit 0 without a
+///   cancelled, 4 not implemented yet (e.g. a download that needs
+///   account auth: the engine answers honestly instead of
+///   pretending). Exit 0 without a
 ///   `done` event is a protocol failure, never a success.
 /// - timeout: a hard wall-clock budget (`timeout_ms`, 0 = none).
 ///   On expiry the supervisor asks `cancel`, waits
@@ -41,11 +45,14 @@
 ///   pause request (pause is cancel+resume, as in .NET: the engine
 ///   state file makes the next run reuse verified chunks).
 ///
-/// What this does not do: Steam CM (auth, PICS, manifest request
-/// codes, CDN discovery) is not in the engine yet, so a depot run
-/// needs a local manifest file and a CDN base from the caller. The
-/// CLI only takes this path when both are configured; otherwise it
-/// keeps answering `not_ported`. Sourcing the depot key from
+/// What this does not do: account auth (login/QR), Workshop and
+/// anything needing an owned license are not in the engine yet —
+/// anonymous CM covers public depots only. A local manifest file,
+/// a CDN base and a depot key remain optional caller overrides
+/// (fixture/LanCache); without them the engine resolves everything
+/// itself over anonymous CM. The CLI only takes this path when an
+/// engine program is configured; otherwise it keeps answering
+/// `not_ported`. Sourcing the depot key from
 /// `instance.json` is also pending: the storage reader drops key
 /// values on purpose, so today the key arrives from the caller's
 /// configuration, never from a record that could be logged.
@@ -168,7 +175,10 @@ pub struct DepotSidecarConfig {
     pub program: str
     pub app_id: u64
     pub depot_id: u64
-    pub manifest_file: str
+    /// Optional local `.manifest` override (fixture/LanCache).
+    /// `None` (or blank) means the engine resolves the depot itself
+    /// over anonymous CM: no `-manifestfile` in argv.
+    pub manifest_file: Option<str>
     pub install_path: str
     pub cdn_base: Option<str>
     pub depot_key_hex: Option<str>
@@ -310,7 +320,7 @@ pub fn map_error(result: SidecarResult) -> str {
             }
             let code = result.exit_code ?? 1
             if code == 4 {
-                return "Depot engine cannot run this download yet (exit 4, no Steam CM session)${detail}"
+                return "Depot engine cannot run this download yet (exit 4, not implemented in the engine; anonymous CM covers public depots, account auth/QR/Workshop are not ported)${detail}"
             }
             if code == 2 {
                 return "Depot engine rejected its configuration (exit 2)${detail}"
@@ -320,18 +330,28 @@ pub fn map_error(result: SidecarResult) -> str {
     }
 }
 
-/// Engine argv for a depot run. No secret ever appears here: the
-/// depot key travels in the `-depotkeys` file whose path is the
-/// only thing argv carries.
+/// Engine argv for a depot run. Without a manifest override this is
+/// the anonymous-CM form (`-app -depot -dir -max-downloads
+/// --json-progress`, no secrets); a non-blank `manifest_file` adds
+/// `-manifestfile <file>` after `-depot`. No secret ever appears
+/// here: the depot key travels in the `-depotkeys` file whose path
+/// is the only thing argv carries.
 pub fn depot_args(config: DepotSidecarConfig, keys_path: Option<str>) -> Vec<str> {
     let args: Vec<str> = [
         "-app", "${config.app_id}",
         "-depot", "${config.depot_id}",
-        "-manifestfile", config.manifest_file.clone(),
-        "-dir", config.install_path.clone(),
-        "-max-downloads", "${config.max_downloads}",
-        "--json-progress",
     ]
+    if config.manifest_file is .Some(manifest) {
+        if manifest.trim().len() > 0 {
+            args.push("-manifestfile")
+            args.push(manifest.clone())
+        }
+    }
+    args.push("-dir")
+    args.push(config.install_path.clone())
+    args.push("-max-downloads")
+    args.push("${config.max_downloads}")
+    args.push("--json-progress")
     if keys_path is .Some(path) {
         args.push("-depotkeys")
         args.push(path.clone())
@@ -891,7 +911,7 @@ test "argv and env never carry the depot key" {
         program: "/opt/bluestar/DepotDownloaderMod",
         app_id: 480,
         depot_id: 481,
-        manifest_file: "/data/481_999.manifest",
+        manifest_file: .Some("/data/481_999.manifest"),
         install_path: "/games/fixture",
         cdn_base: .Some("http://127.0.0.1:18779"),
         depot_key_hex: .Some(key.clone()),
@@ -913,6 +933,8 @@ test "argv and env never carry the depot key" {
     assert spec.env.contains("DDM_SIDECAR=1")
     assert spec.env.contains("DDM_CDN_BASE=http://127.0.0.1:18779")
     assert spec.secret_file is .Some(secret) && secret.content == "481;${key}\n"
+    assert spec.args.contains("-manifestfile")
+    assert spec.args.contains("/data/481_999.manifest")
     let with_keys = depot_args(config, .Some("/data/keys/depotkeys-1-2.txt"))
     assert with_keys.contains("-depotkeys")
     for arg in with_keys {
@@ -925,6 +947,39 @@ test "argv and env never carry the depot key" {
     assert clean.contains("<redacted>")
     assert bounded_tail("0123456789", 4) == "...6789"
     assert bounded_tail("short", 64) == "short"
+}
+
+test "argv without manifest is the anonymous CM form, no secrets" {
+    let config = DepotSidecarConfig {
+        program: "/opt/bluestar/DepotDownloaderMod",
+        app_id: 480,
+        depot_id: 481,
+        manifest_file: .None,
+        install_path: "/games/fixture",
+        cdn_base: .None,
+        depot_key_hex: .None,
+        secret_dir: "/data/keys",
+        extra_env: ["PATH=/usr/bin"],
+        timeout_ms: 60000,
+        cancel_after_ms: 0,
+        cancel_grace_ms: 2000,
+        max_downloads: 8,
+    }
+    let args = depot_args(config, .None)
+    assert std.text.join(args, " ")
+        == "-app 480 -depot 481 -dir /games/fixture -max-downloads 8 --json-progress"
+    assert !args.contains("-manifestfile")
+    assert !args.contains("-depotkeys")
+    let spec = depot_spec(config)
+    assert spec.args == args
+    assert spec.secret_file is .None
+    for entry in spec.env {
+        assert !entry.starts_with("DDM_CDN_BASE=")
+        assert !entry.starts_with("DDM_DEPOT_KEY=")
+    }
+    // A blank override is no override: still the anonymous form.
+    config.manifest_file = .Some("  ")
+    assert !depot_args(config, .None).contains("-manifestfile")
 }
 
 test "error mapping is structured per exit code" {
@@ -953,7 +1008,7 @@ test "error mapping is structured per exit code" {
     assert map_error(base).contains("connection refused")
     base.exit_code = .Some(4)
     assert map_error(base).contains("exit 4")
-    assert map_error(base).contains("no Steam CM session")
+    assert map_error(base).contains("not implemented in the engine")
     base.exit_code = .Some(2)
     assert map_error(base).contains("exit 2")
     base.exit_code = .None

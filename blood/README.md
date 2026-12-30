@@ -177,16 +177,18 @@ them.
   The CLI runs it synchronously in-process (`--wait` only
   changes the reported shape; `--progress` prints the .NET progress
   lines to stderr). Steam depot instances run through the bounded
-  Rust sidecar (`depot_sidecar`) when `BLUESTAR_DEPOT_ENGINE` and
-  `BLUESTAR_DEPOT_MANIFEST_FILE` are configured (chunk CDN base via
-  `DDM_CDN_BASE`, depot key via `DDM_DEPOT_KEY` into a 0600 keys
-  file, never argv): engine progress feeds the same queue, cancel
-  goes over stdin with a group kill after the grace, a hard timeout
-  is configurable, and completion persists Ready the same way.
-  Without that configuration — manifest providers and the Steam CM
-  session are not ported yet — depot instances still answer
-  `not_ported`. Not yet: the .NET 4-connection segmented path for
-  large archives.
+  Rust sidecar (`depot_sidecar`) when `BLUESTAR_DEPOT_ENGINE` is
+  configured: public depots resolve over the engine's anonymous
+  Steam CM session (PICS, depot key, manifest request code, CDN
+  discovery), while `BLUESTAR_DEPOT_MANIFEST_FILE`, `DDM_CDN_BASE`
+  and `DDM_DEPOT_KEY` (into a 0600 keys file, never argv) remain
+  optional overrides for fixture/LanCache runs. Engine progress
+  feeds the same queue, cancel goes over stdin with a group kill
+  after the grace, a hard timeout is configurable, and completion
+  persists Ready the same way. Without an engine program depot
+  instances still answer `not_ported`; account auth (login/QR) and
+  Workshop are not ported yet. Not yet: the .NET 4-connection
+  segmented path for large archives.
 
 ## Not ported yet
 

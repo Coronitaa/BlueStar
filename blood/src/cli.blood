@@ -13,10 +13,12 @@
 /// `downloads clear-completed`, pause/resume/retry/cancel no-op
 /// parity, and `downloads start` for direct-archive instances) are
 /// ported. Steam depot downloads run through the bounded Rust
-/// sidecar when an engine program and a local manifest file are
-/// configured (see `Context`); without that configuration — the
-/// manifest providers and Steam CM session are not ported yet —
-/// they still answer `not_ported`. Every
+/// sidecar when an engine program is configured (see `Context`):
+/// public depots resolve over the engine's anonymous Steam CM
+/// session, with a local manifest / CDN base / depot key as
+/// optional overrides. Without an engine program they still answer
+/// `not_ported`; account auth (login/QR) and Workshop are not
+/// ported yet. Every
 /// other known command answers a
 /// structured `not_ported` error with a non-zero exit code: a command
 /// that does not exist yet in Blood never reports false success.
@@ -98,16 +100,18 @@ pub struct Context {
     /// (`BLUESTAR_DEPOT_ENGINE`), `None` when not configured: depot
     /// downloads then answer `not_ported`, as before.
     pub depot_engine_path: Option<str> = .None
-    /// Local `.manifest` file for the depot run
-    /// (`BLUESTAR_DEPOT_MANIFEST_FILE`). Manifest providers and the
-    /// CM request-code flow that would fetch one are not ported
-    /// yet, so today this is explicit configuration, never faked.
+    /// Optional local `.manifest` override for the depot run
+    /// (`BLUESTAR_DEPOT_MANIFEST_FILE`, fixture/LanCache). `None`
+    /// means the engine resolves the depot over anonymous CM.
     pub depot_manifest_file: Option<str> = .None
-    /// Chunk CDN base passed to the engine as `DDM_CDN_BASE`
-    /// environment, never argv.
+    /// Optional chunk CDN base override, passed to the engine as
+    /// `DDM_CDN_BASE` environment, never argv. `None` means the
+    /// engine discovers CDN servers over anonymous CM.
     pub depot_cdn_base: Option<str> = .None
-    /// Depot key hex from `DDM_DEPOT_KEY`. A secret: it only ever
-    /// reaches the 0600 keys file the supervisor creates, and is
+    /// Optional depot key hex override from `DDM_DEPOT_KEY`
+    /// (`None`: the engine fetches it over anonymous CM). A secret:
+    /// it only ever reaches the 0600 keys file the supervisor
+    /// creates, and is
     /// never printed, logged or put in argv/environment.
     pub depot_key_hex: Option<str> = .None
     /// Hard sidecar timeout (`BLUESTAR_DEPOT_TIMEOUT_MS`, 0 = none)
@@ -1193,9 +1197,10 @@ priv fn clamp_u64(value: i64) -> u64 {
 /// the .NET CLI there is no background job to abandon on exit, and
 /// `--wait` only changes the reported shape, not whether the
 /// download finishes. Steam depot instances run through the
-/// bounded Rust sidecar when an engine program and a local manifest
-/// file are configured in the context; otherwise they answer
-/// `not_ported` instead of pretending a download began. One
+/// bounded Rust sidecar when an engine program is configured in
+/// the context (public depots over anonymous CM; manifest / CDN /
+/// key overrides optional); otherwise they answer `not_ported`
+/// instead of pretending a download began. One
 /// deliberate validation divergence: a direct-archive instance with
 /// no depots is downloadable here, where the .NET CLI's `no_depots`
 /// check (which only exempts source archives) rejects it.
@@ -1315,19 +1320,20 @@ priv fn downloads_start_outcome(
             } },
         )
     } else {
-        // Steam depot path through the bounded Rust sidecar, only
-        // when an engine program and a local manifest file are
-        // configured. Without them there is no honest way to run
-        // (manifest providers / CM not ported), so keep answering
-        // `not_ported` instead of pretending a download began.
-        if context.depot_engine_path is .None
-            || context.depot_manifest_file is .None
+        // Steam depot path through the bounded Rust sidecar. Only
+        // the engine program is required: public depots resolve
+        // over its anonymous CM session, and the manifest / CDN /
+        // key settings are optional overrides. Without an engine
+        // (or a selected depot) there is no honest way to run, so
+        // keep answering `not_ported` instead of pretending a
+        // download began.
+        if (context.depot_engine_path ?? "").trim().len() == 0
             || selected_ids.len() == 0 {
             return failure(
                 json,
                 command,
                 "not_ported",
-                "Steam depot download needs the Rust depot engine and a local manifest file (BLUESTAR_DEPOT_ENGINE + BLUESTAR_DEPOT_MANIFEST_FILE); manifest providers and the Steam CM session are not ported yet; validation passed for '${instance.name}'.",
+                "Steam depot download needs the Rust depot engine (BLUESTAR_DEPOT_ENGINE); with it, public depots resolve over anonymous Steam CM (account auth/QR/Workshop are not ported yet); validation passed for '${instance.name}'.",
                 "{\"command\":\"downloads start\",\"ported\":false,\"instance\":${instance_summary_json(instance)}}",
             )
         }
@@ -1342,7 +1348,7 @@ priv fn downloads_start_outcome(
                 program: (context.depot_engine_path ?? "").clone(),
                 app_id: instance.app_id,
                 depot_id: selected_ids[0],
-                manifest_file: (context.depot_manifest_file ?? "").clone(),
+                manifest_file: context.depot_manifest_file.clone(),
                 install_path: instance.install_path.clone(),
                 cdn_base: context.depot_cdn_base.clone(),
                 depot_key_hex: context.depot_key_hex.clone(),
@@ -2125,7 +2131,27 @@ test "downloads start validates like dotnet before the engine gate" {
     let valid = dispatch_test(["downloads", "start", "Fixture Ready", "--json"], context)
     assert valid.exit_code == 1
     assert valid.stderr.contains("\"code\":\"not_ported\"")
+    assert valid.stderr.contains("BLUESTAR_DEPOT_ENGINE")
+    assert valid.stderr.contains("anonymous Steam CM")
     assert valid.stderr.contains("validation passed")
+}
+
+test "downloads start depot gate needs only the engine, manifest optional" {
+    // Engine configured, no manifest/CDN/key overrides: the gate
+    // passes and the sidecar is attempted (NoProcess makes the
+    // spawn fail hermetically), so the answer is a download
+    // failure, never `not_ported`.
+    let context = fixture_context()?
+    context.settings = .Some(bluestar.storage.default_settings())
+    context.depot_engine_path = .Some("/opt/bluestar/DepotDownloaderMod")
+    assert context.depot_manifest_file is .None
+    let outcome = dispatch_test(
+        ["downloads", "start", "Fixture Ready", "--wait", "--json"],
+        context,
+    )
+    assert outcome.exit_code == 1
+    assert outcome.stderr.contains("\"code\":\"download_failed\"")
+    assert !outcome.stderr.contains("not_ported")
 }
 
 test "downloads control is a no-op success without a job" {

@@ -8,10 +8,12 @@
 /// non-blank `directSourceUrl`. Everything else is the Steam depot
 /// path, which runs through the bounded Rust sidecar
 /// (`depot_sidecar`, `run_depot` below) when the caller supplies an
-/// engine program, a local manifest file and a CDN base; without
-/// that configuration (manifest providers and the Steam CM session
-/// are not ported yet) the CLI keeps answering `not_ported` instead
-/// of pretending. Manifest providers (DepotBox/Hubcap/ManifestHub)
+/// engine program: public depots resolve over the engine's
+/// anonymous Steam CM session, with a local manifest file / CDN
+/// base / depot key as optional overrides (fixture/LanCache).
+/// Without an engine program the CLI keeps answering `not_ported`
+/// instead of pretending. Account auth (login/QR) and Workshop are
+/// not ported yet. Manifest providers (DepotBox/Hubcap/ManifestHub)
 /// belong to that depot path in .NET too — a direct archive never
 /// consults them.
 ///
@@ -596,10 +598,12 @@ priv fn scan_install_executable(
 /// that ignores the ask is killed after the configured grace, and
 /// the hard timeout takes the same path. Engine failures settle
 /// Failed with the structured sidecar error (exit code plus bounded
-/// stderr); exit 4 (no CM session yet) is reported as such, never
-/// as success. The caller supplies the manifest file and CDN base:
-/// manifest providers and CM are not ported yet, so without them
-/// the CLI keeps answering `not_ported` instead of calling this.
+/// stderr); exit 4 (not implemented in the engine, e.g. account
+/// auth) is reported as such, never as success. Only the engine
+/// program is required: without a manifest override the engine
+/// resolves the depot over anonymous CM, and without an engine
+/// program the CLI keeps answering `not_ported` instead of calling
+/// this.
 pub fn run_depot(
     mut queue: bluestar.downloads.queue.Queue,
     mut store: bluestar.core.instances.InstanceStore,
@@ -625,11 +629,11 @@ pub fn run_depot(
             "Instance InstallPath cannot be empty.",
         )
     }
-    if depot.program.trim().len() == 0 || depot.manifest_file.trim().len() == 0 {
+    if depot.program.trim().len() == 0 {
         return settle_fail(
             mut queue, mut store, instance, config, history_before,
             0, 0, 0, false, installed, lines,
-            "Depot engine is not configured (program and manifest file are required).",
+            "Depot engine is not configured (BLUESTAR_DEPOT_ENGINE is required).",
         )
     }
     let (control, snapshot, printed) = report_progress(

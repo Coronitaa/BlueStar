@@ -12,15 +12,17 @@
 /// has no equivalent override, so this is a Blood-only convenience for
 /// tests and support, with the default unchanged.
 ///
-/// Depot downloads run through the bounded Rust sidecar only when
-/// `BLUESTAR_DEPOT_ENGINE` (engine program) and
-/// `BLUESTAR_DEPOT_MANIFEST_FILE` (local manifest) are set, with
-/// `DDM_CDN_BASE` as the chunk CDN base and `DDM_DEPOT_KEY` as the
-/// optional depot key. The key is read here and handed to the
-/// supervisor, which puts it in a 0600 file for the child; it never
-/// reaches argv, the child environment or any output. Manifest
-/// providers and the Steam CM session are not ported yet, so without
-/// that configuration depot downloads answer `not_ported`.
+/// Depot downloads run through the bounded Rust sidecar when
+/// `BLUESTAR_DEPOT_ENGINE` (engine program) is set: public depots
+/// resolve over the engine's anonymous Steam CM session (PICS, key,
+/// request code, CDN). `BLUESTAR_DEPOT_MANIFEST_FILE` (local
+/// manifest), `DDM_CDN_BASE` (chunk CDN base) and `DDM_DEPOT_KEY`
+/// (depot key) are optional overrides for fixture/LanCache runs.
+/// The key is read here and handed to the supervisor, which puts it
+/// in a 0600 file for the child; it never reaches argv, the child
+/// environment or any output. Without an engine program depot
+/// downloads answer `not_ported`; account auth (login/QR) and
+/// Workshop are not ported yet.
 namespace bluestar
 
 priv fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
