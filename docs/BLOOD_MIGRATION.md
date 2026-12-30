@@ -71,7 +71,7 @@ consumidores, no de su código.
 |---|---|---|---|
 | Core: modelos, estados, helpers | `BlueStar.Core` 148 .cs / 15.345, sin NuGet | verificado (slice 1) | `blood/src/core/instances.blood`: `InstanceStatus`, fases de job, máquina de instalación con store versionado |
 | Instancias + storage JSON | `InstanceManager`, `instance.json`/`mods.json`/`settings.json` | pendiente | Debe seguir leyendo el formato actual (enums/TimeSpan/Guid de System.Text.Json) |
-| Bug install→ready | snapshot inmutable + vistas que no refrescan (ver abajo) | fix en rama, sin compilar .NET | Fix .NET + test de regresión escritos; compilación/test .NET bloqueados en la VM por chequeo de riesgo sobre el submódulo DepotDownloader (pendiente OK de Valen). Semántica corregida verificada en Blood (46/46) |
+| Bug install→ready | snapshot inmutable + vistas que no refrescan (ver abajo) | verificado (.NET + Blood) | Fix .NET compilado y testeado en VM Linux x64 el 2026-12-30 con OK de Valen: regresión 2/2, Infrastructure 887/900, Core 277/282 (4 fallas de entorno, ninguna del fix). Semántica corregida también en Blood (46/46) |
 | Descargas: cola, fases, progreso, límites | `DownloadQueueManager` y afines, ~4.113 líneas | pendiente | Lógica de cola directa; bajar depots bloqueado sin motor |
 | DepotDownloader (motor de depots/workshop) | submódulo `DepotDownloaderMod`, protocolo Steam | bloqueado | Sin reimplementación del protocolo Steam (auth, manifests, chunks) o proceso externo no hay descargas. Slice inicial verificado: cálculo de tamaños de manifest + args `--depotdownloader` como datos (`blood/src/core/depotdownloader.blood`) |
 | Manifests/proveedores (DepotBox, Hubcap, ManifestHub, local) | `Providers/Manifest/*`, `DepotBox/*` 2.400 | pendiente | HTTP + parseo Lua/ZIP; Blood trae HTTP/JSON/zip |
@@ -127,12 +127,28 @@ detalle, guardas de secuencia en Detail/Library/BigPicture, retry de
 Downloads desde el registro persistido, suscripción en el head Linux
 y cancelación de instalación nueva nunca `Ready` sin depots. Test de
 regresión: `tests/BlueStar.Infrastructure.Tests/InstanceInstallStateRefreshTests.cs`.
-**Sin compilar ni correr en la VM**: el chequeo de riesgo de ejecución
-bloqueó procesar el submódulo DepotDownloader (del que depende
-Infrastructure) hasta que Valen apruebe explícitamente compilar/testear
-BlueStar en la VM pese a ese aviso. La misma semántica está portada y
-verificada en Blood (`blood/src/core/instances.blood`, tests de
-regresión de snapshot/cancelación/fallo dentro de los 46/46).
+**Verificado en la VM el 2026-12-30** (Valen autorizó compilar/testear
+.NET pese al aviso del chequeo de riesgo sobre el submódulo
+DepotDownloader): SDK 10.0.405 oficial (SHA-512 verificado contra
+release-metadata de Microsoft). Compilan en Linux x64 Core,
+DepotDownloaderMod (net8.0), Infrastructure, CatalogBuilder y
+BlueStar.Linux con 0 warnings; BlueStar.App (WPF) da `NETSDK1100` sin
+propiedad extra y compila con `/p:EnableWindowsTargeting=true`
+(incluidos los 5 ViewModels del fix, 1 warning CS8602 preexistente).
+`dotnet test` se cuelga en esta VM: testhost intenta conectar a
+127.0.0.1 y la intercepción de red lo deriva al proxy de egress; los
+tests corrieron con un runner propio que invoca los mismos métodos
+[Fact]/[Theory] compilados. Resultados: regresión
+`InstanceInstallStateRefreshTests` 2/2; Infrastructure relevante
+(Instance/Download/Depot) 192 pass / 2 fail / 1 skip de 195; suite
+Infrastructure 887/4/9 de 900; suite Core 277/0/5 de 282. Las 4
+fallas son de entorno (loopback TCP bloqueado ×2, pipeline en vivo sin
+clave de depot local, dependencia de CWD del runner), ninguna del
+fix, y no hizo falta tocar ningún archivo del fix. App.Tests compila
+pero no corre en Linux (WPF). Dato: el `global.json` del repo es
+inválido (`rollForward` sin `sdk/version`) y el SDK lo ignora. La
+misma semántica está portada y verificada en Blood
+(`blood/src/core/instances.blood`, dentro de los 46/46).
 Browse/Explore sigue sin estado de instalación en su modelo
 (`SearchResult`): no se inventó un badge; queda como brecha de GUI.
 
@@ -150,27 +166,40 @@ Browse/Explore sigue sin estado de instalación en su modelo
 
 ## blood-anything
 
-Previsto como gate de ports (analyze/record/replay/diff/gate,
-versión 0.5.0 en el clon `agnogad/blood-anything@5660dc6`). En la
-corrida del 2026-12-30 su instalación/ejecución quedó bloqueada por
-un chequeo de riesgo de ejecución sobre su contenido, pendiente de
-aprobación explícita de Valen conociendo ese riesgo. Hasta entonces
-el gate de cada slice es `blood check/test/lint/build` + tests de
-regresión propios. No se corrió `analyze`: no hay salida que citar.
+Gate de ports (analyze/record/replay/diff/gate). **0.5.0 pineado y
+verificado como vigente** el 2026-12-30 (npm `dist-tags.latest` y
+último release de GitHub, con OK explícito de Valen pese al aviso del
+chequeo de riesgo). Hallazgo: la vía npm está rota — los paquetes de
+plataforma (`blood-anything-linux-x64`, etc.) dan 404, nunca se
+publicaron; el launcher instala pero no encuentra binario. La
+instalación efectiva es el binario oficial del release v0.5.0,
+verificado contra su `SHA256SUMS`. `doctor` verde con Blood 0.0.28 y
+clang 23. `analyze` sobre copia de `main` 702f6b4: 842 escaneados,
+595 archivos, 176.947 líneas (C# 168.070, PowerShell 7.882, Shell
+975, C 20), 399 riesgos contados sin detalle y solo 7 dependencias
+internas resueltas: sirve como censo, no como orden de migración (el
+ranking es «archivos chicos primero»). Gate CLI stdio (6 casos
+deterministas: version/help/doctor JSON y humano, desconocido exit 2,
+`not_ported` exit 1): `diff` 6/6, canary 6/6+6/6, **gate PASS**
+(replay 6/6, differential 16/16 seed 42). Límites honestos: el
+oráculo grabado es el propio binario Blood, no el CLI .NET (prueba
+mecánica/estabilidad, no paridad; re-grabar contra .NET cuando el
+CLI de lectura exista), el gate solo inspecciona `src/port.blood`
+(salta los tests del layout multi-módulo) y stderr no se compara.
 
 ## Orden de slices
 
 1. Toolchain pineado + smoke ✅ verificado (VM Linux x64).
 2. Este mapa de paridad.
-3. Fix install→ready en .NET + test ✅ escrito (compilación pendiente
-   de OK de Valen / CI Windows).
+3. Fix install→ready en .NET + test ✅ verificado en VM Linux x64
+   (regresión 2/2; ver sección del bug).
 4. Scaffold `blood/` + dominio puro ✅ verificado: 12 archivos,
    2.601 líneas, `blood check` ok, `blood test` 46/46, `blood lint`
    exit 0 (3 advice), build Linux x64 corrido; IR linux-arm64 y
    windows-x64 emitidos (link cross sin sysroot/SDK en la VM).
 5. CI Linux x64/arm64 + Windows x64 experimental
    (YAML en `docs/ci/`, pendiente de mover a `.github/workflows/`).
-6. Storage JSON compatible (instancias/settings) + CLI de lectura real.
+6. Storage JSON compatible (instancias/settings) + CLI de lectura real. 🔄 en curso (2026-12-30).
 7. Catálogo SQLite (`bsqlite`) + CatalogBuilder.
 8. HTTP/proveedores de manifests + cola de descargas sin motor.
 9. Motor de depots: decisión de arquitectura (reimplementar
