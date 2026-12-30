@@ -1,0 +1,1894 @@
+/// Manifest providers, ported from the .NET manifest subsystem
+/// (`ManifestRegistry`, `ManifestHubProvider`, `DepotBoxApiClient`,
+/// `HubcapApiClient`, `DepotBoxLuaParser`, `ManifestCacheService`; see
+/// slices/downloads-contract-report.md section 2).
+///
+/// This module is pure: it performs no network or disk I/O. A transport
+/// layer executes the `HttpRequestSpec` values built here and hands the
+/// response body back to the parsers. That keeps every provider rule —
+/// endpoint shape, header auth, tolerant JSON/Lua parsing, circuit
+/// breaking, cache layout, manifest validation — testable with synthetic
+/// fixtures and identical on every OS and architecture (the path
+/// separator is always a parameter, never assumed).
+///
+/// Secret handling: API keys and depot decryption keys only ever travel
+/// in request headers or in memory. Keys are never placed in a URL, and
+/// callers must never log request headers or `DepotKeyEntry` values.
+namespace bluestar.downloads.manifests
+
+/// One manifest source, in registry attempt order. Priorities mirror the
+/// .NET providers: local cache first, Hubcap last (DepotBox has no
+/// individual manifest download, so it sits before Hubcap for discovery
+/// and archives but always fails an individual acquire without cache).
+@derive(Copy, Eq, Show)
+pub enum ProviderKind {
+    LocalCache
+    ManifestHub
+    DepotBox
+    Hubcap
+}
+
+/// Stable provider id, as persisted in routes and settings.
+pub fn ProviderKind.id(kind: ProviderKind) -> str {
+    match kind {
+        .LocalCache => "local_cache"
+        .ManifestHub => "manifesthub"
+        .DepotBox => "depotbox"
+        .Hubcap => "hubcap"
+    }
+}
+
+/// Registry priority; higher is attempted first.
+pub fn ProviderKind.priority(kind: ProviderKind) -> u64 {
+    match kind {
+        .LocalCache => 1000
+        .ManifestHub => 400
+        .DepotBox => 100
+        .Hubcap => 50
+    }
+}
+
+/// What a provider can do. `download` is an individual `.manifest`
+/// download; DepotBox deliberately lacks it (archive only), which is why
+/// an individual acquire falls through DepotBox to Hubcap.
+@derive(Copy, Eq, Show)
+pub struct ProviderCapabilities {
+    pub discovery: bool
+    pub download: bool
+    pub archive: bool
+    pub depot_keys: bool
+    pub build_discovery: bool
+    pub fix_catalog: bool
+    pub fix_download: bool
+}
+
+pub fn ProviderKind.capabilities(kind: ProviderKind) -> ProviderCapabilities {
+    match kind {
+        .LocalCache => ProviderCapabilities {
+            discovery: true,
+            download: true,
+            archive: false,
+            depot_keys: false,
+            build_discovery: false,
+            fix_catalog: false,
+            fix_download: false,
+        }
+        .ManifestHub => ProviderCapabilities {
+            discovery: true,
+            download: true,
+            archive: false,
+            depot_keys: true,
+            build_discovery: true,
+            fix_catalog: false,
+            fix_download: false,
+        }
+        .DepotBox => ProviderCapabilities {
+            discovery: true,
+            download: false,
+            archive: true,
+            depot_keys: false,
+            build_discovery: false,
+            fix_catalog: true,
+            fix_download: true,
+        }
+        .Hubcap => ProviderCapabilities {
+            discovery: true,
+            download: true,
+            archive: true,
+            depot_keys: false,
+            build_discovery: false,
+            fix_catalog: false,
+            fix_download: false,
+        }
+    }
+}
+
+/// Providers in attempt order (priority descending).
+pub fn provider_order() -> Vec<ProviderKind> {
+    [.LocalCache, .ManifestHub, .DepotBox, .Hubcap]
+}
+
+/// Canonical manifest file name: `"{depot}_{manifest}.manifest"`.
+pub fn canonical_file_name(depot_id: u64, manifest_id: u64) -> str {
+    "${depot_id}_${manifest_id}.manifest"
+}
+
+/// One discovered manifest revision. `routes` holds provider ids that
+/// can supply it (merged by `discovery_dedupe`); `local_cache_path` is
+/// filled by the caller that owns the cache directory, because the pure
+/// parsers cannot stat the disk (the .NET providers fill it from
+/// `ManifestCacheService.GetManifestPath`).
+pub struct ManifestArtifact {
+    pub depot_id: u64
+    pub manifest_id: u64
+    pub size_bytes: u64
+    pub routes: Vec<str>
+    pub local_cache_path: Option<str>
+}
+
+pub fn ManifestArtifact.canonical_file_name(artifact: ManifestArtifact) -> str {
+    canonical_file_name(artifact.depot_id, artifact.manifest_id)
+}
+
+/// A depot decryption key recovered from discovery JSON or a Lua file.
+///
+/// The key is a secret: keep it in memory only. Never serialize it into
+/// logs, diagnostics, or error messages, and never put it in a URL.
+pub struct DepotKeyEntry {
+    pub depot_id: u64
+    pub key: Option<str>
+}
+
+/// Result of a discovery parse: manifest artifacts plus any depot keys
+/// the same document carried.
+pub struct Discovery {
+    pub artifacts: Vec<ManifestArtifact>
+    pub keys: Vec<DepotKeyEntry>
+}
+
+/// One HTTP request for the injectable transport to execute.
+///
+/// `headers` may contain API keys: never log a spec's headers. Keys are
+/// only ever sent as headers, never in `url`.
+pub struct HttpRequestSpec {
+    pub method: str
+    pub url: str
+    pub headers: Vec<(str, str)>
+    pub body: Option<str>
+}
+
+/// One HTTP response as the transport reports it. `status` is 0 when the
+/// transport itself failed before any response (see `HttpErrorKind`).
+pub struct HttpResponseSpec {
+    pub status: u64
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+priv fn get_request(url: str, headers: Vec<(str, str)>) -> HttpRequestSpec {
+    HttpRequestSpec { method: "GET", url: url.clone(), headers: headers.clone(), body: .None }
+}
+
+priv fn trim_trailing_slashes(base_url: str) -> str {
+    let base = base_url.trim().clone()
+    loop {
+        if base.len() <= 8 || !base.ends_with("/") {
+            break
+        }
+        base = base[0..base.len() - 1].clone()
+    }
+    move base
+}
+
+/// ManifestHub discovery document for an app (no auth).
+pub fn manifesthub_discovery_request(app_id: u64) -> HttpRequestSpec {
+    get_request(
+        "https://raw.githubusercontent.com/SSMGAlt/ManifestHub2/${app_id}/${app_id}.json",
+        [],
+    )
+}
+
+/// ManifestHub availability probe: HEAD on the discovery document.
+pub fn manifesthub_availability_request(app_id: u64) -> HttpRequestSpec {
+    HttpRequestSpec {
+        method: "HEAD",
+        url: "https://raw.githubusercontent.com/SSMGAlt/ManifestHub2/${app_id}/${app_id}.json",
+        headers: [],
+        body: .None,
+    }
+}
+
+/// ManifestHub Lua file, fetched when discovery JSON lacks a depot key.
+pub fn manifesthub_lua_request(app_id: u64) -> HttpRequestSpec {
+    get_request(
+        "https://raw.githubusercontent.com/SSMGAlt/ManifestHub2/${app_id}/${app_id}.lua",
+        [],
+    )
+}
+
+/// Individual manifest download candidates, in the exact .NET attempt
+/// order: the app branch of ManifestHub2 (only when `app_id` is known),
+/// the flat community mirror, then the admin-published manifests.
+pub fn manifesthub_manifest_requests(
+    app_id: u64,
+    depot_id: u64,
+    manifest_id: u64,
+) -> Vec<HttpRequestSpec> {
+    let file = canonical_file_name(depot_id, manifest_id)
+    let requests: Vec<HttpRequestSpec> = []
+    if app_id > 0 {
+        requests.push(get_request(
+            "https://raw.githubusercontent.com/SSMGAlt/ManifestHub2/${app_id}/${file}",
+            [],
+        ))
+    }
+    requests.push(get_request(
+        "https://raw.githubusercontent.com/qwe213312/k25FCdfEOoEJ42S6/main/${file}",
+        [],
+    ))
+    requests.push(get_request(
+        "https://coronitaa.github.io/bluestar/manifests/${file}",
+        [],
+    ))
+    move requests
+}
+
+priv fn depotbox_headers(api_key: Option<str>) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = []
+    if api_key is .Some(key) {
+        if key.trim().len() > 0 {
+            headers.push(("X-API-Key", key.clone()))
+        }
+    }
+    move headers
+}
+
+/// DepotBox manifest discovery (`GET /api/manifests/{appId}`). The
+/// `X-API-Key` header is sent only when a non-blank key is configured;
+/// without one the request goes out unauthenticated, like the .NET
+/// client. Never log the headers.
+pub fn depotbox_manifests_request(
+    base_url: str,
+    app_id: u64,
+    api_key: Option<str>,
+) -> HttpRequestSpec {
+    get_request(
+        "${trim_trailing_slashes(base_url)}/api/manifests/${app_id}",
+        depotbox_headers(api_key),
+    )
+}
+
+/// DepotBox whole-archive download (`GET /api/direct-download`), the
+/// only way DepotBox supplies manifest bytes. Same header rule as
+/// `depotbox_manifests_request`.
+pub fn depotbox_archive_request(
+    base_url: str,
+    app_id: u64,
+    api_key: Option<str>,
+) -> HttpRequestSpec {
+    get_request(
+        "${trim_trailing_slashes(base_url)}/api/direct-download?appid=${app_id}",
+        depotbox_headers(api_key),
+    )
+}
+
+priv fn hubcap_request(path: str, api_key: str) -> HttpRequestSpec {
+    let headers: Vec<(str, str)> = [("Authorization", "Bearer ${api_key}")]
+    get_request("https://hubcapmanifest.com${path}", headers)
+}
+
+/// Hubcap archive contents listing (discovery; does not spend the daily
+/// archive quota). The user's key travels as a Bearer header, never in
+/// the URL; never log the headers. Without a key the caller must not
+/// send anything at all, mirroring the .NET client.
+pub fn hubcap_contents_request(app_id: u64, api_key: str) -> HttpRequestSpec {
+    hubcap_request("/api/v1/manifest/${app_id}/contents", api_key)
+}
+
+/// Hubcap whole-archive download (spends daily quota; only fetch after
+/// the contents listing proves the wanted manifest is inside).
+pub fn hubcap_archive_request(app_id: u64, api_key: str) -> HttpRequestSpec {
+    hubcap_request("/api/v1/manifest/${app_id}", api_key)
+}
+
+/// Hubcap availability probe (`manifest_file_exists` in the JSON body).
+pub fn hubcap_status_request(app_id: u64, api_key: str) -> HttpRequestSpec {
+    hubcap_request("/api/v1/status/${app_id}", api_key)
+}
+
+/// Why a provider attempt failed, as the registry's circuit breaker and
+/// the failover logic see it. `Transport` is produced by the transport
+/// layer when no HTTP response arrived; `classify_status` never returns
+/// it.
+@derive(Copy, Eq, Show)
+pub enum HttpErrorKind {
+    Unauthorized
+    RateLimited
+    NotFound
+    Http
+    Transport
+}
+
+/// Classifies an HTTP status for a provider. `None` means success
+/// (2xx). 401/403 are unauthorized, 404 is not-found (no coverage),
+/// and 429 is a rate limit only for DepotBox, whose client maps it
+/// specially; other providers report 429 as a plain HTTP error.
+pub fn classify_status(provider: ProviderKind, status: u64) -> Option<HttpErrorKind> {
+    if status >= 200 && status < 300 {
+        return .None
+    }
+    if status == 401 || status == 403 {
+        return .Some(.Unauthorized)
+    }
+    if status == 404 {
+        return .Some(.NotFound)
+    }
+    if status == 429 && provider is .DepotBox {
+        return .Some(.RateLimited)
+    }
+    .Some(.Http)
+}
+
+/// True when this failure counts toward the circuit breaker. Not-found
+/// is "no coverage", not provider ill health, so it never counts (the
+/// .NET registry also exempts FileNotFound/NotSupported/KeyNotFound,
+/// which the transport layer maps to `NotFound`).
+pub fn HttpErrorKind.counts_as_failure(kind: HttpErrorKind) -> bool {
+    !(kind is .NotFound)
+}
+
+/// Tolerant unsigned parse mirroring .NET `ulong.TryParse`: surrounding
+/// whitespace and one leading `+` are allowed, digits only otherwise.
+priv fn parse_tolerant_u64(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    let digits = if trimmed.starts_with("+") {
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    if digits.len() == 0 {
+        return .None
+    }
+    for i in 0..digits.len() {
+        let byte = digits.byte(i)
+        if byte < 48 || byte > 57 {
+            return .None
+        }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(digits)
+    parsed
+}
+
+/// Tolerant signed parse mirroring .NET `long.TryParse`.
+priv fn parse_tolerant_i64(text: str) -> Option<i64> {
+    let trimmed = text.trim()
+    let body = if trimmed.starts_with("+") {
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    let start: u64 = if body.starts_with("-") { 1 } else { 0 }
+    if start >= body.len() {
+        return .None
+    }
+    for i in start..body.len() {
+        let byte = body.byte(i)
+        if byte < 48 || byte > 57 {
+            return .None
+        }
+    }
+    let parsed: Option<i64> = try std.num.parse_i64(body)
+    parsed
+}
+
+/// Depot and app ids are `uint` in .NET; larger values do not parse.
+priv fn as_depot_id(value: u64) -> Option<u64> {
+    if value > 4294967295 {
+        return .None
+    }
+    .Some(value)
+}
+
+/// Whole-document JSON validation. The tolerant parsers below return an
+/// empty result for malformed input instead of throwing, mirroring how
+/// ManifestHub discovery swallows errors into an empty list.
+priv fn json_is_valid(text: str) -> bool {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    match (try cursor.skip_value()) {
+        .Ok(_) => cursor.at_end()
+        .Err(_) => false
+    }
+}
+
+priv fn jkind(value: std.json.Cursor) -> Option<std.json.Kind> {
+    match (try value.kind()) {
+        .Ok(kind) => .Some(kind)
+        .Err(_) => .None
+    }
+}
+
+priv fn jnext_field(mut object: std.json.Cursor) -> Option<std.json.Field> {
+    match (try object.next_field()) {
+        .Ok(field) => field
+        .Err(_) => .None
+    }
+}
+
+priv fn jnext_elem(mut array: std.json.Cursor) -> Option<std.json.Cursor> {
+    match (try array.next_elem()) {
+        .Ok(elem) => elem
+        .Err(_) => .None
+    }
+}
+
+priv fn jkey(field: std.json.Field) -> Option<str> {
+    match (try field.key_str()) {
+        .Ok(key) => .Some(key)
+        .Err(_) => .None
+    }
+}
+
+priv fn jstr(value: std.json.Cursor) -> Option<str> {
+    if !(jkind(value) is .Some(.Str)) {
+        return .None
+    }
+    match (try value.as_str()) {
+        .Ok(text) => .Some(text)
+        .Err(_) => .None
+    }
+}
+
+/// Unsigned value from a JSON number or a numeric string, the two shapes
+/// provider payloads use interchangeably.
+priv fn ju64_value(value: std.json.Cursor) -> Option<u64> {
+    match jkind(value) {
+        .Some(.Number) => {
+            match (try value.as_u64()) {
+                .Ok(n) => .Some(n)
+                .Err(_) => .None
+            }
+        }
+        .Some(.Str) => {
+            if jstr(value) is .Some(text) {
+                return parse_tolerant_u64(text)
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Non-negative size from a JSON number or numeric string. A negative
+/// size (impossible in practice, representable in .NET's `long`) clamps
+/// to 0 rather than wrapping.
+priv fn jsize_value(value: std.json.Cursor) -> Option<u64> {
+    match jkind(value) {
+        .Some(.Number) => {
+            match (try value.as_i64()) {
+                .Ok(n) => .Some(if n > 0 { n.to_u64() } else { 0 })
+                .Err(_) => {
+                    match (try value.as_u64()) {
+                        .Ok(n) => .Some(n)
+                        .Err(_) => .None
+                    }
+                }
+            }
+        }
+        .Some(.Str) => {
+            if jstr(value) is .Some(text) {
+                if parse_tolerant_i64(text) is .Some(n) {
+                    return .Some(if n > 0 { n.to_u64() } else { 0 })
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Parses a ManifestHub discovery document:
+/// `{"depot": {"<depotId>": {"decryptionkey": "...", "manifests":
+/// {"<branch>": {"gid": "<manifestId>", "size": <number|string>}}}}}`.
+///
+/// Every branch produces an artifact — the .NET provider enumerates all
+/// branches with no preference for `public`, and the registry dedupes
+/// by (depot, manifest) afterwards. A branch with a missing, unparsable
+/// or zero `gid` is skipped. Non-blank `decryptionkey` values are
+/// returned as `DepotKeyEntry` (in memory only; see its doc). Malformed
+/// JSON, a missing `depot` object, or a non-object root yields an empty
+/// discovery. `local_cache_path` is left `None` for the cache owner.
+pub fn parse_manifesthub_discovery(json: str) -> Discovery {
+    let artifacts: Vec<ManifestArtifact> = []
+    let keys: Vec<DepotKeyEntry> = []
+    if !json_is_valid(json) {
+        return Discovery { artifacts: move artifacts, keys: move keys }
+    }
+    let root = std.json.Cursor.new(std.bytes.of_str(json))
+    if !(jkind(root) is .Some(.Object)) {
+        return Discovery { artifacts: move artifacts, keys: move keys }
+    }
+    let depot_seen: bool = false
+    loop {
+        let entry = jnext_field(mut root)
+        if entry is .None {
+            break
+        }
+        if entry is .Some(field) {
+            if depot_seen || (jkey(field) ?? "") != "depot" {
+                continue
+            }
+            depot_seen = true
+            let depots = field.value
+            if !(jkind(depots) is .Some(.Object)) {
+                continue
+            }
+            loop {
+                let depot_entry = jnext_field(mut depots)
+                if depot_entry is .None {
+                    break
+                }
+                if depot_entry is .Some(depot_field) {
+                    parse_manifesthub_depot(depot_field, mut artifacts, mut keys)
+                }
+            }
+        }
+    }
+    Discovery { artifacts: move artifacts, keys: move keys }
+}
+
+priv fn parse_manifesthub_depot(
+    depot_field: std.json.Field,
+    mut artifacts: Vec<ManifestArtifact>,
+    mut keys: Vec<DepotKeyEntry>,
+) {
+    let depot_id: u64 = 0
+    if jkey(depot_field) is .Some(name) {
+        if parse_tolerant_u64(name) is .Some(parsed) {
+            if as_depot_id(parsed) is .Some(valid) {
+                depot_id = valid
+            }
+        }
+    }
+    if depot_id == 0 {
+        return
+    }
+    let depot = depot_field.value
+    if !(jkind(depot) is .Some(.Object)) {
+        return
+    }
+    loop {
+        let entry = jnext_field(mut depot)
+        if entry is .None {
+            break
+        }
+        if entry is .Some(field) {
+            let name = jkey(field) ?? ""
+            if name == "decryptionkey" {
+                if jstr(field.value) is .Some(key) {
+                    if key.trim().len() > 0 {
+                        keys.push(DepotKeyEntry { depot_id: depot_id, key: .Some(key) })
+                    }
+                }
+            } else if name == "manifests" {
+                let branches = field.value
+                if jkind(branches) is .Some(.Object) {
+                    loop {
+                        let branch_entry = jnext_field(mut branches)
+                        if branch_entry is .None {
+                            break
+                        }
+                        if branch_entry is .Some(branch_field) {
+                            let branch_value = branch_field.value
+                            parse_manifesthub_branch(
+                                depot_id,
+                                mut branch_value,
+                                mut artifacts,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_manifesthub_branch(
+    depot_id: u64,
+    mut branch: std.json.Cursor,
+    mut artifacts: Vec<ManifestArtifact>,
+) {
+    if !(jkind(branch) is .Some(.Object)) {
+        return
+    }
+    let manifest_id: u64 = 0
+    let size_bytes: u64 = 0
+    loop {
+        let entry = jnext_field(mut branch)
+        if entry is .None {
+            break
+        }
+        if entry is .Some(field) {
+            let name = jkey(field) ?? ""
+            if name == "gid" {
+                manifest_id = ju64_value(field.value) ?? 0
+            } else if name == "size" {
+                size_bytes = jsize_value(field.value) ?? 0
+            }
+        }
+    }
+    if manifest_id > 0 {
+        artifacts.push(ManifestArtifact {
+            depot_id: depot_id,
+            manifest_id: manifest_id,
+            size_bytes: size_bytes,
+            routes: ["manifesthub"],
+            local_cache_path: .None,
+        })
+    }
+}
+
+/// Removes every case-insensitive occurrence of `needle`, mirroring
+/// `string.Replace(..., OrdinalIgnoreCase)` in the .NET parser.
+priv fn remove_ci(text: str, needle: str) -> str {
+    let lower_text = std.text.ascii_lower_str(text)
+    let lower_needle = std.text.ascii_lower_str(needle)
+    if lower_needle.len() == 0 || lower_needle.len() > lower_text.len() {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= text.len() {
+            break
+        }
+        if i + lower_needle.len() <= lower_text.len()
+            && lower_text[i..i + lower_needle.len()] == lower_needle {
+            i += lower_needle.len()
+        } else {
+            out.push_byte(text.byte(i))
+            i += 1
+        }
+    }
+    match (try out.to_str()) {
+        .Ok(text) => text
+        .Err(_) => text.clone()
+    }
+}
+
+/// Parses a DepotBox/Hubcap contents document with the tolerant shape
+/// of `DepotBoxApiClient.ParseManifests` (Hubcap reuses the same
+/// parser): a root array, or an object whose `manifests`, `depots`,
+/// `items` or `results` member (recursively) or whose `sources` object
+/// members hold the entries. Each entry is an object with aliased
+/// fields — depot `depotId|depotid|depot_id|id`, manifest
+/// `manifestId|manifestid|manifest_id`, size
+/// `sizeBytes|size_bytes|size|total_size|bytes`, numbers or numeric
+/// strings, first parsable alias in that order wins — or a string
+/// `"{depot}_{manifest}.manifest"`. Entries without a positive depot
+/// id are dropped, and the result dedupes by depot id, first wins.
+/// Malformed JSON yields an empty list. `routes` is left empty: the
+/// caller knows whether DepotBox or Hubcap supplied the document and
+/// stamps its provider id.
+pub fn parse_contents_manifests(json: str) -> Vec<ManifestArtifact> {
+    let found: Vec<ManifestArtifact> = []
+    if json_is_valid(json) {
+        let root = std.json.Cursor.new(std.bytes.of_str(json))
+        scan_contents_node(root, mut found)
+    }
+    let deduped: Vec<ManifestArtifact> = []
+    for artifact in found {
+        let seen: bool = false
+        for kept in deduped {
+            if kept.depot_id == artifact.depot_id {
+                seen = true
+            }
+        }
+        if !seen {
+            deduped.push(artifact.clone())
+        }
+    }
+    move deduped
+}
+
+priv fn scan_contents_node(node: std.json.Cursor, mut out: Vec<ManifestArtifact>) {
+    match jkind(node) {
+        .Some(.Array) => {
+            let array = node
+            loop {
+                let elem = jnext_elem(mut array)
+                if elem is .None {
+                    break
+                }
+                if elem is .Some(item) {
+                    process_contents_element(item, mut out)
+                }
+            }
+        }
+        .Some(.Object) => {
+            let object = node
+            loop {
+                let entry = jnext_field(mut object)
+                if entry is .None {
+                    break
+                }
+                if entry is .Some(field) {
+                    let name = jkey(field) ?? ""
+                    if name == "manifests" || name == "depots"
+                        || name == "items" || name == "results" {
+                        scan_contents_node(field.value, mut out)
+                    } else if name == "sources"
+                        && jkind(field.value) is .Some(.Object) {
+                        let sources = field.value
+                        loop {
+                            let source_entry = jnext_field(mut sources)
+                            if source_entry is .None {
+                                break
+                            }
+                            if source_entry is .Some(source_field) {
+                                scan_contents_node(source_field.value, mut out)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn process_contents_element(elem: std.json.Cursor, mut out: Vec<ManifestArtifact>) {
+    match jkind(elem) {
+        .Some(.Object) => {
+            // One slot per alias, in .NET priority order. The first
+            // occurrence of an alias decides its slot, even when it
+            // does not parse; an unparsable slot falls through to the
+            // next alias, exactly like the TryGet* helpers.
+            let depot_slots: Vec<Option<u64>> = [.None, .None, .None, .None]
+            let depot_seen: Vec<bool> = [false, false, false, false]
+            let manifest_slots: Vec<Option<u64>> = [.None, .None, .None]
+            let manifest_seen: Vec<bool> = [false, false, false]
+            let size_slots: Vec<Option<u64>> = [.None, .None, .None, .None, .None]
+            let size_seen: Vec<bool> = [false, false, false, false, false]
+            let object = elem
+            loop {
+                let entry = jnext_field(mut object)
+                if entry is .None {
+                    break
+                }
+                if entry is .Some(field) {
+                    let name = jkey(field) ?? ""
+                    let depot_index: u64 = match name {
+                        "depotId" => 0
+                        "depotid" => 1
+                        "depot_id" => 2
+                        "id" => 3
+                        _ => 4
+                    }
+                    if depot_index < 4 && !depot_seen[depot_index] {
+                        depot_seen[depot_index] = true
+                        depot_slots[depot_index] = ju64_value(field.value)
+                    }
+                    let manifest_index: u64 = match name {
+                        "manifestId" => 0
+                        "manifestid" => 1
+                        "manifest_id" => 2
+                        _ => 3
+                    }
+                    if manifest_index < 3 && !manifest_seen[manifest_index] {
+                        manifest_seen[manifest_index] = true
+                        manifest_slots[manifest_index] = ju64_value(field.value)
+                    }
+                    let size_index: u64 = match name {
+                        "sizeBytes" => 0
+                        "size_bytes" => 1
+                        "size" => 2
+                        "total_size" => 3
+                        "bytes" => 4
+                        _ => 5
+                    }
+                    if size_index < 5 && !size_seen[size_index] {
+                        size_seen[size_index] = true
+                        size_slots[size_index] = jsize_value(field.value)
+                    }
+                }
+            }
+            let depot_id = first_some(depot_slots)
+            if depot_id is .Some(id) {
+                if id > 0 && as_depot_id(id).is_some() {
+                    out.push(ManifestArtifact {
+                        depot_id: id,
+                        manifest_id: first_some(manifest_slots) ?? 0,
+                        size_bytes: first_some(size_slots) ?? 0,
+                        routes: [],
+                        local_cache_path: .None,
+                    })
+                }
+            }
+        }
+        .Some(.Str) => {
+            if jstr(elem) is .Some(text) {
+                let clean = remove_ci(text, ".manifest").trim().clone()
+                let parts = clean.split("_")
+                if parts.len() >= 2 {
+                    let depot_id = parse_tolerant_u64(parts[0].clone())
+                    let manifest_id = parse_tolerant_u64(parts[1].clone())
+                    if depot_id is .Some(id) {
+                        if manifest_id is .Some(manifest) {
+                            if id > 0 && as_depot_id(id).is_some() {
+                                out.push(ManifestArtifact {
+                                    depot_id: id,
+                                    manifest_id: manifest,
+                                    size_bytes: 0,
+                                    routes: [],
+                                    local_cache_path: .None,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn first_some(slots: Vec<Option<u64>>) -> Option<u64> {
+    for slot in slots {
+        if slot is .Some(value) {
+            return .Some(value)
+        }
+    }
+    .None
+}
+
+/// One depot line of a Lua archive (`setManifestid`), with the category
+/// and platform inferred from the preceding comment, as
+/// `DepotBoxLuaParser` does.
+pub struct LuaDepot {
+    pub depot_id: u64
+    pub manifest_id: u64
+    pub size_bytes: u64
+    pub name: str
+    pub category: str
+    pub platform: str
+    pub architecture: Option<str>
+}
+
+/// One `addappid` block of a Lua archive: the main game or a DLC.
+///
+/// `key` is the depot decryption key from the third argument, a secret:
+/// in memory only, never log or serialize it into diagnostics.
+pub struct LuaGame {
+    pub app_id: u64
+    pub flag: i64
+    pub key: Option<str>
+    pub name: Option<str>
+    pub is_dlc: bool
+    pub depots: Vec<LuaDepot>
+}
+
+/// A parsed DepotBox/ManifestHub Lua file. `app_id` is the first
+/// `addappid`, the main game; later blocks are DLC unless a comment
+/// says otherwise.
+pub struct LuaArchive {
+    pub app_id: u64
+    pub games: Vec<LuaGame>
+}
+
+/// Byte index of the first occurrence of `needle` at or after `from`.
+priv fn find_substr(text: str, needle: str, from: u64) -> Option<u64> {
+    if needle.len() == 0 || needle.len() > text.len() {
+        return .None
+    }
+    let i = from
+    loop {
+        if i + needle.len() > text.len() {
+            return .None
+        }
+        if text[i..i + needle.len()] == needle {
+            return .Some(i)
+        }
+        i += 1
+    }
+}
+
+priv fn skip_spaces(text: str, from: u64) -> u64 {
+    let i = from
+    loop {
+        if i >= text.len() {
+            break
+        }
+        let byte = text.byte(i)
+        if byte != 32 && byte != 9 && byte != 13 {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+/// Parses unsigned digits at `from` (after spaces). Returns the value
+/// and the index just past the digits.
+priv fn parse_digits_at(text: str, from: u64) -> Option<(u64, u64)> {
+    let start = skip_spaces(text, from)
+    let end = start
+    loop {
+        if end >= text.len() {
+            break
+        }
+        let byte = text.byte(end)
+        if byte < 48 || byte > 57 {
+            break
+        }
+        end += 1
+    }
+    if end == start {
+        return .None
+    }
+    if parse_tolerant_u64(text[start..end].clone()) is .Some(value) {
+        return .Some((value, end))
+    }
+    .None
+}
+
+/// Consumes one expected byte (after spaces); returns the index past it.
+priv fn expect_byte(text: str, from: u64, byte: u8) -> Option<u64> {
+    let i = skip_spaces(text, from)
+    if i < text.len() && text.byte(i) == byte {
+        return .Some(i + 1)
+    }
+    .None
+}
+
+/// Parses `addappid(appId[, flag[, "key"]])` anywhere in the line, the
+/// manual equivalent of the .NET regex (no closing paren required).
+priv fn parse_addappid(line: str) -> Option<(u64, i64, Option<str>)> {
+    let at = find_substr(line, "addappid", 0) ?? 0
+    if find_substr(line, "addappid", 0) is .None {
+        return .None
+    }
+    let pos = expect_byte(line, at + 8, 40) ?? 0
+    if expect_byte(line, at + 8, 40) is .None {
+        return .None
+    }
+    let app_id: u64 = 0
+    if parse_digits_at(line, pos) is .Some((value, next)) {
+        app_id = value
+        pos = next
+    } else {
+        return .None
+    }
+    let flag: i64 = 0
+    let key: Option<str> = .None
+    if expect_byte(line, pos, 44) is .Some(after_comma) {
+        if parse_digits_at(line, after_comma) is .Some((value, next)) {
+            flag = value.to_i64()
+            pos = next
+            if expect_byte(line, pos, 44) is .Some(after_key_comma) {
+                let quote = skip_spaces(line, after_key_comma)
+                if quote < line.len() && line.byte(quote) == 34 {
+                    let end = quote + 1
+                    loop {
+                        if end >= line.len() || line.byte(end) == 34 {
+                            break
+                        }
+                        end += 1
+                    }
+                    if end < line.len() {
+                        let raw = line[quote + 1..end].clone()
+                        if raw.len() > 0 {
+                            key = .Some(raw)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Some((app_id, flag, key))
+}
+
+/// Parses `setManifestid(depotId, "manifestId", sizeBytes)` anywhere in
+/// the line; the manifest id may be unquoted. All three numbers and the
+/// closing paren are required, like the .NET regex.
+priv fn parse_set_manifestid(line: str) -> Option<(u64, u64, u64)> {
+    if find_substr(line, "setManifestid", 0) is .None {
+        return .None
+    }
+    let at = find_substr(line, "setManifestid", 0) ?? 0
+    let pos = expect_byte(line, at + 13, 40) ?? 0
+    if expect_byte(line, at + 13, 40) is .None {
+        return .None
+    }
+    let depot_id: u64 = 0
+    let manifest_id: u64 = 0
+    let size_bytes: u64 = 0
+    if parse_digits_at(line, pos) is .Some((value, next)) {
+        depot_id = value
+        pos = next
+    } else {
+        return .None
+    }
+    if expect_byte(line, pos, 44) is .Some(next) {
+        pos = next
+    } else {
+        return .None
+    }
+    let quote = skip_spaces(line, pos)
+    let quoted = quote < line.len() && line.byte(quote) == 34
+    if parse_digits_at(line, if quoted { quote + 1 } else { pos }) is .Some((value, next)) {
+        manifest_id = value
+        pos = next
+    } else {
+        return .None
+    }
+    if quoted {
+        if expect_byte(line, pos, 34) is .Some(next) {
+            pos = next
+        } else {
+            return .None
+        }
+    }
+    if expect_byte(line, pos, 44) is .Some(next) {
+        pos = next
+    } else {
+        return .None
+    }
+    if parse_digits_at(line, pos) is .Some((value, next)) {
+        size_bytes = value
+        pos = next
+    } else {
+        return .None
+    }
+    if expect_byte(line, pos, 41) is .None {
+        return .None
+    }
+    .Some((depot_id, manifest_id, size_bytes))
+}
+
+/// Inline `-- comment` of a code line, if any.
+priv fn inline_comment(line: str) -> Option<str> {
+    if find_substr(line, "--", 0) is .Some(at) {
+        let text = line[at + 2..line.len()].trim().clone()
+        if text.len() > 0 {
+            return .Some(text)
+        }
+    }
+    .None
+}
+
+priv fn lower_contains(text: str, needle: str) -> bool {
+    std.text.ascii_lower_str(text).contains(needle)
+}
+
+/// True when `word` appears in `lower` (already lowercased) bounded by
+/// non-alphanumeric bytes, so "Machine" never matches "mac".
+priv fn contains_word(lower: str, word: str) -> bool {
+    let from: u64 = 0
+    loop {
+        let at = find_substr(lower, word, from)
+        if at is .None {
+            return false
+        }
+        let start = at ?? 0
+        let end = start + word.len()
+        let before_ok = start == 0 || !is_alphanumeric(lower.byte(start - 1))
+        let after_ok = end >= lower.len() || !is_alphanumeric(lower.byte(end))
+        if before_ok && after_ok {
+            return true
+        }
+        from = start + 1
+    }
+    false
+}
+
+priv fn is_alphanumeric(byte: u8) -> bool {
+    (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 122)
+        || (byte >= 65 && byte <= 90)
+}
+
+/// Whether a comment describes the next depot rather than naming a
+/// game/DLC block.
+priv fn is_depot_comment(comment: str) -> bool {
+    lower_contains(comment, "depot") || lower_contains(comment, "share")
+        || lower_contains(comment, "redist") || lower_contains(comment, "directx")
+        || lower_contains(comment, "vcredist") || lower_contains(comment, "vc ")
+        || lower_contains(comment, "maindepot") || lower_contains(comment, "maincontent")
+}
+
+/// Whether a comment marks its block as DLC (a main-depot mention wins
+/// over a DLC mention).
+priv fn is_dlc_by_comment(comment: str) -> bool {
+    (lower_contains(comment, "dlc") || lower_contains(comment, "dlcname"))
+        && !lower_contains(comment, "maindepot") && !lower_contains(comment, "main")
+}
+
+priv fn classify_depot_category(comment: str) -> str {
+    if lower_contains(comment, "redist") || lower_contains(comment, "directx")
+        || lower_contains(comment, "vcredist") || lower_contains(comment, "vc ") {
+        return "Redistributable"
+    }
+    if lower_contains(comment, "dlc") || lower_contains(comment, "dlcname") {
+        return "DLC"
+    }
+    "Base Game"
+}
+
+/// Platform from a depot comment. Explicit markers ("Windows Depot",
+/// "win64") outrank bare whole-word platform names; an unqualified main
+/// depot is Windows in practice; anything else is Universal.
+priv fn detect_platform(comment: str) -> str {
+    let lower = std.text.ascii_lower_str(comment)
+    if lower.len() == 0 {
+        return "Universal"
+    }
+    if lower.contains("windows depot") || lower.contains("windows build")
+        || lower.contains("windows content") || lower.contains("windows binaries")
+        || lower.contains("win depot") || lower.contains("win build")
+        || lower.contains("win content") || lower.contains("win binaries")
+        || contains_word(lower, "win32") || contains_word(lower, "win64") {
+        return "Windows"
+    }
+    if lower.contains("linux depot") || lower.contains("linux build")
+        || lower.contains("linux content") || lower.contains("linux binaries")
+        || lower.contains("ubuntu depot") || lower.contains("steamos depot") {
+        return "Linux"
+    }
+    if lower.contains("mac depot") || lower.contains("macos depot")
+        || lower.contains("osx depot") || lower.contains("darwin depot")
+        || lower.contains("mac build") || lower.contains("macos build") {
+        return "macOS"
+    }
+    if contains_word(lower, "linux") || contains_word(lower, "ubuntu")
+        || contains_word(lower, "steamos") {
+        return "Linux"
+    }
+    if contains_word(lower, "macos") || contains_word(lower, "mac")
+        || contains_word(lower, "osx") || contains_word(lower, "darwin")
+        || lower.contains("mac os") || lower.contains("os x") {
+        return "macOS"
+    }
+    if contains_word(lower, "windows") {
+        return "Windows"
+    }
+    if contains_word(lower, "shared") || contains_word(lower, "common")
+        || contains_word(lower, "universal") || contains_word(lower, "share") {
+        return "Universal"
+    }
+    if lower.contains("main depot") || lower.contains("maindepot") {
+        return "Windows"
+    }
+    "Universal"
+}
+
+/// Architecture from a depot comment, simplified from
+/// `DepotArchitectureHelper`: explicit 64/32-bit markers only.
+priv fn detect_architecture(comment: str) -> Option<str> {
+    let lower = std.text.ascii_lower_str(comment)
+    if contains_word(lower, "win64") || contains_word(lower, "x64")
+        || lower.contains("64-bit") || lower.contains("64bit")
+        || contains_word(lower, "amd64") {
+        return .Some("64-bit")
+    }
+    if contains_word(lower, "win32") || contains_word(lower, "x86")
+        || lower.contains("32-bit") || lower.contains("32bit") {
+        return .Some("32-bit")
+    }
+    .None
+}
+
+/// Strips the known Lua name prefixes ("Gamename ", "Dlcname ",
+/// "Main Windows Depot", ...) from a comment used as a block name.
+priv fn clean_name(raw: Option<str>) -> Option<str> {
+    if raw is .None {
+        return .None
+    }
+    let name = (raw ?? "").trim().clone()
+    let prefixes: Vec<str> = [
+        "Gamename ", "Gamename", "Dlcname ", "Dlcname",
+        "Game Name:", "Game Name ", "Game:", "Name:", "App:",
+        "Mainappid ", "Mainappid", "mainappid ", "mainappid",
+        "Maindepot ", "Maindepot", "maindepot ", "maindepot",
+        "Main Windows Depot", "Main Linux Depot", "Main macOS Depot",
+        "Main Depot", "Windows Depot", "Linux Depot", "macOS Depot",
+    ]
+    for prefix in prefixes {
+        if std.text.ascii_lower_str(name).starts_with(std.text.ascii_lower_str(prefix)) {
+            name = name[prefix.len()..name.len()].trim().clone()
+        }
+    }
+    if name.len() == 0 {
+        return .None
+    }
+    .Some(name)
+}
+
+priv fn is_redist_depot_id(depot_id: u64) -> bool {
+    (depot_id >= 228980 && depot_id <= 229007) || (depot_id >= 1004 && depot_id <= 1010)
+}
+
+/// Parses a DepotBox/ManifestHub Lua file by hand (Blood has no regex).
+/// Comment lines name the next block or describe the next depot;
+/// `addappid` opens a game/DLC block and `setManifestid` adds a depot
+/// to it. The first app is always the main game; later blocks are DLC
+/// unless their inline comment says otherwise, and a block with no
+/// inline comment defaults to DLC after the first. Unrecognized lines
+/// are ignored.
+pub fn parse_lua(text: str) -> LuaArchive {
+    let games: Vec<LuaGame> = []
+    let current_depots: Vec<LuaDepot> = []
+    let current_name: Option<str> = .None
+    let current_app_id: u64 = 0
+    let current_key: Option<str> = .None
+    let current_flag: i64 = 0
+    let current_is_dlc: bool = false
+    let archive_app_id: u64 = 0
+    let pending_name: Option<str> = .None
+    let pending_comment: Option<str> = .None
+    let pending_category: Option<str> = .None
+    let pending_platform: Option<str> = .None
+
+    for raw_line in text.split("\n") {
+        let line = raw_line.trim().clone()
+        if line.len() == 0 {
+            continue
+        }
+        if line.starts_with("--") {
+            let stripped = line.clone()
+            loop {
+                if !stripped.starts_with("-") {
+                    break
+                }
+                stripped = stripped[1..stripped.len()].clone()
+            }
+            let comment = stripped.trim().clone()
+            if lower_contains(comment, "downloaded using")
+                && std.text.ascii_lower_str(comment).starts_with("downloaded using") {
+                continue
+            }
+            if is_depot_comment(comment) {
+                pending_comment = .Some(comment.clone())
+                pending_category = .Some(classify_depot_category(comment))
+                pending_platform = .Some(detect_platform(comment))
+            } else if comment.len() > 0 {
+                if clean_name(.Some(comment.clone())) is .Some(cleaned) {
+                    let lower = std.text.ascii_lower_str(comment)
+                    let names_next_block = lower.starts_with("gamename")
+                        || lower.starts_with("dlcname")
+                        || lower.starts_with("game name")
+                        || lower.starts_with("game:")
+                        || lower.starts_with("name:")
+                        || lower.starts_with("app:")
+                        || lower.starts_with("mainappid")
+                    if names_next_block || current_app_id == 0
+                        || !(current_name is .None) {
+                        pending_name = .Some(cleaned)
+                    } else {
+                        current_name = .Some(cleaned)
+                    }
+                }
+            }
+            continue
+        }
+        if parse_addappid(line) is .Some((app_id, flag, key)) {
+            if current_app_id != 0 {
+                games.push(LuaGame {
+                    app_id: current_app_id,
+                    flag: current_flag,
+                    key: current_key.clone(),
+                    name: clean_name(current_name.clone()),
+                    is_dlc: current_is_dlc,
+                    depots: move current_depots,
+                })
+                current_depots = []
+                current_name = .None
+                pending_comment = .None
+                pending_category = .None
+                pending_platform = .None
+            }
+            current_app_id = app_id
+            current_name = pending_name.clone()
+            pending_name = .None
+            current_flag = flag
+            current_key = key.clone()
+            if inline_comment(line) is .Some(comment) {
+                if is_depot_comment(comment) {
+                    if pending_comment is .None {
+                        pending_comment = .Some(comment.clone())
+                        pending_category = .Some(classify_depot_category(comment))
+                        pending_platform = .Some(detect_platform(comment))
+                    }
+                    current_is_dlc = is_dlc_by_comment(comment)
+                } else {
+                    if current_name is .None {
+                        current_name = clean_name(.Some(comment.clone()))
+                    }
+                    current_is_dlc = is_dlc_by_comment(comment)
+                }
+            } else {
+                current_is_dlc = games.len() > 0
+            }
+            if archive_app_id == 0 {
+                archive_app_id = current_app_id
+                current_is_dlc = false
+            }
+            continue
+        }
+        if parse_set_manifestid(line) is .Some((depot_id, manifest_id, size_bytes)) {
+            let category = if is_redist_depot_id(depot_id)
+                && (pending_category is .None
+                    || pending_category.clone() == .Some("Base Game")) {
+                "Redistributable"
+            } else {
+                pending_category.clone() ?? if current_is_dlc {
+                    "DLC"
+                } else {
+                    "Base Game"
+                }
+            }
+            let platform = pending_platform.clone() ?? "Universal"
+            let architecture = detect_architecture(pending_comment.clone() ?? "")
+            let depot_name = pending_comment.clone() ?? "Depot ${depot_id}"
+            if inline_comment(line) is .Some(comment) {
+                if depot_name == "Depot ${depot_id}" {
+                    depot_name = comment.clone()
+                    category = classify_depot_category(comment)
+                    platform = detect_platform(comment)
+                    architecture = detect_architecture(comment)
+                }
+            }
+            current_depots.push(LuaDepot {
+                depot_id: depot_id,
+                manifest_id: manifest_id,
+                size_bytes: size_bytes,
+                name: depot_name,
+                category: category,
+                platform: platform,
+                architecture: architecture,
+            })
+            pending_comment = .None
+            pending_category = .None
+            pending_platform = .None
+            continue
+        }
+    }
+    if current_app_id != 0 {
+        games.push(LuaGame {
+            app_id: current_app_id,
+            flag: current_flag,
+            key: current_key.clone(),
+            name: clean_name(current_name.clone()),
+            is_dlc: current_is_dlc,
+            depots: move current_depots,
+        })
+    }
+    LuaArchive { app_id: archive_app_id, games: move games }
+}
+
+/// Validates manifest bytes the way `ManifestCacheService.ValidateManifest`
+/// does: at least 32 bytes, first byte not a cleartext error marker
+/// (`< { [ 4 5 N E`), then either the Steam protobuf magic `0x71F617D0`
+/// (little-endian `D0 17 F6 71`), a gzip stream that decompresses to
+/// something, or a raw deflate stream that decompresses to something.
+/// Decompression is capped at 32 output bytes like the .NET probe read:
+/// output past the cap also proves validity. This is a header check,
+/// not a full manifest parse.
+pub fn validate_manifest_bytes(bytes: Vec<u8>) -> bool {
+    if bytes.len() < 32 {
+        return false
+    }
+    let first = bytes[0]
+    if first == 60 || first == 123 || first == 91 || first == 52
+        || first == 53 || first == 78 || first == 69 {
+        return false
+    }
+    if bytes[0] == 208 && bytes[1] == 23 && bytes[2] == 246 && bytes[3] == 113 {
+        return true
+    }
+    if bytes[0] == 31 && bytes[1] == 139 {
+        match (try std.compress.gzip.decompress(bytes.view_of(), 32)) {
+            .Ok(out) => return out.len() > 0
+            .Err(error) => return error is .OutputTooLarge
+        }
+    }
+    match (try std.compress.deflate.inflate_raw(bytes.view_of(), 32)) {
+        .Ok(out) => out.len() > 0
+        .Err(error) => error is .OutputTooLarge
+    }
+}
+
+priv fn join_with_separator(root: str, separator: str, leaf: str) -> str {
+    if root.len() == 0 {
+        return leaf.clone()
+    }
+    if separator.len() > 0 && root.ends_with(separator) {
+        return "${root}${leaf}"
+    }
+    "${root}${separator}${leaf}"
+}
+
+/// Cache layout path: `{root}/{depot}/{depot}_{manifest}.manifest`,
+/// with the caller's separator (no OS assumption).
+pub fn cache_manifest_path(
+    root: str,
+    separator: str,
+    depot_id: u64,
+    manifest_id: u64,
+) -> str {
+    let depot_dir = join_with_separator(root, separator, "${depot_id}")
+    join_with_separator(depot_dir, separator, canonical_file_name(depot_id, manifest_id))
+}
+
+/// Flat cache fallback path: `{root}/{depot}_{manifest}.manifest`,
+/// checked on read when the per-depot directory has no file.
+pub fn cache_flat_path(root: str, separator: str, depot_id: u64, manifest_id: u64) -> str {
+    join_with_separator(root, separator, canonical_file_name(depot_id, manifest_id))
+}
+
+/// Per-provider circuit breaker: 3 consecutive counted failures open
+/// the circuit for 60 seconds; a success resets it. Time is injected
+/// as epoch milliseconds so the logic stays pure.
+@derive(Copy, Eq, Show)
+pub struct CircuitBreaker {
+    pub consecutive_failures: u64
+    pub cooldown_until_ms: u64
+}
+
+pub fn CircuitBreaker.new() -> CircuitBreaker {
+    CircuitBreaker { consecutive_failures: 0, cooldown_until_ms: 0 }
+}
+
+/// True while the provider is in cooldown at `now_ms`.
+pub fn CircuitBreaker.is_open(breaker: CircuitBreaker, now_ms: u64) -> bool {
+    now_ms < breaker.cooldown_until_ms
+}
+
+/// Records a success: failure count and cooldown reset.
+pub fn CircuitBreaker.record_success(mut breaker: CircuitBreaker) {
+    breaker.consecutive_failures = 0
+    breaker.cooldown_until_ms = 0
+}
+
+/// Records a failure. Not-found (no coverage) and local-cache failures
+/// never count, mirroring the .NET registry; the third counted failure
+/// opens the circuit until `now_ms + 60_000`.
+pub fn CircuitBreaker.record_failure(
+    mut breaker: CircuitBreaker,
+    provider: ProviderKind,
+    now_ms: u64,
+    kind: HttpErrorKind,
+) {
+    if provider is .LocalCache || !kind.counts_as_failure() {
+        return
+    }
+    breaker.consecutive_failures += 1
+    if breaker.consecutive_failures >= 3 {
+        breaker.cooldown_until_ms = now_ms + 60000
+    }
+}
+
+/// Registry health state: one circuit breaker per provider, in memory
+/// only (nothing here is persisted, like the .NET registry).
+pub struct RegistryState {
+    pub local_cache: CircuitBreaker
+    pub manifesthub: CircuitBreaker
+    pub depotbox: CircuitBreaker
+    pub hubcap: CircuitBreaker
+}
+
+pub fn RegistryState.new() -> RegistryState {
+    RegistryState {
+        local_cache: CircuitBreaker.new(),
+        manifesthub: CircuitBreaker.new(),
+        depotbox: CircuitBreaker.new(),
+        hubcap: CircuitBreaker.new(),
+    }
+}
+
+pub fn RegistryState.breaker(state: RegistryState, provider: ProviderKind) -> CircuitBreaker {
+    match provider {
+        .LocalCache => state.local_cache
+        .ManifestHub => state.manifesthub
+        .DepotBox => state.depotbox
+        .Hubcap => state.hubcap
+    }
+}
+
+pub fn RegistryState.record_success(mut state: RegistryState, provider: ProviderKind) {
+    match provider {
+        .LocalCache => state.local_cache.record_success()
+        .ManifestHub => state.manifesthub.record_success()
+        .DepotBox => state.depotbox.record_success()
+        .Hubcap => state.hubcap.record_success()
+    }
+}
+
+pub fn RegistryState.record_failure(
+    mut state: RegistryState,
+    provider: ProviderKind,
+    now_ms: u64,
+    kind: HttpErrorKind,
+) {
+    match provider {
+        .LocalCache => state.local_cache.record_failure(provider, now_ms, kind)
+        .ManifestHub => state.manifesthub.record_failure(provider, now_ms, kind)
+        .DepotBox => state.depotbox.record_failure(provider, now_ms, kind)
+        .Hubcap => state.hubcap.record_failure(provider, now_ms, kind)
+    }
+}
+
+/// Acquisition attempt order: priority order with `preferred` moved to
+/// the front when given, skipping providers whose circuit is open at
+/// `now_ms` (including a preferred provider in cooldown, as the .NET
+/// registry does). The local cache is normally first; a preferred
+/// provider outranks it, but the caller still checks the cache itself
+/// before walking this list.
+pub fn RegistryState.acquire_order(
+    state: RegistryState,
+    preferred: Option<ProviderKind>,
+    now_ms: u64,
+) -> Vec<ProviderKind> {
+    let ordered: Vec<ProviderKind> = []
+    if preferred is .Some(first) {
+        ordered.push(first)
+    }
+    for provider in provider_order() {
+        if preferred != .Some(provider) {
+            ordered.push(provider)
+        }
+    }
+    let attempt: Vec<ProviderKind> = []
+    for provider in ordered {
+        if !state.breaker(provider).is_open(now_ms) {
+            attempt.push(provider)
+        }
+    }
+    move attempt
+}
+
+/// Discovery attempt order: priority order, skipping open circuits.
+pub fn RegistryState.discovery_order(state: RegistryState, now_ms: u64) -> Vec<ProviderKind> {
+    state.acquire_order(.None, now_ms)
+}
+
+/// Merges discovery results by (depot, manifest), the registry's
+/// aggregation: first artifact wins for size, routes union in arrival
+/// order without duplicates, and the first known local cache path is
+/// kept (filled from a later artifact when the first had none).
+pub fn discovery_dedupe(artifacts: Vec<ManifestArtifact>) -> Vec<ManifestArtifact> {
+    let merged: Vec<ManifestArtifact> = []
+    for artifact in artifacts {
+        let existing_index: Option<u64> = .None
+        for i in 0..merged.len() {
+            if merged[i].depot_id == artifact.depot_id
+                && merged[i].manifest_id == artifact.manifest_id {
+                existing_index = .Some(i)
+            }
+        }
+        if existing_index is .Some(index) {
+            for route in artifact.routes {
+                let known: bool = false
+                for existing_route in merged[index].routes {
+                    if existing_route == route {
+                        known = true
+                    }
+                }
+                if !known {
+                    merged[index].routes.push(route.clone())
+                }
+            }
+            if merged[index].local_cache_path is .None {
+                merged[index].local_cache_path = artifact.local_cache_path.clone()
+            }
+        } else {
+            merged.push(artifact.clone())
+        }
+    }
+    move merged
+}
+
+test "provider ids priorities order and capabilities" {
+    assert ProviderKind.LocalCache.id() == "local_cache"
+    assert ProviderKind.ManifestHub.id() == "manifesthub"
+    assert ProviderKind.DepotBox.id() == "depotbox"
+    assert ProviderKind.Hubcap.id() == "hubcap"
+    assert ProviderKind.LocalCache.priority() == 1000
+    assert ProviderKind.ManifestHub.priority() == 400
+    assert ProviderKind.DepotBox.priority() == 100
+    assert ProviderKind.Hubcap.priority() == 50
+    let order = provider_order()
+    assert order.len() == 4
+    assert order[0] == .LocalCache && order[1] == .ManifestHub
+    assert order[2] == .DepotBox && order[3] == .Hubcap
+    let local = ProviderKind.LocalCache.capabilities()
+    assert local.discovery && local.download && !local.archive && !local.depot_keys
+    let hub = ProviderKind.ManifestHub.capabilities()
+    assert hub.discovery && hub.download && hub.depot_keys && hub.build_discovery
+    assert !hub.archive
+    let depotbox = ProviderKind.DepotBox.capabilities()
+    assert depotbox.discovery && depotbox.archive && depotbox.fix_catalog
+    assert depotbox.fix_download && !depotbox.download && !depotbox.depot_keys
+    let hubcap = ProviderKind.Hubcap.capabilities()
+    assert hubcap.discovery && hubcap.download && hubcap.archive && !hubcap.depot_keys
+}
+
+test "canonical name and cache layout paths" {
+    assert canonical_file_name(730, 123456789) == "730_123456789.manifest"
+    assert cache_manifest_path("/cache/manifests", "/", 730, 42)
+        == "/cache/manifests/730/730_42.manifest"
+    assert cache_manifest_path("/cache/manifests/", "/", 730, 42)
+        == "/cache/manifests/730/730_42.manifest"
+    assert cache_flat_path("C:\\cache\\manifests", "\\", 730, 42)
+        == "C:\\cache\\manifests\\730_42.manifest"
+    assert cache_flat_path("root", "/", 1, 2) == "root/1_2.manifest"
+}
+
+test "manifesthub request specs and candidate order" {
+    let discovery = manifesthub_discovery_request(730)
+    assert discovery.method == "GET"
+    assert discovery.url
+        == "https://raw.githubusercontent.com/SSMGAlt/ManifestHub2/730/730.json"
+    assert discovery.headers.len() == 0 && discovery.body == .None
+    assert manifesthub_availability_request(730).method == "HEAD"
+    assert manifesthub_lua_request(730).url
+        == "https://raw.githubusercontent.com/SSMGAlt/ManifestHub2/730/730.lua"
+    let candidates = manifesthub_manifest_requests(730, 731, 999)
+    assert candidates.len() == 3
+    assert candidates[0].url
+        == "https://raw.githubusercontent.com/SSMGAlt/ManifestHub2/730/731_999.manifest"
+    assert candidates[1].url
+        == "https://raw.githubusercontent.com/qwe213312/k25FCdfEOoEJ42S6/main/731_999.manifest"
+    assert candidates[2].url
+        == "https://coronitaa.github.io/bluestar/manifests/731_999.manifest"
+    let anonymous = manifesthub_manifest_requests(0, 731, 999)
+    assert anonymous.len() == 2
+    assert anonymous[0].url.contains("qwe213312")
+    assert anonymous[1].url.contains("coronitaa.github.io")
+}
+
+test "depotbox and hubcap requests keep keys in headers only" {
+    let fake_key = "fake-test-key-not-real"
+    let manifests = depotbox_manifests_request(
+        "https://depotbox.example.invalid/",
+        730,
+        .Some(fake_key.clone()),
+    )
+    assert manifests.url == "https://depotbox.example.invalid/api/manifests/730"
+    assert !manifests.url.contains(fake_key)
+    assert manifests.headers.len() == 1
+    let (name, value) = manifests.headers[0].clone()
+    assert name == "X-API-Key" && value == fake_key
+    let no_key = depotbox_manifests_request("https://depotbox.example.invalid", 730, .None)
+    assert no_key.headers.len() == 0
+    let blank_key = depotbox_archive_request(
+        "https://depotbox.example.invalid",
+        730,
+        .Some("  "),
+    )
+    assert blank_key.headers.len() == 0
+    let archive = depotbox_archive_request(
+        "https://depotbox.example.invalid",
+        730,
+        .Some(fake_key.clone()),
+    )
+    assert archive.url
+        == "https://depotbox.example.invalid/api/direct-download?appid=730"
+    assert archive.headers.len() == 1
+    let contents = hubcap_contents_request(730, fake_key)
+    assert contents.url == "https://hubcapmanifest.com/api/v1/manifest/730/contents"
+    assert !contents.url.contains(fake_key)
+    let (auth_name, auth_value) = contents.headers[0].clone()
+    assert auth_name == "Authorization" && auth_value == "Bearer ${fake_key}"
+    assert hubcap_archive_request(730, fake_key).url
+        == "https://hubcapmanifest.com/api/v1/manifest/730"
+    assert hubcap_status_request(730, fake_key).url
+        == "https://hubcapmanifest.com/api/v1/status/730"
+}
+
+test "http status classification per provider" {
+    assert classify_status(.DepotBox, 200) == .None
+    assert classify_status(.Hubcap, 204) == .None
+    assert classify_status(.DepotBox, 401) == .Some(.Unauthorized)
+    assert classify_status(.Hubcap, 403) == .Some(.Unauthorized)
+    assert classify_status(.ManifestHub, 404) == .Some(.NotFound)
+    assert classify_status(.DepotBox, 429) == .Some(.RateLimited)
+    assert classify_status(.Hubcap, 429) == .Some(.Http)
+    assert classify_status(.ManifestHub, 500) == .Some(.Http)
+    assert !HttpErrorKind.NotFound.counts_as_failure()
+    assert HttpErrorKind.Unauthorized.counts_as_failure()
+    assert HttpErrorKind.RateLimited.counts_as_failure()
+    assert HttpErrorKind.Transport.counts_as_failure()
+}
+
+test "manifesthub discovery parses every branch and keys" {
+    let json = "{\"depot\":{\"731\":{\"decryptionkey\":\"fakefakefakefakefakefakefakefake\",\"manifests\":{\"public\":{\"gid\":\"111\",\"size\":5000},\"beta\":{\"gid\":\"222\",\"size\":\"6000\"},\"empty\":{\"gid\":\"0\",\"size\":1}}},\"732\":{\"manifests\":{\"public\":{\"gid\":\"333\",\"size\":-5}}},\"bogus\":{\"manifests\":{\"public\":{\"gid\":\"444\"}}},\"733\":{\"decryptionkey\":\"  \",\"manifests\":{}}}}"
+    let discovery = parse_manifesthub_discovery(json)
+    assert discovery.artifacts.len() == 3
+    assert discovery.artifacts[0].depot_id == 731
+    assert discovery.artifacts[0].manifest_id == 111
+    assert discovery.artifacts[0].size_bytes == 5000
+    assert discovery.artifacts[0].routes.len() == 1
+    assert discovery.artifacts[0].routes[0] == "manifesthub"
+    assert discovery.artifacts[0].local_cache_path == .None
+    assert discovery.artifacts[1].manifest_id == 222
+    assert discovery.artifacts[1].size_bytes == 6000
+    assert discovery.artifacts[2].depot_id == 732
+    assert discovery.artifacts[2].size_bytes == 0
+    assert discovery.keys.len() == 1
+    assert discovery.keys[0].depot_id == 731
+    assert discovery.keys[0].key == .Some("fakefakefakefakefakefakefakefake")
+    assert parse_manifesthub_discovery("not json").artifacts.len() == 0
+    assert parse_manifesthub_discovery("{}").keys.len() == 0
+    assert parse_manifesthub_discovery("[]").artifacts.len() == 0
+}
+
+test "contents parser tolerates aliases strings and dedupes by depot" {
+    let json = "[{\"depotId\":731,\"manifestId\":\"111\",\"sizeBytes\":5000},{\"depot_id\":\"732\",\"manifest_id\":222,\"total_size\":\"7000\"},{\"id\":731,\"manifestid\":999,\"size\":1},\"733_333.manifest\",{\"depotId\":0,\"manifestId\":1},{\"manifestId\":5},42]"
+    let artifacts = parse_contents_manifests(json)
+    assert artifacts.len() == 3
+    assert artifacts[0].depot_id == 731 && artifacts[0].manifest_id == 111
+    assert artifacts[0].size_bytes == 5000
+    assert artifacts[1].depot_id == 732 && artifacts[1].manifest_id == 222
+    assert artifacts[1].size_bytes == 7000
+    assert artifacts[2].depot_id == 733 && artifacts[2].manifest_id == 333
+    assert artifacts[2].size_bytes == 0
+    assert artifacts[0].routes.len() == 0
+}
+
+test "contents parser scans nested containers and sources" {
+    let nested = "{\"manifests\":{\"items\":[{\"depotid\":10,\"manifestid\":20,\"bytes\":30}]}}"
+    let from_nested = parse_contents_manifests(nested)
+    assert from_nested.len() == 1
+    assert from_nested[0].depot_id == 10 && from_nested[0].manifest_id == 20
+    assert from_nested[0].size_bytes == 30
+    let sources = "{\"sources\":{\"a\":[\"11_21.manifest\"],\"b\":{\"depots\":[{\"depotId\":12,\"manifestId\":22}]}}}"
+    let from_sources = parse_contents_manifests(sources)
+    assert from_sources.len() == 2
+    assert from_sources[0].depot_id == 11 && from_sources[1].depot_id == 12
+    assert parse_contents_manifests("{\"other\":[{\"depotId\":1}]}").len() == 0
+    assert parse_contents_manifests("").len() == 0
+    assert parse_contents_manifests("{broken").len() == 0
+}
+
+test "lua parser reads apps depots keys and comment metadata" {
+    let lua = "-- Downloaded using DepotBox\n-- Fake Game\naddappid(730, 1, \"fakefakefakefakefakefakefakefake\")\n-- Windows Depot win64\nsetManifestid(731, \"111\", 5000)\n-- Linux Depot\nsetManifestid(732, \"222\", 6000)\n-- Dlcname Fake DLC\naddappid(740, 0, \"fakefakefakefakefakefakefakefakf\") -- DLC depot\nsetManifestid(741, \"333\", 700)\n"
+    let archive = parse_lua(lua)
+    assert archive.app_id == 730
+    assert archive.games.len() == 2
+    assert archive.games[0].app_id == 730 && archive.games[0].flag == 1
+    assert archive.games[0].key == .Some("fakefakefakefakefakefakefakefake")
+    assert archive.games[0].name == .Some("Fake Game")
+    assert !archive.games[0].is_dlc
+    assert archive.games[0].depots.len() == 2
+    assert archive.games[0].depots[0].depot_id == 731
+    assert archive.games[0].depots[0].manifest_id == 111
+    assert archive.games[0].depots[0].size_bytes == 5000
+    assert archive.games[0].depots[0].category == "Base Game"
+    assert archive.games[0].depots[0].platform == "Windows"
+    assert archive.games[0].depots[0].architecture == .Some("64-bit")
+    assert archive.games[0].depots[1].platform == "Linux"
+    assert archive.games[1].app_id == 740 && archive.games[1].is_dlc
+    assert archive.games[1].name == .Some("Fake DLC")
+    assert archive.games[1].depots.len() == 1
+    assert archive.games[1].depots[0].category == "DLC"
+}
+
+test "lua parser defaults later apps to dlc without comments" {
+    let lua = "addappid(100)\nsetManifestid(101, 1001, 10)\naddappid(200, 2)\nsetManifestid(201, \"2001\", 20)\naddappid(300) -- maindepot stuff\nsetManifestid(228980, \"3001\", 30)\n"
+    let archive = parse_lua(lua)
+    assert archive.app_id == 100
+    assert archive.games.len() == 3
+    assert !archive.games[0].is_dlc && archive.games[0].key == .None
+    assert archive.games[0].depots[0].name == "Depot 101"
+    assert archive.games[0].depots[0].platform == "Universal"
+    assert archive.games[1].is_dlc && archive.games[1].flag == 2
+    assert !archive.games[2].is_dlc
+    assert archive.games[2].depots[0].category == "Redistributable"
+    assert parse_lua("").games.len() == 0
+    assert parse_lua("").app_id == 0
+}
+
+test "manifest byte validation mirrors the cache probe" {
+    let protobuf: Vec<u8> = [208, 23, 246, 113]
+    for i in 0..40 {
+        protobuf.push(0)
+    }
+    assert validate_manifest_bytes(protobuf)
+    let payload: Vec<u8> = []
+    for i in 0..600 {
+        payload.push(((i * 37 + 11) % 251).to_u8())
+    }
+    let gzipped = std.compress.gzip.compress(payload.view_of())
+    assert gzipped.len() >= 32
+    assert validate_manifest_bytes(gzipped)
+    let deflated = std.compress.deflate.deflate(payload.view_of())
+    assert deflated.len() >= 32
+    assert validate_manifest_bytes(deflated)
+    let short: Vec<u8> = [208, 23, 246, 113, 0, 0, 0, 0]
+    assert !validate_manifest_bytes(short)
+    let html = "<html><body>404 Not Found</body></html> padding"
+    let html_bytes: Vec<u8> = []
+    for i in 0..html.len() {
+        html_bytes.push(html.byte(i))
+    }
+    assert !validate_manifest_bytes(html_bytes)
+    let garbage: Vec<u8> = []
+    for i in 0..64 {
+        garbage.push(255)
+    }
+    assert !validate_manifest_bytes(garbage)
+}
+
+test "circuit breaker opens after three counted failures" {
+    let breaker = CircuitBreaker.new()
+    breaker.record_failure(.ManifestHub, 1000, .NotFound)
+    breaker.record_failure(.LocalCache, 1000, .Transport)
+    assert breaker.consecutive_failures == 0
+    assert !breaker.is_open(1000)
+    breaker.record_failure(.ManifestHub, 1000, .Http)
+    breaker.record_failure(.ManifestHub, 2000, .Transport)
+    assert !breaker.is_open(2000)
+    breaker.record_failure(.ManifestHub, 3000, .Unauthorized)
+    assert breaker.consecutive_failures == 3
+    assert breaker.is_open(3000)
+    assert breaker.is_open(62999)
+    assert !breaker.is_open(63000)
+    breaker.record_success()
+    assert breaker.consecutive_failures == 0
+    assert !breaker.is_open(3000)
+}
+
+test "registry acquire order honors preferred and open circuits" {
+    let state = RegistryState.new()
+    let plain = state.acquire_order(.None, 0)
+    assert plain.len() == 4 && plain[0] == .LocalCache && plain[3] == .Hubcap
+    let preferred = state.acquire_order(.Some(.Hubcap), 0)
+    assert preferred.len() == 4
+    assert preferred[0] == .Hubcap && preferred[1] == .LocalCache
+    assert preferred[2] == .ManifestHub && preferred[3] == .DepotBox
+    state.record_failure(.DepotBox, 10000, .RateLimited)
+    state.record_failure(.DepotBox, 10000, .RateLimited)
+    state.record_failure(.DepotBox, 10000, .RateLimited)
+    let during = state.acquire_order(.Some(.DepotBox), 20000)
+    assert during.len() == 3
+    assert during[0] == .LocalCache && during[1] == .ManifestHub
+    assert during[2] == .Hubcap
+    let after = state.discovery_order(70000)
+    assert after.len() == 4 && after[2] == .DepotBox
+    state.record_success(.DepotBox)
+    assert state.breaker(.DepotBox).consecutive_failures == 0
+}
+
+test "discovery dedupe merges routes and cache path" {
+    let artifacts: Vec<ManifestArtifact> = [
+        ManifestArtifact {
+            depot_id: 731,
+            manifest_id: 111,
+            size_bytes: 5000,
+            routes: ["manifesthub"],
+            local_cache_path: .None,
+        },
+        ManifestArtifact {
+            depot_id: 731,
+            manifest_id: 111,
+            size_bytes: 9999,
+            routes: ["depotbox", "manifesthub"],
+            local_cache_path: .Some("/cache/731/731_111.manifest"),
+        },
+        ManifestArtifact {
+            depot_id: 731,
+            manifest_id: 222,
+            size_bytes: 6000,
+            routes: ["hubcap"],
+            local_cache_path: .None,
+        },
+    ]
+    let merged = discovery_dedupe(artifacts)
+    assert merged.len() == 2
+    assert merged[0].size_bytes == 5000
+    assert merged[0].routes.len() == 2
+    assert merged[0].routes[0] == "manifesthub"
+    assert merged[0].routes[1] == "depotbox"
+    assert merged[0].local_cache_path == .Some("/cache/731/731_111.manifest")
+    assert merged[1].manifest_id == 222
+    assert merged[0].canonical_file_name() == "731_111.manifest"
+}

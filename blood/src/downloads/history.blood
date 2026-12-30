@@ -1,0 +1,333 @@
+/// Download history persistence, ported from `DownloadQueueManager`
+/// (`src/BlueStar.Infrastructure/Downloader/DownloadQueueManager.cs`):
+/// terminal jobs live in `<appData>/download_history.json`, newest first,
+/// capped at 100 entries. The active queue itself is process memory in
+/// .NET and is not persisted; only this history crosses restarts.
+///
+/// Wire format is the .NET DTO exactly: a JSON array of
+/// `{GameName, Status, Message, Timestamp, InstanceId}` with PascalCase
+/// property names, `Status` as the numeric `DownloadJobStatus` code
+/// (Queued=0 .. Canceled=5), `Timestamp` as a DateTimeOffset round-trip
+/// string and `InstanceId` as a Guid string or null, written indented.
+/// Reading is case-insensitive on property names like the .NET loader,
+/// skips blank and `Test Game` entries, and keeps at most 100.
+namespace bluestar.downloads.history
+
+/// One persisted terminal-job entry. `status_code` keeps the numeric
+/// code so unknown values survive a round-trip like System.Text.Json
+/// undefined enum values do.
+pub struct HistoryRecord {
+    pub game_name: str
+    pub status_code: i64
+    pub message: str
+    pub timestamp: str
+    pub instance_id: Option<str>
+}
+
+/// History cap enforced by both the loader and the writer.
+pub const HISTORY_LIMIT: u64 = 100
+
+/// `DownloadJobStatus` name for a persisted code; unknown codes print
+/// as the number, like `Enum.ToString()` for an undefined value.
+pub fn status_name(code: i64) -> str {
+    match code {
+        0 => "Queued"
+        1 => "Downloading"
+        2 => "Paused"
+        3 => "Completed"
+        4 => "Failed"
+        5 => "Canceled"
+        _ => "${code}"
+    }
+}
+
+priv fn parse_entry(
+    role: str,
+    value: std.json.Cursor,
+) -> HistoryRecord fails { bluestar.storage.StorageError } {
+    let record = HistoryRecord {
+        game_name: "",
+        status_code: 0,
+        message: "",
+        timestamp: "",
+        instance_id: .None,
+    }
+    bluestar.storage.expect_object(role, value)?
+    let object = value
+    loop {
+        let entry = bluestar.storage.next_field(role, mut object)?
+        if entry is .None {
+            break
+        }
+        if entry is .Some(pair) {
+        let key = std.text.ascii_lower_str(bluestar.storage.field_key(role, pair)?)
+        match key {
+            "gamename" => {
+                record.game_name = bluestar.storage.as_str(role, "GameName", pair.value)?
+            }
+            "status" => {
+                record.status_code = bluestar.storage.as_enum_code(role, "Status", pair.value)?
+            }
+            "message" => {
+                record.message = bluestar.storage.as_str(role, "Message", pair.value)?
+            }
+            "timestamp" => {
+                record.timestamp = bluestar.storage.as_timestamp(role, "Timestamp", pair.value)?
+            }
+            "instanceid" => {
+                let raw = bluestar.storage.as_opt_str(role, "InstanceId", pair.value)?
+                if raw is .Some(text) {
+                    record.instance_id = bluestar.storage.normalize_guid(text)
+                }
+            }
+            _ => {
+                let skipped = pair.value
+                bluestar.storage.skip_value(role, mut skipped)?
+            }
+        }
+        }
+    }
+    move record
+}
+
+/// Parses `download_history.json` text. Malformed JSON is an error;
+/// blank/`Test Game` entries are dropped and the result is capped at
+/// 100, mirroring `LoadHistory`.
+pub fn parse_history(
+    text: str,
+) -> Vec<HistoryRecord> fails { bluestar.storage.StorageError } {
+    let role = "download_history.json"
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    let kind = bluestar.storage.value_kind(role, cursor)?
+    if !(kind is .Array) {
+        fail bluestar.storage.storage_error(
+            "${role}: root must be a JSON array, found ${bluestar.storage.kind_name(kind)}",
+        )
+    }
+    let array = cursor
+    let records: Vec<HistoryRecord> = []
+    loop {
+        let elem = bluestar.storage.next_elem(role, mut array)?
+        if elem is .None {
+            break
+        }
+        if records.len() >= HISTORY_LIMIT {
+            let skipped = elem ?? cursor
+            bluestar.storage.skip_value(role, mut skipped)?
+            continue
+        }
+        let record = parse_entry(role, elem ?? cursor)?
+        let name = record.game_name.trim()
+        if name.len() == 0 || std.text.ascii_lower_str(name) == "test game" {
+            continue
+        }
+        records.push(record)
+    }
+    move records
+}
+
+/// Loads history from disk. A missing file is an empty history; a
+/// corrupt one is an error the caller surfaces instead of inventing
+/// entries (the .NET loader logs and keeps an empty history).
+pub fn load_history(
+    path: str,
+) -> Vec<HistoryRecord> needs { std.sys.Fs } fails { bluestar.storage.StorageError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind is .NotFound {
+                return []
+            }
+            fail bluestar.storage.storage_error("${path}: cannot read: ${kind}")
+        }
+        std.Malformed { .. } => {
+            fail bluestar.storage.storage_error("${path}: not valid UTF-8")
+        }
+    }
+    parse_history(text)?
+}
+
+priv fn json_escape(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\"")
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        match byte {
+            34 => out.push_str("\\\"")
+            92 => out.push_str("\\\\")
+            10 => out.push_str("\\n")
+            13 => out.push_str("\\r")
+            9 => out.push_str("\\t")
+            _ => {
+                if byte < 32 {
+                    out.push_str("\\u00")
+                    let hi = byte / 16
+                    let lo = byte % 16
+                    out.push_byte(if hi < 10 { 48 + hi } else { 87 + hi })
+                    out.push_byte(if lo < 10 { 48 + lo } else { 87 + lo })
+                } else {
+                    out.push_byte(byte)
+                }
+            }
+        }
+    }
+    out.push_str("\"")
+    match (try out.to_str()) {
+        .Ok(escaped) => escaped
+        .Err(_) => "\"\""
+    }
+}
+
+/// Serializes history in the .NET DTO shape, indented with two spaces
+/// like `WriteIndented`. Timestamps are normalized to round-trip form
+/// when they parse; unparseable ones pass through unchanged.
+pub fn history_json(records: Vec<HistoryRecord>) -> str {
+    if records.len() == 0 {
+        return "[]"
+    }
+    let lines: Vec<str> = ["["]
+    let count = if records.len() > HISTORY_LIMIT { HISTORY_LIMIT } else { records.len() }
+    for i in 0..count {
+        let record = records[i].clone()
+        let timestamp = bluestar.storage.timestamp_roundtrip(record.timestamp)
+            ?? record.timestamp.clone()
+        let instance_id = match record.instance_id {
+            .Some(id) => json_escape(id)
+            .None => "null"
+        }
+        lines.push("  {")
+        lines.push("    \"GameName\": ${json_escape(record.game_name)},")
+        lines.push("    \"Status\": ${record.status_code},")
+        lines.push("    \"Message\": ${json_escape(record.message)},")
+        lines.push("    \"Timestamp\": ${json_escape(timestamp)},")
+        lines.push("    \"InstanceId\": ${instance_id}")
+        lines.push(if i + 1 < count { "  }," } else { "  }" })
+    }
+    lines.push("]")
+    std.text.join(lines, "\n")
+}
+
+/// Atomically writes history (tmp file + rename, like `SaveHistory`),
+/// capped at 100 entries.
+pub fn save_history(
+    path: str,
+    records: Vec<HistoryRecord>,
+) needs { std.sys.Fs } fails { bluestar.storage.StorageError } {
+    let tmp_path = "${path}.tmp"
+    let text = history_json(records)
+    let bytes: Vec<u8> = []
+    for i in 0..text.len() {
+        bytes.push(text.byte(i))
+    }
+    match (try std.sys.Fs.write(tmp_path, bytes)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            fail bluestar.storage.storage_error("${tmp_path}: cannot write: ${error}")
+        }
+    }
+    match (try std.sys.Fs.rename(tmp_path, path)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            fail bluestar.storage.storage_error("${path}: cannot replace: ${error}")
+        }
+    }
+}
+
+/// Entries left after `clear-completed`: completed entries are purged
+/// from history too (the .NET quirk where `cleared` counts only queue
+/// jobs while history loses its completed entries as well).
+pub fn without_completed(records: Vec<HistoryRecord>) -> Vec<HistoryRecord> {
+    let kept: Vec<HistoryRecord> = []
+    for record in records {
+        if record.status_code != 3 {
+            kept.push(record.clone())
+        }
+    }
+    move kept
+}
+
+test "history parses the dotnet DTO shape and skips test entries" {
+    let text = r#"[
+      {
+        "GameName": "Fixture Game",
+        "Status": 3,
+        "Message": "Download completed.",
+        "Timestamp": "2026-12-30T10:15:30.0000000-03:00",
+        "InstanceId": "11111111-2222-3333-4444-555555555555"
+      },
+      { "GameName": "Test Game", "Status": 3, "Message": "x",
+        "Timestamp": "2026-12-30T10:00:00.0000000-03:00", "InstanceId": null },
+      { "gamename": "Failed Game", "status": 4, "message": "CDN timeout",
+        "timestamp": "2026-12-29T09:00:00.0000000-03:00", "instanceid": null }
+    ]"#
+    let records = parse_history(text)?
+    assert records.len() == 2
+    assert records[0].game_name == "Fixture Game"
+    assert status_name(records[0].status_code) == "Completed"
+    assert records[0].instance_id == .Some("11111111-2222-3333-4444-555555555555")
+    assert records[1].game_name == "Failed Game"
+    assert status_name(records[1].status_code) == "Failed"
+    assert records[1].instance_id == .None
+}
+
+test "history round-trips through the DTO writer" {
+    let records: Vec<HistoryRecord> = [
+        HistoryRecord {
+            game_name: "Fixture \"Quoted\" Game",
+            status_code: 5,
+            message: "Canceled by user.",
+            timestamp: "2026-12-30T10:15:30-03:00",
+            instance_id: .Some("11111111-2222-3333-4444-555555555555"),
+        },
+    ]
+    let json = history_json(records)
+    assert json.contains("\"GameName\": \"Fixture \\\"Quoted\\\" Game\"")
+    assert json.contains("\"Status\": 5")
+    let back = parse_history(json)?
+    assert back.len() == 1
+    assert back[0].game_name == "Fixture \"Quoted\" Game"
+    assert back[0].status_code == 5
+    assert history_json([]) == "[]"
+}
+
+test "clear-completed purges completed history entries only" {
+    let records: Vec<HistoryRecord> = [
+        HistoryRecord {
+            game_name: "Done",
+            status_code: 3,
+            message: "",
+            timestamp: "2026-12-30T10:15:30-03:00",
+            instance_id: .None,
+        },
+        HistoryRecord {
+            game_name: "Broke",
+            status_code: 4,
+            message: "",
+            timestamp: "2026-12-30T10:15:30-03:00",
+            instance_id: .None,
+        },
+    ]
+    let kept = without_completed(records)
+    assert kept.len() == 1
+    assert kept[0].game_name == "Broke"
+}
+
+test "history file saves atomically and loads back" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data/BlueStar")?
+        let path = "/data/BlueStar/download_history.json"
+        save_history(path, [
+            HistoryRecord {
+                game_name: "Fixture Game",
+                status_code: 3,
+                message: "ok",
+                timestamp: "2026-12-30T10:15:30-03:00",
+                instance_id: .None,
+            },
+        ])?
+        let loaded = load_history(path)?
+        assert loaded.len() == 1
+        assert loaded[0].game_name == "Fixture Game"
+        let missing = load_history("/data/BlueStar/nope.json")?
+        assert missing.len() == 0
+    }
+}

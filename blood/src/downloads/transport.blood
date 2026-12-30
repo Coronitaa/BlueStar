@@ -1,0 +1,241 @@
+/// Real HTTP transport for the download/manifest providers, over
+/// Blood's `pkg/http` client (HTTP/1.1, streaming bodies, redirects and
+/// decompression as composable layers provided by the entry point).
+///
+/// TLS warning, load-bearing: the default TLS layer a host can provide
+/// today is `tls.Unaudited` (pure-Blood TLS 1.3), which upstream
+/// declares early pre-alpha, unaudited and not for production in every
+/// README. Requests carrying credentials (DepotBox `X-API-Key`, Hubcap
+/// bearer, any token) must run over the `tls.awslc` backend (AWS-LC via
+/// FFI, same `tls.Tls` service, so it is a wiring change in the entry
+/// point, not an API change here) once that backend is verified on
+/// each target. Until then this module is verified against local
+/// fixtures and the stub client only; header values are never logged
+/// or included in error messages.
+namespace bluestar.downloads.transport
+
+/// Transport failure. `message` never contains header values or URLs
+/// with credentials (provider keys travel in headers, never in URLs).
+pub struct TransportError {
+    pub message: str
+}
+
+priv fn transport_error(message: str) -> TransportError {
+    TransportError { message: message.clone() }
+}
+
+/// Buffered response for provider JSON/text payloads.
+pub struct FetchResult {
+    pub status: u64
+    pub body: Vec<u8>
+}
+
+/// Body as UTF-8 text; invalid UTF-8 is an error, never lossy.
+pub fn FetchResult.text(result: FetchResult) -> str fails { TransportError } {
+    let bytes = std.bytes.Bytes.new()
+    for byte in result.body {
+        bytes.push_byte(byte)
+    }
+    match (try bytes.to_str()) {
+        .Ok(text) => text
+        .Err(_) => fail transport_error("response body is not valid UTF-8")
+    }
+}
+
+priv fn build_request(
+    spec: bluestar.downloads.manifests.HttpRequestSpec,
+) -> http.ClientRequest fails { TransportError } {
+    let request = match std.text.ascii_lower_str(spec.method) {
+        "get" => http.ClientRequest.get(spec.url)
+        "head" => http.ClientRequest.head(spec.url)
+        "post" => http.ClientRequest.post(spec.url)
+        "put" => http.ClientRequest.put(spec.url)
+        "patch" => http.ClientRequest.patch(spec.url)
+        "delete" => http.ClientRequest.delete(spec.url)
+        _ => fail transport_error("unsupported HTTP method '${spec.method}'")
+    }
+    for header in spec.headers {
+        request = match (try request.with_header(header.0.clone(), header.1.clone())) {
+            .Ok(next) => next
+            .Err(_) => fail transport_error("invalid request header '${header.0}'")
+        }
+    }
+    if spec.body is .Some(body) {
+        request = request.with_json_body(body.clone())
+    }
+    move request
+}
+
+/// Executes one provider request spec buffered. Status classification
+/// stays with the caller (`manifests.classify_status`); only transport
+/// failures and invalid specs fail here.
+pub fn execute_spec(
+    spec: bluestar.downloads.manifests.HttpRequestSpec,
+) -> FetchResult needs { http.Client } fails { TransportError } {
+    let request = build_request(spec)?
+    match (try http.Client.execute(request)) {
+        .Ok(response) => FetchResult {
+            status: response.status.to_u64(),
+            body: response.body.clone(),
+        }
+        .Err(error) => fail transport_error(error.describe())
+    }
+}
+
+/// True when a direct-download URL is allowed: HTTPS anywhere, plain
+/// HTTP only on loopback (mirrors `DirectHttpDownloadProvider`).
+pub fn direct_url_allowed(url: str) -> bool {
+    let lower = std.text.ascii_lower_str(url.trim())
+    if lower.starts_with("https://") {
+        return true
+    }
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]")
+}
+
+/// Outcome of a streamed file download. `progress_samples` holds the
+/// cumulative byte count after each chunk, in order, so the queue can
+/// replay progress without this module knowing about jobs.
+pub struct FileDownload {
+    pub status: u64
+    pub bytes_written: u64
+    pub chunks: u64
+    pub progress_samples: Vec<u64>
+}
+
+/// Streams `spec` (GET) to `path` atomically: bytes land in a temp
+/// file and are renamed over `path` only after the whole body arrived
+/// with a 2xx status. A non-2xx status writes nothing and returns the
+/// status with zero bytes. `max_bytes` caps the response size.
+pub fn download_to_file(
+    spec: bluestar.downloads.manifests.HttpRequestSpec,
+    path: str,
+    max_bytes: u64,
+) -> FileDownload needs { http.Client, std.sys.Fs } fails { TransportError } {
+    let request = build_request(spec)?
+        .with_timeout(http.ClientTimeout.streaming())
+        .with_max_response_bytes(max_bytes)
+    let opened = match (try http.Client.open(request)) {
+        .Ok(value) => value
+        .Err(error) => fail transport_error(error.describe())
+    }
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    let _ = headers
+    if status < 200 || status >= 300 {
+        http.Client.close_body_quiet(move body)
+        return FileDownload {
+            status: status.to_u64(),
+            bytes_written: 0,
+            chunks: 0,
+            progress_samples: [],
+        }
+    }
+    let file = match (try std.sys.AtomicFile.create(path, 420u32)) {
+        .Ok(value) => value
+        .Err(error) => {
+            http.Client.close_body_quiet(move body)
+            fail transport_error("cannot create '${path}': ${error}")
+        }
+    }
+    let total: u64 = 0
+    let chunks: u64 = 0
+    let samples: Vec<u64> = []
+    loop {
+        match (try http.Client.read_body(mut body, 65536u64)) {
+            .Ok(chunk) => {
+                if chunk.data.len() > 0 {
+                    chunks += 1
+                    total += chunk.data.len()
+                    match (try std.sys.AtomicFile.write_all(file, chunk.data.view_of())) {
+                        .Ok(_) => samples.push(total)
+                        .Err(error) => {
+                            http.Client.close_body_quiet(move body)
+                            std.sys.AtomicFile.abort(move file)
+                            fail transport_error("cannot write '${path}': ${error}")
+                        }
+                    }
+                }
+                if chunk.done {
+                    break
+                }
+            }
+            .Err(error) => {
+                http.Client.close_body_quiet(move body)
+                std.sys.AtomicFile.abort(move file)
+                fail transport_error(error.describe())
+            }
+        }
+    }
+    http.Client.close_body_quiet(move body)
+    match (try std.sys.AtomicFile.commit(move file)) {
+        .Ok(_) => FileDownload {
+            status: status.to_u64(),
+            bytes_written: total,
+            chunks: chunks,
+            progress_samples: samples,
+        }
+        .Err(error) => fail transport_error("cannot commit '${path}': ${error}")
+    }
+}
+
+/// SHA-256 hex of a file, for the DirectHttp integrity check
+/// (`DirectSourceSha256`); mismatch handling stays with the caller.
+pub fn file_sha256_hex(
+    path: str,
+) -> str needs { std.sys.Fs } fails { TransportError } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => bluestar.catalog.sha256_hex(bytes)
+        .Err(error) => fail transport_error("cannot read '${path}': ${error}")
+    }
+}
+
+test "direct urls require https except loopback" {
+    assert direct_url_allowed("https://example.com/game.zip")
+    assert direct_url_allowed("http://127.0.0.1:8080/game.zip")
+    assert direct_url_allowed("http://localhost/game.zip")
+    assert !direct_url_allowed("http://example.com/game.zip")
+    assert !direct_url_allowed("ftp://example.com/game.zip")
+}
+
+test "execute_spec runs against the stub client" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/api/manifests/730",
+            200,
+            r#"[{"depotId":731,"manifestId":"123","sizeBytes":42}]"#,
+        )
+        let spec = bluestar.downloads.manifests.depotbox_manifests_request(
+            "https://depotbox.example",
+            730,
+            .None,
+        )
+        let result = execute_spec(spec)?
+        assert result.status == 200
+        let artifacts = bluestar.downloads.manifests.parse_contents_manifests(result.text()?)
+        assert artifacts.len() == 1
+        assert artifacts[0].depot_id == 731
+    }
+}
+
+test "download_to_file streams through the stub into memfs" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        http.ClientStubCtrl.on_get("/game.zip", 200, "zip-bytes-here")
+        std.sys.Fs.make_dir_all("/data")?
+        let spec = bluestar.downloads.manifests.HttpRequestSpec {
+            method: "GET",
+            url: "https://example.com/game.zip",
+            headers: [],
+            body: .None,
+        }
+        let result = download_to_file(spec, "/data/game.zip", 1024 * 1024)?
+        assert result.status == 200
+        assert result.bytes_written == 14
+        assert result.progress_samples.len() >= 1
+        assert result.progress_samples[result.progress_samples.len() - 1] == 14
+        let text = std.sys.Fs.read_text("/data/game.zip")?
+        assert text == "zip-bytes-here"
+        let digest = file_sha256_hex("/data/game.zip")?
+        assert digest.len() == 64
+    }
+}

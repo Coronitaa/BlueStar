@@ -1,0 +1,1329 @@
+/// Download queue domain, ported from `DownloadQueueManager`,
+/// `DownloadJobItem`, `DownloadLogEntry` and `DownloadBandwidthLimiter`
+/// (BlueStar.Infrastructure/Downloader) plus the progress scaling of
+/// `DirectHttpDownloadProvider` and the 4-second speed window of the depot
+/// download engine.
+///
+/// This is a pure state machine: it owns no provider, clock, disk or UI.
+/// The caller drives it — `start` enqueues, `take_next` hands out the
+/// single download slot (concurrency is 1, as in .NET, where the engine's
+/// static state makes parallel downloads corrupt each other), progress
+/// reports are copied in with `apply_progress`, and terminal outcomes are
+/// recorded with `complete`/`fail`/`cancel`, which also append to the
+/// newest-first history capped at 100 entries. Timestamps are supplied by
+/// the caller as already-formatted strings, so nothing here reads a clock.
+///
+/// Percentages are stored as tenths of a percent (`percentage_x10`,
+/// 0..=1000) so the one-decimal display values stay exact without floats.
+namespace bluestar.downloads.queue
+
+/// State of one job in the queue. Codes match the .NET enum order
+/// (`DownloadJobStatus`) so persisted history stays readable.
+@derive(Copy, Eq, Show)
+pub enum JobStatus {
+    Queued
+    Downloading
+    Paused
+    Completed
+    Failed
+    Canceled
+}
+
+/// Persisted numeric code of a status (Queued=0 .. Canceled=5).
+pub fn JobStatus.code(status: JobStatus) -> u64 {
+    match status {
+        .Queued => 0
+        .Downloading => 1
+        .Paused => 2
+        .Completed => 3
+        .Failed => 4
+        .Canceled => 5
+    }
+}
+
+/// Status from its persisted numeric code; unknown codes are `None`.
+pub fn JobStatus.from_code(code: u64) -> Option<JobStatus> {
+    match code {
+        0 => .Some(.Queued)
+        1 => .Some(.Downloading)
+        2 => .Some(.Paused)
+        3 => .Some(.Completed)
+        4 => .Some(.Failed)
+        5 => .Some(.Canceled)
+        _ => .None
+    }
+}
+
+/// Exact status name, as in history JSON and progress output.
+pub fn JobStatus.name(status: JobStatus) -> str {
+    match status {
+        .Queued => "Queued"
+        .Downloading => "Downloading"
+        .Paused => "Paused"
+        .Completed => "Completed"
+        .Failed => "Failed"
+        .Canceled => "Canceled"
+    }
+}
+
+/// True while the job holds or waits for the download slot.
+pub fn JobStatus.is_active(status: JobStatus) -> bool {
+    status is .Queued | .Downloading
+}
+
+/// Only a downloading job can pause; a queued job cannot (the .NET API
+/// refuses it too, even though its catch block contemplates the case).
+pub fn JobStatus.can_pause(status: JobStatus) -> bool {
+    status is .Downloading
+}
+
+/// Only a paused job can resume, keeping its displayed progress.
+pub fn JobStatus.can_resume(status: JobStatus) -> bool {
+    status is .Paused
+}
+
+/// Only a failed or canceled job can retry, resetting its progress.
+pub fn JobStatus.can_retry(status: JobStatus) -> bool {
+    status is .Failed | .Canceled
+}
+
+/// Queued, downloading and paused jobs can be canceled.
+pub fn JobStatus.can_cancel(status: JobStatus) -> bool {
+    status is .Queued | .Downloading | .Paused
+}
+
+/// Terminal jobs can be removed from the queue list.
+pub fn JobStatus.can_remove(status: JobStatus) -> bool {
+    status is .Completed | .Failed | .Canceled
+}
+
+/// One progress report from a download provider, mirroring the fields of
+/// the .NET `DownloadProgress` record the queue actually consumes.
+/// `phase` is the raw provider string ("Initializing", "Downloading",
+/// "Verifying", ...); normalization happens in `Job.operation_phase`.
+pub struct Progress {
+    pub total_bytes: u64
+    pub downloaded_bytes: u64
+    pub percentage_x10: u64
+    pub current_file: Option<str>
+    pub speed_bytes_per_sec: u64
+    pub eta_seconds: Option<u64>
+    pub phase: str
+}
+
+/// One job card in the queue. `phase` is the raw provider phase string
+/// (empty until the provider reports one); `percentage_x10` is tenths of
+/// a percent. `is_canceling` is the transient flag the .NET item shows
+/// while a cancel is in flight; reaching a terminal state clears it.
+pub struct Job {
+    pub instance_id: str
+    pub name: str
+    pub status: JobStatus
+    pub phase: str
+    pub percentage_x10: u64
+    pub downloaded_bytes: u64
+    pub total_bytes: u64
+    pub speed_bytes_per_sec: u64
+    pub eta_seconds: Option<u64>
+    pub status_message: str
+    pub error: Option<str>
+    pub is_canceling: bool
+}
+
+/// Pause is refused while a cancel is already in flight.
+pub fn Job.can_pause(job: Job) -> bool {
+    !job.is_canceling && job.status.can_pause()
+}
+
+/// Resume is refused while a cancel is already in flight.
+pub fn Job.can_resume(job: Job) -> bool {
+    !job.is_canceling && job.status.can_resume()
+}
+
+/// Normalized operation phase (`DownloadJobItem.OperationPhase`): a job
+/// that is not downloading reports its own status name; while downloading,
+/// `Initializing` becomes Preparing, `FetchingManifest` becomes Manifests,
+/// an unreported phase reads as Downloading, and every other raw phase
+/// passes through unchanged (including Extracting, which the friendly
+/// label layer does not know).
+pub fn Job.operation_phase(job: Job) -> str {
+    if !(job.status is .Downloading) {
+        return job.status.name()
+    }
+    match job.phase {
+        "" => "Downloading"
+        "Initializing" => "Preparing"
+        "FetchingManifest" => "Manifests"
+        _ => job.phase.clone()
+    }
+}
+
+/// True when the current operation is not the download itself; the GUI
+/// colors those bars differently (`IsNonDownloadOperation`).
+pub fn Job.is_non_download_operation(job: Job) -> bool {
+    match job.operation_phase() {
+        "Preparing" | "Manifests" | "Validating" | "Verifying" | "Installing" => true
+        _ => false
+    }
+}
+
+/// Localized replacements for the phase words `operation_label` shows
+/// instead of a speed. The defaults are the .NET fallback strings; a
+/// localized head passes its own.
+pub struct OperationLabels {
+    pub verifying: str
+    pub installing: str
+    pub manifests: str
+    pub preparing: str
+}
+
+/// The .NET fallback (English) operation labels.
+pub fn default_operation_labels() -> OperationLabels {
+    OperationLabels {
+        verifying: "Verifying",
+        installing: "Installing",
+        manifests: "Fetching manifests",
+        preparing: "Preparing",
+    }
+}
+
+/// What replaces the download speed outside the download phase
+/// (`DownloadJobItem.OperationLabel`): a phase word while preparing,
+/// fetching manifests, verifying or installing, the formatted speed
+/// otherwise (including queued/paused/terminal states, as in .NET).
+pub fn Job.operation_label_with(job: Job, labels: OperationLabels) -> str {
+    match job.operation_phase() {
+        "Validating" | "Verifying" => labels.verifying.clone()
+        "Installing" => labels.installing.clone()
+        "Manifests" => labels.manifests.clone()
+        "Preparing" => labels.preparing.clone()
+        _ => format_speed(job.speed_bytes_per_sec)
+    }
+}
+
+/// `operation_label_with` with the English fallback labels.
+pub fn Job.operation_label(job: Job) -> str {
+    job.operation_label_with(default_operation_labels())
+}
+
+/// Binary (1024-based) speed with one decimal, exactly the thresholds of
+/// `DownloadJobItem.FormattedSpeed`: strictly above 1 GiB/MiB/KiB moves up
+/// a unit, so 1024 B/s stays "1024 B/s" and 1 MiB/s reads "1024.0 KB/s".
+pub fn format_speed(bytes_per_sec: u64) -> str {
+    let gib: u64 = 1024 * 1024 * 1024
+    let mib: u64 = 1024 * 1024
+    if bytes_per_sec > gib {
+        let tenths = (bytes_per_sec * 10 + gib / 2) / gib
+        return "${tenths / 10}.${tenths % 10} GB/s"
+    }
+    if bytes_per_sec > mib {
+        let tenths = (bytes_per_sec * 10 + mib / 2) / mib
+        return "${tenths / 10}.${tenths % 10} MB/s"
+    }
+    if bytes_per_sec > 1024 {
+        let tenths = (bytes_per_sec * 10 + 512) / 1024
+        return "${tenths / 10}.${tenths % 10} KB/s"
+    }
+    "${bytes_per_sec} B/s"
+}
+
+/// ETA as `Xh Ym` / `Xm Ys` / `Xs`, an em dash when unknown
+/// (`DownloadJobItem.FormattedEta`).
+pub fn format_eta(eta_seconds: Option<u64>) -> str {
+    match eta_seconds {
+        .None => "—"
+        .Some(seconds) => {
+            if seconds >= 3600 {
+                "${seconds / 3600}h ${(seconds % 3600) / 60}m"
+            } else if seconds >= 60 {
+                "${seconds / 60}m ${seconds % 60}s"
+            } else {
+                "${seconds}s"
+            }
+        }
+    }
+}
+
+/// The CLI `--progress` line, byte for byte:
+/// `[Phase] pct%  label  downloaded/total bytes  message` with the
+/// percentage at one decimal and two spaces between the fields.
+pub fn Job.progress_line(job: Job) -> str {
+    let pct = job.percentage_x10
+    "[${job.operation_phase()}] ${pct / 10}.${pct % 10}%  ${job.operation_label()}  ${job.downloaded_bytes}/${job.total_bytes} bytes  ${job.status_message}"
+}
+
+/// One terminal entry in the history log, mirroring the persisted
+/// `DownloadLogEntry` DTO. `timestamp` is caller-formatted.
+pub struct HistoryEntry {
+    pub game_name: str
+    pub status: JobStatus
+    pub message: str
+    pub timestamp: str
+    pub instance_id: str
+}
+
+/// What `Queue.start` did, so the caller knows whether to spawn a runner.
+@derive(Copy, Eq, Show)
+pub enum StartOutcome {
+    /// A new job was created in Queued.
+    Enqueued
+    /// A queued or downloading job already exists; nothing changed.
+    AlreadyActive
+    /// A paused/failed/canceled/completed job was reset to Queued.
+    Reused
+}
+
+/// The queue itself: job cards in arrival order plus the terminal
+/// history, newest first, capped at 100 entries.
+pub struct Queue {
+    pub jobs: Vec<Job>
+    pub history: Vec<HistoryEntry>
+}
+
+pub fn Queue.new() -> Queue {
+    Queue { jobs: [], history: [] }
+}
+
+/// Copy of one job, or `None` when the instance has no job card.
+pub fn Queue.get(queue: Queue, instance_id: str) -> Option<Job> {
+    for job in queue.jobs {
+        if job.instance_id == instance_id {
+            return .Some(job.clone())
+        }
+    }
+    .None
+}
+
+priv fn Queue.index_of(queue: Queue, instance_id: str) -> Option<u64> {
+    for i in 0..queue.jobs.len() {
+        if queue.jobs[i].instance_id == instance_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Prepends a history entry and truncates to the newest 100, the cap the
+/// .NET history persistence applies.
+priv fn Queue.push_history(mut queue: Queue, entry: HistoryEntry) {
+    let kept: Vec<HistoryEntry> = [entry.clone()]
+    for old in queue.history {
+        if kept.len() < 100 {
+            kept.push(old.clone())
+        }
+    }
+    queue.history = move kept
+}
+
+priv fn Queue.record(mut queue: Queue, index: u64, status: JobStatus, message: str, timestamp: str) {
+    let entry = HistoryEntry {
+        game_name: queue.jobs[index].name.clone(),
+        status: status,
+        message: message.clone(),
+        timestamp: timestamp.clone(),
+        instance_id: queue.jobs[index].instance_id.clone(),
+    }
+    queue.push_history(entry)
+}
+
+/// Enqueues a download or restarts an existing job card
+/// (`StartDownloadAsync` without the runner): an active job is a no-op; a
+/// paused/failed/canceled/completed card is reused, clearing error and
+/// speed and resetting percentage/downloaded bytes — except a resume from
+/// Paused, which keeps the displayed progress. Total bytes are kept on
+/// reuse, as in .NET.
+pub fn Queue.start(mut queue: Queue, instance_id: str, name: str) -> StartOutcome {
+    if queue.index_of(instance_id) is .Some(index) {
+        if queue.jobs[index].status.is_active() {
+            return .AlreadyActive
+        }
+        let is_resume = queue.jobs[index].status is .Paused
+        queue.jobs[index].name = name.clone()
+        queue.jobs[index].error = .None
+        queue.jobs[index].speed_bytes_per_sec = 0
+        queue.jobs[index].eta_seconds = .None
+        queue.jobs[index].is_canceling = false
+        if !is_resume {
+            queue.jobs[index].percentage_x10 = 0
+            queue.jobs[index].downloaded_bytes = 0
+        }
+        queue.jobs[index].status = .Queued
+        queue.jobs[index].status_message = if is_resume {
+            "Resuming download..."
+        } else {
+            "Starting download..."
+        }
+        return .Reused
+    }
+    queue.jobs.push(Job {
+        instance_id: instance_id.clone(),
+        name: name.clone(),
+        status: .Queued,
+        phase: "",
+        percentage_x10: 0,
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        speed_bytes_per_sec: 0,
+        eta_seconds: .None,
+        status_message: "Starting download...",
+        error: .None,
+        is_canceling: false,
+    })
+    .Enqueued
+}
+
+/// Hands out the single download slot: when a job is already downloading
+/// this returns `None`; otherwise the first queued job moves to
+/// Downloading with raw phase Initializing and its instance id is
+/// returned for the caller to run. This is the pure form of the .NET
+/// `SemaphoreSlim(1, 1)` gate.
+pub fn Queue.take_next(mut queue: Queue) -> Option<str> {
+    for job in queue.jobs {
+        if job.status is .Downloading {
+            return .None
+        }
+    }
+    for i in 0..queue.jobs.len() {
+        if queue.jobs[i].status is .Queued {
+            queue.jobs[i].status = .Downloading
+            queue.jobs[i].phase = "Initializing"
+            return .Some(queue.jobs[i].instance_id.clone())
+        }
+    }
+    .None
+}
+
+/// Copies a provider progress report into the job, but only while it is
+/// downloading (late reports for a paused/canceled job are dropped, as in
+/// .NET). The status message becomes the current file when one is
+/// reported. Returns false when the report was not applied.
+pub fn Queue.apply_progress(mut queue: Queue, instance_id: str, progress: Progress) -> bool {
+    if queue.index_of(instance_id) is .Some(index) {
+        if !(queue.jobs[index].status is .Downloading) {
+            return false
+        }
+        queue.jobs[index].total_bytes = progress.total_bytes
+        queue.jobs[index].downloaded_bytes = progress.downloaded_bytes
+        queue.jobs[index].percentage_x10 = if progress.percentage_x10 > 1000 {
+            1000
+        } else {
+            progress.percentage_x10
+        }
+        queue.jobs[index].speed_bytes_per_sec = progress.speed_bytes_per_sec
+        queue.jobs[index].eta_seconds = progress.eta_seconds
+        queue.jobs[index].phase = progress.phase.clone()
+        if progress.current_file is .Some(file) {
+            if file.len() > 0 {
+                queue.jobs[index].status_message = file.clone()
+            }
+        }
+        return true
+    }
+    false
+}
+
+/// Pauses a downloading job: status Paused, speed zeroed, progress kept
+/// for the resume. The real stop is the caller's cancellation; resuming
+/// relies on provider state, exactly as in .NET. A queued job cannot
+/// pause. Returns false when nothing changed.
+pub fn Queue.pause(mut queue: Queue, instance_id: str) -> bool {
+    if queue.index_of(instance_id) is .Some(index) {
+        if !queue.jobs[index].can_pause() {
+            return false
+        }
+        queue.jobs[index].status = .Paused
+        queue.jobs[index].status_message = "Paused, click Resume to continue"
+        queue.jobs[index].speed_bytes_per_sec = 0
+        queue.jobs[index].eta_seconds = .None
+        return true
+    }
+    false
+}
+
+/// The provider stopped because the user paused: a downloading job settles
+/// into Paused with no history entry (a pause is not a cancellation).
+pub fn Queue.paused_by_cancel(mut queue: Queue, instance_id: str) -> bool {
+    if queue.index_of(instance_id) is .Some(index) {
+        if !(queue.jobs[index].status is .Downloading) {
+            return false
+        }
+        queue.jobs[index].status = .Paused
+        queue.jobs[index].status_message = "Paused, click Resume to continue"
+        queue.jobs[index].speed_bytes_per_sec = 0
+        queue.jobs[index].eta_seconds = .None
+        queue.jobs[index].is_canceling = false
+        return true
+    }
+    false
+}
+
+/// Resumes a paused job back to Queued, keeping percentage and bytes.
+pub fn Queue.resume(mut queue: Queue, instance_id: str) -> bool {
+    if queue.index_of(instance_id) is .Some(index) {
+        if !queue.jobs[index].can_resume() {
+            return false
+        }
+        let name = queue.jobs[index].name.clone()
+        queue.start(instance_id, name)
+        return true
+    }
+    false
+}
+
+/// Retries a failed or canceled job back to Queued, resetting progress.
+pub fn Queue.retry(mut queue: Queue, instance_id: str) -> bool {
+    if queue.index_of(instance_id) is .Some(index) {
+        if !queue.jobs[index].status.can_retry() {
+            return false
+        }
+        let name = queue.jobs[index].name.clone()
+        queue.start(instance_id, name)
+        return true
+    }
+    false
+}
+
+/// Cancels a queued, paused or downloading job: status Canceled, speed
+/// zeroed, and a history entry is recorded. Terminal or unknown jobs
+/// return false (a CLI that treats cancel-without-job as success handles
+/// that above this layer). Undoing instance state and deleting work
+/// directories is the caller's job, as is stopping the provider.
+pub fn Queue.cancel(mut queue: Queue, instance_id: str, timestamp: str) -> bool {
+    if queue.index_of(instance_id) is .Some(index) {
+        if !queue.jobs[index].status.can_cancel() {
+            return false
+        }
+        queue.jobs[index].status = .Canceled
+        queue.jobs[index].status_message = "Canceled"
+        queue.jobs[index].speed_bytes_per_sec = 0
+        queue.jobs[index].eta_seconds = .None
+        queue.jobs[index].is_canceling = false
+        queue.record(index, .Canceled, "Canceled", timestamp)
+        return true
+    }
+    false
+}
+
+/// Marks the downloading job completed at 100%, removes its card from the
+/// queue (it lives on only in history, as in .NET) and records the
+/// history entry with the formatted total size.
+pub fn Queue.complete(mut queue: Queue, instance_id: str, timestamp: str) -> bool {
+    if queue.index_of(instance_id) is .Some(index) {
+        if !(queue.jobs[index].status is .Downloading) {
+            return false
+        }
+        queue.jobs[index].status = .Completed
+        queue.jobs[index].phase = "Completed"
+        queue.jobs[index].percentage_x10 = 1000
+        queue.jobs[index].speed_bytes_per_sec = 0
+        queue.jobs[index].eta_seconds = .None
+        queue.jobs[index].is_canceling = false
+        let total = queue.jobs[index].total_bytes
+        let size = if total > 0 { format_bytes(total) } else { "—" }
+        queue.record(
+            index,
+            .Completed,
+            "Downloaded successfully (${size})",
+            timestamp,
+        )
+        let kept: Vec<Job> = []
+        for job in queue.jobs {
+            if job.instance_id != instance_id {
+                kept.push(job.clone())
+            }
+        }
+        queue.jobs = move kept
+        return true
+    }
+    false
+}
+
+/// Fails a non-terminal job: status Failed, error detail kept on the card
+/// and a history entry recorded. `internal_cancellation` marks the case
+/// where the provider aborted on its own (manifest/chunk/CDN failure
+/// signalled as a cancellation nobody requested): that is a failure, not
+/// a user cancel, and the history message says so.
+pub fn Queue.fail(
+    mut queue: Queue,
+    instance_id: str,
+    message: str,
+    internal_cancellation: bool,
+    timestamp: str,
+) -> bool {
+    if queue.index_of(instance_id) is .Some(index) {
+        if queue.jobs[index].status.can_remove() {
+            return false
+        }
+        queue.jobs[index].status = .Failed
+        queue.jobs[index].status_message = "Failed"
+        queue.jobs[index].error = .Some(message.clone())
+        queue.jobs[index].speed_bytes_per_sec = 0
+        queue.jobs[index].eta_seconds = .None
+        queue.jobs[index].is_canceling = false
+        let history_message = if internal_cancellation {
+            "Download aborted: ${message}"
+        } else {
+            "Error: ${message}"
+        }
+        queue.record(index, .Failed, history_message, timestamp)
+        return true
+    }
+    false
+}
+
+/// Removes terminal job cards and, as a .NET quirk, also purges the
+/// Completed entries from history. Returns how many job cards were
+/// removed (history purges are not counted).
+pub fn Queue.clear_completed(mut queue: Queue) -> u64 {
+    let kept_history: Vec<HistoryEntry> = []
+    for entry in queue.history {
+        if !(entry.status is .Completed) {
+            kept_history.push(entry.clone())
+        }
+    }
+    queue.history = move kept_history
+    let kept: Vec<Job> = []
+    let removed: u64 = 0
+    for job in queue.jobs {
+        if job.status is .Completed {
+            removed += 1
+        } else {
+            kept.push(job.clone())
+        }
+    }
+    queue.jobs = move kept
+    removed
+}
+
+/// Clears the whole history and every terminal job card. This mirrors
+/// the .NET `ClearHistory`, which is literally `ClearAll`: it removes
+/// failed/canceled cards too, not just the log. Returns how many job
+/// cards were removed.
+pub fn Queue.clear_history(mut queue: Queue) -> u64 {
+    queue.history = []
+    let kept: Vec<Job> = []
+    let removed: u64 = 0
+    for job in queue.jobs {
+        if job.status.can_remove() {
+            removed += 1
+        } else {
+            kept.push(job.clone())
+        }
+    }
+    queue.jobs = move kept
+    removed
+}
+
+/// Removes one terminal job card. Active and paused jobs are refused:
+/// cancel first, then remove.
+pub fn Queue.remove_job(mut queue: Queue, instance_id: str) -> bool {
+    if queue.index_of(instance_id) is .Some(index) {
+        if !queue.jobs[index].status.can_remove() {
+            return false
+        }
+        let kept: Vec<Job> = []
+        for job in queue.jobs {
+            if job.instance_id != instance_id {
+                kept.push(job.clone())
+            }
+        }
+        queue.jobs = move kept
+        return true
+    }
+    false
+}
+
+/// Human byte size with the `FormatBytes` thresholds: GB with two
+/// decimals above 1 GiB, MB with one decimal above 1 MiB, whole KB
+/// otherwise (so small sizes read "0 KB", as in .NET).
+pub fn format_bytes(bytes: u64) -> str {
+    let gib: u64 = 1024 * 1024 * 1024
+    let mib: u64 = 1024 * 1024
+    if bytes > gib {
+        let hundredths = (bytes * 100 + gib / 2) / gib
+        let frac = hundredths % 100
+        let frac_text = if frac < 10 { "0${frac}" } else { "${frac}" }
+        return "${hundredths / 100}.${frac_text} GB"
+    }
+    if bytes > mib {
+        let tenths = (bytes * 10 + mib / 2) / mib
+        return "${tenths / 10}.${tenths % 10} MB"
+    }
+    "${(bytes + 512) / 1024} KB"
+}
+
+/// Whether downloads may run at `now_min` (minutes since midnight) under
+/// a schedule window: disabled, or a zero-length window, always allows;
+/// a window whose end is before its start crosses midnight. The end
+/// minute itself is outside, as in `IsWithinScheduleWindow`.
+pub fn within_schedule_window(enabled: bool, start_min: u64, end_min: u64, now_min: u64) -> bool {
+    if !enabled {
+        return true
+    }
+    if start_min == end_min {
+        return true
+    }
+    if start_min < end_min {
+        now_min >= start_min && now_min < end_min
+    } else {
+        now_min >= start_min || now_min < end_min
+    }
+}
+
+/// Sliding 4-second window of cumulative byte samples, the engine's
+/// speed estimator: samples older than the window are dropped (always
+/// keeping at least two), and the rate is the byte delta between the
+/// oldest and newest sample over their time delta.
+pub struct SpeedWindow {
+    pub samples: Vec<(u64, u64)>
+}
+
+pub fn SpeedWindow.new() -> SpeedWindow {
+    SpeedWindow { samples: [] }
+}
+
+/// Records a cumulative byte count at `t_ms` and prunes samples that
+/// fell out of the 4000 ms window.
+pub fn SpeedWindow.push(mut window: SpeedWindow, t_ms: u64, total_bytes: u64) {
+    window.samples.push((t_ms, total_bytes))
+    let cutoff = if t_ms > 4000 { t_ms - 4000 } else { 0 }
+    let kept: Vec<(u64, u64)> = []
+    for i in 0..window.samples.len() {
+        let remaining = window.samples.len() - i
+        if window.samples[i].0 >= cutoff || remaining <= 2 {
+            kept.push(window.samples[i])
+        }
+    }
+    window.samples = move kept
+}
+
+/// Bytes per second over the window at `t_ms`. Zero until two samples
+/// span more than 50 ms (the engine's noise floor) or when the counter
+/// went backwards. Samples past the window edge still count until the
+/// next push prunes them, matching the engine, which only prunes on
+/// enqueue.
+pub fn SpeedWindow.speed(window: SpeedWindow, t_ms: u64) -> u64 {
+    if window.samples.len() < 2 {
+        return 0
+    }
+    let first = window.samples[0]
+    let last = window.samples[window.samples.len() - 1]
+    if last.0 <= first.0 || last.1 < first.1 {
+        return 0
+    }
+    let elapsed_ms = last.0 - first.0
+    if elapsed_ms <= 50 {
+        return 0
+    }
+    (last.1 - first.1) * 1000 / elapsed_ms
+}
+
+/// Seconds remaining at the current speed, or `None` when there is no
+/// speed or nothing left to download. Note the .NET ETA divides
+/// remaining installed bytes by compressed network speed; callers that
+/// want that parity pass those two quantities as-is.
+pub fn eta_seconds(downloaded_bytes: u64, total_bytes: u64, speed_bytes_per_sec: u64) -> Option<u64> {
+    if speed_bytes_per_sec == 0 || total_bytes <= downloaded_bytes {
+        return .None
+    }
+    .Some((total_bytes - downloaded_bytes) / speed_bytes_per_sec)
+}
+
+/// Token-bucket bandwidth limiter (`DownloadBandwidthLimiter`): the rate
+/// is KB/s × 1024, the burst allowance is max(rate/2, 64 KiB), and a
+/// caller that must wait is told for how long, clamped to 10..=500 ms,
+/// then asks again. A rate of 0 means unlimited. Time is supplied by the
+/// caller in milliseconds; nothing here sleeps.
+pub struct BandwidthLimiter {
+    pub rate_bytes_per_sec: u64
+    pub tokens: u64
+    pub last_ms: u64
+}
+
+/// Limiter for a `MaxDownloadSpeedKbps`-style setting (0 = unlimited).
+pub fn BandwidthLimiter.new(kbps: u64) -> BandwidthLimiter {
+    BandwidthLimiter { rate_bytes_per_sec: kbps * 1024, tokens: 0, last_ms: 0 }
+}
+
+/// Burst allowance: half a second of rate, at least 64 KiB.
+pub fn BandwidthLimiter.burst(limiter: BandwidthLimiter) -> u64 {
+    let half = limiter.rate_bytes_per_sec / 2
+    if half > 64 * 1024 { half } else { 64 * 1024 }
+}
+
+/// Hot-changes the rate while a download runs, capping banked tokens at
+/// the new burst.
+pub fn BandwidthLimiter.set_kbps(mut limiter: BandwidthLimiter, kbps: u64) {
+    limiter.rate_bytes_per_sec = kbps * 1024
+    if limiter.tokens > limiter.burst() {
+        limiter.tokens = limiter.burst()
+    }
+}
+
+/// Asks permission for `bytes` at `now_ms`: returns 0 when the bytes may
+/// go now (tokens are spent), otherwise the milliseconds to wait before
+/// asking again, clamped to 10..=500. On a wait the bucket is emptied,
+/// exactly as the .NET limiter does, so the refill during the wait is
+/// what the next call spends.
+pub fn BandwidthLimiter.wait_ms(mut limiter: BandwidthLimiter, now_ms: u64, bytes: u64) -> u64 {
+    if bytes == 0 || limiter.rate_bytes_per_sec == 0 {
+        return 0
+    }
+    let rate = limiter.rate_bytes_per_sec
+    let burst = limiter.burst()
+    let elapsed_ms = if now_ms > limiter.last_ms {
+        now_ms - limiter.last_ms
+    } else {
+        0
+    }
+    limiter.last_ms = now_ms
+    // Refill, capped at the burst; the early branch keeps the multiply
+    // from overflowing after a long idle gap.
+    if elapsed_ms >= burst * 1000 / rate + 1 {
+        limiter.tokens = burst
+    } else {
+        let refill = elapsed_ms * rate / 1000
+        limiter.tokens = if limiter.tokens + refill > burst {
+            burst
+        } else {
+            limiter.tokens + refill
+        }
+    }
+    if limiter.tokens >= bytes {
+        limiter.tokens -= bytes
+        return 0
+    }
+    let deficit = bytes - limiter.tokens
+    limiter.tokens = 0
+    let delay = (deficit * 1000 + rate - 1) / rate
+    if delay < 10 {
+        10
+    } else if delay > 500 {
+        500
+    } else {
+        delay
+    }
+}
+
+/// DirectHttp progress scaled to the whole operation, in tenths of a
+/// percent: the download itself fills 0..=85%, SHA-256 verification sits
+/// at 88%, extraction at 92% and the installed archive at 100%. Any
+/// other stage string is treated as the download stage.
+pub fn direct_http_percentage_x10(stage: str, downloaded_bytes: u64, total_bytes: u64) -> u64 {
+    match stage {
+        "Verifying" => 880
+        "Extracting" => 920
+        "Installing" | "Completed" => 1000
+        _ => {
+            if total_bytes == 0 {
+                0
+            } else {
+                let scaled = downloaded_bytes * 850 / total_bytes
+                if scaled > 850 { 850 } else { scaled }
+            }
+        }
+    }
+}
+
+test "status codes, names and flags match the .NET enum" {
+    assert JobStatus.Queued.code() == 0
+    assert JobStatus.Downloading.code() == 1
+    assert JobStatus.Paused.code() == 2
+    assert JobStatus.Completed.code() == 3
+    assert JobStatus.Failed.code() == 4
+    assert JobStatus.Canceled.code() == 5
+    assert JobStatus.from_code(4) == .Some(.Failed)
+    assert JobStatus.from_code(6) == .None
+    assert JobStatus.Canceled.name() == "Canceled"
+    assert JobStatus.Queued.is_active()
+    assert JobStatus.Downloading.is_active()
+    assert !JobStatus.Paused.is_active()
+    assert JobStatus.Downloading.can_pause()
+    assert !JobStatus.Queued.can_pause()
+    assert JobStatus.Paused.can_resume()
+    assert !JobStatus.Downloading.can_resume()
+    assert JobStatus.Failed.can_retry()
+    assert JobStatus.Canceled.can_retry()
+    assert !JobStatus.Completed.can_retry()
+    assert JobStatus.Queued.can_cancel()
+    assert JobStatus.Paused.can_cancel()
+    assert !JobStatus.Completed.can_cancel()
+    assert JobStatus.Completed.can_remove()
+    assert JobStatus.Failed.can_remove()
+    assert !JobStatus.Paused.can_remove()
+}
+
+test "start enqueues once and refuses duplicates while active" {
+    let queue = Queue.new()
+    assert queue.start("a", "Game A") == .Enqueued
+    assert queue.start("a", "Game A") == .AlreadyActive
+    assert queue.jobs.len() == 1
+    assert queue.take_next() == .Some("a")
+    assert queue.start("a", "Game A") == .AlreadyActive
+    if queue.get("a") is .Some(job) {
+        assert job.status == .Downloading
+        assert job.phase == "Initializing"
+        assert job.operation_phase() == "Preparing"
+    }
+}
+
+test "take_next enforces a single download slot in arrival order" {
+    let queue = Queue.new()
+    queue.start("a", "Game A")
+    queue.start("b", "Game B")
+    assert queue.take_next() == .Some("a")
+    assert queue.take_next() == .None
+    assert queue.pause("a")
+    assert queue.take_next() == .Some("b")
+    assert queue.take_next() == .None
+    assert queue.resume("a")
+    assert queue.take_next() == .None
+    assert queue.complete("b", "t1")
+    assert queue.take_next() == .Some("a")
+    assert queue.take_next() == .None
+}
+
+test "apply_progress only lands while downloading" {
+    let queue = Queue.new()
+    queue.start("a", "Game A")
+    let progress = Progress {
+        total_bytes: 2000,
+        downloaded_bytes: 500,
+        percentage_x10: 250,
+        current_file: .Some("file.bin"),
+        speed_bytes_per_sec: 1024,
+        eta_seconds: .Some(2),
+        phase: "Downloading",
+    }
+    assert !queue.apply_progress("a", progress.clone())
+    assert !queue.apply_progress("missing", progress.clone())
+    queue.take_next()
+    assert queue.apply_progress("a", progress.clone())
+    if queue.get("a") is .Some(job) {
+        assert job.percentage_x10 == 250
+        assert job.downloaded_bytes == 500
+        assert job.total_bytes == 2000
+        assert job.status_message == "file.bin"
+        assert job.eta_seconds == .Some(2)
+    }
+    let no_file = Progress {
+        total_bytes: 2000,
+        downloaded_bytes: 600,
+        percentage_x10: 1234,
+        current_file: .None,
+        speed_bytes_per_sec: 0,
+        eta_seconds: .None,
+        phase: "Verifying",
+    }
+    assert queue.apply_progress("a", no_file)
+    if queue.get("a") is .Some(job) {
+        assert job.percentage_x10 == 1000
+        assert job.status_message == "file.bin"
+        assert job.operation_phase() == "Verifying"
+    }
+    queue.pause("a")
+    assert !queue.apply_progress("a", progress)
+}
+
+test "pause guards, resume keeps progress, retry resets it" {
+    let queue = Queue.new()
+    queue.start("a", "Game A")
+    assert !queue.pause("a")
+    assert !queue.resume("a")
+    assert !queue.retry("a")
+    queue.take_next()
+    queue.apply_progress("a", Progress {
+        total_bytes: 1000,
+        downloaded_bytes: 400,
+        percentage_x10: 400,
+        current_file: .None,
+        speed_bytes_per_sec: 2048,
+        eta_seconds: .Some(1),
+        phase: "Downloading",
+    })
+    assert queue.pause("a")
+    if queue.get("a") is .Some(job) {
+        assert job.status == .Paused
+        assert job.speed_bytes_per_sec == 0
+        assert job.percentage_x10 == 400
+    }
+    assert queue.resume("a")
+    if queue.get("a") is .Some(job) {
+        assert job.status == .Queued
+        assert job.percentage_x10 == 400
+        assert job.downloaded_bytes == 400
+        assert job.status_message == "Resuming download..."
+    }
+    queue.take_next()
+    assert queue.fail("a", "boom", false, "t1")
+    assert !queue.resume("a")
+    assert queue.retry("a")
+    if queue.get("a") is .Some(job) {
+        assert job.status == .Queued
+        assert job.percentage_x10 == 0
+        assert job.downloaded_bytes == 0
+        assert job.total_bytes == 1000
+        assert job.error == .None
+    }
+}
+
+test "reuse after cancel resets, reuse after pause does not" {
+    let queue = Queue.new()
+    queue.start("a", "Game A")
+    queue.take_next()
+    queue.apply_progress("a", Progress {
+        total_bytes: 1000,
+        downloaded_bytes: 900,
+        percentage_x10: 900,
+        current_file: .None,
+        speed_bytes_per_sec: 10,
+        eta_seconds: .None,
+        phase: "Downloading",
+    })
+    assert queue.cancel("a", "t1")
+    assert queue.start("a", "Game A") == .Reused
+    if queue.get("a") is .Some(job) {
+        assert job.percentage_x10 == 0
+        assert job.downloaded_bytes == 0
+        assert job.status_message == "Starting download..."
+    }
+    queue.take_next()
+    queue.apply_progress("a", Progress {
+        total_bytes: 1000,
+        downloaded_bytes: 300,
+        percentage_x10: 300,
+        current_file: .None,
+        speed_bytes_per_sec: 10,
+        eta_seconds: .None,
+        phase: "Downloading",
+    })
+    queue.pause("a")
+    assert queue.start("a", "Game A") == .Reused
+    if queue.get("a") is .Some(job) {
+        assert job.percentage_x10 == 300
+        assert job.downloaded_bytes == 300
+    }
+}
+
+test "cancel records history and refuses terminal or unknown jobs" {
+    let queue = Queue.new()
+    assert !queue.cancel("missing", "t0")
+    queue.start("a", "Game A")
+    assert queue.cancel("a", "t1")
+    assert !queue.cancel("a", "t2")
+    assert queue.history.len() == 1
+    assert queue.history[0].status == .Canceled
+    assert queue.history[0].message == "Canceled"
+    assert queue.history[0].game_name == "Game A"
+    assert queue.history[0].instance_id == "a"
+    assert queue.history[0].timestamp == "t1"
+    queue.start("b", "Game B")
+    queue.take_next()
+    assert queue.cancel("b", "t3")
+    assert queue.history.len() == 2
+    assert queue.history[0].instance_id == "b"
+}
+
+test "complete removes the card, caps history at 100 newest first" {
+    let queue = Queue.new()
+    for i in 0..105 {
+        let id = "game-${i}"
+        queue.start(id, "Game ${i}")
+        assert queue.take_next() == .Some(id.clone())
+        queue.apply_progress(id, Progress {
+            total_bytes: 2048,
+            downloaded_bytes: 2048,
+            percentage_x10: 990,
+            current_file: .None,
+            speed_bytes_per_sec: 5,
+            eta_seconds: .None,
+            phase: "Downloading",
+        })
+        assert queue.complete(id, "t${i}")
+    }
+    assert queue.jobs.len() == 0
+    assert queue.history.len() == 100
+    assert queue.history[0].instance_id == "game-104"
+    assert queue.history[99].instance_id == "game-5"
+    assert queue.history[0].status == .Completed
+    assert queue.history[0].message == "Downloaded successfully (2 KB)"
+    assert !queue.complete("game-104", "t")
+}
+
+test "fail distinguishes internal cancellation and guards terminals" {
+    let queue = Queue.new()
+    queue.start("a", "Game A")
+    queue.take_next()
+    assert queue.fail("a", "chunk missing", true, "t1")
+    assert queue.history[0].status == .Failed
+    assert queue.history[0].message == "Download aborted: chunk missing"
+    if queue.get("a") is .Some(job) {
+        assert job.status == .Failed
+        assert job.error == .Some("chunk missing")
+        assert job.speed_bytes_per_sec == 0
+    }
+    assert !queue.fail("a", "again", false, "t2")
+    queue.start("b", "Game B")
+    assert queue.fail("b", "no space", false, "t3")
+    assert queue.history[0].message == "Error: no space"
+    assert !queue.fail("missing", "x", false, "t4")
+}
+
+test "paused_by_cancel leaves no history" {
+    let queue = Queue.new()
+    queue.start("a", "Game A")
+    assert !queue.paused_by_cancel("a")
+    queue.take_next()
+    assert queue.paused_by_cancel("a")
+    assert queue.history.len() == 0
+    if queue.get("a") is .Some(job) {
+        assert job.status == .Paused
+        assert job.speed_bytes_per_sec == 0
+    }
+}
+
+test "clear_completed purges completed history too" {
+    let queue = Queue.new()
+    queue.start("a", "Game A")
+    queue.take_next()
+    queue.complete("a", "t1")
+    queue.start("b", "Game B")
+    queue.fail("b", "boom", false, "t2")
+    queue.start("c", "Game C")
+    queue.cancel("c", "t3")
+    assert queue.clear_completed() == 0
+    assert queue.history.len() == 2
+    assert queue.history[0].status == .Canceled
+    assert queue.history[1].status == .Failed
+    assert queue.jobs.len() == 2
+    // A completed card cannot arise through this API (complete removes
+    // it), but a restored queue may hold one; clearing counts it.
+    let restored = Queue {
+        jobs: [Job {
+            instance_id: "d",
+            name: "Game D",
+            status: .Completed,
+            phase: "Completed",
+            percentage_x10: 1000,
+            downloaded_bytes: 10,
+            total_bytes: 10,
+            speed_bytes_per_sec: 0,
+            eta_seconds: .None,
+            status_message: "Completed",
+            error: .None,
+            is_canceling: false,
+        }],
+        history: [HistoryEntry {
+            game_name: "Game D",
+            status: .Completed,
+            message: "Downloaded successfully (0 KB)",
+            timestamp: "t4",
+            instance_id: "d",
+        }],
+    }
+    assert restored.clear_completed() == 1
+    assert restored.jobs.len() == 0
+    assert restored.history.len() == 0
+    assert queue.clear_history() == 2
+    assert queue.history.len() == 0
+    assert queue.jobs.len() == 0
+}
+
+test "remove_job only takes terminal cards" {
+    let queue = Queue.new()
+    queue.start("a", "Game A")
+    assert !queue.remove_job("a")
+    queue.take_next()
+    assert !queue.remove_job("a")
+    queue.pause("a")
+    assert !queue.remove_job("a")
+    queue.cancel("a", "t1")
+    assert queue.remove_job("a")
+    assert !queue.remove_job("a")
+    assert queue.jobs.len() == 0
+    assert queue.history.len() == 1
+}
+
+test "schedule window handles disabled, empty and overnight ranges" {
+    assert within_schedule_window(false, 600, 700, 0)
+    assert within_schedule_window(true, 600, 600, 0)
+    assert within_schedule_window(true, 600, 700, 600)
+    assert within_schedule_window(true, 600, 700, 699)
+    assert !within_schedule_window(true, 600, 700, 700)
+    assert !within_schedule_window(true, 600, 700, 599)
+    // 22:00 -> 06:00 crosses midnight.
+    assert within_schedule_window(true, 1320, 360, 1320)
+    assert within_schedule_window(true, 1320, 360, 1439)
+    assert within_schedule_window(true, 1320, 360, 0)
+    assert within_schedule_window(true, 1320, 360, 359)
+    assert !within_schedule_window(true, 1320, 360, 360)
+    assert !within_schedule_window(true, 1320, 360, 720)
+}
+
+test "speed window rates the last four seconds" {
+    let window = SpeedWindow.new()
+    assert window.speed(0) == 0
+    window.push(0, 0)
+    assert window.speed(0) == 0
+    window.push(1000, 2000)
+    assert window.speed(1000) == 2000
+    window.push(2000, 6000)
+    assert window.speed(2000) == 3000
+    // At t=6000 the t=0 and t=1000 samples fall out of the window; the
+    // rate is measured from the oldest surviving sample.
+    window.push(6000, 14000)
+    assert window.samples.len() == 2
+    assert window.speed(6000) == 2000
+    // Samples closer than the 50 ms floor report no speed.
+    let fast = SpeedWindow.new()
+    fast.push(0, 0)
+    fast.push(50, 5000)
+    assert fast.speed(50) == 0
+    fast.push(51, 5100)
+    assert fast.speed(51) == 100000
+}
+
+test "eta needs speed and remaining bytes" {
+    assert eta_seconds(0, 1000, 0) == .None
+    assert eta_seconds(1000, 1000, 10) == .None
+    assert eta_seconds(1500, 1000, 10) == .None
+    assert eta_seconds(0, 1000, 250) == .Some(4)
+    assert eta_seconds(999, 1000, 250) == .Some(0)
+}
+
+test "bandwidth limiter bursts, waits and clamps like .NET" {
+    let unlimited = BandwidthLimiter.new(0)
+    assert unlimited.wait_ms(0, 1000000) == 0
+    // 100 KB/s: rate 102400 B/s, burst max(51200, 65536) = 65536.
+    let limiter = BandwidthLimiter.new(100)
+    assert limiter.rate_bytes_per_sec == 102400
+    assert limiter.burst() == 65536
+    // First call after a long idle gap has a full burst banked.
+    assert limiter.wait_ms(100000, 65536) == 0
+    assert limiter.tokens == 0
+    // Empty bucket: 10240 bytes at 102400 B/s is a 100 ms wait.
+    assert limiter.wait_ms(100000, 10240) == 100
+    // After waiting, the refill covers the same request.
+    assert limiter.wait_ms(100100, 10240) == 0
+    // A huge deficit clamps to the 500 ms ceiling...
+    assert limiter.wait_ms(100100, 10000000) == 500
+    // ...and a tiny one to the 10 ms floor.
+    let slow = BandwidthLimiter.new(1)
+    assert slow.wait_ms(100000, 65536) == 0
+    assert slow.wait_ms(100000, 1) == 10
+    // Hot change caps banked tokens at the new burst.
+    let hot = BandwidthLimiter.new(10000)
+    assert hot.wait_ms(1000000, 1) == 0
+    hot.set_kbps(10)
+    assert hot.rate_bytes_per_sec == 10240
+    assert hot.tokens == 65536
+    assert hot.wait_ms(1000000, 0) == 0
+}
+
+test "operation phase and label follow the .NET normalization" {
+    let queue = Queue.new()
+    queue.start("a", "Game A")
+    if queue.get("a") is .Some(job) {
+        assert job.operation_phase() == "Queued"
+        assert !job.is_non_download_operation()
+        assert job.operation_label() == "0 B/s"
+    }
+    queue.take_next()
+    if queue.get("a") is .Some(job) {
+        assert job.operation_phase() == "Preparing"
+        assert job.is_non_download_operation()
+        assert job.operation_label() == "Preparing"
+    }
+    let phases: Vec<(str, str, str, bool)> = [
+        ("FetchingManifest", "Manifests", "Fetching manifests", true),
+        ("Downloading", "Downloading", "1.5 KB/s", false),
+        ("Verifying", "Verifying", "Verifying", true),
+        ("Validating", "Validating", "Verifying", true),
+        ("Extracting", "Extracting", "1.5 KB/s", false),
+        ("Installing", "Installing", "Installing", true),
+        ("", "Downloading", "1.5 KB/s", false),
+    ]
+    for (raw, phase, label, non_download) in phases {
+        queue.apply_progress("a", Progress {
+            total_bytes: 1000,
+            downloaded_bytes: 500,
+            percentage_x10: 500,
+            current_file: .None,
+            speed_bytes_per_sec: 1536,
+            eta_seconds: .None,
+            phase: raw.clone(),
+        })
+        if queue.get("a") is .Some(job) {
+            assert job.operation_phase() == phase
+            assert job.operation_label() == label
+            assert job.is_non_download_operation() == non_download
+        }
+    }
+    queue.pause("a")
+    if queue.get("a") is .Some(job) {
+        assert job.operation_phase() == "Paused"
+    }
+}
+
+test "speed and eta formatting match the .NET thresholds" {
+    assert format_speed(0) == "0 B/s"
+    assert format_speed(1024) == "1024 B/s"
+    assert format_speed(1536) == "1.5 KB/s"
+    assert format_speed(1024 * 1024) == "1024.0 KB/s"
+    assert format_speed(1536 * 1024) == "1.5 MB/s"
+    assert format_speed(1024 * 1024 * 1024) == "1024.0 MB/s"
+    assert format_speed(1536 * 1024 * 1024) == "1.5 GB/s"
+    assert format_eta(.None) == "—"
+    assert format_eta(.Some(0)) == "0s"
+    assert format_eta(.Some(59)) == "59s"
+    assert format_eta(.Some(60)) == "1m 0s"
+    assert format_eta(.Some(125)) == "2m 5s"
+    assert format_eta(.Some(3600)) == "1h 0m"
+    assert format_eta(.Some(7380)) == "2h 3m"
+    assert format_bytes(0) == "0 KB"
+    assert format_bytes(2048) == "2 KB"
+    assert format_bytes(1536 * 1024) == "1.5 MB"
+    assert format_bytes(1536 * 1024 * 1024) == "1.50 GB"
+}
+
+test "progress line is the exact CLI format" {
+    let queue = Queue.new()
+    queue.start("a", "Game A")
+    queue.take_next()
+    queue.apply_progress("a", Progress {
+        total_bytes: 2000,
+        downloaded_bytes: 500,
+        percentage_x10: 250,
+        current_file: .Some("file.bin"),
+        speed_bytes_per_sec: 1536,
+        eta_seconds: .Some(1),
+        phase: "Downloading",
+    })
+    if queue.get("a") is .Some(job) {
+        assert job.progress_line() == "[Downloading] 25.0%  1.5 KB/s  500/2000 bytes  file.bin"
+    }
+    queue.apply_progress("a", Progress {
+        total_bytes: 2000,
+        downloaded_bytes: 2000,
+        percentage_x10: 880,
+        current_file: .Some("Verifying SHA-256 checksum..."),
+        speed_bytes_per_sec: 0,
+        eta_seconds: .None,
+        phase: "Verifying",
+    })
+    if queue.get("a") is .Some(job) {
+        assert job.progress_line()
+            == "[Verifying] 88.0%  Verifying  2000/2000 bytes  Verifying SHA-256 checksum..."
+    }
+}
+
+test "direct http percentage scales download to 85 percent" {
+    assert direct_http_percentage_x10("Downloading", 0, 1000) == 0
+    assert direct_http_percentage_x10("Downloading", 500, 1000) == 425
+    assert direct_http_percentage_x10("Downloading", 1000, 1000) == 850
+    assert direct_http_percentage_x10("Downloading", 2000, 1000) == 850
+    assert direct_http_percentage_x10("Downloading", 10, 0) == 0
+    assert direct_http_percentage_x10("Verifying", 1000, 1000) == 880
+    assert direct_http_percentage_x10("Extracting", 1000, 1000) == 920
+    assert direct_http_percentage_x10("Installing", 1000, 1000) == 1000
+}

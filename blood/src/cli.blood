@@ -6,9 +6,12 @@
 ///
 /// `help`, `version`, `doctor`, the storage reading commands
 /// (`instances list`, `instances show`, `depots list`, `dlc list`,
-/// `settings show`) and the local catalog commands (`catalog search`,
+/// `settings show`), the local catalog commands (`catalog search`,
 /// `catalog show`, `catalog explore`, over `catalog.db` through
-/// `bluestar.catalog`) are ported. Every other known command answers a
+/// `bluestar.catalog`) and the download surface that does not need the
+/// depot engine (`downloads list`, `downloads history`,
+/// `downloads clear-completed`, pause/resume/retry/cancel no-op
+/// parity, and `downloads start` validation) are ported. Every other known command answers a
 /// structured `not_ported` error with a non-zero exit code: a command
 /// that does not exist yet in Blood never reports false success.
 ///
@@ -77,6 +80,14 @@ pub struct Context {
     pub catalog_snapshot_version: Option<str>
     /// Current Unix time (seconds, UTC) for release-window queries.
     pub now_unix: i64
+    /// Download history snapshot loaded from
+    /// `<appData>/download_history.json` (newest first). The active
+    /// queue is process memory in .NET, so a fresh CLI process lists
+    /// no jobs and only history crosses restarts.
+    pub download_history: Vec<bluestar.downloads.history.HistoryRecord>
+    /// History file path for `downloads clear-completed` writes,
+    /// `None` without an app-data directory.
+    pub download_history_path: Option<str>
 }
 
 /// Result of one invocation: exit code plus exactly what goes to stdout
@@ -1022,6 +1033,224 @@ priv fn catalog_show_outcome(
     }
 }
 
+
+/// `JobSummary` in the .NET CLI, field for field. Percentage is the
+/// one-decimal value the queue tracks (`percentage_x10` / 10).
+priv fn job_summary_json(job: bluestar.downloads.queue.Job) -> str {
+    let pct = "${job.percentage_x10 / 10}.${job.percentage_x10 % 10}"
+    "{\"instanceId\":${json_string(job.instance_id)},\"name\":${json_string(job.name)},\"status\":${json_string(job.status.name())},\"phase\":${json_string(job.operation_phase())},\"percentage\":${pct},\"downloadedBytes\":${job.downloaded_bytes},\"totalBytes\":${job.total_bytes},\"speedBytesPerSec\":${job.speed_bytes_per_sec},\"statusMessage\":${json_string(job.status_message)},\"error\":${opt_json_string(job.error)}}"
+}
+
+/// `downloads list`: the queue is process memory, so a fresh CLI
+/// process always lists it empty, exactly like the .NET CLI. History
+/// is the persisted surface (`downloads history`).
+priv fn downloads_list_outcome(json: bool, context: Context) -> Outcome {
+    let _ = context
+    success(
+        json,
+        "downloads list",
+        "{\"count\":0,\"jobs\":[]}",
+        "No downloads in the queue.",
+    )
+}
+
+priv fn history_time(timestamp: str) -> str {
+    // HH:mm:ss out of the round-trip timestamp, like FormattedTime.
+    let t = timestamp.find("T") ?? 0
+    if t + 9 <= timestamp.len() {
+        return timestamp[t + 1..t + 9].clone()
+    }
+    timestamp.clone()
+}
+
+/// `downloads history`: persisted terminal jobs, newest first.
+priv fn downloads_history_outcome(json: bool, context: Context) -> Outcome {
+    let items: Vec<str> = []
+    let lines: Vec<str> = []
+    for entry in context.download_history {
+        let status = bluestar.downloads.history.status_name(entry.status_code)
+        let timestamp = bluestar.storage.timestamp_roundtrip(entry.timestamp)
+            ?? entry.timestamp.clone()
+        items.push(
+            "{\"gameName\":${json_string(entry.game_name)},\"status\":${json_string(status)},\"message\":${json_string(entry.message)},\"timestamp\":${json_string(timestamp)},\"instanceId\":${opt_json_string(entry.instance_id)}}",
+        )
+        lines.push(
+            "${history_time(entry.timestamp)}  ${entry.game_name}  ${status}  ${entry.message}",
+        )
+    }
+    let data = "{\"count\":${items.len()},\"history\":[${std.text.join(items, ",")}]}"
+    let human = if lines.len() == 0 {
+        "No download history."
+    } else {
+        std.text.join(lines, "\n")
+    }
+    success(json, "downloads history", data, human)
+}
+
+/// `downloads clear-completed`: counts completed queue jobs (none in a
+/// fresh process) and purges completed history entries, persisting
+/// the trimmed history. Dry-run changes nothing but reports the same
+/// count and message, like the .NET CLI.
+priv fn downloads_clear_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "downloads clear-completed"
+    let options = parse_options(tail)
+    let dry_run = has_flag(options, "dry-run")
+    if !dry_run && context.download_history_path is .Some(path) {
+        let kept = bluestar.downloads.history.without_completed(context.download_history)
+        match (try bluestar.downloads.history.save_history(path, kept)) {
+            .Ok(_) => {}
+            .Err(error) => return failure(json, command, "error", error.message, "null")
+        }
+    }
+    success(
+        json,
+        command,
+        "{\"dryRun\":${dry_run},\"cleared\":0}",
+        "Cleared 0 completed download(s).",
+    )
+}
+
+/// Shared start/control resolution: snapshot gate plus `<ref>`.
+priv fn downloads_resolve(
+    json: bool,
+    command: str,
+    tail: Vec<str>,
+    context: Context,
+) -> ResolvedInstance {
+    let available = available_instances(context)
+    if available is .None {
+        return ResolvedInstance {
+            record: .None,
+            error_code: "unavailable",
+            error_message: "Instance storage is not available in this host (no app data directory).",
+            candidates: [],
+        }
+    }
+    resolve_or_failure(json, command, available ?? [], parse_options(tail))
+}
+
+/// `downloads start`: validation parity with the .NET CLI (dry-run
+/// before depot validation, `--depots` filtering with its exact
+/// errors, `no_depots` when nothing is resolved). Execution itself
+/// needs the depot engine / direct-download runner wiring, which is
+/// not ported yet, so a valid start answers `not_ported` instead of
+/// pretending a download began.
+priv fn downloads_start_outcome(json: bool, tail: Vec<str>, context: Context) -> Outcome {
+    let command = "downloads start"
+    let options = parse_options(tail)
+    let resolved = downloads_resolve(json, command, tail, context)
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    if has_flag(options, "dry-run") {
+        return success(
+            json,
+            command,
+            "{\"dryRun\":true,\"started\":false,\"instance\":${instance_summary_json(instance)}}",
+            "Dry run: would start downloading ${instance.name}.",
+        )
+    }
+    let selected_count = instance.depots.len()
+    if option_value(options, "depots") is .Some(filter) {
+        let wanted: Vec<u64> = []
+        for part in filter.split(",") {
+            let token = part.trim()
+            if token.len() == 0 {
+                continue
+            }
+            match bluestar.storage.parse_decimal_u64(token) {
+                .Some(id) => wanted.push(id)
+                .None => {
+                    return failure(
+                        json,
+                        command,
+                        "usage",
+                        "'${token}' is not a depot id.",
+                        "null",
+                    )
+                }
+            }
+        }
+        let matched: u64 = 0
+        for depot in instance.depots {
+            for id in wanted {
+                if depot.depot_id == id {
+                    matched += 1
+                }
+            }
+        }
+        if matched == 0 {
+            return failure(
+                json,
+                command,
+                "no_depots",
+                "None of the requested depots exist on '${instance.name}'. Run depots list ${instance.id} first.",
+                "null",
+            )
+        }
+        selected_count = matched
+    }
+    let _ = selected_count
+    let has_archive = if instance.source_archive_path is .Some(path) {
+        path.trim().len() > 0
+    } else {
+        false
+    }
+    if instance.depots.len() == 0 && !has_archive {
+        return failure(
+            json,
+            command,
+            "no_depots",
+            "'${instance.name}' has no depots resolved, so there is nothing to download. Resolve depots in the BlueStar GUI (catalog download flow) or import an installed folder with instances import.",
+            "{\"instance\":${instance_summary_json(instance)}}",
+        )
+    }
+    failure(
+        json,
+        command,
+        "not_ported",
+        "Download execution is not ported to Blood yet (depot engine pending); validation passed for '${instance.name}'.",
+        "{\"command\":\"downloads start\",\"ported\":false,\"instance\":${instance_summary_json(instance)}}",
+    )
+}
+
+/// `downloads pause|resume|retry|cancel`: dry-run and resolution
+/// parity; with no job in this process every control is the .NET
+/// no-op success with `job: null`.
+priv fn downloads_control_outcome(
+    json: bool,
+    action: str,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome {
+    let command = "downloads ${action}"
+    let options = parse_options(tail)
+    let resolved = downloads_resolve(json, command, tail, context)
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    if has_flag(options, "dry-run") {
+        return success(
+            json,
+            command,
+            "{\"dryRun\":true,\"instance\":${instance_summary_json(instance)}}",
+            "Dry run: would ${action} the download of ${instance.name}.",
+        )
+    }
+    success(
+        json,
+        command,
+        "{\"instance\":${instance_summary_json(instance)},\"job\":null}",
+        "${action} applied to ${instance.name}.",
+    )
+}
+
 priv fn has_flag(options: ParsedOptions, name: str) -> bool {
     for flag in options.flags {
         if std.text.ascii_lower_str(flag.name) == name {
@@ -1277,6 +1506,14 @@ pub fn dispatch(args: Vec<str>, context: Context) -> Outcome needs { std.sys.Fs 
                     "instances list" => return instances_list_outcome(json, tail, context)
                     "instances show" => return instances_show_outcome(json, tail, context)
                     "depots list" => return depots_list_outcome(json, tail, context)
+                    "downloads list" => return downloads_list_outcome(json, context)
+                    "downloads history" => return downloads_history_outcome(json, context)
+                    "downloads clear-completed" => return downloads_clear_outcome(json, tail, context)
+                    "downloads start" => return downloads_start_outcome(json, tail, context)
+                    "downloads pause" => return downloads_control_outcome(json, "pause", tail, context)
+                    "downloads resume" => return downloads_control_outcome(json, "resume", tail, context)
+                    "downloads retry" => return downloads_control_outcome(json, "retry", tail, context)
+                    "downloads cancel" => return downloads_control_outcome(json, "cancel", tail, context)
                     "dlc list" => return dlc_list_outcome(json, tail, context)
                     "settings show" => return settings_show_outcome(json, context)
                     "catalog search" => return catalog_search_outcome(json, tail, context)
@@ -1320,6 +1557,8 @@ priv fn test_context() -> Context {
         catalog_count: .None,
         catalog_snapshot_version: .None,
         now_unix: 1798588800,
+        download_history: [],
+        download_history_path: .None,
     }
 }
 
@@ -1342,6 +1581,8 @@ priv fn fixture_context() -> Context fails { bluestar.storage.StorageError } {
         catalog_count: .None,
         catalog_snapshot_version: .None,
         now_unix: 1798588800,
+        download_history: [],
+        download_history_path: .None,
     }
 }
 
@@ -1418,6 +1659,8 @@ test "doctor reports real fields and nulls for unported ones" {
         catalog_count: .None,
         catalog_snapshot_version: .None,
         now_unix: 1798588800,
+        download_history: [],
+        download_history_path: .None,
     })
     assert no_home.stdout.contains("\"appData\":null")
     assert no_home.stdout.contains("\"instanceCount\":null")
@@ -1426,9 +1669,9 @@ test "doctor reports real fields and nulls for unported ones" {
 
 test "known but unported commands fail structured, never false success" {
     let groups: Vec<str> = [
-        "instances launch", "downloads start", "catalog suggest", "catalog metadata", "emulator deploy",
+        "instances launch", "catalog suggest", "catalog metadata", "emulator deploy",
         "dlc status", "mods list", "blu status", "shortcuts add", "settings set",
-        "updates check", "engine detect", "prerequisites check", "downloads list",
+        "updates check", "engine detect", "prerequisites check",
         "refix show", "workshop info",
     ]
     for command in groups {
@@ -1440,9 +1683,9 @@ test "known but unported commands fail structured, never false success" {
         assert outcome.stderr.contains("\"code\":\"not_ported\"")
         assert outcome.stderr.contains("\"command\":\"${command}\"")
     }
-    let human = dispatch_test(["downloads", "list"], test_context())
+    let human = dispatch_test(["mods", "list"], test_context())
     assert human.exit_code == 1
-    assert human.stderr == "error [not_ported]: Command 'downloads list' is not ported to Blood yet."
+    assert human.stderr == "error [not_ported]: Command 'mods list' is not ported to Blood yet."
 }
 
 test "aliases resolve to canonical commands" {
@@ -1607,6 +1850,8 @@ test "reading commands without a snapshot fail honestly" {
         catalog_count: .None,
         catalog_snapshot_version: .None,
         now_unix: 1798588800,
+        download_history: [],
+        download_history_path: .None,
     }
     let list = dispatch_test(["instances", "list", "--json"], context)
     assert list.exit_code == 1
@@ -1646,4 +1891,70 @@ test "catalog commands without a catalog fail unavailable, online stay not_porte
     let doctor = dispatch_test(["doctor", "--json"], test_context())
     assert doctor.stdout.contains("\"catalogCount\":null")
     assert doctor.stdout.contains("\"catalog\":true")
+}
+
+test "downloads list and history read the persisted surface" {
+    let context = test_context()
+    context.download_history = [
+        bluestar.downloads.history.HistoryRecord {
+            game_name: "Fixture Game",
+            status_code: 3,
+            message: "Download completed.",
+            timestamp: "2026-12-30T10:15:30.0000000-03:00",
+            instance_id: .Some("11111111-2222-3333-4444-555555555555"),
+        },
+    ]
+    let list = dispatch_test(["downloads", "list", "--json"], context)
+    assert list.exit_code == 0
+    assert list.stdout.contains("\"count\":0")
+    let list_human = dispatch_test(["downloads", "list"], context)
+    assert list_human.stdout == "No downloads in the queue."
+    let history = dispatch_test(["downloads", "history", "--json"], context)
+    assert history.exit_code == 0
+    assert history.stdout.contains("\"gameName\":\"Fixture Game\"")
+    assert history.stdout.contains("\"status\":\"Completed\"")
+    let history_human = dispatch_test(["downloads", "history"], context)
+    assert history_human.stdout == "10:15:30  Fixture Game  Completed  Download completed."
+    let empty = dispatch_test(["downloads", "history"], test_context())
+    assert empty.stdout == "No download history."
+}
+
+test "downloads start validates like dotnet before the engine gate" {
+    let context = fixture_context()?
+    let dry = dispatch_test(["downloads", "start", "Fixture Pending", "--dry-run", "--json"], context)
+    assert dry.exit_code == 0
+    assert dry.stdout.contains("\"dryRun\":true")
+    let no_depots = dispatch_test(["downloads", "start", "Fixture Pending", "--json"], context)
+    assert no_depots.exit_code == 1
+    assert no_depots.stderr.contains("\"code\":\"no_depots\"")
+    let bad_depot = dispatch_test(
+        ["downloads", "start", "Fixture Ready", "--depots", "abc", "--json"],
+        context,
+    )
+    assert bad_depot.exit_code == 2
+    assert bad_depot.stderr.contains("'abc' is not a depot id.")
+    let unknown_depot = dispatch_test(
+        ["downloads", "start", "Fixture Ready", "--depots", "424242", "--json"],
+        context,
+    )
+    assert unknown_depot.exit_code == 1
+    assert unknown_depot.stderr.contains("None of the requested depots exist")
+    let valid = dispatch_test(["downloads", "start", "Fixture Ready", "--json"], context)
+    assert valid.exit_code == 1
+    assert valid.stderr.contains("\"code\":\"not_ported\"")
+    assert valid.stderr.contains("validation passed")
+}
+
+test "downloads control is a no-op success without a job" {
+    let context = fixture_context()?
+    for action in ["pause", "resume", "retry", "cancel"] {
+        let outcome = dispatch_test(["downloads", action.clone(), "Fixture Ready", "--json"], context)
+        assert outcome.exit_code == 0
+        assert outcome.stdout.contains("\"job\":null")
+    }
+    let dry = dispatch_test(["downloads", "pause", "Fixture Ready", "--dry-run"], context)
+    assert dry.stdout.starts_with("Dry run: would pause the download of ")
+    let clear = dispatch_test(["downloads", "clear-completed", "--dry-run", "--json"], context)
+    assert clear.exit_code == 0
+    assert clear.stdout.contains("\"cleared\":0")
 }

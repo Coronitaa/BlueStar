@@ -2,9 +2,10 @@
 
 Blood port of BlueStar, built slice by slice next to the .NET code. This
 package currently holds the domain core, the CLI shell, read-only
-JSON storage and the SQLite catalog (reader, local CLI commands and
-the snapshot generator); the GUI heads, download engine and services
-land in later
+JSON storage, the SQLite catalog (reader, local CLI commands and
+the snapshot generator) and the download subsystem without the depot
+engine (queue, manifest providers, HTTP transport, history); the GUI
+heads, depot engine and services land in later
 slices. Anything not ported yet fails loudly (`not_ported`) instead of
 pretending to work.
 
@@ -87,6 +88,11 @@ each file; the directory tree mirrors them.
 | `src/catalog/builder.blood` | `bluestar.catalog` | Price/date parsing, tag CSV, header-URL rules, sha256/manifest, zstd, community-stats deltas |
 | `src/catalog/generator.blood` | `bluestar.catalog` | Schema create/migrate, upserts, metadata, snapshot packaging, community-stats JSON |
 | `src/catalog_builder.blood` | `bluestar.catalog_builder` | CatalogBuilder tool entry point (same flags/assets as the .NET builder) |
+| `src/downloads/queue.blood` | `bluestar.downloads.queue` | Download queue state machine: job states/phases, concurrency-1 gate, progress/speed/ETA, schedule window, bandwidth limiter, history |
+| `src/downloads/manifests.blood` | `bluestar.downloads.manifests` | Manifest providers (local cache/ManifestHub/DepotBox/Hubcap): request builders, tolerant JSON/Lua parsers, manifest validation, registry circuit breaker |
+| `src/downloads/transport.blood` | `bluestar.downloads.transport` | Real HTTP transport over `pkg/http`: buffered provider requests, streamed atomic file download with progress samples |
+| `src/downloads/history.blood` | `bluestar.downloads.history` | `download_history.json` DTO reader/writer (PascalCase, numeric status, cap 100, atomic save) |
+| `src/downloads/ingest_http.blood` | `bluestar.downloads.ingest_http` | HTTP-pure catalog ingest: GetAppList/GetItems/appdetails/community-stats/GitHub-release builders and parsers |
 
 Tests are inline `test` blocks in each file; `blood test` runs all of
 them.

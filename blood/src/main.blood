@@ -60,6 +60,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             .Err(_) => {}
         }
     }
+    let download_history: Vec<bluestar.downloads.history.HistoryRecord> = []
+    let download_history_path: Option<str> = .None
+    if app_data is .Some(dir) {
+        let path = bluestar.platform.join_path(os, dir, "download_history.json")
+        download_history_path = .Some(path.clone())
+        match (try bluestar.downloads.history.load_history(path)) {
+            .Ok(records) => download_history = records
+            .Err(_) => {}
+        }
+    }
     let context = bluestar.cli.Context {
         os_name: os.display_name(),
         architecture: bluestar.platform.current_arch(),
@@ -73,6 +83,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         catalog_count: catalog_count,
         catalog_snapshot_version: catalog_snapshot_version,
         now_unix: std.sys.Clock.wall().ns / 1000000000,
+        download_history: download_history,
+        download_history_path: download_history_path,
     }
     let outcome = bluestar.cli.dispatch(std.os.args(), context)
     if outcome.stderr.len() > 0 {
