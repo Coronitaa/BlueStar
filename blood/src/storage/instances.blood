@@ -1,0 +1,1047 @@
+/// Reading `instance.json` files: the Blood counterpart of
+/// `InstanceManager.GetAllAsync` / `GetByIdAsync` in Infrastructure and
+/// the `GameInstance` record in BlueStar.Core.
+///
+/// Layout on disk (unchanged from .NET): one directory per instance under
+/// `<appData>/instances/<guid>/instance.json`, camelCase JSON, enums as
+/// numbers, Guid/TimeSpan/DateTimeOffset in System.Text.Json wire format.
+/// Computed get-only properties the writer also emits (`isSteamGame`,
+/// `headerImageUrl`, ...) are ignored on read, like System.Text.Json
+/// ignores them on deserialize. Depot decryption keys are never kept:
+/// only whether one is present. Read-only: no writer exists yet.
+namespace bluestar.storage
+
+
+/// One depot of an instance (`DepotInfo`). `depot_key_present` replaces
+/// the key itself, which must never reach logs or CLI output.
+pub struct DepotRecord {
+    pub depot_id: u64
+    pub manifest_id: u64
+    pub size_bytes: i64
+    pub download_size_bytes: i64
+    pub depot_key_present: bool
+    pub name: Option<str>
+    pub is_shared_depot: bool
+    pub category: str
+    pub platform: str
+    pub architecture: Option<str>
+    pub is_downloaded: bool
+    pub is_recommended: bool
+    pub steam_db_name: Option<str>
+}
+
+/// One DLC recorded for an instance (`DlcInfo`).
+pub struct DlcRecord {
+    pub app_id: u64
+    pub name: str
+    pub depots: Vec<DepotRecord>
+    pub is_installed: bool
+    pub category: str
+    pub platform: str
+    pub architecture: Option<str>
+}
+
+/// Store metadata snapshot (`GameMetadata`).
+pub struct MetadataRecord {
+    pub app_id: u64
+    pub name: str
+    pub developer: Option<str>
+    pub publisher: Option<str>
+    pub description: Option<str>
+    pub header_image_url: Option<str>
+    pub capsule_image_url: Option<str>
+    pub release_date: Option<str>
+    pub categories: Vec<str>
+    pub genres: Vec<str>
+    pub about_the_game: Option<str>
+    pub screenshots: Vec<str>
+    pub website: Option<str>
+    pub metacritic_score: Option<i64>
+    pub platforms: Vec<str>
+    pub store_tags: Vec<str>
+    pub minimum_requirements_html: Option<str>
+    pub recommended_requirements_html: Option<str>
+    pub last_updated: str
+}
+
+/// Detected engine (`EngineInfo`); the enum fields keep their numeric
+/// codes (`type`: Generic=0, UnrealEngine=1, Unity=2, ...;
+/// `capabilities` is a flags value).
+pub struct EngineRecord {
+    pub id: str
+    pub name: str
+    pub type_code: i64
+    pub version: Option<str>
+    pub unity_flavor_code: i64
+    pub architecture_code: i64
+    pub recommended_loader_code: i64
+    pub capabilities_code: i64
+}
+
+/// One installed-build snapshot (`InstalledBuildSnapshot`), used for both
+/// build history and saved custom builds.
+pub struct BuildSnapshotRecord {
+    pub build_id: str
+    pub branch_name: str
+    pub display_name: Option<str>
+    pub manifest_map: Vec<ManifestPair>
+    pub installed_at: str
+    pub build_date: Option<str>
+    pub size_bytes: i64
+}
+
+/// One deployed emulator/fix layer (`FixLayerInfo`).
+pub struct FixLayerRecord {
+    pub layer_id: str
+    pub fix_id: Option<str>
+    pub source_type: str
+    pub display_name: str
+    pub tags: Vec<str>
+    pub deployed_files: Vec<str>
+    pub backup_directory: Option<str>
+    pub version: Option<str>
+    pub installed_at: str
+}
+
+/// A whole `instance.json` (`GameInstance`). Enum fields keep numeric
+/// codes so unknown future values survive a read; name them with
+/// `status_name` / `origin_name`. Timestamps keep their stored text.
+pub struct GameInstanceRecord {
+    pub id: str
+    pub name: str
+    pub app_id: u64
+    pub install_path: str
+    pub schema_version: i64
+    pub created_at: str
+    pub updated_at: str
+    pub depots: Vec<DepotRecord>
+    pub dlcs: Vec<DlcRecord>
+    pub metadata: Option<MetadataRecord>
+    pub status_code: i64
+    pub source_archive_path: Option<str>
+    pub engine: Option<EngineRecord>
+    pub executable_path: Option<str>
+    pub launch_arguments: Option<str>
+    pub last_played_at: Option<str>
+    pub total_play_time: TimeSpanValue
+    pub emulator_enabled: bool
+    pub emulator_id: Option<str>
+    pub installed_emulator_version: Option<str>
+    pub has_update_available: bool
+    pub update_description: Option<str>
+    pub disable_update_checks: bool
+    pub disable_emulator_updates: bool
+    pub use_version_deploy_script: bool
+    pub force_install_all_dlcs: bool
+    pub origin_code: i64
+    pub active_build_id: Option<str>
+    pub active_branch: Option<str>
+    pub installed_manifest_map: Vec<ManifestPair>
+    pub installed_version_date: Option<str>
+    pub is_depotbox_associated: bool
+    pub platform_app_id: Option<str>
+    pub is_platform_install_missing: bool
+    pub dlc_unlocker_installed: bool
+    pub dlc_unlocker_method: str
+    pub pending_create_desktop_shortcut: bool
+    pub pending_create_start_menu_shortcut: bool
+    pub pending_create_steam_shortcut: bool
+    pub enable_advanced_build_options: bool
+    pub unlocked_dlc_ids: Vec<u64>
+    pub build_history: Vec<BuildSnapshotRecord>
+    pub saved_custom_builds: Vec<BuildSnapshotRecord>
+    pub is_build_pinned: bool
+    pub awaiting_post_update_redeploy: bool
+    pub pending_redeploy_emulator_id: Option<str>
+    pub pending_redeploy_dlc_unlocker: bool
+    pub pending_redeploy_fix_layer_ids: Vec<str>
+    pub pending_admin_preset_id: Option<str>
+    pub refix_mod_ids: Option<Vec<str>>
+    pub pending_redeploy_game_fix_id: Option<str>
+    pub installed_fix_layers: Vec<FixLayerRecord>
+    pub custom_banner_path: Option<str>
+    pub custom_grid_banner_path: Option<str>
+    pub custom_icon_path: Option<str>
+    pub custom_emulator_username: Option<str>
+    pub custom_emulator_steam_id: Option<str>
+    pub compat_override: Option<CompatRecord>
+    pub compat_prefix_path: Option<str>
+    pub source_kind_code: i64
+    pub admin_preset_id: Option<str>
+    pub direct_source_url: Option<str>
+    pub direct_source_sha256: Option<str>
+    pub direct_source_version: Option<str>
+    pub direct_source_size_bytes: Option<i64>
+}
+
+/// `InstanceStatus` name for a persisted code; unknown codes print as the
+/// number, like `Enum.ToString()` for an undefined value.
+pub fn status_name(code: i64) -> str {
+    match code {
+        0 => "NotInstalled"
+        1 => "Downloading"
+        2 => "Ready"
+        3 => "Error"
+        4 => "Updating"
+        5 => "Running"
+        _ => "${code}"
+    }
+}
+
+/// Status code for a CLI `--status` value: a name (case-insensitive) or a
+/// numeric code, matching `Enum.TryParse<InstanceStatus>`.
+pub fn parse_status_filter(text: str) -> Option<i64> {
+    match std.text.ascii_lower_str(text.trim()) {
+        "notinstalled" => .Some(0)
+        "downloading" => .Some(1)
+        "ready" => .Some(2)
+        "error" => .Some(3)
+        "updating" => .Some(4)
+        "running" => .Some(5)
+        _ => parse_decimal_i64(text.trim())
+    }
+}
+
+/// `InstanceOrigin` name for a persisted code (DepotBox=0, Steam=1,
+/// ImportedFolder=2, EpicGames=3, MicrosoftStore=4).
+pub fn origin_name(code: i64) -> str {
+    match code {
+        0 => "DepotBox"
+        1 => "Steam"
+        2 => "ImportedFolder"
+        3 => "EpicGames"
+        4 => "MicrosoftStore"
+        _ => "${code}"
+    }
+}
+
+/// A record with the `GameInstance` initializer defaults, before any
+/// file fields are applied.
+pub fn empty_instance() -> GameInstanceRecord {
+    GameInstanceRecord {
+        id: EMPTY_GUID,
+        name: "",
+        app_id: 0,
+        install_path: "",
+        schema_version: 1,
+        created_at: EPOCH_TIMESTAMP,
+        updated_at: EPOCH_TIMESTAMP,
+        depots: [],
+        dlcs: [],
+        metadata: .None,
+        status_code: 0,
+        source_archive_path: .None,
+        engine: .None,
+        executable_path: .None,
+        launch_arguments: .None,
+        last_played_at: .None,
+        total_play_time: TimeSpanValue { raw: "00:00:00", total_seconds: 0 },
+        emulator_enabled: false,
+        emulator_id: .None,
+        installed_emulator_version: .None,
+        has_update_available: false,
+        update_description: .None,
+        disable_update_checks: false,
+        disable_emulator_updates: false,
+        use_version_deploy_script: false,
+        force_install_all_dlcs: false,
+        origin_code: 0,
+        active_build_id: .None,
+        active_branch: .None,
+        installed_manifest_map: [],
+        installed_version_date: .None,
+        is_depotbox_associated: false,
+        platform_app_id: .None,
+        is_platform_install_missing: false,
+        dlc_unlocker_installed: false,
+        dlc_unlocker_method: "SmokeAPI",
+        pending_create_desktop_shortcut: false,
+        pending_create_start_menu_shortcut: false,
+        pending_create_steam_shortcut: false,
+        enable_advanced_build_options: false,
+        unlocked_dlc_ids: [],
+        build_history: [],
+        saved_custom_builds: [],
+        is_build_pinned: false,
+        awaiting_post_update_redeploy: false,
+        pending_redeploy_emulator_id: .None,
+        pending_redeploy_dlc_unlocker: false,
+        pending_redeploy_fix_layer_ids: [],
+        pending_admin_preset_id: .None,
+        refix_mod_ids: .None,
+        pending_redeploy_game_fix_id: .None,
+        installed_fix_layers: [],
+        custom_banner_path: .None,
+        custom_grid_banner_path: .None,
+        custom_icon_path: .None,
+        custom_emulator_username: .None,
+        custom_emulator_steam_id: .None,
+        compat_override: .None,
+        compat_prefix_path: .None,
+        source_kind_code: 0,
+        admin_preset_id: .None,
+        direct_source_url: .None,
+        direct_source_sha256: .None,
+        direct_source_version: .None,
+        direct_source_size_bytes: .None,
+    }
+}
+
+priv fn parse_depot(role: str, value: std.json.Cursor) -> DepotRecord fails { StorageError } {
+    if !(value_kind(role, value)? is .Object) {
+        fail storage_error("${role}: depot entries must be objects")
+    }
+    let record = DepotRecord {
+        depot_id: 0,
+        manifest_id: 0,
+        size_bytes: 0,
+        download_size_bytes: 0,
+        depot_key_present: false,
+        name: .None,
+        is_shared_depot: false,
+        category: "Base Game",
+        platform: "Windows",
+        architecture: .None,
+        is_downloaded: false,
+        is_recommended: false,
+        steam_db_name: .None,
+    }
+    let object = value
+    loop {
+        let entry = next_field(role, mut object)?
+        if entry is .None {
+            break
+        }
+        if entry is .Some(pair) {
+            let key = field_key(role, pair)?
+            match key {
+                "depotId" => record.depot_id = as_u64(role, key, pair.value)?
+                "manifestId" => record.manifest_id = as_u64(role, key, pair.value)?
+                "sizeBytes" => record.size_bytes = as_i64(role, key, pair.value)?
+                "downloadSizeBytes" => record.download_size_bytes = as_i64(role, key, pair.value)?
+                "depotKey" => {
+                    // Presence only; the key value is discarded here and
+                    // never stored, logged or printed.
+                    let key_value = as_opt_str(role, key, pair.value)?
+                    record.depot_key_present = key_value is .Some(text) && text.trim().len() > 0
+                }
+                "name" => record.name = as_opt_str(role, key, pair.value)?
+                "isSharedDepot" => record.is_shared_depot = as_bool(role, key, pair.value)?
+                "category" => record.category = as_str(role, key, pair.value)?
+                "platform" => record.platform = as_str(role, key, pair.value)?
+                "architecture" => record.architecture = as_opt_str(role, key, pair.value)?
+                "isDownloaded" => record.is_downloaded = as_bool(role, key, pair.value)?
+                "isRecommended" => record.is_recommended = as_bool(role, key, pair.value)?
+                "steamDbName" => record.steam_db_name = as_opt_str(role, key, pair.value)?
+                _ => { let skipped = pair.value; skip_value(role, mut skipped)? }
+            }
+        }
+    }
+    move record
+}
+
+priv fn parse_depots(role: str, field: str, value: std.json.Cursor) -> Vec<DepotRecord> fails { StorageError } {
+    let kind = value_kind(role, value)?
+    if kind is .Null {
+        return []
+    }
+    if !(kind is .Array) {
+        fail storage_error("${role}: field '${field}' must be an array, found ${kind_name(kind)}")
+    }
+    let items: Vec<DepotRecord> = []
+    let array = value
+    loop {
+        let elem = next_elem(role, mut array)?
+        if elem is .None {
+            break
+        }
+        if elem is .Some(item) {
+            items.push(parse_depot(role, item)?)
+        }
+    }
+    move items
+}
+
+priv fn parse_dlc(role: str, value: std.json.Cursor) -> DlcRecord fails { StorageError } {
+    if !(value_kind(role, value)? is .Object) {
+        fail storage_error("${role}: dlc entries must be objects")
+    }
+    let record = DlcRecord {
+        app_id: 0,
+        name: "",
+        depots: [],
+        is_installed: false,
+        category: "DLC",
+        platform: "Windows",
+        architecture: .None,
+    }
+    let name_seen: bool = false
+    let object = value
+    loop {
+        let entry = next_field(role, mut object)?
+        if entry is .None {
+            break
+        }
+        if entry is .Some(pair) {
+            let key = field_key(role, pair)?
+            match key {
+                "appId" => record.app_id = as_u64(role, key, pair.value)?
+                "name" => {
+                    record.name = as_str(role, key, pair.value)?
+                    name_seen = true
+                }
+                "depots" => record.depots = parse_depots(role, key, pair.value)?
+                "isInstalled" => record.is_installed = as_bool(role, key, pair.value)?
+                "category" => record.category = as_str(role, key, pair.value)?
+                "platform" => record.platform = as_str(role, key, pair.value)?
+                "architecture" => record.architecture = as_opt_str(role, key, pair.value)?
+                _ => { let skipped = pair.value; skip_value(role, mut skipped)? }
+            }
+        }
+    }
+    if !name_seen {
+        fail storage_error("${role}: dlc entry is missing required field 'name'")
+    }
+    move record
+}
+
+priv fn parse_dlcs(role: str, field: str, value: std.json.Cursor) -> Vec<DlcRecord> fails { StorageError } {
+    let kind = value_kind(role, value)?
+    if kind is .Null {
+        return []
+    }
+    if !(kind is .Array) {
+        fail storage_error("${role}: field '${field}' must be an array, found ${kind_name(kind)}")
+    }
+    let items: Vec<DlcRecord> = []
+    let array = value
+    loop {
+        let elem = next_elem(role, mut array)?
+        if elem is .None {
+            break
+        }
+        if elem is .Some(item) {
+            items.push(parse_dlc(role, item)?)
+        }
+    }
+    move items
+}
+
+priv fn parse_metadata(role: str, value: std.json.Cursor) -> Option<MetadataRecord> fails { StorageError } {
+    let kind = value_kind(role, value)?
+    if kind is .Null {
+        return .None
+    }
+    if !(kind is .Object) {
+        fail storage_error("${role}: field 'metadata' must be an object or null, found ${kind_name(kind)}")
+    }
+    let record = MetadataRecord {
+        app_id: 0,
+        name: "",
+        developer: .None,
+        publisher: .None,
+        description: .None,
+        header_image_url: .None,
+        capsule_image_url: .None,
+        release_date: .None,
+        categories: [],
+        genres: [],
+        about_the_game: .None,
+        screenshots: [],
+        website: .None,
+        metacritic_score: .None,
+        platforms: [],
+        store_tags: [],
+        minimum_requirements_html: .None,
+        recommended_requirements_html: .None,
+        last_updated: "0001-01-01T00:00:00+00:00",
+    }
+    let name_seen: bool = false
+    let object = value
+    loop {
+        let entry = next_field(role, mut object)?
+        if entry is .None {
+            break
+        }
+        if entry is .Some(pair) {
+            let key = field_key(role, pair)?
+            match key {
+                "appId" => record.app_id = as_u64(role, key, pair.value)?
+                "name" => {
+                    record.name = as_str(role, key, pair.value)?
+                    name_seen = true
+                }
+                "developer" => record.developer = as_opt_str(role, key, pair.value)?
+                "publisher" => record.publisher = as_opt_str(role, key, pair.value)?
+                "description" => record.description = as_opt_str(role, key, pair.value)?
+                "headerImageUrl" => record.header_image_url = as_opt_str(role, key, pair.value)?
+                "capsuleImageUrl" => record.capsule_image_url = as_opt_str(role, key, pair.value)?
+                "releaseDate" => record.release_date = as_opt_str(role, key, pair.value)?
+                "categories" => record.categories = as_str_list(role, key, pair.value)?
+                "genres" => record.genres = as_str_list(role, key, pair.value)?
+                "aboutTheGame" => record.about_the_game = as_opt_str(role, key, pair.value)?
+                "screenshots" => record.screenshots = as_str_list(role, key, pair.value)?
+                "website" => record.website = as_opt_str(role, key, pair.value)?
+                "metacriticScore" => record.metacritic_score = as_opt_i64(role, key, pair.value)?
+                "platforms" => record.platforms = as_str_list(role, key, pair.value)?
+                "storeTags" => record.store_tags = as_str_list(role, key, pair.value)?
+                "minimumRequirementsHtml" => record.minimum_requirements_html = as_opt_str(role, key, pair.value)?
+                "recommendedRequirementsHtml" => record.recommended_requirements_html = as_opt_str(role, key, pair.value)?
+                "lastUpdated" => record.last_updated = as_timestamp(role, key, pair.value)?
+                _ => { let skipped = pair.value; skip_value(role, mut skipped)? }
+            }
+        }
+    }
+    if !name_seen {
+        fail storage_error("${role}: metadata is missing required field 'name'")
+    }
+    .Some(record)
+}
+
+priv fn parse_engine(role: str, value: std.json.Cursor) -> Option<EngineRecord> fails { StorageError } {
+    let kind = value_kind(role, value)?
+    if kind is .Null {
+        return .None
+    }
+    if !(kind is .Object) {
+        fail storage_error("${role}: field 'engine' must be an object or null, found ${kind_name(kind)}")
+    }
+    let record = EngineRecord {
+        id: "",
+        name: "",
+        type_code: 0,
+        version: .None,
+        unity_flavor_code: 0,
+        architecture_code: 0,
+        recommended_loader_code: 0,
+        capabilities_code: 0,
+    }
+    let id_seen: bool = false
+    let name_seen: bool = false
+    let object = value
+    loop {
+        let entry = next_field(role, mut object)?
+        if entry is .None {
+            break
+        }
+        if entry is .Some(pair) {
+            let key = field_key(role, pair)?
+            match key {
+                "id" => {
+                    record.id = as_str(role, key, pair.value)?
+                    id_seen = true
+                }
+                "name" => {
+                    record.name = as_str(role, key, pair.value)?
+                    name_seen = true
+                }
+                "type" => record.type_code = as_enum_code(role, key, pair.value)?
+                "version" => record.version = as_opt_str(role, key, pair.value)?
+                "unityFlavor" => record.unity_flavor_code = as_enum_code(role, key, pair.value)?
+                "architecture" => record.architecture_code = as_enum_code(role, key, pair.value)?
+                "recommendedLoader" => record.recommended_loader_code = as_enum_code(role, key, pair.value)?
+                "capabilities" => record.capabilities_code = as_enum_code(role, key, pair.value)?
+                _ => { let skipped = pair.value; skip_value(role, mut skipped)? }
+            }
+        }
+    }
+    if !id_seen || !name_seen {
+        fail storage_error("${role}: engine is missing required field 'id' or 'name'")
+    }
+    .Some(record)
+}
+
+priv fn parse_build_snapshot(role: str, value: std.json.Cursor) -> BuildSnapshotRecord fails { StorageError } {
+    if !(value_kind(role, value)? is .Object) {
+        fail storage_error("${role}: build snapshot entries must be objects")
+    }
+    let record = BuildSnapshotRecord {
+        build_id: "",
+        branch_name: "public",
+        display_name: .None,
+        manifest_map: [],
+        installed_at: EPOCH_TIMESTAMP,
+        build_date: .None,
+        size_bytes: 0,
+    }
+    let object = value
+    loop {
+        let entry = next_field(role, mut object)?
+        if entry is .None {
+            break
+        }
+        if entry is .Some(pair) {
+            let key = field_key(role, pair)?
+            match key {
+                "buildId" => record.build_id = as_str(role, key, pair.value)?
+                "branchName" => record.branch_name = as_str(role, key, pair.value)?
+                "displayName" => record.display_name = as_opt_str(role, key, pair.value)?
+                "manifestMap" => record.manifest_map = as_manifest_map(role, key, pair.value)?
+                "installedAt" => record.installed_at = as_timestamp(role, key, pair.value)?
+                "buildDate" => record.build_date = as_opt_timestamp(role, key, pair.value)?
+                "sizeBytes" => record.size_bytes = as_i64(role, key, pair.value)?
+                _ => { let skipped = pair.value; skip_value(role, mut skipped)? }
+            }
+        }
+    }
+    move record
+}
+
+priv fn parse_build_snapshots(role: str, field: str, value: std.json.Cursor) -> Vec<BuildSnapshotRecord> fails { StorageError } {
+    let kind = value_kind(role, value)?
+    if kind is .Null {
+        return []
+    }
+    if !(kind is .Array) {
+        fail storage_error("${role}: field '${field}' must be an array, found ${kind_name(kind)}")
+    }
+    let items: Vec<BuildSnapshotRecord> = []
+    let array = value
+    loop {
+        let elem = next_elem(role, mut array)?
+        if elem is .None {
+            break
+        }
+        if elem is .Some(item) {
+            items.push(parse_build_snapshot(role, item)?)
+        }
+    }
+    move items
+}
+
+priv fn parse_fix_layer(role: str, value: std.json.Cursor) -> FixLayerRecord fails { StorageError } {
+    if !(value_kind(role, value)? is .Object) {
+        fail storage_error("${role}: fix layer entries must be objects")
+    }
+    let record = FixLayerRecord {
+        layer_id: "",
+        fix_id: .None,
+        source_type: "",
+        display_name: "",
+        tags: [],
+        deployed_files: [],
+        backup_directory: .None,
+        version: .None,
+        installed_at: EPOCH_TIMESTAMP,
+    }
+    let seen: u64 = 0
+    let object = value
+    loop {
+        let entry = next_field(role, mut object)?
+        if entry is .None {
+            break
+        }
+        if entry is .Some(pair) {
+            let key = field_key(role, pair)?
+            match key {
+                "layerId" => {
+                    record.layer_id = as_str(role, key, pair.value)?
+                    seen += 1
+                }
+                "fixId" => record.fix_id = as_opt_str(role, key, pair.value)?
+                "sourceType" => {
+                    record.source_type = as_str(role, key, pair.value)?
+                    seen += 1
+                }
+                "displayName" => {
+                    record.display_name = as_str(role, key, pair.value)?
+                    seen += 1
+                }
+                "tags" => record.tags = as_str_list(role, key, pair.value)?
+                "deployedFiles" => record.deployed_files = as_str_list(role, key, pair.value)?
+                "backupDirectory" => record.backup_directory = as_opt_str(role, key, pair.value)?
+                "version" => record.version = as_opt_str(role, key, pair.value)?
+                "installedAt" => record.installed_at = as_timestamp(role, key, pair.value)?
+                _ => { let skipped = pair.value; skip_value(role, mut skipped)? }
+            }
+        }
+    }
+    if seen < 3 {
+        fail storage_error("${role}: fix layer is missing a required field ('layerId', 'sourceType', 'displayName')")
+    }
+    move record
+}
+
+priv fn parse_fix_layers(role: str, field: str, value: std.json.Cursor) -> Vec<FixLayerRecord> fails { StorageError } {
+    let kind = value_kind(role, value)?
+    if kind is .Null {
+        return []
+    }
+    if !(kind is .Array) {
+        fail storage_error("${role}: field '${field}' must be an array, found ${kind_name(kind)}")
+    }
+    let items: Vec<FixLayerRecord> = []
+    let array = value
+    loop {
+        let elem = next_elem(role, mut array)?
+        if elem is .None {
+            break
+        }
+        if elem is .Some(item) {
+            items.push(parse_fix_layer(role, item)?)
+        }
+    }
+    move items
+}
+
+/// Parses one `instance.json` document. `fallback_id` supplies the id
+/// when the file omits it (the directory name, when it is a Guid).
+pub fn parse_instance(text: str, fallback_id: Option<str>) -> GameInstanceRecord fails { StorageError } {
+    let role = "instance.json"
+    let object = std.json.Cursor.new(std.bytes.of_str(text))
+    expect_object(role, object)?
+    let record = empty_instance()
+    if fallback_id is .Some(candidate) {
+        if normalize_guid(candidate) is .Some(normalized) {
+            record.id = normalized
+        }
+    }
+    let name_seen: bool = false
+    let install_path_seen: bool = false
+    loop {
+        let entry = next_field(role, mut object)?
+        if entry is .None {
+            break
+        }
+        if entry is .Some(pair) {
+            let key = field_key(role, pair)?
+            match key {
+                "id" => {
+                    let raw = as_str(role, key, pair.value)?
+                    match normalize_guid(raw) {
+                        .Some(normalized) => record.id = normalized
+                        .None => fail storage_error("${role}: field 'id' is not a Guid: '${raw}'")
+                    }
+                }
+                "name" => {
+                    record.name = as_str(role, key, pair.value)?
+                    name_seen = true
+                }
+                "appId" => record.app_id = as_u64(role, key, pair.value)?
+                "installPath" => {
+                    record.install_path = as_str(role, key, pair.value)?
+                    install_path_seen = true
+                }
+                "schemaVersion" => record.schema_version = as_i32(role, key, pair.value)?
+                "createdAt" => record.created_at = as_timestamp(role, key, pair.value)?
+                "updatedAt" => record.updated_at = as_timestamp(role, key, pair.value)?
+                "depots" => record.depots = parse_depots(role, key, pair.value)?
+                "dlcs" => record.dlcs = parse_dlcs(role, key, pair.value)?
+                "metadata" => record.metadata = parse_metadata(role, pair.value)?
+                "status" => record.status_code = as_enum_code(role, key, pair.value)?
+                "sourceArchivePath" => record.source_archive_path = as_opt_str(role, key, pair.value)?
+                "engine" => record.engine = parse_engine(role, pair.value)?
+                "executablePath" => record.executable_path = as_opt_str(role, key, pair.value)?
+                "launchArguments" => record.launch_arguments = as_opt_str(role, key, pair.value)?
+                "lastPlayedAt" => record.last_played_at = as_opt_timestamp(role, key, pair.value)?
+                "totalPlayTime" => record.total_play_time = as_timespan(role, key, pair.value)?
+                "emulatorEnabled" => record.emulator_enabled = as_bool(role, key, pair.value)?
+                "emulatorId" => record.emulator_id = as_opt_str(role, key, pair.value)?
+                "installedEmulatorVersion" => record.installed_emulator_version = as_opt_str(role, key, pair.value)?
+                "hasUpdateAvailable" => record.has_update_available = as_bool(role, key, pair.value)?
+                "updateDescription" => record.update_description = as_opt_str(role, key, pair.value)?
+                "disableUpdateChecks" => record.disable_update_checks = as_bool(role, key, pair.value)?
+                "disableEmulatorUpdates" => record.disable_emulator_updates = as_bool(role, key, pair.value)?
+                "useVersionDeployScript" => record.use_version_deploy_script = as_bool(role, key, pair.value)?
+                "forceInstallAllDlcs" => record.force_install_all_dlcs = as_bool(role, key, pair.value)?
+                "origin" => record.origin_code = as_enum_code(role, key, pair.value)?
+                "activeBuildId" => record.active_build_id = as_opt_str(role, key, pair.value)?
+                "activeBranch" => record.active_branch = as_opt_str(role, key, pair.value)?
+                "installedManifestMap" => record.installed_manifest_map = as_manifest_map(role, key, pair.value)?
+                "installedVersionDate" => record.installed_version_date = as_opt_timestamp(role, key, pair.value)?
+                "isDepotBoxAssociated" => record.is_depotbox_associated = as_bool(role, key, pair.value)?
+                "platformAppId" => record.platform_app_id = as_opt_str(role, key, pair.value)?
+                "isPlatformInstallMissing" => record.is_platform_install_missing = as_bool(role, key, pair.value)?
+                "dlcUnlockerInstalled" => record.dlc_unlocker_installed = as_bool(role, key, pair.value)?
+                "dlcUnlockerMethod" => record.dlc_unlocker_method = as_str(role, key, pair.value)?
+                "pendingCreateDesktopShortcut" => record.pending_create_desktop_shortcut = as_bool(role, key, pair.value)?
+                "pendingCreateStartMenuShortcut" => record.pending_create_start_menu_shortcut = as_bool(role, key, pair.value)?
+                "pendingCreateSteamShortcut" => record.pending_create_steam_shortcut = as_bool(role, key, pair.value)?
+                "enableAdvancedBuildOptions" => record.enable_advanced_build_options = as_bool(role, key, pair.value)?
+                "unlockedDlcIds" => record.unlocked_dlc_ids = as_u64_list(role, key, pair.value)?
+                "buildHistory" => record.build_history = parse_build_snapshots(role, key, pair.value)?
+                "savedCustomBuilds" => record.saved_custom_builds = parse_build_snapshots(role, key, pair.value)?
+                "isBuildPinned" => record.is_build_pinned = as_bool(role, key, pair.value)?
+                "awaitingPostUpdateRedeploy" => record.awaiting_post_update_redeploy = as_bool(role, key, pair.value)?
+                "pendingRedeployEmulatorId" => record.pending_redeploy_emulator_id = as_opt_str(role, key, pair.value)?
+                "pendingRedeployDlcUnlocker" => record.pending_redeploy_dlc_unlocker = as_bool(role, key, pair.value)?
+                "pendingRedeployFixLayerIds" => record.pending_redeploy_fix_layer_ids = as_str_list(role, key, pair.value)?
+                "pendingAdminPresetId" => record.pending_admin_preset_id = as_opt_str(role, key, pair.value)?
+                "reFixModIds" => {
+                    if value_kind(role, pair.value)? is .Null {
+                        record.refix_mod_ids = .None
+                    } else {
+                        record.refix_mod_ids = .Some(as_str_list(role, key, pair.value)?)
+                    }
+                }
+                "pendingRedeployGameFixId" => record.pending_redeploy_game_fix_id = as_opt_str(role, key, pair.value)?
+                "installedFixLayers" => record.installed_fix_layers = parse_fix_layers(role, key, pair.value)?
+                "customBannerPath" => record.custom_banner_path = as_opt_str(role, key, pair.value)?
+                "customGridBannerPath" => record.custom_grid_banner_path = as_opt_str(role, key, pair.value)?
+                "customIconPath" => record.custom_icon_path = as_opt_str(role, key, pair.value)?
+                "customEmulatorUsername" => record.custom_emulator_username = as_opt_str(role, key, pair.value)?
+                "customEmulatorSteamId" => record.custom_emulator_steam_id = as_opt_str(role, key, pair.value)?
+                "compatOverride" => record.compat_override = as_opt_compat(role, key, pair.value)?
+                "compatPrefixPath" => record.compat_prefix_path = as_opt_str(role, key, pair.value)?
+                "sourceKind" => record.source_kind_code = as_enum_code(role, key, pair.value)?
+                "adminPresetId" => record.admin_preset_id = as_opt_str(role, key, pair.value)?
+                "directSourceUrl" => record.direct_source_url = as_opt_str(role, key, pair.value)?
+                "directSourceSha256" => record.direct_source_sha256 = as_opt_str(role, key, pair.value)?
+                "directSourceVersion" => record.direct_source_version = as_opt_str(role, key, pair.value)?
+                "directSourceSizeBytes" => record.direct_source_size_bytes = as_opt_i64(role, key, pair.value)?
+                _ => { let skipped = pair.value; skip_value(role, mut skipped)? }
+            }
+        }
+    }
+    close_object(role, object)?
+    if !name_seen {
+        fail storage_error("${role}: missing required field 'name'")
+    }
+    if !install_path_seen {
+        fail storage_error("${role}: missing required field 'installPath'")
+    }
+    move record
+}
+
+/// Result of listing the instances root: the instances that read cleanly
+/// plus one warning per skipped directory, mirroring
+/// `InstanceManager.GetAllAsync` logging and continuing past a corrupt or
+/// unreadable `instance.json`.
+pub struct InstanceLoad {
+    pub instances: Vec<GameInstanceRecord>
+    pub warnings: Vec<str>
+}
+
+priv fn join(separator: str, dir: str, child: str) -> str {
+    if dir.ends_with(separator) {
+        return "${dir}${child}"
+    }
+    "${dir}${separator}${child}"
+}
+
+/// Reads every `<root>/<dir>/instance.json`. A missing root is an empty
+/// library (the .NET constructor creates it; the reader never writes).
+/// Metadata whose app id disagrees with the instance is dropped in
+/// memory, the same self-healing `GetAllAsync` applies, minus its file
+/// rewrite.
+pub fn load_instances(root: str, separator: str) -> InstanceLoad needs { std.sys.Fs } fails { StorageError } {
+    let entries = std.sys.Fs.list(root) catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind is .NotFound {
+                return InstanceLoad { instances: [], warnings: [] }
+            }
+            fail storage_error("instances: cannot list '${root}': ${kind}")
+        }
+    }
+    let instances: Vec<GameInstanceRecord> = []
+    let warnings: Vec<str> = []
+    for entry in entries {
+        if entry.kind is .File {
+            continue
+        }
+        let file = join(separator, join(separator, root, entry.name), "instance.json")
+        let text = std.sys.Fs.read_text(file) catch {
+            std.sys.IoError { kind, path: _ } => {
+                if kind is .NotFound {
+                    continue
+                }
+                warnings.push("${file}: cannot read: ${kind}")
+                continue
+            }
+            std.Malformed { .. } => {
+                warnings.push("${file}: not valid UTF-8")
+                continue
+            }
+        }
+        let parsed = try parse_instance(text, .Some(entry.name.clone()))
+        if parsed is .Err(error) {
+            warnings.push("${file}: ${error.message}")
+            continue
+        }
+        if parsed is .Ok(record) {
+            let healed = record
+            if healed.metadata is .Some(metadata)
+                && metadata.app_id > 0
+                && healed.app_id > 0
+                && metadata.app_id != healed.app_id {
+                warnings.push(
+                    "${file}: metadata app id ${metadata.app_id} does not match instance app id ${healed.app_id}; metadata ignored",
+                )
+                healed.metadata = .None
+            }
+            instances.push(healed)
+        }
+    }
+    InstanceLoad { instances: instances, warnings: warnings }
+}
+
+/// Reads one instance by id from `<root>/<id>/instance.json`, like
+/// `GetByIdAsync`: a missing file is `None`, a corrupt one is an error.
+pub fn load_instance_by_id(root: str, separator: str, id: str) -> Option<GameInstanceRecord> needs { std.sys.Fs } fails { StorageError } {
+    let normalized = normalize_guid(id)
+    if normalized is .None {
+        fail storage_error("instances: '${id}' is not a Guid")
+    }
+    let guid = normalized ?? EMPTY_GUID
+    let file = join(separator, join(separator, root, guid), "instance.json")
+    let text = std.sys.Fs.read_text(file) catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind is .NotFound {
+                return .None
+            }
+            fail storage_error("${file}: cannot read: ${kind}")
+        }
+        std.Malformed { .. } => fail storage_error("${file}: not valid UTF-8")
+    }
+    .Some(parse_instance(text, .Some(guid))?)
+}
+
+test "parses the ready fixture written by dotnet" {
+    let record = parse_instance(bluestar.storage.fixtures.READY_INSTANCE_JSON, .None)?
+    assert record.id == "11111111-2222-3333-4444-555555555555"
+    assert record.name == "Fixture Ready Game"
+    assert record.app_id == 999001
+    assert record.status_code == 2
+    assert status_name(record.status_code) == "Ready"
+    assert origin_name(record.origin_code) == "DepotBox"
+    assert record.total_play_time.total_seconds == 93784
+    assert record.last_played_at == .Some("2026-12-29T21:15:00+00:00")
+    assert record.depots.len() == 2
+    assert record.depots[0].depot_id == 999002
+    assert record.depots[0].manifest_id == 12345678901234567890
+    assert record.depots[0].depot_key_present
+    assert !record.depots[1].depot_key_present
+    assert record.dlcs.len() == 1
+    assert record.dlcs[0].is_installed
+    assert record.installed_manifest_map.len() == 1
+    assert record.installed_manifest_map[0].manifest_id == 12345678901234567890
+    assert record.unlocked_dlc_ids == [999010]
+    assert record.build_history.len() == 1
+    assert record.installed_fix_layers.len() == 1
+    assert record.dlc_unlocker_installed
+    assert record.dlc_unlocker_method == "SmokeAPI"
+    if record.metadata is .Some(metadata) {
+        assert metadata.developer == .Some("Fixture Studio")
+        assert metadata.metacritic_score == .Some(88)
+        assert metadata.genres == ["Action", "Indie"]
+    } else {
+        assert false
+    }
+    if record.engine is .Some(engine) {
+        assert engine.id == "unity"
+        assert engine.type_code == 2
+        assert engine.capabilities_code == 33
+    } else {
+        assert false
+    }
+    if record.compat_override is .Some(compat) {
+        assert compat.strategy_code == 1
+        assert compat.runner == .Some("GE-Proton")
+        assert compat.extra_environment.len() == 1
+    } else {
+        assert false
+    }
+}
+
+test "parses pending and broken fixtures" {
+    let pending = parse_instance(bluestar.storage.fixtures.PENDING_INSTANCE_JSON, .None)?
+    assert pending.status_code == 0
+    assert origin_name(pending.origin_code) == "ImportedFolder"
+    assert pending.depots.len() == 0
+    assert pending.metadata is .None
+    assert pending.total_play_time.total_seconds == 0
+    let broken = parse_instance(bluestar.storage.fixtures.BROKEN_INSTANCE_JSON, .None)?
+    assert broken.status_code == 3
+    assert broken.name == "Fixture Roto Ñandú"
+    assert origin_name(broken.origin_code) == "Steam"
+    assert broken.total_play_time.total_seconds == 2520
+}
+
+test "absent fields take dotnet defaults, unknown fields are ignored" {
+    let record = parse_instance(
+        "{\"name\": \"Minimal\", \"installPath\": \"/games/minimal\", \"futureField\": {\"nested\": [1, 2]}}",
+        .Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+    )?
+    assert record.id == "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+    assert record.schema_version == 1
+    assert record.status_code == 0
+    assert record.origin_code == 0
+    assert record.dlc_unlocker_method == "SmokeAPI"
+    assert record.created_at == EPOCH_TIMESTAMP
+    assert record.depots.len() == 0
+}
+
+test "duplicate keys resolve last wins" {
+    let record = parse_instance(
+        "{\"name\": \"First\", \"name\": \"Second\", \"installPath\": \"/games/x\"}",
+        .None,
+    )?
+    assert record.name == "Second"
+}
+
+test "corrupt and wrong-typed instance files are errors" {
+    let corrupt = try parse_instance("{\"name\": \"X\", ", .None)
+    assert corrupt.is_err()
+    let missing_name = try parse_instance("{\"installPath\": \"/games/x\"}", .None)
+    assert missing_name.is_err()
+    let string_enum = try parse_instance(
+        "{\"name\": \"X\", \"installPath\": \"/games/x\", \"status\": \"Ready\"}",
+        .None,
+    )
+    assert string_enum.is_err()
+    let wrong_type = try parse_instance(
+        "{\"name\": \"X\", \"installPath\": \"/games/x\", \"appId\": -5}",
+        .None,
+    )
+    assert wrong_type.is_err()
+    let bad_guid = try parse_instance(
+        "{\"id\": \"nope\", \"name\": \"X\", \"installPath\": \"/games/x\"}",
+        .None,
+    )
+    assert bad_guid.is_err()
+    let trailing = try parse_instance(
+        "{\"name\": \"X\", \"installPath\": \"/games/x\"} extra",
+        .None,
+    )
+    assert trailing.is_err()
+}
+
+test "unknown numeric enum codes are preserved" {
+    let record = parse_instance(
+        "{\"name\": \"Future\", \"installPath\": \"/games/f\", \"status\": 99, \"origin\": 7}",
+        .None,
+    )?
+    assert record.status_code == 99
+    assert status_name(record.status_code) == "99"
+    assert origin_name(record.origin_code) == "7"
+    assert parse_status_filter("ready") == .Some(2)
+    assert parse_status_filter("2") == .Some(2)
+    assert parse_status_filter("Bogus") == .None
+}
+
+test "load_instances skips corrupt files and heals metadata mismatch" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data/instances/11111111-2222-3333-4444-555555555555")?
+        std.sys.write_text(
+            "/data/instances/11111111-2222-3333-4444-555555555555/instance.json",
+            bluestar.storage.fixtures.READY_INSTANCE_JSON,
+        )?
+        std.sys.Fs.make_dir_all("/data/instances/corrupt")?
+        std.sys.write_text("/data/instances/corrupt/instance.json", "{not json")?
+        std.sys.Fs.make_dir_all("/data/instances/empty")?
+        std.sys.Fs.make_dir_all("/data/instances/mismatch")?
+        std.sys.write_text(
+            "/data/instances/mismatch/instance.json",
+            "{\"name\": \"Mismatch\", \"appId\": 10, \"installPath\": \"/games/m\", \"metadata\": {\"appId\": 20, \"name\": \"Other\"}}",
+        )?
+        let load = load_instances("/data/instances", "/")?
+        assert load.instances.len() == 2
+        assert load.warnings.len() == 2
+        let missing = load_instances("/data/absent", "/")?
+        assert missing.instances.len() == 0
+        let by_id = load_instance_by_id("/data/instances", "/", "11111111-2222-3333-4444-555555555555")?
+        assert by_id is .Some(record) && record.name == "Fixture Ready Game"
+        let absent = load_instance_by_id("/data/instances", "/", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")?
+        assert absent is .None
+    }
+}

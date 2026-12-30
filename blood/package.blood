@@ -4,6 +4,6 @@ Package {
     src: "src"
     entry: "bluestar.main"
     toolchain: "0.0.28"
-    caps: [.Env, .Stdio]
-    test_caps: [.Env, .Stdio]
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Env, .Fs, .Stdio]
 }

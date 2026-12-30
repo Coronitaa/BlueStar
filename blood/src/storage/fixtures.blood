@@ -1,0 +1,486 @@
+/// Storage fixtures generated with the current .NET code (slice 6), kept
+/// verbatim so the Blood reader is tested against the real wire format:
+/// `GameInstance` records serialized with InstanceManager's JsonOptions
+/// (camelCase, indented), settings written through AppSettingsService
+/// setters, and the mod ledger through JsonModLedgerStore. The generator
+/// read everything back through those services before freezing the text.
+/// All data is synthetic; the API keys are labelled fakes that exist to
+/// prove the CLI redacts them. Backslashes are doubled where
+/// System.Text.Json escaped a character (`\\u00D1` in this source is the
+/// six characters `\u00D1` in the fixture).
+namespace bluestar.storage.fixtures
+
+/// Ready instance (status 2) with depots, a DLC, metadata, engine, manifest map, build history, fix layer and compat override.
+pub const READY_INSTANCE_JSON: str = """
+{
+  "id": "11111111-2222-3333-4444-555555555555",
+  "name": "Fixture Ready Game",
+  "appId": 999001,
+  "installPath": "/home/fixture/Games/Fixture Ready Game",
+  "schemaVersion": 1,
+  "createdAt": "2026-12-01T10:30:00+00:00",
+  "updatedAt": "2026-12-20T18:45:30-03:00",
+  "depots": [
+    {
+      "depotId": 999002,
+      "manifestId": 12345678901234567890,
+      "sizeBytes": 5368709120,
+      "downloadSizeBytes": 2147483648,
+      "depotKey": "0000000000000000000000000000000000000000000000000000000000000000",
+      "name": "Fixture Ready Game Base",
+      "isSharedDepot": false,
+      "category": "Base Game",
+      "platform": "Windows",
+      "architecture": "64-bit",
+      "isDownloaded": true,
+      "isRecommended": true,
+      "steamDbName": null
+    },
+    {
+      "depotId": 999003,
+      "manifestId": 987654321,
+      "sizeBytes": 104857600,
+      "downloadSizeBytes": 52428800,
+      "depotKey": null,
+      "name": null,
+      "isSharedDepot": false,
+      "category": "DLC",
+      "platform": "Linux",
+      "architecture": null,
+      "isDownloaded": false,
+      "isRecommended": false,
+      "steamDbName": null
+    }
+  ],
+  "dlcs": [
+    {
+      "appId": 999010,
+      "name": "Fixture Ready Game - Expansion",
+      "depots": [],
+      "isInstalled": true,
+      "category": "DLC",
+      "platform": "Windows",
+      "architecture": "x64",
+      "totalSizeBytes": 0,
+      "headerImageUrl": "https://cdn.cloudflare.steamstatic.com/steam/apps/999010/header.jpg"
+    }
+  ],
+  "metadata": {
+    "appId": 999001,
+    "name": "Fixture Ready Game",
+    "developer": "Fixture Studio",
+    "publisher": "Fixture Publishing",
+    "description": "Synthetic fixture metadata.",
+    "headerImageUrl": "https://example.invalid/header.jpg",
+    "capsuleImageUrl": null,
+    "releaseDate": "1 Dec, 2026",
+    "categories": [
+      "Single-player"
+    ],
+    "genres": [
+      "Action",
+      "Indie"
+    ],
+    "aboutTheGame": null,
+    "screenshots": [],
+    "website": null,
+    "metacriticScore": 88,
+    "platforms": [
+      "Windows",
+      "Linux"
+    ],
+    "storeTags": [
+      "Fixture"
+    ],
+    "minimumRequirementsHtml": null,
+    "recommendedRequirementsHtml": null,
+    "lastUpdated": "2026-12-02T00:00:00+00:00"
+  },
+  "status": 2,
+  "sourceArchivePath": null,
+  "engine": {
+    "id": "unity",
+    "name": "Unity",
+    "type": 2,
+    "version": "2022.3 LTS",
+    "unityFlavor": 1,
+    "architecture": 2,
+    "recommendedLoader": 1,
+    "capabilities": 33,
+    "displayText": "Unity 2022.3 LTS (Mono x64)"
+  },
+  "executablePath": "FixtureReady.exe",
+  "launchArguments": "-windowed",
+  "lastPlayedAt": "2026-12-29T21:15:00+00:00",
+  "totalPlayTime": "1.02:03:04.5000000",
+  "emulatorEnabled": true,
+  "emulatorId": "refix",
+  "installedEmulatorVersion": "2.7.3",
+  "hasUpdateAvailable": false,
+  "updateDescription": null,
+  "disableUpdateChecks": false,
+  "disableEmulatorUpdates": false,
+  "useVersionDeployScript": false,
+  "forceInstallAllDlcs": false,
+  "origin": 0,
+  "activeBuildId": "15961492",
+  "activeBranch": "public",
+  "installedManifestMap": {
+    "999002": 12345678901234567890
+  },
+  "installedVersionDate": "2026-11-15T00:00:00+00:00",
+  "isDepotBoxAssociated": true,
+  "platformAppId": null,
+  "isPlatformInstallMissing": false,
+  "dlcUnlockerInstalled": true,
+  "dlcUnlockerMethod": "SmokeAPI",
+  "pendingCreateDesktopShortcut": false,
+  "pendingCreateStartMenuShortcut": false,
+  "pendingCreateSteamShortcut": false,
+  "enableAdvancedBuildOptions": false,
+  "unlockedDlcIds": [
+    999010
+  ],
+  "buildHistory": [
+    {
+      "buildId": "15961492",
+      "branchName": "public",
+      "displayName": null,
+      "manifestMap": {
+        "999002": 12345678901234567890
+      },
+      "installedAt": "2026-12-20T18:45:30-03:00",
+      "buildDate": "2026-11-15T00:00:00+00:00",
+      "sizeBytes": 5368709120,
+      "formattedSize": "5.00 GB",
+      "formattedDate": "15 Nov 2026",
+      "presetTitle": "Build 15961492",
+      "presetDetail": "15961492 \\u00B7 1 depot \\u00B7 5.00 GB"
+    }
+  ],
+  "savedCustomBuilds": [],
+  "isBuildPinned": false,
+  "awaitingPostUpdateRedeploy": false,
+  "pendingRedeployEmulatorId": null,
+  "pendingRedeployDlcUnlocker": false,
+  "pendingRedeployFixLayerIds": [],
+  "pendingAdminPresetId": null,
+  "reFixModIds": null,
+  "pendingRedeployGameFixId": null,
+  "installedFixLayers": [
+    {
+      "layerId": "refix_valve",
+      "fixId": null,
+      "sourceType": "refix",
+      "displayName": "ReFix (Valve)",
+      "tags": [
+        "online"
+      ],
+      "deployedFiles": [
+        "steam_api64.dll"
+      ],
+      "backupDirectory": null,
+      "version": "2.7.3",
+      "installedAt": "2026-12-20T19:00:00+00:00",
+      "tagsSummary": "ONLINE",
+      "isBypass": false,
+      "isHypervisor": false,
+      "isOnline": true
+    }
+  ],
+  "isSteamGame": false,
+  "isEpicGame": false,
+  "isMicrosoftStoreGame": false,
+  "isExternalPlatformGame": false,
+  "isImportedFolder": false,
+  "canManageDepots": true,
+  "customBannerPath": null,
+  "customGridBannerPath": null,
+  "customIconPath": null,
+  "customEmulatorUsername": null,
+  "customEmulatorSteamId": null,
+  "compatOverride": {
+    "strategy": 1,
+    "runner": "GE-Proton",
+    "extraEnvironment": {
+      "FIXTURE_FLAG": "1"
+    },
+    "extraDllOverrides": "d3d9=n,b"
+  },
+  "compatPrefixPath": null,
+  "sourceKind": 0,
+  "adminPresetId": null,
+  "directSourceUrl": null,
+  "directSourceSha256": null,
+  "directSourceVersion": null,
+  "directSourceSizeBytes": null,
+  "headerImageUrl": "https://example.invalid/header.jpg",
+  "featuredImageUrl": "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/999001/library_hero.jpg",
+  "capsuleImageUrl": "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/999001/library_600x900.jpg",
+  "navLogoUrl": "https://example.invalid/header.jpg"
+}
+"""
+
+/// NotInstalled instance (status 0), imported-folder origin, model defaults elsewhere.
+pub const PENDING_INSTANCE_JSON: str = """
+{
+  "id": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+  "name": "Fixture Pending Game",
+  "appId": 999101,
+  "installPath": "/home/fixture/Games/Fixture Pending Game",
+  "schemaVersion": 1,
+  "createdAt": "2026-12-25T09:00:00+00:00",
+  "updatedAt": "2026-12-25T09:00:00+00:00",
+  "depots": [],
+  "dlcs": [],
+  "metadata": null,
+  "status": 0,
+  "sourceArchivePath": null,
+  "engine": null,
+  "executablePath": null,
+  "launchArguments": null,
+  "lastPlayedAt": null,
+  "totalPlayTime": "00:00:00",
+  "emulatorEnabled": false,
+  "emulatorId": null,
+  "installedEmulatorVersion": null,
+  "hasUpdateAvailable": false,
+  "updateDescription": null,
+  "disableUpdateChecks": false,
+  "disableEmulatorUpdates": false,
+  "useVersionDeployScript": false,
+  "forceInstallAllDlcs": false,
+  "origin": 2,
+  "activeBuildId": null,
+  "activeBranch": null,
+  "installedManifestMap": {},
+  "installedVersionDate": null,
+  "isDepotBoxAssociated": false,
+  "platformAppId": null,
+  "isPlatformInstallMissing": false,
+  "dlcUnlockerInstalled": false,
+  "dlcUnlockerMethod": "SmokeAPI",
+  "pendingCreateDesktopShortcut": false,
+  "pendingCreateStartMenuShortcut": false,
+  "pendingCreateSteamShortcut": false,
+  "enableAdvancedBuildOptions": false,
+  "unlockedDlcIds": [],
+  "buildHistory": [],
+  "savedCustomBuilds": [],
+  "isBuildPinned": false,
+  "awaitingPostUpdateRedeploy": false,
+  "pendingRedeployEmulatorId": null,
+  "pendingRedeployDlcUnlocker": false,
+  "pendingRedeployFixLayerIds": [],
+  "pendingAdminPresetId": null,
+  "reFixModIds": null,
+  "pendingRedeployGameFixId": null,
+  "installedFixLayers": [],
+  "isSteamGame": false,
+  "isEpicGame": false,
+  "isMicrosoftStoreGame": false,
+  "isExternalPlatformGame": false,
+  "isImportedFolder": true,
+  "canManageDepots": true,
+  "customBannerPath": null,
+  "customGridBannerPath": null,
+  "customIconPath": null,
+  "customEmulatorUsername": null,
+  "customEmulatorSteamId": null,
+  "compatOverride": null,
+  "compatPrefixPath": null,
+  "sourceKind": 0,
+  "adminPresetId": null,
+  "directSourceUrl": null,
+  "directSourceSha256": null,
+  "directSourceVersion": null,
+  "directSourceSizeBytes": null,
+  "headerImageUrl": "https://cdn.cloudflare.steamstatic.com/steam/apps/999101/capsule_616x353.jpg",
+  "featuredImageUrl": "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/999101/library_hero.jpg",
+  "capsuleImageUrl": "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/999101/library_600x900.jpg",
+  "navLogoUrl": "https://cdn.cloudflare.steamstatic.com/steam/apps/999101/capsule_616x353.jpg"
+}
+"""
+
+/// Error instance (status 3), Steam origin, non-ASCII name (escaped by System.Text.Json).
+pub const BROKEN_INSTANCE_JSON: str = """
+{
+  "id": "01234567-89ab-cdef-0123-456789abcdef",
+  "name": "Fixture Roto \\u00D1and\\u00FA",
+  "appId": 999201,
+  "installPath": "/home/fixture/Games/Fixture Roto",
+  "schemaVersion": 1,
+  "createdAt": "2026-12-26T12:00:00+00:00",
+  "updatedAt": "2026-12-27T12:30:00+00:00",
+  "depots": [],
+  "dlcs": [],
+  "metadata": null,
+  "status": 3,
+  "sourceArchivePath": null,
+  "engine": null,
+  "executablePath": null,
+  "launchArguments": null,
+  "lastPlayedAt": null,
+  "totalPlayTime": "00:42:00",
+  "emulatorEnabled": false,
+  "emulatorId": null,
+  "installedEmulatorVersion": null,
+  "hasUpdateAvailable": false,
+  "updateDescription": null,
+  "disableUpdateChecks": false,
+  "disableEmulatorUpdates": false,
+  "useVersionDeployScript": false,
+  "forceInstallAllDlcs": false,
+  "origin": 1,
+  "activeBuildId": null,
+  "activeBranch": null,
+  "installedManifestMap": {},
+  "installedVersionDate": null,
+  "isDepotBoxAssociated": false,
+  "platformAppId": null,
+  "isPlatformInstallMissing": false,
+  "dlcUnlockerInstalled": false,
+  "dlcUnlockerMethod": "SmokeAPI",
+  "pendingCreateDesktopShortcut": false,
+  "pendingCreateStartMenuShortcut": false,
+  "pendingCreateSteamShortcut": false,
+  "enableAdvancedBuildOptions": false,
+  "unlockedDlcIds": [],
+  "buildHistory": [],
+  "savedCustomBuilds": [],
+  "isBuildPinned": false,
+  "awaitingPostUpdateRedeploy": false,
+  "pendingRedeployEmulatorId": null,
+  "pendingRedeployDlcUnlocker": false,
+  "pendingRedeployFixLayerIds": [],
+  "pendingAdminPresetId": null,
+  "reFixModIds": null,
+  "pendingRedeployGameFixId": null,
+  "installedFixLayers": [],
+  "isSteamGame": true,
+  "isEpicGame": false,
+  "isMicrosoftStoreGame": false,
+  "isExternalPlatformGame": true,
+  "isImportedFolder": false,
+  "canManageDepots": false,
+  "customBannerPath": null,
+  "customGridBannerPath": null,
+  "customIconPath": null,
+  "customEmulatorUsername": null,
+  "customEmulatorSteamId": null,
+  "compatOverride": null,
+  "compatPrefixPath": null,
+  "sourceKind": 0,
+  "adminPresetId": null,
+  "directSourceUrl": null,
+  "directSourceSha256": null,
+  "directSourceVersion": null,
+  "directSourceSizeBytes": null,
+  "headerImageUrl": "https://cdn.cloudflare.steamstatic.com/steam/apps/999201/capsule_616x353.jpg",
+  "featuredImageUrl": "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/999201/library_hero.jpg",
+  "capsuleImageUrl": "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/999201/library_600x900.jpg",
+  "navLogoUrl": "https://cdn.cloudflare.steamstatic.com/steam/apps/999201/capsule_616x353.jpg"
+}
+"""
+
+/// Settings with non-default values and labelled fake API keys that must never be printed.
+pub const SETTINGS_JSON: str = """
+{
+  "language": "es",
+  "accentId": null,
+  "secondaryColorId": null,
+  "styleId": "classic",
+  "layoutId": "theater",
+  "styleColours": {
+    "classic": {
+      "primary": "#112233",
+      "secondary": "#445566",
+      "background": null,
+      "surface": null
+    }
+  },
+  "pageLayouts": {
+    "theater/library": "grid"
+  },
+  "animationsEnabled": false,
+  "lastInstallDirectory": "/home/fixture/Games",
+  "defaultDownloadDirectory": "/home/fixture/Games",
+  "deleteDepotsAfterInstall": false,
+  "maxDownloadSpeedKbps": 5120,
+  "downloadScheduleEnabled": true,
+  "downloadScheduleStartMinute": 60,
+  "downloadScheduleEndMinute": 420,
+  "pauseDownloadsWhilePlaying": false,
+  "postDownloadPowerAction": "sleep",
+  "showNsfwContent": true,
+  "showDrmContent": false,
+  "exploreGridView": false,
+  "checkSystemRequirementsOnStartup": false,
+  "enableAdvancedBuildOptions": true,
+  "enableDebugSystem": false,
+  "enableBigPicture": true,
+  "enableRequirementsComparison": true,
+  "hasAcceptedImportDlcsDisclaimer": true,
+  "enableCommunityTelemetry": true,
+  "catalogManifestUrl": null,
+  "lastCommunitySyncUtc": "2026-12-28T08:00:00\\u002B00:00",
+  "compat": {
+    "strategy": 0,
+    "runner": null,
+    "extraEnvironment": {},
+    "extraDllOverrides": null
+  },
+  "defaultExploreSort": "Name",
+  "defaultExploreSortDescending": false,
+  "defaultExploreStoreList": "newreleases",
+  "defaultApiUrl": "https://example.invalid/api",
+  "defaultApiKey": "FIXTURE-FAKE-API-KEY-NOT-A-SECRET",
+  "hideForceDlcWarning": false,
+  "instancesColumnCount": 4,
+  "downloadServerCellId": 123,
+  "modApiKeys": {
+    "curseForge": "FIXTURE-FAKE-CURSEFORGE-KEY",
+    "nexusMods": null,
+    "modIo": "FIXTURE-FAKE-MODIO-KEY",
+    "thunderstore": null,
+    "modIoApiUrl": "https://example.invalid/modio"
+  }
+}
+"""
+
+/// Mod ledger with one enabled Thunderstore mod.
+pub const MODS_JSON: str = """
+{
+  "schemaVersion": 1,
+  "mods": [
+    {
+      "id": "thunderstore:fixture-FixtureMod",
+      "name": "FixtureMod",
+      "source": {
+        "provider": "thunderstore",
+        "remoteId": "fixture-FixtureMod",
+        "version": "1.2.3",
+        "fileId": null,
+        "pageUrl": "https://example.invalid/mods/fixture",
+        "iconUrl": null
+      },
+      "strategy": "bepinex",
+      "isEnabled": true,
+      "installedAt": "2026-12-21T10:00:00+00:00",
+      "updatedAt": "2026-12-22T10:00:00+00:00",
+      "files": [
+        {
+          "relativePath": "BepInEx/plugins/FixtureMod.dll",
+          "sizeBytes": 12345,
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "replacedExisting": false
+        }
+      ],
+      "createdDirectories": [
+        "BepInEx/plugins"
+      ],
+      "dependencies": []
+    }
+  ]
+}
+"""

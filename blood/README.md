@@ -1,9 +1,10 @@
 # BlueStar in Blood
 
 Blood port of BlueStar, built slice by slice next to the .NET code. This
-package currently holds the domain core and the CLI shell; the GUI heads,
-download engine and services land in later slices. Anything not ported
-yet fails loudly (`not_ported`) instead of pretending to work.
+package currently holds the domain core, the CLI shell and read-only
+JSON storage; the GUI heads, download engine and services land in later
+slices. Anything not ported yet fails loudly (`not_ported`) instead of
+pretending to work.
 
 ## Toolchain
 
@@ -74,6 +75,11 @@ each file; the directory tree mirrors them.
 | `src/core/bigpicture.blood` | `bluestar.core.bigpicture` | Layouts, focus zones, gamepad/keyboard navigation, grid focus |
 | `src/core/depotdownloader.blood` | `bluestar.core.depotdownloader` | Manifest size calculation, depot totals, argument construction as data |
 | `src/services/mods.blood` | `bluestar.services.mods` | Mods service gate (BLU required, enforced in the service layer) |
+| `src/storage/common.blood` | `bluestar.storage` | Storage error type, typed JSON field extraction, Guid/TimeSpan/DateTimeOffset wire formats |
+| `src/storage/instances.blood` | `bluestar.storage` | `instance.json` reader and instances-directory listing |
+| `src/storage/settings.blood` | `bluestar.storage` | `settings.json` reader with .NET defaults; secrets reduced to configured flags |
+| `src/storage/mods.blood` | `bluestar.storage` | `mods.json` ledger reader (storage only; mods commands stay gated and unported) |
+| `src/storage/fixtures.blood` | `bluestar.storage.fixtures` | Storage fixtures generated with the current .NET code, embedded for tests |
 
 Tests are inline `test` blocks in each file; `blood test` runs all of
 them.
@@ -101,16 +107,33 @@ them.
 - CLI shell: `help`, `version` and `doctor` with the documented `--json`
   envelope and exit codes (0/1/2/3). All 52 grouped commands are
   recognized, aliases included.
+- Storage reading: `instance.json`, `settings.json` and `mods.json` in
+  the current .NET wire format (camelCase, numeric enums, Guid/TimeSpan/
+  DateTimeOffset strings, unknown fields ignored, absent fields at the
+  .NET model defaults). Depot keys and API keys are never kept, only
+  whether they are configured. Corrupt instance files are skipped with
+  a warning, corrupt settings read as defaults, and a corrupt mod
+  ledger reads as empty — the same recovery the .NET services apply,
+  minus their file rewrites: this layer never writes.
+- CLI reading commands over that storage: `instances list` (with
+  `--search`/`--status`), `instances show`, `depots list`, `dlc list`
+  and `settings show` (secrets redacted), plus real instance counts in
+  `doctor`. App data resolves like the .NET heads
+  (`%APPDATA%\BlueStar`, `$XDG_CONFIG_HOME/BlueStar` or
+  `~/.config/BlueStar`); `BLUESTAR_DATA_DIR` overrides it, a Blood-only
+  convenience with the default unchanged.
 
 ## Not ported yet
 
-- Every grouped CLI command (`instances`, `downloads`, `catalog`,
-  `emulator`, `refix`, `dlc`, `mods`, `workshop`, `blu`, `shortcuts`,
-  `settings`, `updates`, `engine`, `prerequisites`, `depots`) answers
-  `not_ported` with exit code 1. The interactive REPL and the hosted
-  `--depotdownloader` engine do the same.
-- `doctor` reports version, OS, architecture and app-data path for real;
-  Steam detection, library counts and BLU state are `null` with a
+- Every other grouped CLI command (instance mutations, `downloads`,
+  `catalog`, `emulator`, `refix`, `dlc status/install/uninstall`,
+  `mods`, `workshop`, `blu`, `shortcuts`, `settings set`, `updates`,
+  `engine`, `prerequisites`) answers `not_ported` with exit code 1. The
+  interactive REPL and the hosted `--depotdownloader` engine do the
+  same.
+- `doctor` reports version, OS, architecture, app-data path and real
+  instance counts; Steam detection and BLU state are `null` with a
   `ported` map until those services land.
-- No persistence, networking, Steam protocol, GUI, gamepad reading or
-  process execution anywhere in this package yet.
+- No storage writing, networking, Steam protocol, GUI, gamepad reading
+  or process execution anywhere in this package yet. A storage writer
+  needs proven byte-compatible round-trips first.

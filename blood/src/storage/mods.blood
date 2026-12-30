@@ -1,0 +1,350 @@
+/// Reading `mods.json`: the Blood counterpart of `JsonModLedgerStore`
+/// and the `ModLedger` record in BlueStar.Core. The ledger sits next to
+/// `instance.json` at `<appData>/instances/<guid>/mods.json`.
+///
+/// This is storage only. The `mods` CLI commands stay `not_ported`:
+/// they require the BLU gate and a mod manager, neither of which this
+/// slice ports. Read-only: a corrupt ledger reads as empty with a
+/// warning, where the .NET store also moves the file aside to
+/// `mods.json.corrupt-<timestamp>` — the reader never renames user files.
+namespace bluestar.storage
+
+/// Where a mod came from (`ModSourceRef`).
+pub struct ModSourceRecord {
+    pub provider: str
+    pub remote_id: str
+    pub version: Option<str>
+    pub file_id: Option<str>
+    pub page_url: Option<str>
+    pub icon_url: Option<str>
+}
+
+/// One file a mod wrote (`InstalledModFile`).
+pub struct ModFileRecord {
+    pub relative_path: str
+    pub size_bytes: i64
+    pub sha256: str
+    pub replaced_existing: bool
+}
+
+/// One installed mod (`InstalledModRecord`).
+pub struct ModRecord {
+    pub id: str
+    pub name: str
+    pub source: ModSourceRecord
+    pub strategy: str
+    pub is_enabled: bool
+    pub installed_at: str
+    pub updated_at: str
+    pub files: Vec<ModFileRecord>
+    pub created_directories: Vec<str>
+    pub dependencies: Vec<str>
+}
+
+/// A whole `mods.json` (`ModLedger`).
+pub struct ModLedgerRecord {
+    pub schema_version: i64
+    pub mods: Vec<ModRecord>
+}
+
+pub fn empty_mod_ledger() -> ModLedgerRecord {
+    ModLedgerRecord { schema_version: 1, mods: [] }
+}
+
+priv fn parse_mod_source(role: str, value: std.json.Cursor) -> ModSourceRecord fails { StorageError } {
+    if !(value_kind(role, value)? is .Object) {
+        fail storage_error("${role}: mod 'source' must be an object")
+    }
+    let record = ModSourceRecord {
+        provider: "",
+        remote_id: "",
+        version: .None,
+        file_id: .None,
+        page_url: .None,
+        icon_url: .None,
+    }
+    let seen: u64 = 0
+    let object = value
+    loop {
+        let entry = next_field(role, mut object)?
+        if entry is .None {
+            break
+        }
+        if entry is .Some(pair) {
+            let key = field_key(role, pair)?
+            match key {
+                "provider" => {
+                    record.provider = as_str(role, key, pair.value)?
+                    seen += 1
+                }
+                "remoteId" => {
+                    record.remote_id = as_str(role, key, pair.value)?
+                    seen += 1
+                }
+                "version" => record.version = as_opt_str(role, key, pair.value)?
+                "fileId" => record.file_id = as_opt_str(role, key, pair.value)?
+                "pageUrl" => record.page_url = as_opt_str(role, key, pair.value)?
+                "iconUrl" => record.icon_url = as_opt_str(role, key, pair.value)?
+                _ => { let skipped = pair.value; skip_value(role, mut skipped)? }
+            }
+        }
+    }
+    if seen < 2 {
+        fail storage_error("${role}: mod source is missing required field 'provider' or 'remoteId'")
+    }
+    move record
+}
+
+priv fn parse_mod_file(role: str, value: std.json.Cursor) -> ModFileRecord fails { StorageError } {
+    if !(value_kind(role, value)? is .Object) {
+        fail storage_error("${role}: mod file entries must be objects")
+    }
+    let record = ModFileRecord {
+        relative_path: "",
+        size_bytes: 0,
+        sha256: "",
+        replaced_existing: false,
+    }
+    let seen: u64 = 0
+    let object = value
+    loop {
+        let entry = next_field(role, mut object)?
+        if entry is .None {
+            break
+        }
+        if entry is .Some(pair) {
+            let key = field_key(role, pair)?
+            match key {
+                "relativePath" => {
+                    record.relative_path = as_str(role, key, pair.value)?
+                    seen += 1
+                }
+                "sizeBytes" => {
+                    record.size_bytes = as_i64(role, key, pair.value)?
+                    seen += 1
+                }
+                "sha256" => {
+                    record.sha256 = as_str(role, key, pair.value)?
+                    seen += 1
+                }
+                "replacedExisting" => record.replaced_existing = as_bool(role, key, pair.value)?
+                _ => { let skipped = pair.value; skip_value(role, mut skipped)? }
+            }
+        }
+    }
+    if seen < 3 {
+        fail storage_error("${role}: mod file entry is missing a required field ('relativePath', 'sizeBytes', 'sha256')")
+    }
+    move record
+}
+
+priv fn parse_mod_files(role: str, value: std.json.Cursor) -> Vec<ModFileRecord> fails { StorageError } {
+    let kind = value_kind(role, value)?
+    if kind is .Null {
+        return []
+    }
+    if !(kind is .Array) {
+        fail storage_error("${role}: field 'files' must be an array, found ${kind_name(kind)}")
+    }
+    let items: Vec<ModFileRecord> = []
+    let array = value
+    loop {
+        let elem = next_elem(role, mut array)?
+        if elem is .None {
+            break
+        }
+        if elem is .Some(item) {
+            items.push(parse_mod_file(role, item)?)
+        }
+    }
+    move items
+}
+
+priv fn parse_mod(role: str, value: std.json.Cursor) -> ModRecord fails { StorageError } {
+    if !(value_kind(role, value)? is .Object) {
+        fail storage_error("${role}: mod entries must be objects")
+    }
+    let record = ModRecord {
+        id: "",
+        name: "",
+        source: ModSourceRecord {
+            provider: "",
+            remote_id: "",
+            version: .None,
+            file_id: .None,
+            page_url: .None,
+            icon_url: .None,
+        },
+        strategy: "",
+        is_enabled: true,
+        installed_at: EPOCH_TIMESTAMP,
+        updated_at: EPOCH_TIMESTAMP,
+        files: [],
+        created_directories: [],
+        dependencies: [],
+    }
+    let seen: u64 = 0
+    let object = value
+    loop {
+        let entry = next_field(role, mut object)?
+        if entry is .None {
+            break
+        }
+        if entry is .Some(pair) {
+            let key = field_key(role, pair)?
+            match key {
+                "id" => {
+                    record.id = as_str(role, key, pair.value)?
+                    seen += 1
+                }
+                "name" => {
+                    record.name = as_str(role, key, pair.value)?
+                    seen += 1
+                }
+                "source" => {
+                    record.source = parse_mod_source(role, pair.value)?
+                    seen += 1
+                }
+                "strategy" => {
+                    record.strategy = as_str(role, key, pair.value)?
+                    seen += 1
+                }
+                "isEnabled" => record.is_enabled = as_bool(role, key, pair.value)?
+                "installedAt" => record.installed_at = as_timestamp(role, key, pair.value)?
+                "updatedAt" => record.updated_at = as_timestamp(role, key, pair.value)?
+                "files" => record.files = parse_mod_files(role, pair.value)?
+                "createdDirectories" => record.created_directories = as_str_list(role, key, pair.value)?
+                "dependencies" => record.dependencies = as_str_list(role, key, pair.value)?
+                _ => { let skipped = pair.value; skip_value(role, mut skipped)? }
+            }
+        }
+    }
+    if seen < 4 {
+        fail storage_error("${role}: mod entry is missing a required field ('id', 'name', 'source', 'strategy')")
+    }
+    move record
+}
+
+/// Parses one `mods.json` document.
+pub fn parse_mod_ledger(text: str) -> ModLedgerRecord fails { StorageError } {
+    let role = "mods.json"
+    let object = std.json.Cursor.new(std.bytes.of_str(text))
+    expect_object(role, object)?
+    let ledger = empty_mod_ledger()
+    loop {
+        let entry = next_field(role, mut object)?
+        if entry is .None {
+            break
+        }
+        if entry is .Some(pair) {
+            let key = field_key(role, pair)?
+            match key {
+                "schemaVersion" => ledger.schema_version = as_i32(role, key, pair.value)?
+                "mods" => {
+                    let kind = value_kind(role, pair.value)?
+                    if kind is .Null {
+                        ledger.mods = []
+                    } else if kind is .Array {
+                        let items: Vec<ModRecord> = []
+                        let array = pair.value
+                        loop {
+                            let elem = next_elem(role, mut array)?
+                            if elem is .None {
+                                break
+                            }
+                            if elem is .Some(item) {
+                                items.push(parse_mod(role, item)?)
+                            }
+                        }
+                        ledger.mods = items
+                    } else {
+                        fail storage_error("${role}: field 'mods' must be an array, found ${kind_name(kind)}")
+                    }
+                }
+                _ => { let skipped = pair.value; skip_value(role, mut skipped)? }
+            }
+        }
+    }
+    close_object(role, object)?
+    move ledger
+}
+
+pub struct ModLedgerLoad {
+    pub ledger: ModLedgerRecord
+    pub warning: Option<str>
+}
+
+/// Loads `<instancesRoot>/<id>/mods.json`. Missing reads as the empty
+/// ledger; corrupt reads as empty with a warning and the file is left
+/// exactly where it was.
+pub fn load_mod_ledger(instances_root: str, separator: str, instance_id: str) -> ModLedgerLoad needs { std.sys.Fs } {
+    let path = "${instances_root}${separator}${instance_id}${separator}mods.json"
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind is .NotFound {
+                return ModLedgerLoad { ledger: empty_mod_ledger(), warning: .None }
+            }
+            return ModLedgerLoad {
+                ledger: empty_mod_ledger(),
+                warning: .Some("${path}: cannot read: ${kind}"),
+            }
+        }
+        std.Malformed { .. } => {
+            return ModLedgerLoad {
+                ledger: empty_mod_ledger(),
+                warning: .Some("${path}: not valid UTF-8"),
+            }
+        }
+    }
+    match (try parse_mod_ledger(text)) {
+        .Ok(ledger) => ModLedgerLoad { ledger: ledger, warning: .None }
+        .Err(error) => ModLedgerLoad {
+            ledger: empty_mod_ledger(),
+            warning: .Some("${path}: ${error.message}"),
+        }
+    }
+}
+
+test "parses the mods fixture written by dotnet" {
+    let ledger = parse_mod_ledger(bluestar.storage.fixtures.MODS_JSON)?
+    assert ledger.schema_version == 1
+    assert ledger.mods.len() == 1
+    let mod_record = ledger.mods[0].clone()
+    assert mod_record.id == "thunderstore:fixture-FixtureMod"
+    assert mod_record.name == "FixtureMod"
+    assert mod_record.source.provider == "thunderstore"
+    assert mod_record.source.version == .Some("1.2.3")
+    assert mod_record.strategy == "bepinex"
+    assert mod_record.is_enabled
+    assert mod_record.files.len() == 1
+    assert mod_record.files[0].relative_path == "BepInEx/plugins/FixtureMod.dll"
+    assert mod_record.files[0].size_bytes == 12345
+    assert mod_record.created_directories == ["BepInEx/plugins"]
+}
+
+test "mods ledger defaults, required fields and corrupt input" {
+    let empty = parse_mod_ledger("{}")?
+    assert empty.schema_version == 1
+    assert empty.mods.len() == 0
+    assert (try parse_mod_ledger("{nope")).is_err()
+    assert (try parse_mod_ledger("{\"mods\": [{\"id\": \"x\"}]}")).is_err()
+    assert (try parse_mod_ledger("{\"mods\": {}}")).is_err()
+}
+
+test "load_mod_ledger missing and corrupt read as empty" {
+    provide { std.sys.MemFs } {
+        let missing = load_mod_ledger("/data/instances", "/", "abc")
+        assert missing.ledger.mods.len() == 0
+        assert missing.warning is .None
+        std.sys.Fs.make_dir_all("/data/instances/abc")?
+        std.sys.write_text("/data/instances/abc/mods.json", "{corrupt")?
+        let corrupt = load_mod_ledger("/data/instances", "/", "abc")
+        assert corrupt.ledger.mods.len() == 0
+        assert corrupt.warning is .Some(_)
+        // The corrupt file is left in place, unlike the .NET store.
+        assert std.sys.Fs.exists("/data/instances/abc/mods.json")?
+        std.sys.write_text("/data/instances/abc/mods.json", bluestar.storage.fixtures.MODS_JSON)?
+        let loaded = load_mod_ledger("/data/instances", "/", "abc")
+        assert loaded.ledger.mods.len() == 1
+    }
+}

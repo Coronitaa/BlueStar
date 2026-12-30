@@ -4,11 +4,14 @@
 /// details}}` with errors on stderr, and exit codes 0 success, 1 error,
 /// 2 usage or confirmation required, 3 not found or ambiguous.
 ///
-/// `help`, `version` and `doctor` are ported. Every other known command
-/// answers a structured `not_ported` error with a non-zero exit code: a
-/// command that does not exist yet in Blood never reports false success.
-/// Dispatch is pure (arguments and environment in, outcome out) so the
-/// whole contract is unit-tested without a terminal.
+/// `help`, `version`, `doctor` and the storage reading commands
+/// (`instances list`, `instances show`, `depots list`, `dlc list`,
+/// `settings show`) are ported, over a storage snapshot the entry point
+/// loads through `bluestar.storage`. Every other known command answers a
+/// structured `not_ported` error with a non-zero exit code: a command
+/// that does not exist yet in Blood never reports false success.
+/// Dispatch is pure (arguments, environment and snapshot in, outcome
+/// out) so the whole contract is unit-tested without a terminal.
 namespace bluestar.cli
 
 /// Product version, kept in step with `Directory.Build.props` and
@@ -28,8 +31,9 @@ pub const EXIT_NOT_FOUND: u8 = 3
 /// everything else is 1.
 pub fn exit_code_for(code: str) -> u8 {
     match code {
-        "usage" | "unknown_command" | "confirmation_required" => EXIT_USAGE
-        "not_found" | "ambiguous" => EXIT_NOT_FOUND
+        "usage" | "unknown_command" | "confirmation_required" | "missing_argument"
+        | "invalid_option" => EXIT_USAGE
+        "not_found" | "ambiguous" | "ambiguous_instance" => EXIT_NOT_FOUND
         _ => {
             if code.ends_with("_not_found") {
                 return EXIT_NOT_FOUND
@@ -40,11 +44,20 @@ pub fn exit_code_for(code: str) -> u8 {
 }
 
 /// Environment facts dispatch needs, gathered by the entry point from the
-/// platform layer so dispatch itself stays pure.
+/// platform layer so dispatch itself stays pure. `instances` and
+/// `settings` are the storage snapshot loaded from `app_data` (`None`
+/// when there is no app-data directory to read); `instances_error`
+/// carries a root listing failure so reading commands can report it
+/// instead of inventing an empty library.
 pub struct Context {
     pub os_name: str
     pub architecture: str
     pub app_data: Option<str>
+    pub home: Option<str>
+    pub separator: str
+    pub instances: Option<Vec<bluestar.storage.GameInstanceRecord>>
+    pub instances_error: Option<str>
+    pub settings: Option<bluestar.storage.SettingsRecord>
 }
 
 /// Result of one invocation: exit code plus exactly what goes to stdout
@@ -278,10 +291,10 @@ priv fn version_outcome(json: bool) -> Outcome {
     )
 }
 
-/// Doctor reports what this build can actually see. Steam detection, the
-/// library and the BLU licence are not ported yet, so those fields are
-/// null with an explicit `ported` map instead of invented values. Doctor
-/// reports; it never fails.
+/// Doctor reports what this build can actually see. Instance counts come
+/// from the storage snapshot; Steam detection and the BLU licence are not
+/// ported yet, so those fields are null with an explicit `ported` map
+/// instead of invented values. Doctor reports; it never fails.
 priv fn doctor_outcome(json: bool, context: Context) -> Outcome {
     let app_data_json = match context.app_data {
         .Some(dir) => json_string(dir)
@@ -291,9 +304,484 @@ priv fn doctor_outcome(json: bool, context: Context) -> Outcome {
         .Some(dir) => dir.clone()
         .None => "unknown"
     }
-    let data = "{\"version\":${json_string(VERSION)},\"os\":${json_string(context.os_name)},\"architecture\":${json_string(context.architecture)},\"appData\":${app_data_json},\"steamInstalled\":null,\"steamPath\":null,\"instanceCount\":null,\"readyCount\":null,\"blu\":null,\"ported\":{\"steam\":false,\"instances\":false,\"blu\":false}}"
-    let human = "BlueStar ${VERSION} on ${context.os_name} (${context.architecture})\nApp data: ${app_data_human}\nSteam: not ported yet\nInstances: not ported yet\nBLU: not ported yet"
+    let instance_count_json = "null"
+    let ready_count_json = "null"
+    let instances_human = "Instances: not available (no app data directory)"
+    let instances_ported = "false"
+    if context.instances is .Some(instances) {
+        let ready: u64 = 0
+        for instance in instances {
+            if instance.status_code == 2 {
+                ready += 1
+            }
+        }
+        instance_count_json = "${instances.len()}"
+        ready_count_json = "${ready}"
+        instances_human = "Instances: ${instances.len()} (${ready} ready)"
+        instances_ported = "true"
+    }
+    let data = "{\"version\":${json_string(VERSION)},\"os\":${json_string(context.os_name)},\"architecture\":${json_string(context.architecture)},\"appData\":${app_data_json},\"steamInstalled\":null,\"steamPath\":null,\"instanceCount\":${instance_count_json},\"readyCount\":${ready_count_json},\"blu\":null,\"ported\":{\"steam\":false,\"instances\":${instances_ported},\"blu\":false}}"
+    let human = "BlueStar ${VERSION} on ${context.os_name} (${context.architecture})\nApp data: ${app_data_human}\nSteam: not ported yet\n${instances_human}\nBLU: not ported yet"
     success(json, "doctor", data, human)
+}
+
+/// One `--flag value` / `--flag` pair, mirroring the .NET CLI's minimal
+/// option parsing (`BlueStarCli.Options`).
+priv struct Flag {
+    pub name: str
+    pub value: Option<str>
+}
+
+priv struct ParsedOptions {
+    pub positional: Vec<str>
+    pub flags: Vec<Flag>
+}
+
+/// Flags that swallow the following argument as their value, exactly the
+/// .NET list, so boolean switches never eat a positional reference.
+priv fn flag_takes_value(name: str) -> bool {
+    match std.text.ascii_lower_str(name) {
+        "search" | "status" | "name" | "limit" | "app-id" | "exe" | "launch-args"
+        | "option" | "group" | "depots" | "install-dir" => true
+        _ => false
+    }
+}
+
+priv fn parse_options(args: Vec<str>) -> ParsedOptions {
+    let positional: Vec<str> = []
+    let flags: Vec<Flag> = []
+    let i: u64 = 0
+    loop {
+        if i >= args.len() {
+            break
+        }
+        let arg = args[i].clone()
+        if arg.starts_with("--") && arg.len() > 2 {
+            let name = arg[2..arg.len()].clone()
+            let eq = name.find("=") ?? name.len()
+            if eq < name.len() {
+                flags.push(Flag {
+                    name: name[0..eq].clone(),
+                    value: .Some(name[eq + 1..name.len()].clone()),
+                })
+            } else if i + 1 < args.len()
+                && !args[i + 1].starts_with("--")
+                && flag_takes_value(name) {
+                flags.push(Flag { name: name, value: .Some(args[i + 1].clone()) })
+                i += 1
+            } else {
+                flags.push(Flag { name: name, value: .None })
+            }
+        } else {
+            positional.push(arg)
+        }
+        i += 1
+    }
+    ParsedOptions { positional: positional, flags: flags }
+}
+
+priv fn option_value(options: ParsedOptions, name: str) -> Option<str> {
+    for flag in options.flags {
+        if std.text.ascii_lower_str(flag.name) == name {
+            return flag.value.clone()
+        }
+    }
+    .None
+}
+
+/// Playtime the way the .NET CLI prints it: `26.1h played` at an hour or
+/// more, whole minutes below that.
+priv fn format_play_time(total_seconds: i64) -> str {
+    if total_seconds >= 3600 {
+        let tenths = (total_seconds + 180) / 360
+        return "${tenths / 10}.${tenths % 10}h played"
+    }
+    "${total_seconds / 60}m played"
+}
+
+priv fn opt_json_string(value: Option<str>) -> str {
+    match value {
+        .Some(text) => json_string(text)
+        .None => "null"
+    }
+}
+
+priv fn timestamp_json(value: Option<str>) -> str {
+    if value is .Some(text) {
+        match bluestar.storage.timestamp_roundtrip(text) {
+            .Some(normalized) => json_string(normalized)
+            .None => json_string(text)
+        }
+    } else {
+        "null"
+    }
+}
+
+/// `InstanceSummary` in the .NET CLI, field for field.
+priv fn instance_summary_json(instance: bluestar.storage.GameInstanceRecord) -> str {
+    "{\"id\":${json_string(instance.id)},\"name\":${json_string(instance.name)},\"appId\":${instance.app_id},\"status\":${json_string(bluestar.storage.status_name(instance.status_code))},\"origin\":${json_string(bluestar.storage.origin_name(instance.origin_code))},\"playTimeSeconds\":${instance.total_play_time.total_seconds},\"lastPlayedAt\":${timestamp_json(instance.last_played_at)}}"
+}
+
+/// `InstanceDetail` in the .NET CLI: summary plus install/emulator/build
+/// fields. Depot keys, custom emulator ids and settings secrets are never
+/// part of either shape.
+priv fn instance_detail_json(instance: bluestar.storage.GameInstanceRecord) -> str {
+    let summary = instance_summary_json(instance)
+    let head = summary[0..summary.len() - 1].clone()
+    "${head},\"installPath\":${json_string(instance.install_path)},\"executablePath\":${opt_json_string(instance.executable_path)},\"launchArguments\":${opt_json_string(instance.launch_arguments)},\"emulatorEnabled\":${instance.emulator_enabled},\"emulatorId\":${opt_json_string(instance.emulator_id)},\"installedEmulatorVersion\":${opt_json_string(instance.installed_emulator_version)},\"activeBuildId\":${opt_json_string(instance.active_build_id)},\"activeBranch\":${opt_json_string(instance.active_branch)},\"hasUpdateAvailable\":${instance.has_update_available},\"createdAt\":${timestamp_json(.Some(instance.created_at.clone()))},\"updatedAt\":${timestamp_json(.Some(instance.updated_at.clone()))}}"
+}
+
+priv fn compare_instance_names(
+    a: bluestar.storage.GameInstanceRecord,
+    b: bluestar.storage.GameInstanceRecord,
+) -> Ordering {
+    let x = std.text.ascii_lower_str(a.name)
+    let y = std.text.ascii_lower_str(b.name)
+    if x < y {
+        return .Less
+    }
+    if x > y {
+        return .Greater
+    }
+    if a.id < b.id {
+        return .Less
+    }
+    if a.id > b.id {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn sorted_instances(
+    instances: Vec<bluestar.storage.GameInstanceRecord>,
+) -> Vec<bluestar.storage.GameInstanceRecord> {
+    let sorted = instances.clone()
+    sorted.sort_by(compare_instance_names)
+    move sorted
+}
+
+/// Outcome of resolving an instance reference, mirroring
+/// `ResolveInstanceAsync`: id, exact name, or unique case-insensitive
+/// name substring; ambiguous and missing references are structured
+/// errors with the .NET codes and messages. Case folding is ASCII-only
+/// here (the .NET side folds full Unicode); candidate order is sorted by
+/// name where the .NET side keeps directory order.
+priv struct ResolvedInstance {
+    pub record: Option<bluestar.storage.GameInstanceRecord>
+    pub error_code: str
+    pub error_message: str
+    pub candidates: Vec<bluestar.storage.GameInstanceRecord>
+}
+
+priv fn resolve_instance(
+    instances: Vec<bluestar.storage.GameInstanceRecord>,
+    reference: str,
+) -> ResolvedInstance {
+    if bluestar.storage.normalize_guid(reference) is .Some(guid) {
+        for instance in instances {
+            if instance.id == guid {
+                return ResolvedInstance {
+                    record: .Some(instance.clone()),
+                    error_code: "",
+                    error_message: "",
+                    candidates: [],
+                }
+            }
+        }
+        return ResolvedInstance {
+            record: .None,
+            error_code: "instance_not_found",
+            error_message: "No instance with id ${guid}.",
+            candidates: [],
+        }
+    }
+    let needle = std.text.ascii_lower_str(reference)
+    let exact: Vec<bluestar.storage.GameInstanceRecord> = []
+    let partial: Vec<bluestar.storage.GameInstanceRecord> = []
+    for instance in instances {
+        let name = std.text.ascii_lower_str(instance.name)
+        if name == needle {
+            exact.push(instance.clone())
+        }
+        if name.contains(needle) {
+            partial.push(instance.clone())
+        }
+    }
+    if exact.len() == 1 {
+        return ResolvedInstance {
+            record: .Some(exact[0].clone()),
+            error_code: "",
+            error_message: "",
+            candidates: [],
+        }
+    }
+    if partial.len() == 1 {
+        return ResolvedInstance {
+            record: .Some(partial[0].clone()),
+            error_code: "",
+            error_message: "",
+            candidates: [],
+        }
+    }
+    if partial.len() == 0 {
+        return ResolvedInstance {
+            record: .None,
+            error_code: "instance_not_found",
+            error_message: "No instance matches '${reference}'. Run 'instances list' to see the library.",
+            candidates: [],
+        }
+    }
+    ResolvedInstance {
+        record: .None,
+        error_code: "ambiguous_instance",
+        error_message: "'${reference}' matches ${partial.len()} instances; use an id or a more specific name.",
+        candidates: sorted_instances(partial),
+    }
+}
+
+/// Shared gate for the reading commands: the snapshot must exist.
+priv fn available_instances(
+    context: Context,
+) -> Option<Vec<bluestar.storage.GameInstanceRecord>> {
+    if context.instances_error is .Some(message) {
+        return .None
+    }
+    context.instances.clone()
+}
+
+priv fn instances_unavailable(json: bool, command: str, context: Context) -> Outcome {
+    if context.instances_error is .Some(message) {
+        return failure(json, command, "error", message, "null")
+    }
+    failure(
+        json,
+        command,
+        "unavailable",
+        "Instance storage is not available in this host (no app data directory).",
+        "null",
+    )
+}
+
+/// Resolves the `<ref>` positional or returns the failure outcome.
+priv fn resolve_or_failure(
+    json: bool,
+    command: str,
+    instances: Vec<bluestar.storage.GameInstanceRecord>,
+    options: ParsedOptions,
+) -> ResolvedInstance {
+    if options.positional.len() == 0 {
+        return ResolvedInstance {
+            record: .None,
+            error_code: "missing_argument",
+            error_message: "Missing instance ref.",
+            candidates: [],
+        }
+    }
+    resolve_instance(instances, std.text.join(options.positional, " "))
+}
+
+priv fn resolved_failure(json: bool, command: str, resolved: ResolvedInstance) -> Outcome {
+    if resolved.candidates.len() > 0 {
+        let items: Vec<str> = []
+        for candidate in resolved.candidates {
+            items.push(instance_summary_json(candidate))
+        }
+        return failure(
+            json,
+            command,
+            resolved.error_code,
+            resolved.error_message,
+            "{\"candidates\":[${std.text.join(items, ",")}]}",
+        )
+    }
+    failure(json, command, resolved.error_code, resolved.error_message, "null")
+}
+
+priv fn instances_list_outcome(json: bool, tail: Vec<str>, context: Context) -> Outcome {
+    let command = "instances list"
+    let available = available_instances(context)
+    if available is .None {
+        return instances_unavailable(json, command, context)
+    }
+    let all = available ?? []
+    let options = parse_options(tail)
+    let filtered: Vec<bluestar.storage.GameInstanceRecord> = []
+    let search = option_value(options, "search")
+    let status_text = option_value(options, "status")
+    let status_code: Option<i64> = .None
+    if status_text is .Some(text) {
+        match bluestar.storage.parse_status_filter(text) {
+            .Some(code) => status_code = .Some(code)
+            .None => {
+                return failure(
+                    json,
+                    command,
+                    "invalid_option",
+                    "Unknown status '${text}'. Valid: NotInstalled, Downloading, Ready, Error, Updating, Running.",
+                    "null",
+                )
+            }
+        }
+    }
+    for instance in all {
+        if search is .Some(text) {
+            let name = std.text.ascii_lower_str(instance.name)
+            if !name.contains(std.text.ascii_lower_str(text)) {
+                continue
+            }
+        }
+        if status_code is .Some(code) {
+            if instance.status_code != code {
+                continue
+            }
+        }
+        filtered.push(instance.clone())
+    }
+    let list = sorted_instances(filtered)
+    let items: Vec<str> = []
+    let lines: Vec<str> = []
+    for instance in list {
+        items.push(instance_summary_json(instance))
+        lines.push(
+            "${instance.id}  ${instance.name}  (app ${instance.app_id}, ${bluestar.storage.status_name(instance.status_code)}, ${format_play_time(instance.total_play_time.total_seconds)})",
+        )
+    }
+    let data = "{\"count\":${list.len()},\"instances\":[${std.text.join(items, ",")}]}"
+    let human = if list.len() == 0 { "No instances." } else { std.text.join(lines, "\n") }
+    success(json, command, data, human)
+}
+
+priv fn instances_show_outcome(json: bool, tail: Vec<str>, context: Context) -> Outcome {
+    let command = "instances show"
+    let available = available_instances(context)
+    if available is .None {
+        return instances_unavailable(json, command, context)
+    }
+    let resolved = resolve_or_failure(json, command, available ?? [], parse_options(tail))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let detail = instance_detail_json(instance)
+    let head = detail[0..detail.len() - 1].clone()
+    // This process launched nothing, so running/processId match a fresh
+    // .NET CLI process: false and null.
+    let data = "${head},\"running\":false,\"processId\":null}"
+    let executable = match instance.executable_path {
+        .Some(path) => path.clone()
+        .None => "(auto-detect)"
+    }
+    let emulator = if instance.emulator_enabled {
+        match instance.emulator_id {
+            .Some(id) => id.clone()
+            .None => "enabled"
+        }
+    } else {
+        "disabled"
+    }
+    let last_played = if instance.last_played_at is .Some(text) {
+        match bluestar.storage.timestamp_universal(text) {
+            .Some(universal) => universal
+            .None => text.clone()
+        }
+    } else {
+        "never"
+    }
+    let human = "${instance.name} (${instance.id})\n  AppId: ${instance.app_id}   Status: ${bluestar.storage.status_name(instance.status_code)}   Origin: ${bluestar.storage.origin_name(instance.origin_code)}\n  Install: ${instance.install_path}\n  Executable: ${executable}\n  Emulator: ${emulator}\n  Playtime: ${format_play_time(instance.total_play_time.total_seconds)}   Last played: ${last_played}"
+    success(json, command, data, human)
+}
+
+priv fn depots_list_outcome(json: bool, tail: Vec<str>, context: Context) -> Outcome {
+    let command = "depots list"
+    let available = available_instances(context)
+    if available is .None {
+        return instances_unavailable(json, command, context)
+    }
+    let resolved = resolve_or_failure(json, command, available ?? [], parse_options(tail))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let items: Vec<str> = []
+    let lines: Vec<str> = []
+    for depot in instance.depots {
+        items.push(
+            "{\"depotId\":${depot.depot_id},\"manifestId\":\"${depot.manifest_id}\",\"name\":${opt_json_string(depot.name)},\"category\":${json_string(depot.category)},\"platform\":${json_string(depot.platform)},\"architecture\":${opt_json_string(depot.architecture)},\"sizeBytes\":${depot.size_bytes},\"downloadSizeBytes\":${depot.download_size_bytes},\"isSharedDepot\":${depot.is_shared_depot},\"isRecommended\":${depot.is_recommended},\"isDownloaded\":${depot.is_downloaded},\"preselected\":${depot.is_recommended}}",
+        )
+        let mark = if depot.is_recommended { "[x]" } else { "[ ]" }
+        let label = match depot.name {
+            .Some(name) => name.clone()
+            .None => depot.category.clone()
+        }
+        lines.push("${mark} ${depot.depot_id}  ${label}  ${depot.platform}  ${depot.size_bytes} bytes")
+    }
+    let hint = if instance.depots.len() == 0 {
+        "No depots resolved yet; resolve them in the GUI catalog download flow."
+    } else {
+        "Download the preselected depots with downloads start ${instance.id} --wait, or choose with --depots <id,id>."
+    }
+    let data = "{\"instance\":${instance_summary_json(instance)},\"count\":${instance.depots.len()},\"depots\":[${std.text.join(items, ",")}],\"hint\":${json_string(hint)}}"
+    let human = if instance.depots.len() == 0 {
+        "${instance.name}: no depots resolved yet."
+    } else {
+        std.text.join(lines, "\n")
+    }
+    success(json, command, data, human)
+}
+
+priv fn dlc_list_outcome(json: bool, tail: Vec<str>, context: Context) -> Outcome {
+    let command = "dlc list"
+    let available = available_instances(context)
+    if available is .None {
+        return instances_unavailable(json, command, context)
+    }
+    let resolved = resolve_or_failure(json, command, available ?? [], parse_options(tail))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let items: Vec<str> = []
+    let lines: Vec<str> = []
+    for dlc in instance.dlcs {
+        items.push(
+            "{\"appId\":${dlc.app_id},\"name\":${json_string(dlc.name)},\"isInstalled\":${dlc.is_installed},\"category\":${json_string(dlc.category)},\"platform\":${json_string(dlc.platform)}}",
+        )
+        let suffix = if dlc.is_installed { "  (installed)" } else { "" }
+        lines.push("${dlc.app_id}  ${dlc.name}${suffix}")
+    }
+    let data = "{\"instance\":${instance_summary_json(instance)},\"dlc\":[${std.text.join(items, ",")}],\"dlcUnlockerInstalled\":${instance.dlc_unlocker_installed},\"dlcUnlockerMethod\":${json_string(instance.dlc_unlocker_method)}}"
+    let human = if instance.dlcs.len() == 0 {
+        "No DLC recorded for ${instance.name}."
+    } else {
+        std.text.join(lines, "\n")
+    }
+    success(json, command, data, human)
+}
+
+/// Settings whitelist from the .NET CLI: language, directories, content
+/// toggles, and whether an API key is configured — never its value.
+priv fn settings_show_outcome(json: bool, context: Context) -> Outcome {
+    let command = "settings show"
+    if context.settings is .None {
+        return failure(
+            json,
+            command,
+            "unavailable",
+            "Settings are not available in this host.",
+            "null",
+        )
+    }
+    let settings = context.settings ?? bluestar.storage.default_settings()
+    let language = bluestar.storage.settings_language(settings)
+    let download_directory = bluestar.storage.settings_download_directory(
+        settings,
+        context.home,
+        context.separator,
+    )
+    let data = "{\"language\":${json_string(language)},\"lastInstallDirectory\":${opt_json_string(settings.last_install_directory)},\"defaultDownloadDirectory\":${json_string(download_directory)},\"deleteDepotsAfterInstall\":${settings.delete_depots_after_install},\"showNsfwContent\":${settings.show_nsfw_content},\"showDrmContent\":${settings.show_drm_content},\"apiKeyConfigured\":${settings.default_api_key_configured}}"
+    let configured = if settings.default_api_key_configured { "yes" } else { "no" }
+    let human = "Language: ${language}\nDownload directory: ${download_directory}\nAPI key configured: ${configured}"
+    success(json, command, data, human)
 }
 
 /// Runs one CLI invocation. A leading `cli`/`--cli` is accepted like the
@@ -342,11 +830,19 @@ pub fn dispatch(args: Vec<str>, context: Context) -> Outcome {
         "doctor" => doctor_outcome(json, context)
         _ => {
             if canonical_command(group, verb) is .Some(command) {
+                let tail: Vec<str> = []
+                for i in 2..rest.len() {
+                    tail.push(rest[i].clone())
+                }
+                match command {
+                    "instances list" => return instances_list_outcome(json, tail, context)
+                    "instances show" => return instances_show_outcome(json, tail, context)
+                    "depots list" => return depots_list_outcome(json, tail, context)
+                    "dlc list" => return dlc_list_outcome(json, tail, context)
+                    "settings show" => return settings_show_outcome(json, context)
+                    _ => {}
+                }
                 if command == "blu activate" {
-                    let tail: Vec<str> = []
-                    for i in 2..rest.len() {
-                        tail.push(rest[i].clone())
-                    }
                     let checked = try bluestar.core.blu.validate_activation_args(tail)
                     if checked is .Err(error) {
                         return failure(json, command, error.code, error.message, "null")
@@ -369,7 +865,34 @@ pub fn dispatch(args: Vec<str>, context: Context) -> Outcome {
 }
 
 priv fn test_context() -> Context {
-    Context { os_name: "Linux", architecture: "X64", app_data: .Some("/home/valen/.config/BlueStar") }
+    Context {
+        os_name: "Linux",
+        architecture: "X64",
+        app_data: .Some("/home/valen/.config/BlueStar"),
+        home: .Some("/home/valen"),
+        separator: "/",
+        instances: .Some([]),
+        instances_error: .None,
+        settings: .Some(bluestar.storage.default_settings()),
+    }
+}
+
+/// Context over the .NET-generated storage fixtures.
+priv fn fixture_context() -> Context fails { bluestar.storage.StorageError } {
+    Context {
+        os_name: "Linux",
+        architecture: "X64",
+        app_data: .Some("/home/fixture/.config/BlueStar"),
+        home: .Some("/home/fixture"),
+        separator: "/",
+        instances: .Some([
+            bluestar.storage.parse_instance(bluestar.storage.fixtures.READY_INSTANCE_JSON, .None)?,
+            bluestar.storage.parse_instance(bluestar.storage.fixtures.PENDING_INSTANCE_JSON, .None)?,
+            bluestar.storage.parse_instance(bluestar.storage.fixtures.BROKEN_INSTANCE_JSON, .None)?,
+        ]),
+        instances_error: .None,
+        settings: .Some(bluestar.storage.parse_settings(bluestar.storage.fixtures.SETTINGS_JSON)?),
+    }
 }
 
 test "exit codes follow the contract" {
@@ -378,6 +901,9 @@ test "exit codes follow the contract" {
     assert exit_code_for("confirmation_required") == 2
     assert exit_code_for("instance_not_found") == 3
     assert exit_code_for("ambiguous") == 3
+    assert exit_code_for("ambiguous_instance") == 3
+    assert exit_code_for("missing_argument") == 2
+    assert exit_code_for("invalid_option") == 2
     assert exit_code_for("blu_required") == 1
     assert exit_code_for("not_ported") == 1
     assert exit_code_for("error") == 1
@@ -413,21 +939,34 @@ test "doctor reports real fields and nulls for unported ones" {
     assert human.stdout.contains("BlueStar 1.9.1 on Linux (X64)")
     assert human.stdout.contains("App data: /home/valen/.config/BlueStar")
     assert human.stdout.contains("Steam: not ported yet")
+    assert human.stdout.contains("Instances: 0 (0 ready)")
     let json = dispatch(["doctor", "--json"], test_context())
     assert json.stdout.contains("\"appData\":\"/home/valen/.config/BlueStar\"")
     assert json.stdout.contains("\"steamInstalled\":null")
-    assert json.stdout.contains("\"instanceCount\":null")
+    assert json.stdout.contains("\"instanceCount\":0")
+    assert json.stdout.contains("\"readyCount\":0")
+    assert json.stdout.contains("\"instances\":true")
     assert json.stdout.contains("\"blu\":null")
-    let no_home = dispatch(["doctor", "--json"], Context { os_name: "Windows", architecture: "X64", app_data: .None })
+    let no_home = dispatch(["doctor", "--json"], Context {
+        os_name: "Windows",
+        architecture: "X64",
+        app_data: .None,
+        home: .None,
+        separator: "\\",
+        instances: .None,
+        instances_error: .None,
+        settings: .None,
+    })
     assert no_home.stdout.contains("\"appData\":null")
+    assert no_home.stdout.contains("\"instanceCount\":null")
     assert no_home.exit_code == 0
 }
 
 test "known but unported commands fail structured, never false success" {
     let groups: Vec<str> = [
-        "instances list", "downloads start", "catalog search", "emulator deploy",
-        "dlc status", "mods list", "blu status", "shortcuts add", "settings show",
-        "updates check", "engine detect", "prerequisites check", "depots list",
+        "instances launch", "downloads start", "catalog search", "emulator deploy",
+        "dlc status", "mods list", "blu status", "shortcuts add", "settings set",
+        "updates check", "engine detect", "prerequisites check", "downloads list",
         "refix show", "workshop info",
     ]
     for command in groups {
@@ -439,9 +978,9 @@ test "known but unported commands fail structured, never false success" {
         assert outcome.stderr.contains("\"code\":\"not_ported\"")
         assert outcome.stderr.contains("\"command\":\"${command}\"")
     }
-    let human = dispatch(["instances", "list"], test_context())
+    let human = dispatch(["downloads", "list"], test_context())
     assert human.exit_code == 1
-    assert human.stderr == "error [not_ported]: Command 'instances list' is not ported to Blood yet."
+    assert human.stderr == "error [not_ported]: Command 'downloads list' is not ported to Blood yet."
 }
 
 test "aliases resolve to canonical commands" {
@@ -493,4 +1032,120 @@ test "json escaping" {
     assert json_string("Importá") == "\"Importá\""
     assert json_string_array(["a", "b\"c"]) == "[\"a\",\"b\\\"c\"]"
     assert ok_envelope("version", "{}") == "{\"ok\":true,\"command\":\"version\",\"data\":{}}"
+}
+
+test "instances list reads the storage snapshot" {
+    let context = fixture_context()?
+    let json = dispatch(["instances", "list", "--json"], context)
+    assert json.exit_code == 0
+    assert json.stdout.contains("\"count\":3")
+    // Sorted by name, summary shape matches the .NET CLI.
+    assert json.stdout.contains("\"name\":\"Fixture Pending Game\",\"appId\":999101,\"status\":\"NotInstalled\",\"origin\":\"ImportedFolder\",\"playTimeSeconds\":0,\"lastPlayedAt\":null")
+    assert json.stdout.contains("\"name\":\"Fixture Ready Game\",\"appId\":999001,\"status\":\"Ready\",\"origin\":\"DepotBox\",\"playTimeSeconds\":93784,\"lastPlayedAt\":\"2026-12-29T21:15:00.0000000+00:00\"")
+    assert json.stdout.contains("\"status\":\"Error\"")
+    // The depot key never reaches CLI output.
+    assert !json.stdout.contains("0000000000000000000000000000000000000000000000000000000000000000")
+    let human = dispatch(["instances", "list"], context)
+    assert human.stdout.contains("Fixture Ready Game  (app 999001, Ready, 26.1h played)")
+    assert human.stdout.contains("Fixture Roto Ñandú  (app 999201, Error, 42m played)")
+    let filtered = dispatch(["instances", "list", "--status", "ready", "--json"], context)
+    assert filtered.stdout.contains("\"count\":1")
+    let searched = dispatch(["instances", "list", "--search=roto", "--json"], context)
+    assert searched.stdout.contains("\"count\":1")
+    assert searched.stdout.contains("Fixture Roto")
+    let empty = dispatch(["instances", "list", "--search", "nothing", "--json"], context)
+    assert empty.stdout.contains("\"count\":0")
+    let bad_status = dispatch(["instances", "list", "--status", "Bogus", "--json"], context)
+    assert bad_status.exit_code == 2
+    assert bad_status.stderr.contains("\"code\":\"invalid_option\"")
+    assert bad_status.stderr.contains("Valid: NotInstalled, Downloading, Ready, Error, Updating, Running.")
+}
+
+test "instances show resolves id, exact name and substring" {
+    let context = fixture_context()?
+    let by_name = dispatch(["instances", "show", "Fixture Ready Game", "--json"], context)
+    assert by_name.exit_code == 0
+    assert by_name.stdout.contains("\"installPath\":\"/home/fixture/Games/Fixture Ready Game\"")
+    assert by_name.stdout.contains("\"executablePath\":\"FixtureReady.exe\"")
+    assert by_name.stdout.contains("\"emulatorId\":\"refix\"")
+    assert by_name.stdout.contains("\"createdAt\":\"2026-12-01T10:30:00.0000000+00:00\"")
+    assert by_name.stdout.contains("\"updatedAt\":\"2026-12-20T18:45:30.0000000-03:00\"")
+    assert by_name.stdout.contains("\"running\":false,\"processId\":null")
+    let by_id = dispatch(
+        ["games", "show", "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE", "--json"],
+        context,
+    )
+    assert by_id.exit_code == 0
+    assert by_id.stdout.contains("Fixture Pending Game")
+    let human = dispatch(["instances", "show", "Fixture Ready"], context)
+    assert human.stdout.contains("Fixture Ready Game (11111111-2222-3333-4444-555555555555)")
+    assert human.stdout.contains("Playtime: 26.1h played   Last played: 2026-12-29 21:15:00Z")
+    let ambiguous = dispatch(["instances", "show", "Fixture", "--json"], context)
+    assert ambiguous.exit_code == 3
+    assert ambiguous.stderr.contains("\"code\":\"ambiguous_instance\"")
+    assert ambiguous.stderr.contains("matches 3 instances")
+    assert ambiguous.stderr.contains("\"candidates\":[")
+    let missing = dispatch(["instances", "show", "Nope", "--json"], context)
+    assert missing.exit_code == 3
+    assert missing.stderr.contains("\"code\":\"instance_not_found\"")
+    let no_ref = dispatch(["instances", "show"], context)
+    assert no_ref.exit_code == 2
+    assert no_ref.stderr == "error [missing_argument]: Missing instance ref."
+}
+
+test "depots list and dlc list read the instance record" {
+    let context = fixture_context()?
+    let depots = dispatch(["depots", "list", "Fixture Ready", "--json"], context)
+    assert depots.exit_code == 0
+    assert depots.stdout.contains("\"count\":2")
+    assert depots.stdout.contains("\"depotId\":999002,\"manifestId\":\"12345678901234567890\"")
+    assert depots.stdout.contains("\"preselected\":true")
+    assert depots.stdout.contains("downloads start 11111111-2222-3333-4444-555555555555 --wait")
+    assert !depots.stdout.contains("depotKey")
+    let depots_human = dispatch(["depots", "list", "Fixture Ready"], context)
+    assert depots_human.stdout.contains("[x] 999002  Fixture Ready Game Base  Windows  5368709120 bytes")
+    assert depots_human.stdout.contains("[ ] 999003  DLC  Linux  104857600 bytes")
+    let no_depots = dispatch(["depots", "list", "Fixture Pending"], context)
+    assert no_depots.stdout == "Fixture Pending Game: no depots resolved yet."
+    let dlc = dispatch(["dlc", "list", "Fixture Ready", "--json"], context)
+    assert dlc.exit_code == 0
+    assert dlc.stdout.contains("\"appId\":999010,\"name\":\"Fixture Ready Game - Expansion\",\"isInstalled\":true")
+    assert dlc.stdout.contains("\"dlcUnlockerInstalled\":true,\"dlcUnlockerMethod\":\"SmokeAPI\"")
+    let dlc_human = dispatch(["dlc", "list", "Fixture Ready"], context)
+    assert dlc_human.stdout == "999010  Fixture Ready Game - Expansion  (installed)"
+    let no_dlc = dispatch(["dlc", "list", "Fixture Pending"], context)
+    assert no_dlc.stdout == "No DLC recorded for Fixture Pending Game."
+}
+
+test "settings show redacts secrets" {
+    let context = fixture_context()?
+    let json = dispatch(["settings", "show", "--json"], context)
+    assert json.exit_code == 0
+    assert json.stdout == "{\"ok\":true,\"command\":\"settings show\",\"data\":{\"language\":\"es\",\"lastInstallDirectory\":\"/home/fixture/Games\",\"defaultDownloadDirectory\":\"/home/fixture/Games\",\"deleteDepotsAfterInstall\":false,\"showNsfwContent\":true,\"showDrmContent\":false,\"apiKeyConfigured\":true}}"
+    assert !json.stdout.contains("FIXTURE-FAKE")
+    let human = dispatch(["settings", "show"], context)
+    assert human.stdout == "Language: es\nDownload directory: /home/fixture/Games\nAPI key configured: yes"
+    assert !human.stdout.contains("FIXTURE-FAKE")
+    let doctor = dispatch(["doctor", "--json"], context)
+    assert doctor.stdout.contains("\"instanceCount\":3")
+    assert doctor.stdout.contains("\"readyCount\":1")
+}
+
+test "reading commands without a snapshot fail honestly" {
+    let context = Context {
+        os_name: "Linux",
+        architecture: "X64",
+        app_data: .None,
+        home: .None,
+        separator: "/",
+        instances: .None,
+        instances_error: .None,
+        settings: .None,
+    }
+    let list = dispatch(["instances", "list", "--json"], context)
+    assert list.exit_code == 1
+    assert list.stderr.contains("\"code\":\"unavailable\"")
+    let settings = dispatch(["settings", "show", "--json"], context)
+    assert settings.exit_code == 1
+    assert settings.stderr.contains("Settings are not available in this host.")
 }

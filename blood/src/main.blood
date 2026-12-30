@@ -1,8 +1,16 @@
 /// BlueStar entry point (Blood migration slice). Gathers environment facts
-/// through the platform layer, runs pure CLI dispatch, and prints the
-/// outcome: stdout carries only command output, errors go to stderr, and
-/// the process exit code is the dispatch outcome's code. The GUI heads are
-/// not ported yet, so every invocation is a CLI invocation for now.
+/// through the platform layer, loads the read-only storage snapshot
+/// (instances + settings) from the app-data directory, runs pure CLI
+/// dispatch, and prints the outcome: stdout carries only command output,
+/// errors go to stderr, and the process exit code is the dispatch
+/// outcome's code. The GUI heads are not ported yet, so every invocation
+/// is a CLI invocation for now.
+///
+/// App-data resolution matches the .NET heads (`%APPDATA%\BlueStar`,
+/// `$XDG_CONFIG_HOME/BlueStar` or `~/.config/BlueStar`). The
+/// `BLUESTAR_DATA_DIR` environment variable overrides it; the .NET CLI
+/// has no equivalent override, so this is a Blood-only convenience for
+/// tests and support, with the default unchanged.
 namespace bluestar
 
 priv fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
@@ -10,17 +18,42 @@ priv fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
     value
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let os = bluestar.platform.current_os()
+    let separator = os.separator()
+    let home = env_value("HOME")
+    let override_dir = env_value("BLUESTAR_DATA_DIR")
+    let app_data: Option<str> = if override_dir is .Some(dir) && dir.trim().len() > 0 {
+        .Some(dir.clone())
+    } else {
+        bluestar.platform.app_data_dir(
+            os,
+            home,
+            env_value("APPDATA"),
+            env_value("XDG_CONFIG_HOME"),
+        )
+    }
+    let instances: Option<Vec<bluestar.storage.GameInstanceRecord>> = .None
+    let instances_error: Option<str> = .None
+    let settings: Option<bluestar.storage.SettingsRecord> = .None
+    if app_data is .Some(dir) {
+        let instances_root = bluestar.platform.join_path(os, dir, "instances")
+        match (try bluestar.storage.load_instances(instances_root, separator)) {
+            .Ok(load) => instances = .Some(load.instances)
+            .Err(error) => instances_error = .Some(error.message)
+        }
+        let settings_path = bluestar.platform.join_path(os, dir, "settings.json")
+        settings = .Some(bluestar.storage.load_settings(settings_path).settings)
+    }
     let context = bluestar.cli.Context {
         os_name: os.display_name(),
         architecture: bluestar.platform.current_arch(),
-        app_data: bluestar.platform.app_data_dir(
-            os,
-            env_value("HOME"),
-            env_value("APPDATA"),
-            env_value("XDG_CONFIG_HOME"),
-        ),
+        app_data: app_data,
+        home: home,
+        separator: separator,
+        instances: instances,
+        instances_error: instances_error,
+        settings: settings,
     }
     let outcome = bluestar.cli.dispatch(std.os.args(), context)
     if outcome.stderr.len() > 0 {

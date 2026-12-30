@@ -1,0 +1,464 @@
+/// Reading `settings.json`: the Blood counterpart of `AppSettingsService`
+/// and its private `AppSettings` record in Infrastructure.
+///
+/// The file lives at `<appData>/settings.json` (the .NET portable-marker
+/// variant next to the executable is not ported; see the slice report).
+/// Absent fields take the `AppSettings` initializer defaults. Secret
+/// fields (`defaultApiKey`, `modApiKeys.*`) are reduced to "configured"
+/// booleans during parsing: their values are never stored in the record,
+/// so no later code can print them. Read-only: the migrations
+/// `AppSettingsService.LoadSettings` performs (legacy domain, layout ids,
+/// bundled-key removal) are not applied and nothing is rewritten.
+namespace bluestar.storage
+
+/// Per-style colour overrides (`StyleColourOverride`).
+pub struct StyleColourRecord {
+    pub primary: Option<str>
+    pub secondary: Option<str>
+    pub background: Option<str>
+    pub surface: Option<str>
+}
+
+/// One `styleColours` entry: style id to its overrides.
+pub struct StyleColourPair {
+    pub style_id: str
+    pub colours: StyleColourRecord
+}
+
+/// Whole `settings.json`. API keys appear only as `*_configured` flags.
+pub struct SettingsRecord {
+    pub language: Option<str>
+    pub accent_id: Option<str>
+    pub secondary_color_id: Option<str>
+    pub style_id: Option<str>
+    pub layout_id: Option<str>
+    pub style_colours: Vec<StyleColourPair>
+    pub page_layouts: Vec<StrPair>
+    pub animations_enabled: bool
+    pub last_install_directory: Option<str>
+    pub default_download_directory: Option<str>
+    pub delete_depots_after_install: bool
+    pub max_download_speed_kbps: i64
+    pub download_schedule_enabled: bool
+    pub download_schedule_start_minute: i64
+    pub download_schedule_end_minute: i64
+    pub pause_downloads_while_playing: bool
+    pub post_download_power_action: Option<str>
+    pub show_nsfw_content: bool
+    pub show_drm_content: bool
+    pub explore_grid_view: bool
+    pub check_system_requirements_on_startup: bool
+    pub enable_advanced_build_options: bool
+    pub enable_debug_system: bool
+    pub enable_big_picture: bool
+    pub enable_requirements_comparison: bool
+    pub has_accepted_import_dlcs_disclaimer: bool
+    pub enable_community_telemetry: bool
+    pub catalog_manifest_url: Option<str>
+    pub last_community_sync_utc: Option<str>
+    pub compat: Option<CompatRecord>
+    pub default_explore_sort: Option<str>
+    pub default_explore_sort_descending: bool
+    pub default_explore_store_list: Option<str>
+    pub default_api_url: Option<str>
+    pub default_api_key_configured: bool
+    pub hide_force_dlc_warning: bool
+    pub instances_column_count: i64
+    pub download_server_cell_id: i64
+    pub curseforge_key_configured: bool
+    pub nexusmods_key_configured: bool
+    pub modio_key_configured: bool
+    pub thunderstore_key_configured: bool
+    pub modio_api_url_configured: bool
+}
+
+/// The `AppSettings` initializer defaults: what a missing file, a missing
+/// field, or an unreadable file reads as.
+pub fn default_settings() -> SettingsRecord {
+    SettingsRecord {
+        language: .None,
+        accent_id: .None,
+        secondary_color_id: .None,
+        style_id: .None,
+        layout_id: .None,
+        style_colours: [],
+        page_layouts: [],
+        animations_enabled: true,
+        last_install_directory: .None,
+        default_download_directory: .None,
+        delete_depots_after_install: true,
+        max_download_speed_kbps: 0,
+        download_schedule_enabled: false,
+        download_schedule_start_minute: 0,
+        download_schedule_end_minute: 360,
+        pause_downloads_while_playing: true,
+        post_download_power_action: .Some("none"),
+        show_nsfw_content: false,
+        show_drm_content: true,
+        explore_grid_view: true,
+        check_system_requirements_on_startup: true,
+        enable_advanced_build_options: false,
+        enable_debug_system: false,
+        enable_big_picture: true,
+        enable_requirements_comparison: true,
+        has_accepted_import_dlcs_disclaimer: false,
+        enable_community_telemetry: false,
+        catalog_manifest_url: .None,
+        last_community_sync_utc: .None,
+        compat: .None,
+        default_explore_sort: .Some("Reviews"),
+        default_explore_sort_descending: true,
+        default_explore_store_list: .Some("popularnew"),
+        default_api_url: .Some("https://depotbox.lol"),
+        default_api_key_configured: false,
+        hide_force_dlc_warning: false,
+        instances_column_count: 0,
+        download_server_cell_id: 0,
+        curseforge_key_configured: false,
+        nexusmods_key_configured: false,
+        modio_key_configured: false,
+        thunderstore_key_configured: false,
+        modio_api_url_configured: false,
+    }
+}
+
+/// Effective language (`AppSettingsService.Language`): stored value, or
+/// "en" when unset or blank.
+pub fn settings_language(settings: SettingsRecord) -> str {
+    if settings.language is .Some(language) {
+        if language.trim().len() > 0 {
+            return language.clone()
+        }
+    }
+    "en"
+}
+
+/// Effective download directory (`AppSettingsService.
+/// DefaultDownloadDirectory`): configured directory, else the last
+/// install directory, else `<home>/Games`. `home` is platform data the
+/// caller supplies; without it the fallback is the relative "Games".
+pub fn settings_download_directory(settings: SettingsRecord, home: Option<str>, separator: str) -> str {
+    if settings.default_download_directory is .Some(dir) {
+        if dir.trim().len() > 0 {
+            return dir.clone()
+        }
+    }
+    if settings.last_install_directory is .Some(dir) {
+        if dir.trim().len() > 0 {
+            return dir.clone()
+        }
+    }
+    if home is .Some(dir) {
+        if dir.ends_with(separator) {
+            return "${dir}Games"
+        }
+        return "${dir}${separator}Games"
+    }
+    "Games"
+}
+
+priv fn parse_style_colours(role: str, value: std.json.Cursor) -> Vec<StyleColourPair> fails { StorageError } {
+    let kind = value_kind(role, value)?
+    if kind is .Null {
+        return []
+    }
+    if !(kind is .Object) {
+        fail storage_error("${role}: field 'styleColours' must be an object, found ${kind_name(kind)}")
+    }
+    let pairs: Vec<StyleColourPair> = []
+    let object = value
+    loop {
+        let entry = next_field(role, mut object)?
+        if entry is .None {
+            break
+        }
+        if entry is .Some(pair) {
+            let style_id = field_key(role, pair)?
+            if !(value_kind(role, pair.value)? is .Object) {
+                fail storage_error("${role}: styleColours entry '${style_id}' must be an object")
+            }
+            let colours = StyleColourRecord {
+                primary: .None,
+                secondary: .None,
+                background: .None,
+                surface: .None,
+            }
+            let inner = pair.value
+            loop {
+                let colour_entry = next_field(role, mut inner)?
+                if colour_entry is .None {
+                    break
+                }
+                if colour_entry is .Some(colour) {
+                    let key = field_key(role, colour)?
+                    match key {
+                        "primary" => colours.primary = as_opt_str(role, key, colour.value)?
+                        "secondary" => colours.secondary = as_opt_str(role, key, colour.value)?
+                        "background" => colours.background = as_opt_str(role, key, colour.value)?
+                        "surface" => colours.surface = as_opt_str(role, key, colour.value)?
+                        _ => { let skipped = colour.value; skip_value(role, mut skipped)? }
+                    }
+                }
+            }
+            let replaced: bool = false
+            for i in 0..pairs.len() {
+                if pairs[i].style_id == style_id {
+                    pairs[i].colours = colours.clone()
+                    replaced = true
+                }
+            }
+            if !replaced {
+                pairs.push(StyleColourPair { style_id: style_id, colours: colours })
+            }
+        }
+    }
+    move pairs
+}
+
+/// Parses the `modApiKeys` object into configured flags on the record.
+/// Values are read only to test presence and then dropped.
+priv fn parse_mod_api_keys(role: str, mut settings: SettingsRecord, value: std.json.Cursor) fails { StorageError } {
+    let kind = value_kind(role, value)?
+    if kind is .Null {
+        return
+    }
+    if !(kind is .Object) {
+        fail storage_error("${role}: field 'modApiKeys' must be an object or null, found ${kind_name(kind)}")
+    }
+    let object = value
+    loop {
+        let entry = next_field(role, mut object)?
+        if entry is .None {
+            break
+        }
+        if entry is .Some(pair) {
+            let key = field_key(role, pair)?
+            match key {
+                "curseForge" => settings.curseforge_key_configured =
+                    api_key_configured(as_opt_str(role, key, pair.value)?)
+                "nexusMods" => settings.nexusmods_key_configured =
+                    api_key_configured(as_opt_str(role, key, pair.value)?)
+                "modIo" => settings.modio_key_configured =
+                    api_key_configured(as_opt_str(role, key, pair.value)?)
+                "thunderstore" => settings.thunderstore_key_configured =
+                    api_key_configured(as_opt_str(role, key, pair.value)?)
+                "modIoApiUrl" => {
+                    // Per-account API path: presence only, never the value.
+                    let url = as_opt_str(role, key, pair.value)?
+                    settings.modio_api_url_configured =
+                        url is .Some(text) && text.trim().len() > 0
+                }
+                _ => { let skipped = pair.value; skip_value(role, mut skipped)? }
+            }
+        }
+    }
+}
+
+/// Parses one `settings.json` document.
+pub fn parse_settings(text: str) -> SettingsRecord fails { StorageError } {
+    let role = "settings.json"
+    let object = std.json.Cursor.new(std.bytes.of_str(text))
+    expect_object(role, object)?
+    let settings = default_settings()
+    loop {
+        let entry = next_field(role, mut object)?
+        if entry is .None {
+            break
+        }
+        if entry is .Some(pair) {
+            let key = field_key(role, pair)?
+            match key {
+                "language" => settings.language = as_opt_str(role, key, pair.value)?
+                "accentId" => settings.accent_id = as_opt_str(role, key, pair.value)?
+                "secondaryColorId" => settings.secondary_color_id = as_opt_str(role, key, pair.value)?
+                "styleId" => settings.style_id = as_opt_str(role, key, pair.value)?
+                "layoutId" => settings.layout_id = as_opt_str(role, key, pair.value)?
+                "styleColours" => settings.style_colours = parse_style_colours(role, pair.value)?
+                "pageLayouts" => settings.page_layouts = as_str_map(role, key, pair.value)?
+                "animationsEnabled" => settings.animations_enabled = as_bool(role, key, pair.value)?
+                "lastInstallDirectory" => settings.last_install_directory = as_opt_str(role, key, pair.value)?
+                "defaultDownloadDirectory" => settings.default_download_directory = as_opt_str(role, key, pair.value)?
+                "deleteDepotsAfterInstall" => settings.delete_depots_after_install = as_bool(role, key, pair.value)?
+                "maxDownloadSpeedKbps" => settings.max_download_speed_kbps = as_i32(role, key, pair.value)?
+                "downloadScheduleEnabled" => settings.download_schedule_enabled = as_bool(role, key, pair.value)?
+                "downloadScheduleStartMinute" => settings.download_schedule_start_minute = as_i32(role, key, pair.value)?
+                "downloadScheduleEndMinute" => settings.download_schedule_end_minute = as_i32(role, key, pair.value)?
+                "pauseDownloadsWhilePlaying" => settings.pause_downloads_while_playing = as_bool(role, key, pair.value)?
+                "postDownloadPowerAction" => settings.post_download_power_action = as_opt_str(role, key, pair.value)?
+                "showNsfwContent" => settings.show_nsfw_content = as_bool(role, key, pair.value)?
+                "showDrmContent" => settings.show_drm_content = as_bool(role, key, pair.value)?
+                "exploreGridView" => settings.explore_grid_view = as_bool(role, key, pair.value)?
+                "checkSystemRequirementsOnStartup" => settings.check_system_requirements_on_startup = as_bool(role, key, pair.value)?
+                "enableAdvancedBuildOptions" => settings.enable_advanced_build_options = as_bool(role, key, pair.value)?
+                "enableDebugSystem" => settings.enable_debug_system = as_bool(role, key, pair.value)?
+                "enableBigPicture" => settings.enable_big_picture = as_bool(role, key, pair.value)?
+                "enableRequirementsComparison" => settings.enable_requirements_comparison = as_bool(role, key, pair.value)?
+                "hasAcceptedImportDlcsDisclaimer" => settings.has_accepted_import_dlcs_disclaimer = as_bool(role, key, pair.value)?
+                "enableCommunityTelemetry" => settings.enable_community_telemetry = as_bool(role, key, pair.value)?
+                "catalogManifestUrl" => settings.catalog_manifest_url = as_opt_str(role, key, pair.value)?
+                "lastCommunitySyncUtc" => settings.last_community_sync_utc = as_opt_timestamp(role, key, pair.value)?
+                "compat" => settings.compat = as_opt_compat(role, key, pair.value)?
+                "defaultExploreSort" => settings.default_explore_sort = as_opt_str(role, key, pair.value)?
+                "defaultExploreSortDescending" => settings.default_explore_sort_descending = as_bool(role, key, pair.value)?
+                "defaultExploreStoreList" => settings.default_explore_store_list = as_opt_str(role, key, pair.value)?
+                "defaultApiUrl" => settings.default_api_url = as_opt_str(role, key, pair.value)?
+                "defaultApiKey" => settings.default_api_key_configured =
+                    api_key_configured(as_opt_str(role, key, pair.value)?)
+                "hideForceDlcWarning" => settings.hide_force_dlc_warning = as_bool(role, key, pair.value)?
+                "instancesColumnCount" => settings.instances_column_count = as_i32(role, key, pair.value)?
+                "downloadServerCellId" => settings.download_server_cell_id = as_i32(role, key, pair.value)?
+                "modApiKeys" => parse_mod_api_keys(role, mut settings, pair.value)?
+                _ => { let skipped = pair.value; skip_value(role, mut skipped)? }
+            }
+        }
+    }
+    close_object(role, object)?
+    move settings
+}
+
+/// How a settings load resolved, so callers can tell real values from
+/// defaults without the CLI output changing shape.
+@derive(Copy, Eq, Show)
+pub enum SettingsSource {
+    Loaded
+    Missing
+    Recovered
+}
+
+pub struct SettingsLoad {
+    pub settings: SettingsRecord
+    pub source: SettingsSource
+    pub warning: Option<str>
+}
+
+/// Loads settings from a file path, mirroring `LoadSettings`: a missing
+/// file and an unreadable/corrupt file both read as defaults (the .NET
+/// service logs and carries on), with the reason kept as a warning.
+pub fn load_settings(path: str) -> SettingsLoad needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind is .NotFound {
+                return SettingsLoad {
+                    settings: default_settings(),
+                    source: .Missing,
+                    warning: .None,
+                }
+            }
+            return SettingsLoad {
+                settings: default_settings(),
+                source: .Recovered,
+                warning: .Some("${path}: cannot read: ${kind}"),
+            }
+        }
+        std.Malformed { .. } => {
+            return SettingsLoad {
+                settings: default_settings(),
+                source: .Recovered,
+                warning: .Some("${path}: not valid UTF-8"),
+            }
+        }
+    }
+    match (try parse_settings(text)) {
+        .Ok(settings) => SettingsLoad { settings: settings, source: .Loaded, warning: .None }
+        .Err(error) => SettingsLoad {
+            settings: default_settings(),
+            source: .Recovered,
+            warning: .Some("${path}: ${error.message}"),
+        }
+    }
+}
+
+test "parses the settings fixture written by dotnet" {
+    let settings = parse_settings(bluestar.storage.fixtures.SETTINGS_JSON)?
+    assert settings.language == .Some("es")
+    assert settings_language(settings) == "es"
+    assert settings.last_install_directory == .Some("/home/fixture/Games")
+    assert settings.default_download_directory == .Some("/home/fixture/Games")
+    assert !settings.delete_depots_after_install
+    assert settings.max_download_speed_kbps == 5120
+    assert settings.download_schedule_enabled
+    assert settings.download_schedule_start_minute == 60
+    assert settings.download_schedule_end_minute == 420
+    assert settings.show_nsfw_content
+    assert !settings.show_drm_content
+    assert !settings.explore_grid_view
+    assert settings.has_accepted_import_dlcs_disclaimer
+    assert settings.instances_column_count == 4
+    assert settings.download_server_cell_id == 123
+    assert settings.style_id == .Some("classic")
+    assert settings.layout_id == .Some("theater")
+    assert settings.page_layouts.len() == 1
+    assert settings.page_layouts[0].key == "theater/library"
+    assert settings.style_colours.len() == 1
+    assert settings.style_colours[0].colours.primary == .Some("#112233")
+    assert settings.last_community_sync_utc == .Some("2026-12-28T08:00:00+00:00")
+    // Secrets survive only as configured flags.
+    assert settings.default_api_key_configured
+    assert settings.curseforge_key_configured
+    assert !settings.nexusmods_key_configured
+    assert settings.modio_key_configured
+    assert !settings.thunderstore_key_configured
+    assert settings.modio_api_url_configured
+    if settings.compat is .Some(compat) {
+        assert compat.strategy_code == 0
+        assert compat.runner == .None
+    } else {
+        assert false
+    }
+}
+
+test "settings defaults match the dotnet model" {
+    let settings = parse_settings("{}")?
+    assert settings_language(settings) == "en"
+    assert settings.delete_depots_after_install
+    assert settings.show_drm_content
+    assert settings.explore_grid_view
+    assert settings.animations_enabled
+    assert settings.download_schedule_end_minute == 360
+    assert settings.default_explore_sort == .Some("Reviews")
+    assert settings.default_api_url == .Some("https://depotbox.lol")
+    assert !settings.default_api_key_configured
+    assert settings_download_directory(settings, .Some("/home/fixture"), "/") ==
+        "/home/fixture/Games"
+    let placeholder = parse_settings("{\"defaultApiKey\": \"YOUR-API-KEY\"}")?
+    assert !placeholder.default_api_key_configured
+    let blank = parse_settings("{\"defaultApiKey\": \"  \", \"language\": \"\"}")?
+    assert !blank.default_api_key_configured
+    assert settings_language(blank) == "en"
+}
+
+test "settings download directory fallback chain" {
+    let configured = parse_settings(
+        "{\"defaultDownloadDirectory\": \"/data/games\", \"lastInstallDirectory\": \"/other\"}",
+    )?
+    assert settings_download_directory(configured, .Some("/home/fixture"), "/") == "/data/games"
+    let last_install = parse_settings("{\"lastInstallDirectory\": \"/other\"}")?
+    assert settings_download_directory(last_install, .Some("/home/fixture"), "/") == "/other"
+}
+
+test "corrupt settings are errors at parse level" {
+    assert (try parse_settings("{oops")).is_err()
+    assert (try parse_settings("{\"showDrmContent\": \"yes\"}")).is_err()
+    assert (try parse_settings("{\"maxDownloadSpeedKbps\": 9999999999}")).is_err()
+    assert (try parse_settings("[1, 2]")).is_err()
+    let unknown = parse_settings("{\"futureSetting\": true, \"language\": \"es\"}")?
+    assert unknown.language == .Some("es")
+}
+
+test "load_settings falls back to defaults like the dotnet service" {
+    provide { std.sys.MemFs } {
+        let missing = load_settings("/data/settings.json")
+        assert missing.source is .Missing
+        assert settings_language(missing.settings) == "en"
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.write_text("/data/settings.json", "{corrupt")?
+        let recovered = load_settings("/data/settings.json")
+        assert recovered.source is .Recovered
+        assert recovered.warning is .Some(_)
+        assert recovered.settings.delete_depots_after_install
+        std.sys.write_text("/data/settings.json", bluestar.storage.fixtures.SETTINGS_JSON)?
+        let loaded = load_settings("/data/settings.json")
+        assert loaded.source is .Loaded
+        assert loaded.settings.language == .Some("es")
+    }
+}
