@@ -70,14 +70,14 @@ consumidores, no de su código.
 | Dominio | Superficie .NET hoy | Estado Blood | Notas / brecha |
 |---|---|---|---|
 | Core: modelos, estados, helpers | `BlueStar.Core` 148 .cs / 15.345, sin NuGet | verificado (slice 1) | `blood/src/core/instances.blood`: `InstanceStatus`, fases de job, máquina de instalación con store versionado |
-| Instancias + storage JSON | `InstanceManager`, `instance.json`/`mods.json`/`settings.json` | pendiente | Debe seguir leyendo el formato actual (enums/TimeSpan/Guid de System.Text.Json) |
+| Instancias + storage JSON | `InstanceManager`, `instance.json`/`mods.json`/`settings.json` | verificado (lectura) | Lector Blood del formato real (camelCase, enums numéricos, Guid/TimeSpan/DateTimeOffset, u64) con fixtures generados por el código .NET; secretos descartados en parseo (solo flags). Sin escritura: round-trip byte-compatible no demostrado |
 | Bug install→ready | snapshot inmutable + vistas que no refrescan (ver abajo) | verificado (.NET + Blood) | Fix .NET compilado y testeado en VM Linux x64 el 2026-12-30 con OK de Valen: regresión 2/2, Infrastructure 887/900, Core 277/282 (4 fallas de entorno, ninguna del fix). Semántica corregida también en Blood (46/46) |
 | Descargas: cola, fases, progreso, límites | `DownloadQueueManager` y afines, ~4.113 líneas | pendiente | Lógica de cola directa; bajar depots bloqueado sin motor |
 | DepotDownloader (motor de depots/workshop) | submódulo `DepotDownloaderMod`, protocolo Steam | bloqueado | Sin reimplementación del protocolo Steam (auth, manifests, chunks) o proceso externo no hay descargas. Slice inicial verificado: cálculo de tamaños de manifest + args `--depotdownloader` como datos (`blood/src/core/depotdownloader.blood`) |
 | Manifests/proveedores (DepotBox, Hubcap, ManifestHub, local) | `Providers/Manifest/*`, `DepotBox/*` 2.400 | pendiente | HTTP + parseo Lua/ZIP; Blood trae HTTP/JSON/zip |
 | Catálogo SQLite + búsqueda | `Catalog/*` 2.855, `catalog.db` WAL/FTS | pendiente | Blood: `bsqlite` (SQLite 3 en Blood, no el C oficial) + `sql`; compatibilidad de esquema a verificar. Ojo: DI usa `catalog.db`, default `catalog/catalog.sqlite`, CatalogBuilder emite `catalog.sqlite[.zst]` |
 | CatalogBuilder (herramienta interna) | 1 archivo / 390 líneas, SQLite+zstd | pendiente | Directa + zstd (`std.compress`) |
-| CLI (55 comandos, `--json`, REPL, dry-run/yes) | `Infrastructure/Cli/*` 2.156, `docs/CLI.md` | verificado (esqueleto) | `help`/`version`/`doctor` reales con sobre JSON y exit codes 0/1/2/3; 52 comandos + alias responden `not_ported` exit 1, nunca éxito falso; REPL/`--depotdownloader` `not_ported` |
+| CLI (55 comandos, `--json`, REPL, dry-run/yes) | `Infrastructure/Cli/*` 2.156, `docs/CLI.md` | verificado (esqueleto + lectura) | `help`/`version`/`doctor` reales + lectura real sobre storage: `instances list/show`, `depots list`, `dlc list`, `settings show` (secretos redactados), con paridad byte a byte 15/15 y JSON semántica 13/13 contra el CLI .NET (gate blood-anything con oráculo .NET). El resto sigue `not_ported` exit 1, nunca éxito falso |
 | BLU (membresía, activación, licencia) | `BluMembershipService`, `BluActivationService`, `blu.lic` | verificado (gate/estados) | Gate de mods en servicios (hoy vive en VM/CLI: al portar baja a servicios). Código solo por stdin/env, nunca argumento |
 | Mods + Workshop + Thunderstore/CurseForge/Nexus/mod.io | `Mods/*` 9.658, `Workshop/*` 2.288 | pendiente | Gate BLU obligatorio; workshop bloqueado sin motor de depots/steamcmd; WebView2 en GUI actual |
 | Emulador/ReFix + perfiles/saves | `Emulators/*` 4.320 + scripts `tools/` | pendiente | Deploy de scripts/binarios Windows x86/x64; se empaqueta, no se reescribe en Blood |
@@ -199,7 +199,12 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
    windows-x64 emitidos (link cross sin sysroot/SDK en la VM).
 5. CI Linux x64/arm64 + Windows x64 experimental
    (YAML en `docs/ci/`, pendiente de mover a `.github/workflows/`).
-6. Storage JSON compatible (instancias/settings) + CLI de lectura real. 🔄 en curso (2026-12-30).
+6. Storage JSON compatible (instancias/settings/mods, solo lectura) +
+   CLI de lectura real ✅ verificado (2026-12-30): `blood test` 69/69,
+   gate con oráculo .NET PASS (diff 15/15 byte a byte, JSON 13/13),
+   IR linux-arm64/windows-x64 ok. Brechas: sin escritura de storage,
+   settings portable/migraciones no portadas, `mods.json` leído pero
+   sin comando hasta portar gate BLU + mod manager.
 7. Catálogo SQLite (`bsqlite`) + CatalogBuilder.
 8. HTTP/proveedores de manifests + cola de descargas sin motor.
 9. Motor de depots: decisión de arquitectura (reimplementar
