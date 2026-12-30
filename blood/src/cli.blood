@@ -12,7 +12,11 @@
 /// depot engine (`downloads list`, `downloads history`,
 /// `downloads clear-completed`, pause/resume/retry/cancel no-op
 /// parity, and `downloads start` for direct-archive instances) are
-/// ported. Steam depot downloads still answer `not_ported`. Every
+/// ported. Steam depot downloads run through the bounded Rust
+/// sidecar when an engine program and a local manifest file are
+/// configured (see `Context`); without that configuration — the
+/// manifest providers and Steam CM session are not ported yet —
+/// they still answer `not_ported`. Every
 /// other known command answers a
 /// structured `not_ported` error with a non-zero exit code: a command
 /// that does not exist yet in Blood never reports false success.
@@ -90,6 +94,34 @@ pub struct Context {
     /// History file path for `downloads clear-completed` writes,
     /// `None` without an app-data directory.
     pub download_history_path: Option<str>
+    /// Rust depot engine program for the bounded sidecar path
+    /// (`BLUESTAR_DEPOT_ENGINE`), `None` when not configured: depot
+    /// downloads then answer `not_ported`, as before.
+    pub depot_engine_path: Option<str> = .None
+    /// Local `.manifest` file for the depot run
+    /// (`BLUESTAR_DEPOT_MANIFEST_FILE`). Manifest providers and the
+    /// CM request-code flow that would fetch one are not ported
+    /// yet, so today this is explicit configuration, never faked.
+    pub depot_manifest_file: Option<str> = .None
+    /// Chunk CDN base passed to the engine as `DDM_CDN_BASE`
+    /// environment, never argv.
+    pub depot_cdn_base: Option<str> = .None
+    /// Depot key hex from `DDM_DEPOT_KEY`. A secret: it only ever
+    /// reaches the 0600 keys file the supervisor creates, and is
+    /// never printed, logged or put in argv/environment.
+    pub depot_key_hex: Option<str> = .None
+    /// Hard sidecar timeout (`BLUESTAR_DEPOT_TIMEOUT_MS`, 0 = none)
+    /// and the cancel grace before the group kill.
+    pub depot_timeout_ms: u64 = 0
+    pub depot_cancel_grace_ms: u64 = 2000
+    /// Support knob (`BLUESTAR_DEPOT_CANCEL_AFTER_MS`): ask the
+    /// engine to cancel this long after spawn, proving the cancel
+    /// path end to end. 0 = never.
+    pub depot_cancel_after_ms: u64 = 0
+    /// Whitelisted `KEY=VALUE` environment for the sidecar child
+    /// (PATH, proxy, Windows system vars); the child environment is
+    /// explicit, never inherited wholesale.
+    pub depot_env: Vec<str> = []
 }
 
 /// Result of one invocation: exit code plus exactly what goes to stdout
@@ -1160,8 +1192,10 @@ priv fn clamp_u64(value: i64) -> u64 {
 /// synchronously in this process: the queue lives here, so unlike
 /// the .NET CLI there is no background job to abandon on exit, and
 /// `--wait` only changes the reported shape, not whether the
-/// download finishes. Steam depot instances answer `not_ported`
-/// (engine pending) instead of pretending a download began. One
+/// download finishes. Steam depot instances run through the
+/// bounded Rust sidecar when an engine program and a local manifest
+/// file are configured in the context; otherwise they answer
+/// `not_ported` instead of pretending a download began. One
 /// deliberate validation divergence: a direct-archive instance with
 /// no depots is downloadable here, where the .NET CLI's `no_depots`
 /// check (which only exempts source archives) rejects it.
@@ -1169,7 +1203,7 @@ priv fn downloads_start_outcome(
     json: bool,
     tail: Vec<str>,
     context: Context,
-) -> Outcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+) -> Outcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
     let command = "downloads start"
     let options = parse_options(tail)
     let resolved = downloads_resolve(json, command, tail, context)
@@ -1186,6 +1220,10 @@ priv fn downloads_start_outcome(
         )
     }
     let selected_count = instance.depots.len()
+    let selected_ids: Vec<u64> = []
+    for depot in instance.depots {
+        selected_ids.push(depot.depot_id)
+    }
     if option_value(options, "depots") is .Some(filter) {
         let wanted: Vec<u64> = []
         for part in filter.split(",") {
@@ -1207,10 +1245,12 @@ priv fn downloads_start_outcome(
             }
         }
         let matched: u64 = 0
+        selected_ids = []
         for depot in instance.depots {
             for id in wanted {
                 if depot.depot_id == id {
                     matched += 1
+                    selected_ids.push(depot.depot_id)
                 }
             }
         }
@@ -1241,41 +1281,85 @@ priv fn downloads_start_outcome(
             "{\"instance\":${instance_summary_json(instance)}}",
         )
     }
-    if !bluestar.downloads.runner.is_direct(instance) {
-        return failure(
-            json,
-            command,
-            "not_ported",
-            "Steam depot download execution is not ported to Blood yet (depot engine pending); validation passed for '${instance.name}'.",
-            "{\"command\":\"downloads start\",\"ported\":false,\"instance\":${instance_summary_json(instance)}}",
-        )
-    }
     let settings = context.settings ?? bluestar.storage.default_settings()
+    let instance_json_path: Option<str> = match context.app_data {
+        .Some(dir) => .Some(
+            "${dir}${context.separator}instances${context.separator}${instance.id}${context.separator}instance.json",
+        )
+        .None => .None
+    }
     let queue = bluestar.downloads.queue.Queue.new()
     let store = bluestar.core.instances.InstanceStore.new()
     let waited = has_flag(options, "wait")
-    let outcome = bluestar.downloads.runner.run_direct(
-        mut queue,
-        mut store,
-        instance.clone(),
-        bluestar.downloads.runner.RunConfig {
-            separator: context.separator.clone(),
-            history_path: context.download_history_path.clone(),
-            history: context.download_history.clone(),
-            timestamp: bluestar.storage.timestamp_from_unix_utc(context.now_unix),
-            max_speed_kbps: clamp_u64(settings.max_download_speed_kbps),
-            schedule_enabled: settings.download_schedule_enabled,
-            schedule_start_minute: clamp_u64(settings.download_schedule_start_minute),
-            schedule_end_minute: clamp_u64(settings.download_schedule_end_minute),
-            now_minute: local_minute_of_day(context),
-            progress_to_stderr: has_flag(options, "progress"),
-        },
-        { job => if job.instance_id.len() == 0 {
-            bluestar.downloads.runner.Control.Cancel
-        } else {
-            bluestar.downloads.runner.Control.Continue
-        } },
-    )
+    let run_config = bluestar.downloads.runner.RunConfig {
+        separator: context.separator.clone(),
+        instance_json_path: instance_json_path,
+        history_path: context.download_history_path.clone(),
+        history: context.download_history.clone(),
+        timestamp: bluestar.storage.timestamp_from_unix_utc(context.now_unix),
+        max_speed_kbps: clamp_u64(settings.max_download_speed_kbps),
+        schedule_enabled: settings.download_schedule_enabled,
+        schedule_start_minute: clamp_u64(settings.download_schedule_start_minute),
+        schedule_end_minute: clamp_u64(settings.download_schedule_end_minute),
+        now_minute: local_minute_of_day(context),
+        progress_to_stderr: has_flag(options, "progress"),
+    }
+    let engine: str = "direct-http"
+    let outcome = if bluestar.downloads.runner.is_direct(instance) {
+        bluestar.downloads.runner.run_direct(
+            mut queue, mut store, instance.clone(), run_config,
+            { job => if job.instance_id.len() == 0 {
+                bluestar.downloads.runner.Control.Cancel
+            } else {
+                bluestar.downloads.runner.Control.Continue
+            } },
+        )
+    } else {
+        // Steam depot path through the bounded Rust sidecar, only
+        // when an engine program and a local manifest file are
+        // configured. Without them there is no honest way to run
+        // (manifest providers / CM not ported), so keep answering
+        // `not_ported` instead of pretending a download began.
+        if context.depot_engine_path is .None
+            || context.depot_manifest_file is .None
+            || selected_ids.len() == 0 {
+            return failure(
+                json,
+                command,
+                "not_ported",
+                "Steam depot download needs the Rust depot engine and a local manifest file (BLUESTAR_DEPOT_ENGINE + BLUESTAR_DEPOT_MANIFEST_FILE); manifest providers and the Steam CM session are not ported yet; validation passed for '${instance.name}'.",
+                "{\"command\":\"downloads start\",\"ported\":false,\"instance\":${instance_summary_json(instance)}}",
+            )
+        }
+        engine = "rust-sidecar"
+        let secret_dir = match context.app_data {
+            .Some(dir) => "${dir}${context.separator}depot-keys"
+            .None => ".bluestar-depot-keys"
+        }
+        bluestar.downloads.runner.run_depot(
+            mut queue, mut store, instance.clone(), run_config,
+            bluestar.downloads.depot_sidecar.DepotSidecarConfig {
+                program: (context.depot_engine_path ?? "").clone(),
+                app_id: instance.app_id,
+                depot_id: selected_ids[0],
+                manifest_file: (context.depot_manifest_file ?? "").clone(),
+                install_path: instance.install_path.clone(),
+                cdn_base: context.depot_cdn_base.clone(),
+                depot_key_hex: context.depot_key_hex.clone(),
+                secret_dir: secret_dir,
+                extra_env: context.depot_env.clone(),
+                timeout_ms: context.depot_timeout_ms,
+                cancel_after_ms: context.depot_cancel_after_ms,
+                cancel_grace_ms: context.depot_cancel_grace_ms,
+                max_downloads: 8,
+            },
+            { job => if job.instance_id.len() == 0 {
+                bluestar.downloads.runner.Control.Cancel
+            } else {
+                bluestar.downloads.runner.Control.Continue
+            } },
+        )
+    }
     let final_status = outcome.status.name()
     if outcome.status is .Failed || outcome.status is .Canceled {
         let job_json = match outcome.job {
@@ -1292,10 +1376,16 @@ priv fn downloads_start_outcome(
     }
     let note = if outcome.status is .Paused {
         "Waiting for the scheduled download window; run downloads start again inside the window."
+    } else if engine == "rust-sidecar" && outcome.instance_persisted {
+        "Depot download ran through the bounded Rust sidecar; the instance is Ready and persisted to instance.json."
+    } else if outcome.instance_persisted {
+        "Download ran synchronously in this process; the instance is Ready and persisted to instance.json."
+    } else if outcome.instance_persist_error is .Some(persist_error) {
+        "Download ran synchronously in this process and the instance is Ready in memory, but persisting instance.json failed: ${persist_error}"
     } else {
-        "Download ran synchronously in this process and the instance is Ready in memory; persisting instance.json status is pending the storage writer."
+        "Download ran synchronously in this process and the instance is Ready in memory; no instance.json path was available to persist it."
     }
-    let data = "{\"started\":true,\"instance\":${instance_summary_json(outcome.instance)},\"waitedForCompletion\":${waited},\"finalStatus\":${json_string(final_status)},\"note\":${json_string(note)},\"downloadedBytes\":${outcome.downloaded_bytes},\"totalBytes\":${outcome.total_bytes},\"installedFiles\":${json_string_array(outcome.installed_files)},\"instanceStatus\":${json_string(outcome.instance_status.name())},\"instancePersisted\":false}"
+    let data = "{\"started\":true,\"instance\":${instance_summary_json(outcome.instance)},\"waitedForCompletion\":${waited},\"finalStatus\":${json_string(final_status)},\"note\":${json_string(note)},\"downloadedBytes\":${outcome.downloaded_bytes},\"totalBytes\":${outcome.total_bytes},\"installedFiles\":${json_string_array(outcome.installed_files)},\"instanceStatus\":${json_string(outcome.instance_status.name())},\"instancePersisted\":${outcome.instance_persisted},\"engine\":${json_string(engine)}}"
     let human = if outcome.status is .Paused {
         "Download of ${instance.name} paused: waiting for the scheduled download window."
     } else if waited {
@@ -1541,7 +1631,7 @@ priv fn catalog_explore_outcome(
 /// Runs one CLI invocation. A leading `cli`/`--cli` is accepted like the
 /// current executable, `--json` may appear anywhere, and the hosted
 /// `--depotdownloader` mode answers `not_ported` until the engine lands.
-pub fn dispatch(args: Vec<str>, context: Context) -> Outcome needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Stdio } {
+pub fn dispatch(args: Vec<str>, context: Context) -> Outcome needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
     let json: bool = false
     for arg in args {
         if arg == "--json" {
@@ -1681,6 +1771,7 @@ priv fn dispatch_test(args: Vec<str>, context: Context) -> Outcome {
         http.Client.Stub(.empty()),
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
     } {
         dispatch(args, context)
     }
@@ -2068,8 +2159,15 @@ test "downloads start runs a direct archive end to end" {
         http.Client.Stub(.empty()),
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
     } {
         std.sys.Fs.make_dir_all("/data")?
+        let instance_dir = "/home/valen/.config/BlueStar/instances/11111111-2222-3333-4444-555555555555"
+        std.sys.Fs.make_dir_all(instance_dir)?
+        std.sys.write_text(
+            "${instance_dir}/instance.json",
+            "{\"id\": \"11111111-2222-3333-4444-555555555555\", \"name\": \"Direct Fixture\", \"appId\": 4242, \"installPath\": \"/games/direct\", \"status\": 0, \"sourceKind\": 1, \"directSourceUrl\": \"https://example.com/game.bin\", \"futureField\": true}",
+        )?
         let headers = http.ClientHeaders.new()
         headers.set("Content-Length", "5") ?? ()
         http.ClientStubCtrl.add_route(http.StubRoute.ok(
@@ -2094,8 +2192,12 @@ test "downloads start runs a direct archive end to end" {
         assert outcome.stdout.contains("\"finalStatus\":\"Completed\"")
         assert outcome.stdout.contains("\"instanceStatus\":\"Ready\"")
         assert outcome.stdout.contains("\"status\":\"Ready\"")
-        assert outcome.stdout.contains("\"instancePersisted\":false")
+        assert outcome.stdout.contains("\"instancePersisted\":true")
         assert std.sys.Fs.read_text("/games/direct/game.bin")? == "hello"
+        let on_disk = std.sys.Fs.read_text("${instance_dir}/instance.json")?
+        assert on_disk.contains("\"status\": 2")
+        assert on_disk.contains("\"futureField\": true")
+        assert !(std.sys.Fs.exists("${instance_dir}/instance.json.tmp")?)
         let history = bluestar.downloads.history.load_history(
             "/data/download_history.json",
         )?

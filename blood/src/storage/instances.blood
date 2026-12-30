@@ -8,7 +8,16 @@
 /// Computed get-only properties the writer also emits (`isSteamGame`,
 /// `headerImageUrl`, ...) are ignored on read, like System.Text.Json
 /// ignores them on deserialize. Depot decryption keys are never kept:
-/// only whether one is present. Read-only: no writer exists yet.
+/// only whether one is present.
+///
+/// Writing is a byte-preserving patch, not a re-serialization: the
+/// reader deliberately drops computed properties, unknown fields and
+/// secret values, so serializing the record back would lose them and
+/// could never round-trip. `complete_instance_json` instead replaces
+/// only the value spans of the fields the .NET completion path changes
+/// and leaves every other byte — field order, indentation, escapes,
+/// unknown fields, depot keys, computed properties, trailing newline
+/// or its absence — exactly as it was.
 namespace bluestar.storage
 
 
@@ -896,6 +905,678 @@ pub fn load_instance_by_id(root: str, separator: str, id: str) -> Option<GameIns
     .Some(parse_instance(text, .Some(guid))?)
 }
 
+
+/// One top-level (or nested-object) field's value span in the raw text.
+priv struct FieldSpan {
+    key: str
+    value_start: u64
+    value_end: u64
+}
+
+/// One replacement of `text[start..end]` with `replacement`.
+priv struct TextEdit {
+    start: u64
+    end: u64
+    replacement: str
+}
+
+priv fn skip_ws(text: str, pos: u64) -> u64 {
+    let at = pos
+    loop {
+        if at >= text.len() {
+            break
+        }
+        let byte = text.byte(at)
+        if byte != 32 && byte != 9 && byte != 10 && byte != 13 {
+            break
+        }
+        at += 1
+    }
+    at
+}
+
+/// End offset (exclusive) of the JSON string starting at `pos`.
+priv fn scan_string_end(text: str, pos: u64) -> u64 fails { StorageError } {
+    let at = pos + 1
+    loop {
+        if at >= text.len() {
+            fail storage_error("instance.json: unterminated JSON string")
+        }
+        let byte = text.byte(at)
+        if byte == 92 {
+            at += 2
+            continue
+        }
+        if byte == 34 {
+            return at + 1
+        }
+        at += 1
+    }
+}
+
+/// Decodes an object key's raw inner text. Only ASCII keys are ever
+/// matched; a non-ASCII escape decodes to a placeholder that matches
+/// nothing, which is enough because unknown keys are preserved as-is.
+priv fn decode_key(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        if at >= raw.len() {
+            break
+        }
+        let byte = raw.byte(at)
+        if byte != 92 || at + 1 >= raw.len() {
+            out.push_byte(byte)
+            at += 1
+            continue
+        }
+        let esc = raw.byte(at + 1)
+        match esc {
+            34 => { out.push_byte(34); at += 2 }
+            92 => { out.push_byte(92); at += 2 }
+            47 => { out.push_byte(47); at += 2 }
+            98 => { out.push_byte(8); at += 2 }
+            102 => { out.push_byte(12); at += 2 }
+            110 => { out.push_byte(10); at += 2 }
+            114 => { out.push_byte(13); at += 2 }
+            116 => { out.push_byte(9); at += 2 }
+            117 => {
+                let code: u64 = 0
+                let ok: bool = at + 5 < raw.len()
+                if ok {
+                    for i in 0..4 {
+                        let digit = raw.byte(at + 2 + i)
+                        code = code * 16 + if digit >= 48 && digit <= 57 {
+                            digit.to_u64() - 48
+                        } else if digit >= 97 && digit <= 102 {
+                            digit.to_u64() - 87
+                        } else if digit >= 65 && digit <= 70 {
+                            digit.to_u64() - 55
+                        } else {
+                            0
+                        }
+                    }
+                }
+                if ok && code > 0 && code < 128 {
+                    out.push_byte(code.to_u8())
+                } else {
+                    out.push_byte(63)
+                }
+                at += 6
+            }
+            _ => { out.push_byte(esc); at += 2 }
+        }
+    }
+    match (try out.to_str()) {
+        .Ok(text) => text
+        .Err(_) => ""
+    }
+}
+
+/// End offset (exclusive) of the JSON value starting at or after `pos`
+/// (leading whitespace skipped by the caller). Structural scan only:
+/// `parse_instance` has already validated the document semantically.
+priv fn scan_value_end(text: str, pos: u64) -> u64 fails { StorageError } {
+    if pos >= text.len() {
+        fail storage_error("instance.json: truncated JSON value")
+    }
+    let byte = text.byte(pos)
+    if byte == 34 {
+        return scan_string_end(text, pos)?
+    }
+    if byte == 123 || byte == 91 {
+        let depth: u64 = 0
+        let at = pos
+        loop {
+            if at >= text.len() {
+                fail storage_error("instance.json: unterminated JSON value")
+            }
+            let current = text.byte(at)
+            if current == 34 {
+                at = scan_string_end(text, at)?
+                continue
+            }
+            if current == 123 || current == 91 {
+                depth += 1
+            }
+            if current == 125 || current == 93 {
+                depth -= 1
+                if depth == 0 {
+                    return at + 1
+                }
+            }
+            at += 1
+        }
+    }
+    let at = pos
+    loop {
+        if at >= text.len() {
+            return at
+        }
+        let current = text.byte(at)
+        if current == 44 || current == 125 || current == 93
+            || current == 32 || current == 9 || current == 10 || current == 13 {
+            return at
+        }
+        at += 1
+    }
+}
+
+/// Fields of the JSON object whose `{` sits at `obj_start`, in order,
+/// duplicates included (callers resolve last-wins, like the reader).
+priv fn object_fields(text: str, obj_start: u64) -> Vec<FieldSpan> fails { StorageError } {
+    if obj_start >= text.len() || text.byte(obj_start) != 123 {
+        fail storage_error("instance.json: expected a JSON object")
+    }
+    let fields: Vec<FieldSpan> = []
+    let at = skip_ws(text, obj_start + 1)
+    if at < text.len() && text.byte(at) == 125 {
+        return fields
+    }
+    loop {
+        at = skip_ws(text, at)
+        if at >= text.len() || text.byte(at) != 34 {
+            fail storage_error("instance.json: expected an object key")
+        }
+        let key_end = scan_string_end(text, at)?
+        let key = decode_key(text[at + 1..key_end - 1])
+        at = skip_ws(text, key_end)
+        if at >= text.len() || text.byte(at) != 58 {
+            fail storage_error("instance.json: expected ':' after object key")
+        }
+        let value_start = skip_ws(text, at + 1)
+        let value_end = scan_value_end(text, value_start)?
+        fields.push(FieldSpan {
+            key: key,
+            value_start: value_start,
+            value_end: value_end,
+        })
+        at = skip_ws(text, value_end)
+        if at < text.len() && text.byte(at) == 44 {
+            at += 1
+            continue
+        }
+        if at < text.len() && text.byte(at) == 125 {
+            break
+        }
+        fail storage_error("instance.json: expected ',' or '}' in object")
+    }
+    move fields
+}
+
+/// Element value spans of the JSON array whose `[` sits at `arr_start`.
+priv fn array_elements(text: str, arr_start: u64) -> Vec<TextEdit> fails { StorageError } {
+    if arr_start >= text.len() || text.byte(arr_start) != 91 {
+        fail storage_error("instance.json: expected a JSON array")
+    }
+    let elements: Vec<TextEdit> = []
+    let at = skip_ws(text, arr_start + 1)
+    if at < text.len() && text.byte(at) == 93 {
+        return elements
+    }
+    loop {
+        let value_start = skip_ws(text, at)
+        let value_end = scan_value_end(text, value_start)?
+        elements.push(TextEdit {
+            start: value_start,
+            end: value_end,
+            replacement: "",
+        })
+        at = skip_ws(text, value_end)
+        if at < text.len() && text.byte(at) == 44 {
+            at += 1
+            continue
+        }
+        if at < text.len() && text.byte(at) == 93 {
+            break
+        }
+        fail storage_error("instance.json: expected ',' or ']' in array")
+    }
+    move elements
+}
+
+/// Last field with `key`, mirroring the reader's last-wins rule.
+priv fn find_field(fields: Vec<FieldSpan>, key: str) -> Option<FieldSpan> {
+    let found: Option<FieldSpan> = .None
+    for field in fields {
+        if field.key == key {
+            found = .Some(field.clone())
+        }
+    }
+    move found
+}
+
+priv fn compare_edits_desc(a: TextEdit, b: TextEdit) -> Ordering {
+    if a.start > b.start {
+        return .Less
+    }
+    if a.start < b.start {
+        return .Greater
+    }
+    .Equal
+}
+
+/// Applies non-overlapping edits back to front so offsets stay valid.
+priv fn apply_edits(text: str, edits: Vec<TextEdit>) -> str {
+    let sorted = edits.clone()
+    sorted.sort_by(compare_edits_desc)
+    let out = text.clone()
+    for edit in sorted {
+        out = "${out[0..edit.start]}${edit.replacement}${out[edit.end..out.len()]}"
+    }
+    move out
+}
+
+/// Insertion text for a missing field, shaped like the object around
+/// it: indented documents (the .NET writer's shape) get a new indented
+/// line after `{`, compact ones a compact `"key": value, ` prefix, and
+/// an empty object just the field.
+priv fn missing_field_edit(
+    text: str,
+    obj_start: u64,
+    key: str,
+    raw_value: str,
+) -> TextEdit fails { StorageError } {
+    let fields = object_fields(text, obj_start)?
+    if fields.len() == 0 {
+        let close = skip_ws(text, obj_start + 1)
+        return TextEdit {
+            start: close,
+            end: close,
+            replacement: "\"${key}\": ${raw_value}",
+        }
+    }
+    // Indent of the first field: whitespace between the last newline
+    // before it and the field itself, when the object is multi-line.
+    let first_key_at = skip_ws(text, obj_start + 1)
+    let indent: Option<str> = .None
+    let scan = obj_start + 1
+    loop {
+        if scan >= first_key_at {
+            break
+        }
+        if text.byte(scan) == 10 {
+            indent = .Some(text[scan + 1..first_key_at].clone())
+        }
+        scan += 1
+    }
+    match indent {
+        .Some(pad) => TextEdit {
+            start: obj_start + 1,
+            end: obj_start + 1,
+            replacement: "\n${pad}\"${key}\": ${raw_value},",
+        }
+        .None => TextEdit {
+            start: obj_start + 1,
+            end: obj_start + 1,
+            replacement: "\"${key}\": ${raw_value}, ",
+        }
+    }
+}
+
+/// Replaces the value of a top-level field with `raw_value` (already
+/// JSON-encoded), or inserts the field when absent. Every other byte
+/// of the document is preserved exactly, so replacing a field with its
+/// current encoding is the identity. Duplicate keys patch the last
+/// occurrence, the one the reader (and System.Text.Json) resolves to.
+pub fn replace_instance_field(
+    text: str,
+    key: str,
+    raw_value: str,
+) -> str fails { StorageError } {
+    let root = skip_ws(text, 0)
+    let fields = object_fields(text, root)?
+    match find_field(fields, key) {
+        .Some(field) => apply_edits(text, [TextEdit {
+            start: field.value_start,
+            end: field.value_end,
+            replacement: raw_value.clone(),
+        }])
+        .None => apply_edits(text, [missing_field_edit(text, root, key, raw_value)?])
+    }
+}
+
+/// JSON string literal in System.Text.Json's default-encoder shape:
+/// `"` and `\` escaped, the usual control escapes, and `<`, `>`, `&`,
+/// `'`, `+` and every non-ASCII code point as `\uXXXX` (uppercase hex,
+/// surrogate pairs above the BMP) — what `InstanceManager`'s writer
+/// emits for a string field.
+priv fn dotnet_json_string(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(34)
+    let at: u64 = 0
+    loop {
+        if at >= text.len() {
+            break
+        }
+        let byte = text.byte(at)
+        if byte < 128 {
+            match byte {
+                34 => out.push_str("\\\"")
+                92 => out.push_str("\\\\")
+                8 => out.push_str("\\b")
+                9 => out.push_str("\\t")
+                10 => out.push_str("\\n")
+                12 => out.push_str("\\f")
+                13 => out.push_str("\\r")
+                60 | 62 | 38 | 39 | 43 => push_unicode_escape(mut out, byte.to_u64())
+                _ => {
+                    if byte < 32 {
+                        push_unicode_escape(mut out, byte.to_u64())
+                    } else {
+                        out.push_byte(byte)
+                    }
+                }
+            }
+            at += 1
+            continue
+        }
+        // Decode one UTF-8 sequence; invalid bytes pass through raw
+        // (the input came from a parsed JSON string, so this is only
+        // a belt-and-braces path).
+        let extra: u64 = if byte >= 240 { 3 } else if byte >= 224 { 2 } else if byte >= 192 { 1 } else { 0 }
+        if extra == 0 || at + extra >= text.len() {
+            out.push_byte(byte)
+            at += 1
+            continue
+        }
+        let code: u64 = byte.to_u64() % if extra == 3 { 8 } else if extra == 2 { 16 } else { 32 }
+        let valid: bool = true
+        for i in 1..extra + 1 {
+            let cont = text.byte(at + i)
+            if cont < 128 || cont > 191 {
+                valid = false
+            } else {
+                code = code * 64 + (cont.to_u64() - 128)
+            }
+        }
+        if !valid {
+            out.push_byte(byte)
+            at += 1
+            continue
+        }
+        if code > 65535 {
+            let rest = code - 65536
+            push_unicode_escape(mut out, 55296 + rest / 1024)
+            push_unicode_escape(mut out, 56320 + rest % 1024)
+        } else {
+            push_unicode_escape(mut out, code)
+        }
+        at += extra + 1
+    }
+    out.push_byte(34)
+    match (try out.to_str()) {
+        .Ok(encoded) => encoded
+        .Err(_) => "\"\""
+    }
+}
+
+priv fn push_unicode_escape(mut out: std.bytes.Bytes, code: u64) {
+    out.push_str("\\u")
+    let shift: u64 = 4096
+    loop {
+        let digit = (code / shift) % 16
+        out.push_byte((if digit < 10 { 48 + digit } else { 55 + digit }).to_u8())
+        if shift == 1 {
+            break
+        }
+        shift = shift / 16
+    }
+}
+
+/// `installedManifestMap` in the .NET indented shape (the field sits at
+/// depth 1, entries at depth 2). Only used when the merge actually
+/// changes the map; an unchanged map keeps its original bytes.
+priv fn manifest_map_json(pairs: Vec<ManifestPair>) -> str {
+    if pairs.len() == 0 {
+        return "{}"
+    }
+    let lines: Vec<str> = ["{"]
+    for i in 0..pairs.len() {
+        let comma = if i + 1 < pairs.len() { "," } else { "" }
+        lines.push("    \"${pairs[i].depot_id}\": ${pairs[i].manifest_id}${comma}")
+    }
+    lines.push("  }")
+    std.text.join(lines, "\n")
+}
+
+/// What a finished installation stamps on the instance: the completion
+/// time (round-trip DateTimeOffset text) and, when the caller detected
+/// one and the record had none usable, the executable path.
+pub struct InstanceCompletion {
+    pub timestamp: str
+    pub executable_path: Option<str>
+}
+
+/// The `instance.json` text after a completed installation, mirroring
+/// the field changes `DownloadQueueManager` + `InstanceManager.
+/// UpdateAsync` persist in .NET: `status` Ready (2), `updatedAt` the
+/// completion time, every depot `isDownloaded`, DLC depots matching an
+/// instance depot downloaded and a DLC `isInstalled` once all its
+/// depots are, `installedManifestMap` merged with the depots' manifest
+/// ids, `hasUpdateAvailable` cleared with `updateDescription` and
+/// `sourceArchivePath` nulled (no depot is left undownloaded on this
+/// path), `installedVersionDate` kept when present and stamped
+/// otherwise, and `executablePath` when the completion carries one.
+/// Everything else is byte-preserved (see the module header). One
+/// declared divergence: with depots and no `installedVersionDate`,
+/// .NET may date the install from a manifest file's mtime; this stamps
+/// the completion time (the direct-archive path normally has no
+/// depots, where .NET stamps `UtcNow` too).
+pub fn complete_instance_json(
+    text: str,
+    completion: InstanceCompletion,
+) -> str fails { StorageError } {
+    if parse_timestamp(completion.timestamp) is .None
+        || completion.timestamp.contains("\"")
+        || completion.timestamp.contains("\\") {
+        fail storage_error(
+            "instance.json: completion timestamp '${completion.timestamp}' is not a DateTimeOffset",
+        )
+    }
+    let record = parse_instance(text, .None)?
+
+    // Nested edits first, against the original offsets: depot and DLC
+    // flags inside the `depots` / `dlcs` arrays.
+    let root = skip_ws(text, 0)
+    let fields = object_fields(text, root)?
+    let edits: Vec<TextEdit> = []
+    if find_field(fields, "depots") is .Some(depots_field)
+        && text.byte(depots_field.value_start) == 91 {
+        let elements = array_elements(text, depots_field.value_start)?
+        for element in elements {
+            if text.byte(element.start) != 123 {
+                continue
+            }
+            let depot_fields = object_fields(text, element.start)?
+            match find_field(depot_fields, "isDownloaded") {
+                .Some(flag) => edits.push(TextEdit {
+                    start: flag.value_start,
+                    end: flag.value_end,
+                    replacement: "true",
+                })
+                .None => edits.push(
+                    missing_field_edit(text, element.start, "isDownloaded", "true")?,
+                )
+            }
+        }
+    }
+    if find_field(fields, "dlcs") is .Some(dlcs_field)
+        && text.byte(dlcs_field.value_start) == 91 {
+        let elements = array_elements(text, dlcs_field.value_start)?
+        for index in 0..elements.len() {
+            let element = elements[index].clone()
+            if text.byte(element.start) != 123 || index >= record.dlcs.len() {
+                continue
+            }
+            let dlc = record.dlcs[index].clone()
+            let dlc_fields = object_fields(text, element.start)?
+            let all_downloaded: bool = dlc.depots.len() > 0
+            if find_field(dlc_fields, "depots") is .Some(dlc_depots)
+                && text.byte(dlc_depots.value_start) == 91 {
+                let depot_elements = array_elements(text, dlc_depots.value_start)?
+                for depot_index in 0..depot_elements.len() {
+                    let depot_element = depot_elements[depot_index].clone()
+                    if text.byte(depot_element.start) != 123
+                        || depot_index >= dlc.depots.len() {
+                        continue
+                    }
+                    let depot = dlc.depots[depot_index].clone()
+                    let wanted: bool = depot.is_downloaded
+                    for instance_depot in record.depots {
+                        if instance_depot.depot_id == depot.depot_id {
+                            wanted = true
+                        }
+                    }
+                    if !wanted {
+                        all_downloaded = false
+                        continue
+                    }
+                    let depot_fields = object_fields(text, depot_element.start)?
+                    match find_field(depot_fields, "isDownloaded") {
+                        .Some(flag) => edits.push(TextEdit {
+                            start: flag.value_start,
+                            end: flag.value_end,
+                            replacement: "true",
+                        })
+                        .None => edits.push(missing_field_edit(
+                            text,
+                            depot_element.start,
+                            "isDownloaded",
+                            "true",
+                        )?)
+                    }
+                }
+            } else if dlc.depots.len() > 0 {
+                for depot in dlc.depots {
+                    let wanted: bool = depot.is_downloaded
+                    for instance_depot in record.depots {
+                        if instance_depot.depot_id == depot.depot_id {
+                            wanted = true
+                        }
+                    }
+                    if !wanted {
+                        all_downloaded = false
+                    }
+                }
+            }
+            if dlc.is_installed || all_downloaded {
+                match find_field(dlc_fields, "isInstalled") {
+                    .Some(flag) => edits.push(TextEdit {
+                        start: flag.value_start,
+                        end: flag.value_end,
+                        replacement: "true",
+                    })
+                    .None => edits.push(missing_field_edit(
+                        text,
+                        element.start,
+                        "isInstalled",
+                        "true",
+                    )?)
+                }
+            }
+        }
+    }
+    let out = apply_edits(text, edits)
+
+    // Top-level fields, one re-scan per replacement.
+    out = replace_instance_field(out, "status", "2")?
+    out = replace_instance_field(
+        out,
+        "updatedAt",
+        "\"${completion.timestamp}\"",
+    )?
+    out = replace_instance_field(out, "hasUpdateAvailable", "false")?
+    out = replace_instance_field(out, "updateDescription", "null")?
+    out = replace_instance_field(out, "sourceArchivePath", "null")?
+    if record.installed_version_date is .None {
+        out = replace_instance_field(
+            out,
+            "installedVersionDate",
+            "\"${completion.timestamp}\"",
+        )?
+    }
+    if completion.executable_path is .Some(path) {
+        out = replace_instance_field(
+            out,
+            "executablePath",
+            dotnet_json_string(path),
+        )?
+    }
+    // Manifest map merge (`ManifestCommitHelper.MergeManifestMap` with
+    // no committed manifests on the direct path): planned depot ids
+    // with a manifest overwrite, everything else is kept.
+    let merged: Vec<ManifestPair> = record.installed_manifest_map.clone()
+    for depot in record.depots {
+        if depot.manifest_id == 0 {
+            continue
+        }
+        let replaced: bool = false
+        for i in 0..merged.len() {
+            if merged[i].depot_id == depot.depot_id {
+                merged[i].manifest_id = depot.manifest_id
+                replaced = true
+            }
+        }
+        if !replaced {
+            merged.push(ManifestPair {
+                depot_id: depot.depot_id,
+                manifest_id: depot.manifest_id,
+            })
+        }
+    }
+    let map_changed: bool = merged.len() != record.installed_manifest_map.len()
+    if !map_changed {
+        for i in 0..merged.len() {
+            if merged[i].depot_id != record.installed_manifest_map[i].depot_id
+                || merged[i].manifest_id != record.installed_manifest_map[i].manifest_id {
+                map_changed = true
+            }
+        }
+    }
+    if map_changed {
+        out = replace_instance_field(
+            out,
+            "installedManifestMap",
+            manifest_map_json(merged),
+        )?
+    }
+    move out
+}
+
+/// Persists a completed installation to `instance.json` at `path`:
+/// read, patch byte-preservingly, write `<path>.tmp`, rename over the
+/// original (atomic on the same filesystem; .NET's `UpdateAsync`
+/// writes in place, so this is strictly safer). Returns the updated
+/// record as re-read from the patched text. A missing or corrupt file
+/// is an error and leaves the original untouched.
+pub fn persist_instance_completion(
+    path: str,
+    completion: InstanceCompletion,
+) -> GameInstanceRecord needs { std.sys.Fs } fails { StorageError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: _ } => {
+            fail storage_error("${path}: cannot read: ${kind}")
+        }
+        std.Malformed { .. } => fail storage_error("${path}: not valid UTF-8")
+    }
+    let patched = complete_instance_json(text, completion)?
+    let tmp_path = "${path}.tmp"
+    let bytes: Vec<u8> = []
+    for i in 0..patched.len() {
+        bytes.push(patched.byte(i))
+    }
+    match (try std.sys.Fs.write(tmp_path, bytes)) {
+        .Ok(_) => {}
+        .Err(error) => fail storage_error("${tmp_path}: cannot write: ${error}")
+    }
+    match (try std.sys.Fs.rename(tmp_path, path)) {
+        .Ok(_) => {}
+        .Err(error) => fail storage_error("${path}: cannot replace: ${error}")
+    }
+    parse_instance(patched, .None)?
+}
+
 test "parses the ready fixture written by dotnet" {
     let record = parse_instance(bluestar.storage.fixtures.READY_INSTANCE_JSON, .None)?
     assert record.id == "11111111-2222-3333-4444-555555555555"
@@ -1043,5 +1724,145 @@ test "load_instances skips corrupt files and heals metadata mismatch" {
         assert by_id is .Some(record) && record.name == "Fixture Ready Game"
         let absent = load_instance_by_id("/data/instances", "/", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")?
         assert absent is .None
+    }
+}
+
+test "writer round-trips the dotnet fixtures byte for byte" {
+    // Replacing a field with its current encoding is the identity on
+    // the real .NET-written text: order, indentation, escapes and the
+    // absent trailing newline all survive.
+    let ready = bluestar.storage.fixtures.READY_INSTANCE_JSON
+    assert replace_instance_field(ready, "status", "2")? == ready
+    assert replace_instance_field(
+        ready,
+        "updatedAt",
+        "\"2026-12-20T18:45:30-03:00\"",
+    )? == ready
+    let pending = bluestar.storage.fixtures.PENDING_INSTANCE_JSON
+    assert replace_instance_field(pending, "status", "0")? == pending
+    let broken = bluestar.storage.fixtures.BROKEN_INSTANCE_JSON
+    assert replace_instance_field(broken, "status", "3")? == broken
+}
+
+test "completing the pending fixture changes only the contract fields" {
+    let pending = bluestar.storage.fixtures.PENDING_INSTANCE_JSON
+    let done = complete_instance_json(pending, InstanceCompletion {
+        timestamp: "2026-12-30T21:15:00.0000000+00:00",
+        executable_path: .None,
+    })?
+    let record = parse_instance(done, .None)?
+    assert record.status_code == 2
+    assert record.updated_at == "2026-12-30T21:15:00.0000000+00:00"
+    assert record.installed_version_date
+        == .Some("2026-12-30T21:15:00.0000000+00:00")
+    assert !record.has_update_available
+    // Line-level diff against the fixture: exactly the three stamped
+    // fields differ, everything else is the .NET text untouched.
+    let before = pending.split("\n")
+    let after = done.split("\n")
+    assert before.len() == after.len()
+    let changed: Vec<str> = []
+    for i in 0..before.len() {
+        if before[i] != after[i] {
+            changed.push(after[i].trim().clone())
+        }
+    }
+    assert changed.len() == 3
+    assert changed[0] == "\"updatedAt\": \"2026-12-30T21:15:00.0000000+00:00\","
+    assert changed[1] == "\"status\": 2,"
+    assert changed[2]
+        == "\"installedVersionDate\": \"2026-12-30T21:15:00.0000000+00:00\","
+}
+
+test "completing the ready fixture keeps depots, keys and computed fields" {
+    let ready = bluestar.storage.fixtures.READY_INSTANCE_JSON
+    let done = complete_instance_json(ready, InstanceCompletion {
+        timestamp: "2026-12-30T21:15:00.0000000+00:00",
+        executable_path: .None,
+    })?
+    let record = parse_instance(done, .None)?
+    assert record.status_code == 2
+    // Both depots downloaded now, DLC installed, manifest map merged
+    // with the second depot, installed version date kept as stored.
+    assert record.depots[0].is_downloaded
+    assert record.depots[1].is_downloaded
+    assert record.dlcs[0].is_installed
+    assert record.installed_manifest_map.len() == 2
+    assert record.installed_manifest_map[1].depot_id == 999003
+    assert record.installed_manifest_map[1].manifest_id == 987654321
+    assert record.installed_version_date
+        == .Some("2026-11-15T00:00:00+00:00")
+    // Bytes the patch must not touch: the depot key value, computed
+    // get-only properties and the escaped middle dot.
+    assert done.contains(
+        "\"depotKey\": \"0000000000000000000000000000000000000000000000000000000000000000\"",
+    )
+    assert done.contains("\"isSteamGame\": false")
+    assert done.contains("\"headerImageUrl\": \"https://example.invalid/header.jpg\"")
+    assert done.contains("\\u00B7")
+    assert done.contains("\"executablePath\": \"FixtureReady.exe\"")
+}
+
+test "writer preserves unknown fields and inserts missing ones" {
+    let text = "{\"name\": \"X\", \"installPath\": \"/g/x\", \"status\": 0, \"futureField\": {\"nested\": [1, \"two\", {\"status\": 9}]}, \"anotherFuture\": \"keep \\\"status\\\": 7 verbatim\"}"
+    let done = complete_instance_json(text, InstanceCompletion {
+        timestamp: "2026-12-30T21:15:00.0000000+00:00",
+        executable_path: .Some("/g/x/Game+Ñ.exe"),
+    })?
+    let record = parse_instance(done, .None)?
+    assert record.status_code == 2
+    assert record.executable_path == .Some("/g/x/Game+Ñ.exe")
+    assert done.contains("\"futureField\": {\"nested\": [1, \"two\", {\"status\": 9}]}")
+    assert done.contains("\"anotherFuture\": \"keep \\\"status\\\": 7 verbatim\"")
+    // Missing fields were inserted; the executable path is escaped the
+    // way System.Text.Json's default encoder escapes it.
+    assert done.contains("\"updatedAt\": \"2026-12-30T21:15:00.0000000+00:00\"")
+    assert done.contains("\"executablePath\": \"/g/x/Game\\u002B\\u00D1.exe\"")
+    // Indented documents get indented insertions.
+    let indented = "{\n  \"name\": \"Y\",\n  \"installPath\": \"/g/y\"\n}"
+    let patched = replace_instance_field(indented, "status", "2")?
+    assert patched
+        == "{\n  \"status\": 2,\n  \"name\": \"Y\",\n  \"installPath\": \"/g/y\"\n}"
+    // A corrupt document and a bad timestamp are errors, not writes.
+    assert (try complete_instance_json("{not json", InstanceCompletion {
+        timestamp: "2026-12-30T21:15:00.0000000+00:00",
+        executable_path: .None,
+    })).is_err()
+    assert (try complete_instance_json(indented, InstanceCompletion {
+        timestamp: "not-a-time",
+        executable_path: .None,
+    })).is_err()
+}
+
+test "persisting completion writes atomically and re-reads Ready" {
+    provide { std.sys.MemFs } {
+        let dir = "/data/instances/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/instance.json"
+        std.sys.write_text(path, bluestar.storage.fixtures.PENDING_INSTANCE_JSON)?
+        let record = persist_instance_completion(path, InstanceCompletion {
+            timestamp: "2026-12-30T21:15:00.0000000+00:00",
+            executable_path: .None,
+        })?
+        assert record.status_code == 2
+        // No temp file left behind, and a fresh read (new process
+        // semantics) sees Ready.
+        assert !(std.sys.Fs.exists("${path}.tmp")?)
+        let loaded = load_instance_by_id(
+            "/data/instances",
+            "/",
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+        )?
+        assert loaded is .Some(fresh) && fresh.status_code == 2
+        // Missing file: error, nothing created.
+        assert (try persist_instance_completion(
+            "/data/instances/absent/instance.json",
+            InstanceCompletion {
+                timestamp: "2026-12-30T21:15:00.0000000+00:00",
+                executable_path: .None,
+            },
+        )).is_err()
+        assert !(std.sys.Fs.exists("/data/instances/absent/instance.json")?)
+        assert !(std.sys.Fs.exists("/data/instances/absent/instance.json.tmp")?)
     }
 }

@@ -2,16 +2,17 @@
 /// Blood's `pkg/http` client (HTTP/1.1, streaming bodies, redirects and
 /// decompression as composable layers provided by the entry point).
 ///
-/// TLS warning, load-bearing: the default TLS layer a host can provide
-/// today is `tls.Unaudited` (pure-Blood TLS 1.3), which upstream
-/// declares early pre-alpha, unaudited and not for production in every
-/// README. Requests carrying credentials (DepotBox `X-API-Key`, Hubcap
-/// bearer, any token) must run over the `tls.awslc` backend (AWS-LC via
-/// FFI, same `tls.Tls` service, so it is a wiring change in the entry
-/// point, not an API change here) once that backend is verified on
-/// each target. Until then this module is verified against local
-/// fixtures and the stub client only; header values are never logged
-/// or included in error messages.
+/// TLS: the entry point wires `tls.awslc` (AWS-LC via FFI, same
+/// `tls.Tls` service this module consumes through `pkg/http`), verified
+/// on linux-x64 (fail-closed, own-CA, SAN) in slice 9a; arm64/Windows
+/// prebuilts exist but have no build+run evidence yet. That is the only
+/// backend allowed for requests carrying credentials (DepotBox
+/// `X-API-Key`, Hubcap bearer, any token) or installable content: the
+/// pure-Blood `tls.Unaudited` backend is upstream-declared early
+/// pre-alpha and unaudited, and must not be wired for those. Roots are
+/// the OS trust store; the HTTP client exposes no custom-CA or
+/// insecure mode. Header values are never logged or included in error
+/// messages.
 namespace bluestar.downloads.transport
 
 /// Transport failure. `message` never contains header values or URLs

@@ -1,0 +1,1074 @@
+/// Bounded sidecar supervisor for the Rust depot engine
+/// (`Coronitaa/DepotDownloaderMod`, `rust/`): BlueStar spawns the
+/// engine as a child process whose whole life is one depot download,
+/// feeds it no secrets through argv, consumes its `--json-progress`
+/// JSON lines, and guarantees the child is gone when this returns —
+/// cooperatively cancelled through stdin first, killed (process
+/// group) after a short grace when it does not leave. There is no
+/// daemon and no persistent session, so there is no process left to
+/// leak: the failure mode that motivated the Rust rewrite.
+///
+/// Contract with the engine (the same one an FFI embedding would
+/// have to honour, minus process boundaries):
+/// - argv: `-app -depot -manifestfile -dir -max-downloads
+///   --json-progress`, plus `-depotkeys <file>` when a depot key is
+///   supplied. The key itself only ever lives in that file, created
+///   mode 0600 under a caller-chosen directory and deleted when the
+///   run settles, whatever the outcome. It never appears in argv,
+///   the child environment, progress lines, errors or history.
+/// - environment: explicit, never inherited wholesale. The caller
+///   passes a whitelist (`extra_env`); `DDM_CDN_BASE` carries the
+///   chunk CDN base and `DDM_SIDECAR=1` marks sidecar mode, in which
+///   stdin EOF also cancels (a dead parent cannot orphan the child).
+///   A `DDM_DEPOT_KEY` entry in `extra_env` is dropped on purpose:
+///   the key travels by file, not by environment.
+/// - stdout: one JSON object per line (`started`, `progress`,
+///   `done`); anything else is ignored, so a stray human line from
+///   the engine cannot break progress accounting. stderr is drained
+///   continuously (a chatty child cannot deadlock on a full pipe)
+///   and kept as a bounded tail for error reporting.
+/// - stdin: the single line `cancel` asks for cooperative
+///   cancellation; the engine checks it between chunks and exits 3
+///   with its resume state persisted.
+/// - exit codes: 0 done, 1 engine error, 2 usage/config, 3
+///   cancelled, 4 not implemented yet (no CM session: the engine
+///   answers honestly instead of pretending). Exit 0 without a
+///   `done` event is a protocol failure, never a success.
+/// - timeout: a hard wall-clock budget (`timeout_ms`, 0 = none).
+///   On expiry the supervisor asks `cancel`, waits
+///   `cancel_grace_ms`, then kills the process group and reaps it.
+///   The same cancel-then-kill path serves an explicit cancel or
+///   pause request (pause is cancel+resume, as in .NET: the engine
+///   state file makes the next run reuse verified chunks).
+///
+/// What this does not do: Steam CM (auth, PICS, manifest request
+/// codes, CDN discovery) is not in the engine yet, so a depot run
+/// needs a local manifest file and a CDN base from the caller. The
+/// CLI only takes this path when both are configured; otherwise it
+/// keeps answering `not_ported`. Sourcing the depot key from
+/// `instance.json` is also pending: the storage reader drops key
+/// values on purpose, so today the key arrives from the caller's
+/// configuration, never from a record that could be logged.
+namespace bluestar.downloads.depot_sidecar
+
+/// What the progress callback asks the supervisor to do next.
+@derive(Copy, Eq, Show)
+pub enum SidecarControl {
+    Continue
+    Cancel
+    Pause
+}
+
+/// How one sidecar run settled.
+@derive(Copy, Eq, Show)
+pub enum SidecarOutcome {
+    Completed
+    Cancelled
+    TimedOut
+    Failed
+}
+
+pub fn SidecarOutcome.name(outcome: SidecarOutcome) -> str {
+    match outcome {
+        .Completed => "Completed"
+        .Cancelled => "Cancelled"
+        .TimedOut => "TimedOut"
+        .Failed => "Failed"
+    }
+}
+
+/// One `--json-progress` event, normalized across the three shapes
+/// the engine emits. `started` fills totals and `skipped_chunks`;
+/// `progress` fills done/total and `bytes_per_sec`; `done` fills
+/// `done_bytes` (downloaded this run), totals and the chunk/file
+/// counters. Absent fields stay 0.
+pub struct ProgressEvent {
+    pub kind: str
+    pub done_bytes: u64
+    pub total_bytes: u64
+    pub done_chunks: u64
+    pub total_chunks: u64
+    pub bytes_per_sec: u64
+    pub skipped_chunks: u64
+    pub chunks_downloaded: u64
+    pub chunks_skipped: u64
+    pub files_completed: u64
+}
+
+pub fn empty_event(kind: str) -> ProgressEvent {
+    ProgressEvent {
+        kind: kind.clone(),
+        done_bytes: 0,
+        total_bytes: 0,
+        done_chunks: 0,
+        total_chunks: 0,
+        bytes_per_sec: 0,
+        skipped_chunks: 0,
+        chunks_downloaded: 0,
+        chunks_skipped: 0,
+        files_completed: 0,
+    }
+}
+
+/// A secret to hand the child through a 0600 file instead of argv or
+/// environment. `content` is the whole file body; it is redacted
+/// from every error and stderr tail the supervisor returns.
+pub struct SecretFile {
+    pub dir: str
+    pub content: str
+}
+
+/// Everything needed to run one bounded child. `secret_arg_flag` is
+/// the flag that takes the secret file path (e.g. `-depotkeys`);
+/// empty means the secret file is created but not passed (tests).
+pub struct SidecarSpec {
+    pub program: str
+    pub args: Vec<str>
+    pub env: Vec<str>
+    pub secret_file: Option<SecretFile>
+    pub secret_arg_flag: str
+    /// Hard wall-clock budget; 0 = no timeout.
+    pub timeout_ms: u64
+    /// Ask for cancellation this long after spawn; 0 = never. The
+    /// CLI's support knob for proving the cancel path end to end.
+    pub cancel_after_ms: u64
+    /// Grace between the stdin `cancel` line and the group kill.
+    pub cancel_grace_ms: u64
+}
+
+/// How one run settled, with the last progress counters seen.
+/// `error` is the structured, secret-redacted message for
+/// Failed/TimedOut; `stderr_tail` is bounded and redacted too.
+pub struct SidecarResult {
+    pub outcome: SidecarOutcome
+    pub exit_code: Option<u64>
+    pub signal: Option<u64>
+    pub pid: u32
+    pub done_bytes: u64
+    pub total_bytes: u64
+    pub done_chunks: u64
+    pub total_chunks: u64
+    pub bytes_per_sec: u64
+    pub chunks_downloaded: u64
+    pub chunks_skipped: u64
+    pub files_completed: u64
+    pub events_seen: u64
+    pub stderr_tail: str
+    pub error: Option<str>
+    /// True when the grace expired and the group had to be killed.
+    pub killed: bool
+    pub cancel_requested: bool
+    pub pause_requested: bool
+    pub elapsed_ms: u64
+}
+
+/// Depot-engine run parameters. `depot_key_hex` is a secret: it is
+/// only written to the 0600 keys file and redacted everywhere else.
+pub struct DepotSidecarConfig {
+    pub program: str
+    pub app_id: u64
+    pub depot_id: u64
+    pub manifest_file: str
+    pub install_path: str
+    pub cdn_base: Option<str>
+    pub depot_key_hex: Option<str>
+    /// Directory for the temporary keys file (app-data, not the
+    /// install path, so a crash cannot leave a key in the game dir).
+    pub secret_dir: str
+    pub extra_env: Vec<str>
+    pub timeout_ms: u64
+    pub cancel_after_ms: u64
+    pub cancel_grace_ms: u64
+    pub max_downloads: u64
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+/// Parses one stdout line as a progress event. Non-JSON lines,
+/// malformed JSON and unknown event kinds answer `None`: progress
+/// accounting must survive a stray human line, and only the three
+/// contract events move the queue.
+pub fn parse_progress_line(line: str) -> Option<ProgressEvent> {
+    let text = line.trim()
+    if !text.starts_with("{") {
+        return .None
+    }
+    let role = "depot engine progress"
+    let object = std.json.Cursor.new(std.bytes.of_str(text))
+    let event = empty_event("")
+    let parsed: Option<ProgressEvent> = try {
+        bluestar.storage.expect_object(role, object)?
+        loop {
+            let entry = bluestar.storage.next_field(role, mut object)?
+            if entry is .None {
+                break
+            }
+            if entry is .Some(pair) {
+                let key = bluestar.storage.field_key(role, pair)?
+                match key {
+                    "event" => event.kind = bluestar.storage.as_str(role, key, pair.value)?
+                    "done_bytes" | "downloaded_bytes" => {
+                        event.done_bytes = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    "total_bytes" => {
+                        event.total_bytes = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    "done_chunks" => {
+                        event.done_chunks = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    "total_chunks" => {
+                        event.total_chunks = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    "bytes_per_sec" => {
+                        event.bytes_per_sec = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    "skipped_chunks" => {
+                        event.skipped_chunks = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    "chunks_downloaded" => {
+                        event.chunks_downloaded = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    "chunks_skipped" => {
+                        event.chunks_skipped = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    "files_completed" => {
+                        event.files_completed = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    _ => { let skipped = pair.value; bluestar.storage.skip_value(role, mut skipped)? }
+                }
+            }
+        }
+        bluestar.storage.close_object(role, object)?
+        .Some(event)
+    } catch {
+        bluestar.storage.StorageError { .. } => .None
+    }
+    match parsed {
+        .Some(value) => {
+            if value.kind == "started" || value.kind == "progress" || value.kind == "done" {
+                return .Some(value)
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+/// Last `max_chars` characters of `text`, on a char boundary, with
+/// an ellipsis marker when truncated. Bounds stderr in errors and
+/// history no matter how much the child wrote.
+pub fn bounded_tail(text: str, max_chars: u64) -> str {
+    if text.len() <= max_chars {
+        return text.clone()
+    }
+    let start = text.len() - max_chars
+    let boundary = text.floor_char_boundary(start)
+    "...${text[boundary..text.len()].clone()}"
+}
+
+/// Removes every occurrence of each secret (whole content and each
+/// non-empty line fragment after `;`, where the depot key lives in
+/// `depotId;hexKey`) from `text`.
+pub fn redact_secrets(text: str, secret_content: str) -> str {
+    let out = text.clone()
+    if secret_content.trim().len() == 0 {
+        return move out
+    }
+    out = std.text.join(out.split(secret_content.trim()), "<redacted>")
+    for line in secret_content.lines() {
+        for part in line.split(";") {
+            let token = part.trim()
+            if token.len() >= 16 {
+                out = std.text.join(out.split(token), "<redacted>")
+            }
+        }
+    }
+    move out
+}
+
+/// Structured job error for a settled run: outcome, exit code or
+/// signal, and the bounded stderr tail. Pure, so the mapping is
+/// unit-tested without a process.
+pub fn map_error(result: SidecarResult) -> str {
+    let tail = bounded_tail(result.stderr_tail.trim(), 512)
+    let detail = if tail.len() > 0 { ": ${tail}" } else { "" }
+    match result.outcome {
+        .Completed => ""
+        .Cancelled => "Depot download cancelled${detail}"
+        .TimedOut => {
+            if result.killed {
+                "Depot engine timed out and was killed after the cancel grace${detail}"
+            } else {
+                "Depot engine timed out${detail}"
+            }
+        }
+        .Failed => {
+            if result.signal is .Some(number) {
+                return "Depot engine was killed by signal ${number}${detail}"
+            }
+            let code = result.exit_code ?? 1
+            if code == 4 {
+                return "Depot engine cannot run this download yet (exit 4, no Steam CM session)${detail}"
+            }
+            if code == 2 {
+                return "Depot engine rejected its configuration (exit 2)${detail}"
+            }
+            "Depot engine failed (exit ${code})${detail}"
+        }
+    }
+}
+
+/// Engine argv for a depot run. No secret ever appears here: the
+/// depot key travels in the `-depotkeys` file whose path is the
+/// only thing argv carries.
+pub fn depot_args(config: DepotSidecarConfig, keys_path: Option<str>) -> Vec<str> {
+    let args: Vec<str> = [
+        "-app", "${config.app_id}",
+        "-depot", "${config.depot_id}",
+        "-manifestfile", config.manifest_file.clone(),
+        "-dir", config.install_path.clone(),
+        "-max-downloads", "${config.max_downloads}",
+        "--json-progress",
+    ]
+    if keys_path is .Some(path) {
+        args.push("-depotkeys")
+        args.push(path.clone())
+    }
+    move args
+}
+
+/// Builds the bounded-child spec for a depot run: explicit
+/// environment (whitelist plus CDN base and the sidecar marker,
+/// never a depot key), secret file when a key is configured.
+pub fn depot_spec(config: DepotSidecarConfig) -> SidecarSpec {
+    let env: Vec<str> = []
+    for entry in config.extra_env {
+        if entry.starts_with("DDM_DEPOT_KEY=") || entry.starts_with("DDM_CDN_BASE=")
+            || entry.starts_with("DDM_SIDECAR=") {
+            continue
+        }
+        env.push(entry.clone())
+    }
+    env.push("DDM_SIDECAR=1")
+    if config.cdn_base is .Some(base) {
+        if base.trim().len() > 0 {
+            env.push("DDM_CDN_BASE=${base.trim()}")
+        }
+    }
+    let secret_file: Option<SecretFile> = match config.depot_key_hex {
+        .Some(key) => {
+            if key.trim().len() > 0 {
+                .Some(SecretFile {
+                    dir: config.secret_dir.clone(),
+                    content: "${config.depot_id};${key.trim()}\n",
+                })
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+    SidecarSpec {
+        program: config.program.clone(),
+        args: depot_args(config, .None),
+        env: env,
+        secret_file: secret_file,
+        secret_arg_flag: "-depotkeys",
+        timeout_ms: config.timeout_ms,
+        cancel_after_ms: config.cancel_after_ms,
+        cancel_grace_ms: config.cancel_grace_ms,
+    }
+}
+
+priv fn failed_result(
+    started_ms: u64,
+    message: str,
+) -> SidecarResult needs { std.sys.Clock } {
+    SidecarResult {
+        outcome: .Failed,
+        exit_code: .None,
+        signal: .None,
+        pid: 0,
+        done_bytes: 0,
+        total_bytes: 0,
+        done_chunks: 0,
+        total_chunks: 0,
+        bytes_per_sec: 0,
+        chunks_downloaded: 0,
+        chunks_skipped: 0,
+        files_completed: 0,
+        events_seen: 0,
+        stderr_tail: "",
+        error: .Some(message.clone()),
+        killed: false,
+        cancel_requested: false,
+        pause_requested: false,
+        elapsed_ms: now_ms() - started_ms,
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+/// Runs one depot download through the bounded sidecar.
+pub fn run_depot(
+    config: DepotSidecarConfig,
+    on_event: (ProgressEvent) -> SidecarControl from { on_event },
+) -> SidecarResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    run_sidecar(depot_spec(config), on_event)
+}
+
+/// Mutable supervision state threaded through the poll loop; the
+/// child handle itself is returned alongside it (`None` when the
+/// loop had to kill it), so ownership of the linear handle is
+/// explicit on every path.
+priv struct SuperviseState {
+    pub pending: str
+    pub stderr_text: str
+    pub last: ProgressEvent
+    pub events_seen: u64
+    pub done_seen: bool
+    pub stop: Option<SidecarControl>
+    pub timed_out: bool
+    pub killed: bool
+    pub protocol_error: Option<str>
+    pub exit: Option<std.sys.Exit>
+}
+
+/// Poll loop: drain progress/stderr, watch the timeout and cancel
+/// deadlines, ask `cancel` on stdin first and kill the group after
+/// the grace. Returns when the child has exited (handle returned
+/// for the final drain/reap) or has been killed and reaped here.
+priv fn supervise(
+    move child: std.sys.IoChild,
+    spec: SidecarSpec,
+    started_ms: u64,
+    grace_ms: u64,
+    on_event: (ProgressEvent) -> SidecarControl from { on_event },
+) -> (SuperviseState, Option<std.sys.IoChild>)
+needs { std.sys.Process, std.sys.Clock } {
+    let state = SuperviseState {
+        pending: "",
+        stderr_text: "",
+        last: empty_event(""),
+        events_seen: 0,
+        done_seen: false,
+        stop: .None,
+        timed_out: false,
+        killed: false,
+        protocol_error: .None,
+        exit: .None,
+    }
+    let cancel_sent_ms: Option<u64> = .None
+    let stdout_eof: bool = false
+    let eof_ms: u64 = 0
+
+    loop {
+        let now = now_ms()
+        if state.stop is .None && spec.cancel_after_ms > 0
+            && now >= started_ms + spec.cancel_after_ms {
+            state.stop = .Some(SidecarControl.Cancel)
+        }
+        if !state.timed_out && spec.timeout_ms > 0 && now >= started_ms + spec.timeout_ms {
+            state.timed_out = true
+        }
+        if (state.stop is .Some(_) || state.timed_out) && cancel_sent_ms is .None {
+            // Cooperative first: one `cancel` line on stdin. A
+            // broken pipe just means the child already left.
+            match (try child.write_all(std.bytes.of_str("cancel\n"))) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            cancel_sent_ms = .Some(now)
+        }
+        if cancel_sent_ms is .Some(sent_ms) {
+            if now >= sent_ms + grace_ms {
+                match (try child.try_wait()) {
+                    .Ok(.Some(status)) => {
+                        state.exit = .Some(status)
+                        return (state, .Some(child))
+                    }
+                    .Ok(.None) => {
+                        // Grace expired: kill the whole group and
+                        // reap. abort() consumes the handle, so no
+                        // zombie and no descendant survives.
+                        std.sys.IoChild.abort(move child)
+                        state.killed = true
+                        return (state, .None)
+                    }
+                    .Err(_) => {
+                        std.sys.IoChild.abort(move child)
+                        state.killed = true
+                        return (state, .None)
+                    }
+                }
+            }
+        }
+        if stdout_eof {
+            match (try child.wait_within(50000000)) {
+                .Ok(.Some(status)) => {
+                    state.exit = .Some(status)
+                    return (state, .Some(child))
+                }
+                .Ok(.None) => {
+                    if now >= eof_ms + 1000 {
+                        // Closed stdout but still alive: protocol
+                        // failure, and close() would block forever.
+                        state.protocol_error = .Some(
+                            "Depot engine closed its progress stream without exiting.",
+                        )
+                        std.sys.IoChild.abort(move child)
+                        state.killed = true
+                        return (state, .None)
+                    }
+                    continue
+                }
+                .Err(error) => {
+                    state.protocol_error = .Some("waiting for depot engine failed: ${error}")
+                    std.sys.IoChild.abort(move child)
+                    state.killed = true
+                    return (state, .None)
+                }
+            }
+        }
+        let buf = std.bytes.Bytes.new()
+        match (try child.read_stdout_within(mut buf, 50000000)) {
+            .Ok(0) => {
+                stdout_eof = true
+                eof_ms = now_ms()
+            }
+            .Ok(_) => {
+                state.pending = "${state.pending}${std.text.from_utf8_lossy(buf.view_of())}"
+                loop {
+                    let at: Option<u64> = try { .Some(state.pending.find("\n")?) } catch {
+                        std.NotFound { .. } => .None
+                    }
+                    if at is .None {
+                        break
+                    }
+                    let cut = at ?? 0
+                    let line = state.pending[0..cut].clone()
+                    state.pending = state.pending[cut + 1..state.pending.len()].clone()
+                    if parse_progress_line(line) is .Some(event) {
+                        state.events_seen += 1
+                        state.last = event.clone()
+                        if event.kind == "done" {
+                            state.done_seen = true
+                        }
+                        if state.stop is .None {
+                            let control = on_event(event)
+                            if !(control is .Continue) {
+                                state.stop = .Some(control)
+                            }
+                        }
+                    }
+                }
+                // A child flooding stdout without newlines must not
+                // grow this buffer without bound.
+                if state.pending.len() > 1048576 {
+                    state.pending = bounded_tail(state.pending, 4096)
+                }
+            }
+            .Err(error) => {
+                if !(error.kind is .TimedOut) {
+                    match (try child.try_wait()) {
+                        .Ok(.Some(status)) => {
+                            state.exit = .Some(status)
+                            return (state, .Some(child))
+                        }
+                        _ => {
+                            state.protocol_error = .Some(
+                                "reading depot engine progress failed: ${error}",
+                            )
+                            std.sys.IoChild.abort(move child)
+                            state.killed = true
+                            return (state, .None)
+                        }
+                    }
+                }
+            }
+        }
+        // Drain stderr every pass so the child never blocks on a
+        // full pipe; keep only a bounded tail.
+        let err_buf = std.bytes.Bytes.new()
+        match (try child.read_stderr_within(mut err_buf, 0)) {
+            .Ok(n) => {
+                if n > 0 {
+                    state.stderr_text = bounded_tail(
+                        "${state.stderr_text}${std.text.from_utf8_lossy(err_buf.view_of())}",
+                        8192,
+                    )
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+}
+
+/// Runs one bounded child to settlement. The child is always
+/// reaped before this returns (cooperative exit, or group kill
+/// after the grace), the secret file is always deleted, and
+/// progress events reach `on_event` as they arrive.
+pub fn run_sidecar(
+    spec: SidecarSpec,
+    on_event: (ProgressEvent) -> SidecarControl from { on_event },
+) -> SidecarResult needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let started_ms = now_ms()
+    if spec.program.trim().len() == 0 {
+        return failed_result(started_ms, "Depot engine program is not configured.")
+    }
+    let grace_ms = if spec.cancel_grace_ms == 0 { 2000 } else { spec.cancel_grace_ms }
+
+    // Secret file first: mode 0600, unique name, deleted on every
+    // exit path below. Only its path joins argv.
+    let secret_content = match spec.secret_file {
+        .Some(secret) => secret.content.clone()
+        .None => ""
+    }
+    let secret_path: Option<str> = .None
+    if spec.secret_file is .Some(secret) {
+        match (try std.sys.Fs.make_dir_all(secret.dir)) {
+            .Ok(_) => {}
+            .Err(error) => {
+                return failed_result(
+                    started_ms,
+                    "cannot create depot keys directory '${secret.dir}': ${error}",
+                )
+            }
+        }
+        let separator = if secret.dir.contains("\\") && !secret.dir.contains("/") {
+            "\\"
+        } else {
+            "/"
+        }
+        let name = "depotkeys-${std.sys.Process.pid()}-${started_ms}.txt"
+        let path = if secret.dir.ends_with(separator) {
+            "${secret.dir}${name}"
+        } else {
+            "${secret.dir}${separator}${name}"
+        }
+        let file = match (try std.sys.AtomicFile.create(path, 384u32)) {
+            .Ok(value) => value
+            .Err(error) => {
+                return failed_result(
+                    started_ms,
+                    "cannot create depot keys file: ${error}",
+                )
+            }
+        }
+        match (try std.sys.AtomicFile.write_all(file, std.bytes.of_str(secret.content))) {
+            .Ok(_) => {}
+            .Err(error) => {
+                std.sys.AtomicFile.abort(move file)
+                return failed_result(
+                    started_ms,
+                    "cannot write depot keys file: ${error}",
+                )
+            }
+        }
+        match (try std.sys.AtomicFile.commit(move file)) {
+            .Ok(_) => secret_path = .Some(path)
+            .Err(error) => {
+                return failed_result(
+                    started_ms,
+                    "cannot commit depot keys file: ${error}",
+                )
+            }
+        }
+    }
+    let args = spec.args.clone()
+    if secret_path is .Some(path) {
+        if spec.secret_arg_flag.len() > 0 {
+            args.push(spec.secret_arg_flag.clone())
+            args.push(path.clone())
+        }
+    }
+
+    let command = std.sys.Command {
+        program: spec.program.clone(),
+        args: args,
+        cwd: "",
+        env: .Some(spec.env.clone()),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let child = match (try std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: false,
+    })) {
+        .Ok(value) => value
+        .Err(error) => {
+            if secret_path is .Some(path) {
+                remove_quiet(path)
+            }
+            return failed_result(
+                started_ms,
+                "cannot start depot engine '${spec.program}': ${error}",
+            )
+        }
+    }
+    let pid = child.pid()
+
+    let (state, remaining) = supervise(move child, spec, started_ms, grace_ms, on_event)
+    let pending = state.pending.clone()
+    let stderr_text = state.stderr_text.clone()
+    let last = state.last.clone()
+    let events_seen = state.events_seen
+    let done_seen = state.done_seen
+    let stop = state.stop
+    let timed_out = state.timed_out
+    let killed = state.killed
+    let protocol_error = state.protocol_error.clone()
+    let exit = state.exit
+    let _ = killed
+
+    // Child exited (not killed): close stdin, drain whatever
+    // progress and stderr remain buffered, and reap. Remaining
+    // lines still count (the `done` event may sit in this final
+    // drain), but their control answer no longer matters.
+    match move remaining {
+        .Some(child) => {
+        match (try std.sys.IoChild.close(move child)) {
+            .Ok(output) => {
+                if exit is .None {
+                    exit = .Some(output.status)
+                }
+                let rest = "${pending}${output.stdout}"
+                for line in rest.lines() {
+                    if parse_progress_line(line) is .Some(event) {
+                        events_seen += 1
+                        last = event.clone()
+                        if event.kind == "done" {
+                            done_seen = true
+                        }
+                        if stop is .None {
+                            let _ = on_event(event)
+                        }
+                    }
+                }
+                if output.stderr.len() > 0 {
+                    stderr_text = bounded_tail("${stderr_text}${output.stderr}", 8192)
+                }
+            }
+            .Err(error) => {
+                if protocol_error is .None {
+                    protocol_error = .Some("closing depot engine failed: ${error}")
+                }
+            }
+        }
+        }
+        .None => {}
+    }
+    if secret_path is .Some(path) {
+        remove_quiet(path)
+    }
+
+    let exit_code: Option<u64> = .None
+    let signal: Option<u64> = .None
+    if exit is .Some(status) {
+        match status {
+            .Code { code } => exit_code = .Some(code.to_u64())
+            .Signal { number } => signal = .Some(number.to_u64())
+            .Unknown => {}
+        }
+    }
+    let pause_requested = stop is .Some(.Pause)
+    let cancel_requested = stop is .Some(_) || timed_out
+    let outcome = if timed_out {
+        SidecarOutcome.TimedOut
+    } else if done_seen && exit_code == .Some(0) {
+        SidecarOutcome.Completed
+    } else if stop is .Some(_) || exit_code == .Some(3) {
+        SidecarOutcome.Cancelled
+    } else {
+        SidecarOutcome.Failed
+    }
+    let clean_stderr = redact_secrets(stderr_text, secret_content)
+    let result = SidecarResult {
+        outcome: outcome,
+        exit_code: exit_code,
+        signal: signal,
+        pid: pid,
+        done_bytes: last.done_bytes,
+        total_bytes: last.total_bytes,
+        done_chunks: last.done_chunks,
+        total_chunks: last.total_chunks,
+        bytes_per_sec: last.bytes_per_sec,
+        chunks_downloaded: last.chunks_downloaded,
+        chunks_skipped: last.chunks_skipped,
+        files_completed: last.files_completed,
+        events_seen: events_seen,
+        stderr_tail: clean_stderr,
+        error: .None,
+        killed: killed,
+        cancel_requested: cancel_requested,
+        pause_requested: pause_requested,
+        elapsed_ms: now_ms() - started_ms,
+    }
+    if outcome is .Completed {
+        return move result
+    }
+    if protocol_error is .Some(message) {
+        result.error = .Some(redact_secrets(message, secret_content))
+        return move result
+    }
+    if outcome is .Failed && exit_code == .Some(0) && !done_seen {
+        result.error = .Some(
+            "Depot engine exited 0 without a done event; treating the download as failed.",
+        )
+        return move result
+    }
+    result.error = .Some(map_error(result))
+    move result
+}
+
+/// A `std.sys.Process` that spawns nothing: for tests and hosts
+/// where the sidecar must never run. `spawn_io` is denied by the
+/// missing native-spawn token, so a depot run under this layer
+/// settles Failed instead of starting a process.
+pub layer NoProcess: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Denied, cmd.program)
+    }
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Denied, "")
+    }
+    fn pid() -> u32 {
+        0
+    }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        let _ = pid
+        let _ = sig
+        fail std.os.Errno { code: 1 }
+    }
+    fn ignore_sigpipe() {
+        ()
+    }
+    fn exit(code: u8) {
+        let _ = code
+        ()
+    }
+}
+
+test "progress lines parse, stray lines are ignored" {
+    let started = parse_progress_line(
+        "{\"event\":\"started\",\"total_bytes\":4096,\"total_chunks\":4,\"skipped_chunks\":1}",
+    )
+    assert started is .Some(event) && event.kind == "started"
+    assert started is .Some(event) && event.total_bytes == 4096
+    assert started is .Some(event) && event.skipped_chunks == 1
+    let progress = parse_progress_line(
+        "{\"event\":\"progress\",\"done_bytes\":1024,\"total_bytes\":4096,\"done_chunks\":1,\"total_chunks\":4,\"bytes_per_sec\":2048}",
+    )
+    assert progress is .Some(event) && event.done_bytes == 1024
+    assert progress is .Some(event) && event.bytes_per_sec == 2048
+    let done = parse_progress_line(
+        "{\"event\":\"done\",\"downloaded_bytes\":3072,\"total_bytes\":4096,\"chunks_downloaded\":3,\"chunks_skipped\":1,\"files_completed\":2}",
+    )
+    assert done is .Some(event) && event.done_bytes == 3072
+    assert done is .Some(event) && event.files_completed == 2
+    // Human summary line, malformed JSON, unknown kind, wrong types.
+    assert parse_progress_line("Depot 731 manifest 9: 2 archivos") is .None
+    assert parse_progress_line("{\"event\":") is .None
+    assert parse_progress_line("{\"event\":\"mystery\",\"done_bytes\":1}") is .None
+    assert parse_progress_line("{\"event\":\"progress\",\"done_bytes\":\"x\"}") is .None
+    assert parse_progress_line("") is .None
+}
+
+test "argv and env never carry the depot key" {
+    let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let config = DepotSidecarConfig {
+        program: "/opt/bluestar/DepotDownloaderMod",
+        app_id: 480,
+        depot_id: 481,
+        manifest_file: "/data/481_999.manifest",
+        install_path: "/games/fixture",
+        cdn_base: .Some("http://127.0.0.1:18779"),
+        depot_key_hex: .Some(key.clone()),
+        secret_dir: "/data/keys",
+        extra_env: ["PATH=/usr/bin", "DDM_DEPOT_KEY=${key}"],
+        timeout_ms: 60000,
+        cancel_after_ms: 0,
+        cancel_grace_ms: 2000,
+        max_downloads: 4,
+    }
+    let spec = depot_spec(config)
+    for arg in spec.args {
+        assert !arg.contains(key)
+    }
+    for entry in spec.env {
+        assert !entry.contains(key)
+        assert !entry.starts_with("DDM_DEPOT_KEY=")
+    }
+    assert spec.env.contains("DDM_SIDECAR=1")
+    assert spec.env.contains("DDM_CDN_BASE=http://127.0.0.1:18779")
+    assert spec.secret_file is .Some(secret) && secret.content == "481;${key}\n"
+    let with_keys = depot_args(config, .Some("/data/keys/depotkeys-1-2.txt"))
+    assert with_keys.contains("-depotkeys")
+    for arg in with_keys {
+        assert !arg.contains(key)
+    }
+    // Redaction covers the whole content and the key fragment.
+    let leaked = "error: key ${key} rejected\n481;${key}"
+    let clean = redact_secrets(leaked, "481;${key}\n")
+    assert !clean.contains(key)
+    assert clean.contains("<redacted>")
+    assert bounded_tail("0123456789", 4) == "...6789"
+    assert bounded_tail("short", 64) == "short"
+}
+
+test "error mapping is structured per exit code" {
+    let base = SidecarResult {
+        outcome: .Failed,
+        exit_code: .Some(1),
+        signal: .None,
+        pid: 7,
+        done_bytes: 0,
+        total_bytes: 0,
+        done_chunks: 0,
+        total_chunks: 0,
+        bytes_per_sec: 0,
+        chunks_downloaded: 0,
+        chunks_skipped: 0,
+        files_completed: 0,
+        events_seen: 0,
+        stderr_tail: "error: GET chunk: connection refused",
+        error: .None,
+        killed: false,
+        cancel_requested: false,
+        pause_requested: false,
+        elapsed_ms: 10,
+    }
+    assert map_error(base).contains("exit 1")
+    assert map_error(base).contains("connection refused")
+    base.exit_code = .Some(4)
+    assert map_error(base).contains("exit 4")
+    assert map_error(base).contains("no Steam CM session")
+    base.exit_code = .Some(2)
+    assert map_error(base).contains("exit 2")
+    base.exit_code = .None
+    base.signal = .Some(9)
+    assert map_error(base).contains("signal 9")
+    base.outcome = .TimedOut
+    base.killed = true
+    assert map_error(base).contains("timed out and was killed")
+    base.outcome = .Cancelled
+    assert map_error(base).contains("cancelled")
+}
+
+/// Writes a fake engine shell script and returns its path. Unix
+/// only: the supervisor contract itself is portable, but a fake
+/// child needs a shell; on other hosts the fake-process tests skip.
+priv fn fake_engine(dir: str, name: str, body: str) -> str
+needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let path = "${dir}/${name}"
+    std.sys.write_text(path, body)?
+    move path
+}
+
+test "fake engine: progress, cancel by stdin, timeout kill, error" {
+    if !(bluestar.platform.current_os() is .Linux) {
+        return
+    }
+    provide { std.sys.Host } {
+        let dir = "/tmp/bluestar-sidecar-test-${std.sys.Process.pid()}"
+        // Cooperative engine: emits progress, waits for `cancel`.
+        let coop = fake_engine(dir, "coop.sh", "#!/bin/sh\nprintf '%s\\n' '{\"event\":\"started\",\"total_bytes\":100,\"total_chunks\":2,\"skipped_chunks\":0}'\nprintf '%s\\n' '{\"event\":\"progress\",\"done_bytes\":50,\"total_bytes\":100,\"done_chunks\":1,\"total_chunks\":2,\"bytes_per_sec\":1000}'\nread line\nif [ \"$$line\" = \"cancel\" ]; then echo 'Cancelado.' >&2; exit 3; fi\nexit 0\n")?
+        let seen: u64 = 0
+        let cancelled = run_sidecar(SidecarSpec {
+            program: "/bin/sh",
+            args: [coop.clone()],
+            env: ["PATH=/usr/bin:/bin"],
+            secret_file: .None,
+            secret_arg_flag: "",
+            timeout_ms: 10000,
+            cancel_after_ms: 0,
+            cancel_grace_ms: 2000,
+        }, { event => seen += 1; if event.done_bytes >= 50 { SidecarControl.Cancel } else { SidecarControl.Continue } })
+        assert cancelled.outcome == .Cancelled
+        assert cancelled.exit_code == .Some(3)
+        assert !cancelled.killed
+        assert seen == 2
+        assert cancelled.done_bytes == 50
+        // No zombie: the pid is gone (signal 0 fails).
+        let alive: bool = match (try std.sys.Process.kill(cancelled.pid.to_u64(), 0)) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+        assert !alive
+
+        // Hung engine ignoring stdin: timeout, grace, group kill.
+        let hung = fake_engine(dir, "hung.sh", "#!/bin/sh\nprintf '%s\\n' '{\"event\":\"started\",\"total_bytes\":100,\"total_chunks\":2,\"skipped_chunks\":0}'\nwhile true; do sleep 1; done\n")?
+        let timed = run_sidecar(SidecarSpec {
+            program: "/bin/sh",
+            args: [hung.clone()],
+            env: ["PATH=/usr/bin:/bin"],
+            secret_file: .None,
+            secret_arg_flag: "",
+            timeout_ms: 400,
+            cancel_after_ms: 0,
+            cancel_grace_ms: 300,
+        }, { _event => SidecarControl.Continue })
+        assert timed.outcome == .TimedOut
+        assert timed.killed
+        assert timed.elapsed_ms >= 700
+        assert timed.elapsed_ms < 5000
+        let hung_alive: bool = match (try std.sys.Process.kill(timed.pid.to_u64(), 0)) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+        assert !hung_alive
+
+        // Engine error: structured mapping, stderr bounded, secret
+        // file created 0600 during the run and deleted after.
+        let secret_dir = "${dir}/keys"
+        let failing = fake_engine(dir, "failing.sh", "#!/bin/sh\nls -l \"$$2\" >&2\necho 'error: manifest invalido' >&2\nexit 1\n")?
+        let failed = run_sidecar(SidecarSpec {
+            program: "/bin/sh",
+            args: [failing.clone()],
+            env: ["PATH=/usr/bin:/bin"],
+            secret_file: .Some(SecretFile {
+                dir: secret_dir.clone(),
+                content: "481;0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+            }),
+            secret_arg_flag: "-depotkeys",
+            timeout_ms: 10000,
+            cancel_after_ms: 0,
+            cancel_grace_ms: 2000,
+        }, { _event => SidecarControl.Continue })
+        assert failed.outcome == .Failed
+        assert failed.exit_code == .Some(1)
+        assert (failed.error ?? "").contains("exit 1")
+        assert (failed.error ?? "").contains("manifest invalido")
+        assert !(failed.error ?? "").contains("0123456789abcdef")
+        assert failed.stderr_tail.contains("-rw-------")
+        let leftovers = std.sys.Fs.list(secret_dir)?
+        assert leftovers.len() == 0
+
+        // Exit 0 without done is a protocol failure, not success.
+        let silent = fake_engine(dir, "silent.sh", "#!/bin/sh\nexit 0\n")?
+        let protocol = run_sidecar(SidecarSpec {
+            program: "/bin/sh",
+            args: [silent.clone()],
+            env: ["PATH=/usr/bin:/bin"],
+            secret_file: .None,
+            secret_arg_flag: "",
+            timeout_ms: 10000,
+            cancel_after_ms: 0,
+            cancel_grace_ms: 2000,
+        }, { _event => SidecarControl.Continue })
+        assert protocol.outcome == .Failed
+        assert (protocol.error ?? "").contains("without a done event")
+    }
+}

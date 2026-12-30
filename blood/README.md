@@ -1,13 +1,13 @@
 # BlueStar in Blood
 
 Blood port of BlueStar, built slice by slice next to the .NET code. This
-package currently holds the domain core, the CLI shell, read-only
-JSON storage, the SQLite catalog (reader, local CLI commands and
-the snapshot generator) and the download subsystem without the depot
-engine (queue, manifest providers, HTTP transport, history and the
-direct-archive runner behind `downloads start`); the GUI
-heads, depot engine and services land in later
-slices. Anything not ported yet fails loudly (`not_ported`) instead of
+package currently holds the domain core, the CLI shell, JSON
+storage (readers plus the byte-preserving `instance.json` completion
+writer), the SQLite catalog (reader, local CLI commands and
+the snapshot generator) and the download subsystem (queue, manifest
+providers, HTTP transport, history, the direct-archive runner behind
+`downloads start`, and the bounded Rust depot sidecar supervisor);
+the GUI heads and services land in later slices. Anything not ported yet fails loudly (`not_ported`) instead of
 pretending to work.
 
 ## Toolchain
@@ -94,7 +94,8 @@ each file; the directory tree mirrors them.
 | `src/downloads/transport.blood` | `bluestar.downloads.transport` | Real HTTP transport over `pkg/http`: buffered provider requests, streamed atomic file download with progress samples |
 | `src/downloads/history.blood` | `bluestar.downloads.history` | `download_history.json` DTO reader/writer (PascalCase, numeric status, cap 100, atomic save) |
 | `src/downloads/ingest_http.blood` | `bluestar.downloads.ingest_http` | HTTP-pure catalog ingest: GetAppList/GetItems/appdetails/community-stats/GitHub-release builders and parsers |
-| `src/downloads/runner.blood` | `bluestar.downloads.runner` | Direct-archive download runner: probe/Range resume, size+SHA-256 validation, Zip-Slip-safe extraction, queue/store/history settlement |
+| `src/downloads/runner.blood` | `bluestar.downloads.runner` | Direct-archive and depot download runners: probe/Range resume, size+SHA-256 validation, Zip-Slip-safe extraction, queue/store/history settlement |
+| `src/downloads/depot_sidecar.blood` | `bluestar.downloads.depot_sidecar` | Bounded Rust depot-engine sidecar: spawn with secret-free argv (0600 keys file), JSON-lines progress, stdin cancel, hard timeout, group kill, structured errors |
 
 Tests are inline `test` blocks in each file; `blood test` runs all of
 them.
@@ -168,14 +169,24 @@ them.
   the runner callback, retry after failure), size and SHA-256
   validation, Zip-Slip-safe extraction or plain-file install,
   progress/speed/ETA through the queue machine, terminal history
-  persisted, and the instance store landing on Ready in the same
-  step. The CLI runs it synchronously in-process (`--wait` only
+  persisted, the instance store landing on Ready in the same step,
+  and that Ready completion persisted back to `instance.json`
+  (byte-preserving patch, atomic tmp+rename; the CLI reports
+  `instancePersisted`). TLS is `tls.awslc` (AWS-LC via FFI, verified
+  fail-closed on linux-x64), never the unaudited pure-Blood backend.
+  The CLI runs it synchronously in-process (`--wait` only
   changes the reported shape; `--progress` prints the .NET progress
-  lines to stderr). Steam depot instances still answer `not_ported`.
-  Not yet: the .NET 4-connection segmented path for large archives,
-  and persisting the Ready status back to `instance.json` (the
-  storage writer still needs a proven byte-compatible round-trip;
-  the CLI reports `instancePersisted: false`).
+  lines to stderr). Steam depot instances run through the bounded
+  Rust sidecar (`depot_sidecar`) when `BLUESTAR_DEPOT_ENGINE` and
+  `BLUESTAR_DEPOT_MANIFEST_FILE` are configured (chunk CDN base via
+  `DDM_CDN_BASE`, depot key via `DDM_DEPOT_KEY` into a 0600 keys
+  file, never argv): engine progress feeds the same queue, cancel
+  goes over stdin with a group kill after the grace, a hard timeout
+  is configurable, and completion persists Ready the same way.
+  Without that configuration — manifest providers and the Steam CM
+  session are not ported yet — depot instances still answer
+  `not_ported`. Not yet: the .NET 4-connection segmented path for
+  large archives.
 
 ## Not ported yet
 
@@ -197,11 +208,13 @@ them.
   and exits 1 instead of publishing an incomplete snapshot, so the
   `docs/ci/` workflows must not replace the live ones until the
   HTTP/Steam slice lands.
-- No JSON storage writing (download history excepted), Steam
+- No general JSON storage writing yet (download history and the
+  `instance.json` completion patch excepted; `settings set` and
+  instance mutations still need their writers), Steam
   protocol, GUI, gamepad reading or process execution anywhere in
-  this package yet. A storage writer needs proven byte-compatible
-  round-trips first.
-- `package.lock` for the `bsqlite`/`http`/`tls`/`zip` dependencies is not committed yet:
-  generating it needs a full package fetch that timed out in the
-  migration workspace; CI (or the coordinator) should generate and
-  verify it with normal network access.
+  this package yet. Further storage writers need the same proven
+  byte-compatible round-trip the `instance.json` completion patch has.
+- `package.lock` pins 8 dependencies (including `tls.awslc` with
+  `allow_ffi`); the first build per target downloads the AWS-LC
+  prebuilt and verifies its pinned SHA-256, so CI should cache the
+  package cache or pre-fetch before building offline.

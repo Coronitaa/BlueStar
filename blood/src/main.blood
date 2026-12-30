@@ -11,11 +11,45 @@
 /// `BLUESTAR_DATA_DIR` environment variable overrides it; the .NET CLI
 /// has no equivalent override, so this is a Blood-only convenience for
 /// tests and support, with the default unchanged.
+///
+/// Depot downloads run through the bounded Rust sidecar only when
+/// `BLUESTAR_DEPOT_ENGINE` (engine program) and
+/// `BLUESTAR_DEPOT_MANIFEST_FILE` (local manifest) are set, with
+/// `DDM_CDN_BASE` as the chunk CDN base and `DDM_DEPOT_KEY` as the
+/// optional depot key. The key is read here and handed to the
+/// supervisor, which puts it in a 0600 file for the child; it never
+/// reaches argv, the child environment or any output. Manifest
+/// providers and the Steam CM session are not ported yet, so without
+/// that configuration depot downloads answer `not_ported`.
 namespace bluestar
 
 priv fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
     let value: Option<str> = try { std.os.env(name)? }
     value
+}
+
+priv fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    match env_value(name) {
+        .Some(text) => bluestar.storage.parse_decimal_u64(text.trim()) ?? fallback
+        .None => fallback
+    }
+}
+
+/// Whitelisted environment for the depot sidecar child: the child
+/// environment is explicit, never inherited wholesale, so unrelated
+/// secrets in this process's environment cannot leak into it.
+priv fn depot_child_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for name in [
+        "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "SystemRoot", "WINDIR",
+        "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "no_proxy",
+    ] {
+        if env_value(name) is .Some(value) {
+            env.push("${name}=${value}")
+        }
+    }
+    move env
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
@@ -85,6 +119,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         now_unix: std.sys.Clock.wall().ns / 1000000000,
         download_history: download_history,
         download_history_path: download_history_path,
+        depot_engine_path: env_value("BLUESTAR_DEPOT_ENGINE"),
+        depot_manifest_file: env_value("BLUESTAR_DEPOT_MANIFEST_FILE"),
+        depot_cdn_base: env_value("DDM_CDN_BASE"),
+        depot_key_hex: env_value("DDM_DEPOT_KEY"),
+        depot_timeout_ms: env_u64("BLUESTAR_DEPOT_TIMEOUT_MS", 0),
+        depot_cancel_grace_ms: env_u64("BLUESTAR_DEPOT_CANCEL_GRACE_MS", 2000),
+        depot_cancel_after_ms: env_u64("BLUESTAR_DEPOT_CANCEL_AFTER_MS", 0),
+        depot_env: depot_child_env(),
     }
     // HTTP wiring for `downloads start` (direct archives). The runner
     // itself enforces the DirectHttp URL rule (HTTPS anywhere, plain
@@ -93,13 +135,18 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
     // supported direct source, and no other command issues requests.
     // No decompression layer: the .NET handler does not auto-decode
     // content-encoding either, and an archive must land byte-exact.
-    // TLS is `tls.Unaudited` until the `tls.awslc` backend is verified
-    // per target; direct downloads carry no credentials, and pinned
-    // SHA-256 verification still applies.
+    // TLS is `tls.awslc` (AWS-LC via FFI, verified on linux-x64 in
+    // slice 9a: fail-closed, own-CA and SAN checks; arm64/Windows have
+    // prebuilts but no build+run evidence yet). It is the only backend
+    // allowed to carry credentials or installable content; the pure
+    // `tls.Unaudited` backend is not wired here. Roots come from the
+    // OS trust store (`TrustStore.system()`); there is no custom-CA or
+    // insecure mode in the HTTP client config.
     let outcome = provide {
         std.sys.Host,
         http.DnsLookup,
-        tls.Unaudited,
+        tls.awslc.Sys,
+        tls.awslc.Live,
         std.tasks.PoolTasks,
         http.Client.Reactor(http.ClientReactorConfig {
             allow_http: true,

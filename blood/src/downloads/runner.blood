@@ -6,10 +6,14 @@
 /// Routing mirrors the composite provider exactly: an instance is
 /// direct when `sourceKind == DirectArchive` (code 1) and it carries a
 /// non-blank `directSourceUrl`. Everything else is the Steam depot
-/// path, whose engine is not ported; the CLI keeps answering
-/// `not_ported` for it instead of pretending. Manifest providers
-/// (DepotBox/Hubcap/ManifestHub) belong to that depot path in .NET
-/// too — a direct archive never consults them.
+/// path, which runs through the bounded Rust sidecar
+/// (`depot_sidecar`, `run_depot` below) when the caller supplies an
+/// engine program, a local manifest file and a CDN base; without
+/// that configuration (manifest providers and the Steam CM session
+/// are not ported yet) the CLI keeps answering `not_ported` instead
+/// of pretending. Manifest providers (DepotBox/Hubcap/ManifestHub)
+/// belong to that depot path in .NET too — a direct archive never
+/// consults them.
 ///
 /// The runner is synchronous and in-process, like the .NET queue: the
 /// caller owns the `Queue` and the instance `InstanceStore` (so a GUI
@@ -47,13 +51,17 @@
 /// extractor.
 ///
 /// On completion the instance store moves to Ready in the same step
-/// (subscribers observe it without a restart) and the returned record
-/// copy carries `status_code` Ready. Persisting that status back to
-/// `instance.json` is NOT done here: the storage writer still needs a
-/// proven byte-compatible round-trip (see the storage slice), so a
-/// fresh process re-reads the old status until that lands. The
-/// download history, whose writer is ported, is persisted on every
-/// terminal outcome.
+/// (subscribers observe it without a restart), the returned record
+/// copy carries `status_code` Ready, and — when the caller supplies
+/// `instance_json_path` — the completion is persisted to
+/// `instance.json` through the storage writer's byte-preserving patch
+/// (`complete_instance_json`: status/updatedAt and the other fields
+/// the .NET completion path stamps, everything else untouched),
+/// written atomically (tmp + rename). `instance_persisted` reports
+/// whether that write landed; a failure keeps the job Completed (the
+/// .NET fallback also completes the job) and surfaces in
+/// `instance_persist_error` instead of failing the download. The
+/// download history is persisted on every terminal outcome.
 namespace bluestar.downloads.runner
 
 /// What the progress callback asks the runner to do next.
@@ -69,6 +77,10 @@ pub enum Control {
 /// the already-formatted round-trip time stamped on that entry.
 pub struct RunConfig {
     pub separator: str
+    /// `<appData>/instances/<id>/instance.json` to stamp Ready on
+    /// completion; `None` (tests, no app-data) skips persistence and
+    /// the outcome reports `instance_persisted: false`.
+    pub instance_json_path: Option<str>
     pub history_path: Option<str>
     pub history: Vec<bluestar.downloads.history.HistoryRecord>
     pub timestamp: str
@@ -95,6 +107,10 @@ pub struct RunOutcome {
     pub resumed_from_bytes: u64
     pub range_used: bool
     pub installed_files: Vec<str>
+    /// True only when the Ready completion was written to
+    /// `instance.json` on disk.
+    pub instance_persisted: bool
+    pub instance_persist_error: Option<str>
     pub error: Option<str>
     pub progress_lines: Vec<str>
 }
@@ -409,31 +425,31 @@ priv fn outcome(
         resumed_from_bytes: resumed_from_bytes,
         range_used: range_used,
         installed_files: installed_files.clone(),
+        instance_persisted: false,
+        instance_persist_error: .None,
         error: error.clone(),
         progress_lines: progress_lines.clone(),
     }
 }
 
-/// Runs one direct download to a settled state (Completed, Failed,
-/// Canceled or Paused), or returns Queued when another job holds the
-/// single download slot. Validation failures settle Failed with the
-/// .NET provider's message; nothing here fails as a Blood failure, so
-/// the CLI can map the outcome to its exit codes directly.
-pub fn run_direct(
+/// Shared run preamble for the direct and depot paths: seed the
+/// store, enqueue/resume/retry through the queue machine, take the
+/// single download slot, transition the instance store and honour
+/// the schedule window. Returns a settled outcome when the run
+/// cannot proceed (already active, queued behind another job,
+/// invalid state, outside the window); otherwise `None` plus the
+/// history watermark and job snapshot the body continues with.
+priv fn begin_run(
     mut queue: bluestar.downloads.queue.Queue,
     mut store: bluestar.core.instances.InstanceStore,
     instance: bluestar.storage.GameInstanceRecord,
     config: RunConfig,
-    on_progress: (bluestar.downloads.queue.Job) -> Control,
-) -> RunOutcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+) -> (Option<RunOutcome>, u64, Option<bluestar.downloads.queue.Job>)
+needs { std.sys.Fs } {
     let history_before = queue.history.len()
     let lines: Vec<str> = []
     let installed: Vec<str> = []
     let last_job: Option<bluestar.downloads.queue.Job> = .None
-    let downloaded: u64 = 0
-    let total: u64 = 0
-    let resumed_from: u64 = 0
-    let range_used: bool = false
 
     // Seed the store from the persisted status so update semantics
     // (cancel returns to Ready) survive a fresh process.
@@ -451,11 +467,11 @@ pub fn run_direct(
     let existing = queue.get(instance.id)
     if existing is .Some(job) {
         if job.status.is_active() {
-            return outcome(
+            return (.Some(outcome(
                 job.status, .Some(job.clone()), store, instance, config.history,
                 job.downloaded_bytes, job.total_bytes, 0, false, installed,
                 .Some("A download for '${instance.name}' is already active."), lines,
-            )
+            )), history_before, last_job)
         }
         if job.status is .Paused {
             queue.resume(instance.id)
@@ -471,10 +487,10 @@ pub fn run_direct(
     if taken is .None || taken != .Some(instance.id.clone()) {
         // Another job holds the slot; this one stays Queued, exactly
         // the gate wait of the .NET runner, surfaced to the caller.
-        return outcome(
+        return (.Some(outcome(
             .Queued, queue.get(instance.id), store, instance,
             config.history, 0, 0, 0, false, installed, .None, lines,
-        )
+        )), history_before, last_job)
     }
     last_job = queue.get(instance.id)
 
@@ -489,11 +505,11 @@ pub fn run_direct(
     if begun is .Err(_) {
         let message = "Instance '${instance.name}' cannot start a download from state ${store_status.name()}."
         queue.fail(instance.id, message, false, config.timestamp)
-        return outcome(
+        return (.Some(outcome(
             .Failed, queue.get(instance.id), store, instance,
             merged_history(queue, history_before, config), 0, 0, 0, false,
             installed, .Some(message), lines,
-        )
+        )), history_before, last_job)
     }
 
     // Schedule window: outside it the job goes back to Queued and the
@@ -511,18 +527,301 @@ pub fn run_direct(
         .Err(_) => {}
     }
         let message = "Waiting for scheduled download window..."
-        return outcome(
+        return (.Some(outcome(
             .Paused, queue.get(instance.id), store, instance,
             config.history, 0, 0, 0, false, installed,
             .Some(message), lines,
-        )
+        )), history_before, last_job)
     }
 
+    (.None, history_before, last_job)
+}
+
+/// Runs one direct download to a settled state (Completed, Failed,
+/// Canceled or Paused), or returns Queued when another job holds the
+/// single download slot. Validation failures settle Failed with the
+/// .NET provider's message; nothing here fails as a Blood failure, so
+/// the CLI can map the outcome to its exit codes directly.
+pub fn run_direct(
+    mut queue: bluestar.downloads.queue.Queue,
+    mut store: bluestar.core.instances.InstanceStore,
+    instance: bluestar.storage.GameInstanceRecord,
+    config: RunConfig,
+    on_progress: (bluestar.downloads.queue.Job) -> Control,
+) -> RunOutcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let (early, history_before, last_job) = begin_run(
+        mut queue, mut store, instance, config,
+    )
+    if early is .Some(settled) {
+        return settled
+    }
+    let lines: Vec<str> = []
+    let installed: Vec<str> = []
     run_body(
         mut queue, mut store, instance, config, on_progress,
         history_before, mut lines, mut installed, last_job,
-        downloaded, total, resumed_from, range_used,
+        0, 0, 0, false,
     )
+}
+
+/// First top-level `.exe` in the install path, for the completion
+/// stamp when a depot run lands files the engine does not list.
+/// The .NET scan is recursive with ranking heuristics; this is the
+/// bounded equivalent (documented divergence, same as the direct
+/// path considering only what the run installed).
+priv fn scan_install_executable(
+    install_path: str,
+    separator: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let entries = match (try std.sys.Fs.list(install_path)) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    for entry in entries {
+        if entry.kind is .File
+            && std.text.ascii_lower_str(entry.name).ends_with(".exe") {
+            return .Some(join(separator, install_path, entry.name))
+        }
+    }
+    .None
+}
+
+/// Runs one Steam depot download through the bounded Rust sidecar
+/// (`depot_sidecar`): same queue, store, schedule, history and
+/// Ready persistence as the direct path, with engine progress
+/// events applied to the job card as they arrive (phase, percentage,
+/// speed, ETA). Pause and cancel from the progress callback ask the
+/// engine to cancel over stdin (pause settles Paused and the engine
+/// resume state makes the next run reuse verified chunks); a child
+/// that ignores the ask is killed after the configured grace, and
+/// the hard timeout takes the same path. Engine failures settle
+/// Failed with the structured sidecar error (exit code plus bounded
+/// stderr); exit 4 (no CM session yet) is reported as such, never
+/// as success. The caller supplies the manifest file and CDN base:
+/// manifest providers and CM are not ported yet, so without them
+/// the CLI keeps answering `not_ported` instead of calling this.
+pub fn run_depot(
+    mut queue: bluestar.downloads.queue.Queue,
+    mut store: bluestar.core.instances.InstanceStore,
+    instance: bluestar.storage.GameInstanceRecord,
+    config: RunConfig,
+    depot: bluestar.downloads.depot_sidecar.DepotSidecarConfig,
+    on_progress: (bluestar.downloads.queue.Job) -> Control,
+) -> RunOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let (early, history_before, last_job) = begin_run(
+        mut queue, mut store, instance, config,
+    )
+    if early is .Some(settled) {
+        return settled
+    }
+    let lines: Vec<str> = []
+    let installed: Vec<str> = []
+    let job_snapshot = last_job.clone()
+    let last_print_ms: u64 = 0
+    if instance.install_path.trim().len() == 0 {
+        return settle_fail(
+            mut queue, mut store, instance, config, history_before,
+            0, 0, 0, false, installed, lines,
+            "Instance InstallPath cannot be empty.",
+        )
+    }
+    if depot.program.trim().len() == 0 || depot.manifest_file.trim().len() == 0 {
+        return settle_fail(
+            mut queue, mut store, instance, config, history_before,
+            0, 0, 0, false, installed, lines,
+            "Depot engine is not configured (program and manifest file are required).",
+        )
+    }
+    let (control, snapshot, printed) = report_progress(
+        mut queue, mut store, instance, config, on_progress, mut lines,
+        last_print_ms, 0, 0, "Initializing", 0, 0, .None,
+        "Starting depot engine...",
+    )
+    job_snapshot = snapshot
+    last_print_ms = printed
+    if control is .Pause {
+        return settle_pause(
+            mut queue, mut store, instance, config, 0, 0, 0, false,
+            installed, lines,
+        )
+    }
+    if control is .Cancel {
+        return settle_cancel(
+            mut queue, mut store, instance, config, history_before,
+            0, 0, 0, false, installed, lines,
+        )
+    }
+    let depot_id = depot.depot_id
+    let result = bluestar.downloads.depot_sidecar.run_depot(depot, { event =>
+        let phase = match event.kind {
+            "started" => "FetchingManifest"
+            "done" => "Installing"
+            _ => "Downloading"
+        }
+        let pct = if event.kind == "done" {
+            1000
+        } else if event.total_bytes > 0 {
+            event.done_bytes * 1000 / event.total_bytes
+        } else {
+            0
+        }
+        let eta: Option<u64> = if event.bytes_per_sec > 1024 {
+            bluestar.downloads.queue.eta_seconds(
+                event.done_bytes, event.total_bytes, event.bytes_per_sec,
+            )
+        } else {
+            .None
+        }
+        let file = if event.kind == "started" {
+            "Depot ${depot_id}: ${event.total_chunks} chunks, ${event.skipped_chunks} already on disk"
+        } else if event.kind == "done" {
+            "Depot ${depot_id} ready"
+        } else {
+            "Depot ${depot_id} chunk ${event.done_chunks}/${event.total_chunks}"
+        }
+        let (next, next_snapshot, next_printed) = report_progress(
+            mut queue, mut store, instance, config, on_progress,
+            mut lines, last_print_ms, event.done_bytes,
+            event.total_bytes, phase, pct, event.bytes_per_sec, eta,
+            file,
+        )
+        job_snapshot = next_snapshot
+        last_print_ms = next_printed
+        match next {
+            .Continue => bluestar.downloads.depot_sidecar.SidecarControl.Continue
+            .Pause => bluestar.downloads.depot_sidecar.SidecarControl.Pause
+            .Cancel => bluestar.downloads.depot_sidecar.SidecarControl.Cancel
+        }
+    })
+    let downloaded = result.done_bytes
+    let total = result.total_bytes
+    match result.outcome {
+        .Completed => {
+            let executable = scan_install_executable(
+                instance.install_path, config.separator,
+            )
+            complete_run(
+                mut queue, mut store, instance, config, history_before,
+                downloaded, total, 0, false, installed, lines,
+                job_snapshot, executable,
+            )
+        }
+        .Cancelled => {
+            if result.pause_requested {
+                settle_pause(
+                    mut queue, mut store, instance, config, downloaded,
+                    total, 0, false, installed, lines,
+                )
+            } else {
+                settle_cancel(
+                    mut queue, mut store, instance, config,
+                    history_before, downloaded, total, 0, false,
+                    installed, lines,
+                )
+            }
+        }
+        .TimedOut | .Failed => settle_fail(
+            mut queue, mut store, instance, config, history_before,
+            downloaded, total, 0, false, installed, lines,
+            result.error
+                ?? bluestar.downloads.depot_sidecar.map_error(result),
+        )
+    }
+}
+
+/// Shared completion tail for the direct and depot paths: instance
+/// Ready first, then Ready persisted to `instance.json` through the
+/// storage writer (failure reported, job still completes, like the
+/// .NET fallback), then the job card completes and history records
+/// it — the .NET completion order. `detected_executable` is the
+/// caller's candidate for `executablePath` when the record has no
+/// usable one; without it, the first installed `.exe` wins.
+priv fn complete_run(
+    mut queue: bluestar.downloads.queue.Queue,
+    mut store: bluestar.core.instances.InstanceStore,
+    instance: bluestar.storage.GameInstanceRecord,
+    config: RunConfig,
+    history_before: u64,
+    downloaded: u64,
+    total: u64,
+    resumed_from: u64,
+    range_used: bool,
+    installed: Vec<str>,
+    lines: Vec<str>,
+    job_snapshot: Option<bluestar.downloads.queue.Job>,
+    detected_executable: Option<str>,
+) -> RunOutcome needs { std.sys.Fs } {
+    let separator = config.separator.clone()
+    // Instance Ready first, then the job card completes and history
+    // records it — the .NET completion order.
+    match (try store.complete_install(instance.id, 1)) {
+        .Ok(_) => {}
+        .Err(_) => {
+            return settle_fail(
+                mut queue, mut store, instance, config, history_before,
+                downloaded, total, resumed_from, range_used, installed, lines,
+                "Download finished but the instance could not be marked Ready.",
+            )
+        }
+    }
+    // Persist Ready (and the .NET completion fields) to
+    // instance.json before the job card completes, the .NET order
+    // (`UpdateAsync` inside the completion block). Failure does not
+    // fail the job: it is reported on the outcome, like the .NET
+    // fallback path still completing the job.
+    let persisted: bool = false
+    let persist_error: Option<str> = .None
+    let persisted_instance: Option<bluestar.storage.GameInstanceRecord> = .None
+    if config.instance_json_path is .Some(instance_json_path) {
+        let executable: Option<str> = .None
+        let current_exe = instance.executable_path ?? ""
+        let exe_usable = current_exe.trim().len() > 0
+            && match (try std.sys.Fs.exists(current_exe)) {
+                .Ok(exists) => exists
+                .Err(_) => false
+            }
+        if !exe_usable && detected_executable is .Some(found) {
+            executable = .Some(found.clone())
+        }
+        if !exe_usable && executable is .None {
+            for file in installed {
+                if std.text.ascii_lower_str(file).ends_with(".exe") {
+                    let relative = if separator == "/" {
+                        file.clone()
+                    } else {
+                        file.replace("/", separator)
+                    }
+                    executable = .Some(join(separator, instance.install_path, relative))
+                    break
+                }
+            }
+        }
+        match (try bluestar.storage.persist_instance_completion(
+            instance_json_path,
+            bluestar.storage.InstanceCompletion {
+                timestamp: config.timestamp.clone(),
+                executable_path: executable,
+            },
+        )) {
+            .Ok(record) => {
+                persisted = true
+                persisted_instance = .Some(record)
+            }
+            .Err(error) => persist_error = .Some(error.message)
+        }
+    }
+    queue.complete(instance.id, config.timestamp)
+    let result = outcome(
+        .Completed, job_snapshot, store, instance,
+        merged_history(queue, history_before, config), downloaded, total,
+        resumed_from, range_used, installed, .None, lines,
+    )
+    result.instance_persisted = persisted
+    result.instance_persist_error = persist_error
+    if persisted_instance is .Some(record) {
+        result.instance = record
+    }
+    move result
 }
 
 priv fn entry_segments(path: str) -> Vec<str> {
@@ -689,6 +988,10 @@ priv fn report_progress(
     file: str,
 ) -> (Control, Option<bluestar.downloads.queue.Job>, u64)
 needs { std.sys.Clock, std.sys.Stdio } {
+    let previous_phase = match queue.get(instance.id) {
+        .Some(job) => job.phase.clone()
+        .None => ""
+    }
     queue.apply_progress(instance.id, bluestar.downloads.queue.Progress {
         total_bytes: total,
         downloaded_bytes: downloaded,
@@ -714,7 +1017,8 @@ needs { std.sys.Clock, std.sys.Stdio } {
     let printed_at = last_print_ms
     if snapshot is .Some(job) {
         let now = now_ms()
-        if phase != "Downloading" || now >= last_print_ms + 1000 || last_print_ms == 0 {
+        if phase != "Downloading" || phase != previous_phase
+            || now >= last_print_ms + 1000 || last_print_ms == 0 {
             printed_at = now
             lines.push(job.progress_line())
             if config.progress_to_stderr {
@@ -1229,23 +1533,10 @@ priv fn run_body(
         "Direct archive ready",
     )
     job_snapshot = final_snapshot
-    // Instance Ready first, then the job card completes and history
-    // records it — the .NET completion order.
-    match (try store.complete_install(instance.id, 1)) {
-        .Ok(_) => {}
-        .Err(_) => {
-            return settle_fail(
-                mut queue, mut store, instance, config, history_before,
-                downloaded, total, resumed_from, range_used, installed, lines,
-                "Download finished but the instance could not be marked Ready.",
-            )
-        }
-    }
-    queue.complete(instance.id, config.timestamp)
-    outcome(
-        .Completed, job_snapshot, store, instance,
-        merged_history(queue, history_before, config), downloaded, total,
-        resumed_from, range_used, installed, .None, lines,
+    complete_run(
+        mut queue, mut store, instance, config, history_before,
+        downloaded, total, resumed_from, range_used, installed, lines,
+        job_snapshot, .None,
     )
 }
 
@@ -1263,6 +1554,7 @@ priv fn test_instance(url: str) -> bluestar.storage.GameInstanceRecord {
 priv fn test_config() -> RunConfig {
     RunConfig {
         separator: "/",
+        instance_json_path: .None,
         history_path: .Some("/data/download_history.json"),
         history: [],
         timestamp: "2026-12-30T10:15:30.0000000-03:00",
@@ -1338,10 +1630,18 @@ test "zip download verifies, extracts and lands Ready with history" {
         instance.direct_source_sha256 = .Some(bluestar.catalog.sha256_hex(wire))
         stub_route(http.Method.Head, "/game.zip", 200, wire.len(), true, .None, [])
         stub_route(http.Method.Get, "/game.zip", 200, wire.len(), true, .None, wire)
+        let instance_dir = "/data/instances/11111111-2222-3333-4444-555555555555"
+        std.sys.Fs.make_dir_all(instance_dir)?
+        std.sys.write_text(
+            "${instance_dir}/instance.json",
+            bluestar.storage.fixtures.PENDING_INSTANCE_JSON,
+        )?
+        let config = test_config()
+        config.instance_json_path = .Some("${instance_dir}/instance.json")
         let queue = bluestar.downloads.queue.Queue.new()
         let store = bluestar.core.instances.InstanceStore.new()
         let outcome = run_direct(
-            mut queue, mut store, instance, test_config(),
+            mut queue, mut store, instance, config,
             { job => if job.downloaded_bytes > 1000000 { Control.Cancel } else { Control.Continue } },
         )
         assert outcome.status == .Completed
@@ -1354,6 +1654,19 @@ test "zip download verifies, extracts and lands Ready with history" {
         assert std.sys.Fs.read_text("/games/fixture/data/level.txt")? == "level-one"
         assert outcome.history.len() == 1
         assert outcome.history[0].status_code == 3
+        // Ready persisted to instance.json (fresh read sees it), the
+        // detected executable stamped, no temp file left.
+        assert outcome.instance_persisted
+        assert outcome.instance_persist_error is .None
+        let fresh = bluestar.storage.load_instance_by_id(
+            "/data/instances",
+            "/",
+            "11111111-2222-3333-4444-555555555555",
+        )?
+        assert fresh is .Some(record) && record.status_code == 2
+        assert fresh is .Some(record)
+            && record.executable_path == .Some("/games/fixture/game.exe")
+        assert !(std.sys.Fs.exists("${instance_dir}/instance.json.tmp")?)
         let persisted = bluestar.downloads.history.load_history(
             "/data/download_history.json",
         )?

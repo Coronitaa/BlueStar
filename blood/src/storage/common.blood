@@ -16,10 +16,11 @@
 /// - duplicate keys resolve last-wins;
 /// - wrong-typed known fields are parse errors, never silent coercions.
 ///
-/// This layer is read-only. Nothing here writes storage files: a writer
-/// would have to prove byte-compatible round-trips first (computed
-/// get-only properties, unknown fields and secret fields are all dropped
-/// on read, by design).
+/// This layer is the reader. The one writer (`complete_instance_json`
+/// in instances.blood) never re-serializes a record — computed get-only
+/// properties, unknown fields and secret fields are all dropped on
+/// read, by design — it patches value spans in the original text, so
+/// everything it does not change round-trips byte for byte.
 namespace bluestar.storage
 
 /// Why a storage file could not be read. `message` names the file role and
