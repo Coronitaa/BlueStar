@@ -5,7 +5,11 @@
 /// with `ui.ImageId` + initials fallback, EN/ES strings from the
 /// ported i18n tables, theme from the appearance data (style,
 /// colours, layout, columns) and full keyboard navigation
-/// (arrows/Enter/Esc/Tab, `D` for detail). Launch only records an
+/// (arrows/Enter/Esc/Tab, `D` for detail). `Screen.Detail` is the
+/// real InstanceDetail screen (`bluestar.gui.detail`, vía J) composed
+/// through `View.scope`: Home keeps the records/catalog/mod ledgers
+/// the detail state is built from and syncs its record/status/mods/
+/// launch log back into the library model. Launch only records an
 /// intent + the real launch plan for Ready instances; spawning the
 /// game from the GUI is a named gap for the coordinator, as is
 /// decoding real cover files (no image decoder in the deps yet).
@@ -28,9 +32,17 @@ namespace bluestar.gui.home
     ShowHome
     ShowLibrary
     OpenDetail
+    Detail(bluestar.gui.detail.Msg)
     Launch
     Back
     TabFocus
+}
+
+/// One instance's mod ledger, loaded by the entry point so opening
+/// Detail needs no filesystem access in `on`.
+pub struct InstanceMods {
+    pub instance_id: str = ""
+    pub mods: Vec<bluestar.storage.ModRecord> = []
 }
 
 pub struct State {
@@ -53,6 +65,12 @@ pub struct State {
     pub sort: bluestar.gui.library.SortMode = .Name
     pub focus_index: u64 = 0
     pub detail_id: str = ""
+    pub records: Vec<bluestar.storage.GameInstanceRecord> = []
+    pub catalog_apps: Vec<bluestar.catalog.CatalogApp> = []
+    pub mod_ledgers: Vec<InstanceMods> = []
+    pub membership: bluestar.core.blu.BluMembership = bluestar.core.blu.BluMembership.none()
+    pub detail: bluestar.gui.detail.State = bluestar.gui.detail.default_state()
+    pub detail_launch_seen: u64 = 0
     pub launch_log: Vec<bluestar.gui.library.LaunchIntent> = []
     pub notice: str = ""
     pub facts: bluestar.gui.library.LaunchFacts = bluestar.gui.library.LaunchFacts {}
@@ -60,6 +78,8 @@ pub struct State {
 
 /// Builds the GUI state from loaded records: language and theme from
 /// settings (BLU gate via `member`), covers interned in the cache.
+/// Cards-only variant: Detail then has no record to show and renders
+/// its honest empty state; the entry point uses `new_state_with_data`.
 pub fn new_state(
     cards: Vec<bluestar.gui.library.GameCard>,
     settings: bluestar.storage.SettingsRecord,
@@ -68,8 +88,41 @@ pub fn new_state(
     separator: str,
     facts: bluestar.gui.library.LaunchFacts,
 ) -> State {
+    new_state_with_data(
+        cards,
+        [],
+        [],
+        [],
+        settings,
+        member,
+        bluestar.core.blu.BluMembership.none(),
+        cache_dir,
+        separator,
+        facts,
+    )
+}
+
+/// Full variant: also keeps the instance records, catalog rows and
+/// mod ledgers `Screen.Detail` (InstanceDetail) is built from, plus
+/// the BLU membership its mods gate checks.
+pub fn new_state_with_data(
+    cards: Vec<bluestar.gui.library.GameCard>,
+    records: Vec<bluestar.storage.GameInstanceRecord>,
+    catalog_apps: Vec<bluestar.catalog.CatalogApp>,
+    mod_ledgers: Vec<InstanceMods>,
+    settings: bluestar.storage.SettingsRecord,
+    member: bool,
+    membership: bluestar.core.blu.BluMembership,
+    cache_dir: str,
+    separator: str,
+    facts: bluestar.gui.library.LaunchFacts,
+) -> State {
     let state = State {
         cards: cards.clone(),
+        records: records.clone(),
+        catalog_apps: catalog_apps.clone(),
+        mod_ledgers: mod_ledgers.clone(),
+        membership: membership.clone(),
         cache_dir: cache_dir.clone(),
         separator: separator.clone(),
         strings: bluestar.i18n.localization.load(),
@@ -85,15 +138,27 @@ pub fn new_state(
     move state
 }
 
-/// Demo/test state over the real wire-format fixtures.
+/// Demo/test state over the real wire-format fixtures, records and
+/// the Ready instance's mod ledger included so Detail is real too.
 pub fn fixture_state(language: str) -> State {
     let settings = bluestar.storage.default_settings()
     settings.language = .Some(language.clone())
     settings.instances_column_count = 3
-    new_state(
-        bluestar.gui.library.fixture_cards(),
+    let records = bluestar.gui.library.fixture_records()
+    let ledgers: Vec<InstanceMods> = [
+        InstanceMods {
+            instance_id: records[0].id.clone(),
+            mods: bluestar.gui.detail.fixture_mods(),
+        },
+    ]
+    new_state_with_data(
+        bluestar.gui.library.cards_from_instances(records, []),
+        records,
+        [],
+        ledgers,
         settings,
         false,
+        bluestar.core.blu.BluMembership.none(),
         "/fixture/cache",
         "/",
         bluestar.gui.library.LaunchFacts { os: .Windows, arch: .X64, separator: "\\" },
@@ -128,13 +193,123 @@ priv fn selected(s: State) -> Option<bluestar.gui.library.GameCard> {
     .Some(cards[index].clone())
 }
 
-priv fn detail_card(s: State) -> Option<bluestar.gui.library.GameCard> {
-    for card in s.cards {
-        if card.id == s.detail_id {
-            return .Some(card.clone())
+/// Opens InstanceDetail for the selected card, building its state
+/// from the real record/catalog row/mod ledger Home was loaded with.
+/// Reopening the same instance keeps its tab/queue/effects and only
+/// refreshes the shell facts (language, theme, launch facts, BLU).
+/// Without a matching record the detail renders its empty state
+/// instead of inventing data. Returns false when nothing is selected.
+pub fn open_detail(mut s: State) -> bool {
+    let card = selected(s)
+    if card is .None {
+        return false
+    }
+    if card is .Some(found) {
+        s.detail_id = found.id.clone()
+        if s.detail.present && s.detail.record.id == found.id {
+            s.detail.strings = s.strings.clone()
+            s.detail.language = s.language.clone()
+            s.detail.theme = s.theme.clone()
+            s.detail.facts = s.facts.clone()
+            s.detail.membership = s.membership.clone()
+            s.detail.card = .Some(found.clone())
+            s.screen = .Detail
+            return true
+        }
+        let record: Option<bluestar.storage.GameInstanceRecord> = .None
+        for candidate in s.records {
+            if candidate.id == found.id {
+                record = .Some(candidate.clone())
+            }
+        }
+        if record is .None {
+            s.detail = bluestar.gui.detail.default_state()
+            s.detail.strings = s.strings.clone()
+            s.detail.language = s.language.clone()
+            s.detail.theme = s.theme.clone()
+            s.detail_launch_seen = 0
+            s.screen = .Detail
+            return true
+        }
+        if record is .Some(found_record) {
+            let catalog: Option<bluestar.catalog.CatalogApp> = .None
+            for app in s.catalog_apps {
+                if found_record.app_id > 0 && app.app_id == found_record.app_id {
+                    catalog = .Some(app.clone())
+                }
+            }
+            let mods: Vec<bluestar.storage.ModRecord> = []
+            for ledger in s.mod_ledgers {
+                if ledger.instance_id == found.id {
+                    mods = ledger.mods.clone()
+                }
+            }
+            s.detail = bluestar.gui.detail.new_state(
+                found_record,
+                .Some(found.clone()),
+                catalog,
+                mods,
+                s.strings,
+                s.language,
+                s.theme,
+                s.facts,
+                s.membership,
+            )
+            s.detail_launch_seen = 0
+            s.screen = .Detail
+            return true
         }
     }
-    selected(s)
+    false
+}
+
+/// Syncs Detail mutations back into the library model: record (status
+/// after launch/kill/download, emulator/settings toggles), card
+/// status, mod ledger, notice and any new launch intents. In-memory
+/// only; persisting record/ledger writes is a host step (named gap).
+priv fn sync_detail(mut s: State) {
+    if !s.detail.present {
+        return
+    }
+    for i in 0..s.records.len() {
+        if s.records[i].id == s.detail.record.id {
+            s.records[i] = s.detail.record.clone()
+        }
+    }
+    for i in 0..s.cards.len() {
+        if s.cards[i].id == s.detail.record.id {
+            s.cards[i].status = bluestar.gui.detail.status(s.detail)
+            s.cards[i].status_code = s.detail.record.status_code
+        }
+    }
+    for i in 0..s.mod_ledgers.len() {
+        if s.mod_ledgers[i].instance_id == s.detail.record.id {
+            s.mod_ledgers[i].mods = s.detail.mods.clone()
+        }
+    }
+    if s.detail.notice.len() > 0 {
+        s.notice = s.detail.notice.clone()
+    }
+    let i = s.detail_launch_seen
+    loop {
+        if i >= s.detail.launch_log.len() {
+            break
+        }
+        s.launch_log.push(s.detail.launch_log[i].clone())
+        i += 1
+    }
+    s.detail_launch_seen = s.detail.launch_log.len()
+}
+
+/// Applies one InstanceDetail message and syncs back; its `back`
+/// effect returns to the library, like `String_BackToInstances`.
+priv fn apply_detail(mut s: State, move msg: bluestar.gui.detail.Msg) {
+    let effect = bluestar.gui.detail.on(mut s.detail, move msg)
+    sync_detail(mut s)
+    if effect.kind == "back" {
+        s.screen = .Library
+        s.zone = .Grid
+    }
 }
 
 priv fn clamp_focus(mut s: State) {
@@ -418,79 +593,40 @@ priv fn library_main(mut v: ui.View<Msg>, s: State) {
     }
 }
 
+/// InstanceDetail composed into Home's shell: `View.scope` maps its
+/// messages into `Msg.Detail`, so buttons/fields inside Detail reach
+/// `apply_detail` through the normal Elm loop.
 priv fn detail_main(mut v: ui.View<Msg>, s: State) {
-    let theme = theme_colors(s)
-    v.col("main", ui.Box { h: .Fill, gap: 14.0, style: v.style(ui.Style { pad: ui.Insets.all(20.0) }) }) { mut v =>
-        v.button("back", t(s, "String_Back"), .Back)
-        if detail_card(s) is .Some(card) {
-            v.row("detail-head", ui.Box { gap: 16.0, align: .Center }) { mut v =>
-                cover(mut v, s, card, 140.0)
-                v.col("detail-meta", ui.Box { gap: 8.0 }) { mut v =>
-                    v.text(
-                        "detail-name",
-                        card.name,
-                        v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_SEMIBOLD) }),
-                    )
-                    ui.kit.badge(
-                        mut v,
-                        "detail-status",
-                        status_label(s, card.status),
-                        status_tone(card.status),
-                        .Dark,
-                    )
-                    if card.developer is .Some(developer) {
-                        v.text("detail-dev", developer, v.style(ui.Style { color: .Some(theme.muted) }))
-                    }
-                    if card.release_date is .Some(release) {
-                        v.text("detail-release", release, v.style(ui.Style { color: .Some(theme.muted) }))
-                    }
-                    if card.genres.len() > 0 {
-                        v.text(
-                            "detail-genres",
-                            std.text.join(card.genres, " · "),
-                            v.style(ui.Style { color: .Some(theme.muted) }),
-                        )
-                    }
-                    let hours = card.playtime_seconds / 3600
-                    v.text(
-                        "detail-playtime",
-                        s.strings.format_text(s.language, "String_Playtime", ["${hours}h"]),
-                        v.style(ui.Style { color: .Some(theme.muted) }),
-                    )
-                    v.text(
-                        "detail-path",
-                        card.install_path,
-                        v.style(ui.Style { color: .Some(theme.muted) }),
-                    )
-                    ui.kit.button(
-                        mut v,
-                        "detail-play",
-                        t(s, "String_Play"),
-                        ui.kit.ButtonStyle { kind: .Primary, size: .Lg },
-                        .Dark,
-                        .Launch,
-                    )
-                    if s.notice.len() > 0 {
-                        v.text("detail-notice", s.notice, v.style(ui.Style { color: .Some(theme.accent) }))
-                    }
-                }
-            }
-        } else {
-            v.text("detail-empty", t(s, "String_NoResultsFound"), v.style(ui.Style {}))
-        }
-    }
+    v.scope(
+        "main",
+        |move m: bluestar.gui.detail.Msg| -> Msg { .Detail(move m) },
+        |mut v| {
+            bluestar.gui.detail.draw(mut v, s.detail)
+        },
+    )
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let theme = theme_colors(s)
-    v.key(ui.KeyIn.Left, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowLeft.action()))
-    v.key(ui.KeyIn.Right, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowRight.action()))
-    v.key(ui.KeyIn.Up, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowUp.action()))
-    v.key(ui.KeyIn.Down, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowDown.action()))
-    v.key(ui.KeyIn.Enter, ui.Mods {}, .Launch)
-    v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
-    v.key(ui.KeyIn.Tab, ui.Mods {}, .TabFocus)
-    v.key(ui.KeyIn.Char { ch: 100 }, ui.Mods {}, .OpenDetail)
+    if s.screen == .Detail {
+        // InstanceDetail keyboard: Left/Right (and Tab) cycle the
+        // visible rail tabs, Enter is the primary action, Esc backs
+        // out to the library.
+        v.key(ui.KeyIn.Left, ui.Mods {}, .Detail(.PrevTab))
+        v.key(ui.KeyIn.Right, ui.Mods {}, .Detail(.NextTab))
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Detail(.PrimaryAction))
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
+        v.key(ui.KeyIn.Tab, ui.Mods {}, .Detail(.NextTab))
+    } else {
+        v.key(ui.KeyIn.Left, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowLeft.action()))
+        v.key(ui.KeyIn.Right, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowRight.action()))
+        v.key(ui.KeyIn.Up, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowUp.action()))
+        v.key(ui.KeyIn.Down, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowDown.action()))
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Launch)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
+        v.key(ui.KeyIn.Tab, ui.Mods {}, .TabFocus)
+        v.key(ui.KeyIn.Char { ch: 100 }, ui.Mods {}, .OpenDetail)
+    }
     v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(theme.bg) }) }) { mut v =>
         if s.theme.top_bar {
             v.col("shell", ui.Box { h: .Fill }) { mut v =>
@@ -587,6 +723,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .ToggleLanguage => {
             s.language = if s.language == "es" { "en" } else { "es" }
+            s.detail.language = s.language.clone()
         }
         .ShowHome => {
             s.screen = .Home
@@ -597,13 +734,18 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.zone = .Grid
         }
         .OpenDetail => {
-            if selected(s) is .Some(card) {
-                s.detail_id = card.id.clone()
-                s.screen = .Detail
-            }
+            let _ = open_detail(mut s)
+        }
+        .Detail(detail_msg) => {
+            apply_detail(mut s, move detail_msg)
         }
         .Launch => {
-            let card = if s.screen == .Detail { detail_card(s) } else { selected(s) }
+            if s.screen == .Detail && s.detail.present {
+                apply_detail(mut s, .PrimaryAction)
+            } else if s.screen == .Detail {
+                s.notice = t(s, "String_NoResultsFound")
+            } else {
+            let card = selected(s)
             if card is .Some(found) {
                 let intent = bluestar.gui.library.launch_intent(found, s.facts)
                 if intent is .Some(recorded) {
@@ -617,10 +759,11 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                     s.notice = status_label(s, found.status)
                 }
             }
+            }
         }
         .Back => {
             if s.screen == .Detail {
-                s.screen = .Library
+                apply_detail(mut s, .Back)
             } else if s.zone == .Search {
                 s.zone = .Grid
                 cmds.focus(ui.Id.none())
@@ -729,8 +872,8 @@ test "gui arrows, Tab, Enter and Escape drive focus and launch" {
     assert s.screen == .Detail
     let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
     assert w.a11y.speak(
-        ui.key("root").child("shell").child("main").child("detail-head")
-            .child("detail-meta").child("detail-name"),
+        ui.key("root").child("shell").child("main").child("detail")
+            .child("detail-header").child("hero").child("hero-meta").child("detail-name"),
     ) == "Fixture Ready Game, text"
     w.input_with(mut s, .Key { key: ui.KeyIn.Escape }, draw, on)
     assert s.screen == .Library
@@ -782,3 +925,44 @@ test "gui uploaded cover renders as image, fallback otherwise" {
     assert shell.core.fb.images.len() >= 1
 }
 
+
+test "gui detail is the real InstanceDetail over the fixture record" {
+    let s = fixture_state("en")
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    // Name sort focus 2 is the Ready fixture; D opens its detail.
+    ui.dispatch_with(mut w, mut s, .Select(2), draw, on)
+    w.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 100 } }, draw, on)
+    assert s.screen == .Detail
+    assert s.detail.present
+    assert s.detail.record.name == "Fixture Ready Game"
+    assert s.detail.record.depots.len() > 0
+    assert s.detail.mods.len() == 1
+    assert bluestar.gui.detail.visible_tabs(s.detail).len() == 8
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert w.a11y.speak(
+        ui.key("root").child("shell").child("main").child("detail")
+            .child("detail-body").child("rail").child("tab-Overview"),
+    ).contains("Overview")
+    // Right cycles the rail, Enter launches through Detail and the
+    // running status syncs back into the library card/record.
+    w.input_with(mut s, .Key { key: ui.KeyIn.Right }, draw, on)
+    assert s.detail.tab == .Files
+    w.input_with(mut s, .Key { key: ui.KeyIn.Left }, draw, on)
+    assert s.detail.tab == .Overview
+    w.input_with(mut s, .Key { key: ui.KeyIn.Enter }, draw, on)
+    assert s.launch_log.len() == 1
+    assert bluestar.gui.detail.is_running(s.detail)
+    assert visible(s)[2].status == .Running
+    // Esc returns to the library; reopening keeps the detail state.
+    w.input_with(mut s, .Key { key: ui.KeyIn.Escape }, draw, on)
+    assert s.screen == .Library
+    ui.dispatch_with(mut w, mut s, .OpenDetail, draw, on)
+    assert s.screen == .Detail
+    assert s.detail.effects.len() > 0
+    // Detail messages through the scope wrapper: tab switch + back.
+    ui.dispatch_with(mut w, mut s, .Detail(.SwitchTab(.Logs)), draw, on)
+    assert s.detail.tab == .Logs
+    ui.dispatch_with(mut w, mut s, .Detail(.Back), draw, on)
+    assert s.screen == .Library
+}

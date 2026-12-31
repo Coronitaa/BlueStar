@@ -742,12 +742,12 @@ pub fn launch_intent(card: GameCard, facts: LaunchFacts) -> Option<LaunchIntent>
     }
 }
 
-/// Fixture cards parsed from the real wire-format storage fixtures
+/// Fixture records parsed from the real wire-format storage fixtures
 /// (Ready + Pending/NotInstalled + Broken/Error) plus two derived
 /// variants (Downloading, Running) so every status renders in tests
 /// and in the entry point's `--fixture` demo mode. The derived
 /// variants only flip the status code of a parsed record.
-pub fn fixture_cards() -> Vec<GameCard> {
+pub fn fixture_records() -> Vec<bluestar.storage.GameInstanceRecord> {
     let ready = bluestar.storage.parse_instance(
         bluestar.storage.fixtures.READY_INSTANCE_JSON,
         .None,
@@ -773,7 +773,11 @@ pub fn fixture_cards() -> Vec<GameCard> {
     running.name = "Fixture Running Game"
     running.app_id = 999401
     running.status_code = 5
-    cards_from_instances([ready, pending, broken, downloading, running], [])
+    [ready, pending, broken, downloading, running]
+}
+
+pub fn fixture_cards() -> Vec<GameCard> {
+    cards_from_instances(fixture_records(), [])
 }
 
 test "cards project the real storage fixtures with metadata and status" {

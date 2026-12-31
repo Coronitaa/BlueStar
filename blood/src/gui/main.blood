@@ -1,12 +1,15 @@
-/// GUI entry point (vía G): loads the real app-data snapshot
-/// (instances, settings, catalog rows for the installed app ids),
-/// builds the Home/Library state, uploads placeholder cover art
+/// GUI entry point (vía G + J): loads the real app-data snapshot
+/// (instances, settings, catalog rows for the installed app ids and
+/// each instance's mod ledger), builds the Home/Library state with
+/// the records InstanceDetail needs, uploads placeholder cover art
 /// through `Window.upload_image` so cards render real `ui.ImageId`
 /// leaves, and runs the Elm loop on a live window.
 ///
 /// Not wired into the package entry yet (`bluestar.main` stays CLI):
 /// the coordinator decides the `--gui` switch. `--fixture` runs over
-/// the wire-format fixture cards instead of disk data, for demos.
+/// the wire-format fixture records instead of disk data, for demos;
+/// `--detail` opens InstanceDetail on the first Ready instance (or
+/// the first card), e.g. for headless renders of the detail screen.
 ///
 /// Named gaps: BLU membership is not resolved here, so the theme is
 /// the free one whatever is saved; compat runners (umu/Proton) are
@@ -65,6 +68,9 @@ pub fn initial_state(
     let separator = os.separator()
     let settings = bluestar.storage.default_settings()
     let cards: Vec<bluestar.gui.library.GameCard> = []
+    let records: Vec<bluestar.storage.GameInstanceRecord> = []
+    let catalog_apps: Vec<bluestar.catalog.CatalogApp> = []
+    let mod_ledgers: Vec<bluestar.gui.home.InstanceMods> = []
     let cache_dir = ""
     if app_data is .Some(dir) {
         settings = bluestar.storage.load_settings(
@@ -78,12 +84,31 @@ pub fn initial_state(
                 .Ok(load) => instances = load.instances
                 .Err(_) => {}
             }
-            let catalog = load_catalog_apps(dir, separator, instances)
-            cards = bluestar.gui.library.cards_from_instances(instances, catalog)
+            records = instances.clone()
+            catalog_apps = load_catalog_apps(dir, separator, instances)
+            cards = bluestar.gui.library.cards_from_instances(instances, catalog_apps)
+            for record in records {
+                let load = bluestar.storage.load_mod_ledger(
+                    instances_root,
+                    separator,
+                    record.id,
+                )
+                mod_ledgers.push(bluestar.gui.home.InstanceMods {
+                    instance_id: record.id.clone(),
+                    mods: load.ledger.mods,
+                })
+            }
         }
     }
     if use_fixtures {
-        cards = bluestar.gui.library.fixture_cards()
+        records = bluestar.gui.library.fixture_records()
+        cards = bluestar.gui.library.cards_from_instances(records, [])
+        mod_ledgers = [
+            bluestar.gui.home.InstanceMods {
+                instance_id: records[0].id.clone(),
+                mods: bluestar.gui.detail.fixture_mods(),
+            },
+        ]
     }
     let arch = if bluestar.platform.current_arch() == "Arm64" {
         bluestar.services.launcher.TargetArch.Arm64
@@ -91,10 +116,14 @@ pub fn initial_state(
         bluestar.services.launcher.TargetArch.X64
     }
     let compat = settings.compat.clone() ?? bluestar.storage.default_compat()
-    let state = bluestar.gui.home.new_state(
+    let state = bluestar.gui.home.new_state_with_data(
         cards,
+        records,
+        catalog_apps,
+        mod_ledgers,
         settings,
         false,
+        bluestar.core.blu.BluMembership.none(),
         cache_dir,
         separator,
         bluestar.gui.library.LaunchFacts {
@@ -127,12 +156,26 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
         )
     }
     let use_fixtures = false
+    let open_detail = false
     for arg in std.os.args() {
         if arg == "--fixture" {
             use_fixtures = true
         }
+        if arg == "--detail" {
+            open_detail = true
+        }
     }
     let state = initial_state(app_data, use_fixtures)
+    if open_detail {
+        let visible = bluestar.gui.home.visible(state)
+        for i in 0..visible.len() {
+            if visible[i].status == .Ready {
+                state.focus_index = i
+                break
+            }
+        }
+        let _ = bluestar.gui.home.open_detail(mut state)
+    }
     provide { ui.WindowHost } {
         let window = ui.Window.open(1180.0, 760.0, "BlueStar", .Dark, ui.SurfaceMode.Standard {})
         if !window.is_open() {
@@ -185,6 +228,13 @@ test "gui entry state loads instances and settings from app data" {
         // Fixture settings are Spanish with 4 configured columns.
         assert state.language == "es"
         assert state.theme.columns == 4
+        assert state.records.len() == 1
+        assert state.records[0].name == "Fixture Ready Game"
+        assert state.mod_ledgers.len() == 1
+        assert bluestar.gui.home.open_detail(mut state)
+        assert state.screen == .Detail
+        assert state.detail.present
+        assert state.detail.record.id == state.records[0].id
         assert state.covers.entries.len() == 1
         assert state.covers.entries[0].disk_path == "/data/BlueStar/cache/covers/999001.jpg"
         assert !state.covers.entries[0].on_disk
@@ -195,6 +245,7 @@ test "gui entry fixture mode needs no disk data" {
     provide { std.sys.MemFs } {
         let state = initial_state(.None, true)
         assert state.cards.len() == 5
+        assert state.records.len() == 5
         assert bluestar.gui.home.visible(state).len() == 5
     }
 }

@@ -1,0 +1,1487 @@
+/// InstanceDetail GUI (vía J): the real detail screen over `ui`,
+/// mirroring `InstanceDetailView.xaml` (7,861 lines, ~24% of the WPF
+/// XAML) + `InstanceDetailViewModel.cs` (12,192 lines) in structure
+/// and behaviour, not pixel-perfect yet.
+///
+/// Structure ported: fixed header (back to instances, cover, name,
+/// Steam AppID, playtime, status badge, primary Play/Install/Stop
+/// action, status/notice line, active-download card with
+/// pause/resume/cancel/retry), the navigation rail with the same 8
+/// tabs in the same order (Overview, Version/Files, DLCs, Mods,
+/// Emulator, Prerequisites, Settings, Logs) and the same visibility
+/// rules the view model computes (`IsInstalled` gates DLCs/Emulator/
+/// Logs, `IsVersionsTabVisible` gates Files, `IsModsTabVisible`
+/// gates Mods, `IsPrerequisitesTabVisible` gates Prerequisites;
+/// `SwitchTab` refuses hidden tabs), breadcrumb `Name › Tab`, and
+/// per-tab sections (see each `*_tab` view).
+///
+/// Data is real: the storage `GameInstanceRecord` (depots, DLCs,
+/// metadata, engine, build history, fix layers, emulator/DLC-unlocker
+/// state), its catalog row, the mod ledger and the download queue.
+/// Actions run against the existing Blood backend where a pure/host
+/// step exists (launch plan + session registry, queue
+/// start/pause/resume/cancel/retry, BLU gate for mods, Import DLCs
+/// disclaimer gate, emulator option catalogue) and otherwise record
+/// a structured `Effect` intention with an honest code
+/// (`not_ported`, `host_required`, `no_live_session`, ...) instead of
+/// faking success: spawning the game, writing files and the WebView2
+/// store/mod pages belong to the host (WebView2 stays, per Valen
+/// 2026-12-31; the FFI bridge is future work, here only an honest
+/// stub notice). Named divergences vs the .NET screen are listed in
+/// docs/BLOOD_MIGRATION.md.
+namespace bluestar.gui.detail
+
+
+/// The 8 rail tabs, in XAML rail order. `Files` is the Version tab
+/// (`CommandParameter="Files"`, label `String_RailVersion`).
+@derive(Copy, Eq, Show)
+pub enum Tab {
+    Overview
+    Files
+    Dlcs
+    Mods
+    Emulator
+    Prerequisites
+    Settings
+    Logs
+}
+
+pub fn Tab.id(tab: Tab) -> str {
+    match tab {
+        .Overview => "Overview"
+        .Files => "Files"
+        .Dlcs => "Dlcs"
+        .Mods => "Mods"
+        .Emulator => "Emulator"
+        .Prerequisites => "Prerequisites"
+        .Settings => "Settings"
+        .Logs => "Logs"
+    }
+}
+
+pub fn Tab.label_key(tab: Tab) -> str {
+    match tab {
+        .Overview => "String_RailOverview"
+        .Files => "String_RailVersion"
+        .Dlcs => "String_RailDlcs"
+        .Mods => "String_RailMods"
+        .Emulator => "String_RailEmulator"
+        .Prerequisites => "String_RailPrereq"
+        .Settings => "String_RailSettings"
+        .Logs => "String_RailLogs"
+    }
+}
+
+/// Version-tab modes (`SelectVersionModeCommand` parameters).
+@derive(Copy, Eq, Show)
+pub enum VersionMode {
+    Latest
+    Curated
+    Rollback
+    Custom
+}
+
+/// One structured outcome of a detail action. `ok` is only true when
+/// the backend step really ran in this process (queue transition,
+/// launch plan, gate refusal is `ok=false` with its code); anything
+/// the host still has to do is `ok=false` + `host_required` /
+/// `not_ported`, never a fake success.
+pub struct Effect {
+    pub kind: str
+    pub target: str
+    pub ok: bool
+    pub code: str
+    pub message: str
+}
+
+@derive(Eq)
+pub enum Msg {
+    SwitchTab(Tab)
+    NextTab
+    PrevTab
+    PrimaryAction
+    LaunchAdditional
+    OpenFolder
+    CreateShortcuts
+    OpenStorePage
+    FindSimilar
+    DownloadStart
+    DownloadPause
+    DownloadResume
+    DownloadCancel
+    DownloadRetry
+    SelectVersionMode(VersionMode)
+    ToggleDepot(u64)
+    ToggleDlc(u64)
+    AcceptDisclaimer
+    ToggleDisclaimerCheck
+    ImportDlcs
+    UninstallDlcUnlocker
+    ModSearchChanged { value: str }
+    ToggleMod(str)
+    UninstallMod(str)
+    BrowseMods
+    DeployEmulator(str)
+    UninstallEmulator
+    ToggleEmulator
+    ScanPrerequisites
+    ToggleSetting(str)
+    ClearLogs
+    CopyLogs
+    ExportInstance
+    UninstallGameFiles
+    DeleteInstance
+    Back
+}
+
+/// Detail state: one instance record + catalog row + mod ledger +
+/// queue + session registry, plus the shell facts (language, theme,
+/// launch facts, BLU membership) copied from Home so the view is
+/// self-contained and FakeShell-testable.
+pub struct State {
+    pub present: bool = false
+    pub record: bluestar.storage.GameInstanceRecord = bluestar.storage.empty_instance()
+    pub card: Option<bluestar.gui.library.GameCard> = .None
+    pub catalog: Option<bluestar.catalog.CatalogApp> = .None
+    pub mods: Vec<bluestar.storage.ModRecord> = []
+    pub queue: bluestar.downloads.queue.Queue = bluestar.downloads.queue.Queue.new()
+    pub sessions: bluestar.services.launcher.SessionRegistry =
+        bluestar.services.launcher.empty_registry()
+    pub strings: bluestar.i18n.localization.StringTable =
+        bluestar.i18n.localization.StringTable { keys: [], en: [], es: [] }
+    pub language: str = "en"
+    pub theme: bluestar.gui.library.GuiTheme = bluestar.gui.library.resolve_theme(
+        bluestar.storage.default_settings(),
+        false,
+    )
+    pub facts: bluestar.gui.library.LaunchFacts = bluestar.gui.library.LaunchFacts {}
+    pub membership: bluestar.core.blu.BluMembership = bluestar.core.blu.BluMembership.none()
+    pub tab: Tab = .Overview
+    pub version_mode: VersionMode = .Latest
+    pub selected_depots: Vec<u64> = []
+    pub selected_dlcs: Vec<u64> = []
+    pub disclaimer_accepted: bool = false
+    pub disclaimer_checked: bool = false
+    pub mod_query: str = ""
+    pub logs: Vec<str> = []
+    pub effects: Vec<Effect> = []
+    pub notice: str = ""
+    pub launch_log: Vec<bluestar.gui.library.LaunchIntent> = []
+}
+
+pub fn default_state() -> State {
+    State {}
+}
+
+/// Builds the detail state for one instance. Depot/DLC selection
+/// starts from what is already downloaded/installed, like the .NET
+/// tab initialisation; the disclaimer starts unaccepted so the
+/// Import DLCs gate is exercised, matching first use.
+pub fn new_state(
+    record: bluestar.storage.GameInstanceRecord,
+    card: Option<bluestar.gui.library.GameCard>,
+    catalog: Option<bluestar.catalog.CatalogApp>,
+    mods: Vec<bluestar.storage.ModRecord>,
+    strings: bluestar.i18n.localization.StringTable,
+    language: str,
+    theme: bluestar.gui.library.GuiTheme,
+    facts: bluestar.gui.library.LaunchFacts,
+    membership: bluestar.core.blu.BluMembership,
+) -> State {
+    let state = State {
+        present: true,
+        record: record.clone(),
+        card: card.clone(),
+        catalog: catalog.clone(),
+        mods: mods.clone(),
+        strings: strings.clone(),
+        language: language.clone(),
+        theme: theme.clone(),
+        facts: facts.clone(),
+        membership: membership.clone(),
+        disclaimer_accepted: record.dlc_unlocker_installed,
+    }
+    for depot in record.depots {
+        if depot.is_downloaded {
+            state.selected_depots.push(depot.depot_id)
+        }
+    }
+    for dlc in record.dlcs {
+        if dlc.is_installed {
+            state.selected_dlcs.push(dlc.app_id)
+        }
+    }
+    state.logs.push("InstanceDetail: ${record.name} (${record.id})")
+    move state
+}
+
+priv fn t(s: State, key: str) -> str {
+    s.strings.text(s.language, key)
+}
+
+priv fn t_or(s: State, key: str, fallback: str) -> str {
+    s.strings.text_or(s.language, key, fallback)
+}
+
+pub fn status(s: State) -> bluestar.core.instances.InstanceStatus {
+    if s.record.status_code < 0 {
+        return .NotInstalled
+    }
+    bluestar.core.instances.InstanceStatus.from_code(s.record.status_code.to_u64())
+        ?? .NotInstalled
+}
+
+/// `IsInstalled`: Ready or Running (or a completed job, which the
+/// queue check covers once a download finishes in this session).
+pub fn is_installed(s: State) -> bool {
+    let current = status(s)
+    if current == .Ready || current == .Running {
+        return true
+    }
+    let job = s.queue.get(s.record.id)
+    if job is .Some(found) {
+        return found.status == .Completed
+    }
+    false
+}
+
+pub fn is_running(s: State) -> bool {
+    status(s) == .Running
+        || bluestar.services.launcher.registry_is_running(s.sessions, s.record.id)
+}
+
+/// Imported folder without Steam association (`.NET`
+/// `IsFolderWithoutSteamAssociation`): origin ImportedFolder and no
+/// app id to manage depots for.
+pub fn is_folder_without_association(s: State) -> bool {
+    s.record.origin_code == 2 && s.record.app_id == 0
+}
+
+/// `IsVersionsTabVisible => CanManageDepots && !folder-unassociated`.
+/// `CanManageDepots` is computed in .NET and not persisted; app id
+/// presence is the stored proxy (named divergence).
+pub fn versions_tab_visible(s: State) -> bool {
+    s.record.app_id > 0 && !is_folder_without_association(s)
+}
+
+pub fn prerequisites_tab_visible(s: State) -> bool {
+    !is_folder_without_association(s)
+}
+
+/// `IsModsTabVisible`: installed and (engine supports mods or app id
+/// present). Engine capability bits are stored; the app-id rule is
+/// the .NET fallback and covers the fixture/catalogue cases.
+pub fn mods_tab_visible(s: State) -> bool {
+    is_installed(s) && s.record.app_id > 0
+}
+
+pub fn tab_visible(s: State, tab: Tab) -> bool {
+    match tab {
+        .Overview | .Settings => true
+        .Files => versions_tab_visible(s)
+        .Dlcs | .Emulator | .Logs => is_installed(s)
+        .Mods => mods_tab_visible(s)
+        .Prerequisites => prerequisites_tab_visible(s)
+    }
+}
+
+pub fn visible_tabs(s: State) -> Vec<Tab> {
+    let tabs: Vec<Tab> = []
+    for tab in [
+        Tab.Overview,
+        Tab.Files,
+        Tab.Dlcs,
+        Tab.Mods,
+        Tab.Emulator,
+        Tab.Prerequisites,
+        Tab.Settings,
+        Tab.Logs,
+    ] {
+        if tab_visible(s, tab) {
+            tabs.push(tab)
+        }
+    }
+    move tabs
+}
+
+priv fn record_effect(mut s: State, kind: str, ok: bool, code: str, message: str) {
+    s.effects.push(Effect {
+        kind: kind.clone(),
+        target: s.record.id.clone(),
+        ok: ok,
+        code: code.clone(),
+        message: message.clone(),
+    })
+    s.notice = message.clone()
+    s.logs.push("${kind}: ${code} ${message}")
+}
+
+priv fn host_required(mut s: State, kind: str, what: str) {
+    record_effect(
+        mut s,
+        kind,
+        false,
+        "host_required",
+        "${what}: ${t_or(s, "String_NotPortedYet", "not executed by the GUI yet; host step required")}",
+    )
+}
+
+priv fn contains_id(ids: Vec<u64>, id: u64) -> bool {
+    for candidate in ids {
+        if candidate == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn toggle_id(ids: Vec<u64>, id: u64) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    let found = false
+    for candidate in ids {
+        if candidate == id {
+            found = true
+        } else {
+            kept.push(candidate)
+        }
+    }
+    if !found {
+        kept.push(id)
+    }
+    move kept
+}
+
+priv fn format_bytes(bytes: i64) -> str {
+    if bytes < 1024 {
+        return "${bytes} B"
+    }
+    if bytes < 1048576 {
+        return "${bytes / 1024} KiB"
+    }
+    if bytes < 1073741824 {
+        return "${bytes / 1048576} MiB"
+    }
+    let tenths = bytes * 10 / 1073741824
+    "${tenths / 10}.${tenths % 10} GiB"
+}
+
+priv fn primary_label(s: State) -> str {
+    if is_running(s) {
+        return t(s, "String_StopProcess")
+    }
+    match status(s) {
+        .Ready => t(s, "String_Play")
+        .NotInstalled => t(s, "String_Install")
+        .Downloading | .Updating => t(s, "String_Downloading")
+        .Error => t_or(s, "String_Error", "Error")
+        .Running => t(s, "String_StopProcess")
+    }
+}
+
+priv fn launch(mut s: State) {
+    let card = s.card.clone()
+    if card is .None {
+        record_effect(mut s, "launch", false, "no_card", "launch: no library card for instance")
+        return
+    }
+    if card is .Some(found) {
+        // The card status can lag the record after a kill in this
+        // session; the record is the source of truth here.
+        found.status = status(s)
+        let intent = bluestar.gui.library.launch_intent(found, s.facts)
+        if intent is .Some(recorded) {
+            s.launch_log.push(recorded.clone())
+            if recorded.plan_kind is .Some(kind) {
+                let decision = bluestar.services.launcher.register_launch(
+                    mut s.sessions,
+                    s.record.id,
+                    0,
+                    0,
+                    false,
+                )
+                if decision == .RejectAlreadyRunning {
+                    record_effect(
+                        mut s,
+                        "launch",
+                        false,
+                        "already_running",
+                        "${t(s, "String_Playing")}: ${s.record.name}",
+                    )
+                    return
+                }
+                s.record.status_code = 5
+                record_effect(
+                    mut s,
+                    "launch",
+                    true,
+                    "plan:${kind}",
+                    "${t(s, "String_Play")}: ${recorded.instance_name} (${kind}) ${recorded.program}",
+                )
+            } else {
+                record_effect(
+                    mut s,
+                    "launch",
+                    false,
+                    "plan_refused",
+                    recorded.error.clone() ?? "launch plan refused",
+                )
+            }
+        } else {
+            record_effect(
+                mut s,
+                "launch",
+                false,
+                "not_ready",
+                "${primary_label(s)}: ${s.record.name}",
+            )
+        }
+    }
+}
+
+priv fn kill(mut s: State) {
+    if bluestar.services.launcher.mark_session_stopped(mut s.sessions, s.record.id) {
+        s.record.status_code = 2
+        record_effect(
+            mut s,
+            "kill",
+            true,
+            "session_stopped",
+            "${t(s, "String_StopProcess")}: ${s.record.name}",
+        )
+    } else {
+        // Running on disk but no session in this process: killing by
+        // pid is a host step, never faked here.
+        record_effect(
+            mut s,
+            "kill",
+            false,
+            "no_live_session",
+            "${t(s, "String_StopProcess")}: ${s.record.name} (no live session in this process)",
+        )
+    }
+}
+
+/// Applies one message. Returns the effect recorded by this message
+/// (or a `none` effect for pure navigation) so Home/host can react,
+/// e.g. `back` returns to Library.
+pub fn on(mut s: State, move msg: Msg) -> Effect {
+    let before = s.effects.len()
+    match msg {
+        .SwitchTab(tab) => {
+            // `SwitchTab` refuses hidden tabs, like the view model.
+            if tab_visible(s, tab) {
+                s.tab = tab
+            }
+        }
+        .NextTab => {
+            let tabs = visible_tabs(s)
+            let i: u64 = 0
+            loop {
+                if i >= tabs.len() {
+                    break
+                }
+                if tabs[i] == s.tab && i + 1 < tabs.len() {
+                    s.tab = tabs[i + 1]
+                    break
+                }
+                i += 1
+            }
+        }
+        .PrevTab => {
+            let tabs = visible_tabs(s)
+            let i: u64 = 0
+            loop {
+                if i >= tabs.len() {
+                    break
+                }
+                if tabs[i] == s.tab && i > 0 {
+                    s.tab = tabs[i - 1]
+                    break
+                }
+                i += 1
+            }
+        }
+        .PrimaryAction => {
+            if is_running(s) {
+                kill(mut s)
+            } else if status(s) == .NotInstalled {
+                // .NET opens the one-click install modal here.
+                record_effect(
+                    mut s,
+                    "install",
+                    false,
+                    "install_modal_required",
+                    "${t(s, "String_Install")}: ${s.record.name}",
+                )
+            } else {
+                launch(mut s)
+            }
+        }
+        .LaunchAdditional => {
+            if is_running(s) && s.record.emulator_enabled {
+                host_required(mut s, "launch_additional", t(s, "String_Play"))
+            } else {
+                record_effect(
+                    mut s,
+                    "launch_additional",
+                    false,
+                    "not_available",
+                    "launch additional: requires a running ReFix LAN/Mixed instance",
+                )
+            }
+        }
+        .OpenFolder => host_required(mut s, "open_folder", s.record.install_path.clone())
+        .CreateShortcuts => host_required(
+            mut s,
+            "create_shortcuts",
+            t(s, "String_CreateShortcutsTooltip"),
+        )
+        .OpenStorePage => record_effect(
+            mut s,
+            "open_store_page",
+            false,
+            "webview2_host_required",
+            "${t(s, "String_OverviewStorePageBtn")}: WebView2 (host bridge pending)",
+        )
+        .FindSimilar => host_required(mut s, "find_similar", t(s, "String_SimilarGames"))
+        .DownloadStart => {
+            let outcome = s.queue.start(s.record.id, s.record.name)
+            let ok = outcome == .Enqueued || outcome == .Reused
+            if ok && status(s) == .NotInstalled {
+                s.record.status_code = 1
+            }
+            record_effect(
+                mut s,
+                "download_start",
+                ok,
+                "queue:${outcome}",
+                "${t(s, "String_Download")}: ${s.record.name}",
+            )
+        }
+        .DownloadPause => {
+            let ok = s.queue.pause(s.record.id)
+            record_effect(mut s, "download_pause", ok, "queue:pause", t(s, "String_Pause"))
+        }
+        .DownloadResume => {
+            let ok = s.queue.resume(s.record.id)
+            record_effect(mut s, "download_resume", ok, "queue:resume", t(s, "String_Resume"))
+        }
+        .DownloadCancel => {
+            let ok = s.queue.cancel(s.record.id, s.record.updated_at.clone())
+            if ok && status(s) == .Downloading {
+                s.record.status_code = 0
+            }
+            record_effect(mut s, "download_cancel", ok, "queue:cancel", t(s, "String_Cancel"))
+        }
+        .DownloadRetry => {
+            let ok = s.queue.retry(s.record.id)
+            record_effect(
+                mut s,
+                "download_retry",
+                ok,
+                "queue:retry",
+                t_or(s, "String_RetryDownloadBtn", "Retry"),
+            )
+        }
+        .SelectVersionMode(mode) => {
+            s.version_mode = mode
+        }
+        .ToggleDepot(id) => {
+            s.selected_depots = toggle_id(s.selected_depots, id)
+        }
+        .ToggleDlc(id) => {
+            s.selected_dlcs = toggle_id(s.selected_dlcs, id)
+        }
+        .ToggleDisclaimerCheck => {
+            s.disclaimer_checked = !s.disclaimer_checked
+        }
+        .AcceptDisclaimer => {
+            let gate = bluestar.core.dlc.DisclaimerGate.new(s.disclaimer_accepted)
+            let next = gate.accept(s.disclaimer_checked)
+            s.disclaimer_accepted = !next.needs_acceptance()
+            record_effect(
+                mut s,
+                "dlc_disclaimer",
+                s.disclaimer_accepted,
+                if s.disclaimer_accepted { "accepted" } else { "checkbox_required" },
+                bluestar.core.dlc.gate_title(bluestar.core.dlc.Locale.parse(s.language)),
+            )
+        }
+        .ImportDlcs => {
+            if !s.disclaimer_accepted {
+                record_effect(
+                    mut s,
+                    "import_dlcs",
+                    false,
+                    "disclaimer_required",
+                    bluestar.core.dlc.disclaimer(bluestar.core.dlc.Locale.parse(s.language)),
+                )
+            } else {
+                host_required(
+                    mut s,
+                    "import_dlcs",
+                    "${bluestar.core.dlc.feature_name(bluestar.core.dlc.Locale.parse(s.language))} (${s.selected_dlcs.len()})",
+                )
+            }
+        }
+        .UninstallDlcUnlocker => host_required(
+            mut s,
+            "uninstall_dlc_unlocker",
+            bluestar.core.dlc.feature_name(bluestar.core.dlc.Locale.parse(s.language)),
+        )
+        .ModSearchChanged { value } => {
+            s.mod_query = value.clone()
+        }
+        .ToggleMod(id) => {
+            match (try bluestar.services.mods.authorize_operation(s.membership, .Toggle)) {
+                .Ok(_) => {
+                    let flipped = false
+                    for i in 0..s.mods.len() {
+                        if s.mods[i].id == id {
+                            s.mods[i].is_enabled = !s.mods[i].is_enabled
+                            flipped = true
+                        }
+                    }
+                    record_effect(mut s, "mod_toggle", flipped, "ledger", "mod toggle: ${id}")
+                }
+                .Err(error) => record_effect(
+                    mut s,
+                    "mod_toggle",
+                    false,
+                    error.code.clone(),
+                    error.message.clone(),
+                ),
+            }
+        }
+        .UninstallMod(id) => {
+            match (try bluestar.services.mods.authorize_operation(s.membership, .Uninstall)) {
+                .Ok(_) => host_required(mut s, "mod_uninstall", "mod uninstall: ${id}"),
+                .Err(error) => record_effect(
+                    mut s,
+                    "mod_uninstall",
+                    false,
+                    error.code.clone(),
+                    error.message.clone(),
+                ),
+            }
+        }
+        .BrowseMods => {
+            match (try bluestar.services.mods.authorize_operation(s.membership, .Search)) {
+                .Ok(_) => host_required(mut s, "mods_browse", t(s, "String_AvailableModsTitle")),
+                .Err(error) => record_effect(
+                    mut s,
+                    "mods_browse",
+                    false,
+                    error.code.clone(),
+                    error.message.clone(),
+                ),
+            }
+        }
+        .DeployEmulator(id) => {
+            let option = bluestar.core.emulator.EmulatorOption.parse(id)
+            if option is .Some(found) {
+                host_required(mut s, "emulator_deploy", found.display_name())
+            } else {
+                record_effect(
+                    mut s,
+                    "emulator_deploy",
+                    false,
+                    "unknown_emulator",
+                    "emulator deploy: unknown option ${id}",
+                )
+            }
+        }
+        .UninstallEmulator => host_required(
+            mut s,
+            "emulator_uninstall",
+            t(s, "String_EmulatorStatusTitle"),
+        )
+        .ToggleEmulator => {
+            s.record.emulator_enabled = !s.record.emulator_enabled
+            record_effect(
+                mut s,
+                "emulator_toggle",
+                true,
+                "record",
+                "${t(s, "String_RailEmulator")}: ${s.record.emulator_enabled}",
+            )
+        }
+        .ScanPrerequisites => host_required(
+            mut s,
+            "prerequisites_scan",
+            t(s, "String_PrerequisitesInstallerTitle"),
+        )
+        .ToggleSetting(key) => {
+            let known = true
+            match key {
+                "disable_update_checks" => {
+                    s.record.disable_update_checks = !s.record.disable_update_checks
+                }
+                "disable_emulator_updates" => {
+                    s.record.disable_emulator_updates = !s.record.disable_emulator_updates
+                }
+                "force_install_all_dlcs" => {
+                    s.record.force_install_all_dlcs = !s.record.force_install_all_dlcs
+                }
+                "is_build_pinned" => {
+                    s.record.is_build_pinned = !s.record.is_build_pinned
+                }
+                _ => {
+                    known = false
+                }
+            }
+            record_effect(
+                mut s,
+                "setting_toggle",
+                known,
+                if known { "record" } else { "unknown_setting" },
+                "setting: ${key}",
+            )
+        }
+        .ClearLogs => {
+            s.logs = []
+            record_effect(mut s, "logs_clear", true, "cleared", t(s, "String_ClearLogsBtn"))
+        }
+        .CopyLogs => host_required(mut s, "logs_copy", t(s, "String_CopyLogsBtn"))
+        .ExportInstance => host_required(mut s, "export", t(s, "String_ExportInstanceBtn"))
+        .UninstallGameFiles => host_required(mut s, "uninstall_files", t(s, "String_Uninstall"))
+        .DeleteInstance => host_required(
+            mut s,
+            "delete_instance",
+            t(s, "String_DeleteInstanceEntirelyBtn"),
+        )
+        .Back => {
+            record_effect(mut s, "back", true, "library", t(s, "String_BackToInstances"))
+        }
+    }
+    if s.effects.len() > before {
+        return s.effects[s.effects.len() - 1].clone()
+    }
+    Effect {
+        kind: "none",
+        target: s.record.id.clone(),
+        ok: true,
+        code: "navigation",
+        message: "",
+    }
+}
+
+priv fn theme_colors(s: State) -> ui.Theme {
+    let base = ui.Theme.dark()
+    ui.Theme {
+        bg: bluestar.gui.library.parse_hex_color(s.theme.background),
+        surface: bluestar.gui.library.parse_hex_color(s.theme.surface),
+        accent: bluestar.gui.library.parse_hex_color(s.theme.primary),
+        ..base
+    }
+}
+
+priv fn status_tone(s: State) -> ui.kit.BadgeTone {
+    match status(s) {
+        .Ready => .Ok
+        .Downloading | .Updating => .Accent
+        .Error => .Danger
+        .Running => .Warn
+        .NotInstalled => .Neutral
+    }
+}
+
+priv fn fact_row(mut v: ui.View<Msg>, label: str, value: str) {
+    v.row("fact-${label}", ui.Box { gap: 12.0 }) { mut v =>
+        v.text("fact-label", label, v.style(ui.Style {}))
+        v.space()
+        v.text("fact-value", value, v.style(ui.Style {}))
+    }
+}
+
+priv fn header(mut v: ui.View<Msg>, s: State) {
+    let theme = theme_colors(s)
+    v.col("detail-header", ui.Box { gap: 10.0 }) { mut v =>
+        v.row("breadcrumb", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.button("back", t(s, "String_BackToInstances"), .Back)
+            v.text(
+                "crumb",
+                "${s.record.name} › ${t(s, s.tab.label_key())}",
+                v.style(ui.Style { color: .Some(theme.muted) }),
+            )
+        }
+        v.row("hero", ui.Box { gap: 16.0, align: .Center }) { mut v =>
+            let cover_style = v.style(ui.Style {
+                radius: s.theme.radius,
+                bg: .Some(theme.accent),
+                pad: ui.Insets.all(12.0),
+            })
+            v.col(
+                "cover",
+                ui.Box { w: .Fixed { pt: 180.0 }, h: .Fixed { pt: 100.0 }, style: cover_style },
+            ) { mut v =>
+                v.text(
+                    "initials",
+                    bluestar.gui.library.cover_initials(s.record.name),
+                    v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_SEMIBOLD) }),
+                )
+            }
+            v.col("hero-meta", ui.Box { gap: 8.0 }) { mut v =>
+                v.text(
+                    "detail-name",
+                    s.record.name,
+                    v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_SEMIBOLD) }),
+                )
+                v.text(
+                    "appid",
+                    "Steam AppID: ${s.record.app_id}",
+                    v.style(ui.Style { color: .Some(theme.muted) }),
+                )
+                let hours = s.record.total_play_time.total_seconds / 3600
+                v.text(
+                    "playtime",
+                    s.strings.format_text(s.language, "String_Playtime", ["${hours}h"]),
+                    v.style(ui.Style { color: .Some(theme.muted) }),
+                )
+                ui.kit.badge(
+                    mut v,
+                    "detail-status",
+                    primary_label(s),
+                    status_tone(s),
+                    .Dark,
+                )
+                v.row("hero-actions", ui.Box { gap: 10.0 }) { mut v =>
+                    ui.kit.button(
+                        mut v,
+                        "primary",
+                        primary_label(s),
+                        ui.kit.ButtonStyle { kind: .Primary, size: .Lg },
+                        .Dark,
+                        .PrimaryAction,
+                    )
+                    if is_running(s) && s.record.emulator_enabled {
+                        v.button("launch-additional", "+", .LaunchAdditional)
+                    }
+                    v.button("open-folder", t(s, "String_ArtworkOpenFolderBtn"), .OpenFolder)
+                    v.button(
+                        "shortcuts",
+                        t(s, "String_CreateShortcutsTooltip"),
+                        .CreateShortcuts,
+                    )
+                }
+                if s.notice.len() > 0 {
+                    v.text(
+                        "notice",
+                        s.notice,
+                        v.style(ui.Style { color: .Some(theme.accent) }),
+                    )
+                }
+            }
+        }
+        download_card(mut v, s)
+    }
+}
+
+priv fn download_card(mut v: ui.View<Msg>, s: State) {
+    let job = s.queue.get(s.record.id)
+    if job is .Some(found) {
+        if found.status.is_active() || found.status == .Paused || found.status.can_retry() {
+            v.col("download-card", ui.Box { gap: 6.0 }) { mut v =>
+                v.text(
+                    "download-line",
+                    "${found.operation_label()} · ${found.progress_line()}",
+                    v.style(ui.Style {}),
+                )
+                v.row("download-actions", ui.Box { gap: 8.0 }) { mut v =>
+                    if found.can_pause() {
+                        v.button("dl-pause", t(s, "String_Pause"), .DownloadPause)
+                    }
+                    if found.can_resume() {
+                        v.button("dl-resume", t(s, "String_Resume"), .DownloadResume)
+                    }
+                    if found.status.can_cancel() {
+                        v.button("dl-cancel", t(s, "String_Cancel"), .DownloadCancel)
+                    }
+                    if found.status.can_retry() {
+                        v.button(
+                            "dl-retry",
+                            t_or(s, "String_RetryDownloadBtn", "Retry"),
+                            .DownloadRetry,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn rail(mut v: ui.View<Msg>, s: State) {
+    let theme = theme_colors(s)
+    let style = v.style(ui.Style { bg: .Some(theme.surface), pad: ui.Insets.all(10.0) })
+    v.col("rail", ui.Box { w: .Fixed { pt: 150.0 }, h: .Fill, gap: 8.0, style: style }) { mut v =>
+        for tab in visible_tabs(s) {
+            let label = t(s, tab.label_key())
+            let marked = if tab == s.tab { "● ${label}" } else { label }
+            v.button("tab-${tab.id()}", marked, .SwitchTab(tab))
+            if tab == .Files && s.record.has_update_available {
+                v.text(
+                    "update-dot",
+                    t(s, "String_RailBadgeUpdate"),
+                    v.style(ui.Style { color: .Some(theme.accent) }),
+                )
+            }
+            if tab == .Emulator && s.record.emulator_enabled {
+                v.text(
+                    "emulator-dot",
+                    t(s, "String_RailBadgeEmulator"),
+                    v.style(ui.Style { color: .Some(theme.accent) }),
+                )
+            }
+        }
+    }
+}
+
+priv fn overview_tab(mut v: ui.View<Msg>, s: State) {
+    v.col("tab-overview", ui.Box { gap: 10.0 }) { mut v =>
+        v.text(
+            "about-title",
+            t(s, "String_AboutGame"),
+            v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) }),
+        )
+        if s.record.metadata is .Some(metadata) {
+            if metadata.genres.len() > 0 {
+                v.text("genres", std.text.join(metadata.genres, " · "), v.style(ui.Style {}))
+            }
+            if metadata.metacritic_score is .Some(score) {
+                fact_row(mut v, "Metacritic", "${score}")
+            }
+            if metadata.about_the_game is .Some(about) {
+                v.text("about", about, v.style(ui.Style {}))
+            } else if metadata.description is .Some(description) {
+                v.text("about", description, v.style(ui.Style {}))
+            }
+            if metadata.developer is .Some(developer) {
+                fact_row(mut v, t(s, "String_Developer"), developer)
+            }
+            if metadata.publisher is .Some(publisher) {
+                fact_row(mut v, t(s, "String_Publisher"), publisher)
+            }
+            if metadata.release_date is .Some(release) {
+                fact_row(mut v, t(s, "String_ReleaseDate"), release)
+            }
+            if metadata.screenshots.len() > 0 {
+                fact_row(mut v, "Screenshots", "${metadata.screenshots.len()}")
+            }
+        } else {
+            v.text("about-empty", t(s, "String_NoResultsFound"), v.style(ui.Style {}))
+        }
+        if s.record.engine is .Some(engine) {
+            fact_row(
+                mut v,
+                t_or(s, "String_OverviewEngineLabel", "Engine"),
+                "${engine.name} ${engine.version.clone() ?? ""}",
+            )
+        }
+        if s.catalog is .Some(app) {
+            if app.review_percent is .Some(percent) {
+                fact_row(mut v, "Steam", "${percent}%")
+            }
+            if app.dlc_count is .Some(count) {
+                fact_row(mut v, t(s, "String_RailDlcs"), "${count}")
+            }
+        }
+        fact_row(mut v, "Install", s.record.install_path.clone())
+        if s.record.executable_path is .Some(exe) {
+            fact_row(mut v, "Executable", exe)
+        }
+        v.row("overview-actions", ui.Box { gap: 10.0 }) { mut v =>
+            v.button("store-page", t(s, "String_OverviewStorePageBtn"), .OpenStorePage)
+            v.button("similar", t(s, "String_SimilarGames"), .FindSimilar)
+        }
+    }
+}
+
+priv fn files_tab(mut v: ui.View<Msg>, s: State) {
+    v.col("tab-files", ui.Box { gap: 10.0 }) { mut v =>
+        v.row("version-modes", ui.Box { gap: 8.0 }) { mut v =>
+            v.button("mode-latest", "Latest", .SelectVersionMode(.Latest))
+            v.button("mode-curated", "Curated", .SelectVersionMode(.Curated))
+            v.button("mode-rollback", "Rollback", .SelectVersionMode(.Rollback))
+            v.button("mode-custom", "Custom", .SelectVersionMode(.Custom))
+        }
+        if s.record.active_build_id is .Some(build) {
+            fact_row(mut v, "Build", build)
+        }
+        if s.record.active_branch is .Some(branch) {
+            fact_row(mut v, "Branch", branch)
+        }
+        if s.record.installed_version_date is .Some(date) {
+            fact_row(mut v, t(s, "String_ReleaseDate"), date)
+        }
+        for depot in s.record.depots {
+            let mark = if contains_id(s.selected_depots, depot.depot_id) { "☑" } else { "☐" }
+            let name = depot.name.clone() ?? "Depot ${depot.depot_id}"
+            v.button(
+                "depot-${depot.depot_id}",
+                "${mark} ${name} · ${format_bytes(depot.size_bytes)} · ${depot.platform}",
+                .ToggleDepot(depot.depot_id),
+            )
+        }
+        for build in s.record.build_history {
+            v.text(
+                "history-${build.build_id}",
+                "${build.build_id} · ${build.branch_name} · ${format_bytes(build.size_bytes)}",
+                v.style(ui.Style {}),
+            )
+        }
+        v.button("download-start", t(s, "String_DownloadInstallBtn"), .DownloadStart)
+    }
+}
+
+priv fn dlcs_tab(mut v: ui.View<Msg>, s: State) {
+    let locale = bluestar.core.dlc.Locale.parse(s.language)
+    v.col("tab-dlcs", ui.Box { gap: 10.0 }) { mut v =>
+        v.text(
+            "dlcs-title",
+            bluestar.core.dlc.feature_name(locale),
+            v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) }),
+        )
+        if !s.disclaimer_accepted {
+            v.text("gate-title", bluestar.core.dlc.gate_title(locale), v.style(ui.Style {}))
+            v.text("gate-body", bluestar.core.dlc.gate_body(locale), v.style(ui.Style {}))
+            let mark = if s.disclaimer_checked { "☑" } else { "☐" }
+            v.button(
+                "gate-check",
+                "${mark} ${bluestar.core.dlc.gate_checkbox(locale)}",
+                .ToggleDisclaimerCheck,
+            )
+            v.button(
+                "gate-continue",
+                bluestar.core.dlc.gate_continue(locale),
+                .AcceptDisclaimer,
+            )
+        } else {
+            if s.record.dlcs.len() == 0 {
+                v.text("dlc-empty", t(s, "String_DlcEmptyTitle"), v.style(ui.Style {}))
+                v.text("dlc-empty-desc", t(s, "String_DlcEmptyDesc"), v.style(ui.Style {}))
+            }
+            for dlc in s.record.dlcs {
+                let mark = if contains_id(s.selected_dlcs, dlc.app_id) { "☑" } else { "☐" }
+                v.button(
+                    "dlc-${dlc.app_id}",
+                    "${mark} ${dlc.name}",
+                    .ToggleDlc(dlc.app_id),
+                )
+            }
+            fact_row(mut v, t(s, "String_DlcMethodSettingTitle"), s.record.dlc_unlocker_method.clone())
+            v.text(
+                "dlc-disclaimer",
+                bluestar.core.dlc.disclaimer(locale),
+                v.style(ui.Style {}),
+            )
+            v.row("dlc-actions", ui.Box { gap: 10.0 }) { mut v =>
+                v.button(
+                    "import-dlcs",
+                    bluestar.core.dlc.feature_name(locale),
+                    .ImportDlcs,
+                )
+                if s.record.dlc_unlocker_installed {
+                    v.button("uninstall-unlocker", t(s, "String_Uninstall"), .UninstallDlcUnlocker)
+                }
+            }
+        }
+    }
+}
+
+priv fn mods_tab(mut v: ui.View<Msg>, s: State) {
+    v.col("tab-mods", ui.Box { gap: 10.0 }) { mut v =>
+        v.field(
+            "mod-search",
+            t(s, "String_Search"),
+            s.mod_query,
+            ui.FieldSpec { w: .Fixed { pt: 260.0 } },
+            |move value| .ModSearchChanged { value: move value },
+        )
+        if !s.membership.is_active() {
+            v.text(
+                "blu-notice",
+                t_or(s, "String_ModsBluNotice", "BLU membership required for mods"),
+                v.style(ui.Style {}),
+            )
+        }
+        let needle = std.text.ascii_lower_str(s.mod_query.trim())
+        for mod in s.mods {
+            if needle.len() == 0
+                || std.text.ascii_lower_str(mod.name).contains(needle) {
+                v.row("mod-${mod.id}", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    let mark = if mod.is_enabled { "☑" } else { "☐" }
+                    v.text(
+                        "mod-name",
+                        "${mark} ${mod.name} ${mod.source.version.clone() ?? ""}",
+                        v.style(ui.Style {}),
+                    )
+                    v.space()
+                    v.button("mod-toggle-${mod.id}", t(s, "String_RailMods"), .ToggleMod(mod.id.clone()))
+                    v.button("mod-uninstall-${mod.id}", t(s, "String_Uninstall"), .UninstallMod(mod.id.clone()))
+                }
+            }
+        }
+        if s.mods.len() == 0 {
+            v.text("mods-empty", t(s, "String_NoResultsFound"), v.style(ui.Style {}))
+        }
+        v.button("mods-browse", t(s, "String_AvailableModsTitle"), .BrowseMods)
+    }
+}
+
+priv fn emulator_tab(mut v: ui.View<Msg>, s: State) {
+    v.col("tab-emulator", ui.Box { gap: 10.0 }) { mut v =>
+        v.text(
+            "emulator-title",
+            t(s, "String_EmulatorStatusTitle"),
+            v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) }),
+        )
+        fact_row(
+            mut v,
+            t(s, "String_RailEmulator"),
+            bluestar.core.emulator.option_display_name(s.record.emulator_id),
+        )
+        if s.record.installed_emulator_version is .Some(version) {
+            fact_row(mut v, t(s, "String_Version"), version)
+        }
+        for layer in s.record.installed_fix_layers {
+            v.text(
+                "layer-${layer.layer_id}",
+                "${layer.display_name} ${layer.version.clone() ?? ""}",
+                v.style(ui.Style {}),
+            )
+        }
+        for option in bluestar.core.emulator.all_options() {
+            v.col("option-${option.id()}", ui.Box { gap: 4.0 }) { mut v =>
+                v.text("option-name", option.display_name(), v.style(ui.Style {}))
+                v.text("option-desc", option.description(), v.style(ui.Style {}))
+                v.button(
+                    "deploy-${option.id()}",
+                    t(s, "String_Install"),
+                    .DeployEmulator(option.id()),
+                )
+            }
+        }
+        v.row("emulator-actions", ui.Box { gap: 10.0 }) { mut v =>
+            v.button("emulator-toggle", t(s, "String_RailEmulator"), .ToggleEmulator)
+            v.button("emulator-uninstall", t(s, "String_EngineUninstallBtn"), .UninstallEmulator)
+        }
+    }
+}
+
+priv fn prerequisites_tab(mut v: ui.View<Msg>, s: State) {
+    v.col("tab-prerequisites", ui.Box { gap: 10.0 }) { mut v =>
+        v.text(
+            "prereq-title",
+            t(s, "String_PrerequisitesInstallerTitle"),
+            v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) }),
+        )
+        v.text(
+            "prereq-desc",
+            t(s, "String_PrerequisitesInstallerDesc"),
+            v.style(ui.Style {}),
+        )
+        if s.record.engine is .Some(engine) {
+            fact_row(mut v, "Engine", engine.name.clone())
+        }
+        v.button("prereq-scan", t(s, "String_ReScanBtn"), .ScanPrerequisites)
+    }
+}
+
+priv fn setting_toggle(mut v: ui.View<Msg>, s: State, key: str, value: bool) {
+    let mark = if value { "☑" } else { "☐" }
+    v.button("setting-${key}", "${mark} ${key}", .ToggleSetting(key.clone()))
+}
+
+priv fn settings_tab(mut v: ui.View<Msg>, s: State) {
+    v.col("tab-settings", ui.Box { gap: 10.0 }) { mut v =>
+        fact_row(mut v, "Install", s.record.install_path.clone())
+        if s.record.executable_path is .Some(exe) {
+            fact_row(mut v, "Executable", exe)
+        }
+        if s.record.launch_arguments is .Some(args) {
+            fact_row(mut v, t(s, "String_CustomLaunchArgsLabel"), args)
+        }
+        setting_toggle(mut v, s, "disable_update_checks", s.record.disable_update_checks)
+        setting_toggle(mut v, s, "disable_emulator_updates", s.record.disable_emulator_updates)
+        setting_toggle(mut v, s, "force_install_all_dlcs", s.record.force_install_all_dlcs)
+        setting_toggle(mut v, s, "is_build_pinned", s.record.is_build_pinned)
+        v.row("danger-zone", ui.Box { gap: 10.0 }) { mut v =>
+            v.button("export", t(s, "String_ExportInstanceBtn"), .ExportInstance)
+            v.button("uninstall-files", t(s, "String_Uninstall"), .UninstallGameFiles)
+            v.button("delete", t(s, "String_DeleteInstanceEntirelyBtn"), .DeleteInstance)
+        }
+    }
+}
+
+priv fn logs_tab(mut v: ui.View<Msg>, s: State) {
+    v.col("tab-logs", ui.Box { gap: 8.0 }) { mut v =>
+        v.row("logs-actions", ui.Box { gap: 10.0 }) { mut v =>
+            v.button("logs-clear", t(s, "String_ClearLogsBtn"), .ClearLogs)
+            v.button("logs-copy", t(s, "String_CopyLogsBtn"), .CopyLogs)
+        }
+        for i in 0..s.logs.len() {
+            v.text("log-${i}", s.logs[i], v.style(ui.Style {}))
+        }
+    }
+}
+
+/// Renders the detail screen inside Home's shell (`main` column):
+/// header, rail + active tab. Keyboard is registered by Home
+/// (Esc back, Enter primary, Left/Right tab cycle in Detail).
+pub fn draw(mut v: ui.View<Msg>, s: State) {
+    let theme = theme_colors(s)
+    v.col(
+        "detail",
+        ui.Box {
+            h: .Fill,
+            gap: 14.0,
+            style: v.style(ui.Style {
+                bg: .Some(theme.bg),
+                pad: ui.Insets.all(20.0),
+            }),
+        },
+    ) { mut v =>
+        if !s.present {
+            v.text("detail-empty", t(s, "String_NoResultsFound"), v.style(ui.Style {}))
+            v.button("back", t(s, "String_BackToInstances"), .Back)
+        } else {
+            header(mut v, s)
+            v.row("detail-body", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+                rail(mut v, s)
+                v.scroll("tab-scroll", ui.Box { h: .Fill }) { mut v =>
+                    match s.tab {
+                        .Overview => overview_tab(mut v, s)
+                        .Files => files_tab(mut v, s)
+                        .Dlcs => dlcs_tab(mut v, s)
+                        .Mods => mods_tab(mut v, s)
+                        .Emulator => emulator_tab(mut v, s)
+                        .Prerequisites => prerequisites_tab(mut v, s)
+                        .Settings => settings_tab(mut v, s)
+                        .Logs => logs_tab(mut v, s)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fixture records parsed from the real wire-format storage fixtures,
+/// for Home's fixture mode and tests.
+pub fn fixture_records() -> Vec<bluestar.storage.GameInstanceRecord> {
+    let ready = bluestar.storage.parse_instance(
+        bluestar.storage.fixtures.READY_INSTANCE_JSON,
+        .None,
+    ) catch { bluestar.storage.StorageError { .. } => bluestar.storage.empty_instance() }
+    let pending = bluestar.storage.parse_instance(
+        bluestar.storage.fixtures.PENDING_INSTANCE_JSON,
+        .None,
+    ) catch { bluestar.storage.StorageError { .. } => bluestar.storage.empty_instance() }
+    let broken = bluestar.storage.parse_instance(
+        bluestar.storage.fixtures.BROKEN_INSTANCE_JSON,
+        .None,
+    ) catch { bluestar.storage.StorageError { .. } => bluestar.storage.empty_instance() }
+    [ready, pending, broken]
+}
+
+pub fn fixture_mods() -> Vec<bluestar.storage.ModRecord> {
+    let ledger = bluestar.storage.parse_mod_ledger(
+        bluestar.storage.fixtures.MODS_JSON,
+    ) catch { bluestar.storage.StorageError { .. } => bluestar.storage.empty_mod_ledger() }
+    ledger.mods
+}
+
+/// Demo/test detail over the Ready fixture (depots, DLC, metadata,
+/// engine, fix layer, mod ledger), Windows launch facts like Home's
+/// fixture so the launch plan is the direct one.
+pub fn fixture_state(language: str, member: bool) -> State {
+    let records = fixture_records()
+    let cards = bluestar.gui.library.cards_from_instances(records, [])
+    let settings = bluestar.storage.default_settings()
+    settings.language = .Some(language.clone())
+    let membership = if member {
+        bluestar.core.blu.BluMembership {
+            state: .Active,
+            member_until: .None,
+            slot_lost: false,
+        }
+    } else {
+        bluestar.core.blu.BluMembership.none()
+    }
+    new_state(
+        records[0],
+        .Some(cards[0].clone()),
+        .None,
+        fixture_mods(),
+        bluestar.i18n.localization.load(),
+        bluestar.i18n.localization.normalize_language(language),
+        bluestar.gui.library.resolve_theme(settings, member),
+        bluestar.gui.library.LaunchFacts { os: .Windows, arch: .X64, separator: "\\" },
+        membership,
+    )
+}
+
+priv fn opened(s: State, mut shell: ui.FakeShell) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(256, 1180.0, 760.0)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_entry)
+    w
+}
+
+priv fn draw_entry(s: State, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { h: .Fill }) { mut v =>
+        draw(mut v, s)
+    }
+}
+
+priv fn dispatch(mut w: ui.Scene<Msg>, mut s: State, move msg: Msg) -> Effect {
+    let effect = on(mut s, move msg)
+    w.invalidate()
+    effect
+}
+
+test "detail header and rail render from the Ready fixture" {
+    let s = fixture_state("en", false)
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    assert visible_tabs(s).len() == 8
+    assert w.a11y.speak(
+        ui.key("root").child("detail").child("detail-header").child("hero")
+            .child("hero-meta").child("detail-name"),
+    ) == "Fixture Ready Game, text"
+    assert w.slab.v.decl.len() > 40
+}
+
+test "detail tab visibility follows the view model rules" {
+    let records = fixture_records()
+    let cards = bluestar.gui.library.cards_from_instances(records, [])
+    let settings = bluestar.storage.default_settings()
+    let pending = new_state(
+        records[1],
+        .Some(cards[1].clone()),
+        .None,
+        [],
+        bluestar.i18n.localization.load(),
+        "en",
+        bluestar.gui.library.resolve_theme(settings, false),
+        bluestar.gui.library.LaunchFacts {},
+        bluestar.core.blu.BluMembership.none(),
+    )
+    // NotInstalled: no DLCs/Mods/Emulator/Logs rail entries.
+    assert !tab_visible(pending, .Dlcs)
+    assert !tab_visible(pending, .Mods)
+    assert !tab_visible(pending, .Emulator)
+    assert !tab_visible(pending, .Logs)
+    assert tab_visible(pending, .Overview)
+    assert tab_visible(pending, .Files)
+    assert tab_visible(pending, .Settings)
+    // SwitchTab refuses a hidden tab.
+    let _ = on(mut pending, .SwitchTab(.Mods))
+    assert pending.tab == .Overview
+    let _ = on(mut pending, .SwitchTab(.Files))
+    assert pending.tab == .Files
+}
+
+test "detail launch records a real plan and kill stops the session" {
+    let s = fixture_state("en", false)
+    let effect = on(mut s, .PrimaryAction)
+    assert effect.ok
+    assert effect.code == "plan:direct"
+    assert s.launch_log.len() == 1
+    assert is_running(s)
+    let stopped = on(mut s, .PrimaryAction)
+    assert stopped.ok
+    assert stopped.code == "session_stopped"
+    assert status(s) == .Ready
+    // Second kill with no session is honest, not a fake success.
+    s.record.status_code = 5
+    let refused = on(mut s, .PrimaryAction)
+    assert !refused.ok
+    assert refused.code == "no_live_session"
+}
+
+test "detail download actions drive the real queue" {
+    let s = fixture_state("en", false)
+    s.record.status_code = 0
+    let started = on(mut s, .DownloadStart)
+    assert started.ok
+    assert status(s) == .Downloading
+    let job = s.queue.get(s.record.id)
+    assert job is .Some(_)
+    let canceled = on(mut s, .DownloadCancel)
+    assert canceled.ok
+    assert status(s) == .NotInstalled
+    let retried = on(mut s, .DownloadRetry)
+    assert retried.ok
+    let pause_refused = on(mut s, .DownloadPause)
+    assert !pause_refused.ok
+}
+
+test "detail Import DLCs gate and mods BLU gate are honest" {
+    let s = fixture_state("es", false)
+    s.disclaimer_accepted = false
+    s.disclaimer_checked = false
+    let refused = on(mut s, .ImportDlcs)
+    assert !refused.ok
+    assert refused.code == "disclaimer_required"
+    let gate_refused = on(mut s, .AcceptDisclaimer)
+    assert !gate_refused.ok
+    assert !s.disclaimer_accepted
+    let _ = on(mut s, .ToggleDisclaimerCheck)
+    let accepted = on(mut s, .AcceptDisclaimer)
+    assert accepted.ok
+    assert s.disclaimer_accepted
+    let host = on(mut s, .ImportDlcs)
+    assert !host.ok
+    assert host.code == "host_required"
+    // Mods without BLU: gate refusal, ledger untouched.
+    assert s.mods.len() == 1
+    let before = s.mods[0].is_enabled
+    let mod_refused = on(mut s, .ToggleMod(s.mods[0].id.clone()))
+    assert !mod_refused.ok
+    assert mod_refused.code == "blu_required"
+    assert s.mods[0].is_enabled == before
+    let member = fixture_state("es", true)
+    let toggled = on(mut member, .ToggleMod(member.mods[0].id.clone()))
+    assert toggled.ok
+    assert member.mods[0].is_enabled != before
+}
+
+test "detail tabs render in Spanish and keyboard cycle stays visible" {
+    let s = fixture_state("es", true)
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    let _ = dispatch(mut w, mut s, .SwitchTab(.Dlcs))
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_entry)
+    assert w.a11y.speak(
+        ui.key("root").child("detail").child("detail-body").child("tab-scroll")
+            .child("tab-dlcs").child("dlcs-title"),
+    ).contains("Importar DLCs")
+    let _ = dispatch(mut w, mut s, .NextTab)
+    assert s.tab == .Mods
+    let _ = dispatch(mut w, mut s, .PrevTab)
+    assert s.tab == .Dlcs
+    for tab in [Tab.Overview, Tab.Files, Tab.Mods, Tab.Emulator, Tab.Prerequisites, Tab.Settings, Tab.Logs] {
+        let _ = dispatch(mut w, mut s, .SwitchTab(tab))
+        w.invalidate()
+        let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_entry)
+        assert w.slab.v.decl.len() > 20
+    }
+    let back = on(mut s, .Back)
+    assert back.ok
+    assert back.code == "library"
+}
+
+test "detail emulator and settings actions record structured effects" {
+    let s = fixture_state("en", false)
+    let deploy = on(mut s, .DeployEmulator("refix_goldberg"))
+    assert !deploy.ok
+    assert deploy.code == "host_required"
+    let unknown = on(mut s, .DeployEmulator("nope"))
+    assert !unknown.ok
+    assert unknown.code == "unknown_emulator"
+    let toggle = on(mut s, .ToggleSetting("disable_update_checks"))
+    assert toggle.ok
+    assert s.record.disable_update_checks
+    let store = on(mut s, .OpenStorePage)
+    assert !store.ok
+    assert store.code == "webview2_host_required"
+}
