@@ -9,10 +9,14 @@
 /// `catalog-manifest.json`) and the .NET app consumes unchanged.
 ///
 /// Ingestion/enrichment that needs the network (Steam GetAppList,
-/// Store Browse, PICS/SteamKit2, community-stats fetching) is not
-/// in this module: the builder tool declares those modes and fails
-/// honestly until the HTTP/Steam slice lands. Everything that
-/// turns already-fetched data into assets lives here and is
+/// Store Browse, community-stats fetching) lives in the builder
+/// tool over `bluestar.downloads.ingest_http` + the HTTP transport;
+/// this module owns the writes those phases land through
+/// (`upsert_apps`, `update_app_metadata_batch`). PICS/SteamKit2
+/// specs remain a declared gap (Steam3 protocol, not HTTP): with a
+/// seed, spec columns survive via COALESCE; without one, the
+/// builder refuses to enrich rather than fake parity. Everything
+/// that turns already-fetched data into assets lives here and is
 /// fixture-tested against the .NET generator.
 namespace bluestar.catalog
 
@@ -467,6 +471,196 @@ pub fn set_metadata(
     )?
 }
 
+/// `GetAllAppIdsAsync`: every app id, ascending (the enrichment
+/// phase's work list).
+pub fn all_app_ids(path: str) -> Vec<u64> needs { std.sys.Fs } fails { CatalogError } {
+    initialize_catalog(path)?
+    let db = open_writer(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = run_query(mut db, "SELECT app_id FROM apps ORDER BY app_id", [])?
+    let ids: Vec<u64> = []
+    for row in rows.rows {
+        let app_id = cell_int(row, 0) ?? 0
+        if app_id > 0 {
+            ids.push(app_id.to_u64())
+        }
+    }
+    move ids
+}
+
+/// One `AppMetadataEnrichment` row: Store Browse metadata (and the
+/// optional spec fields the .NET record also carries). `None`
+/// means "no data": the UPDATE keeps the stored value via COALESCE,
+/// except platforms, which overwrite unconditionally like .NET.
+/// Empty `tag_ids` likewise keeps the stored CSV/`app_tags`.
+pub struct MetadataEnrichment {
+    pub app_id: u64
+    pub tag_ids: Vec<i64>
+    pub release_date_utc: Option<i64>
+    pub price_cents: Option<i64>
+    pub review_percent: Option<i64>
+    pub review_count: Option<i64>
+    pub has_windows: bool
+    pub has_mac: bool
+    pub has_linux: bool
+    pub is_nsfw: bool
+    pub drm_name: Option<str>
+    pub launcher_name: Option<str>
+    pub dlc_count: Option<i64>
+    pub release_date_text: Option<str>
+    pub price_text: Option<str>
+    pub anticheat_name: Option<str>
+    pub account_name: Option<str>
+    pub eula_name: Option<str>
+    pub is_enriched: bool
+    pub storage_mb: Option<i64>
+    pub min_ram_mb: Option<i64>
+    pub rec_ram_mb: Option<i64>
+    pub min_vram_mb: Option<i64>
+    pub rec_vram_mb: Option<i64>
+    pub min_cpu_score: Option<i64>
+    pub rec_cpu_score: Option<i64>
+    pub min_gpu_score: Option<i64>
+    pub rec_gpu_score: Option<i64>
+    pub steam_deck_compat: Option<i64>
+}
+
+/// The `UpdateAppMetadataBatchAsync` UPDATE verbatim
+/// (LocalCatalogRepository.cs:1613-1643): COALESCE keeps stored
+/// enrichment, NSFW/DRM/launcher/`is_enriched` only rise,
+/// `dlc_count` only when > 0, platforms overwrite.
+priv const UPDATE_METADATA_SQL: str = "
+UPDATE apps SET
+    tag_ids = COALESCE(?, tag_ids),
+    release_date_utc = COALESCE(?, release_date_utc),
+    price_cents = COALESCE(?, price_cents),
+    review_percent = COALESCE(?, review_percent),
+    review_count = COALESCE(?, review_count),
+    has_windows = ?,
+    has_mac = ?,
+    has_linux = ?,
+    is_nsfw = CASE WHEN ? = 1 THEN 1 ELSE is_nsfw END,
+    drm_name = COALESCE(?, drm_name),
+    has_drm = CASE WHEN ? IS NOT NULL AND ? != '' THEN 1 ELSE has_drm END,
+    launcher_name = COALESCE(?, launcher_name),
+    has_external_launcher = CASE WHEN ? IS NOT NULL AND ? != '' THEN 1 ELSE has_external_launcher END,
+    dlc_count = CASE WHEN ? IS NOT NULL AND ? > 0 THEN ? ELSE dlc_count END,
+    release_date_text = COALESCE(?, release_date_text),
+    price_text = COALESCE(?, price_text),
+    anticheat_name = COALESCE(?, anticheat_name),
+    account_name = COALESCE(?, account_name),
+    eula_name = COALESCE(?, eula_name),
+    is_enriched = CASE WHEN ? = 1 THEN 1 ELSE is_enriched END,
+    storage_mb = COALESCE(?, storage_mb),
+    min_ram_mb = COALESCE(?, min_ram_mb),
+    rec_ram_mb = COALESCE(?, rec_ram_mb),
+    min_vram_mb = COALESCE(?, min_vram_mb),
+    rec_vram_mb = COALESCE(?, rec_vram_mb),
+    min_cpu_score = COALESCE(?, min_cpu_score),
+    rec_cpu_score = COALESCE(?, rec_cpu_score),
+    min_gpu_score = COALESCE(?, min_gpu_score),
+    rec_gpu_score = COALESCE(?, rec_gpu_score),
+    steam_deck_compat = COALESCE(?, steam_deck_compat)
+WHERE app_id = ?
+"
+
+priv fn apply_metadata_batch(
+    mut db: bsqlite.Database,
+    batch: Vec<MetadataEnrichment>,
+) needs { std.sys.Fs } fails { CatalogError } {
+    exec_sql(mut db, "BEGIN")?
+    for item in batch {
+        exec_params_sql(mut db, UPDATE_METADATA_SQL, [
+            opt_text_val(tag_csv(item.tag_ids)),
+            opt_int_val(item.release_date_utc),
+            opt_int_val(item.price_cents),
+            opt_int_val(item.review_percent),
+            opt_int_val(item.review_count),
+            bsqlite.OwnedVal.bool(item.has_windows),
+            bsqlite.OwnedVal.bool(item.has_mac),
+            bsqlite.OwnedVal.bool(item.has_linux),
+            bsqlite.OwnedVal.bool(item.is_nsfw),
+            opt_text_val(item.drm_name),
+            opt_text_val(item.drm_name),
+            opt_text_val(item.drm_name),
+            opt_text_val(item.launcher_name),
+            opt_text_val(item.launcher_name),
+            opt_text_val(item.launcher_name),
+            opt_int_val(item.dlc_count),
+            opt_int_val(item.dlc_count),
+            opt_int_val(item.dlc_count),
+            opt_text_val(item.release_date_text),
+            opt_text_val(item.price_text),
+            opt_text_val(item.anticheat_name),
+            opt_text_val(item.account_name),
+            opt_text_val(item.eula_name),
+            bsqlite.OwnedVal.bool(item.is_enriched),
+            opt_int_val(item.storage_mb),
+            opt_int_val(item.min_ram_mb),
+            opt_int_val(item.rec_ram_mb),
+            opt_int_val(item.min_vram_mb),
+            opt_int_val(item.rec_vram_mb),
+            opt_int_val(item.min_cpu_score),
+            opt_int_val(item.rec_cpu_score),
+            opt_int_val(item.min_gpu_score),
+            opt_int_val(item.rec_gpu_score),
+            opt_int_val(item.steam_deck_compat),
+            bsqlite.OwnedVal.Int(item.app_id.to_i64()),
+        ])?
+        // .NET resyncs `app_tags` only when the CSV parses to at
+        // least one non-negative tag; an empty tag list leaves both
+        // the CSV (COALESCE above) and the table untouched.
+        let parsed_tags: Vec<i64> = []
+        for tag_id in item.tag_ids {
+            if tag_id >= 0 {
+                parsed_tags.push(tag_id)
+            }
+        }
+        if parsed_tags.len() > 0 {
+            exec_params_sql(
+                mut db,
+                "DELETE FROM app_tags WHERE app_id = ?",
+                [bsqlite.OwnedVal.Int(item.app_id.to_i64())],
+            )?
+            for tag_id in parsed_tags {
+                exec_params_sql(
+                    mut db,
+                    "INSERT OR IGNORE INTO app_tags(tag_id, app_id) VALUES (?, ?)",
+                    [
+                        bsqlite.OwnedVal.Int(tag_id),
+                        bsqlite.OwnedVal.Int(item.app_id.to_i64()),
+                    ],
+                )?
+            }
+        }
+    }
+    exec_sql(mut db, "COMMIT")?
+}
+
+/// `UpdateAppMetadataBatchAsync`: one transaction per batch. Unlike
+/// `upsert_apps` this never touches identity columns (name, type,
+/// last_modified, discount), so a Store Browse row without them
+/// cannot blank a seeded catalog. Spec columns the caller leaves
+/// `None` survive untouched (seed + enrich keeps PICS data).
+pub fn update_app_metadata_batch(
+    path: str,
+    batch: Vec<MetadataEnrichment>,
+) needs { std.sys.Fs } fails { CatalogError } {
+    initialize_catalog(path)?
+    let db = open_writer(path)?
+    defer bsqlite.Database.close(move db)
+    match (try apply_metadata_batch(mut db, batch)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            match (try db.exec("ROLLBACK")) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            fail error
+        }
+    }
+}
+
 /// Packaging outcome: the manifest that was written, plus sizes.
 pub struct PackageResult {
     pub manifest: SnapshotManifest
@@ -739,4 +933,158 @@ test "community stats json shape" {
     assert json.contains("Ñandú Épico")
     assert json.contains("\"trending\": []")
     assert json.contains("\"lastWeekPositive\": 3")
+}
+
+priv fn seeded_app(app_id: u64, name: str) -> CatalogApp {
+    CatalogApp {
+        app_id: app_id,
+        name: name.clone(),
+        normalized_name: "",
+        compact_name: "",
+        app_type: "game",
+        last_modified: 1700000000,
+        price_change_number: 3,
+        review_percent: .Some(70),
+        review_count: .Some(100),
+        positive_reviews: .None,
+        negative_reviews: .None,
+        rating_updated_at: .None,
+        header_image_url: .None,
+        price_text: .Some("$9.99"),
+        price_cents: .Some(999),
+        discount_percent: 0,
+        release_date_text: .Some("Jan 1, 2020"),
+        release_date_utc: .Some(unix_from_civil(2020, 1, 1)),
+        has_windows: true,
+        has_mac: false,
+        has_linux: false,
+        is_nsfw: true,
+        has_drm: false,
+        drm_name: .None,
+        has_anticheat: false,
+        anticheat_name: .None,
+        has_external_launcher: false,
+        launcher_name: .None,
+        has_account: false,
+        account_name: .None,
+        has_eula: false,
+        eula_name: .Some("Seed EULA"),
+        dlc_count: .Some(5),
+        storage_mb: .Some(4096),
+        min_ram_mb: .None,
+        rec_ram_mb: .None,
+        min_vram_mb: .None,
+        rec_vram_mb: .None,
+        min_cpu_score: .None,
+        rec_cpu_score: .None,
+        min_gpu_score: .None,
+        rec_gpu_score: .None,
+        steam_deck_compat: 2,
+        is_enriched: true,
+        tag_ids: [19],
+    }
+}
+
+priv fn empty_enrichment(app_id: u64) -> MetadataEnrichment {
+    MetadataEnrichment {
+        app_id: app_id,
+        tag_ids: [],
+        release_date_utc: .None,
+        price_cents: .None,
+        review_percent: .None,
+        review_count: .None,
+        has_windows: true,
+        has_mac: false,
+        has_linux: false,
+        is_nsfw: false,
+        drm_name: .None,
+        launcher_name: .None,
+        dlc_count: .None,
+        release_date_text: .None,
+        price_text: .None,
+        anticheat_name: .None,
+        account_name: .None,
+        eula_name: .None,
+        is_enriched: false,
+        storage_mb: .None,
+        min_ram_mb: .None,
+        rec_ram_mb: .None,
+        min_vram_mb: .None,
+        rec_vram_mb: .None,
+        min_cpu_score: .None,
+        rec_cpu_score: .None,
+        min_gpu_score: .None,
+        rec_gpu_score: .None,
+        steam_deck_compat: .None,
+    }
+}
+
+test "metadata batch coalesces, only raises flags, resyncs tags" {
+    provide { std.sys.MemFs } {
+        initialize_catalog("/data/catalog.sqlite")?
+        upsert_apps("/data/catalog.sqlite", [
+            seeded_app(730, "Counter-Strike 2"),
+            seeded_app(570, "Dota 2"),
+        ])?
+        assert all_app_ids("/data/catalog.sqlite")? == [570, 730]
+        // Specs seeded directly (upsert does not write them): the
+        // metadata batch must not blank them with None.
+        {
+            let db = open_writer("/data/catalog.sqlite")?
+            defer bsqlite.Database.close(move db)
+            exec_sql(mut db, "UPDATE apps SET storage_mb = 4096, steam_deck_compat = 2 WHERE app_id = 730")?
+        }
+
+        let sparse = empty_enrichment(730)
+        sparse.has_linux = true
+        sparse.dlc_count = .Some(0)
+        let rich = empty_enrichment(570)
+        rich.tag_ids = [19, 3859]
+        rich.review_percent = .Some(91)
+        rich.is_nsfw = true
+        rich.drm_name = .Some("Denuvo")
+        rich.launcher_name = .Some("EA app")
+        rich.dlc_count = .Some(12)
+        rich.steam_deck_compat = .Some(3)
+        update_app_metadata_batch("/data/catalog.sqlite", [sparse, rich])?
+
+        let kept = get_by_app_id("/data/catalog.sqlite", 730)?
+        assert kept is .Some(row)
+            && row.name == "Counter-Strike 2"
+            && row.review_percent == .Some(70)
+            && row.price_cents == .Some(999)
+            && row.release_date_text == .Some("Jan 1, 2020")
+            && row.tag_ids == [19]
+            && row.is_nsfw
+            && row.dlc_count == .Some(5)
+            && row.eula_name == .Some("Seed EULA")
+            && row.storage_mb == .Some(4096)
+            && row.steam_deck_compat == 2
+            && row.has_linux
+        let updated = get_by_app_id("/data/catalog.sqlite", 570)?
+        assert updated is .Some(row)
+            && row.tag_ids == [19, 3859]
+            && row.review_percent == .Some(91)
+            && row.is_nsfw
+            && row.has_drm
+            && row.drm_name == .Some("Denuvo")
+            && row.has_external_launcher
+            && row.dlc_count == .Some(12)
+            && row.steam_deck_compat == 3
+        // app_tags resynced for 570, untouched for 730.
+        let tag_rows = {
+            let db2 = open_writer("/data/catalog.sqlite")?
+            defer bsqlite.Database.close(move db2)
+            run_query(
+                mut db2,
+                "SELECT tag_id, app_id FROM app_tags ORDER BY app_id, tag_id",
+                [],
+            )?
+        }
+        assert tag_rows.rows.len() == 3
+        assert cell_int(tag_rows.rows[0], 0) == .Some(19)
+        assert cell_int(tag_rows.rows[0], 1) == .Some(570)
+        assert cell_int(tag_rows.rows[1], 0) == .Some(3859)
+        assert cell_int(tag_rows.rows[2], 1) == .Some(730)
+    }
 }

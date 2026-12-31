@@ -1,0 +1,4772 @@
+/// ReFix suite orchestration as data (contract: refix-suite-contract
+/// section 14, via F). This module is the plan layer above the
+/// file-level core in `bluestar.services.emulator_dlc`: it turns an
+/// immutable snapshot of a game tree into a typed, ordered
+/// `SuitePlan`, pins every payload and external tool by SHA-256 in a
+/// `PayloadManifest`, and ports the profile/save handling of
+/// `ReFixProfileSaveService` (UTF-16LE INI, transactional save swap,
+/// ZIP backup with an internal manifest) onto an injectable
+/// filesystem root so tests run on MemFs with synthetic fixtures.
+///
+/// What this module deliberately never does:
+/// - it never executes a suite script, a payload binary or an
+///   external tool. Windows-only work (SteamStub unpacking, Goldberg
+///   interface generation, Unity IL patching, DirectX CAB expansion,
+///   firewall rules) is modelled as declarative `ExternalTool` /
+///   `FirewallRules` steps carrying the expected tool hash and an OS
+///   capability; an executor elsewhere runs them, and
+///   `check_external_exit` turns any exit code != 0 into a structured
+///   error — never a warning that still reports success, which is
+///   what the .NET deploy did;
+/// - it never downloads anything and never resolves `latest`/`main`:
+///   a payload origin must arrive pinned (`<source>@<tag-or-commit>`)
+///   and every file/tool hash is verified before use, with a
+///   content-addressed cache keyed by hash;
+/// - it never copies a Steam shortcut script into the game directory
+///   and never asks for elevation/UAC: manifest destinations naming
+///   shortcut scripts or the in-game firewall helper are refused,
+///   and the firewall step declares `skipped_not_admin` instead of
+///   elevating;
+/// - uninstall/switch plans are derived from the install manifest
+///   and never touch `saves/`, `steam_settings/` or `BepInEx/`
+///   recursively (the .NET fallback did); a manifest entry pointing
+///   into those trees is refused before anything is planned.
+///
+/// The Import DLCs surface keeps its product name and disclaimer
+/// (`bluestar.core.dlc`): DLC subplan steps carry the ownership
+/// disclaimer as a precondition. Dry-run is the same plan with the
+/// same step ids, only stamped `dry_run`, so the preview cannot
+/// diverge from the real run.
+namespace bluestar.services.refix_suite
+
+/// Structured failure of a suite operation. `code` is stable for CLI
+/// mapping; `message` names the path, entry or step that failed.
+pub struct SuiteError {
+    pub code: str
+    pub message: str
+}
+
+priv fn fail_with(code: str, message: str) -> SuiteError {
+    SuiteError { code: code.clone(), message: message.clone() }
+}
+
+// ── Small shared helpers ─────────────────────────────────────────────
+
+priv fn lower(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+priv fn eq_ci(a: str, b: str) -> bool {
+    lower(a) == lower(b)
+}
+
+/// Leaf file name of a relative path on either separator.
+priv fn leaf_of(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn parent_of(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    if parts.len() <= 1 {
+        return ""
+    }
+    std.text.join(parts.slice(0, parts.len() - 1), "/")
+}
+
+priv fn join(separator: str, root: str, leaf: str) -> str {
+    if root.len() == 0 {
+        return leaf.clone()
+    }
+    if root.ends_with(separator) {
+        return "${root}${leaf}"
+    }
+    "${root}${separator}${leaf}"
+}
+
+/// Absolute path of a normalized relative entry under a root, using
+/// the caller's separator. The entry is already known safe.
+priv fn under(separator: str, root: str, relative: str) -> str {
+    let path = root.clone()
+    for segment in relative.split("/") {
+        if segment.len() > 0 {
+            path = join(separator, path, segment)
+        }
+    }
+    move path
+}
+
+priv fn contains_ci(items: Vec<str>, wanted: str) -> bool {
+    for item in items {
+        if eq_ci(item, wanted) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dedup_sorted(items: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in items {
+        if !contains_ci(out, item) {
+            out.push(item.clone())
+        }
+    }
+    out.sort()
+    move out
+}
+
+/// SHA-256 of `data` as lowercase hex. Same construction as
+/// `bluestar.catalog.sha256_hex` / the mods service; kept local so
+/// payload verification does not depend on the catalog module or on
+/// `transport.file_sha256_hex` (whose error type is the download
+/// layer's). `verify_payload_on_fs` reads through `std.sys.Fs` and
+/// hashes with this.
+pub fn sha256_hex(data: Vec<u8>) -> str {
+    std.enc.hex_32(std.crypto.sha256(data.view_of()))
+}
+
+/// True for a canonical SHA-256 hex digest: 64 lowercase hex chars.
+/// Uppercase digests are refused so manifests have one spelling.
+pub fn is_sha256_hex(text: str) -> bool {
+    if text.len() != 64 {
+        return false
+    }
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        let digit = byte >= 48 && byte <= 57
+        let letter = byte >= 97 && byte <= 102
+        if !digit && !letter {
+            return false
+        }
+    }
+    true
+}
+
+/// Strict unsigned parse: digits only, no sign, no spaces inside.
+priv fn parse_u64_strict(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 || trimmed.len() > 19 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..trimmed.len() {
+        let byte = trimmed.byte(i)
+        if byte < 48 || byte > 57 {
+            return .None
+        }
+        value = value * 10 + (byte - 48).to_u64()
+    }
+    .Some(value)
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(found) => found
+        .Err(_) => false
+    }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => stat.kind is .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn read_bytes_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => .Some(bytes)
+        .Err(_) => .None
+    }
+}
+
+priv fn write_bytes(
+    path: str,
+    bytes: Vec<u8>,
+) needs { std.sys.Fs } fails { SuiteError } {
+    match (try std.sys.Fs.write(path, bytes)) {
+        .Ok(_) => {}
+        .Err(error) => fail fail_with("io_error", "cannot write '${path}': ${error}")
+    }
+}
+
+priv fn make_dirs(path: str) needs { std.sys.Fs } fails { SuiteError } {
+    if path.len() == 0 {
+        return
+    }
+    match (try std.sys.Fs.make_dir_all(path)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            fail fail_with("io_error", "cannot create directory '${path}': ${error}")
+        }
+    }
+}
+
+priv fn rename_path(
+    from: str,
+    to: str,
+) needs { std.sys.Fs } fails { SuiteError } {
+    match (try std.sys.Fs.rename(from, to)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            fail fail_with("io_error", "cannot rename '${from}' to '${to}': ${error}")
+        }
+    }
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove_tree(path)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+// ── Snapshot and detection (pure) ────────────────────────────────────
+
+/// One file of the game tree as the caller observed it: relative
+/// path (either separator) and size in bytes. Detection reads only
+/// names and sizes, plus the explicit text/byte inputs below, so it
+/// is deterministic and fixture-testable without a filesystem.
+pub struct SnapshotEntry {
+    pub path: str
+    pub size: u64
+}
+
+/// Everything detection is allowed to look at. `steam_appid_text` is
+/// the content of the first `steam_appid.txt` the caller found,
+/// `refix_ini_text` an existing `ReFix.ini`, `exe_pe_header` the
+/// first bytes of the candidate main executable (for the PE machine
+/// type), and `exe_markers` bounded ASCII markers the caller scanned
+/// for in that executable (`.bind`, `SteamDRMP.dll`, ...). External
+/// manifests (Epic ProgramData, registry) are never read implicitly;
+/// if a caller has them, they arrive as entries/markers here.
+pub struct SnapshotInput {
+    pub entries: Vec<SnapshotEntry>
+    pub steam_appid_text: Option<str>
+    pub refix_ini_text: Option<str>
+    pub exe_pe_header: Option<Vec<u8>>
+    pub exe_markers: Vec<str>
+}
+
+/// Snapshot with no text/byte inputs, for name-only detection.
+pub fn SnapshotInput.from_entries(entries: Vec<SnapshotEntry>) -> SnapshotInput {
+    SnapshotInput {
+        entries: entries.clone(),
+        steam_appid_text: .None,
+        refix_ini_text: .None,
+        exe_pe_header: .None,
+        exe_markers: [],
+    }
+}
+
+/// Convenience constructor for fixtures and callers.
+pub fn snapshot_entry(path: str, size: u64) -> SnapshotEntry {
+    SnapshotEntry { path: path.clone(), size: size }
+}
+
+/// Game engine, mirroring `detect_game.ps1`'s `ENGINE_TYPE` with the
+/// Unity Mono/IL2CPP split the deploy helper needs.
+@derive(Copy, Eq, Show)
+pub enum Engine {
+    UnityMono
+    UnityIl2Cpp
+    Unreal
+    Godot
+    Source
+    Native
+}
+
+pub fn Engine.id(engine: Engine) -> str {
+    match engine {
+        .UnityMono => "unity-mono"
+        .UnityIl2Cpp => "unity-il2cpp"
+        .Unreal => "unreal"
+        .Godot => "godot"
+        .Source => "source"
+        .Native => "native"
+    }
+}
+
+/// Store the copy came from, by manifest markers in the tree.
+@derive(Copy, Eq, Show)
+pub enum StoreKind {
+    Steam
+    Epic
+    MsStore
+    Unknown
+}
+
+pub fn StoreKind.id(store: StoreKind) -> str {
+    match store {
+        .Steam => "steam"
+        .Epic => "epic"
+        .MsStore => "msstore"
+        .Unknown => "unknown"
+    }
+}
+
+/// Executable architecture. `Unknown` is explicit: the plan builder
+/// falls back to x64 plugin dirs rather than guessing silently in
+/// detection.
+@derive(Copy, Eq, Show)
+pub enum Arch {
+    X86
+    X64
+    Unknown
+}
+
+pub fn Arch.id(arch: Arch) -> str {
+    match arch {
+        .X86 => "x86"
+        .X64 => "x64"
+        .Unknown => "unknown"
+    }
+}
+
+/// Multiplayer topology class from `Detect-UNAE-Topology`: hybrid
+/// (Fusion/Mirror/kcp2k/nanosockets/EOS), cloud relay (Photon only)
+/// or direct.
+@derive(Copy, Eq, Show)
+pub enum TopologyKind {
+    Direct
+    CloudRelay
+    Hybrid
+}
+
+pub fn TopologyKind.id(kind: TopologyKind) -> str {
+    match kind {
+        .Direct => "direct"
+        .CloudRelay => "cloud-relay"
+        .Hybrid => "hybrid"
+    }
+}
+
+/// Networking surface detected from file names only.
+pub struct Topology {
+    pub kind: TopologyKind
+    pub has_photon: bool
+    pub has_fusion: bool
+    pub has_eos: bool
+    pub has_eac: bool
+    pub has_mirror: bool
+    pub has_playfab: bool
+    /// Listen port the suite would pick for this topology
+    /// (27015 Source/Fusion/nanosockets, 7777 otherwise).
+    pub suggested_port: u64
+}
+
+/// Result of `detect`: everything the plan builder needs, derived
+/// deterministically from the snapshot. `files` is the normalized,
+/// sorted relative file list detection actually used (unsafe entries
+/// dropped), so plan preconditions can reference it.
+pub struct Detection {
+    pub engine: Engine
+    pub store: StoreKind
+    pub exe_path: Option<str>
+    pub exe_dir: str
+    pub game_name: str
+    pub app_id: Option<u64>
+    pub arch: Arch
+    pub plugin_dirs_x64: Vec<str>
+    pub plugin_dirs_x86: Vec<str>
+    pub eos_dirs: Vec<str>
+    pub eac_present: bool
+    pub has_steam: bool
+    pub has_eos: bool
+    pub steam_stub_suspected: bool
+    pub topology: Topology
+    pub files: Vec<str>
+}
+
+priv fn normalized_files(entries: Vec<SnapshotEntry>) -> Vec<str> {
+    let files: Vec<str> = []
+    for entry in entries {
+        match bluestar.services.emulator_dlc.normalize_relative(entry.path) {
+            .Some(path) => {
+                if !contains_ci(files, path) {
+                    files.push(path)
+                }
+            }
+            .None => {}
+        }
+    }
+    files.sort()
+    move files
+}
+
+priv fn any_leaf(files: Vec<str>, names: Vec<str>) -> bool {
+    for file in files {
+        if contains_ci(names, leaf_of(file)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn any_leaf_contains(files: Vec<str>, needle: str) -> bool {
+    for file in files {
+        if lower(leaf_of(file)).contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn any_path_contains(files: Vec<str>, needle: str) -> bool {
+    for file in files {
+        if lower(file).contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn any_segment(files: Vec<str>, segment: str) -> bool {
+    for file in files {
+        for part in file.split("/") {
+            if eq_ci(part, segment) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn any_segment_ends_with(files: Vec<str>, suffix: str) -> bool {
+    for file in files {
+        for part in file.split("/") {
+            if lower(part).ends_with(suffix) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Architecture from PE header bytes: `MZ`, `e_lfanew` at 0x3C,
+/// `PE\0\0` signature, machine word 0x8664 (x64) / 0x014C (x86).
+/// Anything malformed or truncated is `Unknown`, never a guess.
+pub fn arch_from_pe_header(bytes: Vec<u8>) -> Arch {
+    if bytes.len() < 64 {
+        return .Unknown
+    }
+    if bytes[0] != 77 || bytes[1] != 90 {
+        return .Unknown
+    }
+    let offset = bytes[60].to_u64() + bytes[61].to_u64() * 256
+        + bytes[62].to_u64() * 65536 + bytes[63].to_u64() * 16777216
+    if offset + 6 > bytes.len() {
+        return .Unknown
+    }
+    let at = offset
+    if bytes[at] != 80 || bytes[at + 1] != 69
+        || bytes[at + 2] != 0 || bytes[at + 3] != 0 {
+        return .Unknown
+    }
+    let machine = bytes[at + 4].to_u64() + bytes[at + 5].to_u64() * 256
+    if machine == 34404 {
+        return .X64
+    }
+    if machine == 332 {
+        return .X86
+    }
+    .Unknown
+}
+
+priv fn detect_engine(files: Vec<str>) -> Engine {
+    // Deterministic priority, strongest marker first. The script
+    // overwrote sequentially (Unity, then Unreal, Godot, Source);
+    // on real trees the markers do not overlap, and a fixed priority
+    // keeps fixtures stable when they do.
+    let unreal = any_leaf_contains(files, "-win64-shipping.exe")
+        || any_leaf_contains(files, "-win32-shipping.exe")
+        || any_path_contains(files, "engine/binaries/")
+    if unreal {
+        return .Unreal
+    }
+    let unity = any_leaf(files, ["UnityPlayer.dll", "GameAssembly.dll"])
+        || any_segment_ends_with(files, "_data")
+    if unity {
+        let il2cpp = any_leaf(files, ["GameAssembly.dll", "global-metadata.dat"])
+            || any_segment(files, "il2cpp_data")
+        if il2cpp {
+            return .UnityIl2Cpp
+        }
+        return .UnityMono
+    }
+    let godot = any_leaf_contains(files, ".pck")
+        || any_leaf_contains(files, "libgodot")
+    if godot {
+        return .Godot
+    }
+    let source = any_leaf(files, ["gameinfo.txt"])
+        || (any_leaf(files, ["tier0.dll"])
+            && any_leaf(files, ["vstdlib.dll", "engine.dll"]))
+    if source {
+        return .Source
+    }
+    .Native
+}
+
+priv fn detect_store(files: Vec<str>) -> StoreKind {
+    let ms_store = any_leaf(files, [
+        "MicrosoftGame.Config", "appxmanifest.xml",
+        "gamelaunchhelper.exe", "XGameRuntime.dll", "XGameRuntime_o.dll",
+    ])
+    if ms_store {
+        return .MsStore
+    }
+    let epic = any_segment(files, ".egstore")
+        || any_leaf(files, ["EOSBootstrapper.exe"])
+    if epic {
+        return .Epic
+    }
+    let steam = any_leaf(files, [
+        "steam_api64.dll", "steam_api.dll", "steam_appid.txt",
+    ])
+    if steam {
+        return .Steam
+    }
+    .Unknown
+}
+
+priv fn exe_is_deprioritized(leaf_lower: str) -> bool {
+    let markers = [
+        "crashpad", "unitycrashhandler", "unins", "setup", "redist",
+        "dxsetup", "vcredist", "start_protected", "easyanticheat",
+        "gamelaunchhelper", "eosbootstrapper", "cef", "steamless",
+        "refix_eac_bypass", "refix_steamhost", "generate_interfaces",
+        ".steamstub", ".unpacked", "_original", "updater",
+    ]
+    for marker in markers {
+        if leaf_lower.contains(marker) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn exe_score(files: Vec<str>, path: str) -> u64 {
+    let leaf = lower(leaf_of(path))
+    let dir = parent_of(path)
+    let score: u64 = 100
+    if leaf.contains("-win64-shipping") || leaf.contains("-win32-shipping") {
+        score = score + 80
+    }
+    if leaf.contains("shipping") || leaf.contains("client")
+        || leaf.contains("game") {
+        score = score + 40
+    }
+    if leaf.contains("win64") || leaf.contains("x64") {
+        score = score + 30
+    }
+    if lower(dir).contains("binaries/win64")
+        || lower(dir).contains("binaries/win32") {
+        score = score + 50
+    }
+    if dir.len() == 0 {
+        score = score + 25
+    }
+    for file in files {
+        if eq_ci(parent_of(file), dir)
+            && contains_ci(["steam_api64.dll", "steam_api.dll"], leaf_of(file)) {
+            score = score + 60
+            break
+        }
+    }
+    move score
+}
+
+priv fn detect_exe(files: Vec<str>) -> Option<str> {
+    let best: Option<str> = .None
+    let best_score: u64 = 0
+    for file in files {
+        let leaf = lower(leaf_of(file))
+        if !leaf.ends_with(".exe") || exe_is_deprioritized(leaf) {
+            continue
+        }
+        let score = exe_score(files, file)
+        // Files are sorted, so a strict > keeps the first of a tie:
+        // the choice is deterministic for a given tree.
+        if best is .None || score > best_score {
+            best = .Some(file.clone())
+            best_score = score
+        }
+    }
+    move best
+}
+
+priv fn game_name_from_exe(exe_path: Option<str>) -> str {
+    match exe_path {
+        .None => ""
+        .Some(path) => {
+            let leaf = leaf_of(path)
+            let name = if lower(leaf).ends_with(".exe") {
+                leaf[0..leaf.len() - 4].clone()
+            } else {
+                leaf.clone()
+            }
+            for suffix in ["-Win64-Shipping", "-Win32-Shipping",
+                "_Windows", "_Win64", "_Win32"] {
+                if lower(name).ends_with(lower(suffix)) {
+                    name = name[0..name.len() - suffix.len()].clone()
+                    break
+                }
+            }
+            move name
+        }
+    }
+}
+
+priv fn detect_app_id(input: SnapshotInput) -> Option<u64> {
+    match input.steam_appid_text {
+        .Some(text) => {
+            let trimmed = text.trim()
+            if trimmed.len() >= 3 && trimmed.len() <= 9 {
+                match parse_u64_strict(trimmed) {
+                    .Some(value) => {
+                        if value > 0 {
+                            return .Some(value)
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    match input.refix_ini_text {
+        .Some(text) => {
+            let doc = bluestar.core.ini.parse(text)
+            match doc.get_first_key("RealAppId") {
+                .Some(value) => {
+                    match parse_u64_strict(value) {
+                        .Some(parsed) => {
+                            if parsed > 0 {
+                                return .Some(parsed)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    .None
+}
+
+priv fn detect_arch(
+    input: SnapshotInput,
+    files: Vec<str>,
+    exe_path: Option<str>,
+) -> Arch {
+    match input.exe_pe_header {
+        .Some(bytes) => {
+            let from_pe = arch_from_pe_header(bytes)
+            if !(from_pe is .Unknown) {
+                return from_pe
+            }
+        }
+        .None => {}
+    }
+    match exe_path {
+        .Some(path) => {
+            let lowered = lower(path)
+            if lowered.contains("win64") || lowered.contains("x64")
+                || lowered.contains("bin64") {
+                return .X64
+            }
+            if lowered.contains("win32") || lowered.contains("x86")
+                || lowered.contains("bin32") {
+                return .X86
+            }
+        }
+        .None => {}
+    }
+    if any_leaf(files, ["steam_api64.dll", "steam_api64_original.dll"]) {
+        return .X64
+    }
+    if any_leaf(files, ["steam_api.dll", "steam_api_original.dll"]) {
+        return .X86
+    }
+    .Unknown
+}
+
+priv fn dirs_with_leaf(files: Vec<str>, names: Vec<str>) -> Vec<str> {
+    let dirs: Vec<str> = []
+    for file in files {
+        if contains_ci(names, leaf_of(file)) {
+            dirs.push(parent_of(file))
+        }
+    }
+    dedup_sorted(dirs)
+}
+
+priv fn plugin_dirs(
+    files: Vec<str>,
+    engine: Engine,
+    exe_dir: str,
+    arch: Arch,
+) -> (Vec<str>, Vec<str>) {
+    let x64 = dirs_with_leaf(files, [
+        "steam_api64.dll", "steam_api64_original.dll", "steam_api64_valve.dll",
+    ])
+    let x86 = dirs_with_leaf(files, [
+        "steam_api.dll", "steam_api_original.dll", "steam_api_valve.dll",
+    ])
+    if engine is .UnityMono || engine is .UnityIl2Cpp {
+        for file in files {
+            let parts = file.split("/")
+            for i in 0..parts.len() {
+                if lower(parts[i]).ends_with("_data") {
+                    let data_dir = std.text.join(parts.slice(0, i + 1), "/")
+                    let plugins64 = "${data_dir}/Plugins/x86_64"
+                    let plugins86 = "${data_dir}/Plugins/x86"
+                    if any_path_contains(files, lower("${plugins64}/")) {
+                        x64.push(plugins64)
+                    }
+                    if any_path_contains(files, lower("${plugins86}/")) {
+                        x86.push(plugins86)
+                    }
+                }
+            }
+        }
+    }
+    let x64 = dedup_sorted(x64)
+    let x86 = dedup_sorted(x86)
+    if x64.len() == 0 && x86.len() == 0 {
+        if arch is .X86 {
+            x86.push(exe_dir.clone())
+        } else {
+            x64.push(exe_dir.clone())
+        }
+    }
+    (x64, x86)
+}
+
+priv fn detect_topology(files: Vec<str>, engine: Engine) -> Topology {
+    let has_photon = any_leaf_contains(files, "photon")
+    let has_fusion = any_leaf_contains(files, "fusion")
+        && !any_path_contains(files, "refix/fusionshared")
+    let has_eos = any_leaf_contains(files, "eossdk")
+        || any_leaf(files, ["RedboneEOS.dll"])
+    let has_eac = any_segment(files, "EasyAntiCheat")
+        || any_leaf_contains(files, "easyanticheat")
+        || any_leaf(files, ["start_protected_game.exe"])
+    let has_mirror = any_leaf_contains(files, "mirror")
+        || any_leaf_contains(files, "kcp2k")
+        || any_leaf_contains(files, "nanosockets")
+    let has_playfab = any_leaf_contains(files, "playfab")
+    let hybrid = has_fusion || has_mirror || has_eos
+    let kind: TopologyKind = if hybrid {
+        .Hybrid
+    } else if has_photon {
+        .CloudRelay
+    } else {
+        .Direct
+    }
+    let port = if engine is .Source || has_fusion
+        || any_leaf_contains(files, "nanosockets") {
+        27015
+    } else {
+        7777
+    }
+    Topology {
+        kind: kind,
+        has_photon: has_photon,
+        has_fusion: has_fusion,
+        has_eos: has_eos,
+        has_eac: has_eac,
+        has_mirror: has_mirror,
+        has_playfab: has_playfab,
+        suggested_port: port,
+    }
+}
+
+/// Pure detection over a snapshot: engine, store, main executable,
+/// AppID, architecture, plugin/EOS directories and topology, all
+/// from names plus the explicit text/byte inputs. Same snapshot in,
+/// same detection out, regardless of entry order.
+pub fn detect(input: SnapshotInput) -> Detection {
+    let files = normalized_files(input.entries)
+    let engine = detect_engine(files)
+    let store = detect_store(files)
+    let exe_path = detect_exe(files)
+    let exe_dir = match exe_path {
+        .Some(path) => parent_of(path)
+        .None => ""
+    }
+    let arch = detect_arch(input, files, exe_path)
+    let (plugin_x64, plugin_x86) = plugin_dirs(files, engine, exe_dir, arch)
+    let topology = detect_topology(files, engine)
+    let eos_dirs = dirs_with_leaf(files, [
+        "EOSSDK-Win64-Shipping.dll", "EOSSDK-Win32-Shipping.dll",
+        "EOSSDK_original.dll", "RedboneEOS.dll",
+    ])
+    let stub = any_leaf_contains(files, ".steamstub")
+    for marker in input.exe_markers {
+        if marker == ".bind" || eq_ci(marker, "SteamDRMP.dll") {
+            stub = true
+        }
+    }
+    Detection {
+        engine: engine,
+        store: store,
+        exe_path: exe_path.clone(),
+        exe_dir: exe_dir.clone(),
+        game_name: game_name_from_exe(exe_path),
+        app_id: detect_app_id(input),
+        arch: arch,
+        plugin_dirs_x64: plugin_x64,
+        plugin_dirs_x86: plugin_x86,
+        eos_dirs: eos_dirs,
+        eac_present: topology.has_eac,
+        has_steam: any_leaf(files, ["steam_api64.dll", "steam_api.dll"]),
+        has_eos: topology.has_eos,
+        steam_stub_suspected: stub,
+        topology: topology,
+        files: files,
+    }
+}
+
+/// Name-only detection shortcut.
+pub fn detect_from_entries(entries: Vec<SnapshotEntry>) -> Detection {
+    detect(SnapshotInput.from_entries(entries))
+}
+
+/// Gathers a snapshot from a real tree (depth <= 6, sorted, links
+/// listed but never followed), then fills the text/byte inputs:
+/// first `steam_appid.txt`, first `ReFix.ini`, and the first 4096
+/// bytes of the detected executable for the PE machine type. The
+/// pure `detect` above remains the only decision maker.
+pub fn gather_snapshot(
+    separator: str,
+    root: str,
+) -> SnapshotInput needs { std.sys.Fs } {
+    let entries: Vec<SnapshotEntry> = []
+    gather_into(separator, root, "", 0, mut entries)
+    entries.sort_by(compare_snapshot_entries)
+    let input = SnapshotInput.from_entries(entries)
+    for entry in input.entries {
+        let leaf = leaf_of(entry.path)
+        if input.steam_appid_text is .None && eq_ci(leaf, "steam_appid.txt") {
+            match read_bytes_opt(under(separator, root, entry.path)) {
+                .Some(bytes) => {
+                    match (try std.text.from_utf8(bytes)) {
+                        .Ok(text) => input.steam_appid_text = .Some(text)
+                        .Err(_) => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+        if input.refix_ini_text is .None && eq_ci(leaf, "ReFix.ini") {
+            match read_bytes_opt(under(separator, root, entry.path)) {
+                .Some(bytes) => {
+                    match (try std.text.from_utf8(bytes)) {
+                        .Ok(text) => input.refix_ini_text = .Some(text)
+                        .Err(_) => {}
+                    }
+                }
+                .None => {}
+            }
+        }
+    }
+    let detection = detect(input)
+    match detection.exe_path {
+        .Some(exe) => {
+            match read_bytes_opt(under(separator, root, exe)) {
+                .Some(bytes) => {
+                    let head = if bytes.len() > 4096 {
+                        bytes.slice(0, 4096)
+                    } else {
+                        bytes
+                    }
+                    input.exe_pe_header = .Some(head)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    move input
+}
+
+priv fn compare_snapshot_entries(
+    a: SnapshotEntry,
+    b: SnapshotEntry,
+) -> Ordering {
+    if a.path < b.path {
+        return .Less
+    }
+    if a.path > b.path {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn gather_into(
+    separator: str,
+    root: str,
+    relative_dir: str,
+    depth: u64,
+    mut entries: Vec<SnapshotEntry>,
+) needs { std.sys.Fs } {
+    if depth > 6 {
+        return
+    }
+    let dir_path = if relative_dir.len() == 0 {
+        root.clone()
+    } else {
+        under(separator, root, relative_dir)
+    }
+    let listing = match (try std.sys.Fs.list(dir_path)) {
+        .Ok(value) => value
+        .Err(_) => return
+    }
+    for entry in listing {
+        let relative = if relative_dir.len() == 0 {
+            entry.name.clone()
+        } else {
+            "${relative_dir}/${entry.name}"
+        }
+        if entry.kind is .Dir {
+            gather_into(separator, root, relative, depth + 1, mut entries)
+        } else {
+            let size = match (try std.sys.Fs.stat(
+                under(separator, root, relative),
+            )) {
+                .Ok(stat) => stat.len
+                .Err(_) => 0
+            }
+            entries.push(SnapshotEntry { path: relative, size: size })
+        }
+    }
+}
+
+// ── Payload manifest with pinned hashes ──────────────────────────────
+
+/// OS capability a step or tool needs. `Windows` steps are the
+/// declarative external tools of section 13 of the contract; they
+/// are planned, never executed by this module.
+@derive(Copy, Eq, Show)
+pub enum OsCapability {
+    Any
+    Windows
+    Linux
+}
+
+pub fn OsCapability.id(capability: OsCapability) -> str {
+    match capability {
+        .Any => "any"
+        .Windows => "windows"
+        .Linux => "linux"
+    }
+}
+
+/// One deployable payload file: path inside the suite/tool package,
+/// its pinned SHA-256 and size, and the relative destinations it may
+/// land on inside the game tree. A file with no destination is
+/// package-internal (verified, never deployed).
+pub struct PayloadFileEntry {
+    pub path: str
+    pub sha256: str
+    pub size: u64
+    pub destinations: Vec<str>
+}
+
+/// One external tool pinned by hash (Steamless, the Goldberg
+/// interface generator, Mono.Cecil, expand.exe, ...). The executor
+/// must refuse to run a tool whose bytes do not match.
+pub struct PayloadToolEntry {
+    pub name: str
+    pub sha256: str
+    pub capability: OsCapability
+}
+
+/// Versioned payload contract for one suite (or DLC tool) release.
+/// `origin` is pinned by construction: `<source>@<tag-or-commit>`,
+/// resolved once by whoever built the manifest. `latest` and
+/// branch names like `main` are refused by validation, closing the
+/// unpinned-download hole of the .NET update/DLC paths.
+pub struct PayloadManifest {
+    pub suite_version: str
+    pub origin: str
+    pub files: Vec<PayloadFileEntry>
+    pub tools: Vec<PayloadToolEntry>
+}
+
+priv fn origin_is_pinned(origin: str) -> bool {
+    let trimmed = origin.trim()
+    let lowered = lower(trimmed)
+    if trimmed.len() == 0 || lowered == "latest" || lowered == "main" {
+        return false
+    }
+    if lowered.contains("@latest") || lowered.ends_with("/main")
+        || lowered.contains("releases/latest") {
+        return false
+    }
+    // Require an explicit pin: source@tag-or-commit.
+    let parts = trimmed.split("@")
+    parts.len() == 2 && parts[0].trim().len() > 0
+        && parts[1].trim().len() > 0
+}
+
+/// Validates a manifest before anything trusts it: pinned origin,
+/// canonical hashes, safe unique paths/destinations, and the product
+/// rules — no Steam shortcut script destination and no in-game
+/// firewall helper destination, ever.
+pub fn validate_payload_manifest(
+    manifest: PayloadManifest,
+) fails { SuiteError } {
+    if manifest.suite_version.trim().len() == 0
+        || lower(manifest.suite_version.trim()) == "latest" {
+        fail fail_with(
+            "invalid_manifest",
+            "suite_version must name a concrete version, not '${manifest.suite_version}'",
+        )
+    }
+    if !origin_is_pinned(manifest.origin) {
+        fail fail_with(
+            "unpinned_origin",
+            "payload origin '${manifest.origin}' is not pinned; expected <source>@<tag-or-commit>",
+        )
+    }
+    let seen_paths: Vec<str> = []
+    let seen_destinations: Vec<str> = []
+    for file in manifest.files {
+        match bluestar.services.emulator_dlc.normalize_relative(file.path) {
+            .Some(_) => {}
+            .None => {
+                fail fail_with(
+                    "unsafe_path",
+                    "payload path '${file.path}' is not a safe relative path",
+                )
+            }
+        }
+        if !is_sha256_hex(file.sha256) {
+            fail fail_with(
+                "invalid_hash",
+                "payload file '${file.path}' has no canonical sha256 pin",
+            )
+        }
+        if contains_ci(seen_paths, file.path) {
+            fail fail_with(
+                "duplicate_entry",
+                "payload file '${file.path}' appears twice in the manifest",
+            )
+        }
+        seen_paths.push(file.path.clone())
+        for destination in file.destinations {
+            match bluestar.services.emulator_dlc.normalize_relative(destination) {
+                .Some(_) => {}
+                .None => {
+                    fail fail_with(
+                        "unsafe_path",
+                        "payload destination '${destination}' is not a safe relative path",
+                    )
+                }
+            }
+            if bluestar.services.emulator_dlc.is_shortcut_script(destination) {
+                fail fail_with(
+                    "shortcut_script",
+                    "refusing to deploy a Steam shortcut script into the game: '${destination}'",
+                )
+            }
+            if lower(leaf_of(destination)).starts_with("configure_lan_firewall") {
+                fail fail_with(
+                    "firewall_helper_in_game",
+                    "the firewall helper lives outside the game directory: '${destination}'",
+                )
+            }
+            if contains_ci(seen_destinations, destination) {
+                fail fail_with(
+                    "duplicate_entry",
+                    "payload destination '${destination}' is claimed twice",
+                )
+            }
+            seen_destinations.push(destination.clone())
+        }
+    }
+    let seen_tools: Vec<str> = []
+    for tool in manifest.tools {
+        if tool.name.trim().len() == 0 || !is_sha256_hex(tool.sha256) {
+            fail fail_with(
+                "invalid_hash",
+                "external tool '${tool.name}' has no canonical sha256 pin",
+            )
+        }
+        if contains_ci(seen_tools, tool.name) {
+            fail fail_with(
+                "duplicate_entry",
+                "external tool '${tool.name}' appears twice in the manifest",
+            )
+        }
+        seen_tools.push(tool.name.clone())
+    }
+}
+
+/// Manifest file entry by package path, case-insensitively.
+pub fn manifest_file(
+    manifest: PayloadManifest,
+    path: str,
+) -> Option<PayloadFileEntry> {
+    for file in manifest.files {
+        if eq_ci(file.path, path) {
+            return .Some(file.clone())
+        }
+    }
+    .None
+}
+
+/// Manifest file entry by product folder + leaf name, the layout the
+/// suite ships (`bin/online/steam_api64.dll`, `bin/lan/...`). Falls
+/// back to a bare leaf match when the package is flat.
+pub fn manifest_product_file(
+    manifest: PayloadManifest,
+    product_dir: str,
+    leaf: str,
+) -> Option<PayloadFileEntry> {
+    for file in manifest.files {
+        if eq_ci(leaf_of(file.path), leaf)
+            && lower(file.path).contains("/${lower(product_dir)}/") {
+            return .Some(file.clone())
+        }
+    }
+    for file in manifest.files {
+        if eq_ci(leaf_of(file.path), leaf) {
+            return .Some(file.clone())
+        }
+    }
+    .None
+}
+
+/// Manifest tool entry by name, case-insensitively.
+pub fn manifest_tool(
+    manifest: PayloadManifest,
+    name: str,
+) -> Option<PayloadToolEntry> {
+    for tool in manifest.tools {
+        if eq_ci(tool.name, name) {
+            return .Some(tool.clone())
+        }
+    }
+    .None
+}
+
+/// One verification line: expected pin versus what was found.
+/// `actual_sha256` is `None` when the file/hash was not provided.
+pub struct PayloadCheck {
+    pub path: str
+    pub expected_sha256: str
+    pub actual_sha256: Option<str>
+    pub ok: bool
+}
+
+/// Pure verification against caller-provided hashes
+/// (`(path, sha256)` pairs, e.g. from a download digest or a prior
+/// scan). Reports every manifest file; use
+/// `ensure_payload_hashes` for the refusing variant.
+pub fn verify_payload_hashes(
+    manifest: PayloadManifest,
+    provided: Vec<(str, str)>,
+) -> Vec<PayloadCheck> {
+    let checks: Vec<PayloadCheck> = []
+    for file in manifest.files {
+        let actual: Option<str> = .None
+        for pair in provided {
+            if eq_ci(pair.0, file.path) {
+                actual = .Some(lower(pair.1.trim()))
+                break
+            }
+        }
+        let ok = match actual {
+            .Some(found) => found == file.sha256
+            .None => false
+        }
+        checks.push(PayloadCheck {
+            path: file.path.clone(),
+            expected_sha256: file.sha256.clone(),
+            actual_sha256: actual,
+            ok: ok,
+        })
+    }
+    move checks
+}
+
+/// Refusing variant: the first missing or mismatching hash is a
+/// structured error. A payload that does not verify is never
+/// deployed "anyway" — that is the whole point of the pin.
+pub fn ensure_payload_hashes(
+    manifest: PayloadManifest,
+    provided: Vec<(str, str)>,
+) fails { SuiteError } {
+    validate_payload_manifest(manifest)?
+    for check in verify_payload_hashes(manifest, provided) {
+        if !check.ok {
+            match check.actual_sha256 {
+                .Some(actual) => {
+                    fail fail_with(
+                        "payload_hash_mismatch",
+                        "payload '${check.path}' sha256 mismatch: expected ${check.expected_sha256}, got ${actual}",
+                    )
+                }
+                .None => {
+                    fail fail_with(
+                        "payload_missing",
+                        "payload '${check.path}' was not provided for verification",
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Verification against the filesystem: reads each manifest file
+/// under `root`, checks size and SHA-256. Missing files report
+/// `ok = false` with no actual hash instead of failing the report.
+pub fn verify_payload_on_fs(
+    separator: str,
+    root: str,
+    manifest: PayloadManifest,
+) -> Vec<PayloadCheck> needs { std.sys.Fs } {
+    let checks: Vec<PayloadCheck> = []
+    for file in manifest.files {
+        let path = under(separator, root, file.path)
+        match read_bytes_opt(path) {
+            .Some(bytes) => {
+                let actual = sha256_hex(bytes)
+                checks.push(PayloadCheck {
+                    path: file.path.clone(),
+                    expected_sha256: file.sha256.clone(),
+                    actual_sha256: .Some(actual.clone()),
+                    ok: actual == file.sha256
+                        && bytes.len() == file.size,
+                })
+            }
+            .None => {
+                checks.push(PayloadCheck {
+                    path: file.path.clone(),
+                    expected_sha256: file.sha256.clone(),
+                    actual_sha256: .None,
+                    ok: false,
+                })
+            }
+        }
+    }
+    move checks
+}
+
+/// Refusing filesystem variant of `verify_payload_on_fs`.
+pub fn ensure_payload_on_fs(
+    separator: str,
+    root: str,
+    manifest: PayloadManifest,
+) needs { std.sys.Fs } fails { SuiteError } {
+    validate_payload_manifest(manifest)?
+    for check in verify_payload_on_fs(separator, root, manifest) {
+        if !check.ok {
+            match check.actual_sha256 {
+                .Some(actual) => {
+                    fail fail_with(
+                        "payload_hash_mismatch",
+                        "payload '${check.path}' under '${root}' sha256 mismatch: expected ${check.expected_sha256}, got ${actual}",
+                    )
+                }
+                .None => {
+                    fail fail_with(
+                        "payload_missing",
+                        "payload '${check.path}' is missing under '${root}'",
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Content-addressed cache location for a digest:
+/// `<root>/sha256/<first-two>/<full-hash>`. The path is derived from
+/// the hash alone, so a cache entry can never be confused with a
+/// different payload and `version.txt`-style metadata is never the
+/// proof of integrity.
+pub fn cache_path_for_hash(
+    separator: str,
+    cache_root: str,
+    sha256: str,
+) -> str fails { SuiteError } {
+    if !is_sha256_hex(sha256) {
+        fail fail_with(
+            "invalid_hash",
+            "'${sha256}' is not a canonical sha256 digest",
+        )
+    }
+    let shard = sha256[0..2].clone()
+    under(separator, cache_root, "sha256/${shard}/${sha256}")
+}
+
+/// Stores verified bytes in the content-addressed cache and returns
+/// their path. Bytes that do not match `expected_sha256` are refused
+/// before anything is written; an existing entry is re-verified and
+/// never overwritten (a corrupt entry is an error, not silently
+/// replaced, so the caller decides).
+pub fn put_in_cache(
+    separator: str,
+    cache_root: str,
+    bytes: Vec<u8>,
+    expected_sha256: str,
+) -> str needs { std.sys.Fs } fails { SuiteError } {
+    let actual = sha256_hex(bytes.clone())
+    if actual != expected_sha256 {
+        fail fail_with(
+            "payload_hash_mismatch",
+            "refusing to cache bytes with sha256 ${actual}; expected ${expected_sha256}",
+        )
+    }
+    let path = cache_path_for_hash(separator, cache_root, expected_sha256)?
+    match read_bytes_opt(path) {
+        .Some(existing) => {
+            if sha256_hex(existing) != expected_sha256 {
+                fail fail_with(
+                    "cache_corrupt",
+                    "cache entry '${path}' does not match its content address",
+                )
+            }
+            return path
+        }
+        .None => {}
+    }
+    let shard = expected_sha256[0..2].clone()
+    make_dirs(under(separator, cache_root, "sha256/${shard}"))?
+    write_bytes(path, bytes)?
+    move path
+}
+
+/// Reads a cache entry by digest, verifying the bytes against the
+/// address before returning them. `None` when absent; a corrupt
+/// entry is a structured error, never served.
+pub fn read_from_cache(
+    separator: str,
+    cache_root: str,
+    sha256: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { SuiteError } {
+    let path = cache_path_for_hash(separator, cache_root, sha256)?
+    match read_bytes_opt(path) {
+        .Some(bytes) => {
+            if sha256_hex(bytes.clone()) != sha256 {
+                fail fail_with(
+                    "cache_corrupt",
+                    "cache entry '${path}' does not match its content address",
+                )
+            }
+            .Some(bytes)
+        }
+        .None => .None
+    }
+}
+
+/// Contract for one Import DLCs payload family (Smoke/Cream for
+/// Steam, XStore for MS Store, Scream for Epic/EOS): the files a
+/// pinned package must contain and the configs it generates. The
+/// manifest still supplies the actual hashes and pinned origin; this
+/// is the layout half of the contract, so a package missing its x86
+/// DLL or config template is refused before deploy.
+pub struct DlcToolContract {
+    pub tool: str
+    pub display_name: str
+    pub required_files: Vec<str>
+    pub config_files: Vec<str>
+    pub capability: OsCapability
+}
+
+/// The four Import DLCs payload contracts. Display names keep the
+/// product name first; pair with `import_dlcs_disclaimer` wherever
+/// they are shown.
+pub fn dlc_tool_contracts() -> Vec<DlcToolContract> {
+    [
+        DlcToolContract {
+            tool: "smokeapi",
+            display_name: "Import DLCs (SmokeAPI)",
+            required_files: ["smoke64.dll", "smoke32.dll"],
+            config_files: ["cream_api.ini", "smoke.config.zon"],
+            capability: .Windows,
+        },
+        DlcToolContract {
+            tool: "creamapi",
+            display_name: "Import DLCs (CreamAPI)",
+            required_files: ["steam_api64.dll", "steam_api.dll"],
+            config_files: ["cream_api.ini"],
+            capability: .Windows,
+        },
+        DlcToolContract {
+            tool: "xstore",
+            display_name: "Import DLCs (XStore)",
+            required_files: ["XGameRuntime.dll"],
+            config_files: ["xstore_unlocker.ini"],
+            capability: .Windows,
+        },
+        DlcToolContract {
+            tool: "screamapi",
+            display_name: "Import DLCs (ScreamAPI)",
+            required_files: [
+                "EOSSDK-Win64-Shipping.dll", "EOSSDK-Win32-Shipping.dll",
+            ],
+            config_files: ["ScreamAPI.config.json"],
+            capability: .Windows,
+        },
+    ]
+}
+
+/// Contract lookup by tool name (`smokeapi`, `creamapi`, `xstore`,
+/// `screamapi`).
+pub fn dlc_tool_contract(tool: str) -> Option<DlcToolContract> {
+    for contract in dlc_tool_contracts() {
+        if eq_ci(contract.tool, tool) {
+            return .Some(contract.clone())
+        }
+    }
+    .None
+}
+
+/// Ownership disclaimer that must accompany every Import DLCs
+/// surface, delegated to the product strings.
+pub fn import_dlcs_disclaimer(locale: bluestar.core.dlc.Locale) -> str {
+    bluestar.core.dlc.disclaimer(locale)
+}
+
+/// Checks a manifest actually carries a DLC tool contract: a tool
+/// pin under the contract name and every required file present by
+/// leaf name. Returns the pin for plan steps to reference.
+pub fn ensure_dlc_tool_in_manifest(
+    manifest: PayloadManifest,
+    tool: str,
+) -> PayloadToolEntry fails { SuiteError } {
+    let contract = match dlc_tool_contract(tool) {
+        .Some(found) => found
+        .None => {
+            fail fail_with(
+                "unknown_dlc_tool",
+                "no Import DLCs contract for tool '${tool}'",
+            )
+        }
+    }
+    for required in contract.required_files {
+        let present = false
+        for file in manifest.files {
+            if eq_ci(leaf_of(file.path), required) {
+                present = true
+                break
+            }
+        }
+        if !present {
+            fail fail_with(
+                "payload_missing",
+                "${contract.display_name} package is missing required file '${required}'",
+            )
+        }
+    }
+    match manifest_tool(manifest, contract.tool) {
+        .Some(pin) => pin
+        .None => {
+            fail fail_with(
+                "missing_tool_pin",
+                "${contract.display_name} has no sha256 tool pin in the manifest",
+            )
+        }
+    }
+}
+
+// ── Typed suite plan ─────────────────────────────────────────────────
+
+/// Step kinds of the canonical suite plan (contract section 14.1).
+/// `ExternalTool` and `FirewallRules` are declarative: they name the
+/// tool, its pinned hash and its argv, and an executor elsewhere
+/// runs them. This module never spawns a process.
+@derive(Copy, Eq, Show)
+pub enum StepKind {
+    Snapshot
+    Detect
+    EnsurePayload
+    BackupFile
+    DeployFile
+    DeployTree
+    WriteText
+    IniPatch
+    BytePatch
+    ExternalTool
+    FirewallRules
+    Verify
+    RestoreSaves
+    RemoveKnownArtifact
+}
+
+pub fn StepKind.id(kind: StepKind) -> str {
+    match kind {
+        .Snapshot => "snapshot"
+        .Detect => "detect"
+        .EnsurePayload => "ensure-payload"
+        .BackupFile => "backup-file"
+        .DeployFile => "deploy-file"
+        .DeployTree => "deploy-tree"
+        .WriteText => "write-text"
+        .IniPatch => "ini-patch"
+        .BytePatch => "byte-patch"
+        .ExternalTool => "external-tool"
+        .FirewallRules => "firewall-rules"
+        .Verify => "verify"
+        .RestoreSaves => "restore-saves"
+        .RemoveKnownArtifact => "remove-known-artifact"
+    }
+}
+
+/// Failure severity of a step, declared up front. `Warning` means
+/// the executor may continue past a failure only by recording it in
+/// the outcome; it never turns a failed external exit code into
+/// success (see `check_external_exit`).
+@derive(Copy, Eq, Show)
+pub enum Severity {
+    Fatal
+    Warning
+}
+
+pub fn Severity.id(severity: Severity) -> str {
+    match severity {
+        .Fatal => "fatal"
+        .Warning => "warning"
+    }
+}
+
+/// One declared filesystem effect of a step: `read`, `create`,
+/// `modify` or `delete` on a game-relative path, with the expected
+/// resulting SHA-256 when the content is pinned.
+pub struct StepEffect {
+    pub path: str
+    pub action: str
+    pub sha256: Option<str>
+}
+
+/// One typed plan step. `id` is stable across dry-run and real runs
+/// and across redeploys of the same detection, so journals and
+/// tests can diff plans. `compensation` describes the rollback for
+/// this step in words the executor/journal can act on.
+pub struct PlanStep {
+    pub id: str
+    pub kind: StepKind
+    pub title: str
+    pub preconditions: Vec<str>
+    pub effects: Vec<StepEffect>
+    pub severity: Severity
+    pub capability: OsCapability
+    pub compensation: str
+    pub tool_name: Option<str>
+    pub tool_sha256: Option<str>
+    pub argv: Vec<str>
+}
+
+/// An ordered suite plan. Dry-run is the identical plan stamped
+/// `dry_run = true`: same step ids, same order, same effects, so a
+/// preview cannot diverge from the real run.
+pub struct SuitePlan {
+    pub operation: str
+    pub product_id: str
+    pub suite_version: str
+    pub dry_run: bool
+    pub steps: Vec<PlanStep>
+}
+
+/// Step ids in plan order — the fixture-friendly plan fingerprint.
+pub fn plan_step_ids(plan: SuitePlan) -> Vec<str> {
+    let ids: Vec<str> = []
+    for step in plan.steps {
+        ids.push(step.id.clone())
+    }
+    move ids
+}
+
+/// Deterministic text rendering of a plan, for dry-run display and
+/// journal diffs. One line per step, effects indented below.
+pub fn render_plan(plan: SuitePlan) -> str {
+    let mode = if plan.dry_run { "dry-run" } else { "apply" }
+    let text = "plan ${plan.operation} ${plan.product_id} suite ${plan.suite_version} (${mode})\n"
+    for step in plan.steps {
+        text.push(
+            "- ${step.id} [${step.kind.id()}/${step.severity.id()}/${step.capability.id()}] ${step.title}\n",
+        )
+        for effect in step.effects {
+            match effect.sha256 {
+                .Some(hash) => {
+                    text.push("    ${effect.action} ${effect.path} sha256=${hash}\n")
+                }
+                .None => {
+                    text.push("    ${effect.action} ${effect.path}\n")
+                }
+            }
+        }
+    }
+    move text
+}
+
+/// The external-step contract: any exit code != 0 is a structured
+/// error naming the step and tool, whatever the step severity. The
+/// executor decides from severity whether the plan may continue,
+/// but the failure is recorded as a failure — never the .NET
+/// behaviour of logging a warning and returning success.
+pub fn check_external_exit(
+    step: PlanStep,
+    exit_code: u64,
+) fails { SuiteError } {
+    if exit_code != 0 {
+        let tool = step.tool_name ?? step.kind.id()
+        fail fail_with(
+            "external_tool_failed",
+            "step '${step.id}' (${tool}) exited with code ${exit_code}",
+        )
+    }
+}
+
+priv fn slug(path: str) -> str {
+    if path.len() == 0 {
+        return "root"
+    }
+    let out = ""
+    for i in 0..path.len() {
+        let byte = path.byte(i)
+        let alnum = (byte >= 48 && byte <= 57)
+            || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122)
+        if alnum {
+            out.push_byte(byte & 127)
+        } else if out.len() > 0 && !out.ends_with("-") {
+            out.push("-")
+        }
+    }
+    let lowered = lower(out)
+    if lowered.ends_with("-") {
+        return lowered[0..lowered.len() - 1].clone()
+    }
+    move lowered
+}
+
+priv fn effect(path: str, action: str, sha256: Option<str>) -> StepEffect {
+    StepEffect {
+        path: path.clone(),
+        action: action.clone(),
+        sha256: sha256.clone(),
+    }
+}
+
+priv fn base_step(id: str, kind: StepKind, title: str) -> PlanStep {
+    PlanStep {
+        id: id.clone(),
+        kind: kind,
+        title: title.clone(),
+        preconditions: [],
+        effects: [],
+        severity: .Fatal,
+        capability: .Any,
+        compensation: "none needed",
+        tool_name: .None,
+        tool_sha256: .None,
+        argv: [],
+    }
+}
+
+priv fn join_rel(dir: str, leaf: str) -> str {
+    if dir.len() == 0 {
+        return leaf.clone()
+    }
+    "${dir}/${leaf}"
+}
+
+priv fn require_product_file(
+    manifest: PayloadManifest,
+    product_dir: str,
+    leaf: str,
+) -> PayloadFileEntry fails { SuiteError } {
+    match manifest_product_file(manifest, product_dir, leaf) {
+        .Some(entry) => entry
+        .None => {
+            fail fail_with(
+                "payload_missing",
+                "suite payload has no '${leaf}' for product folder '${product_dir}'",
+            )
+        }
+    }
+}
+
+priv fn require_tool(
+    manifest: PayloadManifest,
+    name: str,
+) -> PayloadToolEntry fails { SuiteError } {
+    match manifest_tool(manifest, name) {
+        .Some(pin) => pin
+        .None => {
+            fail fail_with(
+                "missing_tool_pin",
+                "external tool '${name}' has no sha256 pin in the manifest; refusing to plan it unpinned",
+            )
+        }
+    }
+}
+
+/// Inputs for a deploy plan. Detection and payload arrive as data;
+/// identity, AppIDs and DLC selection are explicit, never read from
+/// the registry, the network or the environment by the planner.
+pub struct DeployPlanRequest {
+    pub option: bluestar.core.emulator.EmulatorOption
+    pub detection: Detection
+    pub manifest: PayloadManifest
+    pub real_app_id: u64
+    pub user_name: str
+    pub listen_port: u64
+    /// `all`, `none` or `custom`.
+    pub dlc_mode: str
+    pub dlc_ids: Vec<u64>
+    pub dlc_method: bluestar.services.emulator_dlc.DlcMethod
+    pub include_dlc_subplan: bool
+    pub include_firewall: bool
+    pub include_directx: bool
+    /// Photon Fusion/Voice AppID GUID to byte-patch into `level0`;
+    /// `None` leaves the game's own GUID alone.
+    pub photon_app_id: Option<str>
+    pub os: bluestar.platform.TargetOs
+    pub dry_run: bool
+}
+
+priv fn dlc_value(request: DeployPlanRequest) -> str {
+    match lower(request.dlc_mode.trim()) {
+        "none" => "none"
+        "custom" => {
+            let ids: Vec<str> = []
+            for id in request.dlc_ids {
+                ids.push("${id}")
+            }
+            if ids.len() == 0 { "none" } else { std.text.join(ids, ",") }
+        }
+        _ => "all"
+    }
+}
+
+/// Builds the canonical deploy plan for one product over one
+/// detection, in the contract order: snapshot, detect, ensure
+/// payload, SteamStub (external, Windows), steam_api backup/swap per
+/// plugin dir, winmm/FusionShared, steam_settings + ReFix.ini,
+/// engine steps (appid, level0 byte patch, Unity IL external,
+/// BepInEx), EOS/Redbone, EAC/winhttp, mods, DirectX (external),
+/// Import DLCs subplan, firewall (declarative), verify.
+///
+/// Windows-only external steps are included only for a Windows
+/// target; on Linux the same plan simply has no SteamStub/IL/
+/// DirectX/firewall steps (the shell suite never had them). Every
+/// external step carries its pinned tool hash from the manifest or
+/// planning fails — an unpinned tool is never planned.
+pub fn build_deploy_plan(
+    request: DeployPlanRequest,
+) -> SuitePlan fails { SuiteError } {
+    validate_payload_manifest(request.manifest)?
+    let dlc_mode = lower(request.dlc_mode.trim())
+    if dlc_mode != "all" && dlc_mode != "none" && dlc_mode != "custom" {
+        fail fail_with(
+            "invalid_dlc_mode",
+            "dlc_mode must be all, none or custom, not '${request.dlc_mode}'",
+        )
+    }
+    let option = request.option
+    let detection = request.detection
+    let manifest = request.manifest
+    let product_dir = option.payload_dir()
+    let windows = request.os is .Windows
+    let mask = option.mask_app_id(request.real_app_id)
+    let steps: Vec<PlanStep> = []
+
+    let snapshot = base_step(
+        "snapshot", .Snapshot, "Snapshot the game tree (paths, sizes, markers)",
+    )
+    snapshot.effects.push(effect(".", "read", .None))
+    steps.push(snapshot)
+
+    let detect_step = base_step(
+        "detect",
+        .Detect,
+        "Detect engine=${detection.engine.id()} store=${detection.store.id()} arch=${detection.arch.id()} exe=${detection.exe_path ?? "(none)"}",
+    )
+    detect_step.preconditions.push("snapshot taken")
+    steps.push(detect_step)
+
+    let ensure = base_step(
+        "ensure-payload",
+        .EnsurePayload,
+        "Verify suite ${manifest.suite_version} payload from pinned origin ${manifest.origin}",
+    )
+    ensure.preconditions.push("manifest validated; origin pinned")
+    for file in manifest.files {
+        ensure.effects.push(effect(file.path, "read", .Some(file.sha256.clone())))
+    }
+    ensure.compensation = "keep the previously verified cache; deploy nothing"
+    steps.push(ensure)
+
+    // SteamStub: backup is a file step, unpacking is external.
+    if windows && detection.steam_stub_suspected {
+        match detection.exe_path {
+            .Some(exe) => {
+                let backup_name = "${game_name_from_exe(detection.exe_path)}.steamstub.exe"
+                let backup_path = join_rel(detection.exe_dir, backup_name)
+                let backup = base_step(
+                    "steamstub.backup",
+                    .BackupFile,
+                    "Back up SteamStub-protected executable before unpacking",
+                )
+                backup.preconditions.push("backup does not exist yet")
+                backup.effects.push(effect(exe, "read", .None))
+                backup.effects.push(effect(backup_path, "create", .None))
+                backup.compensation = "delete the backup; original untouched"
+                steps.push(backup)
+                let pin = require_tool(manifest, "steamless")?
+                let unpack = base_step(
+                    "steamstub.unpack",
+                    .ExternalTool,
+                    "Unpack SteamStub with Steamless (external, never run by the planner)",
+                )
+                unpack.capability = .Windows
+                unpack.tool_name = .Some(pin.name.clone())
+                unpack.tool_sha256 = .Some(pin.sha256.clone())
+                unpack.argv = [pin.name.clone(), exe.clone()]
+                unpack.preconditions.push("tool bytes match the pinned sha256")
+                unpack.preconditions.push("exit code != 0 is a structured error")
+                unpack.effects.push(effect(exe, "modify", .None))
+                unpack.compensation = "restore the executable from ${backup_path}"
+                steps.push(unpack)
+            }
+            .None => {}
+        }
+    }
+
+    // steam_api backup/swap per plugin dir, x64 then x86.
+    let proxy64 = require_product_file(manifest, product_dir, "steam_api64.dll")?
+    for dir in detection.plugin_dirs_x64 {
+        let live = join_rel(dir, "steam_api64.dll")
+        if contains_ci(detection.files, live) {
+            let backup = base_step(
+                "steam-api.backup.${slug(dir)}",
+                .BackupFile,
+                "Back up original steam_api64.dll in ${dir}",
+            )
+            backup.preconditions.push("steam_api64_original.dll not overwritten if present")
+            backup.effects.push(effect(live, "read", .None))
+            backup.effects.push(effect(
+                join_rel(dir, "steam_api64_original.dll"), "create", .None,
+            ))
+            backup.compensation = "delete the backup only if this run created it"
+            steps.push(backup)
+        }
+        let deploy = base_step(
+            "steam-api.deploy.${slug(dir)}",
+            .DeployFile,
+            "Deploy ${option.display_name()} steam_api64.dll proxy to ${dir}",
+        )
+        deploy.preconditions.push("payload verified against the manifest")
+        deploy.effects.push(effect(live, "modify", .Some(proxy64.sha256.clone())))
+        deploy.compensation = "restore steam_api64_original.dll over the proxy"
+        steps.push(deploy)
+        if option.is_lan() {
+            match manifest_product_file(manifest, product_dir, "refix_steamhost64.exe") {
+                .Some(host) => {
+                    let host_step = base_step(
+                        "steamhost.deploy.${slug(dir)}",
+                        .DeployFile,
+                        "Deploy LAN steamhost next to the proxy in ${dir}",
+                    )
+                    host_step.effects.push(effect(
+                        join_rel(dir, "refix_steamhost64.exe"),
+                        "create",
+                        .Some(host.sha256.clone()),
+                    ))
+                    host_step.compensation = "remove refix_steamhost64.exe"
+                    steps.push(host_step)
+                }
+                .None => {}
+            }
+        }
+    }
+    if detection.plugin_dirs_x86.len() > 0 {
+        let proxy86 = require_product_file(manifest, product_dir, "steam_api.dll")?
+        for dir in detection.plugin_dirs_x86 {
+            let live = join_rel(dir, "steam_api.dll")
+            if contains_ci(detection.files, live) {
+                let backup = base_step(
+                    "steam-api-x86.backup.${slug(dir)}",
+                    .BackupFile,
+                    "Back up original steam_api.dll in ${dir}",
+                )
+                backup.effects.push(effect(live, "read", .None))
+                backup.effects.push(effect(
+                    join_rel(dir, "steam_api_original.dll"), "create", .None,
+                ))
+                backup.compensation = "delete the backup only if this run created it"
+                steps.push(backup)
+            }
+            let deploy = base_step(
+                "steam-api-x86.deploy.${slug(dir)}",
+                .DeployFile,
+                "Deploy ${option.display_name()} steam_api.dll proxy to ${dir}",
+            )
+            deploy.effects.push(effect(live, "modify", .Some(proxy86.sha256.clone())))
+            deploy.compensation = "restore steam_api_original.dll over the proxy"
+            steps.push(deploy)
+        }
+    }
+
+    // Goldberg interface generation is an external Windows tool.
+    if windows && option.is_lan() {
+        let pin = require_tool(manifest, "generate-interfaces")?
+        let interfaces = base_step(
+            "goldberg.interfaces",
+            .ExternalTool,
+            "Generate steam_interfaces.txt from the original DLL (external)",
+        )
+        interfaces.capability = .Windows
+        interfaces.severity = .Warning
+        interfaces.tool_name = .Some(pin.name.clone())
+        interfaces.tool_sha256 = .Some(pin.sha256.clone())
+        interfaces.argv = [pin.name.clone(), "steam_api64_original.dll"]
+        interfaces.preconditions.push("tool bytes match the pinned sha256")
+        interfaces.preconditions.push("exit code != 0 is a structured error, recorded even at warning severity")
+        interfaces.effects.push(effect(
+            join_rel(detection.exe_dir, "steam_settings/steam_interfaces.txt"),
+            "create",
+            .None,
+        ))
+        interfaces.compensation = "remove the generated steam_interfaces.txt"
+        steps.push(interfaces)
+    }
+
+    // winmm hook: online product, Godot and Unreal need it in exe dir.
+    let needs_winmm = (option is .Valve)
+        || detection.engine is .Godot
+        || detection.engine is .Unreal
+    if needs_winmm && !(detection.arch is .X86) {
+        let winmm = require_product_file(manifest, product_dir, "winmm.dll")?
+        let live = join_rel(detection.exe_dir, "winmm.dll")
+        if contains_ci(detection.files, live) {
+            let backup = base_step(
+                "winmm.backup", .BackupFile, "Back up existing winmm.dll",
+            )
+            backup.effects.push(effect(live, "read", .None))
+            backup.effects.push(effect(
+                join_rel(detection.exe_dir, "winmm_o.dll"), "create", .None,
+            ))
+            backup.compensation = "delete winmm_o.dll only if this run created it"
+            steps.push(backup)
+        }
+        let deploy = base_step(
+            "winmm.deploy", .DeployFile, "Deploy winmm.dll hook next to the executable",
+        )
+        deploy.effects.push(effect(live, "modify", .Some(winmm.sha256.clone())))
+        deploy.compensation = "restore winmm_o.dll, or remove the hook if there was none"
+        steps.push(deploy)
+    }
+
+    if detection.topology.has_fusion {
+        match manifest_product_file(manifest, "online", "ReFixFusionShared.exe") {
+            .Some(server) => {
+                let fusion = base_step(
+                    "fusion-shared.deploy",
+                    .DeployTree,
+                    "Deploy FusionShared server tree for Photon Fusion",
+                )
+                fusion.effects.push(effect(
+                    join_rel(detection.exe_dir, "ReFix/FusionShared"),
+                    "create",
+                    .Some(server.sha256.clone()),
+                ))
+                fusion.compensation = "remove ReFix/FusionShared"
+                steps.push(fusion)
+            }
+            .None => {}
+        }
+    }
+
+    // LAN identity/settings, then ReFix.ini for every product.
+    if option.is_lan() {
+        let settings_dirs = detection.plugin_dirs_x64.clone()
+        if !contains_ci(settings_dirs, detection.exe_dir) {
+            settings_dirs.push(detection.exe_dir.clone())
+        }
+        for dir in settings_dirs {
+            let settings = base_step(
+                "steam-settings.${slug(dir)}",
+                .WriteText,
+                "Write Goldberg steam_settings identity in ${dir}",
+            )
+            let base = join_rel(dir, "steam_settings")
+            settings.effects.push(effect("${base}/steam_appid.txt", "create", .None))
+            settings.effects.push(effect("${base}/force_account_name.txt", "create", .None))
+            settings.effects.push(effect("${base}/force_listen_port.txt", "create", .None))
+            settings.effects.push(effect("${base}/local_save.txt", "create", .None))
+            settings.effects.push(effect("${base}/configs.user.ini", "create", .None))
+            settings.effects.push(effect("${base}/configs.main.ini", "create", .None))
+            settings.effects.push(effect("${base}/configs.app.ini", "create", .None))
+            settings.preconditions.push("user saves under saves/ are preserved, never deleted")
+            settings.compensation = "remove only the identity files this step wrote"
+            steps.push(settings)
+        }
+    }
+
+    let ini = base_step(
+        "refix-ini.patch",
+        .IniPatch,
+        "Patch ReFix.ini (Mode=${option.ini_online_mode()}, mask AppID ${mask}, Import DLCs=${dlc_value(request)})",
+    )
+    ini.preconditions.push("unknown ReFix.ini keys and comments are preserved")
+    if dlc_mode != "none" {
+        ini.preconditions.push(
+            "Import DLCs / Importar DLCs disclaimer accepted: ${import_dlcs_disclaimer(.En)}",
+        )
+    }
+    ini.effects.push(effect(
+        join_rel(detection.exe_dir, "ReFix.ini"), "modify", .None,
+    ))
+    ini.compensation = "restore the previous ReFix.ini values from the journal"
+    steps.push(ini)
+
+    let appid = base_step(
+        "steam-appid.write",
+        .WriteText,
+        "Write steam_appid.txt with mask AppID ${mask}",
+    )
+    appid.effects.push(effect(
+        join_rel(detection.exe_dir, "steam_appid.txt"), "create", .None,
+    ))
+    if detection.engine is .Unreal || detection.engine is .Native
+        || detection.engine is .Source {
+        appid.effects.push(effect("steam_appid.txt", "create", .None))
+    }
+    appid.compensation = "restore the previous steam_appid.txt content"
+    steps.push(appid)
+
+    // Engine-specific steps.
+    if detection.engine is .UnityMono || detection.engine is .UnityIl2Cpp {
+        match request.photon_app_id {
+            .Some(guid) => {
+                if guid.len() == 36 {
+                    let level0 = ""
+                    for file in detection.files {
+                        if eq_ci(leaf_of(file), "level0") {
+                            level0 = file.clone()
+                            break
+                        }
+                    }
+                    if level0.len() > 0 {
+                        let backup = base_step(
+                            "unity.level0.backup",
+                            .BackupFile,
+                            "Back up level0 before the Photon AppID byte patch",
+                        )
+                        backup.effects.push(effect(level0, "read", .None))
+                        backup.effects.push(effect(
+                            "${level0}.original", "create", .None,
+                        ))
+                        backup.compensation = "delete level0.original if this run created it"
+                        steps.push(backup)
+                        let patch = base_step(
+                            "unity.level0.byte-patch",
+                            .BytePatch,
+                            "Patch Photon AppID GUID bytes in level0",
+                        )
+                        patch.preconditions.push("existing GUID pattern matches at the patch offset")
+                        patch.effects.push(effect(level0, "modify", .None))
+                        patch.compensation = "restore level0 from level0.original"
+                        steps.push(patch)
+                    }
+                }
+            }
+            .None => {}
+        }
+        if windows && detection.engine is .UnityMono {
+            let pin = require_tool(manifest, "mono-cecil")?
+            let il = base_step(
+                "unity.il-patch",
+                .ExternalTool,
+                "Patch Unity Mono assemblies (Steamworks.NET/Assembly-CSharp) with Mono.Cecil (external)",
+            )
+            il.capability = .Windows
+            il.tool_name = .Some(pin.name.clone())
+            il.tool_sha256 = .Some(pin.sha256.clone())
+            il.argv = [pin.name.clone(), "Managed"]
+            il.preconditions.push("tool bytes match the pinned sha256")
+            il.preconditions.push("exit code != 0 is a structured error")
+            il.preconditions.push(".orig backups created before any assembly is rewritten")
+            il.effects.push(effect(
+                join_rel(detection.exe_dir, "Managed"), "modify", .None,
+            ))
+            il.compensation = "restore patched assemblies from their .orig backups"
+            steps.push(il)
+        }
+        if detection.topology.has_photon {
+            match manifest_product_file(manifest, "bepinex", "UniversalPhotonFix.dll") {
+                .Some(plugin) => {
+                    let bepinex = base_step(
+                        "unity.bepinex.deploy",
+                        .DeployTree,
+                        "Deploy BepInEx + UniversalPhotonFix for Photon",
+                    )
+                    bepinex.effects.push(effect(
+                        join_rel(detection.exe_dir, "BepInEx"), "create",
+                        .Some(plugin.sha256.clone()),
+                    ))
+                    bepinex.effects.push(effect(
+                        join_rel(detection.exe_dir, "winhttp.dll"), "create", .None,
+                    ))
+                    bepinex.compensation = "remove only the BepInEx files this step deployed"
+                    steps.push(bepinex)
+                }
+                .None => {}
+            }
+        }
+    }
+    if detection.engine is .Source {
+        let copy = base_step(
+            "source.refix-ini.copy",
+            .DeployFile,
+            "Copy ReFix.ini into bin/ for the Source engine",
+        )
+        copy.preconditions.push("bin/ReFix.ini does not exist yet")
+        copy.effects.push(effect("bin/ReFix.ini", "create", .None))
+        copy.compensation = "remove bin/ReFix.ini"
+        steps.push(copy)
+    }
+
+    // EOS / Redbone proxy swap.
+    if detection.has_eos && detection.eos_dirs.len() > 0 {
+        let eos = require_product_file(
+            manifest, product_dir, "EOSSDK-Win64-Shipping.dll",
+        )?
+        for dir in detection.eos_dirs {
+            let live = join_rel(dir, "EOSSDK-Win64-Shipping.dll")
+            if contains_ci(detection.files, live) {
+                let backup = base_step(
+                    "eos.backup.${slug(dir)}",
+                    .BackupFile,
+                    "Back up original EOSSDK-Win64-Shipping.dll in ${dir}",
+                )
+                backup.effects.push(effect(live, "read", .None))
+                backup.effects.push(effect(
+                    join_rel(dir, "EOSSDK_original.dll"), "create", .None,
+                ))
+                backup.compensation = "delete EOSSDK_original.dll only if this run created it"
+                steps.push(backup)
+            }
+            let deploy = base_step(
+                "eos.deploy.${slug(dir)}",
+                .DeployFile,
+                "Deploy ReFix EOS proxy in ${dir}",
+            )
+            deploy.effects.push(effect(live, "modify", .Some(eos.sha256.clone())))
+            if contains_ci(detection.files, join_rel(dir, "RedboneEOS.dll")) {
+                deploy.effects.push(effect(
+                    join_rel(dir, "RedboneEOS.dll"), "modify", .None,
+                ))
+            }
+            deploy.compensation = "restore EOSSDK_original.dll over the proxy"
+            steps.push(deploy)
+        }
+    }
+
+    // EAC launcher shim and/or winhttp bootstrapper.
+    if detection.eac_present {
+        let shim = require_product_file(manifest, product_dir, "refix_eac_bypass.exe")?
+        for launcher in ["start_protected_game.exe", "EasyAntiCheat_EOS.exe"] {
+            for file in detection.files {
+                if eq_ci(leaf_of(file), launcher) {
+                    let backup = base_step(
+                        "eac.backup.${slug(file)}",
+                        .BackupFile,
+                        "Back up EAC launcher ${file}",
+                    )
+                    backup.effects.push(effect(file, "read", .None))
+                    backup.effects.push(effect("${file}.refix_orig", "create", .None))
+                    backup.compensation = "delete the .refix_orig backup if this run created it"
+                    steps.push(backup)
+                    let deploy = base_step(
+                        "eac.deploy.${slug(file)}",
+                        .DeployFile,
+                        "Replace EAC launcher ${file} with the ReFix shim",
+                    )
+                    deploy.effects.push(effect(file, "modify", .Some(shim.sha256.clone())))
+                    deploy.compensation = "restore ${file} from ${file}.refix_orig"
+                    steps.push(deploy)
+                }
+            }
+        }
+    }
+    let needs_winhttp = detection.eac_present || !detection.has_steam
+        || detection.store is .Epic || detection.store is .MsStore
+    if needs_winhttp {
+        match manifest_product_file(manifest, product_dir, "winhttp.dll") {
+            .Some(winhttp) => {
+                let live = join_rel(detection.exe_dir, "winhttp.dll")
+                if contains_ci(detection.files, live) {
+                    let backup = base_step(
+                        "winhttp.backup", .BackupFile, "Back up existing winhttp.dll",
+                    )
+                    backup.effects.push(effect(live, "read", .None))
+                    backup.effects.push(effect(
+                        join_rel(detection.exe_dir, "winhttp_original.dll"),
+                        "create",
+                        .None,
+                    ))
+                    backup.compensation = "delete winhttp_original.dll only if this run created it"
+                    steps.push(backup)
+                }
+                let deploy = base_step(
+                    "winhttp.deploy",
+                    .DeployFile,
+                    "Deploy winhttp.dll bootstrapper next to the executable",
+                )
+                deploy.effects.push(effect(live, "modify", .Some(winhttp.sha256.clone())))
+                deploy.compensation = "restore winhttp_original.dll, or remove the bootstrapper"
+                steps.push(deploy)
+            }
+            .None => {}
+        }
+    }
+
+    // Game mods shipped in the manifest, hash-verified like the rest.
+    let has_mods = false
+    for file in manifest.files {
+        if lower(file.path).contains("refix_mods/") {
+            has_mods = true
+            break
+        }
+    }
+    if has_mods {
+        let mods = base_step(
+            "mods.deploy",
+            .DeployTree,
+            "Deploy hash-verified game mods into refix_mods/",
+        )
+        mods.severity = .Warning
+        mods.effects.push(effect(
+            join_rel(detection.exe_dir, "refix_mods"), "create", .None,
+        ))
+        mods.compensation = "remove the mod files recorded in .refix_installed"
+        steps.push(mods)
+    }
+
+    if windows && request.include_directx {
+        let pin = require_tool(manifest, "expand")?
+        let directx = base_step(
+            "directx.expand",
+            .ExternalTool,
+            "Extract missing legacy DirectX DLLs from the game's own CAB (external expand.exe)",
+        )
+        directx.capability = .Windows
+        directx.severity = .Warning
+        directx.tool_name = .Some(pin.name.clone())
+        directx.tool_sha256 = .Some(pin.sha256.clone())
+        directx.argv = [pin.name.clone(), "<game>.cab"]
+        directx.preconditions.push("tool bytes match the pinned sha256")
+        directx.preconditions.push("exit code != 0 is a structured error, recorded even at warning severity")
+        directx.effects.push(effect(detection.exe_dir, "modify", .None))
+        directx.compensation = "remove the extracted DLLs recorded in .refix_installed"
+        steps.push(directx)
+    }
+
+    if request.include_dlc_subplan && dlc_mode != "none" {
+        for step in build_dlc_subplan(request)? {
+            steps.push(step.clone())
+        }
+    }
+
+    if windows && request.include_firewall {
+        let firewall = base_step(
+            "firewall.rules",
+            .FirewallRules,
+            "Declare LAN firewall rules for ${detection.exe_path ?? "the game executable"} (port ${request.listen_port})",
+        )
+        firewall.capability = .Windows
+        firewall.severity = .Warning
+        firewall.preconditions.push("never elevates: outcome is applied, skipped_not_admin or failed")
+        firewall.preconditions.push("no shortcut script or firewall helper is written into the game directory")
+        firewall.effects.push(effect(
+            "firewall:ReFix ${detection.game_name} TCP/UDP in+out",
+            "create",
+            .None,
+        ))
+        if option.is_lan() {
+            firewall.effects.push(effect(
+                "firewall:ReFix ${detection.game_name} discovery UDP ${request.listen_port}",
+                "create",
+                .None,
+            ))
+        }
+        firewall.compensation = "delete the declared rules by exact name"
+        steps.push(firewall)
+    }
+
+    let verify = base_step(
+        "verify",
+        .Verify,
+        "Verify deployment: ReFix.ini, steam_appid.txt and proxy hashes",
+    )
+    verify.preconditions.push("every deployed proxy matches its manifest sha256")
+    verify.effects.push(effect(
+        join_rel(detection.exe_dir, "ReFix.ini"), "read", .None,
+    ))
+    for dir in detection.plugin_dirs_x64 {
+        verify.effects.push(effect(
+            join_rel(dir, "steam_api64.dll"), "read", .Some(proxy64.sha256.clone()),
+        ))
+    }
+    verify.compensation = "report the exact mismatch; rollback via the journal"
+    steps.push(verify)
+
+    SuitePlan {
+        operation: "deploy",
+        product_id: option.id(),
+        suite_version: manifest.suite_version.clone(),
+        dry_run: request.dry_run,
+        steps: steps,
+    }
+}
+
+/// Import DLCs subplan, nested in the deploy plan with `dlc.` step
+/// ids and the same journal. The tool is chosen by store: XStore
+/// for MS Store, Scream for Epic/EOS without native Steam, Smoke or
+/// Cream otherwise. Every step title keeps the product name
+/// "Import DLCs" and the ensure step carries the ownership
+/// disclaimer as a precondition.
+pub fn build_dlc_subplan(
+    request: DeployPlanRequest,
+) -> Vec<PlanStep> fails { SuiteError } {
+    let detection = request.detection
+    let manifest = request.manifest
+    let tool = if detection.store is .MsStore {
+        "xstore"
+    } else if (detection.store is .Epic || detection.has_eos)
+        && !detection.has_steam {
+        "screamapi"
+    } else if request.dlc_method is .Cream {
+        "creamapi"
+    } else {
+        "smokeapi"
+    }
+    let contract = dlc_tool_contract(tool) ?? DlcToolContract {
+        tool: tool.clone(),
+        display_name: "Import DLCs",
+        required_files: [],
+        config_files: [],
+        capability: .Windows,
+    }
+    let pin = ensure_dlc_tool_in_manifest(manifest, tool)?
+    let steps: Vec<PlanStep> = []
+    let ensure = base_step(
+        "dlc.ensure-payload",
+        .EnsurePayload,
+        "Verify ${contract.display_name} payload from the pinned manifest",
+    )
+    ensure.preconditions.push(
+        "Import DLCs / Importar DLCs disclaimer accepted: ${import_dlcs_disclaimer(.En)}",
+    )
+    ensure.preconditions.push("tool bytes match the pinned sha256 ${pin.sha256}")
+    for required in contract.required_files {
+        ensure.effects.push(effect(required, "read", .None))
+    }
+    ensure.compensation = "keep the previously verified cache; deploy nothing"
+    steps.push(ensure)
+
+    if tool == "smokeapi" || tool == "creamapi" {
+        let ini = base_step(
+            "dlc.refix-ini.patch",
+            .IniPatch,
+            "Import DLCs: set BypassLicenseCheck and DLCs=${dlc_value(request)} in ReFix.ini",
+        )
+        ini.preconditions.push("unknown ReFix.ini keys and comments are preserved")
+        ini.effects.push(effect(
+            join_rel(detection.exe_dir, "ReFix.ini"), "modify", .None,
+        ))
+        ini.compensation = "turn BypassLicenseCheck off and clear DLCs"
+        steps.push(ini)
+        let dll_leaf = if tool == "smokeapi" { "smoke64.dll" } else { "steam_api64.dll" }
+        match manifest_product_file(manifest, "tools", dll_leaf) {
+            .Some(entry) => {
+                for dir in detection.plugin_dirs_x64 {
+                    let deploy = base_step(
+                        "dlc.deploy.${slug(dir)}",
+                        .DeployFile,
+                        "Import DLCs: deploy ${dll_leaf} over steam_api64.dll in ${dir}",
+                    )
+                    deploy.preconditions.push("steam_api64_o.dll backup is never overwritten")
+                    deploy.effects.push(effect(
+                        join_rel(dir, "steam_api64.dll"),
+                        "modify",
+                        .Some(entry.sha256.clone()),
+                    ))
+                    for config in contract.config_files {
+                        deploy.effects.push(effect(
+                            join_rel(dir, config), "create", .None,
+                        ))
+                    }
+                    deploy.compensation = "restore steam_api64_o.dll and remove Import DLCs configs"
+                    steps.push(deploy)
+                }
+            }
+            .None => {}
+        }
+    } else if tool == "xstore" {
+        match manifest_product_file(manifest, "tools", "XGameRuntime.dll") {
+            .Some(entry) => {
+                let deploy = base_step(
+                    "dlc.deploy.xstore",
+                    .DeployFile,
+                    "Import DLCs: deploy XStore XGameRuntime.dll proxy",
+                )
+                deploy.preconditions.push("XGameRuntime_o.dll backup is never overwritten")
+                deploy.effects.push(effect(
+                    join_rel(detection.exe_dir, "XGameRuntime.dll"),
+                    "modify",
+                    .Some(entry.sha256.clone()),
+                ))
+                deploy.effects.push(effect(
+                    join_rel(detection.exe_dir, "xstore_unlocker.ini"),
+                    "create",
+                    .None,
+                ))
+                deploy.compensation = "restore XGameRuntime_o.dll and remove xstore_unlocker.ini"
+                steps.push(deploy)
+            }
+            .None => {}
+        }
+    } else {
+        match manifest_product_file(manifest, "tools", "EOSSDK-Win64-Shipping.dll") {
+            .Some(entry) => {
+                for dir in detection.eos_dirs {
+                    let deploy = base_step(
+                        "dlc.deploy.${slug(dir)}",
+                        .DeployFile,
+                        "Import DLCs: deploy Scream EOS proxy in ${dir}",
+                    )
+                    deploy.preconditions.push("EOSSDK-Win64-Shipping_o.dll backup is never overwritten")
+                    deploy.effects.push(effect(
+                        join_rel(dir, "EOSSDK-Win64-Shipping.dll"),
+                        "modify",
+                        .Some(entry.sha256.clone()),
+                    ))
+                    deploy.effects.push(effect(
+                        join_rel(dir, "ScreamAPI.config.json"), "create", .None,
+                    ))
+                    deploy.compensation = "restore EOSSDK-Win64-Shipping_o.dll and remove the Scream config"
+                    steps.push(deploy)
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let verify = base_step(
+        "dlc.verify",
+        .Verify,
+        "Verify Import DLCs deployment and configs",
+    )
+    verify.compensation = "report the exact mismatch; rollback via the journal"
+    steps.push(verify)
+    move steps
+}
+
+// ── Install manifest, uninstall and switch plans ──────────────────────
+
+/// One file a deploy put into the game, with the backup it replaced
+/// (if any). The journal persists these; uninstall is derived from
+/// them, not from name heuristics.
+pub struct DeployedFile {
+    pub path: str
+    pub sha256: str
+    pub backup_path: Option<str>
+}
+
+/// Journal of one installed suite deployment.
+pub struct InstallManifest {
+    pub suite_version: str
+    pub product_id: str
+    pub deployed: Vec<DeployedFile>
+    pub firewall_rule_names: Vec<str>
+}
+
+priv fn is_user_data_path(path: str) -> bool {
+    for segment in path.replace("\\", "/").split("/") {
+        let lowered = lower(segment)
+        if lowered == "saves" || lowered == "steam_settings"
+            || lowered == "bepinex" {
+            return true
+        }
+    }
+    false
+}
+
+/// Refuses a journal that would make uninstall touch user data or
+/// escape the game tree. Legacy heuristic installs without a
+/// manifest keep using the conservative file-level uninstall in
+/// `emulator_dlc`; this guard is for manifest-driven removal.
+pub fn validate_install_manifest(
+    manifest: InstallManifest,
+) fails { SuiteError } {
+    for file in manifest.deployed {
+        match bluestar.services.emulator_dlc.normalize_relative(file.path) {
+            .Some(_) => {}
+            .None => {
+                fail fail_with(
+                    "unsafe_path",
+                    "deployed path '${file.path}' is not a safe relative path",
+                )
+            }
+        }
+        if is_user_data_path(file.path) {
+            fail fail_with(
+                "user_data_path",
+                "refusing to plan removal of user data '${file.path}'; saves/settings/BepInEx are preserved",
+            )
+        }
+        if !is_sha256_hex(file.sha256) {
+            fail fail_with(
+                "invalid_hash",
+                "deployed file '${file.path}' has no canonical sha256 in the journal",
+            )
+        }
+        match file.backup_path {
+            .Some(backup) => {
+                match bluestar.services.emulator_dlc.normalize_relative(backup) {
+                    .Some(_) => {}
+                    .None => {
+                        fail fail_with(
+                            "unsafe_path",
+                            "backup path '${backup}' is not a safe relative path",
+                        )
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+/// Imports a legacy `.refix_installed` marker list, validating every
+/// entry as a safe relative path before returning anything. The
+/// suite used these entries unvalidated; a traversal entry refuses
+/// the whole import.
+pub fn parse_refix_installed(text: str) -> Vec<str> fails { SuiteError } {
+    let entries: Vec<str> = []
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.len() == 0 {
+            continue
+        }
+        match bluestar.services.emulator_dlc.normalize_relative(trimmed) {
+            .Some(path) => entries.push(path)
+            .None => {
+                fail fail_with(
+                    "unsafe_path",
+                    ".refix_installed entry '${trimmed}' escapes the game tree; refusing the import",
+                )
+            }
+        }
+    }
+    move entries
+}
+
+priv fn removal_steps(manifest: InstallManifest) -> Vec<PlanStep> {
+    let steps: Vec<PlanStep> = []
+    let index = manifest.deployed.len()
+    loop {
+        if index == 0 {
+            break
+        }
+        index = index - 1
+        let file = manifest.deployed[index].clone()
+        let remove = base_step(
+            "remove.${slug(file.path)}",
+            .RemoveKnownArtifact,
+            "Remove deployed file ${file.path}",
+        )
+        remove.preconditions.push("current bytes match the journal sha256, or the file is already gone")
+        remove.effects.push(effect(file.path, "delete", .Some(file.sha256.clone())))
+        remove.compensation = "redeploy ${file.path} from the verified payload cache"
+        steps.push(remove)
+        match file.backup_path {
+            .Some(backup) => {
+                let restore = base_step(
+                    "restore.${slug(file.path)}",
+                    .DeployFile,
+                    "Restore original ${file.path} from ${backup}",
+                )
+                restore.effects.push(effect(backup, "read", .None))
+                restore.effects.push(effect(file.path, "create", .None))
+                restore.compensation = "redeploy the suite file and keep the backup"
+                steps.push(restore)
+            }
+            .None => {}
+        }
+    }
+    move steps
+}
+
+/// Uninstall plan derived from the install journal: optional
+/// restore-saves steps first (return the PC's own saves to the live
+/// folders), then reverse-order removal/restore of exactly what was
+/// deployed, firewall rule deletion by exact name, and verify.
+/// Saves, steam_settings and BepInEx are preserved by construction.
+pub fn build_uninstall_plan(
+    manifest: InstallManifest,
+    restore_save_labels: Vec<str>,
+    dry_run: bool,
+) -> SuitePlan fails { SuiteError } {
+    validate_install_manifest(manifest)?
+    let steps: Vec<PlanStep> = []
+    let snapshot = base_step(
+        "snapshot", .Snapshot, "Snapshot the game tree before uninstall",
+    )
+    snapshot.effects.push(effect(".", "read", .None))
+    steps.push(snapshot)
+    for label in restore_save_labels {
+        validate_segment(label, "save label")?
+        let restore = base_step(
+            "restore-saves.${slug(label)}",
+            .RestoreSaves,
+            "Restore native saves for '${label}' to the live folder",
+        )
+        restore.preconditions.push("profile saves are stashed before native saves return")
+        restore.preconditions.push("name collisions are detected before anything moves")
+        restore.effects.push(effect("saves/${label}", "modify", .None))
+        restore.compensation = "swap the live folder back from staging"
+        steps.push(restore)
+    }
+    for step in removal_steps(manifest) {
+        steps.push(step.clone())
+    }
+    if manifest.firewall_rule_names.len() > 0 {
+        let firewall = base_step(
+            "firewall.remove",
+            .FirewallRules,
+            "Delete ReFix firewall rules by exact name",
+        )
+        firewall.capability = .Windows
+        firewall.severity = .Warning
+        firewall.preconditions.push("never elevates: outcome is applied, skipped_not_admin or failed")
+        for name in manifest.firewall_rule_names {
+            firewall.effects.push(effect("firewall:${name}", "delete", .None))
+        }
+        firewall.compensation = "re-declare the rules from the deploy plan"
+        steps.push(firewall)
+    }
+    let verify = base_step(
+        "verify",
+        .Verify,
+        "Verify originals restored and user saves/settings preserved",
+    )
+    verify.effects.push(effect("saves", "read", .None))
+    verify.effects.push(effect("steam_settings", "read", .None))
+    verify.compensation = "report the exact leftover; nothing else is deleted"
+    steps.push(verify)
+    SuitePlan {
+        operation: "uninstall",
+        product_id: manifest.product_id.clone(),
+        suite_version: manifest.suite_version.clone(),
+        dry_run: dry_run,
+        steps: steps,
+    }
+}
+
+/// Product switch as a transition plan, not uninstall-plus-deploy:
+/// the new payload is verified before the old deployment is touched,
+/// only journal-listed files are removed/restored, and saves,
+/// settings and Import DLCs state are preserved across the switch.
+/// If the deploy half fails, the journal still describes the exact
+/// intermediate state and the removal steps carry their
+/// compensations.
+pub fn build_switch_plan(
+    installed: InstallManifest,
+    request: DeployPlanRequest,
+) -> SuitePlan fails { SuiteError } {
+    validate_install_manifest(installed)?
+    let deploy = build_deploy_plan(request)?
+    let steps: Vec<PlanStep> = []
+    for step in deploy.steps {
+        if step.id == "snapshot" || step.id == "detect"
+            || step.id == "ensure-payload" {
+            steps.push(step.clone())
+        }
+    }
+    let preserve = base_step(
+        "switch.preserve-user-data",
+        .Verify,
+        "Preserve saves, steam_settings and Import DLCs state across the switch",
+    )
+    preserve.effects.push(effect("saves", "read", .None))
+    preserve.effects.push(effect("steam_settings", "read", .None))
+    preserve.compensation = "nothing to roll back; user data is never moved"
+    steps.push(preserve)
+    for step in removal_steps(installed) {
+        let renamed = step.clone()
+        renamed.id = "switch.${step.id}"
+        steps.push(renamed)
+    }
+    for step in deploy.steps {
+        if step.id != "snapshot" && step.id != "detect"
+            && step.id != "ensure-payload" {
+            steps.push(step.clone())
+        }
+    }
+    SuitePlan {
+        operation: "switch",
+        product_id: request.option.id(),
+        suite_version: request.manifest.suite_version.clone(),
+        dry_run: request.dry_run,
+        steps: steps,
+    }
+}
+
+// ── Profiles and saves ───────────────────────────────────────────────
+
+/// True when `value` is a single safe path segment for a profile id
+/// or save label: non-empty, no separators, drive or control
+/// characters, not `.`/`..`, no trailing dot/space, and not a
+/// Windows reserved device name. The .NET service interpolated ids
+/// and labels into paths unvalidated; here they pass this guard
+/// before touching the filesystem.
+pub fn is_safe_segment(value: str) -> bool {
+    if value.len() == 0 || value.len() > 128 {
+        return false
+    }
+    if value == "." || value == ".." {
+        return false
+    }
+    if value.ends_with(".") || value.ends_with(" ") {
+        return false
+    }
+    for i in 0..value.len() {
+        let byte = value.byte(i)
+        if byte < 32 || byte == 47 || byte == 92 || byte == 58
+            || byte == 42 || byte == 63 || byte == 34
+            || byte == 60 || byte == 62 || byte == 124 {
+            return false
+        }
+    }
+    let stem = lower(value.split(".")[0])
+    let reserved: Vec<str> = [
+        "con", "prn", "aux", "nul",
+        "com1", "com2", "com3", "com4", "com5", "com6", "com7",
+        "com8", "com9", "lpt1", "lpt2", "lpt3", "lpt4", "lpt5",
+        "lpt6", "lpt7", "lpt8", "lpt9",
+    ]
+    !contains_ci(reserved, stem)
+}
+
+/// Refusing variant of `is_safe_segment`; `what` names the value in
+/// the error (`profile id`, `save label`, ...).
+pub fn validate_segment(value: str, what: str) fails { SuiteError } {
+    if !is_safe_segment(value) {
+        fail fail_with(
+            "unsafe_segment",
+            "${what} '${value}' is not a single safe path segment",
+        )
+    }
+}
+
+priv fn utf8_encode_codepoint(mut out: Vec<u8>, codepoint: u64) {
+    if codepoint < 128 {
+        out.push(codepoint.to_u8())
+    } else if codepoint < 2048 {
+        out.push((192 + codepoint / 64).to_u8())
+        out.push((128 + codepoint % 64).to_u8())
+    } else if codepoint < 65536 {
+        out.push((224 + codepoint / 4096).to_u8())
+        out.push((128 + (codepoint / 64) % 64).to_u8())
+        out.push((128 + codepoint % 64).to_u8())
+    } else {
+        out.push((240 + codepoint / 262144).to_u8())
+        out.push((128 + (codepoint / 4096) % 64).to_u8())
+        out.push((128 + (codepoint / 64) % 64).to_u8())
+        out.push((128 + codepoint % 64).to_u8())
+    }
+}
+
+/// Decodes a profile INI file. The contract encoding is UTF-16LE
+/// with BOM (`profiles.ini`, `saves.ini`, `profile.ini`); UTF-16BE
+/// BOM and UTF-8 (with or without BOM, the legacy `saves.ini`
+/// shape) are accepted on read so old trees keep working. Malformed
+/// UTF-16 (odd length, lone surrogate) is a structured error, not a
+/// silently partial map like the .NET reader.
+pub fn decode_ini_bytes(bytes: Vec<u8>) -> str fails { SuiteError } {
+    if bytes.len() >= 2 && bytes[0] == 255 && bytes[1] == 254 {
+        return decode_utf16(bytes.slice(2, bytes.len()), true)?
+    }
+    if bytes.len() >= 2 && bytes[0] == 254 && bytes[1] == 255 {
+        return decode_utf16(bytes.slice(2, bytes.len()), false)?
+    }
+    let body = if bytes.len() >= 3 && bytes[0] == 239
+        && bytes[1] == 187 && bytes[2] == 191 {
+        bytes.slice(3, bytes.len())
+    } else {
+        bytes.clone()
+    }
+    match (try std.text.from_utf8(body)) {
+        .Ok(text) => text
+        .Err(_) => {
+            fail fail_with(
+                "invalid_encoding",
+                "INI file is neither UTF-16 with BOM nor valid UTF-8",
+            )
+        }
+    }
+}
+
+priv fn decode_utf16(
+    bytes: Vec<u8>,
+    little_endian: bool,
+) -> str fails { SuiteError } {
+    if bytes.len() % 2 != 0 {
+        fail fail_with(
+            "invalid_encoding",
+            "UTF-16 INI has an odd byte count (${bytes.len()})",
+        )
+    }
+    let utf8: Vec<u8> = []
+    let i: u64 = 0
+    loop {
+        if i >= bytes.len() {
+            break
+        }
+        let unit = if little_endian {
+            bytes[i].to_u64() + bytes[i + 1].to_u64() * 256
+        } else {
+            bytes[i].to_u64() * 256 + bytes[i + 1].to_u64()
+        }
+        i = i + 2
+        if unit >= 55296 && unit <= 56319 {
+            // High surrogate: a low surrogate must follow.
+            if i + 1 >= bytes.len() {
+                fail fail_with(
+                    "invalid_encoding",
+                    "UTF-16 INI ends on a lone high surrogate",
+                )
+            }
+            let low = if little_endian {
+                bytes[i].to_u64() + bytes[i + 1].to_u64() * 256
+            } else {
+                bytes[i].to_u64() * 256 + bytes[i + 1].to_u64()
+            }
+            if low < 56320 || low > 57343 {
+                fail fail_with(
+                    "invalid_encoding",
+                    "UTF-16 INI has a high surrogate without a low surrogate",
+                )
+            }
+            i = i + 2
+            let codepoint = 65536 + (unit - 55296) * 1024 + (low - 56320)
+            utf8_encode_codepoint(mut utf8, codepoint)
+        } else if unit >= 56320 && unit <= 57343 {
+            fail fail_with(
+                "invalid_encoding",
+                "UTF-16 INI has a lone low surrogate",
+            )
+        } else {
+            utf8_encode_codepoint(mut utf8, unit)
+        }
+    }
+    match (try std.text.from_utf8(utf8)) {
+        .Ok(text) => text
+        .Err(_) => {
+            fail fail_with(
+                "invalid_encoding",
+                "UTF-16 INI does not decode to valid text",
+            )
+        }
+    }
+}
+
+/// Encodes INI text in the contract encoding: UTF-16LE with BOM.
+/// Writing always normalizes to this, whatever the file was read as.
+pub fn encode_ini_text(text: str) -> Vec<u8> {
+    let utf8 = std.bytes.of_str(text)
+    let out: Vec<u8> = [255, 254]
+    let i: u64 = 0
+    loop {
+        if i >= utf8.len() {
+            break
+        }
+        let first = utf8[i].to_u64()
+        let codepoint: u64 = 0
+        let width: u64 = 1
+        if first < 128 {
+            codepoint = first
+            width = 1
+        } else if first >= 240 && i + 3 < utf8.len() {
+            codepoint = (first - 240) * 262144
+                + (utf8[i + 1].to_u64() - 128) * 4096
+                + (utf8[i + 2].to_u64() - 128) * 64
+                + (utf8[i + 3].to_u64() - 128)
+            width = 4
+        } else if first >= 224 && i + 2 < utf8.len() {
+            codepoint = (first - 224) * 4096
+                + (utf8[i + 1].to_u64() - 128) * 64
+                + (utf8[i + 2].to_u64() - 128)
+            width = 3
+        } else if first >= 192 && i + 1 < utf8.len() {
+            codepoint = (first - 192) * 64
+                + (utf8[i + 1].to_u64() - 128)
+            width = 2
+        } else {
+            codepoint = 65533
+            width = 1
+        }
+        i = i + width
+        if codepoint >= 65536 {
+            let rest = codepoint - 65536
+            let high = 55296 + rest / 1024
+            let low = 56320 + rest % 1024
+            out.push((high % 256).to_u8())
+            out.push((high / 256).to_u8())
+            out.push((low % 256).to_u8())
+            out.push((low / 256).to_u8())
+        } else {
+            out.push((codepoint % 256).to_u8())
+            out.push((codepoint / 256).to_u8())
+        }
+    }
+    move out
+}
+
+/// Patches one INI key in encoded bytes, preserving comments,
+/// unknown keys, section order and line endings (the line-preserving
+/// document from `bluestar.core.ini`), and re-encodes as UTF-16LE
+/// BOM. This is the `IniPatch` operation for profile files; the .NET
+/// writer regenerated the file from a map and lost comments.
+pub fn patch_ini_bytes(
+    bytes: Vec<u8>,
+    section: str,
+    key: str,
+    value: str,
+) -> Vec<u8> fails { SuiteError } {
+    let text = decode_ini_bytes(bytes)?
+    let patched = bluestar.core.ini.parse(text)
+        .set(section, key, value)
+        .render()
+    encode_ini_text(patched)
+}
+
+/// Reads one INI value from encoded bytes, any accepted encoding.
+pub fn read_ini_value(
+    bytes: Vec<u8>,
+    section: str,
+    key: str,
+) -> Option<str> fails { SuiteError } {
+    let text = decode_ini_bytes(bytes)?
+    bluestar.core.ini.parse(text).get(section, key)
+}
+
+/// Normalizes a stored `LastUsed` to Unix seconds. The .NET service
+/// wrote Unix seconds at creation and FILETIME ticks (100ns since
+/// 1601) at activation, then sorted the raw strings, mixing scales.
+/// Reading accepts all three shapes seen in the wild — Unix seconds,
+/// Unix milliseconds and FILETIME — by magnitude; writing always
+/// uses Unix seconds.
+pub fn normalize_last_used(raw: u64) -> u64 {
+    if raw >= 100000000000000 {
+        // FILETIME ticks.
+        let epoch_offset: u64 = 116444736000000000
+        if raw <= epoch_offset {
+            return 0
+        }
+        return (raw - epoch_offset) / 10000000
+    }
+    if raw >= 100000000000 {
+        // Unix milliseconds.
+        return raw / 1000
+    }
+    raw
+}
+
+/// Parses and normalizes a stored `LastUsed` string.
+pub fn parse_last_used(text: str) -> Option<u64> {
+    match parse_u64_strict(text) {
+        .Some(raw) => .Some(normalize_last_used(raw))
+        .None => .None
+    }
+}
+
+/// One ReFix profile, from `Profiles/<id>/profile.ini`.
+pub struct Profile {
+    pub id: str
+    pub name: str
+    pub steam_id: Option<str>
+    pub avatar: Option<str>
+    pub native_saves: bool
+    pub imported_from_steam: bool
+    pub playtime_seconds: u64
+    /// Always Unix seconds, whatever scale the file stored.
+    pub last_used_unix: u64
+    pub origin_game: Option<str>
+    /// Keys of the `[Games]` section (exe keys this profile is
+    /// assigned to).
+    pub assigned_games: Vec<str>
+}
+
+priv fn ini_section_keys(text: str, section: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    let current = ""
+    for raw_line in text.split("\n") {
+        let line = raw_line.trim()
+        if line.starts_with("[") && line.contains("]") {
+            let close = line.find("]") ?? line.len()
+            if close > 1 {
+                current = line[1..close].trim().clone()
+            }
+            continue
+        }
+        if eq_ci(current, section) && line.contains("=")
+            && !line.starts_with(";") && !line.starts_with("#") {
+            let at = line.find("=") ?? 0
+            let key = line[0..at].trim()
+            if key.len() > 0 {
+                keys.push(key.clone())
+            }
+        }
+    }
+    move keys
+}
+
+priv fn ini_bool(doc: bluestar.core.ini.IniDocument, key: str) -> bool {
+    match doc.get("Profile", key) {
+        .Some(value) => {
+            let lowered = lower(value.trim())
+            lowered == "1" || lowered == "true"
+        }
+        .None => false
+    }
+}
+
+/// Parses one `profile.ini` (any accepted encoding) for profile
+/// `id`. Unknown keys are ignored here but survive patching via
+/// `patch_ini_bytes`.
+pub fn parse_profile_ini(
+    id: str,
+    bytes: Vec<u8>,
+) -> Profile fails { SuiteError } {
+    validate_segment(id, "profile id")?
+    let text = decode_ini_bytes(bytes)?
+    let doc = bluestar.core.ini.parse(text)
+    let last_used = match doc.get("Profile", "LastUsed") {
+        .Some(value) => parse_last_used(value) ?? 0
+        .None => 0
+    }
+    let playtime = match doc.get("Profile", "PlaytimeSeconds") {
+        .Some(value) => parse_u64_strict(value) ?? 0
+        .None => 0
+    }
+    Profile {
+        id: id.clone(),
+        name: doc.get("Profile", "Name") ?? id.clone(),
+        steam_id: doc.get("Profile", "SteamId"),
+        avatar: doc.get("Profile", "Avatar"),
+        native_saves: ini_bool(doc, "NativeSaves"),
+        imported_from_steam: ini_bool(doc, "ImportedFromSteam"),
+        playtime_seconds: playtime,
+        last_used_unix: last_used,
+        origin_game: doc.get("Profile", "OriginGame"),
+        assigned_games: ini_section_keys(text, "Games"),
+    }
+}
+
+priv fn compare_profiles(a: Profile, b: Profile) -> Ordering {
+    if a.last_used_unix > b.last_used_unix {
+        return .Less
+    }
+    if a.last_used_unix < b.last_used_unix {
+        return .Greater
+    }
+    let x = lower(a.name)
+    let y = lower(b.name)
+    if x < y {
+        return .Less
+    }
+    if x > y {
+        return .Greater
+    }
+    .Equal
+}
+
+/// Reads every profile under `<root>/Profiles`: directories without
+/// a `profile.ini` are scratch space and skipped, exactly like
+/// .NET. Sorted by normalized `LastUsed` descending, then name —
+/// the mixed-scale string sort of .NET is not replicated. A missing
+/// `Profiles` directory is an empty list, not an error.
+pub fn read_profiles(
+    separator: str,
+    root: str,
+) -> Vec<Profile> needs { std.sys.Fs } fails { SuiteError } {
+    let profiles_dir = under(separator, root, "Profiles")
+    let listing = match (try std.sys.Fs.list(profiles_dir)) {
+        .Ok(value) => value
+        .Err(_) => return []
+    }
+    let profiles: Vec<Profile> = []
+    for entry in listing {
+        if !(entry.kind is .Dir) {
+            continue
+        }
+        if !is_safe_segment(entry.name) {
+            continue
+        }
+        let ini_path = under(
+            separator, profiles_dir, "${entry.name}/profile.ini",
+        )
+        match read_bytes_opt(ini_path) {
+            .Some(bytes) => {
+                profiles.push(parse_profile_ini(entry.name, bytes)?)
+            }
+            .None => {}
+        }
+    }
+    profiles.sort_by(compare_profiles)
+    move profiles
+}
+
+/// Stash directory of one profile's saves for one label:
+/// `<root>/Profiles/<id>/Saves/<label>`, or the PC-native stash
+/// `<root>/Saves/_pc/<label>` for owner `_pc`.
+pub fn save_stash_dir(
+    separator: str,
+    root: str,
+    profile_id: str,
+    label: str,
+) -> str fails { SuiteError } {
+    validate_segment(label, "save label")?
+    if profile_id == "_pc" {
+        return under(separator, root, "Saves/_pc/${label}")
+    }
+    validate_segment(profile_id, "profile id")?
+    under(separator, root, "Profiles/${profile_id}/Saves/${label}")
+}
+
+/// Outcome of a transactional save swap.
+pub struct SaveSwapOutcome {
+    pub live_existed: bool
+    pub stashed_current: bool
+    pub deployed_target: bool
+}
+
+priv fn copy_tree(
+    separator: str,
+    from_dir: str,
+    to_dir: str,
+    depth: u64,
+) needs { std.sys.Fs } fails { SuiteError } {
+    if depth > 32 {
+        fail fail_with(
+            "tree_too_deep",
+            "save tree under '${from_dir}' is deeper than 32 levels",
+        )
+    }
+    make_dirs(to_dir)?
+    let listing = match (try std.sys.Fs.list(from_dir)) {
+        .Ok(value) => value
+        .Err(error) => {
+            fail fail_with(
+                "io_error", "cannot list '${from_dir}': ${error}",
+            )
+        }
+    }
+    for entry in listing {
+        let from = join(separator, from_dir, entry.name)
+        let to = join(separator, to_dir, entry.name)
+        if entry.kind is .Dir {
+            copy_tree(separator, from, to, depth + 1)?
+        } else if entry.kind is .File {
+            match read_bytes_opt(from) {
+                .Some(bytes) => write_bytes(to, bytes)?
+                .None => {
+                    fail fail_with(
+                        "io_error", "cannot read '${from}' during save copy",
+                    )
+                }
+            }
+        } else {
+            fail fail_with(
+                "unsafe_path",
+                "refusing to copy a link or special file in saves: '${from}'",
+            )
+        }
+    }
+}
+
+/// Transactional save swap: the live folder ends up holding the
+/// target profile's stash, and the previous live content is stashed
+/// under its owner. Unlike the .NET `CopyDirectoryClean` (delete
+/// destination, then copy, hope), this stages everything first:
+///
+/// 1. the target stash is copied to a staging sibling of live;
+/// 2. live is renamed aside, staging is renamed into place;
+/// 3. the renamed-aside live becomes the owner's stash.
+///
+/// A failure before step 2 leaves live untouched; a failure in
+/// step 3 rolls live back. Staging collisions are detected before
+/// anything moves. `current_owner_stash = None` discards the
+/// previous live content after a successful deploy (only pass it
+/// when there is no owner to preserve); a missing target stash
+/// deploys an empty live folder, like .NET.
+pub fn swap_saves(
+    separator: str,
+    live_dir: str,
+    current_owner_stash: Option<str>,
+    target_stash: Option<str>,
+) -> SaveSwapOutcome needs { std.sys.Fs } fails { SuiteError } {
+    if live_dir.trim().len() == 0 {
+        fail fail_with("invalid_path", "live save directory cannot be empty")
+    }
+    let stage_new = "${live_dir}.refix-stage-new"
+    let stage_old = "${live_dir}.refix-stage-old"
+    if path_exists(stage_new) || path_exists(stage_old) {
+        fail fail_with(
+            "staging_collision",
+            "staging path next to '${live_dir}' already exists; refusing to swap saves",
+        )
+    }
+    let owner_old = match current_owner_stash {
+        .Some(stash) => "${stash}.refix-stage-old"
+        .None => ""
+    }
+    if owner_old.len() > 0 && path_exists(owner_old) {
+        fail fail_with(
+            "staging_collision",
+            "staging path '${owner_old}' already exists; refusing to swap saves",
+        )
+    }
+    let live_existed = is_dir(live_dir)
+    let deployed_target = false
+
+    // Phase 1: build the new live content in staging.
+    match target_stash {
+        .Some(stash) => {
+            if is_dir(stash) {
+                let copied = try copy_tree(separator, stash, stage_new, 0)
+                match copied {
+                    .Ok(_) => deployed_target = true
+                    .Err(error) => {
+                        remove_tree_quiet(stage_new)
+                        fail error
+                    }
+                }
+            } else {
+                make_dirs(stage_new)?
+            }
+        }
+        .None => make_dirs(stage_new)?
+    }
+
+    // Phase 2: rename live aside, staging into place.
+    if live_existed {
+        let moved = try rename_path(live_dir, stage_old)
+        match moved {
+            .Ok(_) => {}
+            .Err(error) => {
+                remove_tree_quiet(stage_new)
+                fail error
+            }
+        }
+    }
+    let installed = try rename_path(stage_new, live_dir)
+    match installed {
+        .Ok(_) => {}
+        .Err(error) => {
+            if live_existed {
+                match (try rename_path(stage_old, live_dir)) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+            remove_tree_quiet(stage_new)
+            fail error
+        }
+    }
+
+    // Phase 3: the old live content becomes the owner's stash.
+    let stashed_current = false
+    if live_existed {
+        match current_owner_stash {
+            .Some(stash) => {
+                let parent = parent_of(stash.replace("\\", "/"))
+                if parent.len() > 0 {
+                    let made = try make_dirs(parent)
+                    match made {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                }
+                let had_stash = path_exists(stash)
+                let failed: Option<SuiteError> = .None
+                if had_stash {
+                    match (try rename_path(stash, owner_old)) {
+                        .Ok(_) => {}
+                        .Err(error) => failed = .Some(error)
+                    }
+                }
+                if failed is .None {
+                    match (try rename_path(stage_old, stash)) {
+                        .Ok(_) => stashed_current = true
+                        .Err(error) => failed = .Some(error)
+                    }
+                }
+                match failed {
+                    .Some(error) => {
+                        // Roll the whole swap back: live returns to
+                        // the owner's content, owner stash restored.
+                        match (try rename_path(live_dir, stage_new)) {
+                            .Ok(_) => {}
+                            .Err(_) => {}
+                        }
+                        if path_exists(stage_old) {
+                            match (try rename_path(stage_old, live_dir)) {
+                                .Ok(_) => {}
+                                .Err(_) => {}
+                            }
+                        }
+                        if had_stash && path_exists(owner_old)
+                            && !path_exists(stash) {
+                            match (try rename_path(owner_old, stash)) {
+                                .Ok(_) => {}
+                                .Err(_) => {}
+                            }
+                        }
+                        remove_tree_quiet(stage_new)
+                        fail error
+                    }
+                    .None => {
+                        if had_stash {
+                            remove_tree_quiet(owner_old)
+                        }
+                    }
+                }
+            }
+            .None => remove_tree_quiet(stage_old)
+        }
+    }
+    SaveSwapOutcome {
+        live_existed: live_existed,
+        stashed_current: stashed_current,
+        deployed_target: deployed_target,
+    }
+}
+
+/// Profile-level swap: validates the ids/label as safe segments,
+/// derives both stash paths under the profile root, and runs the
+/// transactional swap. `current_owner_id` is the profile (or `_pc`)
+/// whose saves are live now; pass the target id itself to make the
+/// call a no-op the caller can skip.
+pub fn swap_profile_saves(
+    separator: str,
+    root: str,
+    target_profile_id: str,
+    current_owner_id: Option<str>,
+    label: str,
+    live_dir: str,
+) -> SaveSwapOutcome needs { std.sys.Fs } fails { SuiteError } {
+    let target_stash = save_stash_dir(
+        separator, root, target_profile_id, label,
+    )?
+    let owner_stash: Option<str> = match current_owner_id {
+        .Some(owner) => {
+            if owner == target_profile_id {
+                return SaveSwapOutcome {
+                    live_existed: is_dir(live_dir),
+                    stashed_current: false,
+                    deployed_target: false,
+                }
+            }
+            .Some(save_stash_dir(separator, root, owner, label)?)
+        }
+        .None => .None
+    }
+    swap_saves(separator, live_dir, owner_stash, .Some(target_stash))?
+}
+
+// ── ZIP save backup / restore ────────────────────────────────────────
+
+/// Internal manifest entry name inside new backup ZIPs. Legacy
+/// backups have no manifest, only `<label>/<relative>` entries;
+/// both shapes restore through the same validation.
+pub const BACKUP_MANIFEST_ENTRY: str = "refix-backup-manifest.ini"
+
+/// One label's save folder to include in a backup.
+pub struct SaveBackupSource {
+    pub label: str
+    pub dir: str
+}
+
+/// Outcome of creating a backup ZIP.
+pub struct BackupOutcome {
+    pub path: str
+    pub files: u64
+    pub labels: Vec<str>
+}
+
+priv fn collect_tree_files(
+    separator: str,
+    dir: str,
+    relative_dir: str,
+    depth: u64,
+    mut out: Vec<(str, str)>,
+) needs { std.sys.Fs } fails { SuiteError } {
+    if depth > 32 {
+        fail fail_with(
+            "tree_too_deep",
+            "save tree under '${dir}' is deeper than 32 levels",
+        )
+    }
+    let listing = match (try std.sys.Fs.list(dir)) {
+        .Ok(value) => value
+        .Err(error) => {
+            fail fail_with("io_error", "cannot list '${dir}': ${error}")
+        }
+    }
+    let names: Vec<str> = []
+    for entry in listing {
+        names.push(entry.name.clone())
+    }
+    names.sort()
+    for name in names {
+        let path = join(separator, dir, name)
+        let relative = if relative_dir.len() == 0 {
+            name.clone()
+        } else {
+            "${relative_dir}/${name}"
+        }
+        let stat = match (try std.sys.Fs.stat(path)) {
+            .Ok(value) => value
+            .Err(error) => {
+                fail fail_with("io_error", "cannot stat '${path}': ${error}")
+            }
+        }
+        if stat.kind is .Dir {
+            collect_tree_files(separator, path, relative, depth + 1, mut out)?
+        } else if stat.kind is .File {
+            out.push((relative, path))
+        } else {
+            fail fail_with(
+                "unsafe_path",
+                "refusing to back up a link or special file: '${path}'",
+            )
+        }
+    }
+}
+
+priv fn backup_zip_options() -> zip.Options {
+    zip.Options {
+        max_entries: 100000,
+        max_archive_bytes: 64 * 1024 * 1024 * 1024,
+        max_entry_bytes: 64 * 1024 * 1024 * 1024,
+        max_inflated_bytes: 256 * 1024 * 1024 * 1024,
+        max_inflate_bytes: 64 * 1024 * 1024 * 1024,
+    }
+}
+
+/// Creates a save backup ZIP: `<label>/<relative>` entries (the
+/// legacy layout, so old tools can still read it) plus an internal
+/// manifest with appId, profile and a SHA-256 per file. Refuses to
+/// overwrite an existing destination (the .NET same-second
+/// collision threw mid-write) and refuses an empty backup instead
+/// of writing a useless ZIP.
+pub fn create_save_backup_zip(
+    separator: str,
+    sources: Vec<SaveBackupSource>,
+    app_id: u64,
+    profile_id: str,
+    dest_path: str,
+) -> BackupOutcome needs { std.sys.Fs } fails { SuiteError } {
+    validate_segment(profile_id, "profile id")?
+    if path_exists(dest_path) {
+        fail fail_with(
+            "backup_exists",
+            "backup destination '${dest_path}' already exists",
+        )
+    }
+    let labels: Vec<str> = []
+    let archive = zip.Archive.new()
+    let manifest_lines: Vec<str> = []
+    let file_count: u64 = 0
+    for source in sources {
+        validate_segment(source.label, "save label")?
+        if contains_ci(labels, source.label) {
+            fail fail_with(
+                "duplicate_entry",
+                "save label '${source.label}' appears twice in the backup",
+            )
+        }
+        labels.push(source.label.clone())
+        if !is_dir(source.dir) {
+            continue
+        }
+        let files: Vec<(str, str)> = []
+        collect_tree_files(separator, source.dir, "", 0, mut files)?
+        for pair in files {
+            let bytes = match read_bytes_opt(pair.1) {
+                .Some(found) => found
+                .None => {
+                    fail fail_with(
+                        "io_error", "cannot read '${pair.1}' for backup",
+                    )
+                }
+            }
+            let entry_name = "${source.label}/${pair.0}"
+            manifest_lines.push(
+                "${entry_name} = ${sha256_hex(bytes.clone())},${bytes.len()}",
+            )
+            match (try archive.put(entry_name, bytes, .Deflated)) {
+                .Ok(_) => file_count = file_count + 1
+                .Err(error) => {
+                    fail fail_with(
+                        "invalid_archive",
+                        "cannot add '${entry_name}' to backup: ${error}",
+                    )
+                }
+            }
+        }
+    }
+    if file_count == 0 {
+        fail fail_with(
+            "empty_backup",
+            "no save files found to back up; nothing was written",
+        )
+    }
+    manifest_lines.sort()
+    let manifest_text = "[Backup]\nFormat = 1\nAppId = ${app_id}\nProfile = ${profile_id}\n\n[Files]\n"
+    for line in manifest_lines {
+        manifest_text.push("${line}\n")
+    }
+    match (try archive.put(
+        BACKUP_MANIFEST_ENTRY,
+        std.bytes.of_str(manifest_text),
+        .Deflated,
+    )) {
+        .Ok(_) => {}
+        .Err(error) => {
+            fail fail_with(
+                "invalid_archive",
+                "cannot add the backup manifest: ${error}",
+            )
+        }
+    }
+    let parent = parent_of(dest_path.replace("\\", "/"))
+    if parent.len() > 0 {
+        make_dirs(parent)?
+    }
+    write_bytes(dest_path, zip.Archive.to_bytes(archive))?
+    BackupOutcome {
+        path: dest_path.clone(),
+        files: file_count,
+        labels: labels,
+    }
+}
+
+/// Outcome of restoring a backup ZIP.
+pub struct RestoreOutcome {
+    pub files: u64
+    pub labels: Vec<str>
+    pub had_manifest: bool
+    pub app_id: Option<u64>
+    pub profile_id: Option<str>
+}
+
+/// Restores a backup ZIP into `target_root` (typically
+/// `Profiles/<id>/Saves`) as a replacement, not a merge. Every
+/// entry is validated before anything is written — traversal,
+/// duplicates (case-insensitive), label shape, total inflated size
+/// against `max_total_bytes`, and, when the internal manifest is
+/// present, the SHA-256 of every file and that no unlisted file
+/// sneaks in. Extraction goes to a staging sibling and swaps into
+/// place, so a bad archive leaves the existing saves untouched
+/// (the .NET restore extracted entry by entry and threw halfway).
+/// Legacy backups without a manifest restore through the same
+/// traversal/duplicate/size validation.
+pub fn restore_save_backup_zip(
+    separator: str,
+    zip_path: str,
+    target_root: str,
+    max_total_bytes: u64,
+) -> RestoreOutcome needs { std.sys.Fs } fails { SuiteError } {
+    let bytes = match read_bytes_opt(zip_path) {
+        .Some(found) => found
+        .None => {
+            fail fail_with(
+                "file_not_found", "backup ZIP not found: '${zip_path}'",
+            )
+        }
+    }
+    let options = backup_zip_options()
+    let archive = match (try zip.Archive.from_bytes_with(
+        bytes.view_of(), options,
+    )) {
+        .Ok(value) => value
+        .Err(error) => {
+            fail fail_with(
+                "invalid_archive", "not a valid zip archive: ${error}",
+            )
+        }
+    }
+    // Validate everything, in memory, before writing a byte.
+    let entries = archive.entries()
+    let staged: Vec<(str, Vec<u8>)> = []
+    let seen: Vec<str> = []
+    let manifest_text: Option<str> = .None
+    let total: u64 = 0
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        if entry.path.ends_with("/") || entry.path.ends_with("\\") {
+            continue
+        }
+        let normalized = match bluestar.services.emulator_dlc.normalize_relative(
+            entry.path,
+        ) {
+            .Some(path) => path
+            .None => {
+                fail fail_with(
+                    "unsafe_path",
+                    "blocked unsafe Zip-Slip entry path: ${entry.path}",
+                )
+            }
+        }
+        if contains_ci(seen, normalized) {
+            fail fail_with(
+                "duplicate_entry",
+                "backup ZIP contains '${normalized}' twice",
+            )
+        }
+        seen.push(normalized.clone())
+        let data = match (try archive.bytes_at(i, options)) {
+            .Ok(value) => value
+            .Err(error) => {
+                fail fail_with(
+                    "invalid_archive",
+                    "cannot extract '${entry.path}': ${error}",
+                )
+            }
+        }
+        total = total + data.len()
+        if total > max_total_bytes {
+            fail fail_with(
+                "backup_too_large",
+                "backup inflates past the ${max_total_bytes}-byte limit",
+            )
+        }
+        if eq_ci(normalized, BACKUP_MANIFEST_ENTRY) {
+            match (try std.text.from_utf8(data)) {
+                .Ok(text) => manifest_text = .Some(text)
+                .Err(_) => {
+                    fail fail_with(
+                        "invalid_archive",
+                        "backup manifest is not valid UTF-8",
+                    )
+                }
+            }
+            continue
+        }
+        let parts = normalized.split("/")
+        if parts.len() < 2 || !is_safe_segment(parts[0]) {
+            fail fail_with(
+                "invalid_backup_entry",
+                "backup entry '${normalized}' is not in <label>/<relative> shape",
+            )
+        }
+        staged.push((normalized, data))
+    }
+    if staged.len() == 0 {
+        fail fail_with(
+            "empty_backup", "backup ZIP contains no save files",
+        )
+    }
+    let app_id: Option<u64> = .None
+    let profile_id: Option<str> = .None
+    match manifest_text {
+        .Some(text) => {
+            let doc = bluestar.core.ini.parse(text)
+            match doc.get("Backup", "AppId") {
+                .Some(value) => app_id = parse_u64_strict(value)
+                .None => {}
+            }
+            profile_id = doc.get("Backup", "Profile")
+            // Every staged file must be listed with a matching hash,
+            // and every listed file must be present.
+            let listed: Vec<str> = []
+            for pair in staged {
+                match doc.get("Files", pair.0) {
+                    .Some(spec) => {
+                        let fields = spec.split(",")
+                        let expected = fields[0].trim()
+                        if sha256_hex(pair.1.clone()) != lower(expected) {
+                            fail fail_with(
+                                "payload_hash_mismatch",
+                                "backup entry '${pair.0}' does not match its manifest sha256",
+                            )
+                        }
+                        listed.push(pair.0.clone())
+                    }
+                    .None => {
+                        fail fail_with(
+                            "invalid_archive",
+                            "backup entry '${pair.0}' is not listed in the internal manifest",
+                        )
+                    }
+                }
+            }
+            for key in ini_section_keys(text, "Files") {
+                if !contains_ci(listed, key) {
+                    fail fail_with(
+                        "invalid_archive",
+                        "backup manifest lists '${key}' but the ZIP does not contain it",
+                    )
+                }
+            }
+        }
+        .None => {}
+    }
+    // Extract to staging, then swap into place.
+    let stage = "${target_root}.refix-stage-restore"
+    let old = "${target_root}.refix-stage-old"
+    if path_exists(stage) || path_exists(old) {
+        fail fail_with(
+            "staging_collision",
+            "staging path next to '${target_root}' already exists; refusing to restore",
+        )
+    }
+    let labels: Vec<str> = []
+    let extracted = try {
+        for pair in staged {
+            let destination = under(separator, stage, pair.0)
+            let parent = parent_of(pair.0)
+            make_dirs(under(separator, stage, parent))?
+            write_bytes(destination, pair.1.clone())?
+            let label = pair.0.split("/")[0].clone()
+            if !contains_ci(labels, label) {
+                labels.push(label)
+            }
+        }
+        true
+    }
+    match extracted {
+        .Ok(_) => {}
+        .Err(error) => {
+            remove_tree_quiet(stage)
+            fail error
+        }
+    }
+    let had_target = path_exists(target_root)
+    if had_target {
+        match (try rename_path(target_root, old)) {
+            .Ok(_) => {}
+            .Err(error) => {
+                remove_tree_quiet(stage)
+                fail error
+            }
+        }
+    }
+    match (try rename_path(stage, target_root)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            if had_target {
+                match (try rename_path(old, target_root)) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+            remove_tree_quiet(stage)
+            fail error
+        }
+    }
+    if had_target {
+        remove_tree_quiet(old)
+    }
+    labels.sort()
+    RestoreOutcome {
+        files: staged.len(),
+        labels: labels,
+        had_manifest: manifest_text is .Some(_),
+        app_id: app_id,
+        profile_id: profile_id,
+    }
+}
+
+// ── Tests ────────────────────────────────────────────────────────────
+
+priv fn fixture_hash(name: str) -> str {
+    sha256_hex(std.bytes.of_str("fixture:${name}"))
+}
+
+priv fn fixture_file(path: str) -> PayloadFileEntry {
+    PayloadFileEntry {
+        path: path.clone(),
+        sha256: fixture_hash(path),
+        size: 1024,
+        destinations: [],
+    }
+}
+
+priv fn fixture_tool(name: str) -> PayloadToolEntry {
+    PayloadToolEntry {
+        name: name.clone(),
+        sha256: fixture_hash("tool:${name}"),
+        capability: .Windows,
+    }
+}
+
+/// Synthetic suite manifest: fake payloads with known hashes, no
+/// real binaries. Covers every product folder and DLC tool the
+/// planner can ask for.
+priv fn fixture_manifest() -> PayloadManifest {
+    let files: Vec<PayloadFileEntry> = []
+    for product in ["online", "lan", "lan_offline"] {
+        for leaf in [
+            "steam_api64.dll", "steam_api.dll", "winmm.dll",
+            "winhttp.dll", "EOSSDK-Win64-Shipping.dll",
+            "refix_eac_bypass.exe", "refix_steamhost64.exe",
+        ] {
+            files.push(fixture_file("bin/${product}/${leaf}"))
+        }
+    }
+    files.push(fixture_file("bin/online/ReFix/FusionShared/ReFixFusionShared.exe"))
+    files.push(fixture_file("bin/bepinex/plugins/UniversalPhotonFix.dll"))
+    files.push(fixture_file("bin/tools/SmokeAPI/smoke64.dll"))
+    files.push(fixture_file("bin/tools/SmokeAPI/smoke32.dll"))
+    files.push(fixture_file("bin/tools/CreamAPI/steam_api64.dll"))
+    files.push(fixture_file("bin/tools/CreamAPI/steam_api.dll"))
+    files.push(fixture_file("bin/tools/XStoreUnlocker/XGameRuntime.dll"))
+    files.push(fixture_file("bin/tools/ScreamAPI/EOSSDK-Win64-Shipping.dll"))
+    files.push(fixture_file("bin/tools/ScreamAPI/EOSSDK-Win32-Shipping.dll"))
+    PayloadManifest {
+        suite_version: "2.7.3",
+        origin: "github:Coronitaa/ReFix@v2.7.3",
+        files: files,
+        tools: [
+            fixture_tool("steamless"),
+            fixture_tool("generate-interfaces"),
+            fixture_tool("mono-cecil"),
+            fixture_tool("expand"),
+            fixture_tool("smokeapi"),
+            fixture_tool("creamapi"),
+            fixture_tool("xstore"),
+            fixture_tool("screamapi"),
+        ],
+    }
+}
+
+priv fn fixture_unity_detection() -> Detection {
+    detect(SnapshotInput {
+        entries: [
+            snapshot_entry("CoolGame.exe", 500000),
+            snapshot_entry("UnityPlayer.dll", 20000000),
+            snapshot_entry("CoolGame_Data/Managed/Assembly-CSharp.dll", 900000),
+            snapshot_entry("CoolGame_Data/Managed/Photon3Unity3D.dll", 300000),
+            snapshot_entry("CoolGame_Data/Plugins/x86_64/steam_api64.dll", 400000),
+            snapshot_entry("steam_appid.txt", 7),
+        ],
+        steam_appid_text: .Some("1234560\n"),
+        refix_ini_text: .None,
+        exe_pe_header: .None,
+        exe_markers: [],
+    })
+}
+
+priv fn fixture_request(
+    option: bluestar.core.emulator.EmulatorOption,
+    detection: Detection,
+    os: bluestar.platform.TargetOs,
+    dry_run: bool,
+) -> DeployPlanRequest {
+    DeployPlanRequest {
+        option: option,
+        detection: detection.clone(),
+        manifest: fixture_manifest(),
+        real_app_id: 1234560,
+        user_name: "Valen",
+        listen_port: 47584,
+        dlc_mode: "all",
+        dlc_ids: [],
+        dlc_method: .Smoke,
+        include_dlc_subplan: true,
+        include_firewall: true,
+        include_directx: true,
+        photon_app_id: .None,
+        os: os,
+        dry_run: dry_run,
+    }
+}
+
+priv fn ids_contain(ids: Vec<str>, wanted: str) -> bool {
+    ids.contains(wanted.clone())
+}
+
+priv fn ids_in_order(ids: Vec<str>, wanted: Vec<str>) -> bool {
+    let at: u64 = 0
+    for id in ids {
+        if at < wanted.len() && id == wanted[at] {
+            at = at + 1
+        }
+    }
+    at == wanted.len()
+}
+
+test "detect unity mono with photon, appid and plugin dir" {
+    let detection = fixture_unity_detection()
+    assert detection.engine is .UnityMono
+    assert detection.store is .Steam
+    assert detection.exe_path == .Some("CoolGame.exe")
+    assert detection.exe_dir == ""
+    assert detection.game_name == "CoolGame"
+    assert detection.app_id == .Some(1234560)
+    assert detection.arch is .X64
+    assert detection.plugin_dirs_x64 == ["CoolGame_Data/Plugins/x86_64"]
+    assert detection.plugin_dirs_x86.len() == 0
+    assert detection.has_steam
+    assert detection.topology.has_photon
+    assert detection.topology.kind is .CloudRelay
+    assert !detection.steam_stub_suspected
+}
+
+test "detect is deterministic regardless of entry order" {
+    let entries: Vec<SnapshotEntry> = [
+        snapshot_entry("Game.exe", 10),
+        snapshot_entry("steam_api64.dll", 10),
+        snapshot_entry("Game_Data/Managed/Assembly-CSharp.dll", 10),
+        snapshot_entry("UnityPlayer.dll", 10),
+    ]
+    let shuffled: Vec<SnapshotEntry> = [
+        snapshot_entry("UnityPlayer.dll", 10),
+        snapshot_entry("Game_Data/Managed/Assembly-CSharp.dll", 10),
+        snapshot_entry("steam_api64.dll", 10),
+        snapshot_entry("Game.exe", 10),
+        snapshot_entry("../evil.exe", 10),
+    ]
+    let a = detect_from_entries(entries)
+    let b = detect_from_entries(shuffled)
+    assert a.engine == b.engine
+    assert a.exe_path == b.exe_path
+    assert a.files == b.files
+    assert !b.files.contains("../evil.exe")
+}
+
+test "detect unity il2cpp, unreal epic with eos and eac" {
+    let il2cpp = detect_from_entries([
+        snapshot_entry("Game.exe", 10),
+        snapshot_entry("GameAssembly.dll", 10),
+        snapshot_entry("Game_Data/il2cpp_data/Metadata/global-metadata.dat", 10),
+        snapshot_entry("Game_Data/Plugins/x86_64/steam_api64.dll", 10),
+    ])
+    assert il2cpp.engine is .UnityIl2Cpp
+
+    let unreal = detect_from_entries([
+        snapshot_entry("Shooter/Binaries/Win64/Shooter-Win64-Shipping.exe", 10),
+        snapshot_entry("Engine/Binaries/Win64/EOSSDK-Win64-Shipping.dll", 10),
+        snapshot_entry("Shooter/Binaries/Win64/RedboneEOS.dll", 10),
+        snapshot_entry("EasyAntiCheat/EasyAntiCheat_EOS.exe", 10),
+        snapshot_entry("start_protected_game.exe", 10),
+        snapshot_entry(".egstore/manifest.item", 10),
+        snapshot_entry("Shooter/Binaries/Win64/steam_api64.dll", 10),
+    ])
+    assert unreal.engine is .Unreal
+    assert unreal.store is .Epic
+    assert unreal.exe_path
+        == .Some("Shooter/Binaries/Win64/Shooter-Win64-Shipping.exe")
+    assert unreal.exe_dir == "Shooter/Binaries/Win64"
+    assert unreal.game_name == "Shooter"
+    assert unreal.arch is .X64
+    assert unreal.eac_present
+    assert unreal.has_eos
+    assert unreal.eos_dirs == ["Engine/Binaries/Win64", "Shooter/Binaries/Win64"]
+    assert unreal.topology.kind is .Hybrid
+}
+
+test "detect godot ms store, source and native x86" {
+    let godot = detect_from_entries([
+        snapshot_entry("Tiny.exe", 10),
+        snapshot_entry("Tiny.pck", 10),
+        snapshot_entry("MicrosoftGame.Config", 10),
+        snapshot_entry("gamelaunchhelper.exe", 10),
+        snapshot_entry("XGameRuntime.dll", 10),
+    ])
+    assert godot.engine is .Godot
+    assert godot.store is .MsStore
+    assert godot.exe_path == .Some("Tiny.exe")
+
+    let source = detect_from_entries([
+        snapshot_entry("hl2.exe", 10),
+        snapshot_entry("gameinfo.txt", 10),
+        snapshot_entry("bin/tier0.dll", 10),
+        snapshot_entry("bin/vstdlib.dll", 10),
+        snapshot_entry("bin/steam_api.dll", 10),
+    ])
+    assert source.engine is .Source
+    assert source.store is .Steam
+    assert source.arch is .X86
+    assert source.plugin_dirs_x86 == ["bin"]
+    assert source.topology.suggested_port == 27015
+
+    let native = detect_from_entries([
+        snapshot_entry("OldGame.exe", 10),
+        snapshot_entry("steam_api.dll", 10),
+    ])
+    assert native.engine is .Native
+    assert native.arch is .X86
+}
+
+test "arch from pe header bytes, malformed is unknown" {
+    let header: Vec<u8> = []
+    for i in 0..128 {
+        header.push(0)
+    }
+    header[0] = 77
+    header[1] = 90
+    header[60] = 64
+    header[64] = 80
+    header[65] = 69
+    // machine 0x8664 little-endian
+    header[68] = 100
+    header[69] = 134
+    assert arch_from_pe_header(header.clone()) is .X64
+    // machine 0x014c little-endian
+    header[68] = 76
+    header[69] = 1
+    assert arch_from_pe_header(header.clone()) is .X86
+    header[64] = 0
+    assert arch_from_pe_header(header.clone()) is .Unknown
+    assert arch_from_pe_header([77, 90]) is .Unknown
+    assert arch_from_pe_header([]) is .Unknown
+}
+
+test "appid falls back to refix ini and rejects junk" {
+    let from_ini = detect(SnapshotInput {
+        entries: [snapshot_entry("Game.exe", 10)],
+        steam_appid_text: .Some("not-a-number"),
+        refix_ini_text: .Some("[Steam]\nRealAppId = 730\n"),
+        exe_pe_header: .None,
+        exe_markers: [".bind"],
+    })
+    assert from_ini.app_id == .Some(730)
+    assert from_ini.steam_stub_suspected
+    let none = detect(SnapshotInput {
+        entries: [snapshot_entry("Game.exe", 10)],
+        steam_appid_text: .Some("0"),
+        refix_ini_text: .None,
+        exe_pe_header: .None,
+        exe_markers: [],
+    })
+    assert none.app_id == .None
+}
+
+test "manifest validation refuses unpinned, shortcut and duplicates" {
+    validate_payload_manifest(fixture_manifest())?
+
+    let unpinned = fixture_manifest()
+    unpinned.origin = "github:Coronitaa/ReFix@latest"
+    let refused = try validate_payload_manifest(unpinned)
+    assert refused.is_err()
+    if refused is .Err(error) {
+        assert error.code == "unpinned_origin"
+    }
+    let branch = fixture_manifest()
+    branch.origin = "raw.githubusercontent.com/FroggMaster/CreamInstaller/main"
+    assert (try validate_payload_manifest(branch)).is_err()
+
+    let shortcut = fixture_manifest()
+    shortcut.files.push(PayloadFileEntry {
+        path: "bin/Install_ReFix_Steam_Shortcut.bat",
+        sha256: fixture_hash("shortcut"),
+        size: 10,
+        destinations: ["Install_ReFix_Steam_Shortcut.bat"],
+    })
+    let refused_shortcut = try validate_payload_manifest(shortcut)
+    assert refused_shortcut.is_err()
+    if refused_shortcut is .Err(error) {
+        assert error.code == "shortcut_script"
+    }
+
+    let bad_hash = fixture_manifest()
+    bad_hash.tools.push(PayloadToolEntry {
+        name: "mystery",
+        sha256: "XYZ",
+        capability: .Windows,
+    })
+    assert (try validate_payload_manifest(bad_hash)).is_err()
+
+    let duplicate = fixture_manifest()
+    duplicate.files.push(fixture_file("bin/online/steam_api64.dll"))
+    assert (try validate_payload_manifest(duplicate)).is_err()
+}
+
+test "payload hash verification pure, refusing and on fs" {
+    provide { std.sys.MemFs } {
+        let manifest = PayloadManifest {
+            suite_version: "2.7.3",
+            origin: "github:Coronitaa/ReFix@v2.7.3",
+            files: [
+                PayloadFileEntry {
+                    path: "bin/online/steam_api64.dll",
+                    sha256: sha256_hex(std.bytes.of_str("proxy-bytes")),
+                    size: 11,
+                    destinations: ["steam_api64.dll"],
+                },
+            ],
+            tools: [],
+        }
+        let good: Vec<(str, str)> = [
+            ("bin/online/steam_api64.dll", sha256_hex(std.bytes.of_str("proxy-bytes"))),
+        ]
+        assert verify_payload_hashes(manifest, good)[0].ok
+        ensure_payload_hashes(manifest, good)?
+        let wrong: Vec<(str, str)> = [
+            ("bin/online/steam_api64.dll", fixture_hash("other")),
+        ]
+        assert !verify_payload_hashes(manifest, wrong)[0].ok
+        let refused = try ensure_payload_hashes(manifest, wrong)
+        assert refused.is_err()
+        if refused is .Err(error) {
+            assert error.code == "payload_hash_mismatch"
+        }
+        let missing = try ensure_payload_hashes(manifest, [])
+        assert missing.is_err()
+        if missing is .Err(error) {
+            assert error.code == "payload_missing"
+        }
+
+        std.sys.Fs.make_dir_all("/suite/bin/online")?
+        std.sys.Fs.write(
+            "/suite/bin/online/steam_api64.dll",
+            std.bytes.of_str("proxy-bytes"),
+        )?
+        assert verify_payload_on_fs("/", "/suite", manifest)[0].ok
+        ensure_payload_on_fs("/", "/suite", manifest)?
+        std.sys.Fs.write(
+            "/suite/bin/online/steam_api64.dll",
+            std.bytes.of_str("tampered!!"),
+        )?
+        assert !verify_payload_on_fs("/", "/suite", manifest)[0].ok
+        assert (try ensure_payload_on_fs("/", "/suite", manifest)).is_err()
+    }
+}
+
+test "content addressed cache verifies before storing and reading" {
+    provide { std.sys.MemFs } {
+        let bytes = std.bytes.of_str("smoke-payload")
+        let hash = sha256_hex(bytes.clone())
+        let path = put_in_cache("/", "/cache", bytes.clone(), hash)?
+        assert path == "/cache/sha256/${hash[0..2]}/${hash}"
+        // Idempotent for the same content.
+        assert put_in_cache("/", "/cache", bytes.clone(), hash)? == path
+        let read_back = read_from_cache("/", "/cache", hash)?
+        assert read_back == .Some(bytes.clone())
+        assert read_from_cache("/", "/cache", fixture_hash("absent"))?
+            == .None
+        // Wrong expected hash: refused, nothing stored under it.
+        let refused = try put_in_cache(
+            "/", "/cache", bytes.clone(), fixture_hash("nope"),
+        )
+        assert refused.is_err()
+        // Corrupt entry is reported, never served.
+        std.sys.Fs.write(path, std.bytes.of_str("corrupt"))?
+        let corrupt = try read_from_cache("/", "/cache", hash)
+        assert corrupt.is_err()
+        if corrupt is .Err(error) {
+            assert error.code == "cache_corrupt"
+        }
+        assert (try cache_path_for_hash("/", "/cache", "XYZ")).is_err()
+    }
+}
+
+test "dlc tool contracts keep the import dlcs name and disclaimer" {
+    let contracts = dlc_tool_contracts()
+    assert contracts.len() == 4
+    for contract in contracts {
+        assert contract.display_name.starts_with("Import DLCs")
+        assert contract.required_files.len() > 0
+    }
+    assert import_dlcs_disclaimer(.En).contains("Import only DLCs you own")
+    assert import_dlcs_disclaimer(.Es).contains("Importá solo los DLC")
+    let pin = ensure_dlc_tool_in_manifest(fixture_manifest(), "smokeapi")?
+    assert pin.sha256 == fixture_hash("tool:smokeapi")
+    let incomplete = fixture_manifest()
+    incomplete.tools = []
+    let refused = try ensure_dlc_tool_in_manifest(incomplete, "xstore")
+    assert refused.is_err()
+    if refused is .Err(error) {
+        assert error.code == "missing_tool_pin"
+    }
+    assert (try ensure_dlc_tool_in_manifest(
+        fixture_manifest(), "nope",
+    )).is_err()
+}
+
+test "deploy plan valve windows follows the canonical order" {
+    let detection = fixture_unity_detection()
+    let plan = build_deploy_plan(
+        fixture_request(.Valve, detection, .Windows, false),
+    )?
+    let ids = plan_step_ids(plan)
+    // Canonical order: ini patch precedes the engine steps.
+    assert ids_in_order(ids, [
+        "snapshot",
+        "detect",
+        "ensure-payload",
+        "steam-api.deploy.coolgame-data-plugins-x86-64",
+        "winmm.deploy",
+        "refix-ini.patch",
+        "steam-appid.write",
+        "unity.il-patch",
+        "unity.bepinex.deploy",
+        "dlc.ensure-payload",
+        "firewall.rules",
+        "verify",
+    ])
+    for step in plan.steps {
+        if step.kind is .ExternalTool {
+            assert step.capability is .Windows
+            assert step.tool_sha256 is .Some(_)
+            assert is_sha256_hex(step.tool_sha256 ?? "")
+        }
+        for effect in step.effects {
+            assert !bluestar.services.emulator_dlc.is_shortcut_script(
+                effect.path,
+            )
+        }
+    }
+    let rendered = render_plan(plan)
+    assert rendered.contains("deploy refix_valve")
+    assert rendered.contains("firewall.rules")
+}
+
+test "dry run is the same plan with the same ids" {
+    let detection = fixture_unity_detection()
+    let real = build_deploy_plan(
+        fixture_request(.Goldberg, detection.clone(), .Windows, false),
+    )?
+    let dry = build_deploy_plan(
+        fixture_request(.Goldberg, detection, .Windows, true),
+    )?
+    assert plan_step_ids(real) == plan_step_ids(dry)
+    assert !real.dry_run && dry.dry_run
+    assert render_plan(dry).contains("(dry-run)")
+    // LAN plan carries steam_settings and interface generation.
+    let ids = plan_step_ids(real)
+    assert ids_contain(ids, "goldberg.interfaces")
+    let has_settings = false
+    for id in ids {
+        if id.starts_with("steam-settings.") {
+            has_settings = true
+        }
+    }
+    assert has_settings
+}
+
+test "linux offline plan has no windows external or firewall steps" {
+    let detection = fixture_unity_detection()
+    let plan = build_deploy_plan(
+        fixture_request(.GoldbergOffline, detection, .Linux, false),
+    )?
+    for step in plan.steps {
+        assert !(step.kind is .ExternalTool)
+        assert !(step.kind is .FirewallRules)
+        assert step.capability is .Any
+    }
+    assert plan.product_id == "refix_goldberg_offline"
+}
+
+test "deploy plan refuses unpinned external tools" {
+    let detection = fixture_unity_detection()
+    let request = fixture_request(.Valve, detection, .Windows, false)
+    request.manifest.tools = []
+    let refused = try build_deploy_plan(request)
+    assert refused.is_err()
+    if refused is .Err(error) {
+        assert error.code == "missing_tool_pin"
+    }
+}
+
+test "external exit nonzero is a structured error at any severity" {
+    let step = base_step("goldberg.interfaces", .ExternalTool, "interfaces")
+    step.severity = .Warning
+    step.tool_name = .Some("generate-interfaces")
+    check_external_exit(step.clone(), 0)?
+    let refused = try check_external_exit(step, 3)
+    assert refused.is_err()
+    if refused is .Err(error) {
+        assert error.code == "external_tool_failed"
+        assert error.message.contains("code 3")
+    }
+}
+
+test "uninstall plan derives from the journal and preserves user data" {
+    let installed = InstallManifest {
+        suite_version: "2.7.3",
+        product_id: "refix_goldberg",
+        deployed: [
+            DeployedFile {
+                path: "steam_api64.dll",
+                sha256: fixture_hash("proxy"),
+                backup_path: .Some("steam_api64_original.dll"),
+            },
+            DeployedFile {
+                path: "ReFix.ini",
+                sha256: fixture_hash("ini"),
+                backup_path: .None,
+            },
+        ],
+        firewall_rule_names: ["ReFix CoolGame TCP/UDP in+out"],
+    }
+    let plan = build_uninstall_plan(installed, ["CoolGame"], true)?
+    let ids = plan_step_ids(plan)
+    assert ids_in_order(ids, [
+        "snapshot",
+        "restore-saves.coolgame",
+        "remove.refix-ini",
+        "remove.steam-api64-dll",
+        "restore.steam-api64-dll",
+        "firewall.remove",
+        "verify",
+    ])
+    for step in plan.steps {
+        for effect in step.effects {
+            if effect.action == "delete" {
+                assert !effect.path.starts_with("saves")
+                assert !effect.path.starts_with("steam_settings")
+            }
+        }
+    }
+    let evil = InstallManifest {
+        suite_version: "2.7.3",
+        product_id: "refix_goldberg",
+        deployed: [
+            DeployedFile {
+                path: "saves/CoolGame/save.dat",
+                sha256: fixture_hash("save"),
+                backup_path: .None,
+            },
+        ],
+        firewall_rule_names: [],
+    }
+    let refused = try build_uninstall_plan(evil, [], false)
+    assert refused.is_err()
+    if refused is .Err(error) {
+        assert error.code == "user_data_path"
+    }
+}
+
+test "switch plan verifies payload before removing the old product" {
+    let installed = InstallManifest {
+        suite_version: "2.7.3",
+        product_id: "refix_valve",
+        deployed: [
+            DeployedFile {
+                path: "steam_api64.dll",
+                sha256: fixture_hash("proxy"),
+                backup_path: .Some("steam_api64_original.dll"),
+            },
+        ],
+        firewall_rule_names: [],
+    }
+    let detection = fixture_unity_detection()
+    let plan = build_switch_plan(
+        installed,
+        fixture_request(.Goldberg, detection, .Windows, false),
+    )?
+    let ids = plan_step_ids(plan)
+    assert ids_in_order(ids, [
+        "snapshot",
+        "detect",
+        "ensure-payload",
+        "switch.preserve-user-data",
+        "switch.remove.steam-api64-dll",
+        "switch.restore.steam-api64-dll",
+        "steam-api.deploy.coolgame-data-plugins-x86-64",
+        "verify",
+    ])
+    assert plan.operation == "switch"
+}
+
+test "legacy refix_installed import validates every entry" {
+    let entries = parse_refix_installed("refix_mods/cool.rfmod\n\nbin/x.dll\n")?
+    assert entries == ["refix_mods/cool.rfmod", "bin/x.dll"]
+    let refused = try parse_refix_installed("ok.dll\n../evil.dll\n")
+    assert refused.is_err()
+    if refused is .Err(error) {
+        assert error.code == "unsafe_path"
+    }
+    assert (try parse_refix_installed("C:\\evil.dll")).is_err()
+}
+
+priv fn write_fixture(
+    path: str,
+    bytes: Vec<u8>,
+) needs { std.sys.Fs } fails { SuiteError } {
+    let parent = parent_of(path)
+    if parent.len() > 0 {
+        make_dirs(parent)?
+    }
+    write_bytes(path, bytes)?
+}
+
+priv fn write_fixture_text(
+    path: str,
+    text: str,
+) needs { std.sys.Fs } fails { SuiteError } {
+    write_fixture(path, std.bytes.of_str(text))?
+}
+
+test "ini codec round-trips utf16le bom including surrogates" {
+    let text = "[Profile]\nName = Valen ñandú 🎮\nLastUsed = 1700000000\n"
+    let encoded = encode_ini_text(text)
+    assert encoded[0] == 255 && encoded[1] == 254
+    assert decode_ini_bytes(encoded)? == text
+    // Legacy UTF-8, with and without BOM, still reads.
+    assert decode_ini_bytes(std.bytes.of_str(text))? == text
+    let utf8_bom: Vec<u8> = [239, 187, 191]
+    for byte in std.bytes.of_str(text) {
+        utf8_bom.push(byte)
+    }
+    assert decode_ini_bytes(utf8_bom)? == text
+    // Malformed UTF-16 is a structured error.
+    assert (try decode_ini_bytes([255, 254, 65])).is_err()
+    // Lone high surrogate U+D800.
+    assert (try decode_ini_bytes([255, 254, 0, 216, 65, 0])).is_err()
+}
+
+test "ini patch preserves unknown keys and comments" {
+    let original = "; keep me\n[Profile]\nName = Old\nCustomKey = keep\n\n[Games]\ncool_game_exe = CoolGame\n"
+    let patched = patch_ini_bytes(
+        encode_ini_text(original), "Profile", "Name", "New",
+    )?
+    let text = decode_ini_bytes(patched)?
+    assert text.contains("; keep me")
+    assert text.contains("Name = New")
+    assert text.contains("CustomKey = keep")
+    assert text.contains("cool_game_exe = CoolGame")
+    assert read_ini_value(patched, "Profile", "CustomKey")?
+        == .Some("keep")
+    // Patching a missing section appends it, still UTF-16LE BOM.
+    let appended = patch_ini_bytes(patched, "Stats", "Playtime", "42")?
+    assert appended[0] == 255 && appended[1] == 254
+    assert read_ini_value(appended, "Stats", "Playtime")? == .Some("42")
+}
+
+test "last used normalizes unix, milliseconds and filetime" {
+    assert normalize_last_used(1700000000) == 1700000000
+    assert normalize_last_used(1700000000000) == 1700000000
+    // FILETIME for 2023-11-14T22:13:20Z (unix 1700000000).
+    let filetime: u64 = 116444736000000000 + 1700000000 * 10000000
+    assert normalize_last_used(filetime) == 1700000000
+    assert parse_last_used("1700000000") == .Some(1700000000)
+    assert parse_last_used("${filetime}") == .Some(1700000000)
+    assert parse_last_used("junk") == .None
+    assert normalize_last_used(0) == 0
+}
+
+test "segment validation rejects traversal and reserved names" {
+    assert is_safe_segment("a1b2c3d4")
+    assert is_safe_segment("Unity_Cool_Game")
+    assert is_safe_segment("_pc")
+    assert !is_safe_segment("../evil")
+    assert !is_safe_segment("a/b")
+    assert !is_safe_segment("a\\b")
+    assert !is_safe_segment("..")
+    assert !is_safe_segment("")
+    assert !is_safe_segment("CON")
+    assert !is_safe_segment("name.")
+    assert (try validate_segment("../evil", "profile id")).is_err()
+    assert (try save_stash_dir("/", "/root", "../evil", "Label")).is_err()
+    assert (try save_stash_dir("/", "/root", "abc", "a/b")).is_err()
+    assert save_stash_dir("/", "/root", "_pc", "Label")?
+        == "/root/Saves/_pc/Label"
+    assert save_stash_dir("/", "/root", "abc", "Label")?
+        == "/root/Profiles/abc/Saves/Label"
+}
+
+test "profiles read from memfs sorted by normalized last used" {
+    provide { std.sys.MemFs } {
+        let older = "[Profile]\nName = Older\nSteamId = 76561198000000001\nLastUsed = 1600000000\nPlaytimeSeconds = 60\n\n[Games]\ncool_game_exe = CoolGame\n"
+        write_fixture(
+            "/refix/Profiles/aaaa/profile.ini", encode_ini_text(older),
+        )?
+        // Newer profile stored as FILETIME, like activation writes.
+        let filetime: u64 = 116444736000000000 + 1700000000 * 10000000
+        let newer = "[Profile]\nName = Newer\nNativeSaves = 1\nLastUsed = ${filetime}\nOriginGame = cool_game_exe\n"
+        write_fixture(
+            "/refix/Profiles/bbbb/profile.ini", encode_ini_text(newer),
+        )?
+        // Scratch directory without profile.ini is skipped.
+        std.sys.Fs.make_dir_all("/refix/Profiles/Guest_Slot0")?
+        let profiles = read_profiles("/", "/refix")?
+        assert profiles.len() == 2
+        assert profiles[0].id == "bbbb"
+        assert profiles[0].last_used_unix == 1700000000
+        assert profiles[0].native_saves
+        assert profiles[0].origin_game == .Some("cool_game_exe")
+        assert profiles[1].id == "aaaa"
+        assert profiles[1].assigned_games == ["cool_game_exe"]
+        assert profiles[1].playtime_seconds == 60
+        assert read_profiles("/", "/missing")?.len() == 0
+    }
+}
+
+test "save swap is transactional over memfs" {
+    provide { std.sys.MemFs } {
+        // Live holds owner aaaa's saves; bbbb has a stash.
+        write_fixture_text("/live/CoolGame/slot1.sav", "aaaa-save")?
+        write_fixture_text(
+            "/refix/Profiles/aaaa/Saves/CoolGame/old.sav", "aaaa-old",
+        )?
+        write_fixture_text(
+            "/refix/Profiles/bbbb/Saves/CoolGame/slot1.sav", "bbbb-save",
+        )?
+        write_fixture_text(
+            "/refix/Profiles/bbbb/Saves/CoolGame/extra.sav", "bbbb-extra",
+        )?
+        let outcome = swap_profile_saves(
+            "/", "/refix", "bbbb", .Some("aaaa"), "CoolGame", "/live/CoolGame",
+        )?
+        assert outcome.live_existed
+        assert outcome.stashed_current
+        assert outcome.deployed_target
+        assert std.sys.Fs.read_text("/live/CoolGame/slot1.sav")?
+            == "bbbb-save"
+        assert std.sys.Fs.read_text("/live/CoolGame/extra.sav")?
+            == "bbbb-extra"
+        // Previous live content is now aaaa's stash, replacing old.
+        assert std.sys.Fs.read_text(
+            "/refix/Profiles/aaaa/Saves/CoolGame/slot1.sav",
+        )? == "aaaa-save"
+        assert !(std.sys.Fs.exists(
+            "/refix/Profiles/aaaa/Saves/CoolGame/old.sav",
+        )?)
+        // No staging leftovers.
+        assert !(std.sys.Fs.exists("/live/CoolGame.refix-stage-new")?)
+        assert !(std.sys.Fs.exists("/live/CoolGame.refix-stage-old")?)
+
+        // Same profile is a no-op.
+        let noop = swap_profile_saves(
+            "/", "/refix", "bbbb", .Some("bbbb"), "CoolGame", "/live/CoolGame",
+        )?
+        assert !noop.stashed_current && !noop.deployed_target
+        assert std.sys.Fs.read_text("/live/CoolGame/slot1.sav")?
+            == "bbbb-save"
+
+        // Profile without a stash deploys an empty live folder.
+        let emptied = swap_profile_saves(
+            "/", "/refix", "cccc", .Some("bbbb"), "CoolGame", "/live/CoolGame",
+        )?
+        assert emptied.live_existed && !emptied.deployed_target
+        assert std.sys.Fs.exists("/live/CoolGame")?
+        assert !(std.sys.Fs.exists("/live/CoolGame/slot1.sav")?)
+        assert std.sys.Fs.read_text(
+            "/refix/Profiles/bbbb/Saves/CoolGame/slot1.sav",
+        )? == "bbbb-save"
+    }
+}
+
+test "save swap staging collision leaves live untouched" {
+    provide { std.sys.MemFs } {
+        write_fixture_text("/live/CoolGame/slot1.sav", "live-save")?
+        write_fixture_text(
+            "/refix/Profiles/bbbb/Saves/CoolGame/slot1.sav", "bbbb-save",
+        )?
+        std.sys.Fs.make_dir_all("/live/CoolGame.refix-stage-new")?
+        let refused = try swap_profile_saves(
+            "/", "/refix", "bbbb", .Some("_pc"), "CoolGame", "/live/CoolGame",
+        )
+        assert refused.is_err()
+        if refused is .Err(error) {
+            assert error.code == "staging_collision"
+        }
+        assert std.sys.Fs.read_text("/live/CoolGame/slot1.sav")?
+            == "live-save"
+        assert (try swap_profile_saves(
+            "/", "/refix", "../evil", .None, "CoolGame", "/live/CoolGame",
+        )).is_err()
+    }
+}
+
+test "zip backup and restore round-trip with internal manifest" {
+    provide { std.sys.MemFs } {
+        write_fixture_text(
+            "/refix/Profiles/aaaa/Saves/CoolGame/slot1.sav", "save-one",
+        )?
+        write_fixture_text(
+            "/refix/Profiles/aaaa/Saves/CoolGame/sub/slot2.sav", "save-two",
+        )?
+        let backup = create_save_backup_zip(
+            "/",
+            [SaveBackupSource {
+                label: "CoolGame",
+                dir: "/refix/Profiles/aaaa/Saves/CoolGame",
+            }],
+            1234560,
+            "aaaa",
+            "/backups/1234560/refix_aaaa_20260101_000000.zip",
+        )?
+        assert backup.files == 2
+        assert backup.labels == ["CoolGame"]
+        // Refuses to overwrite.
+        assert (try create_save_backup_zip(
+            "/",
+            [SaveBackupSource {
+                label: "CoolGame",
+                dir: "/refix/Profiles/aaaa/Saves/CoolGame",
+            }],
+            1234560,
+            "aaaa",
+            "/backups/1234560/refix_aaaa_20260101_000000.zip",
+        )).is_err()
+        // Restore replaces the target stash wholesale.
+        write_fixture_text(
+            "/refix/Profiles/bbbb/Saves/CoolGame/stale.sav", "stale",
+        )?
+        let restored = restore_save_backup_zip(
+            "/",
+            "/backups/1234560/refix_aaaa_20260101_000000.zip",
+            "/refix/Profiles/bbbb/Saves",
+            1024 * 1024,
+        )?
+        assert restored.files == 2
+        assert restored.had_manifest
+        assert restored.app_id == .Some(1234560)
+        assert restored.profile_id == .Some("aaaa")
+        assert restored.labels == ["CoolGame"]
+        assert std.sys.Fs.read_text(
+            "/refix/Profiles/bbbb/Saves/CoolGame/slot1.sav",
+        )? == "save-one"
+        assert std.sys.Fs.read_text(
+            "/refix/Profiles/bbbb/Saves/CoolGame/sub/slot2.sav",
+        )? == "save-two"
+        assert !(std.sys.Fs.exists(
+            "/refix/Profiles/bbbb/Saves/CoolGame/stale.sav",
+        )?)
+    }
+}
+
+test "zip restore validates traversal duplicates and hashes first" {
+    provide { std.sys.MemFs } {
+        write_fixture_text("/target/CoolGame/keep.sav", "keep-me")?
+
+        let evil = zip.Archive.new()
+        evil.put("CoolGame/ok.sav", b"ok", .Stored)?
+        evil.put("../evil.sav", b"evil", .Stored)?
+        write_fixture("/evil.zip", zip.Archive.to_bytes(evil))?
+        let refused = try restore_save_backup_zip(
+            "/", "/evil.zip", "/target", 1024 * 1024,
+        )
+        assert refused.is_err()
+        if refused is .Err(error) {
+            assert error.code == "unsafe_path"
+        }
+        // Nothing was extracted before the refusal.
+        assert std.sys.Fs.read_text("/target/CoolGame/keep.sav")?
+            == "keep-me"
+        assert !(std.sys.Fs.exists("/target/CoolGame/ok.sav")?)
+        assert !(std.sys.Fs.exists("/evil.sav")?)
+
+        let duplicate = zip.Archive.new()
+        duplicate.put("CoolGame/a.sav", b"one", .Stored)?
+        duplicate.put("coolgame/A.SAV", b"two", .Stored)?
+        write_fixture("/dup.zip", zip.Archive.to_bytes(duplicate))?
+        let refused_dup = try restore_save_backup_zip(
+            "/", "/dup.zip", "/target", 1024 * 1024,
+        )
+        assert refused_dup.is_err()
+        if refused_dup is .Err(error) {
+            assert error.code == "duplicate_entry"
+        }
+        assert std.sys.Fs.read_text("/target/CoolGame/keep.sav")?
+            == "keep-me"
+
+        // Manifest hash mismatch refuses before extraction.
+        let tampered = zip.Archive.new()
+        tampered.put("CoolGame/a.sav", b"real-bytes", .Stored)?
+        let manifest_text = "[Backup]\nFormat = 1\nAppId = 730\nProfile = aaaa\n\n[Files]\nCoolGame/a.sav = ${fixture_hash("different")},10\n"
+        tampered.put(
+            BACKUP_MANIFEST_ENTRY,
+            std.bytes.of_str(manifest_text),
+            .Stored,
+        )?
+        write_fixture("/tampered.zip", zip.Archive.to_bytes(tampered))?
+        let refused_hash = try restore_save_backup_zip(
+            "/", "/tampered.zip", "/target", 1024 * 1024,
+        )
+        assert refused_hash.is_err()
+        if refused_hash is .Err(error) {
+            assert error.code == "payload_hash_mismatch"
+        }
+        assert std.sys.Fs.read_text("/target/CoolGame/keep.sav")?
+            == "keep-me"
+
+        // Size limit is enforced during validation.
+        let big = zip.Archive.new()
+        big.put("CoolGame/big.sav", b"0123456789", .Stored)?
+        write_fixture("/big.zip", zip.Archive.to_bytes(big))?
+        let refused_big = try restore_save_backup_zip(
+            "/", "/big.zip", "/target", 4,
+        )
+        assert refused_big.is_err()
+        if refused_big is .Err(error) {
+            assert error.code == "backup_too_large"
+        }
+    }
+}
+
+test "legacy zip without manifest restores through same validation" {
+    provide { std.sys.MemFs } {
+        let legacy = zip.Archive.new()
+        legacy.put("CoolGame/slot1.sav", b"legacy-save", .Deflated)?
+        legacy.put("OtherGame/slot9.sav", b"other-save", .Stored)?
+        write_fixture("/legacy.zip", zip.Archive.to_bytes(legacy))?
+        let restored = restore_save_backup_zip(
+            "/", "/legacy.zip", "/target", 1024 * 1024,
+        )?
+        assert !restored.had_manifest
+        assert restored.files == 2
+        assert restored.labels == ["CoolGame", "OtherGame"]
+        assert std.sys.Fs.read_text("/target/CoolGame/slot1.sav")?
+            == "legacy-save"
+        // Empty and root-level entries are refused.
+        let root_level = zip.Archive.new()
+        root_level.put("loose.sav", b"x", .Stored)?
+        write_fixture("/root.zip", zip.Archive.to_bytes(root_level))?
+        assert (try restore_save_backup_zip(
+            "/", "/root.zip", "/target2", 1024,
+        )).is_err()
+        assert (try create_save_backup_zip(
+            "/",
+            [SaveBackupSource { label: "Nope", dir: "/missing" }],
+            730,
+            "aaaa",
+            "/empty.zip",
+        )).is_err()
+        assert !(std.sys.Fs.exists("/empty.zip")?)
+    }
+}
+
+test "gather snapshot from memfs feeds pure detection" {
+    provide { std.sys.MemFs } {
+        write_fixture_text("/game/CoolGame.exe", "MZ-fake")?
+        write_fixture_text("/game/UnityPlayer.dll", "unity")?
+        write_fixture_text(
+            "/game/CoolGame_Data/Managed/Assembly-CSharp.dll", "il",
+        )?
+        write_fixture_text(
+            "/game/CoolGame_Data/Plugins/x86_64/steam_api64.dll", "api",
+        )?
+        write_fixture_text("/game/steam_appid.txt", "1234560")?
+        let input = gather_snapshot("/", "/game")
+        assert input.steam_appid_text == .Some("1234560")
+        let detection = detect(input)
+        assert detection.engine is .UnityMono
+        assert detection.app_id == .Some(1234560)
+        assert detection.exe_path == .Some("CoolGame.exe")
+        assert detection.plugin_dirs_x64
+            == ["CoolGame_Data/Plugins/x86_64"]
+    }
+}

@@ -1,0 +1,4733 @@
+/// Online mod providers (vía F): Thunderstore, CurseForge, Nexus,
+/// Steam Workshop metadata/download, BepInEx/UE4SS loader releases,
+/// API-key validation, game mod-path profiles and modpacks.
+///
+/// Pattern, same as the download providers: pure `*_request` builders
+/// returning `HttpRequestSpec` plus pure `parse_*` functions over the
+/// response body, and a thin effectful layer over the injected
+/// transport (`bluestar.downloads.transport.execute_spec` /
+/// `download_to_file`). Every operation that installs, searches or
+/// downloads a mod passes the BLU gate in this service first, before
+/// any network or disk work; Workshop metadata (`workshop info` /
+/// `workshop support` in the CLI) is public and ungated, like .NET.
+///
+/// Secrets: API keys arrive already resolved by the caller (parameter
+/// or environment, see `resolve_api_key`); they travel only in headers
+/// to the provider's own API host — never in logs, error messages or
+/// URLs, except mod.io validation where the API demands `api_key` in
+/// the query (that spec must be redacted before logging, see
+/// `redacted_url`). The Nexus `nxm` token is never echoed either.
+/// Failures are structured `ModsError` codes (`missing_api_key`,
+/// `invalid_api_key`, `rate_limited`, `not_found`,
+/// `provider_unavailable`, `download_failed`,
+/// `requires_owned_account`, `not_ported`) instead of the .NET
+/// services' swallowed null/empty results.
+namespace bluestar.services.mods_online
+
+priv fn err(code: str, message: str) -> bluestar.services.mods.ModsError {
+    bluestar.services.mods.structured_error(code, message)
+}
+
+priv fn find_opt(text: str, needle: str) -> Option<u64> {
+    try { .Some(text.find(needle)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn lower(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+priv fn eq_ci(left: str, right: str) -> bool {
+    lower(left) == lower(right)
+}
+
+priv fn contains_ci(haystack: str, needle: str) -> bool {
+    if needle.len() == 0 {
+        return true
+    }
+    lower(haystack).contains(lower(needle))
+}
+
+priv fn join_path(separator: str, root: str, leaf: str) -> str {
+    if root.len() == 0 {
+        return leaf.clone()
+    }
+    if root.ends_with(separator) {
+        return "${root}${leaf}"
+    }
+    "${root}${separator}${leaf}"
+}
+
+priv fn join_parts(separator: str, parts: Vec<str>) -> str {
+    let out = ""
+    for part in parts {
+        out = join_path(separator, out, part)
+    }
+    move out
+}
+
+/// Percent-escapes a query value (unreserved set passes through).
+pub fn url_escape(text: str) -> str {
+    let out = ""
+    let hex = "0123456789ABCDEF"
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        let ok = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122) || byte == 45 || byte == 95
+            || byte == 46 || byte == 126
+        if ok {
+            out.push_byte(byte & 127)
+        } else {
+            out = "${out}%${hex[(byte / 16).to_u64()..(byte / 16).to_u64() + 1]}${hex[(byte % 16).to_u64()..(byte % 16).to_u64() + 1]}"
+        }
+    }
+    move out
+}
+
+/// URL with any `api_key=` / `key=` query value replaced, safe to log.
+pub fn redacted_url(url: str) -> str {
+    let out = url.clone()
+    for marker in ["api_key=", "key="] {
+        let at = find_opt(out, marker)
+        if at is .Some(start) {
+            let value_start = start + marker.len()
+            let rest = out[value_start..out.len()].clone()
+            let amp = find_opt(rest, "&") ?? rest.len()
+            out = "${out[0..value_start]}<redacted>${rest[amp..rest.len()]}"
+        }
+    }
+    move out
+}
+
+/// Host of an https URL, lowercased, empty when not https-shaped.
+pub fn url_host(url: str) -> str {
+    let text = url.trim().clone()
+    if !lower(text).starts_with("https://") {
+        return ""
+    }
+    let rest = text[8..text.len()].clone()
+    let cut = find_opt(rest, "/") ?? rest.len()
+    let host = rest[0..cut].clone()
+    let colon = find_opt(host, ":") ?? host.len()
+    lower(host[0..colon].clone())
+}
+
+priv fn spec(
+    method: str,
+    url: str,
+    headers: Vec<(str, str)>,
+    body: Option<str>,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    bluestar.downloads.manifests.HttpRequestSpec {
+        method: method.clone(),
+        url: url.clone(),
+        headers: headers.clone(),
+        body: body.clone(),
+    }
+}
+
+priv fn get_spec(
+    url: str,
+    headers: Vec<(str, str)>,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    spec("GET", url, headers, .None)
+}
+
+pub const USER_AGENT: str = "BlueStar-ModManager/1.0"
+
+// ── API keys ─────────────────────────────────────────────────────────
+
+/// Providers with an API key (`ModApiProvider` in .NET). Thunderstore
+/// reading is public; its token only validates the account. mod.io has
+/// key management only — no search/download service exists in .NET, so
+/// none is invented here.
+@derive(Copy, Eq, Show)
+pub enum ApiKeyProvider {
+    CurseForge
+    NexusMods
+    ModIo
+    Thunderstore
+}
+
+pub fn ApiKeyProvider.id(provider: ApiKeyProvider) -> str {
+    match provider {
+        .CurseForge => "curseforge"
+        .NexusMods => "nexusmods"
+        .ModIo => "modio"
+        .Thunderstore => "thunderstore"
+    }
+}
+
+/// Environment variable carrying the built-in key, per provider.
+pub fn ApiKeyProvider.env_name(provider: ApiKeyProvider) -> str {
+    match provider {
+        .CurseForge => "BLUESTAR_CURSEFORGE_API_KEY"
+        .NexusMods => "BLUESTAR_NEXUSMODS_API_KEY"
+        .ModIo => "BLUESTAR_MODIO_API_KEY"
+        .Thunderstore => "BLUESTAR_THUNDERSTORE_API_KEY"
+    }
+}
+
+/// Secure-storage entry name for the personal override.
+pub fn ApiKeyProvider.storage_key(provider: ApiKeyProvider) -> str {
+    "mod_api_key_${provider.id()}"
+}
+
+pub fn ApiKeyProvider.default_base_url(provider: ApiKeyProvider) -> str {
+    match provider {
+        .CurseForge => "https://api.curseforge.com/v1"
+        .NexusMods => "https://api.nexusmods.com/v1"
+        .ModIo => "https://api.mod.io/v1"
+        .Thunderstore => "https://thunderstore.io/api"
+    }
+}
+
+/// True when `url` is https on one of the provider's own API hosts, so
+/// a pasted base URL can never send the key to a third party.
+pub fn api_base_url_allowed(provider: ApiKeyProvider, url: str) -> bool {
+    let host = url_host(url)
+    if host.len() == 0 {
+        return false
+    }
+    match provider {
+        .CurseForge => host == "api.curseforge.com"
+        .NexusMods => host == "api.nexusmods.com"
+        .ModIo => host == "api.mod.io" || host.ends_with(".modapi.io")
+        .Thunderstore => host == "thunderstore.io"
+    }
+}
+
+/// Effective base URL: personal override, then built-in, then default,
+/// each only when inside the host allowlist.
+pub fn resolve_api_base_url(
+    provider: ApiKeyProvider,
+    personal: Option<str>,
+    built_in: Option<str>,
+) -> str {
+    for candidate in [personal.clone(), built_in.clone()] {
+        if candidate is .Some(url) && api_base_url_allowed(provider, url) {
+            let trimmed = url.trim().clone()
+            loop {
+                if trimmed.len() > 8 && trimmed.ends_with("/") {
+                    trimmed = trimmed[0..trimmed.len() - 1].clone()
+                } else {
+                    break
+                }
+            }
+            return move trimmed
+        }
+    }
+    provider.default_base_url()
+}
+
+priv fn usable_key(value: Option<str>) -> Option<str> {
+    if value is .Some(text) {
+        let trimmed = text.trim().clone()
+        if trimmed.len() > 0 && trimmed != "YOUR-API-KEY" {
+            return .Some(trimmed)
+        }
+    }
+    .None
+}
+
+/// Effective key by precedence: personal override, then environment,
+/// then bundled secret, then user settings. The placeholder
+/// `YOUR-API-KEY` counts as absent. Values are inputs, never logged.
+pub fn resolve_api_key(
+    personal: Option<str>,
+    from_env: Option<str>,
+    bundled: Option<str>,
+    from_settings: Option<str>,
+) -> Option<str> {
+    for candidate in [personal.clone(), from_env.clone(), bundled.clone(), from_settings.clone()] {
+        let usable = usable_key(candidate)
+        if usable is .Some(_) {
+            return usable
+        }
+    }
+    .None
+}
+
+/// Cheapest validation request per provider (`ValidateKeyAsync`).
+/// mod.io is the only one whose key rides in the query; redact that
+/// spec's URL before logging it.
+pub fn validate_key_request(
+    provider: ApiKeyProvider,
+    base_url: str,
+    key: str,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    let base = resolve_api_base_url(provider, .Some(base_url.clone()), .None)
+    let accept = ("Accept", "application/json")
+    match provider {
+        .CurseForge => get_spec(
+            "${base}/games?pageSize=1",
+            [accept, ("x-api-key", key.clone()), ("User-Agent", USER_AGENT)],
+        )
+        .NexusMods => get_spec(
+            "${base}/users/validate.json",
+            [
+                accept,
+                ("apikey", key.clone()),
+                ("Application-Name", "BlueStar"),
+                ("User-Agent", USER_AGENT),
+            ],
+        )
+        .ModIo => get_spec(
+            "${base}/games?_limit=1&api_key=${url_escape(key)}",
+            [accept, ("User-Agent", USER_AGENT)],
+        )
+        .Thunderstore => get_spec(
+            "${base}/experimental/current-user/",
+            [
+                accept,
+                ("Authorization", "Bearer ${key}"),
+                ("User-Agent", USER_AGENT),
+            ],
+        )
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyValidation {
+    Valid
+    Invalid
+    RateLimited
+    MissingKey
+    NetworkError
+}
+
+/// Classification of a validation response: 2xx is `Valid` (Thunderstore
+/// also needs a non-empty `username`, it answers 200 for unknown
+/// tokens), 429 `RateLimited`, 401/403 `Invalid`, anything else
+/// `NetworkError`; status 0 (transport failure) is `NetworkError`.
+pub fn classify_key_validation(
+    provider: ApiKeyProvider,
+    key: Option<str>,
+    status: u64,
+    body: str,
+) -> KeyValidation {
+    if usable_key(key) is .None {
+        return .MissingKey
+    }
+    if status >= 200 && status < 300 {
+        if provider is .Thunderstore {
+            let username = child_str(parse_json(body), "username")
+            if username is .None || (username ?? "").trim().len() == 0 {
+                return .Invalid
+            }
+        }
+        return .Valid
+    }
+    if status == 429 {
+        return .RateLimited
+    }
+    if status == 401 || status == 403 {
+        return .Invalid
+    }
+    .NetworkError
+}
+
+/// Validates a key over the transport. Without a key this answers
+/// `MissingKey` without any request.
+pub fn validate_api_key(
+    provider: ApiKeyProvider,
+    base_url: str,
+    key: Option<str>,
+) -> KeyValidation needs { http.Client } {
+    let usable = usable_key(key)
+    if usable is .None {
+        return .MissingKey
+    }
+    let request = validate_key_request(provider, base_url, usable ?? "")
+    match (try bluestar.downloads.transport.execute_spec(request)) {
+        .Ok(response) => {
+            let text = match (try response.text()) {
+                .Ok(value) => value
+                .Err(_) => ""
+            }
+            classify_key_validation(provider, usable, response.status, text)
+        }
+        .Err(_) => .NetworkError
+    }
+}
+
+// ── Tolerant JSON tree (malformed reads absent) ──────────────────────
+
+priv struct JsonPair {
+    pub key: str
+    pub value: JsonValue
+}
+
+priv enum JsonValue {
+    Null
+    Bool(bool)
+    Num(i64)
+    Str(str)
+    Arr(Vec<JsonValue>)
+    Obj(Vec<JsonPair>)
+}
+
+priv fn parse_json(text: str) -> JsonValue {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    parse_value(mut cursor)
+}
+
+priv fn parse_value(mut cursor: std.json.Cursor) -> JsonValue {
+    let kind = match (try cursor.kind()) {
+        .Ok(value) => value
+        .Err(_) => return .Null
+    }
+    match kind {
+        .Null => .Null
+        .Bool => match (try cursor.as_bool()) {
+            .Ok(flag) => .Bool(flag)
+            .Err(_) => .Null
+        }
+        .Number => match (try cursor.as_i64()) {
+            .Ok(n) => .Num(n)
+            .Err(_) => .Null
+        }
+        .Str => match (try cursor.as_str()) {
+            .Ok(text) => .Str(text)
+            .Err(_) => .Null
+        }
+        .Array => {
+            let items: Vec<JsonValue> = []
+            loop {
+                let elem = match (try cursor.next_elem()) {
+                    .Ok(value) => value
+                    .Err(_) => break
+                }
+                if elem is .None {
+                    break
+                }
+                if elem is .Some(found) {
+                    let item = found
+                    items.push(parse_value(mut item))
+                }
+            }
+            .Arr(items)
+        }
+        .Object => {
+            let fields: Vec<JsonPair> = []
+            loop {
+                let entry = match (try cursor.next_field()) {
+                    .Ok(value) => value
+                    .Err(_) => break
+                }
+                if entry is .None {
+                    break
+                }
+                if entry is .Some(pair) {
+                    let key = match (try pair.key_str()) {
+                        .Ok(value) => value
+                        .Err(_) => ""
+                    }
+                    let inner = pair.value
+                    fields.push(JsonPair { key: key, value: parse_value(mut inner) })
+                }
+            }
+            .Obj(fields)
+        }
+    }
+}
+
+priv fn child(value: JsonValue, key: str) -> Option<JsonValue> {
+    if value is .Obj(fields) {
+        for field in fields {
+            if field.key == key {
+                return .Some(field.value.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn array_items(value: JsonValue) -> Vec<JsonValue> {
+    if value is .Arr(items) {
+        return items.clone()
+    }
+    []
+}
+
+priv fn child_array(value: JsonValue, key: str) -> Vec<JsonValue> {
+    let found = child(value, key)
+    if found is .Some(inner) {
+        return array_items(inner)
+    }
+    []
+}
+
+priv fn child_str(value: JsonValue, key: str) -> Option<str> {
+    let found = child(value, key)
+    if found is .Some(.Str(text)) {
+        return .Some(text.clone())
+    }
+    .None
+}
+
+priv fn child_str_or(value: JsonValue, key: str, fallback: str) -> str {
+    child_str(value, key) ?? fallback.clone()
+}
+
+priv fn child_bool(value: JsonValue, key: str) -> bool {
+    let found = child(value, key)
+    if found is .Some(.Bool(flag)) {
+        return flag
+    }
+    false
+}
+
+priv fn child_i64(value: JsonValue, key: str) -> Option<i64> {
+    let found = child(value, key)
+    if found is .Some(.Num(n)) {
+        return .Some(n)
+    }
+    if found is .Some(.Str(text)) {
+        return bluestar.storage.parse_decimal_i64(text.trim())
+    }
+    .None
+}
+
+priv fn child_i64_or(value: JsonValue, key: str, fallback: i64) -> i64 {
+    child_i64(value, key) ?? fallback
+}
+
+priv fn child_str_list(value: JsonValue, key: str) -> Vec<str> {
+    let values: Vec<str> = []
+    for item in child_array(value, key) {
+        if item is .Str(text) {
+            values.push(text.clone())
+        }
+    }
+    move values
+}
+
+priv fn json_escape(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == 34 {
+            out = "${out}\\\""
+        } else if byte == 92 {
+            out = "${out}\\\\"
+        } else if byte == 10 {
+            out = "${out}\\n"
+        } else if byte == 13 {
+            out = "${out}\\r"
+        } else if byte == 9 {
+            out = "${out}\\t"
+        } else if byte < 32 {
+            let hex = "0123456789abcdef"
+            out = "${out}\\u00${hex[(byte / 16).to_u64()..(byte / 16).to_u64() + 1]}${hex[(byte % 16).to_u64()..(byte % 16).to_u64() + 1]}"
+        } else if byte < 128 {
+            out.push_byte(byte & 127)
+        } else {
+            out = "${out}${text[i..i + 1]}"
+        }
+    }
+    move out
+}
+
+priv fn json_string(text: str) -> str {
+    "\"${json_escape(text)}\""
+}
+
+// ── Shared transport helpers ─────────────────────────────────────────
+
+/// Executes a spec and classifies the status: 2xx returns the body
+/// text; 401/403 `invalid_api_key`, 404 `not_found`, 429
+/// `rate_limited`, anything else (or a transport failure)
+/// `provider_unavailable`. The provider name is for the message only;
+/// URLs and headers never appear in it.
+priv fn fetch_text(
+    provider: str,
+    request: bluestar.downloads.manifests.HttpRequestSpec,
+) -> str needs { http.Client } fails { bluestar.services.mods.ModsError } {
+    let response = match (try bluestar.downloads.transport.execute_spec(request)) {
+        .Ok(value) => value
+        .Err(_) => fail err(
+            "provider_unavailable",
+            "${provider} could not be reached. Check the connection and retry.",
+        )
+    }
+    if response.status >= 200 && response.status < 300 {
+        match (try response.text()) {
+            .Ok(text) => return move text
+            .Err(_) => fail err(
+                "provider_unavailable",
+                "${provider} answered with an unreadable body.",
+            )
+        }
+    }
+    fail status_error(provider, response.status)
+}
+
+priv fn status_error(
+    provider: str,
+    status: u64,
+) -> bluestar.services.mods.ModsError {
+    if status == 401 || status == 403 {
+        return err(
+            "invalid_api_key",
+            "${provider} rejected the API key (HTTP ${status}). Check the key in Settings.",
+        )
+    }
+    if status == 404 {
+        return err("not_found", "${provider} has no such item (HTTP 404).")
+    }
+    if status == 429 {
+        return err(
+            "rate_limited",
+            "${provider} rate-limited the request (HTTP 429). Wait and retry.",
+        )
+    }
+    err(
+        "provider_unavailable",
+        "${provider} answered HTTP ${status}. Try again later.",
+    )
+}
+
+priv fn file_nonempty(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => stat.kind is .File && stat.len > 0
+        .Err(_) => false
+    }
+}
+
+priv fn make_dirs(path: str) needs { std.sys.Fs } fails { bluestar.services.mods.ModsError } {
+    match (try std.sys.Fs.make_dir_all(path)) {
+        .Ok(_) => {}
+        .Err(_) => fail err("download_failed", "Cannot create the mod cache folder.")
+    }
+}
+
+/// Downloads `request` to `path` unless a non-empty file is already
+/// cached there (the .NET cache rule for every provider: reuse without
+/// revalidating). Non-2xx is `download_failed` with the status class.
+priv fn download_cached(
+    provider: str,
+    request: bluestar.downloads.manifests.HttpRequestSpec,
+    path: str,
+    parent_dir: str,
+) -> str needs { http.Client, std.sys.Fs } fails { bluestar.services.mods.ModsError } {
+    if file_nonempty(path) {
+        return path.clone()
+    }
+    make_dirs(parent_dir)?
+    let result = match (try bluestar.downloads.transport.download_to_file(
+        request,
+        path,
+        16 * 1024 * 1024 * 1024,
+    )) {
+        .Ok(value) => value
+        .Err(_) => fail err(
+            "download_failed",
+            "Downloading from ${provider} failed. Check the connection and retry.",
+        )
+    }
+    if result.status < 200 || result.status >= 300 || result.bytes_written == 0 {
+        if result.status == 401 || result.status == 403 {
+            fail err(
+                "invalid_api_key",
+                "${provider} refused the download (HTTP ${result.status}).",
+            )
+        }
+        if result.status == 429 {
+            fail err(
+                "rate_limited",
+                "${provider} rate-limited the download (HTTP 429). Wait and retry.",
+            )
+        }
+        fail err(
+            "download_failed",
+            "Downloading from ${provider} failed (HTTP ${result.status}).",
+        )
+    }
+    path.clone()
+}
+
+priv fn safe_file_name(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        let ok = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122) || byte == 45 || byte == 95 || byte == 46
+        out.push_byte((if ok { byte } else { 95 }) & 127)
+    }
+    if out.len() == 0 || out == "." || out == ".." {
+        return "mod.zip"
+    }
+    move out
+}
+
+/// One downloaded provider package, ready for
+/// `bluestar.services.mods.install_package`.
+pub struct ModPackage {
+    pub path: str
+    pub name: str
+    pub source: bluestar.storage.ModSourceRecord
+    pub layout: bluestar.services.mods.ModPackageLayout
+    pub dependencies: Vec<str>
+    pub workshop_item_id: Option<str>
+}
+
+priv fn source_record(
+    provider: str,
+    remote_id: str,
+    version: Option<str>,
+    file_id: Option<str>,
+    page_url: Option<str>,
+    icon_url: Option<str>,
+) -> bluestar.storage.ModSourceRecord {
+    bluestar.storage.ModSourceRecord {
+        provider: provider.clone(),
+        remote_id: remote_id.clone(),
+        version: version.clone(),
+        file_id: file_id.clone(),
+        page_url: page_url.clone(),
+        icon_url: icon_url.clone(),
+    }
+}
+
+/// Downloads (or reuses the cache) and installs through the shared
+/// pipeline. The gate runs before the download closure's network work:
+/// callers pass the already-built package only after this returns —
+/// see the per-provider `download_and_install_*` wrappers, which gate
+/// first, then download, then land here.
+pub fn install_downloaded(
+    context: bluestar.services.mods.ModsContext,
+    package: ModPackage,
+    allow_low_confidence: bool,
+) -> bluestar.services.mods.InstallOutcome
+    needs { std.sys.Fs }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.install_package(context, bluestar.services.mods.InstallPackageRequest {
+        source_path: package.path.clone(),
+        mod_name: package.name.clone(),
+        source: package.source.clone(),
+        layout: package.layout,
+        dependencies: package.dependencies.clone(),
+        workshop_item_id: package.workshop_item_id.clone(),
+        allow_low_confidence: allow_low_confidence,
+    })?
+}
+
+// ── Thunderstore (public read, no key) ───────────────────────────────
+
+pub struct ThunderstoreCommunity {
+    pub identifier: str
+    pub name: str
+    pub discord_url: Option<str>
+    pub wiki_url: Option<str>
+    pub packages: i64
+    pub download_count: i64
+}
+
+pub struct ThunderstoreVersion {
+    pub name: str
+    pub full_name: str
+    pub version_number: str
+    pub description: str
+    pub icon_url: str
+    pub download_url: str
+    pub downloads: i64
+    pub date_created: str
+    pub website_url: str
+    pub is_active: bool
+    pub file_size: i64
+    pub dependencies: Vec<str>
+}
+
+pub struct ThunderstorePackage {
+    pub name: str
+    pub full_name: str
+    pub owner: str
+    pub package_url: str
+    pub donation_link: Option<str>
+    pub date_created: str
+    pub date_updated: str
+    pub rating_score: i64
+    pub is_pinned: bool
+    pub is_deprecated: bool
+    pub total_downloads: i64
+    pub has_nsfw_content: bool
+    pub categories: Vec<str>
+    pub versions: Vec<ThunderstoreVersion>
+}
+
+pub fn ThunderstorePackage.latest(package: ThunderstorePackage) -> Option<ThunderstoreVersion> {
+    if package.versions.len() > 0 {
+        return .Some(package.versions[0].clone())
+    }
+    .None
+}
+
+pub fn ThunderstorePackage.description(package: ThunderstorePackage) -> str {
+    match package.latest() {
+        .Some(version) => version.description.clone()
+        .None => ""
+    }
+}
+
+pub fn thunderstore_communities_request() -> bluestar.downloads.manifests.HttpRequestSpec {
+    get_spec(
+        "https://thunderstore.io/api/experimental/community/",
+        [("User-Agent", USER_AGENT), ("Accept", "application/json")],
+    )
+}
+
+pub fn thunderstore_packages_request(
+    community: str,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    get_spec(
+        "https://thunderstore.io/c/${lower(community.trim())}/api/v1/package/",
+        [("User-Agent", USER_AGENT), ("Accept", "application/json")],
+    )
+}
+
+pub fn thunderstore_probe_request(
+    community: str,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    spec(
+        "HEAD",
+        "https://thunderstore.io/c/${lower(community.trim())}/api/v1/package/",
+        [("User-Agent", USER_AGENT)],
+        .None,
+    )
+}
+
+/// Parses the communities payload: root array or `{results: [...]}`;
+/// items without `identifier`/`name` are dropped.
+pub fn parse_thunderstore_communities(body: str) -> Vec<ThunderstoreCommunity> {
+    let root = parse_json(body)
+    let items = if root is .Arr(_) {
+        array_items(root)
+    } else {
+        child_array(root, "results")
+    }
+    let communities: Vec<ThunderstoreCommunity> = []
+    for item in items {
+        let identifier = child_str(item, "identifier")
+        let name = child_str(item, "name")
+        if identifier is .None || name is .None {
+            continue
+        }
+        communities.push(ThunderstoreCommunity {
+            identifier: identifier ?? "",
+            name: name ?? "",
+            discord_url: child_str(item, "discord_url"),
+            wiki_url: child_str(item, "wiki_url"),
+            packages: child_i64_or(item, "packages", 0),
+            download_count: child_i64_or(item, "download_count", 0),
+        })
+    }
+    move communities
+}
+
+priv fn normalize_term(text: str) -> str {
+    text.replace("-", "").replace("_", "").replace(" ", "").trim().clone()
+}
+
+priv fn is_excluded_mod_manager(name: str, full_name: str) -> bool {
+    let norm_name = normalize_term(name)
+    let norm_full = normalize_term(full_name)
+    if eq_ci(norm_name, "r2modman") || contains_ci(norm_full, "r2modman") {
+        return true
+    }
+    eq_ci(norm_name, "GaleModManager") || eq_ci(norm_name, "Gale")
+        || contains_ci(norm_full, "GaleModManager")
+        || contains_ci(norm_full, "GaleMod")
+}
+
+/// Parses a community package listing. Only the first (latest) version
+/// carries description/icon/website/is_active/dependencies, exactly
+/// like .NET; mod-manager packages (r2modman/Gale) are dropped here.
+pub fn parse_thunderstore_packages(body: str) -> Vec<ThunderstorePackage> {
+    let packages: Vec<ThunderstorePackage> = []
+    for item in array_items(parse_json(body)) {
+        let name = child_str(item, "name")
+        let full_name = child_str(item, "full_name")
+        let owner = child_str(item, "owner")
+        let package_url = child_str(item, "package_url")
+        if name is .None || full_name is .None || owner is .None
+            || package_url is .None {
+            continue
+        }
+        if is_excluded_mod_manager(name ?? "", full_name ?? "") {
+            continue
+        }
+        let versions: Vec<ThunderstoreVersion> = []
+        let raw_versions = child_array(item, "versions")
+        for i in 0..raw_versions.len() {
+            let raw = raw_versions[i].clone()
+            let latest = i == 0
+            versions.push(ThunderstoreVersion {
+                name: child_str_or(raw, "name", ""),
+                full_name: child_str_or(raw, "full_name", ""),
+                version_number: child_str_or(raw, "version_number", ""),
+                description: if latest { child_str_or(raw, "description", "") } else { "" },
+                icon_url: if latest { child_str_or(raw, "icon", "") } else { "" },
+                download_url: child_str_or(raw, "download_url", ""),
+                downloads: child_i64_or(raw, "downloads", 0),
+                date_created: child_str_or(raw, "date_created", ""),
+                website_url: if latest { child_str_or(raw, "website_url", "") } else { "" },
+                is_active: if latest { child_bool(raw, "is_active") } else { true },
+                file_size: child_i64_or(raw, "file_size", 0),
+                dependencies: if latest {
+                    child_str_list(raw, "dependencies")
+                } else {
+                    []
+                },
+            })
+        }
+        packages.push(ThunderstorePackage {
+            name: name ?? "",
+            full_name: full_name ?? "",
+            owner: owner ?? "",
+            package_url: package_url ?? "",
+            donation_link: child_str(item, "donation_link"),
+            date_created: child_str_or(item, "date_created", ""),
+            date_updated: child_str_or(item, "date_updated", ""),
+            rating_score: child_i64_or(item, "rating_score", 0),
+            is_pinned: child_bool(item, "is_pinned"),
+            is_deprecated: child_bool(item, "is_deprecated"),
+            total_downloads: child_i64_or(item, "total_downloads", 0),
+            has_nsfw_content: child_bool(item, "has_nsfw_content"),
+            categories: child_str_list(item, "categories"),
+            versions: versions,
+        })
+    }
+    move packages
+}
+
+/// Known AppId → community map (no HTTP needed).
+pub fn thunderstore_known_community(app_id: u64) -> Option<str> {
+    match app_id {
+        3241660 => .Some("repo")
+        1966720 => .Some("lethal-company")
+        892970 => .Some("valheim")
+        632360 => .Some("riskofrain2")
+        1229490 => .Some("ultrakill")
+        1623730 => .Some("palworld")
+        945360 => .Some("among-us")
+        1366540 => .Some("dyson-sphere-program")
+        1557740 => .Some("rounds")
+        1604030 => .Some("v-rising")
+        2881650 => .Some("content-warning")
+        960090 => .Some("bloons-td-6")
+        976730 => .Some("halo-the-master-chief-collection")
+        629730 => .Some("blade-and-sorcery")
+        1086940 => .Some("baldurs-gate-3")
+        1145360 => .Some("hades")
+        _ => .None
+    }
+}
+
+/// Slugify a game name the Thunderstore way: drop non-word characters,
+/// lowercase, collapse separators to `-`.
+pub fn thunderstore_slug(name: str) -> str {
+    let cleaned = ""
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        let word = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122) || byte == 95
+        if word || byte == 32 || byte == 45 || byte == 9 {
+            cleaned.push_byte(byte & 127)
+        }
+    }
+    let slug = ""
+    let last_dash = true
+    let lowered = lower(cleaned.trim())
+    for i in 0..lowered.len() {
+        let byte = lowered.byte(i)
+        if byte == 32 || byte == 45 || byte == 9 {
+            if !last_dash {
+                slug.push_byte(45)
+                last_dash = true
+            }
+        } else {
+            slug.push_byte(byte & 127)
+            last_dash = false
+        }
+    }
+    if slug.ends_with("-") {
+        return slug[0..slug.len() - 1].clone()
+    }
+    move slug
+}
+
+/// Fuzzy step of community resolution over an already-fetched list:
+/// exact identifier/name, then substring in either direction.
+pub fn thunderstore_match_community(
+    communities: Vec<ThunderstoreCommunity>,
+    game_name: str,
+) -> Option<str> {
+    let slug = thunderstore_slug(game_name)
+    for community in communities {
+        if eq_ci(community.identifier, slug)
+            || eq_ci(community.name, game_name.trim()) {
+            return .Some(community.identifier.clone())
+        }
+    }
+    if slug.len() == 0 {
+        return .None
+    }
+    for community in communities {
+        if contains_ci(slug, community.identifier)
+            || contains_ci(community.identifier, slug)
+            || contains_ci(community.name, game_name.trim()) {
+            return .Some(community.identifier.clone())
+        }
+    }
+    .None
+}
+
+pub fn thunderstore_communities(
+    membership: bluestar.core.blu.BluMembership,
+) -> Vec<ThunderstoreCommunity>
+    needs { http.Client }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(membership, .Communities)?
+    let body = fetch_text("Thunderstore", thunderstore_communities_request())?
+    parse_thunderstore_communities(body)
+}
+
+pub fn thunderstore_packages(
+    membership: bluestar.core.blu.BluMembership,
+    community: str,
+) -> Vec<ThunderstorePackage>
+    needs { http.Client }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(membership, .Search)?
+    let body = fetch_text("Thunderstore", thunderstore_packages_request(community))?
+    parse_thunderstore_packages(body)
+}
+
+/// Resolves the community for a game: known AppId map, then slug +
+/// HEAD probe, then the communities list (exact, then fuzzy).
+pub fn thunderstore_resolve_community(
+    membership: bluestar.core.blu.BluMembership,
+    app_id: u64,
+    game_name: str,
+) -> Option<str>
+    needs { http.Client }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(membership, .Search)?
+    let known = thunderstore_known_community(app_id)
+    if known is .Some(_) {
+        return known
+    }
+    let slug = thunderstore_slug(game_name)
+    if slug.len() > 0 {
+        match (try bluestar.downloads.transport.execute_spec(
+            thunderstore_probe_request(slug),
+        )) {
+            .Ok(response) => {
+                if response.status >= 200 && response.status < 300 {
+                    return .Some(slug)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    let communities = thunderstore_communities(membership)?
+    thunderstore_match_community(communities, game_name)
+}
+
+pub struct ThunderstoreSearch {
+    pub query: Option<str>
+    pub category: Option<str>
+    pub included_categories: Vec<str>
+    pub excluded_categories: Vec<str>
+    pub sort_by: str
+    pub ascending: bool
+}
+
+pub fn thunderstore_search_defaults() -> ThunderstoreSearch {
+    ThunderstoreSearch {
+        query: .None,
+        category: .None,
+        included_categories: [],
+        excluded_categories: [],
+        sort_by: "Downloads",
+        ascending: false,
+    }
+}
+
+priv fn category_matches(categories: Vec<str>, wanted: str) -> bool {
+    for category in categories {
+        if eq_ci(category, wanted) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn thunderstore_query_matches(package: ThunderstorePackage, query: str) -> bool {
+    let norm_query = normalize_term(query)
+    if contains_ci(normalize_term(package.name), norm_query)
+        || contains_ci(normalize_term(package.full_name), norm_query)
+        || contains_ci(package.owner, query)
+        || contains_ci(package.description(), query) {
+        return true
+    }
+    for category in package.categories {
+        if contains_ci(category, query) {
+            return true
+        }
+    }
+    let terms: Vec<str> = []
+    for term in query.split(" ") {
+        if term.trim().len() > 0 {
+            terms.push(term.trim().clone())
+        }
+    }
+    if terms.len() > 1 {
+        let all_terms = true
+        for term in terms {
+            let found = contains_ci(package.name, term)
+                || contains_ci(package.full_name, term)
+                || contains_ci(package.owner, term)
+                || contains_ci(package.description(), term)
+            let in_category = false
+            for category in package.categories {
+                if contains_ci(category, term) {
+                    in_category = true
+                }
+            }
+            if !found && !in_category {
+                all_terms = false
+            }
+        }
+        if all_terms {
+            return true
+        }
+        for term in terms {
+            if term.len() >= 3
+                && contains_ci(normalize_term(package.name), normalize_term(term)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Relevance score, the .NET weights: exact 10000 down to description
+/// 100, plus pinned 100, log-downloads (capped 60) and rating (capped
+/// 30). Integer arithmetic stands in for the float original.
+pub fn thunderstore_relevance(package: ThunderstorePackage, query: str) -> i64 {
+    let score: i64 = 0
+    let norm_name = normalize_term(package.name)
+    let norm_query = normalize_term(query)
+    if eq_ci(package.name, query) {
+        score += 10000
+    } else if eq_ci(norm_name, norm_query) {
+        score += 8000
+    } else if lower(package.name).starts_with(lower(query)) {
+        score += 5000
+    } else if lower(norm_name).starts_with(lower(norm_query)) {
+        score += 4000
+    } else if contains_ci(package.name, query) {
+        score += 3000
+    } else if contains_ci(norm_name, norm_query) {
+        score += 2500
+    } else if contains_ci(package.full_name, query) {
+        score += 1500
+    }
+    let terms: Vec<str> = []
+    for term in query.split(" ") {
+        if term.trim().len() > 0 {
+            terms.push(term.trim().clone())
+        }
+    }
+    if terms.len() > 1 {
+        for term in terms {
+            if contains_ci(package.name, term) {
+                score += 600
+            }
+        }
+    }
+    if contains_ci(package.owner, query) {
+        score += 300
+    }
+    for category in package.categories {
+        if contains_ci(category, query) {
+            score += 200
+            break
+        }
+    }
+    if contains_ci(package.description(), query) {
+        score += 100
+    }
+    // min(60, log10(max(1, downloads)) * 6) by digit count.
+    let downloads = if package.total_downloads > 1 {
+        package.total_downloads
+    } else {
+        1
+    }
+    let digits: i64 = 0
+    let rest = downloads
+    loop {
+        if rest >= 10 {
+            rest = rest / 10
+            digits += 1
+        } else {
+            break
+        }
+    }
+    let log_part = digits * 6
+    score += if log_part > 60 { 60 } else { log_part }
+    let rating_part = package.rating_score / 50
+    score += if rating_part > 30 { 30 } else if rating_part < 0 { 0 } else { rating_part }
+    if package.is_pinned {
+        score += 100
+    }
+    score
+}
+
+priv fn thunderstore_sort_key(sort_by: str) -> str {
+    match lower(sort_by.trim()) {
+        "rating" | "calificación" | "calificacion" => "rating"
+        "updated" | "actualizado" => "updated"
+        "name" | "nombre" => "name"
+        "relevance" | "ordenar" | "" => "relevance"
+        _ => "downloads"
+    }
+}
+
+/// True when `a` sorts before `b` under the requested ordering.
+/// Descending explicit sorts pin first (except Name), like .NET.
+priv fn thunderstore_before(
+    a: ThunderstorePackage,
+    b: ThunderstorePackage,
+    search: ThunderstoreSearch,
+    query: str,
+) -> bool {
+    let key = thunderstore_sort_key(search.sort_by)
+    if key == "relevance" {
+        if query.len() > 0 {
+            let score_a = thunderstore_relevance(a, query)
+            let score_b = thunderstore_relevance(b, query)
+            if score_a != score_b {
+                return score_a > score_b
+            }
+            return a.total_downloads > b.total_downloads
+        }
+        if a.is_pinned != b.is_pinned {
+            return a.is_pinned
+        }
+        return a.total_downloads > b.total_downloads
+    }
+    if !search.ascending && key != "name" && a.is_pinned != b.is_pinned {
+        return a.is_pinned
+    }
+    if key == "rating" {
+        if a.rating_score == b.rating_score {
+            return false
+        }
+        return if search.ascending {
+            a.rating_score < b.rating_score
+        } else {
+            a.rating_score > b.rating_score
+        }
+    }
+    if key == "updated" {
+        if a.date_updated == b.date_updated {
+            return false
+        }
+        return if search.ascending {
+            a.date_updated < b.date_updated
+        } else {
+            a.date_updated > b.date_updated
+        }
+    }
+    if key == "name" {
+        if eq_ci(a.name, b.name) {
+            return false
+        }
+        return if search.ascending {
+            lower(a.name) < lower(b.name)
+        } else {
+            lower(a.name) > lower(b.name)
+        }
+    }
+    if a.total_downloads == b.total_downloads {
+        return false
+    }
+    if search.ascending {
+        a.total_downloads < b.total_downloads
+    } else {
+        a.total_downloads > b.total_downloads
+    }
+}
+
+/// Local search over a fetched community listing: deprecated,
+/// mod-manager and BepInEx-pack packages excluded; included categories
+/// are AND, excluded are NOT (or one `category`); query and sorts /
+/// relevance as in .NET.
+pub fn thunderstore_search_local(
+    packages: Vec<ThunderstorePackage>,
+    search: ThunderstoreSearch,
+) -> Vec<ThunderstorePackage> {
+    let query = (search.query ?? "").trim().clone()
+    let included: Vec<str> = []
+    for category in search.included_categories {
+        if category.trim().len() > 0 && !eq_ci(category.trim(), "All") {
+            included.push(category.trim().clone())
+        }
+    }
+    let excluded: Vec<str> = []
+    for category in search.excluded_categories {
+        if category.trim().len() > 0 && !eq_ci(category.trim(), "All") {
+            excluded.push(category.trim().clone())
+        }
+    }
+    let filtered: Vec<ThunderstorePackage> = []
+    for package in packages {
+        if package.is_deprecated
+            || is_excluded_mod_manager(package.name, package.full_name)
+            || lower(package.name).starts_with("bepinexpack")
+            || contains_ci(package.full_name, "BepInExPack")
+            || eq_ci(package.name, "BepInEx") {
+            continue
+        }
+        if included.len() > 0 {
+            let all_included = true
+            for wanted in included {
+                if !category_matches(package.categories, wanted) {
+                    all_included = false
+                }
+            }
+            if !all_included {
+                continue
+            }
+        } else if search.category is .Some(category)
+            && category.trim().len() > 0 && !eq_ci(category.trim(), "All")
+            && !category_matches(package.categories, category.trim()) {
+            continue
+        }
+        let is_excluded = false
+        for unwanted in excluded {
+            if category_matches(package.categories, unwanted) {
+                is_excluded = true
+            }
+        }
+        if is_excluded {
+            continue
+        }
+        if query.len() > 0 && !thunderstore_query_matches(package, query) {
+            continue
+        }
+        filtered.push(package.clone())
+    }
+    // Stable insertion sort; listings are community-sized and this
+    // keeps equal keys in listing order like LINQ's stable sorts.
+    let sorted: Vec<ThunderstorePackage> = []
+    for package in filtered {
+        let at = sorted.len()
+        for i in 0..sorted.len() {
+            if thunderstore_before(package, sorted[i], search, query) {
+                at = i
+                break
+            }
+        }
+        let rebuilt: Vec<ThunderstorePackage> = []
+        for i in 0..sorted.len() {
+            if i == at {
+                rebuilt.push(package.clone())
+            }
+            rebuilt.push(sorted[i].clone())
+        }
+        if at >= sorted.len() {
+            rebuilt.push(package.clone())
+        }
+        sorted = rebuilt
+    }
+    move sorted
+}
+
+/// Fetch + local search for one community, behind the gate.
+pub fn thunderstore_search(
+    membership: bluestar.core.blu.BluMembership,
+    community: str,
+    search: ThunderstoreSearch,
+) -> Vec<ThunderstorePackage>
+    needs { http.Client }
+    fails { bluestar.services.mods.ModsError } {
+    let packages = thunderstore_packages(membership, community)?
+    thunderstore_search_local(packages, search)
+}
+
+/// Cache path for a package version under
+/// `<cache_root>/thunderstore_cache/<community>/`.
+pub fn thunderstore_cache_path(
+    separator: str,
+    cache_root: str,
+    community: str,
+    package: ThunderstorePackage,
+    version: ThunderstoreVersion,
+) -> str {
+    join_parts(separator, [
+        cache_root.clone(),
+        "thunderstore_cache",
+        safe_file_name(lower(community.trim())),
+        safe_file_name("${package.owner}_${package.name}_${version.version_number}.zip"),
+    ])
+}
+
+/// Downloads a package version to the cache (reused when present) and
+/// returns the installable package. Dependencies are recorded on the
+/// package (and thus the ledger); they are not auto-installed.
+pub fn thunderstore_download(
+    membership: bluestar.core.blu.BluMembership,
+    separator: str,
+    cache_root: str,
+    community: str,
+    package: ThunderstorePackage,
+    version: Option<ThunderstoreVersion>,
+) -> ModPackage
+    needs { http.Client, std.sys.Fs }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(membership, .Install)?
+    let target = match version {
+        .Some(value) => value.clone()
+        .None => match package.latest() {
+            .Some(value) => value.clone()
+            .None => fail err(
+                "not_found",
+                "Thunderstore package '${package.full_name}' has no versions.",
+            )
+        }
+    }
+    if target.download_url.trim().len() == 0 {
+        fail err(
+            "download_failed",
+            "Thunderstore package '${package.full_name}' has no download URL.",
+        )
+    }
+    let path = thunderstore_cache_path(separator, cache_root, community, package, target)
+    let parent = join_parts(separator, [
+        cache_root.clone(),
+        "thunderstore_cache",
+        safe_file_name(lower(community.trim())),
+    ])
+    let cached = download_cached(
+        "Thunderstore",
+        get_spec(target.download_url, [("User-Agent", USER_AGENT)]),
+        path,
+        parent,
+    )?
+    let icon: Option<str> = if target.icon_url.trim().len() > 0 {
+        .Some(target.icon_url.clone())
+    } else {
+        .None
+    }
+    ModPackage {
+        path: cached,
+        name: package.name.clone(),
+        source: source_record(
+            "thunderstore",
+            "${lower(community.trim())}:${package.owner}:${package.name}",
+            .Some(target.version_number.clone()),
+            .None,
+            .Some(package.package_url.clone()),
+            icon,
+        ),
+        layout: .BepInExPackage,
+        dependencies: target.dependencies.clone(),
+        workshop_item_id: .None,
+    }
+}
+
+/// Gate, download and install in one call.
+pub fn thunderstore_download_and_install(
+    context: bluestar.services.mods.ModsContext,
+    cache_root: str,
+    community: str,
+    package: ThunderstorePackage,
+    version: Option<ThunderstoreVersion>,
+    allow_low_confidence: bool,
+) -> bluestar.services.mods.InstallOutcome
+    needs { http.Client, std.sys.Fs }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(context.membership, .Install)?
+    let downloaded = thunderstore_download(
+        context.membership,
+        context.separator,
+        cache_root,
+        community,
+        package,
+        version,
+    )?
+    install_downloaded(context, downloaded, allow_low_confidence)?
+}
+
+// ── CurseForge (API key obligatoria) ─────────────────────────────────
+
+pub struct CurseForgeGame {
+    pub id: i64
+    pub name: str
+    pub slug: str
+}
+
+pub struct CurseForgeCategory {
+    pub id: i64
+    pub game_id: i64
+    pub name: str
+    pub slug: str
+    pub icon_url: Option<str>
+}
+
+pub struct CurseForgeFile {
+    pub id: i64
+    pub game_id: i64
+    pub mod_id: i64
+    pub display_name: str
+    pub file_name: str
+    pub file_length: i64
+    pub download_count: i64
+    pub file_date: str
+    pub download_url: Option<str>
+}
+
+pub struct CurseForgeMod {
+    pub id: i64
+    pub game_id: i64
+    pub name: str
+    pub slug: str
+    pub summary: str
+    pub website_url: Option<str>
+    pub thumbnail_url: Option<str>
+    pub primary_author: Option<str>
+    pub download_count: i64
+    pub date_modified: str
+    pub categories: Vec<str>
+    pub files: Vec<CurseForgeFile>
+}
+
+pub fn CurseForgeMod.latest_file(mod_item: CurseForgeMod) -> Option<CurseForgeFile> {
+    if mod_item.files.len() > 0 {
+        return .Some(mod_item.files[0].clone())
+    }
+    .None
+}
+
+pub struct CurseForgeSearchResult {
+    pub mods: Vec<CurseForgeMod>
+    pub total_count: i64
+}
+
+priv fn curseforge_key(key: Option<str>) -> str
+    fails { bluestar.services.mods.ModsError } {
+    match usable_key(key) {
+        .Some(value) => value.clone()
+        .None => fail err(
+            "missing_api_key",
+            "CurseForge needs an API key. Add one in Settings (or set BLUESTAR_CURSEFORGE_API_KEY).",
+        )
+    }
+}
+
+priv fn curseforge_headers(key: str) -> Vec<(str, str)> {
+    [
+        ("x-api-key", key.clone()),
+        ("Accept", "application/json"),
+        ("User-Agent", USER_AGENT),
+    ]
+}
+
+priv fn curseforge_base(base_url: str) -> str {
+    resolve_api_base_url(.CurseForge, .Some(base_url.clone()), .None)
+}
+
+/// One page of the games list; the resolver walks pages (the .NET
+/// service only ever read the first 50).
+pub fn curseforge_games_request(
+    base_url: str,
+    key: str,
+    index: u64,
+    page_size: u64,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    get_spec(
+        "${curseforge_base(base_url)}/games?index=${index}&pageSize=${page_size}",
+        curseforge_headers(key),
+    )
+}
+
+pub fn parse_curseforge_games(body: str) -> Vec<CurseForgeGame> {
+    let games: Vec<CurseForgeGame> = []
+    for item in child_array(parse_json(body), "data") {
+        let id = child_i64(item, "id")
+        let name = child_str(item, "name")
+        if id is .None || name is .None {
+            continue
+        }
+        games.push(CurseForgeGame {
+            id: id ?? 0,
+            name: name ?? "",
+            slug: child_str_or(item, "slug", ""),
+        })
+    }
+    move games
+}
+
+/// Pagination total of a CurseForge list payload, when present.
+pub fn parse_curseforge_total(body: str) -> Option<i64> {
+    let root = parse_json(body)
+    let pagination = child(root, "pagination")
+    if pagination is .Some(inner) {
+        return child_i64(inner, "totalCount")
+    }
+    .None
+}
+
+pub fn curseforge_known_game_id(app_id: u64) -> Option<i64> {
+    match app_id {
+        1623730 => .Some(85196)
+        413150 => .Some(669)
+        1149460 => .Some(69271)
+        1912410 => .Some(69271)
+        220200 => .Some(4401)
+        262060 => .Some(608)
+        464920 => .Some(61489)
+        945360 => .Some(69761)
+        1222670 => .Some(78062)
+        2399830 => .Some(83374)
+        990080 => .Some(87986)
+        1484280 => .Some(78135)
+        306130 => .Some(455)
+        1376070 => .Some(84062)
+        2456740 => .Some(88849)
+        _ => .None
+    }
+}
+
+priv fn curseforge_dummy_game(id: i64) -> bool {
+    match id {
+        431 | 84137 | 727 | 4773 | 5230 | 5001 | 5026 | 4741 | 5021
+        | 85440 | 65 => true
+        _ => false
+    }
+}
+
+priv fn normalize_game_name(name: str) -> str {
+    let out = ""
+    let last_space = true
+    let lowered = lower(name.trim())
+    for i in 0..lowered.len() {
+        let byte = lowered.byte(i)
+        let word = (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 122)
+        if word {
+            out.push_byte(byte & 127)
+            last_space = false
+        } else if !last_space {
+            out.push_byte(32)
+            last_space = true
+        }
+    }
+    out.trim().clone()
+}
+
+priv fn strip_copy_suffix(name: str) -> str {
+    let trimmed = name.trim().clone()
+    if !trimmed.ends_with(")") {
+        return move trimmed
+    }
+    let open = find_opt(trimmed, " (")
+    if open is .Some(at) {
+        let inside = trimmed[at + 2..trimmed.len() - 1].clone()
+        if inside.len() > 0
+            && bluestar.storage.parse_decimal_u64(inside) is .Some(_) {
+            return trimmed[0..at].clone()
+        }
+    }
+    move trimmed
+}
+
+/// Exact normalized-name match over a games page, dummy ids excluded,
+/// with the ` (n)` copy-suffix retry. No fuzzy matching, like .NET.
+pub fn curseforge_match_game(
+    games: Vec<CurseForgeGame>,
+    game_name: str,
+) -> Option<i64> {
+    for candidate in [game_name.clone(), strip_copy_suffix(game_name)] {
+        let wanted = normalize_game_name(candidate)
+        if wanted.len() == 0 {
+            continue
+        }
+        for game in games {
+            if !curseforge_dummy_game(game.id)
+                && normalize_game_name(game.name) == wanted {
+                return .Some(game.id)
+            }
+        }
+    }
+    .None
+}
+
+/// Resolves a game id: known AppId map (no key, no HTTP), else the
+/// paginated games list. Without a key and without a map hit this is
+/// `missing_api_key`, not a silent empty.
+pub fn curseforge_resolve_game_id(
+    membership: bluestar.core.blu.BluMembership,
+    base_url: str,
+    key: Option<str>,
+    app_id: u64,
+    game_name: str,
+) -> Option<i64>
+    needs { http.Client }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(membership, .Search)?
+    let known = curseforge_known_game_id(app_id)
+    if known is .Some(_) {
+        return known
+    }
+    let api_key = curseforge_key(key)?
+    let page_size: u64 = 50
+    let index: u64 = 0
+    loop {
+        let body = fetch_text(
+            "CurseForge",
+            curseforge_games_request(base_url, api_key, index, page_size),
+        )?
+        let games = parse_curseforge_games(body)
+        let matched = curseforge_match_game(games, game_name)
+        if matched is .Some(_) {
+            return matched
+        }
+        let total = parse_curseforge_total(body) ?? 0
+        index += page_size
+        if games.len() == 0 || index.to_i64() >= total || index > 5000 {
+            break
+        }
+    }
+    .None
+}
+
+pub fn curseforge_categories_request(
+    base_url: str,
+    key: str,
+    game_id: i64,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    get_spec(
+        "${curseforge_base(base_url)}/categories?gameId=${game_id}",
+        curseforge_headers(key),
+    )
+}
+
+pub fn parse_curseforge_categories(body: str) -> Vec<CurseForgeCategory> {
+    let categories: Vec<CurseForgeCategory> = []
+    for item in child_array(parse_json(body), "data") {
+        let id = child_i64(item, "id")
+        let name = child_str(item, "name")
+        if id is .None || name is .None {
+            continue
+        }
+        categories.push(CurseForgeCategory {
+            id: id ?? 0,
+            game_id: child_i64_or(item, "gameId", 0),
+            name: name ?? "",
+            slug: child_str_or(item, "slug", ""),
+            icon_url: child_str(item, "iconUrl"),
+        })
+    }
+    let sorted: Vec<CurseForgeCategory> = []
+    for category in categories {
+        let at = sorted.len()
+        for i in 0..sorted.len() {
+            if lower(category.name) < lower(sorted[i].name) {
+                at = i
+                break
+            }
+        }
+        let rebuilt: Vec<CurseForgeCategory> = []
+        for i in 0..sorted.len() {
+            if i == at {
+                rebuilt.push(category.clone())
+            }
+            rebuilt.push(sorted[i].clone())
+        }
+        if at >= sorted.len() {
+            rebuilt.push(category.clone())
+        }
+        sorted = rebuilt
+    }
+    move sorted
+}
+
+pub fn curseforge_categories(
+    membership: bluestar.core.blu.BluMembership,
+    base_url: str,
+    key: Option<str>,
+    game_id: i64,
+) -> Vec<CurseForgeCategory>
+    needs { http.Client }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(membership, .Search)?
+    let api_key = curseforge_key(key)?
+    let body = fetch_text(
+        "CurseForge",
+        curseforge_categories_request(base_url, api_key, game_id),
+    )?
+    parse_curseforge_categories(body)
+}
+
+pub fn curseforge_sort_field(sort_by: str) -> u64 {
+    match lower(sort_by.trim()) {
+        "featured" | "destacados" => 1
+        "updated" | "actualizado" => 3
+        "name" | "nombre" => 4
+        "downloads" | "totaldownloads" | "descargas" => 6
+        _ => 2
+    }
+}
+
+pub struct CurseForgeSearch {
+    pub game_id: i64
+    pub query: Option<str>
+    pub category_id: Option<i64>
+    pub sort_by: str
+    pub ascending: bool
+    pub index: u64
+    pub page_size: u64
+}
+
+pub fn curseforge_search_request(
+    base_url: str,
+    key: str,
+    search: CurseForgeSearch,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    let order = if search.ascending { "asc" } else { "desc" }
+    let url = "${curseforge_base(base_url)}/mods/search?gameId=${search.game_id}&sortField=${curseforge_sort_field(search.sort_by)}&sortOrder=${order}&index=${search.index}&pageSize=${search.page_size}"
+    if search.query is .Some(query) && query.trim().len() > 0 {
+        url = "${url}&searchFilter=${url_escape(query.trim())}"
+    }
+    if search.category_id is .Some(category_id) {
+        url = "${url}&categoryId=${category_id}"
+    }
+    get_spec(url, curseforge_headers(key))
+}
+
+priv fn parse_curseforge_file(item: JsonValue) -> Option<CurseForgeFile> {
+    let id = child_i64(item, "id")
+    if id is .None {
+        return .None
+    }
+    let file_name = child_str_or(item, "fileName", "")
+    let display = child_str(item, "displayName")
+    .Some(CurseForgeFile {
+        id: id ?? 0,
+        game_id: child_i64_or(item, "gameId", 0),
+        mod_id: child_i64_or(item, "modId", 0),
+        display_name: if display is .Some(text) && text.trim().len() > 0 {
+            text.clone()
+        } else {
+            file_name.clone()
+        },
+        file_name: file_name,
+        file_length: child_i64_or(item, "fileLength", 0),
+        download_count: child_i64_or(item, "downloadCount", 0),
+        file_date: child_str_or(item, "fileDate", ""),
+        download_url: child_str(item, "downloadUrl"),
+    })
+}
+
+pub fn parse_curseforge_search(body: str) -> CurseForgeSearchResult {
+    let root = parse_json(body)
+    let mods: Vec<CurseForgeMod> = []
+    for item in child_array(root, "data") {
+        let id = child_i64(item, "id")
+        let name = child_str(item, "name")
+        if id is .None || name is .None {
+            continue
+        }
+        let website: Option<str> = .None
+        let links = child(item, "links")
+        if links is .Some(inner) {
+            website = child_str(inner, "websiteUrl")
+        }
+        let thumbnail: Option<str> = .None
+        let logo = child(item, "logo")
+        if logo is .Some(inner) {
+            thumbnail = child_str(inner, "thumbnailUrl")
+            if thumbnail is .None {
+                thumbnail = child_str(inner, "url")
+            }
+        }
+        let author: Option<str> = .None
+        let authors = child_array(item, "authors")
+        if authors.len() > 0 {
+            author = child_str(authors[0], "name")
+        }
+        let categories: Vec<str> = []
+        for category in child_array(item, "categories") {
+            let category_name = child_str(category, "name")
+            if category_name is .Some(text) {
+                categories.push(text)
+            }
+        }
+        let files: Vec<CurseForgeFile> = []
+        for raw_file in child_array(item, "latestFiles") {
+            let parsed = parse_curseforge_file(raw_file)
+            if parsed is .Some(file) {
+                files.push(file)
+            }
+        }
+        mods.push(CurseForgeMod {
+            id: id ?? 0,
+            game_id: child_i64_or(item, "gameId", 0),
+            name: name ?? "",
+            slug: child_str_or(item, "slug", ""),
+            summary: child_str_or(item, "summary", ""),
+            website_url: website,
+            thumbnail_url: thumbnail,
+            primary_author: author,
+            download_count: child_i64_or(item, "downloadCount", 0),
+            date_modified: child_str_or(item, "dateModified", ""),
+            categories: categories,
+            files: files,
+        })
+    }
+    let total = parse_curseforge_total(body) ?? 0
+    CurseForgeSearchResult {
+        mods: mods.clone(),
+        total_count: if total == 0 { mods.len().to_i64() } else { total },
+    }
+}
+
+pub fn curseforge_search(
+    membership: bluestar.core.blu.BluMembership,
+    base_url: str,
+    key: Option<str>,
+    search: CurseForgeSearch,
+) -> CurseForgeSearchResult
+    needs { http.Client }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(membership, .Search)?
+    let api_key = curseforge_key(key)?
+    let body = fetch_text(
+        "CurseForge",
+        curseforge_search_request(base_url, api_key, search),
+    )?
+    parse_curseforge_search(body)
+}
+
+pub fn curseforge_download_url_request(
+    base_url: str,
+    key: str,
+    mod_id: i64,
+    file_id: i64,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    get_spec(
+        "${curseforge_base(base_url)}/mods/${mod_id}/files/${file_id}/download-url",
+        curseforge_headers(key),
+    )
+}
+
+pub fn parse_curseforge_download_url(body: str) -> Option<str> {
+    let data = child(parse_json(body), "data")
+    if data is .Some(.Str(url)) && url.trim().len() > 0 {
+        return .Some(url.clone())
+    }
+    .None
+}
+
+/// Download request for a file URL: the key header only goes to
+/// CurseForge's own hosts (`api.curseforge.com` / `*.curseforge.com`
+/// CDN), never to an arbitrary host the API happened to return.
+pub fn curseforge_file_download_request(
+    url: str,
+    key: str,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    let host = url_host(url)
+    let headers: Vec<(str, str)> = [("User-Agent", USER_AGENT)]
+    if host == "curseforge.com" || host.ends_with(".curseforge.com") {
+        headers.push(("x-api-key", key.clone()))
+    }
+    get_spec(url, headers)
+}
+
+/// Downloads a mod file to `curseforge_cache/<gameId>/`, resolving the
+/// `download-url` fallback when the file carries no URL (author opted
+/// out of third-party distribution surfaces as `download_failed`).
+pub fn curseforge_download(
+    membership: bluestar.core.blu.BluMembership,
+    separator: str,
+    cache_root: str,
+    base_url: str,
+    key: Option<str>,
+    game_id: i64,
+    mod_item: CurseForgeMod,
+    file: Option<CurseForgeFile>,
+) -> ModPackage
+    needs { http.Client, std.sys.Fs }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(membership, .Install)?
+    let api_key = curseforge_key(key)?
+    let target = match file {
+        .Some(value) => value.clone()
+        .None => match mod_item.latest_file() {
+            .Some(value) => value.clone()
+            .None => fail err(
+                "not_found",
+                "CurseForge mod '${mod_item.name}' has no downloadable file.",
+            )
+        }
+    }
+    let url = match target.download_url {
+        .Some(value) if value.trim().len() > 0 => value.clone()
+        _ => {
+            let body = fetch_text(
+                "CurseForge",
+                curseforge_download_url_request(
+                    base_url,
+                    api_key,
+                    mod_item.id,
+                    target.id,
+                ),
+            )?
+            match parse_curseforge_download_url(body) {
+                .Some(value) => value.clone()
+                .None => fail err(
+                    "download_failed",
+                    "CurseForge offers no download URL for '${mod_item.name}' (the author may have disabled third-party downloads).",
+                )
+            }
+        }
+    }
+    let file_name = if target.file_name.trim().len() > 0 {
+        safe_file_name("${mod_item.id}_${target.id}_${target.file_name}")
+    } else {
+        "${mod_item.id}_${target.id}.zip"
+    }
+    let parent = join_parts(separator, [
+        cache_root.clone(),
+        "curseforge_cache",
+        "${game_id}",
+    ])
+    let path = join_path(separator, parent, file_name)
+    let cached = download_cached(
+        "CurseForge",
+        curseforge_file_download_request(url, api_key),
+        path,
+        parent,
+    )?
+    ModPackage {
+        path: cached,
+        name: mod_item.name.clone(),
+        source: source_record(
+            "curseforge",
+            "${game_id}:${mod_item.id}:${target.id}",
+            .Some(target.display_name.clone()),
+            .Some("${target.id}"),
+            .Some((mod_item.website_url ?? "https://www.curseforge.com/").clone()),
+            mod_item.thumbnail_url.clone(),
+        ),
+        layout: .Unknown,
+        dependencies: [],
+        workshop_item_id: .None,
+    }
+}
+
+pub fn curseforge_download_and_install(
+    context: bluestar.services.mods.ModsContext,
+    cache_root: str,
+    base_url: str,
+    key: Option<str>,
+    game_id: i64,
+    mod_item: CurseForgeMod,
+    file: Option<CurseForgeFile>,
+    allow_low_confidence: bool,
+) -> bluestar.services.mods.InstallOutcome
+    needs { http.Client, std.sys.Fs }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(context.membership, .Install)?
+    let downloaded = curseforge_download(
+        context.membership,
+        context.separator,
+        cache_root,
+        base_url,
+        key,
+        game_id,
+        mod_item,
+        file,
+    )?
+    install_downloaded(context, downloaded, allow_low_confidence)?
+}
+
+// ── Nexus Mods (nxm + metadata, no search API) ───────────────────────
+
+@derive(Eq)
+pub struct NexusNxmLink {
+    pub game_domain: str
+    pub mod_id: u64
+    pub file_id: u64
+    pub key: str
+    pub expires: u64
+    pub user_id: Option<u64>
+}
+
+pub struct NexusModInfo {
+    pub mod_id: u64
+    pub name: str
+    pub summary: str
+    pub description: str
+    pub author: str
+    pub picture_url: Option<str>
+    pub game_domain: str
+    pub total_downloads: i64
+    pub endorsement_count: i64
+}
+
+pub struct NexusFileInfo {
+    pub file_id: u64
+    pub name: str
+    pub version: str
+    pub size_in_bytes: i64
+    pub file_name: str
+    pub description: str
+}
+
+priv fn query_param(query: str, name: str) -> Option<str> {
+    for pair in query.split("&") {
+        let eq = find_opt(pair, "=")
+        if eq is .Some(at) && pair[0..at] == name {
+            return .Some(pair[at + 1..pair.len()].clone())
+        }
+    }
+    .None
+}
+
+/// Parses an `nxm://` (or `vortex://` / `nxm-protocol://`) link.
+/// The ephemeral `key` token stays in the returned value only; error
+/// messages never echo the URL.
+pub fn parse_nxm_link(url: str) -> Option<NexusNxmLink> {
+    let text = url.trim().clone()
+    let scheme_end = find_opt(text, "://")
+    if scheme_end is .None {
+        return .None
+    }
+    let scheme = lower(text[0..scheme_end ?? 0].clone())
+    if scheme != "nxm" && scheme != "vortex" && scheme != "nxm-protocol" {
+        return .None
+    }
+    let rest = text[(scheme_end ?? 0) + 3..text.len()].clone()
+    let query_at = find_opt(rest, "?")
+    if query_at is .None {
+        return .None
+    }
+    let path = rest[0..query_at ?? 0].clone()
+    let query = rest[(query_at ?? 0) + 1..rest.len()].clone()
+    let parts = path.split("/")
+    if parts.len() != 5 || !eq_ci(parts[1], "mods") || !eq_ci(parts[3], "files") {
+        return .None
+    }
+    let mod_id = bluestar.storage.parse_decimal_u64(parts[2])
+    let file_id = bluestar.storage.parse_decimal_u64(parts[4])
+    let key = query_param(query, "key")
+    let expires_text = query_param(query, "expires")
+    if mod_id is .None || file_id is .None || key is .None
+        || (key ?? "").len() == 0 || expires_text is .None {
+        return .None
+    }
+    let expires = bluestar.storage.parse_decimal_u64(expires_text ?? "")
+    if expires is .None {
+        return .None
+    }
+    let user_id: Option<u64> = .None
+    let user_text = query_param(query, "user_id")
+    if user_text is .Some(value) {
+        user_id = bluestar.storage.parse_decimal_u64(value)
+    }
+    .Some(NexusNxmLink {
+        game_domain: lower(parts[0].clone()),
+        mod_id: mod_id ?? 0,
+        file_id: file_id ?? 0,
+        key: key ?? "",
+        expires: expires ?? 0,
+        user_id: user_id,
+    })
+}
+
+pub fn nexus_known_domain(app_id: u64) -> Option<str> {
+    match app_id {
+        489830 => .Some("skyrimspecialedition")
+        72850 => .Some("skyrim")
+        377160 => .Some("fallout4")
+        22380 => .Some("newvegas")
+        1091500 => .Some("cyberpunk2077")
+        292030 => .Some("witcher3")
+        1086940 => .Some("baldursgate3")
+        892970 => .Some("valheim")
+        1623730 => .Some("palworld")
+        1966720 => .Some("lethalcompany")
+        413150 => .Some("stardewvalley")
+        1716740 => .Some("starfield")
+        1245620 => .Some("eldenring")
+        582010 => .Some("monsterhunterworld")
+        1446780 => .Some("monsterhunterrise")
+        1144200 => .Some("readyornot")
+        264710 => .Some("subnautica")
+        848450 => .Some("subnauticabelowzero")
+        1145360 => .Some("hades")
+        1145350 => .Some("hades2")
+        1363080 => .Some("manorlords")
+        261550 => .Some("mountandblade2bannerlord")
+        379430 => .Some("kingdomcomedeliverance")
+        990080 => .Some("hogwartslegacy")
+        2358720 => .Some("blackmythwukong")
+        2054970 => .Some("dragonsdogma2")
+        294100 => .Some("rimworld")
+        105600 => .Some("terraria")
+        374320 => .Some("darksouls3")
+        570940 => .Some("darksoulsremastered")
+        2050650 => .Some("residentevil42023")
+        1196590 => .Some("residentevilvillage")
+        883710 => .Some("residentevil22019")
+        952060 => .Some("residentevil32020")
+        275850 => .Some("nomanssky")
+        1326470 => .Some("sonsoftheforest")
+        367520 => .Some("hollowknight")
+        814380 => .Some("sekiro")
+        1888160 => .Some("armoredcore6firesofrubicon")
+        1282100 => .Some("remnant2")
+        1627720 => .Some("liesofp")
+        2215430 => .Some("ghostoftsushima")
+        2183900 => .Some("spacemarine2")
+        _ => .None
+    }
+}
+
+/// Domain slug: name without punctuation, lowercase, no separators.
+pub fn nexus_slug(name: str) -> str {
+    let out = ""
+    let lowered = lower(name.trim())
+    for i in 0..lowered.len() {
+        let byte = lowered.byte(i)
+        let word = (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 122)
+            || byte == 95
+        if word {
+            out.push_byte(byte & 127)
+        }
+    }
+    move out
+}
+
+priv fn nexus_headers(key: str) -> Vec<(str, str)> {
+    [
+        ("apikey", key.clone()),
+        ("Application-Name", "BlueStar"),
+        ("Accept", "application/json"),
+        ("User-Agent", USER_AGENT),
+    ]
+}
+
+priv fn nexus_base(base_url: str) -> str {
+    resolve_api_base_url(.NexusMods, .Some(base_url.clone()), .None)
+}
+
+priv fn nexus_key(key: Option<str>) -> str
+    fails { bluestar.services.mods.ModsError } {
+    match usable_key(key) {
+        .Some(value) => value.clone()
+        .None => fail err(
+            "missing_api_key",
+            "Nexus Mods needs an API key to resolve downloads. Add one in Settings (or set BLUESTAR_NEXUSMODS_API_KEY).",
+        )
+    }
+}
+
+pub fn nexus_probe_request(
+    base_url: str,
+    key: str,
+    slug: str,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    get_spec(
+        "${nexus_base(base_url)}/games/${slug}.json",
+        nexus_headers(key),
+    )
+}
+
+/// Resolves the Nexus game domain: known AppId map, else slug probe
+/// (needs a key; without one and without a map hit, `missing_api_key`).
+pub fn nexus_resolve_domain(
+    membership: bluestar.core.blu.BluMembership,
+    base_url: str,
+    key: Option<str>,
+    app_id: u64,
+    game_name: str,
+) -> Option<str>
+    needs { http.Client }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(membership, .Search)?
+    let known = nexus_known_domain(app_id)
+    if known is .Some(_) {
+        return known
+    }
+    let slug = nexus_slug(game_name)
+    if slug.len() == 0 {
+        return .None
+    }
+    let api_key = nexus_key(key)?
+    match (try bluestar.downloads.transport.execute_spec(
+        nexus_probe_request(base_url, api_key, slug),
+    )) {
+        .Ok(response) => {
+            if response.status >= 200 && response.status < 300 {
+                return .Some(slug)
+            }
+            if response.status == 401 || response.status == 403
+                || response.status == 429 {
+                fail status_error("Nexus Mods", response.status)
+            }
+            .None
+        }
+        .Err(_) => fail err(
+            "provider_unavailable",
+            "Nexus Mods could not be reached. Check the connection and retry.",
+        )
+    }
+}
+
+pub fn nexus_mod_request(
+    base_url: str,
+    key: str,
+    domain: str,
+    mod_id: u64,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    get_spec(
+        "${nexus_base(base_url)}/games/${domain}/mods/${mod_id}.json",
+        nexus_headers(key),
+    )
+}
+
+pub fn parse_nexus_mod(body: str, domain: str, mod_id: u64) -> NexusModInfo {
+    let root = parse_json(body)
+    NexusModInfo {
+        mod_id: mod_id,
+        name: child_str_or(root, "name", ""),
+        summary: child_str_or(root, "summary", ""),
+        description: child_str_or(root, "description", ""),
+        author: child_str_or(root, "author", ""),
+        picture_url: child_str(root, "picture_url"),
+        game_domain: domain.clone(),
+        total_downloads: child_i64_or(root, "mod_downloads", 0),
+        endorsement_count: child_i64_or(root, "endorsement_count", 0),
+    }
+}
+
+pub fn nexus_file_request(
+    base_url: str,
+    key: str,
+    domain: str,
+    mod_id: u64,
+    file_id: u64,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    get_spec(
+        "${nexus_base(base_url)}/games/${domain}/mods/${mod_id}/files/${file_id}.json",
+        nexus_headers(key),
+    )
+}
+
+pub fn parse_nexus_file(body: str, file_id: u64) -> NexusFileInfo {
+    let root = parse_json(body)
+    let size = child_i64(root, "size_in_bytes")
+    NexusFileInfo {
+        file_id: file_id,
+        name: child_str_or(root, "name", ""),
+        version: child_str_or(root, "version", ""),
+        size_in_bytes: if size is .Some(value) {
+            value
+        } else {
+            child_i64_or(root, "size_kb", 0) * 1024
+        },
+        file_name: child_str_or(root, "file_name", ""),
+        description: child_str_or(root, "description", ""),
+    }
+}
+
+/// The `download_link.json` request for an nxm link. The ephemeral
+/// token rides in the query because the API demands it; never log
+/// this spec's URL unredacted.
+pub fn nexus_download_link_request(
+    base_url: str,
+    key: str,
+    link: NexusNxmLink,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    get_spec(
+        "${nexus_base(base_url)}/games/${link.game_domain}/mods/${link.mod_id}/files/${link.file_id}/download_link.json?key=${url_escape(link.key)}&expires=${link.expires}",
+        nexus_headers(key),
+    )
+}
+
+/// First non-empty `URI` of the download-link array.
+pub fn parse_nexus_download_link(body: str) -> Option<str> {
+    for item in array_items(parse_json(body)) {
+        let uri = child_str(item, "URI")
+        if uri is .Some(value) && value.trim().len() > 0 {
+            return .Some(value.clone())
+        }
+    }
+    .None
+}
+
+pub fn nexus_mod_info(
+    membership: bluestar.core.blu.BluMembership,
+    base_url: str,
+    key: Option<str>,
+    domain: str,
+    mod_id: u64,
+) -> NexusModInfo
+    needs { http.Client }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(membership, .Search)?
+    let api_key = nexus_key(key)?
+    let body = fetch_text(
+        "Nexus Mods",
+        nexus_mod_request(base_url, api_key, domain, mod_id),
+    )?
+    parse_nexus_mod(body, domain, mod_id)
+}
+
+pub fn nexus_file_info(
+    membership: bluestar.core.blu.BluMembership,
+    base_url: str,
+    key: Option<str>,
+    domain: str,
+    mod_id: u64,
+    file_id: u64,
+) -> NexusFileInfo
+    needs { http.Client }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(membership, .Search)?
+    let api_key = nexus_key(key)?
+    let body = fetch_text(
+        "Nexus Mods",
+        nexus_file_request(base_url, api_key, domain, mod_id, file_id),
+    )?
+    parse_nexus_file(body, file_id)
+}
+
+/// Resolves an nxm link to its CDN URL with live 401/403/429
+/// classification (the .NET classification was dead code swallowed by
+/// a catch-all).
+pub fn nexus_download_url(
+    membership: bluestar.core.blu.BluMembership,
+    base_url: str,
+    key: Option<str>,
+    link: NexusNxmLink,
+) -> str
+    needs { http.Client }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(membership, .Install)?
+    let api_key = nexus_key(key)?
+    let body = fetch_text(
+        "Nexus Mods",
+        nexus_download_link_request(base_url, api_key, link),
+    )?
+    match parse_nexus_download_link(body) {
+        .Some(url) => url.clone()
+        .None => fail err(
+            "download_failed",
+            "Nexus Mods returned no download link; it may have expired. Click Mod Manager Download again.",
+        )
+    }
+}
+
+/// Downloads from an nxm link into `nexus_cache/<domain>/`, enriching
+/// name/icon/version from metadata best-effort. The CDN request
+/// carries no auth headers.
+pub fn nexus_download_nxm(
+    membership: bluestar.core.blu.BluMembership,
+    separator: str,
+    cache_root: str,
+    base_url: str,
+    key: Option<str>,
+    nxm_url: str,
+) -> ModPackage
+    needs { http.Client, std.sys.Fs }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(membership, .Install)?
+    let link = match parse_nxm_link(nxm_url) {
+        .Some(value) => value.clone()
+        .None => fail err(
+            "invalid_argument",
+            "That is not a valid Nexus Mod Manager download link.",
+        )
+    }
+    let api_key = nexus_key(key)?
+    let cdn_url = nexus_download_url(membership, base_url, .Some(api_key.clone()), link)?
+    let mod_name = "Nexus mod ${link.mod_id}"
+    let icon: Option<str> = .None
+    let version: Option<str> = .None
+    let file_name = ""
+    match (try nexus_mod_info(
+        membership,
+        base_url,
+        .Some(api_key.clone()),
+        link.game_domain,
+        link.mod_id,
+    )) {
+        .Ok(info) => {
+            if info.name.trim().len() > 0 {
+                mod_name = info.name.clone()
+            }
+            icon = info.picture_url.clone()
+        }
+        .Err(_) => {}
+    }
+    match (try nexus_file_info(
+        membership,
+        base_url,
+        .Some(api_key.clone()),
+        link.game_domain,
+        link.mod_id,
+        link.file_id,
+    )) {
+        .Ok(info) => {
+            if info.version.trim().len() > 0 {
+                version = .Some(info.version.clone())
+            }
+            file_name = info.file_name.clone()
+        }
+        .Err(_) => {}
+    }
+    let cached_name = if file_name.trim().len() > 0 {
+        safe_file_name("${link.mod_id}_${link.file_id}_${file_name}")
+    } else {
+        "${link.mod_id}_${link.file_id}.zip"
+    }
+    let parent = join_parts(separator, [
+        cache_root.clone(),
+        "nexus_cache",
+        safe_file_name(link.game_domain),
+    ])
+    let path = join_path(separator, parent, cached_name)
+    let cached = download_cached(
+        "Nexus Mods",
+        get_spec(cdn_url, [("User-Agent", USER_AGENT)]),
+        path,
+        parent,
+    )?
+    ModPackage {
+        path: cached,
+        name: mod_name,
+        source: source_record(
+            "nexus",
+            "${link.game_domain}:${link.mod_id}:${link.file_id}",
+            version,
+            .Some("${link.file_id}"),
+            .Some("https://www.nexusmods.com/${link.game_domain}/mods/${link.mod_id}"),
+            icon,
+        ),
+        layout: .Unknown,
+        dependencies: [],
+        workshop_item_id: .None,
+    }
+}
+
+pub fn nexus_download_and_install(
+    context: bluestar.services.mods.ModsContext,
+    cache_root: str,
+    base_url: str,
+    key: Option<str>,
+    nxm_url: str,
+    allow_low_confidence: bool,
+) -> bluestar.services.mods.InstallOutcome
+    needs { http.Client, std.sys.Fs }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(context.membership, .Install)?
+    let downloaded = nexus_download_nxm(
+        context.membership,
+        context.separator,
+        cache_root,
+        base_url,
+        key,
+        nxm_url,
+    )?
+    install_downloaded(context, downloaded, allow_low_confidence)?
+}
+
+// ── Steam Workshop (metadata pública; descarga con gate) ─────────────
+
+@derive(Eq)
+pub struct WorkshopItem {
+    pub published_file_id: u64
+    pub app_id: u64
+    pub title: str
+    pub description: str
+    pub preview_url: Option<str>
+    pub file_size_bytes: i64
+    pub author: str
+    pub updated_at_unix: i64
+    pub file_url: Option<str>
+    pub file_name: Option<str>
+    pub hcontent_file: Option<str>
+}
+
+pub struct WorkshopSummary {
+    pub published_file_id: u64
+    pub title: str
+    pub preview_url: Option<str>
+}
+
+/// Known Workshop AppIds (no HTTP needed) and the known-unsupported
+/// legacy split-off.
+pub fn workshop_known_support(app_id: u64) -> Option<bool> {
+    if app_id == 4465480 {
+        return .Some(false)
+    }
+    match app_id {
+        214950 | 322330 | 457140 | 730 | 550 | 4000 | 286160 | 294100
+        | 108600 | 255710 | 1118200 | 1167630 | 620 | 440 | 252490
+        | 105600 | 250900 | 431960 | 281990 | 394360 | 1158310 | 236850
+        | 381210 | 211820 | 304930 | 230410 | 221100 | 107410 | 244850
+        | 220200 | 48700 | 261550 | 289070 | 8930 | 346110 | 362890
+        | 227300 | 270880 | 435150 | 1091500 | 392110 | 206440
+        | 1222670 => .Some(true)
+        _ => .None
+    }
+}
+
+pub fn workshop_appdetails_request(
+    app_id: u64,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    get_spec(
+        "https://store.steampowered.com/api/appdetails?appids=${app_id}&filters=categories",
+        [("User-Agent", USER_AGENT), ("Accept", "application/json")],
+    )
+}
+
+pub fn workshop_probe_request(
+    app_id: u64,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    spec(
+        "HEAD",
+        "https://steamcommunity.com/workshop/browse/?appid=${app_id}",
+        [("User-Agent", USER_AGENT)],
+        .None,
+    )
+}
+
+/// Store appdetails verdict: `.Some(true)` when category 30 (Steam
+/// Workshop) is listed, `.Some(false)` when categories were answered
+/// without it, `.None` when the payload says nothing.
+pub fn parse_workshop_support(body: str, app_id: u64) -> Option<bool> {
+    let root = parse_json(body)
+    let app = child(root, "${app_id}")
+    if app is .None {
+        return .None
+    }
+    let data = child(app ?? .Null, "data")
+    if data is .None {
+        return .None
+    }
+    let categories = child(data ?? .Null, "categories")
+    if categories is .None {
+        return .None
+    }
+    for category in array_items(categories ?? .Null) {
+        if child_i64(category, "id") == .Some(30) {
+            return .Some(true)
+        }
+    }
+    .Some(false)
+}
+
+/// Workshop support, ungated (public metadata): known maps, then
+/// appdetails category 30, then a HEAD probe of the browse page.
+/// Network failure answers false (unconfirmed), never a fake true.
+pub fn workshop_support(app_id: u64) -> bool needs { http.Client } {
+    if app_id == 0 {
+        return false
+    }
+    let known = workshop_known_support(app_id)
+    if known is .Some(value) {
+        return value
+    }
+    match (try bluestar.downloads.transport.execute_spec(
+        workshop_appdetails_request(app_id),
+    )) {
+        .Ok(response) => {
+            if response.status >= 200 && response.status < 300 {
+                let text = match (try response.text()) {
+                    .Ok(value) => value
+                    .Err(_) => ""
+                }
+                let verdict = parse_workshop_support(text, app_id)
+                if verdict is .Some(value) {
+                    return value
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    match (try bluestar.downloads.transport.execute_spec(
+        workshop_probe_request(app_id),
+    )) {
+        .Ok(response) => response.status >= 200 && response.status < 300
+        .Err(_) => false
+    }
+}
+
+/// Parses a published file id from a bare number, a `?id=`/`&id=` URL
+/// parameter, or the first 6–15 digit run.
+pub fn parse_workshop_id(input: str) -> Option<u64> {
+    let text = input.trim().clone()
+    if text.len() == 0 {
+        return .None
+    }
+    let bare = bluestar.storage.parse_decimal_u64(text)
+    if bare is .Some(value) && value > 0 {
+        return bare
+    }
+    for marker in ["?id=", "&id="] {
+        let at = find_opt(text, marker)
+        if at is .Some(start) {
+            let rest = text[start + marker.len()..text.len()].clone()
+            let digits = ""
+            for i in 0..rest.len() {
+                let byte = rest.byte(i)
+                if byte >= 48 && byte <= 57 {
+                    digits.push_byte(byte & 127)
+                } else {
+                    break
+                }
+            }
+            let parsed = bluestar.storage.parse_decimal_u64(digits)
+            if parsed is .Some(value) && value > 0 {
+                return parsed
+            }
+        }
+    }
+    let run = ""
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte >= 48 && byte <= 57 {
+            run.push_byte(byte & 127)
+        } else {
+            if run.len() >= 6 && run.len() <= 15 {
+                return bluestar.storage.parse_decimal_u64(run)
+            }
+            run = ""
+        }
+    }
+    if run.len() >= 6 && run.len() <= 15 {
+        return bluestar.storage.parse_decimal_u64(run)
+    }
+    .None
+}
+
+/// `GetPublishedFileDetails` form body for a batch of ids (max 100
+/// per call; callers chunk).
+pub fn workshop_details_body(ids: Vec<u64>) -> str {
+    let body = "itemcount=${ids.len()}"
+    for i in 0..ids.len() {
+        body = "${body}&publishedfileids[${i}]=${ids[i]}"
+    }
+    move body
+}
+
+pub fn workshop_details_request(
+    ids: Vec<u64>,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    spec(
+        "POST",
+        "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/",
+        [
+            ("User-Agent", USER_AGENT),
+            ("Accept", "application/json"),
+            ("Content-Type", "application/x-www-form-urlencoded"),
+        ],
+        .Some(workshop_details_body(ids)),
+    )
+}
+
+pub fn workshop_ugc_request(
+    hcontent_file: str,
+    app_id: u64,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    get_spec(
+        "https://api.steampowered.com/ISteamRemoteStorage/GetUGCFileDetails/v1/?ugcid=${url_escape(hcontent_file)}&appid=${app_id}",
+        [("User-Agent", USER_AGENT), ("Accept", "application/json")],
+    )
+}
+
+priv fn workshop_details_items(body: str) -> Vec<JsonValue> {
+    let root = parse_json(body)
+    let response = child(root, "response")
+    if response is .None {
+        return []
+    }
+    child_array(response ?? .Null, "publishedfiledetails")
+}
+
+/// Parses one item detail; `result != 1` (missing/private) is `None`.
+/// Numbers are accepted as JSON numbers or strings.
+pub fn parse_workshop_item(body: str, published_file_id: u64) -> Option<WorkshopItem> {
+    let items = workshop_details_items(body)
+    if items.len() == 0 {
+        return .None
+    }
+    let item = items[0].clone()
+    if child_i64_or(item, "result", 0) != 1 {
+        return .None
+    }
+    let app_id = child_i64(item, "consumer_app_id")
+        ?? child_i64_or(item, "creator_app_id", 0)
+    let file_url = child_str(item, "file_url")
+    let file_name = child_str(item, "filename")
+    .Some(WorkshopItem {
+        published_file_id: published_file_id,
+        app_id: if app_id > 0 { app_id.to_u64() } else { 0 },
+        title: child_str_or(item, "title", ""),
+        description: child_str_or(item, "description", ""),
+        preview_url: child_str(item, "preview_url"),
+        file_size_bytes: child_i64_or(item, "file_size", 0),
+        author: child_str_or(item, "creator", ""),
+        updated_at_unix: child_i64_or(item, "time_updated", 0),
+        file_url: if file_url is .Some(url) && url.trim().len() > 0 {
+            file_url
+        } else {
+            .None
+        },
+        file_name: if file_name is .Some(name) && name.trim().len() > 0 {
+            file_name
+        } else {
+            .None
+        },
+        hcontent_file: child_str(item, "hcontent_file"),
+    })
+}
+
+pub fn parse_workshop_ugc_url(body: str) -> Option<str> {
+    let data = child(parse_json(body), "data")
+    if data is .None {
+        return .None
+    }
+    let url = child_str(data ?? .Null, "url")
+    if url is .Some(value) && value.trim().len() > 0 {
+        return url
+    }
+    .None
+}
+
+/// Item detail, ungated. When `file_url` is missing but
+/// `hcontent_file` exists, the UGC endpoint resolves the CDN URL.
+pub fn workshop_item(
+    published_file_id: u64,
+) -> WorkshopItem
+    needs { http.Client }
+    fails { bluestar.services.mods.ModsError } {
+    if published_file_id == 0 {
+        fail err("invalid_argument", "A published file id is required.")
+    }
+    let body = fetch_text(
+        "Steam Workshop",
+        workshop_details_request([published_file_id]),
+    )?
+    let item = match parse_workshop_item(body, published_file_id) {
+        .Some(value) => value.clone()
+        .None => fail err(
+            "not_found",
+            "No workshop item ${published_file_id} (it may be private or removed).",
+        )
+    }
+    if item.file_url is .None && item.hcontent_file is .Some(hcontent)
+        && hcontent.trim().len() > 0 && hcontent.trim() != "0" {
+        match (try fetch_text(
+            "Steam Workshop",
+            workshop_ugc_request(hcontent.trim(), item.app_id),
+        )) {
+            .Ok(ugc_body) => item.file_url = parse_workshop_ugc_url(ugc_body)
+            .Err(_) => {}
+        }
+    }
+    move item
+}
+
+pub fn parse_workshop_summaries(body: str) -> Vec<WorkshopSummary> {
+    let summaries: Vec<WorkshopSummary> = []
+    for item in workshop_details_items(body) {
+        let title = child_str(item, "title")
+        let id_text = child_str(item, "publishedfileid")
+        let id: Option<u64> = if id_text is .Some(text) {
+            bluestar.storage.parse_decimal_u64(text.trim())
+        } else {
+            let numeric = child_i64(item, "publishedfileid")
+            if numeric is .Some(n) && n > 0 {
+                .Some(n.to_u64())
+            } else {
+                .None
+            }
+        }
+        if title is .None || (title ?? "").trim().len() == 0 || id is .None {
+            continue
+        }
+        summaries.push(WorkshopSummary {
+            published_file_id: id ?? 0,
+            title: title ?? "",
+            preview_url: child_str(item, "preview_url"),
+        })
+    }
+    move summaries
+}
+
+/// Batch summaries in chunks of 100; a failed batch yields no entries
+/// for its ids instead of failing the whole call (list UIs fall back
+/// to ids), like .NET.
+pub fn workshop_summaries(
+    ids: Vec<u64>,
+) -> Vec<WorkshopSummary> needs { http.Client } {
+    let unique: Vec<u64> = []
+    for id in ids {
+        if id == 0 {
+            continue
+        }
+        let seen = false
+        for existing in unique {
+            if existing == id {
+                seen = true
+            }
+        }
+        if !seen {
+            unique.push(id)
+        }
+    }
+    let summaries: Vec<WorkshopSummary> = []
+    let start: u64 = 0
+    loop {
+        if start >= unique.len() {
+            break
+        }
+        let batch: Vec<u64> = []
+        for i in start..unique.len() {
+            if batch.len() >= 100 {
+                break
+            }
+            batch.push(unique[i])
+        }
+        match (try fetch_text("Steam Workshop", workshop_details_request(batch))) {
+            .Ok(body) => {
+                for summary in parse_workshop_summaries(body) {
+                    summaries.push(summary.clone())
+                }
+            }
+            .Err(_) => {}
+        }
+        start += 100
+    }
+    move summaries
+}
+
+/// Classifies DepotDownloader/SteamCMD stdout for the pubfile route:
+/// `requires_owned_account` when Steam demands a licence, `not_ported`
+/// when the sidecar cannot do pubfile at all, `download_failed`
+/// otherwise. Pure, so the classification is testable without Steam.
+pub fn classify_workshop_downloader_output(
+    output: str,
+) -> bluestar.services.mods.ModsError {
+    let text = lower(output)
+    if text.contains("no manifest request code")
+        || text.contains("encountered 401")
+        || text.contains("accessdenied")
+        || text.contains("access denied")
+        || text.contains("no valid depot key")
+        || text.contains("download item") && text.contains("failed (failure)") {
+        return err(
+            "requires_owned_account",
+            "Steam requires an account that owns this game to download the workshop item.",
+        )
+    }
+    if text.contains("not_ported") || text.contains("unsupported")
+        && text.contains("pubfile") {
+        return err(
+            "not_ported",
+            "Workshop depot downloads are not ported to Blood yet; only direct CDN files can be fetched.",
+        )
+    }
+    err(
+        "download_failed",
+        "The workshop download failed. Try again later.",
+    )
+}
+
+/// Depot pubfile route: the sidecar does not support Workshop pubfile
+/// downloads yet, so after the gate this is a structured `not_ported`
+/// — never a third-party mirror and never a fake success.
+pub fn workshop_download_pubfile(
+    membership: bluestar.core.blu.BluMembership,
+    app_id: u64,
+    published_file_id: u64,
+) -> ModPackage
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(membership, .Workshop)?
+    let _ = app_id
+    let _ = published_file_id
+    fail err(
+        "not_ported",
+        "Workshop depot downloads are not ported to Blood yet; only direct CDN files can be fetched.",
+    )
+}
+
+priv fn workshop_marker_json(item: WorkshopItem) -> str {
+    "{\"PublishedFileId\":${item.published_file_id},\"AppId\":${item.app_id},\"Title\":${json_string(item.title)},\"UpdatedAtUnix\":${item.updated_at_unix}}"
+}
+
+priv fn workshop_marker_current(path: str, item: WorkshopItem) -> bool
+    needs { std.sys.Fs } {
+    let read: Option<str> = try { std.sys.Fs.read_text(path)? }
+    match read {
+        .Some(text) => {
+            let root = parse_json(text)
+            child_i64_or(root, "UpdatedAtUnix", -1) == item.updated_at_unix
+                && child_i64_or(root, "AppId", -1) == item.app_id.to_i64()
+        }
+        .None => false
+    }
+}
+
+priv fn dir_has_files(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.list(path)) {
+        .Ok(entries) => entries.len() > 0
+        .Err(_) => false
+    }
+}
+
+priv fn looks_like_html(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => {
+            let head = ""
+            for i in 0..bytes.len() {
+                if i >= 64 {
+                    break
+                }
+                head.push_byte(bytes[i] & 127)
+            }
+            let text = lower(head.trim())
+            text.starts_with("<!doctype") || text.starts_with("<html")
+        }
+        .Err(_) => false
+    }
+}
+
+/// Downloads a Workshop item's direct CDN file into
+/// `workshop_cache/<appId>/<id>/content` with an `item.json` marker;
+/// the cache is reused only while the marker's `time_updated` matches
+/// and content exists. Items without a direct file URL need the depot
+/// route (`not_ported` today) or an owning account — classified, never
+/// mirrored from third parties, never faked.
+pub fn workshop_download(
+    membership: bluestar.core.blu.BluMembership,
+    separator: str,
+    cache_root: str,
+    expected_app_id: u64,
+    published_file_id: u64,
+) -> ModPackage
+    needs { http.Client, std.sys.Fs }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(membership, .Workshop)?
+    let item = workshop_item(published_file_id)?
+    if expected_app_id > 0 && item.app_id > 0
+        && item.app_id != expected_app_id {
+        fail err(
+            "invalid_argument",
+            "Workshop item ${published_file_id} belongs to app ${item.app_id}, not ${expected_app_id}.",
+        )
+    }
+    let item_dir = join_parts(separator, [
+        cache_root.clone(),
+        "workshop_cache",
+        "${item.app_id}",
+        "${published_file_id}",
+    ])
+    let content_dir = join_path(separator, item_dir, "content")
+    let marker = join_path(separator, item_dir, "item.json")
+    let package = ModPackage {
+        path: content_dir.clone(),
+        name: if item.title.trim().len() > 0 {
+            item.title.clone()
+        } else {
+            "Workshop item ${published_file_id}"
+        },
+        source: source_record(
+            "workshop",
+            "${published_file_id}",
+            .Some(workshop_version_date(item.updated_at_unix)),
+            .Some("${item.updated_at_unix}"),
+            .Some("https://steamcommunity.com/sharedfiles/filedetails/?id=${published_file_id}"),
+            item.preview_url.clone(),
+        ),
+        layout: .SteamWorkshop,
+        dependencies: [],
+        workshop_item_id: .Some("${published_file_id}"),
+    }
+    if workshop_marker_current(marker, item) && dir_has_files(content_dir) {
+        return move package
+    }
+    let file_url = match item.file_url {
+        .Some(url) => url.clone()
+        .None => {
+            // No direct CDN file: the depot pubfile route is the only
+            // honest path, and it is not ported yet.
+            return workshop_download_pubfile(
+                membership,
+                item.app_id,
+                published_file_id,
+            )?
+        }
+    }
+    make_dirs(content_dir)?
+    let file_name = safe_file_name(item.file_name ?? "${published_file_id}.bin")
+    let target = join_path(separator, content_dir, file_name)
+    match (try download_cached(
+        "Steam Workshop",
+        get_spec(file_url, [("User-Agent", USER_AGENT)]),
+        target,
+        content_dir,
+    )) {
+        .Ok(_) => {}
+        .Err(error) => {
+            if error.code == "invalid_api_key" {
+                fail err(
+                    "requires_owned_account",
+                    "Steam requires an account that owns this game to download the workshop item.",
+                )
+            }
+            fail error
+        }
+    }
+    if looks_like_html(target) {
+        match (try std.sys.Fs.remove_tree(content_dir)) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        fail err(
+            "download_failed",
+            "Steam returned a web page instead of the workshop file; the item may require an owning account.",
+        )
+    }
+    match (try std.sys.Fs.write(marker, std.bytes.of_str(workshop_marker_json(item)))) {
+        .Ok(_) => {}
+        .Err(_) => fail err(
+            "download_failed",
+            "Cannot write the workshop cache marker.",
+        )
+    }
+    move package
+}
+
+priv fn workshop_version_date(updated_at_unix: i64) -> str {
+    let stamp = bluestar.storage.timestamp_from_unix_utc(updated_at_unix)
+    if stamp.len() >= 10 {
+        return stamp[0..10].clone()
+    }
+    move stamp
+}
+
+pub fn workshop_download_and_install(
+    context: bluestar.services.mods.ModsContext,
+    cache_root: str,
+    expected_app_id: u64,
+    published_file_id: u64,
+    allow_low_confidence: bool,
+) -> bluestar.services.mods.InstallOutcome
+    needs { http.Client, std.sys.Fs }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(context.membership, .Workshop)?
+    let downloaded = workshop_download(
+        context.membership,
+        context.separator,
+        cache_root,
+        expected_app_id,
+        published_file_id,
+    )?
+    install_downloaded(context, downloaded, allow_low_confidence)?
+}
+
+// ── Loaders: BepInEx / UE4SS GitHub releases (pure parsers) ──────────
+
+pub struct LoaderRelease {
+    pub tag_name: str
+    pub version: str
+    pub download_url: str
+    pub architecture: str
+    pub size_bytes: i64
+    pub published_at: str
+    pub backend: str
+    pub is_prerelease: bool
+}
+
+pub fn bepinex_releases_request() -> bluestar.downloads.manifests.HttpRequestSpec {
+    get_spec(
+        "https://api.github.com/repos/BepInEx/BepInEx/releases?per_page=30",
+        [
+            ("Accept", "application/vnd.github.v3+json"),
+            ("User-Agent", "BlueStar-App/1.0"),
+        ],
+    )
+}
+
+pub fn ue4ss_releases_request() -> bluestar.downloads.manifests.HttpRequestSpec {
+    get_spec(
+        "https://api.github.com/repos/UE4SS-RE/RE-UE4SS/releases?per_page=30",
+        [
+            ("Accept", "application/vnd.github.v3+json"),
+            ("User-Agent", "BlueStar-App/1.0"),
+        ],
+    )
+}
+
+priv fn clean_version(tag: str) -> str {
+    let text = tag.trim().clone()
+    if lower(text).starts_with("v") && text.len() > 1 {
+        let second = text.byte(1)
+        if second >= 48 && second <= 57 {
+            return text[1..text.len()].clone()
+        }
+    }
+    move text
+}
+
+priv fn sort_releases_desc(releases: Vec<LoaderRelease>) -> Vec<LoaderRelease> {
+    let sorted: Vec<LoaderRelease> = []
+    for release in releases {
+        let at = sorted.len()
+        for i in 0..sorted.len() {
+            if release.published_at > sorted[i].published_at {
+                at = i
+                break
+            }
+        }
+        let rebuilt: Vec<LoaderRelease> = []
+        for i in 0..sorted.len() {
+            if i == at {
+                rebuilt.push(release.clone())
+            }
+            rebuilt.push(sorted[i].clone())
+        }
+        if at >= sorted.len() {
+            rebuilt.push(release.clone())
+        }
+        sorted = rebuilt
+    }
+    move sorted
+}
+
+/// Parses BepInEx GitHub releases: drafts skipped, one asset per
+/// (backend, bitness), only Windows Unity zips (linux/macos/unix,
+/// net.framework/net.coreclr/netlauncher/patcher excluded).
+pub fn parse_bepinex_releases(body: str) -> Vec<LoaderRelease> {
+    let markers = [
+        "linux", "macos", "osx", "unix", "nixos", "darwin", "freebsd",
+        "net.framework", "net.coreclr", "netlauncher", "patcher",
+    ]
+    let releases: Vec<LoaderRelease> = []
+    for release in array_items(parse_json(body)) {
+        if child_bool(release, "draft") {
+            continue
+        }
+        let tag = child_str_or(release, "tag_name", "")
+        if tag.len() == 0 {
+            continue
+        }
+        let published = child_str_or(release, "published_at", "")
+        let prerelease = child_bool(release, "prerelease")
+            || contains_ci(tag, "pre")
+        let seen: Vec<str> = []
+        for asset in child_array(release, "assets") {
+            let name = child_str_or(asset, "name", "")
+            let url = child_str_or(asset, "browser_download_url", "")
+            let lowered = lower(name)
+            if !lowered.ends_with(".zip") || url.len() == 0 {
+                continue
+            }
+            let excluded = false
+            for marker in markers {
+                if lowered.contains(marker) {
+                    excluded = true
+                }
+            }
+            if excluded {
+                continue
+            }
+            let arch = ""
+            for bits in ["x64", "x86"] {
+                let at = find_opt(lowered, bits)
+                if at is .Some(start) {
+                    let before_ok = start == 0 || {
+                        let byte = lowered.byte(start - 1)
+                        !((byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57))
+                    }
+                    let after = start + 3
+                    let after_ok = after >= lowered.len() || {
+                        let byte = lowered.byte(after)
+                        !((byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57))
+                    }
+                    if before_ok && after_ok {
+                        arch = bits.clone()
+                        break
+                    }
+                }
+            }
+            if arch.len() == 0 {
+                continue
+            }
+            let backend = if lowered.contains("il2cpp") {
+                "IL2CPP"
+            } else {
+                "Mono"
+            }
+            let seen_key = "${backend}:${arch}"
+            let duplicate = false
+            for existing in seen {
+                if existing == seen_key {
+                    duplicate = true
+                }
+            }
+            if duplicate {
+                continue
+            }
+            seen.push(seen_key)
+            releases.push(LoaderRelease {
+                tag_name: tag.clone(),
+                version: clean_version(tag),
+                download_url: url.clone(),
+                architecture: arch,
+                size_bytes: child_i64_or(asset, "size", 0),
+                published_at: published.clone(),
+                backend: backend.clone(),
+                is_prerelease: prerelease,
+            })
+        }
+    }
+    sort_releases_desc(releases)
+}
+
+/// Built-in BepInEx releases used when GitHub is unreachable or
+/// rate-limited (anonymous API: 60 requests/hour).
+pub fn bepinex_builtin_releases() -> Vec<LoaderRelease> {
+    let base = "https://github.com/BepInEx/BepInEx/releases/download/"
+    [
+        LoaderRelease {
+            tag_name: "v5.4.23.3",
+            version: "5.4.23.3",
+            download_url: "${base}v5.4.23.3/BepInEx_win_x64_5.4.23.3.zip",
+            architecture: "x64",
+            size_bytes: 0,
+            published_at: "2025-04-22T00:00:00Z",
+            backend: "Mono",
+            is_prerelease: false,
+        },
+        LoaderRelease {
+            tag_name: "v5.4.23.3",
+            version: "5.4.23.3",
+            download_url: "${base}v5.4.23.3/BepInEx_win_x86_5.4.23.3.zip",
+            architecture: "x86",
+            size_bytes: 0,
+            published_at: "2025-04-22T00:00:00Z",
+            backend: "Mono",
+            is_prerelease: false,
+        },
+        LoaderRelease {
+            tag_name: "v6.0.0-pre.2",
+            version: "6.0.0-pre.2",
+            download_url: "${base}v6.0.0-pre.2/BepInEx-Unity.IL2CPP-win-x64-6.0.0-pre.2.zip",
+            architecture: "x64",
+            size_bytes: 0,
+            published_at: "2024-08-27T00:00:00Z",
+            backend: "IL2CPP",
+            is_prerelease: true,
+        },
+        LoaderRelease {
+            tag_name: "v6.0.0-pre.2",
+            version: "6.0.0-pre.2",
+            download_url: "${base}v6.0.0-pre.2/BepInEx-Unity.IL2CPP-win-x86-6.0.0-pre.2.zip",
+            architecture: "x86",
+            size_bytes: 0,
+            published_at: "2024-08-27T00:00:00Z",
+            backend: "IL2CPP",
+            is_prerelease: true,
+        },
+        LoaderRelease {
+            tag_name: "v6.0.0-pre.2",
+            version: "6.0.0-pre.2",
+            download_url: "${base}v6.0.0-pre.2/BepInEx-Unity.Mono-win-x64-6.0.0-pre.2.zip",
+            architecture: "x64",
+            size_bytes: 0,
+            published_at: "2024-08-27T00:00:00Z",
+            backend: "Mono",
+            is_prerelease: true,
+        },
+        LoaderRelease {
+            tag_name: "v6.0.0-pre.2",
+            version: "6.0.0-pre.2",
+            download_url: "${base}v6.0.0-pre.2/BepInEx-Unity.Mono-win-x86-6.0.0-pre.2.zip",
+            architecture: "x86",
+            size_bytes: 0,
+            published_at: "2024-08-27T00:00:00Z",
+            backend: "Mono",
+            is_prerelease: true,
+        },
+    ]
+}
+
+priv fn filter_releases(
+    releases: Vec<LoaderRelease>,
+    include_prereleases: bool,
+) -> Vec<LoaderRelease> {
+    if include_prereleases {
+        return releases.clone()
+    }
+    let kept: Vec<LoaderRelease> = []
+    for release in releases {
+        if !release.is_prerelease {
+            kept.push(release.clone())
+        }
+    }
+    move kept
+}
+
+/// BepInEx releases over the transport, built-in fallback on any
+/// failure. Loader provisioning is part of mods, so the gate applies.
+pub fn bepinex_releases(
+    membership: bluestar.core.blu.BluMembership,
+    include_prereleases: bool,
+) -> Vec<LoaderRelease> needs { http.Client }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(membership, .Install)?
+    match (try fetch_text("GitHub", bepinex_releases_request())) {
+        .Ok(body) => {
+            let parsed = parse_bepinex_releases(body)
+            if parsed.len() > 0 {
+                return filter_releases(parsed, include_prereleases)
+            }
+            filter_releases(bepinex_builtin_releases(), include_prereleases)
+        }
+        .Err(_) => filter_releases(
+            bepinex_builtin_releases(),
+            include_prereleases,
+        )
+    }
+}
+
+/// Parses UE4SS GitHub releases: stable releases plus
+/// `experimental-latest`, runtime asset `UE4SS_v*.zip` only (never
+/// the zDEV build), arch fixed x64.
+pub fn parse_ue4ss_releases(body: str) -> Vec<LoaderRelease> {
+    let stable: Vec<LoaderRelease> = []
+    let experimental: Option<LoaderRelease> = .None
+    for release in array_items(parse_json(body)) {
+        let tag = child_str_or(release, "tag_name", "")
+        if tag.len() == 0 || child_bool(release, "draft") {
+            continue
+        }
+        let experimental_tag = lower(tag).starts_with("experimental")
+        if child_bool(release, "prerelease") && !experimental_tag {
+            continue
+        }
+        if experimental_tag && !eq_ci(tag, "experimental-latest") {
+            continue
+        }
+        let asset_url = ""
+        let asset_size: i64 = 0
+        for asset in child_array(release, "assets") {
+            let name = child_str_or(asset, "name", "")
+            if lower(name).starts_with("ue4ss_v")
+                && lower(name).ends_with(".zip") {
+                asset_url = child_str_or(asset, "browser_download_url", "")
+                asset_size = child_i64_or(asset, "size", 0)
+                break
+            }
+        }
+        if asset_url.len() == 0 {
+            continue
+        }
+        let item = LoaderRelease {
+            tag_name: tag.clone(),
+            version: if experimental_tag {
+                "experimental"
+            } else {
+                clean_version(tag)
+            },
+            download_url: asset_url,
+            architecture: "x64",
+            size_bytes: asset_size,
+            published_at: child_str_or(release, "published_at", ""),
+            backend: "UE4SS",
+            is_prerelease: experimental_tag,
+        }
+        if experimental_tag {
+            if experimental is .None {
+                experimental = .Some(item)
+            }
+        } else {
+            stable.push(item)
+        }
+    }
+    let result = sort_releases_desc(stable)
+    if experimental is .Some(item) {
+        result.push(item)
+    }
+    move result
+}
+
+pub fn ue4ss_builtin_releases() -> Vec<LoaderRelease> {
+    [
+        LoaderRelease {
+            tag_name: "v3.0.1",
+            version: "3.0.1",
+            download_url: "https://github.com/UE4SS-RE/RE-UE4SS/releases/download/v3.0.1/UE4SS_v3.0.1.zip",
+            architecture: "x64",
+            size_bytes: 0,
+            published_at: "",
+            backend: "UE4SS",
+            is_prerelease: false,
+        },
+        LoaderRelease {
+            tag_name: "v2.5.2",
+            version: "2.5.2",
+            download_url: "https://github.com/UE4SS-RE/RE-UE4SS/releases/download/v2.5.2/UE4SS_v2.5.2.zip",
+            architecture: "x64",
+            size_bytes: 0,
+            published_at: "",
+            backend: "UE4SS",
+            is_prerelease: false,
+        },
+    ]
+}
+
+pub fn ue4ss_releases(
+    membership: bluestar.core.blu.BluMembership,
+) -> Vec<LoaderRelease> needs { http.Client }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(membership, .Install)?
+    match (try fetch_text("GitHub", ue4ss_releases_request())) {
+        .Ok(body) => {
+            let parsed = parse_ue4ss_releases(body)
+            if parsed.len() > 0 {
+                return move parsed
+            }
+            ue4ss_builtin_releases()
+        }
+        .Err(_) => ue4ss_builtin_releases()
+    }
+}
+
+// ── Game mod-path profiles (GameModPathResolver, reduced) ────────────
+
+/// Where a game's mods live: category plus directories relative to
+/// the install folder (`/`-separated). The full .NET resolver also
+/// deploys legacy Workshop content per game (TTS JSON/BSON, Klei lua
+/// patching, Source .vpk conversion); that conversion layer is not
+/// ported — profiles here are data the placement/install layer and
+/// heads can consume.
+pub struct ModPathResolution {
+    pub category: str
+    pub primary_directory: str
+    pub scan_directories: Vec<str>
+    pub requires_special_deployment: bool
+    pub workshop_directory: Option<str>
+    pub bepinex_directory: Option<str>
+}
+
+priv fn resolution(
+    category: str,
+    primary: str,
+    scan: Vec<str>,
+    special: bool,
+) -> ModPathResolution {
+    ModPathResolution {
+        category: category.clone(),
+        primary_directory: primary.clone(),
+        scan_directories: scan.clone(),
+        requires_special_deployment: special,
+        workshop_directory: .None,
+        bepinex_directory: .None,
+    }
+}
+
+/// Known per-game profiles (layer 1), by AppId then by name.
+pub fn known_mod_path_profile(
+    app_id: u64,
+    game_name: str,
+) -> Option<ModPathResolution> {
+    let by_app: Option<ModPathResolution> = match app_id {
+        286160 => .Some(resolution(
+            "TabletopSimulator",
+            "Mods",
+            ["Mods", "Mods/Workshop"],
+            true,
+        ))
+        322330 | 214950 | 457140 => .Some(resolution(
+            "Klei",
+            "mods",
+            ["mods"],
+            true,
+        ))
+        550 => .Some(resolution(
+            "SourceEngine",
+            "left4dead2/addons",
+            ["left4dead2/addons", "left4dead2/addons/workshop"],
+            false,
+        ))
+        4000 => .Some(resolution(
+            "SourceEngine",
+            "garrysmod/addons",
+            ["garrysmod/addons"],
+            false,
+        ))
+        620 => .Some(resolution(
+            "SourceEngine",
+            "portal2/addons",
+            ["portal2/addons", "portal2/addons/workshop"],
+            false,
+        ))
+        294100 => .Some(resolution("RimWorld", "Mods", ["Mods"], false))
+        108600 => .Some(resolution(
+            "ProjectZomboid",
+            "mods",
+            ["mods"],
+            false,
+        ))
+        281990 | 394360 | 1158310 | 236850 => .Some(resolution(
+            "Paradox",
+            "mod",
+            ["mod"],
+            false,
+        ))
+        255710 => .Some(resolution(
+            "CitiesSkylines",
+            "Mods",
+            ["Mods"],
+            false,
+        ))
+        1167630 => .Some(resolution("Teardown", "mods", ["mods"], false))
+        _ => .None
+    }
+    if by_app is .Some(_) {
+        return by_app
+    }
+    let name = lower(game_name)
+    if name.contains("tabletop simulator") {
+        return .Some(resolution(
+            "TabletopSimulator",
+            "Mods",
+            ["Mods", "Mods/Workshop"],
+            true,
+        ))
+    }
+    if name.contains("don't starve") || name.contains("oxygen not included") {
+        return .Some(resolution("Klei", "mods", ["mods"], true))
+    }
+    if name.contains("left 4 dead 2") {
+        return .Some(resolution(
+            "SourceEngine",
+            "left4dead2/addons",
+            ["left4dead2/addons", "left4dead2/addons/workshop"],
+            false,
+        ))
+    }
+    if name.contains("garry's mod") {
+        return .Some(resolution(
+            "SourceEngine",
+            "garrysmod/addons",
+            ["garrysmod/addons"],
+            false,
+        ))
+    }
+    if name.contains("rimworld") {
+        return .Some(resolution("RimWorld", "Mods", ["Mods"], false))
+    }
+    if name.contains("project zomboid") {
+        return .Some(resolution("ProjectZomboid", "mods", ["mods"], false))
+    }
+    if name.contains("stellaris") || name.contains("hearts of iron")
+        || name.contains("crusader kings") || name.contains("europa universalis") {
+        return .Some(resolution("Paradox", "mod", ["mod"], false))
+    }
+    .None
+}
+
+/// Engine/structure heuristic (layer 2) over the relative directories
+/// that exist in the install folder, then the generic fallback
+/// (layers 3–4). Pure: the caller lists the disk.
+pub fn heuristic_mod_path(existing_dirs: Vec<str>) -> ModPathResolution {
+    let has = ""
+    let paks_dir = ""
+    for dir in existing_dirs {
+        let normalized = dir.replace("\\", "/")
+        if eq_ci(normalized, "BepInEx") {
+            has = "bepinex"
+        }
+        if eq_ci(normalized, "Data") && has.len() == 0 {
+            has = "bethesda"
+        }
+        if eq_ci(normalized, "Paks") || lower(normalized).ends_with("/paks") {
+            paks_dir = normalized.clone()
+        }
+        if lower(normalized).ends_with("/addons") || eq_ci(normalized, "addons") {
+            if has.len() == 0 {
+                has = "source:${normalized}"
+            }
+        }
+    }
+    if has == "bepinex" {
+        let found = resolution(
+            "UnityBepInEx",
+            "BepInEx/plugins",
+            ["BepInEx/plugins", "BepInEx/patchers"],
+            false,
+        )
+        found.bepinex_directory = .Some("BepInEx")
+        return move found
+    }
+    if paks_dir.len() > 0 {
+        return resolution(
+            "UnrealPaks",
+            "${paks_dir}/~mods",
+            ["${paks_dir}/~mods"],
+            false,
+        )
+    }
+    if has == "bethesda" {
+        return resolution("BethesdaData", "Data", ["Data"], false)
+    }
+    if has.starts_with("source:") {
+        let addons = has[7..has.len()].clone()
+        return resolution(
+            "SourceEngine",
+            addons.clone(),
+            [addons.clone(), "${addons}/workshop"],
+            false,
+        )
+    }
+    for dir in existing_dirs {
+        if eq_ci(dir, "Mods") {
+            return resolution("Generic", "Mods", ["Mods"], false)
+        }
+    }
+    for dir in existing_dirs {
+        if eq_ci(dir, "mods") {
+            return resolution("Generic", "mods", ["mods"], false)
+        }
+    }
+    resolution("Generic", "mods", ["mods"], false)
+}
+
+/// Full reduced resolution: known profile, else engine heuristic,
+/// else generic fallback. `steam_settings` presence is reported as
+/// the emulator workshop directory when it exists.
+pub fn resolve_mod_paths(
+    app_id: u64,
+    game_name: str,
+    existing_dirs: Vec<str>,
+) -> ModPathResolution {
+    let found = match known_mod_path_profile(app_id, game_name) {
+        .Some(profile) => profile.clone()
+        .None => heuristic_mod_path(existing_dirs)
+    }
+    for dir in existing_dirs {
+        if eq_ci(dir, "steam_settings") {
+            found.workshop_directory = .Some("steam_settings/mods")
+        }
+        if eq_ci(dir, "BepInEx") && found.bepinex_directory is .None {
+            found.bepinex_directory = .Some("BepInEx")
+        }
+    }
+    move found
+}
+
+// ── Modpacks (profiles) as a service ─────────────────────────────────
+
+pub struct ModpackEntry {
+    pub id: str
+    pub name: str
+    pub version: Option<str>
+    pub is_enabled: bool
+}
+
+pub struct Modpack {
+    pub name: str
+    pub created_at: str
+    pub icon_path: Option<str>
+    pub mods: Vec<ModpackEntry>
+}
+
+pub struct ModpackApplyOutcome {
+    pub name: str
+    pub enabled: u64
+    pub disabled: u64
+    pub missing: Vec<str>
+}
+
+pub fn modpack_to_json(pack: Modpack) -> str {
+    let entries: Vec<str> = []
+    for entry in pack.mods {
+        let version = match entry.version {
+            .Some(value) => json_string(value)
+            .None => "null"
+        }
+        entries.push(
+            "{\"id\":${json_string(entry.id)},\"name\":${json_string(entry.name)},\"version\":${version},\"isEnabled\":${entry.is_enabled}}",
+        )
+    }
+    let icon = match pack.icon_path {
+        .Some(value) => json_string(value)
+        .None => "null"
+    }
+    "{\"name\":${json_string(pack.name)},\"createdAt\":${json_string(pack.created_at)},\"iconPath\":${icon},\"mods\":[${std.text.join(entries, ",")}]}"
+}
+
+pub fn parse_modpack(body: str) -> Option<Modpack> {
+    let root = parse_json(body)
+    let name = child_str(root, "name")
+    if name is .None || (name ?? "").trim().len() == 0 {
+        return .None
+    }
+    let mods: Vec<ModpackEntry> = []
+    for item in child_array(root, "mods") {
+        let id = child_str_or(item, "id", "")
+        let entry_name = child_str_or(item, "name", "")
+        if id.len() == 0 && entry_name.len() == 0 {
+            continue
+        }
+        mods.push(ModpackEntry {
+            id: id,
+            name: entry_name,
+            version: child_str(item, "version"),
+            is_enabled: child_bool(item, "isEnabled"),
+        })
+    }
+    .Some(Modpack {
+        name: name ?? "",
+        created_at: child_str_or(root, "createdAt", ""),
+        icon_path: child_str(root, "iconPath"),
+        mods: mods,
+    })
+}
+
+priv fn modpack_path(separator: str, root: str, name: str) -> str {
+    join_path(separator, root, "${safe_file_name(name.trim())}.json")
+}
+
+priv fn modpack_gate(
+    membership: bluestar.core.blu.BluMembership,
+) -> () fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(membership, .Toggle)?
+}
+
+/// Saves (creates or replaces) a modpack JSON under the injected root
+/// (`<appData>/instances/<guid>/modpacks` in the heads).
+pub fn save_modpack(
+    membership: bluestar.core.blu.BluMembership,
+    separator: str,
+    root: str,
+    pack: Modpack,
+) -> () needs { std.sys.Fs } fails { bluestar.services.mods.ModsError } {
+    modpack_gate(membership)?
+    if pack.name.trim().len() == 0 {
+        fail err("invalid_argument", "A modpack needs a name.")
+    }
+    make_dirs(root)?
+    match (try std.sys.Fs.write(
+        modpack_path(separator, root, pack.name),
+        std.bytes.of_str(modpack_to_json(pack)),
+    )) {
+        .Ok(_) => {}
+        .Err(_) => fail err("io_error", "Cannot write the modpack file.")
+    }
+}
+
+pub fn load_modpack(
+    membership: bluestar.core.blu.BluMembership,
+    separator: str,
+    root: str,
+    name: str,
+) -> Modpack
+    needs { std.sys.Fs }
+    fails { bluestar.services.mods.ModsError } {
+    modpack_gate(membership)?
+    let read: Option<str> = try {
+        std.sys.Fs.read_text(modpack_path(separator, root, name))?
+    }
+    let text = match read {
+        .Some(value) => value.clone()
+        .None => fail err("not_found", "No modpack named '${name}'.")
+    }
+    match parse_modpack(text) {
+        .Some(pack) => pack.clone()
+        .None => fail err(
+            "io_error",
+            "The modpack file for '${name}' is unreadable.",
+        )
+    }
+}
+
+/// Names of the modpacks under the root (file stems, sorted).
+pub fn list_modpacks(
+    membership: bluestar.core.blu.BluMembership,
+    root: str,
+) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { bluestar.services.mods.ModsError } {
+    modpack_gate(membership)?
+    let names: Vec<str> = []
+    match (try std.sys.Fs.list(root)) {
+        .Ok(entries) => {
+            for entry in entries {
+                if entry.kind is .File && lower(entry.name).ends_with(".json") {
+                    names.push(entry.name[0..entry.name.len() - 5].clone())
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    let sorted: Vec<str> = []
+    for name in names {
+        let at = sorted.len()
+        for i in 0..sorted.len() {
+            if lower(name) < lower(sorted[i]) {
+                at = i
+                break
+            }
+        }
+        let rebuilt: Vec<str> = []
+        for i in 0..sorted.len() {
+            if i == at {
+                rebuilt.push(name.clone())
+            }
+            rebuilt.push(sorted[i].clone())
+        }
+        if at >= sorted.len() {
+            rebuilt.push(name.clone())
+        }
+        sorted = rebuilt
+    }
+    move sorted
+}
+
+pub fn delete_modpack(
+    membership: bluestar.core.blu.BluMembership,
+    separator: str,
+    root: str,
+    name: str,
+) -> () needs { std.sys.Fs } fails { bluestar.services.mods.ModsError } {
+    modpack_gate(membership)?
+    let path = modpack_path(separator, root, name)
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(true) => {}
+        _ => fail err("not_found", "No modpack named '${name}'.")
+    }
+    match (try std.sys.Fs.remove_tree(path)) {
+        .Ok(_) => {}
+        .Err(_) => fail err("io_error", "Cannot delete the modpack file.")
+    }
+    if active_modpack(membership, separator, root)? == .Some(name.trim().clone()) {
+        set_active_modpack(membership, separator, root, .None)?
+    }
+}
+
+pub fn set_active_modpack(
+    membership: bluestar.core.blu.BluMembership,
+    separator: str,
+    root: str,
+    name: Option<str>,
+) -> () needs { std.sys.Fs } fails { bluestar.services.mods.ModsError } {
+    modpack_gate(membership)?
+    make_dirs(root)?
+    let path = join_path(separator, root, "active_modpack.txt")
+    match name {
+        .Some(value) => {
+            match (try std.sys.Fs.write(path, std.bytes.of_str(value.trim()))) {
+                .Ok(_) => {}
+                .Err(_) => fail err(
+                    "io_error",
+                    "Cannot write the active modpack marker.",
+                )
+            }
+        }
+        .None => {
+            match (try std.sys.Fs.remove_tree(path)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+}
+
+pub fn active_modpack(
+    membership: bluestar.core.blu.BluMembership,
+    separator: str,
+    root: str,
+) -> Option<str>
+    needs { std.sys.Fs }
+    fails { bluestar.services.mods.ModsError } {
+    modpack_gate(membership)?
+    let read: Option<str> = try {
+        std.sys.Fs.read_text(join_path(separator, root, "active_modpack.txt"))?
+    }
+    match read {
+        .Some(text) => {
+            let trimmed = text.trim().clone()
+            if trimmed.len() > 0 {
+                .Some(trimmed)
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Applies a modpack: every managed mod is toggled to the pack's
+/// state (unlisted mods are disabled), matched by ledger id or name.
+/// Pack entries with no installed mod are reported as `missing`.
+pub fn apply_modpack(
+    context: bluestar.services.mods.ModsContext,
+    root: str,
+    name: str,
+) -> ModpackApplyOutcome
+    needs { std.sys.Fs }
+    fails { bluestar.services.mods.ModsError } {
+    modpack_gate(context.membership)?
+    let pack = load_modpack(
+        context.membership,
+        context.separator,
+        root,
+        name,
+    )?
+    let installed = bluestar.services.mods.list_mods(context)?
+    let enabled: u64 = 0
+    let disabled: u64 = 0
+    let matched: Vec<bool> = []
+    for entry in pack.mods {
+        let _ = entry
+        matched.push(false)
+    }
+    for mod_entry in installed {
+        if !mod_entry.managed {
+            continue
+        }
+        let desired = false
+        for i in 0..pack.mods.len() {
+            let entry = pack.mods[i].clone()
+            if eq_ci(entry.id, mod_entry.id)
+                || eq_ci(entry.name, mod_entry.name) {
+                desired = entry.is_enabled
+                matched[i] = true
+            }
+        }
+        if desired != mod_entry.is_enabled {
+            bluestar.services.mods.set_enabled(context, mod_entry.id, desired)?
+        }
+        if desired {
+            enabled += 1
+        } else {
+            disabled += 1
+        }
+    }
+    let missing: Vec<str> = []
+    for i in 0..pack.mods.len() {
+        if !matched[i] {
+            missing.push(pack.mods[i].id.clone())
+        }
+    }
+    set_active_modpack(
+        context.membership,
+        context.separator,
+        root,
+        .Some(pack.name.clone()),
+    )?
+    ModpackApplyOutcome {
+        name: pack.name.clone(),
+        enabled: enabled,
+        disabled: disabled,
+        missing: missing,
+    }
+}
+
+// ── Tests (synthetic fixtures, no real keys) ─────────────────────────
+
+priv fn active_member() -> bluestar.core.blu.BluMembership {
+    bluestar.core.blu.BluMembership {
+        state: .Active,
+        member_until: .None,
+        slot_lost: false,
+    }
+}
+
+priv fn free_member() -> bluestar.core.blu.BluMembership {
+    bluestar.core.blu.BluMembership.none()
+}
+
+test "api key precedence, placeholder, allowlist and validation builders" {
+    assert resolve_api_key(.Some(" personal "), .Some("env"), .Some("bundled"), .Some("settings"))
+        == .Some("personal")
+    assert resolve_api_key(.None, .Some("env"), .Some("bundled"), .Some("settings"))
+        == .Some("env")
+    assert resolve_api_key(.Some("YOUR-API-KEY"), .None, .Some("bundled"), .None)
+        == .Some("bundled")
+    assert resolve_api_key(.None, .None, .None, .Some("  ")) == .None
+    assert ApiKeyProvider.CurseForge.env_name() == "BLUESTAR_CURSEFORGE_API_KEY"
+    assert ApiKeyProvider.NexusMods.env_name() == "BLUESTAR_NEXUSMODS_API_KEY"
+    assert ApiKeyProvider.ModIo.env_name() == "BLUESTAR_MODIO_API_KEY"
+    assert ApiKeyProvider.Thunderstore.env_name() == "BLUESTAR_THUNDERSTORE_API_KEY"
+    assert api_base_url_allowed(.CurseForge, "https://api.curseforge.com/v1")
+    assert !api_base_url_allowed(.CurseForge, "https://evil.example/v1")
+    assert !api_base_url_allowed(.NexusMods, "http://api.nexusmods.com/v1")
+    assert api_base_url_allowed(.ModIo, "https://u-123.modapi.io/v1")
+    assert resolve_api_base_url(.CurseForge, .Some("https://evil.example"), .None)
+        == "https://api.curseforge.com/v1"
+    let cf = validate_key_request(.CurseForge, "", "fixture-key")
+    assert cf.url == "https://api.curseforge.com/v1/games?pageSize=1"
+    assert !cf.url.contains("fixture-key")
+    let nx = validate_key_request(.NexusMods, "", "fixture-key")
+    assert nx.url.ends_with("/users/validate.json")
+    assert !nx.url.contains("fixture-key")
+    let io = validate_key_request(.ModIo, "", "fixture-key")
+    assert io.url.contains("api_key=fixture-key")
+    assert !redacted_url(io.url).contains("fixture-key")
+    let ts = validate_key_request(.Thunderstore, "", "fixture-key")
+    assert ts.url.ends_with("/experimental/current-user/")
+    assert classify_key_validation(.CurseForge, .Some("k"), 200, "{}") == .Valid
+    assert classify_key_validation(.CurseForge, .Some("k"), 401, "") == .Invalid
+    assert classify_key_validation(.NexusMods, .Some("k"), 403, "") == .Invalid
+    assert classify_key_validation(.ModIo, .Some("k"), 429, "") == .RateLimited
+    assert classify_key_validation(.CurseForge, .Some("k"), 500, "") == .NetworkError
+    assert classify_key_validation(.CurseForge, .Some("k"), 0, "") == .NetworkError
+    assert classify_key_validation(.CurseForge, .None, 200, "{}") == .MissingKey
+    // Thunderstore answers 200 for unknown tokens: username decides.
+    assert classify_key_validation(.Thunderstore, .Some("k"), 200, "{}") == .Invalid
+    assert classify_key_validation(
+        .Thunderstore,
+        .Some("k"),
+        200,
+        r#"{"username":"valen"}"#,
+    ) == .Valid
+}
+
+test "thunderstore communities and packages parse, latest version is full" {
+    let communities = parse_thunderstore_communities(
+        r#"{"results":[{"identifier":"lethal-company","name":"Lethal Company","packages":10,"download_count":99},{"name":"No Id"}]}"#,
+    )
+    assert communities.len() == 1
+    assert communities[0].packages == 10
+    let bare = parse_thunderstore_communities(
+        r#"[{"identifier":"repo","name":"R.E.P.O."}]"#,
+    )
+    assert bare.len() == 1 && bare[0].identifier == "repo"
+    let packages = parse_thunderstore_packages(
+        r#"[
+          {"name":"CoolMod","full_name":"Owner-CoolMod","owner":"Owner","package_url":"https://thunderstore.io/c/x/p/Owner/CoolMod/","rating_score":42,"is_pinned":true,"is_deprecated":false,"total_downloads":1234,"categories":["Mods"],"versions":[
+            {"name":"CoolMod","full_name":"Owner-CoolMod-1.2.0","version_number":"1.2.0","description":"Does cool things","icon":"https://example.com/i.png","download_url":"https://example.com/cool.zip","downloads":100,"file_size":2048,"is_active":true,"dependencies":["Owner-Dep-1.0.0"]},
+            {"name":"CoolMod","full_name":"Owner-CoolMod-1.0.0","version_number":"1.0.0","download_url":"https://example.com/old.zip","downloads":10,"file_size":1024}
+          ]},
+          {"name":"r2modman","full_name":"ebkr-r2modman","owner":"ebkr","package_url":"https://example.com","versions":[]}
+        ]"#,
+    )
+    assert packages.len() == 1
+    let latest = packages[0].latest() ?? ThunderstoreVersion {
+        name: "",
+        full_name: "",
+        version_number: "",
+        description: "",
+        icon_url: "",
+        download_url: "",
+        downloads: 0,
+        date_created: "",
+        website_url: "",
+        is_active: false,
+        file_size: 0,
+        dependencies: [],
+    }
+    assert latest.version_number == "1.2.0"
+    assert latest.dependencies == ["Owner-Dep-1.0.0"]
+    assert packages[0].versions[1].description == ""
+    assert packages[0].versions[1].dependencies.len() == 0
+    assert packages[0].description() == "Does cool things"
+}
+
+test "thunderstore community resolution map slug and fuzzy" {
+    assert thunderstore_known_community(1966720) == .Some("lethal-company")
+    assert thunderstore_known_community(1) == .None
+    assert thunderstore_slug("Lethal Company!") == "lethal-company"
+    assert thunderstore_slug("  Risk  of   Rain 2 ") == "risk-of-rain-2"
+    let communities = parse_thunderstore_communities(
+        r#"[{"identifier":"lethal-company","name":"Lethal Company"},{"identifier":"repo","name":"R.E.P.O."}]"#,
+    )
+    assert thunderstore_match_community(communities, "Lethal Company")
+        == .Some("lethal-company")
+    assert thunderstore_match_community(communities, "repo extra")
+        == .Some("repo")
+    assert thunderstore_match_community(communities, "Unknown Game") == .None
+}
+
+priv fn ts_package(
+    name: str,
+    downloads: i64,
+    rating: i64,
+    categories: Vec<str>,
+    deprecated: bool,
+) -> ThunderstorePackage {
+    ThunderstorePackage {
+        name: name.clone(),
+        full_name: "Owner-${name}",
+        owner: "Owner",
+        package_url: "https://example.com/${name}",
+        donation_link: .None,
+        date_created: "2026-01-01",
+        date_updated: "2026-01-02",
+        rating_score: rating,
+        is_pinned: false,
+        is_deprecated: deprecated,
+        total_downloads: downloads,
+        has_nsfw_content: false,
+        categories: categories.clone(),
+        versions: [ThunderstoreVersion {
+            name: name.clone(),
+            full_name: "Owner-${name}-1.0.0",
+            version_number: "1.0.0",
+            description: "A ${name} mod",
+            icon_url: "",
+            download_url: "https://example.com/${name}.zip",
+            downloads: downloads,
+            date_created: "2026-01-01",
+            website_url: "",
+            is_active: true,
+            file_size: 10,
+            dependencies: [],
+        }],
+    }
+}
+
+test "thunderstore local search filters sorts and relevance" {
+    let packages: Vec<ThunderstorePackage> = [
+        ts_package("CoolMod", 100, 10, ["Mods", "Tools"], false),
+        ts_package("CoolOther", 5000, 90, ["Mods"], false),
+        ts_package("OldCool", 9999, 99, ["Mods"], true),
+        ts_package("BepInExPack", 9999, 99, ["Libraries"], false),
+        ts_package("Unrelated", 50, 5, ["Tools"], false),
+    ]
+    let search = thunderstore_search_defaults()
+    search.query = .Some("cool mod")
+    search.sort_by = "Relevance"
+    let found = thunderstore_search_local(packages, search)
+    assert found.len() == 2
+    // Exact-ish name beats raw downloads in relevance.
+    assert found[0].name == "CoolMod"
+    let by_downloads = thunderstore_search_defaults()
+    let all = thunderstore_search_local(packages, by_downloads)
+    assert all.len() == 3
+    assert all[0].name == "CoolOther"
+    let included = thunderstore_search_defaults()
+    included.included_categories = ["Mods", "Tools"]
+    let both = thunderstore_search_local(packages, included)
+    assert both.len() == 1 && both[0].name == "CoolMod"
+    let excluded = thunderstore_search_defaults()
+    excluded.excluded_categories = ["Tools"]
+    let kept = thunderstore_search_local(packages, excluded)
+    assert kept.len() == 1 && kept[0].name == "CoolOther"
+    let multi = thunderstore_search_defaults()
+    multi.query = .Some("cool mod")
+    assert thunderstore_search_local(packages, multi).len() >= 1
+    let by_name = thunderstore_search_defaults()
+    by_name.sort_by = "Nombre"
+    by_name.ascending = true
+    let named = thunderstore_search_local(packages, by_name)
+    assert named[0].name == "CoolMod"
+    assert thunderstore_relevance(packages[0], "CoolMod") >= 10000
+}
+
+test "curseforge parsers resolver and key handling" {
+    let games = parse_curseforge_games(
+        r#"{"data":[{"id":669,"name":"Stardew Valley","slug":"stardew-valley"},{"id":431,"name":"Terraria","slug":"terraria"}],"pagination":{"totalCount":120}}"#,
+    )
+    assert games.len() == 2
+    assert curseforge_match_game(games, "Stardew Valley (2)") == .Some(669)
+    // Dummy id excluded even on exact match.
+    assert curseforge_match_game(games, "Terraria") == .None
+    assert curseforge_known_game_id(413150) == .Some(669)
+    assert curseforge_sort_field("Descargas") == 6
+    assert curseforge_sort_field("whatever") == 2
+    let categories = parse_curseforge_categories(
+        r#"{"data":[{"id":2,"gameId":669,"name":"Zeta","slug":"zeta"},{"id":1,"gameId":669,"name":"Alpha","slug":"alpha"}]}"#,
+    )
+    assert categories[0].name == "Alpha"
+    let result = parse_curseforge_search(
+        r#"{"data":[{"id":10,"gameId":669,"name":"Cool","slug":"cool","summary":"s","downloadCount":7,"links":{"websiteUrl":"https://example.com/cool"},"logo":{"url":"https://example.com/logo.png"},"authors":[{"name":"Ann"}],"categories":[{"name":"Mods"}],"latestFiles":[{"id":20,"gameId":669,"modId":10,"fileName":"cool.zip","fileLength":100,"downloadUrl":null}]}],"pagination":{"totalCount":55}}"#,
+    )
+    assert result.total_count == 55
+    assert result.mods[0].primary_author == .Some("Ann")
+    assert result.mods[0].thumbnail_url == .Some("https://example.com/logo.png")
+    let file = result.mods[0].latest_file()
+    assert file is .Some(_)
+    if file is .Some(value) {
+        assert value.download_url == .None
+        assert value.display_name == "cool.zip"
+    }
+    assert parse_curseforge_download_url(r#"{"data":"https://cdn.example.com/x.zip"}"#)
+        == .Some("https://cdn.example.com/x.zip")
+    assert parse_curseforge_download_url(r#"{"data":null}"#) == .None
+    // Key only to curseforge hosts.
+    let own = curseforge_file_download_request(
+        "https://edge.forgecdn.net/files/cool.zip",
+        "fixture-key",
+    )
+    assert own.headers.len() == 1
+    let api = curseforge_file_download_request(
+        "https://api.curseforge.com/v1/x",
+        "fixture-key",
+    )
+    assert api.headers.len() == 2
+    let search_req = curseforge_search_request("", "fixture-key", CurseForgeSearch {
+        game_id: 669,
+        query: .Some("cool mod"),
+        category_id: .Some(1),
+        sort_by: "Downloads",
+        ascending: false,
+        index: 0,
+        page_size: 50,
+    })
+    assert search_req.url.contains("sortField=6")
+    assert search_req.url.contains("searchFilter=cool%20mod")
+    assert !search_req.url.contains("fixture-key")
+}
+
+test "curseforge without key is missing_api_key after the gate" {
+    provide { http.Client.Stub(.empty()) } {
+        let refused = try curseforge_search(free_member(), "", .None, CurseForgeSearch {
+            game_id: 669,
+            query: .None,
+            category_id: .None,
+            sort_by: "Popularity",
+            ascending: false,
+            index: 0,
+            page_size: 50,
+        })
+        assert refused.is_err()
+        if refused is .Err(error) {
+            assert error.code == "blu_required"
+        }
+        let missing = try curseforge_search(active_member(), "", .None, CurseForgeSearch {
+            game_id: 669,
+            query: .None,
+            category_id: .None,
+            sort_by: "Popularity",
+            ascending: false,
+            index: 0,
+            page_size: 50,
+        })
+        assert missing.is_err()
+        if missing is .Err(error) {
+            assert error.code == "missing_api_key"
+        }
+    }
+}
+
+test "nexus nxm parsing metadata and download link" {
+    let link = parse_nxm_link(
+        "nxm://skyrimspecialedition/mods/123/files/456?key=fixture-token&expires=1893456000&user_id=789",
+    )
+    assert link is .Some(_)
+    if link is .Some(value) {
+        assert value.game_domain == "skyrimspecialedition"
+        assert value.mod_id == 123 && value.file_id == 456
+        assert value.user_id == .Some(789)
+        let request = nexus_download_link_request("", "fixture-key", value)
+        assert request.url.contains("download_link.json?key=fixture-token")
+        assert !redacted_url(request.url).contains("fixture-token")
+    }
+    assert parse_nxm_link(
+        "vortex://fallout4/mods/1/files/2?expires=1893456000&key=fixture-token",
+    ) is .Some(_)
+    assert parse_nxm_link("nxm://fallout4/mods/1/files/2") == .None
+    assert parse_nxm_link("https://example.com/mods/1") == .None
+    assert parse_nxm_link(
+        "nxm://fallout4/mods/x/files/2?key=t&expires=1",
+    ) == .None
+    assert nexus_known_domain(489830) == .Some("skyrimspecialedition")
+    assert nexus_slug("The Elder Scrolls V: Skyrim") == "theelderscrollsvskyrim"
+    let info = parse_nexus_mod(
+        r#"{"name":"Cool","summary":"s","author":"Ann","picture_url":"https://example.com/p.png","mod_downloads":10,"endorsement_count":3}"#,
+        "skyrim",
+        123,
+    )
+    assert info.name == "Cool" && info.total_downloads == 10
+    let file = parse_nexus_file(
+        r#"{"name":"Main","version":"1.0","file_name":"cool.zip","size_kb":2048}"#,
+        456,
+    )
+    assert file.size_in_bytes == 2048 * 1024
+    assert parse_nexus_download_link(
+        r#"[{"URI":""},{"URI":"https://cdn.example.com/cool.zip"}]"#,
+    ) == .Some("https://cdn.example.com/cool.zip")
+    assert parse_nexus_download_link("[]") == .None
+}
+
+test "nexus download link classifies 401 403 429 live" {
+    provide { http.Client.Stub(.empty()) } {
+        let link = parse_nxm_link(
+            "nxm://skyrim/mods/1/files/2?key=fixture-token&expires=1893456000",
+        ) ?? NexusNxmLink {
+            game_domain: "skyrim",
+            mod_id: 1,
+            file_id: 2,
+            key: "fixture-token",
+            expires: 1893456000,
+            user_id: .None,
+        }
+        http.ClientStubCtrl.on_get(
+            "/v1/games/skyrim/mods/1/files/2/download_link.json",
+            429,
+            "",
+        )
+        let limited = try nexus_download_url(
+            active_member(),
+            "",
+            .Some("fixture-key"),
+            link,
+        )
+        assert limited.is_err()
+        if limited is .Err(error) {
+            assert error.code == "rate_limited"
+            assert !error.message.contains("fixture-token")
+            assert !error.message.contains("fixture-key")
+        }
+        let missing = try nexus_download_url(active_member(), "", .None, link)
+        assert missing.is_err()
+        if missing is .Err(error) {
+            assert error.code == "missing_api_key"
+        }
+        let gated = try nexus_download_url(
+            free_member(),
+            "",
+            .Some("fixture-key"),
+            link,
+        )
+        assert gated.is_err()
+        if gated is .Err(error) {
+            assert error.code == "blu_required"
+        }
+    }
+}
+
+test "workshop support detail summaries and id parsing" {
+    assert workshop_known_support(294100) == .Some(true)
+    assert workshop_known_support(4465480) == .Some(false)
+    assert workshop_known_support(999999) == .None
+    assert parse_workshop_support(
+        r#"{"999999":{"success":true,"data":{"categories":[{"id":2},{"id":30}]}}}"#,
+        999999,
+    ) == .Some(true)
+    assert parse_workshop_support(
+        r#"{"999999":{"success":true,"data":{"categories":[{"id":2}]}}}"#,
+        999999,
+    ) == .Some(false)
+    assert parse_workshop_support(r#"{"999999":{"success":false}}"#, 999999)
+        == .None
+    assert parse_workshop_id("123456789") == .Some(123456789)
+    assert parse_workshop_id(
+        "https://steamcommunity.com/sharedfiles/filedetails/?id=987654321",
+    ) == .Some(987654321)
+    assert parse_workshop_id("item 555444333 please") == .Some(555444333)
+    assert parse_workshop_id("nope") == .None
+    let item = parse_workshop_item(
+        r#"{"response":{"publishedfiledetails":[{"result":1,"consumer_app_id":294100,"title":"Cool","description":"d","preview_url":"https://example.com/p.jpg","creator":"76561198000000000","file_size":"2048","time_updated":1767225600,"hcontent_file":"12345","filename":"cool.zip"}]}}"#,
+        111222333,
+    )
+    assert item is .Some(_)
+    if item is .Some(value) {
+        assert value.app_id == 294100
+        assert value.file_size_bytes == 2048
+        assert value.file_url == .None
+        assert value.hcontent_file == .Some("12345")
+    }
+    assert parse_workshop_item(
+        r#"{"response":{"publishedfiledetails":[{"result":9}]}}"#,
+        1,
+    ) == .None
+    assert parse_workshop_ugc_url(r#"{"data":{"url":"https://cdn.example.com/x"}}"#)
+        == .Some("https://cdn.example.com/x")
+    let summaries = parse_workshop_summaries(
+        r#"{"response":{"publishedfiledetails":[{"publishedfileid":"111","title":"A","preview_url":"https://example.com/a.jpg"},{"publishedfileid":"222","title":""}]}}"#,
+    )
+    assert summaries.len() == 1 && summaries[0].published_file_id == 111
+    assert workshop_details_body([111, 222])
+        == "itemcount=2&publishedfileids[0]=111&publishedfileids[1]=222"
+    let denied = classify_workshop_downloader_output(
+        "Encountered 401 (Unauthorized). No manifest request code",
+    )
+    assert denied.code == "requires_owned_account"
+    let gated = try workshop_download_pubfile(free_member(), 294100, 111)
+    assert gated.is_err()
+    if gated is .Err(error) {
+        assert error.code == "blu_required"
+    }
+    let not_ported = try workshop_download_pubfile(active_member(), 294100, 111)
+    assert not_ported.is_err()
+    if not_ported is .Err(error) {
+        assert error.code == "not_ported"
+    }
+}
+
+test "loader release parsers and built-in fallbacks" {
+    let bepinex = parse_bepinex_releases(
+        r#"[
+          {"tag_name":"v5.4.23.3","draft":false,"prerelease":false,"published_at":"2025-04-22T00:00:00Z","assets":[
+            {"name":"BepInEx_win_x64_5.4.23.3.zip","browser_download_url":"https://example.com/x64.zip","size":100},
+            {"name":"BepInEx_win_x64_5.4.23.3.zip","browser_download_url":"https://example.com/dup.zip","size":100},
+            {"name":"BepInEx_linux_x64_5.4.23.3.zip","browser_download_url":"https://example.com/linux.zip","size":100},
+            {"name":"BepInEx-NET.Framework-win-x86-5.4.23.3.zip","browser_download_url":"https://example.com/net.zip","size":100}
+          ]},
+          {"tag_name":"v9.9.9","draft":true,"published_at":"2026-01-01T00:00:00Z","assets":[
+            {"name":"BepInEx_win_x64_9.9.9.zip","browser_download_url":"https://example.com/draft.zip","size":1}
+          ]}
+        ]"#,
+    )
+    assert bepinex.len() == 1
+    assert bepinex[0].version == "5.4.23.3"
+    assert bepinex[0].architecture == "x64"
+    assert bepinex_builtin_releases().len() == 6
+    let ue4ss = parse_ue4ss_releases(
+        r#"[
+          {"tag_name":"v3.0.1","draft":false,"prerelease":false,"published_at":"2024-01-01T00:00:00Z","assets":[
+            {"name":"zDEV-UE4SS_v3.0.1.zip","browser_download_url":"https://example.com/dev.zip","size":1},
+            {"name":"UE4SS_v3.0.1.zip","browser_download_url":"https://example.com/ue4ss.zip","size":200}
+          ]},
+          {"tag_name":"experimental-latest","draft":false,"prerelease":true,"published_at":"2026-01-01T00:00:00Z","assets":[
+            {"name":"UE4SS_v3.0.2.zip","browser_download_url":"https://example.com/exp.zip","size":300}
+          ]},
+          {"tag_name":"v3.1.0-beta","draft":false,"prerelease":true,"published_at":"2026-02-01T00:00:00Z","assets":[
+            {"name":"UE4SS_v3.1.0.zip","browser_download_url":"https://example.com/beta.zip","size":1}
+          ]}
+        ]"#,
+    )
+    assert ue4ss.len() == 2
+    assert ue4ss[0].version == "3.0.1"
+    assert ue4ss[1].version == "experimental"
+    assert ue4ss_builtin_releases()[0].version == "3.0.1"
+}
+
+test "mod path profiles heuristic and fallback" {
+    let rimworld = resolve_mod_paths(294100, "RimWorld", [])
+    assert rimworld.category == "RimWorld"
+    assert rimworld.primary_directory == "Mods"
+    let klei = resolve_mod_paths(322330, "Don't Starve Together", ["mods"])
+    assert klei.category == "Klei" && klei.requires_special_deployment
+    let paradox = resolve_mod_paths(0, "Stellaris", [])
+    assert paradox.category == "Paradox" && paradox.primary_directory == "mod"
+    let unity = resolve_mod_paths(0, "Some Unity Game", ["BepInEx", "steam_settings"])
+    assert unity.category == "UnityBepInEx"
+    assert unity.workshop_directory == .Some("steam_settings/mods")
+    let unreal = resolve_mod_paths(0, "Some Unreal Game", ["Game/Content/Paks"])
+    assert unreal.category == "UnrealPaks"
+    assert unreal.primary_directory == "Game/Content/Paks/~mods"
+    let generic = resolve_mod_paths(0, "Mystery", [])
+    assert generic.category == "Generic" && generic.primary_directory == "mods"
+}
+
+test "modpacks crud active and apply toggles" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/games/fixture/BepInEx/plugins")?
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.write_text("/src/Cool.dll", "cool")?
+        let context = bluestar.services.mods.ModsContext {
+            membership: active_member(),
+            instances_root: "/data/instances",
+            separator: "/",
+            instance_id: "abc",
+            install_path: "/games/fixture",
+            now_unix: 1798588800,
+        }
+        bluestar.services.mods.install_local(context, bluestar.services.mods.InstallRequest {
+            source_path: "/src/Cool.dll",
+            mod_name: .None,
+            allow_low_confidence: false,
+        })?
+        let pack = Modpack {
+            name: "Cool Pack",
+            created_at: "2026-12-31T00:00:00Z",
+            icon_path: .None,
+            mods: [
+                ModpackEntry {
+                    id: "local:cool",
+                    name: "Cool",
+                    version: .None,
+                    is_enabled: false,
+                },
+                ModpackEntry {
+                    id: "thunderstore:x:y:z",
+                    name: "Ghost",
+                    version: .Some("1.0"),
+                    is_enabled: true,
+                },
+            ],
+        }
+        save_modpack(active_member(), "/", "/data/modpacks", pack)?
+        assert list_modpacks(active_member(), "/data/modpacks")?
+            == ["Cool_Pack"]
+        let loaded = load_modpack(active_member(), "/", "/data/modpacks", "Cool Pack")?
+        assert loaded.mods.len() == 2
+        let applied = apply_modpack(context, "/data/modpacks", "Cool Pack")?
+        assert applied.disabled == 1
+        assert applied.missing == ["thunderstore:x:y:z"]
+        assert active_modpack(active_member(), "/", "/data/modpacks")?
+            == .Some("Cool Pack")
+        let listed = bluestar.services.mods.list_mods(context)?
+        assert listed.len() == 1 && !listed[0].is_enabled
+        delete_modpack(active_member(), "/", "/data/modpacks", "Cool Pack")?
+        assert list_modpacks(active_member(), "/data/modpacks")?.len() == 0
+        assert active_modpack(active_member(), "/", "/data/modpacks")? == .None
+        let gated = try save_modpack(free_member(), "/", "/data/modpacks", pack)
+        assert gated.is_err()
+        if gated is .Err(error) {
+            assert error.code == "blu_required"
+        }
+    }
+}
+
+test "download and install thunderstore zip through stub, gate first" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/games/fixture/BepInEx/plugins")?
+        let archive = zip.Archive.new()
+        archive.put("plugins/Cool.dll", b"cool-dll", .Stored)?
+        archive.put("manifest.json", b"{}", .Stored)?
+        let headers = http.ClientHeaders.new()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/cool.zip" },
+            200,
+            headers,
+            zip.Archive.to_bytes(archive),
+        ))
+        let package = ts_package("CoolMod", 100, 10, ["Mods"], false)
+        package.versions[0].download_url = "https://example.com/cool.zip"
+        package.versions[0].dependencies = ["Owner-Dep-1.0.0"]
+        let context = bluestar.services.mods.ModsContext {
+            membership: active_member(),
+            instances_root: "/data/instances",
+            separator: "/",
+            instance_id: "abc",
+            install_path: "/games/fixture",
+            now_unix: 1798588800,
+        }
+        // Gate before network/disk: no cache file appears.
+        let free_context = bluestar.services.mods.ModsContext {
+            membership: free_member(),
+            instances_root: "/data/instances",
+            separator: "/",
+            instance_id: "abc",
+            install_path: "/games/fixture",
+            now_unix: 1798588800,
+        }
+        let refused = try thunderstore_download_and_install(
+            free_context,
+            "/data/cache",
+            "lethal-company",
+            package,
+            .None,
+            false,
+        )
+        assert refused.is_err()
+        if refused is .Err(error) {
+            assert error.code == "blu_required"
+        }
+        assert !(std.sys.Fs.exists("/data/cache")?)
+        let outcome = thunderstore_download_and_install(
+            context,
+            "/data/cache",
+            "lethal-company",
+            package,
+            .None,
+            false,
+        )?
+        assert outcome.record.id == "thunderstore:lethal-company:owner:coolmod"
+        assert outcome.record.source.provider == "thunderstore"
+        assert outcome.record.strategy == "BepInExPackage"
+        assert outcome.record.dependencies == ["Owner-Dep-1.0.0"]
+        assert std.sys.Fs.read_text(
+            "/games/fixture/BepInEx/plugins/CoolMod/Cool.dll",
+        )? == "cool-dll"
+        assert std.sys.Fs.exists(
+            "/data/cache/thunderstore_cache/lethal-company/Owner_CoolMod_1.0.0.zip",
+        )?
+        // Cache reuse: second download needs no route change and the
+        // same source updates in place.
+        let again = thunderstore_download_and_install(
+            context,
+            "/data/cache",
+            "lethal-company",
+            package,
+            .None,
+            false,
+        )?
+        assert again.updated
+    }
+}
+
+test "workshop cdn download caches with marker and reuses" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        let headers = http.ClientHeaders.new()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Post,
+            http.StubMatch.Exact {
+                path: "/ISteamRemoteStorage/GetPublishedFileDetails/v1/",
+            },
+            200,
+            headers.clone(),
+            std.bytes.of_str(
+                r#"{"response":{"publishedfiledetails":[{"result":1,"consumer_app_id":294100,"title":"Cool WS","description":"d","creator":"7656","file_size":9,"time_updated":1767225600,"file_url":"https://cdn.example.com/ws.bin","filename":"ws.bin"}]}}"#,
+            ),
+        ))
+        http.ClientStubCtrl.on_get("/ws.bin", 200, "ws-bytes!")
+        let downloaded = workshop_download(
+            active_member(),
+            "/",
+            "/data/cache",
+            294100,
+            111222333,
+        )?
+        assert downloaded.layout is .SteamWorkshop
+        assert downloaded.source.provider == "workshop"
+        assert downloaded.workshop_item_id == .Some("111222333")
+        assert std.sys.Fs.read_text(
+            "/data/cache/workshop_cache/294100/111222333/content/ws.bin",
+        )? == "ws-bytes!"
+        assert std.sys.Fs.exists(
+            "/data/cache/workshop_cache/294100/111222333/item.json",
+        )?
+        // Marker current: reuse without touching the CDN route again
+        // (the stub would still answer, but the content is untouched).
+        let reused = workshop_download(
+            active_member(),
+            "/",
+            "/data/cache",
+            294100,
+            111222333,
+        )?
+        assert reused.path == downloaded.path
+        let wrong_game = try workshop_download(
+            active_member(),
+            "/",
+            "/data/cache",
+            550,
+            111222333,
+        )
+        assert wrong_game.is_err()
+        if wrong_game is .Err(error) {
+            assert error.code == "invalid_argument"
+        }
+        let gated = try workshop_download(
+            free_member(),
+            "/",
+            "/data/cache",
+            294100,
+            111222333,
+        )
+        assert gated.is_err()
+        if gated is .Err(error) {
+            assert error.code == "blu_required"
+        }
+    }
+}

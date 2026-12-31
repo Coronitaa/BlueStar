@@ -10,9 +10,9 @@
 /// `catalog show`, `catalog explore`, over `catalog.db` through
 /// `bluestar.catalog`), the slice-10 service surface (`emulator
 /// options|deploy|uninstall`, `dlc status|install|uninstall`, `mods
-/// list|install|uninstall|toggle` behind the BLU gate with
-/// `mods search|communities` answering `blu_required` before
-/// `not_ported`, `blu status`, `shortcuts add`, `instances
+/// list|install|uninstall|toggle` and Thunderstore
+/// `mods search|communities` behind the BLU gate, public
+/// `workshop info|support` without it, `blu status`, `shortcuts add`, `instances
 /// launch|kill`) and the download surface that does not need the
 /// depot engine (`downloads list`, `downloads history`,
 /// `downloads clear-completed`, pause/resume/retry/cancel no-op
@@ -22,8 +22,9 @@
 /// public depots resolve over the engine's anonymous Steam CM
 /// session, with a local manifest / CDN base / depot key as
 /// optional overrides. Without an engine program they still answer
-/// `not_ported`; account auth (login/QR) and Workshop are not
-/// ported yet. Every
+/// `not_ported`; account auth (login/QR) is not ported yet, and
+/// Workshop depot (pubfile) downloads answer `not_ported` after the
+/// gate in the service. Every
 /// other known command answers a
 /// structured `not_ported` error with a non-zero exit code: a command
 /// that does not exist yet in Blood never reports false success.
@@ -3153,21 +3154,278 @@ priv fn mods_toggle_outcome(
     )
 }
 
-/// `mods search` / `mods communities`: online providers are not
-/// ported yet, but the BLU gate answers first, like .NET.
-priv fn mods_online_outcome(
-    json: bool,
-    command: str,
-    operation: bluestar.services.mods.ModOperation,
-    context: Context,
-) -> Outcome {
-    match (try bluestar.services.mods.authorize_not_ported(
-        context.blu_membership,
-        operation,
-    )) {
-        .Ok(_) => not_ported(json, command)
-        .Err(error) => mods_error_outcome(json, command, context, error)
+priv fn mods_limit(options: ParsedOptions) -> u64 {
+    let raw = option_value(options, "limit")
+    if raw is .Some(text) {
+        let parsed = bluestar.storage.parse_decimal_u64(text.trim())
+        if parsed is .Some(value) && value > 0 {
+            return value
+        }
     }
+    25
+}
+
+priv fn truncate_text(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    text[0..max].clone()
+}
+
+/// `mods communities [--search <text>] [--limit <n>]` (BLU):
+/// Thunderstore communities, count before the limit, like .NET.
+priv fn mods_communities_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { http.Client } {
+    let command = "mods communities"
+    let options = parse_options(tail)
+    let communities = match (try bluestar.services.mods_online.thunderstore_communities(
+        context.blu_membership,
+    )) {
+        .Ok(value) => value
+        .Err(error) => return mods_error_outcome(json, command, context, error)
+    }
+    let search = option_value(options, "search") ?? ""
+    let filtered: Vec<bluestar.services.mods_online.ThunderstoreCommunity> = []
+    for community in communities {
+        if search.trim().len() == 0
+            || std.text.ascii_lower_str(community.identifier)
+                .contains(std.text.ascii_lower_str(search.trim()))
+            || std.text.ascii_lower_str(community.name)
+                .contains(std.text.ascii_lower_str(search.trim())) {
+            filtered.push(community.clone())
+        }
+    }
+    let limit = mods_limit(options)
+    let items: Vec<str> = []
+    let lines: Vec<str> = []
+    for i in 0..filtered.len() {
+        if i >= limit {
+            break
+        }
+        let community = filtered[i].clone()
+        items.push(
+            "{\"identifier\":${json_string(community.identifier)},\"name\":${json_string(community.name)},\"packages\":${community.packages},\"downloadCount\":${community.download_count}}",
+        )
+        lines.push(
+            "${community.identifier}  ${community.name}  (${community.packages} packages)",
+        )
+    }
+    let data = "{\"count\":${filtered.len()},\"communities\":[${std.text.join(items, ",")}]}"
+    let human = if lines.len() == 0 {
+        "No Thunderstore communities found."
+    } else {
+        std.text.join(lines, "\n")
+    }
+    success(json, command, data, human)
+}
+
+/// `mods search <ref|community> [query...] [--limit <n>]` (BLU):
+/// resolves the ref to a Thunderstore community (a non-instance ref
+/// is taken as a community id), then local search; count is the
+/// pre-limit total, like .NET.
+priv fn mods_search_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { http.Client } {
+    let command = "mods search"
+    match (try bluestar.services.mods.authorize(
+        context.blu_membership,
+        .Search,
+    )) {
+        .Ok(_) => {}
+        .Err(error) => return blu_required_failure(
+            json,
+            command,
+            context,
+            error.message,
+        )
+    }
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(
+            json,
+            command,
+            "usage",
+            "mods search needs an instance ref or a Thunderstore community id.",
+            "null",
+        )
+    }
+    let first = options.positional[0].clone()
+    let resolved = resolve_ref_text(context, first)
+    let community = ""
+    let instance: Option<bluestar.storage.GameInstanceRecord> = .None
+    if resolved.record is .Some(found) {
+        instance = .Some(found.clone())
+        let app_id = found.app_id
+        let resolved_community = match (try bluestar.services.mods_online.thunderstore_resolve_community(
+            context.blu_membership,
+            app_id,
+            found.name,
+        )) {
+            .Ok(value) => value
+            .Err(error) => return mods_error_outcome(
+                json,
+                command,
+                context,
+                error,
+            )
+        }
+        match resolved_community {
+            .Some(value) => community = value.clone()
+            .None => return failure(
+                json,
+                command,
+                "not_found",
+                "'${found.name}' has no Thunderstore community.",
+                "null",
+            )
+        }
+    } else {
+        community = first.clone()
+    }
+    let query_parts: Vec<str> = []
+    for i in 1..options.positional.len() {
+        query_parts.push(options.positional[i].clone())
+    }
+    let query: Option<str> = if query_parts.len() > 0 {
+        .Some(std.text.join(query_parts, " "))
+    } else {
+        .None
+    }
+    let search = bluestar.services.mods_online.thunderstore_search_defaults()
+    search.query = query.clone()
+    search.sort_by = "Downloads"
+    let packages = match (try bluestar.services.mods_online.thunderstore_search(
+        context.blu_membership,
+        community,
+        search,
+    )) {
+        .Ok(value) => value
+        .Err(error) => return mods_error_outcome(json, command, context, error)
+    }
+    let limit = mods_limit(options)
+    let items: Vec<str> = []
+    let lines: Vec<str> = []
+    for i in 0..packages.len() {
+        if i >= limit {
+            break
+        }
+        let package = packages[i].clone()
+        let version: Option<str> = match package.latest() {
+            .Some(value) => .Some(value.version_number.clone())
+            .None => .None
+        }
+        let dependencies = match package.latest() {
+            .Some(value) => value.dependencies.clone()
+            .None => []
+        }
+        items.push(
+            "{\"fullName\":${json_string(package.full_name)},\"name\":${json_string(package.name)},\"owner\":${json_string(package.owner)},\"version\":${opt_json_string(version)},\"description\":${json_string(truncate_text(package.description(), 200))},\"totalDownloads\":${package.total_downloads},\"ratingScore\":${package.rating_score},\"categories\":${json_string_array(package.categories)},\"dependencies\":${json_string_array(dependencies)},\"packageUrl\":${json_string(package.package_url)}}",
+        )
+        lines.push(
+            "${package.full_name}  v${version ?? ""}  (${package.total_downloads} downloads)",
+        )
+    }
+    let instance_json = match instance {
+        .Some(found) => instance_summary_json(found)
+        .None => "null"
+    }
+    let data = "{\"community\":${json_string(community)},\"instance\":${instance_json},\"query\":${opt_json_string(query)},\"count\":${packages.len()},\"packages\":[${std.text.join(items, ",")}]}"
+    let human = if items.len() == 0 {
+        "No mods found in ${community}."
+    } else {
+        std.text.join(lines, "\n")
+    }
+    success(json, command, data, human)
+}
+
+/// `workshop info <publishedFileId>`: public metadata, no BLU gate.
+priv fn workshop_info_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { http.Client } {
+    let command = "workshop info"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(
+            json,
+            command,
+            "missing_argument",
+            "Missing publishedFileId.",
+            "null",
+        )
+    }
+    let text = options.positional[0].clone()
+    let id = bluestar.storage.parse_decimal_u64(text.trim())
+    if id is .None {
+        return failure(
+            json,
+            command,
+            "invalid_argument",
+            "'${text}' is not a published file id.",
+            "null",
+        )
+    }
+    let item = match (try bluestar.services.mods_online.workshop_item(id ?? 0)) {
+        .Ok(value) => value
+        .Err(error) => return mods_error_outcome(json, command, context, error)
+    }
+    let updated: Option<str> = if item.updated_at_unix > 0 {
+        .Some(bluestar.storage.timestamp_from_unix_utc(item.updated_at_unix))
+    } else {
+        .None
+    }
+    let data = "{\"publishedFileId\":${json_string("${item.published_file_id}")},\"appId\":${item.app_id},\"title\":${json_string(item.title)},\"description\":${json_string(item.description)},\"author\":${json_string(item.author)},\"fileSizeBytes\":${item.file_size_bytes},\"updatedAt\":${opt_json_string(updated)},\"previewUrl\":${opt_json_string(item.preview_url)}}"
+    success(
+        json,
+        command,
+        data,
+        "${item.title} (${item.published_file_id}) for app ${item.app_id}",
+    )
+}
+
+/// `workshop support <appId>`: public metadata, no BLU gate.
+priv fn workshop_support_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { http.Client } {
+    let command = "workshop support"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(
+            json,
+            command,
+            "missing_argument",
+            "Missing appId.",
+            "null",
+        )
+    }
+    let text = options.positional[0].clone()
+    let app_id = bluestar.storage.parse_decimal_u64(text.trim())
+    if app_id is .None {
+        return failure(
+            json,
+            command,
+            "invalid_argument",
+            "'${text}' is not an app id.",
+            "null",
+        )
+    }
+    let _ = context
+    let supported = bluestar.services.mods_online.workshop_support(app_id ?? 0)
+    let data = "{\"appId\":${app_id ?? 0},\"workshopSupported\":${supported}}"
+    success(
+        json,
+        command,
+        data,
+        "App ${app_id ?? 0} ${if supported { "has" } else { "does not have" }} Workshop support.",
+    )
 }
 
 /// Game exe for an instance: the recorded path (rooted, or under
@@ -3934,8 +4192,10 @@ pub fn dispatch(args: Vec<str>, context: Context) -> Outcome needs { std.sys.Fs,
                     "mods install" => return mods_install_outcome(json, tail, context)
                     "mods uninstall" => return mods_uninstall_outcome(json, tail, context)
                     "mods toggle" => return mods_toggle_outcome(json, tail, context)
-                    "mods search" => return mods_online_outcome(json, command, .Search, context)
-                    "mods communities" => return mods_online_outcome(json, command, .Communities, context)
+                    "mods search" => return mods_search_outcome(json, tail, context)
+                    "mods communities" => return mods_communities_outcome(json, tail, context)
+                    "workshop info" => return workshop_info_outcome(json, tail, context)
+                    "workshop support" => return workshop_support_outcome(json, tail, context)
                     "blu status" => return blu_status_outcome(json, context)
                     "shortcuts add" => return shortcuts_add_outcome(json, tail, context)
                     "settings show" => return settings_show_outcome(json, context)
@@ -4108,7 +4368,7 @@ test "known but unported commands fail structured, never false success" {
     let groups: Vec<str> = [
         "instances clone", "instances delete", "catalog suggest", "catalog metadata",
         "settings set", "updates check",
-        "refix show", "refix check-update", "workshop info", "blu verify",
+        "refix show", "refix check-update", "blu verify",
     ]
     for command in groups {
         let parts = command.split(" ")
@@ -4762,7 +5022,7 @@ test "dlc native install needs a payload and uses it when present" {
     }
 }
 
-test "mods gate without BLU has zero effects and beats not_ported" {
+test "mods gate without BLU has zero effects, online works with BLU" {
     let context = slice10_context()
     provide {
         std.sys.MemFs,
@@ -4797,13 +5057,81 @@ test "mods gate without BLU has zero effects and beats not_ported" {
             "/home/valen/.config/BlueStar/instances/11111111-2222-3333-4444-555555555555/mods.json",
         )?)
         assert std.sys.Fs.read_text("/mods-src/CoolMod.dll")? == "mod-bytes"
-        // With BLU the online commands reach not_ported.
+        // With BLU the online commands are real Thunderstore calls.
         let member = active_blu_context()
-        let search = dispatch(["mods", "search", "Slice Game", "cool", "--json"], member)
-        assert search.exit_code == 1
-        assert search.stderr.contains("\"code\":\"not_ported\"")
+        http.ClientStubCtrl.on_get(
+            "/api/experimental/community/",
+            200,
+            r#"[{"identifier":"lethal-company","name":"Lethal Company","packages":10,"download_count":99}]"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/c/lethal-company/api/v1/package/",
+            200,
+            r#"[{"name":"CoolMod","full_name":"Owner-CoolMod","owner":"Owner","package_url":"https://thunderstore.io/c/lethal-company/p/Owner/CoolMod/","rating_score":42,"total_downloads":1234,"categories":["Mods"],"versions":[{"name":"CoolMod","full_name":"Owner-CoolMod-1.0.0","version_number":"1.0.0","description":"Cool","download_url":"https://example.com/cool.zip","dependencies":["Owner-Dep-1.0.0"]}]}]"#,
+        )
         let communities = dispatch(["mods", "communities", "--json"], member)
-        assert communities.stderr.contains("\"code\":\"not_ported\"")
+        assert communities.exit_code == 0
+        assert communities.stdout.contains("\"count\":1")
+        assert communities.stdout.contains("\"identifier\":\"lethal-company\"")
+        let search = dispatch(
+            ["mods", "search", "lethal-company", "cool", "--json"],
+            member,
+        )
+        assert search.exit_code == 0
+        assert search.stdout.contains("\"community\":\"lethal-company\"")
+        assert search.stdout.contains("\"count\":1")
+        assert search.stdout.contains("\"fullName\":\"Owner-CoolMod\"")
+        assert search.stdout.contains("\"dependencies\":[\"Owner-Dep-1.0.0\"]")
+        let limited = dispatch(
+            ["mods", "search", "lethal-company", "--limit", "0", "--json"],
+            member,
+        )
+        assert limited.exit_code == 0
+        assert limited.stdout.contains("\"count\":1")
+    }
+}
+
+test "workshop info and support are public, no BLU gate" {
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+    } {
+        let context = slice10_context()
+        // Known map answers without any HTTP route.
+        let support = dispatch(["workshop", "support", "294100", "--json"], context)
+        assert support.exit_code == 0
+        assert support.stdout.contains("\"appId\":294100")
+        assert support.stdout.contains("\"workshopSupported\":true")
+        let unsupported = dispatch(
+            ["workshop", "support", "4465480", "--json"],
+            context,
+        )
+        assert unsupported.stdout.contains("\"workshopSupported\":false")
+        let headers = http.ClientHeaders.new()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Post,
+            http.StubMatch.Exact {
+                path: "/ISteamRemoteStorage/GetPublishedFileDetails/v1/",
+            },
+            200,
+            headers,
+            std.bytes.of_str(
+                r#"{"response":{"publishedfiledetails":[{"result":1,"consumer_app_id":294100,"title":"Cool WS","description":"d","creator":"7656","file_size":2048,"time_updated":1767225600,"preview_url":"https://example.com/p.jpg"}]}}"#,
+            ),
+        ))
+        let info = dispatch(["workshop", "info", "111222333", "--json"], context)
+        assert info.exit_code == 0
+        assert info.stdout.contains("\"publishedFileId\":\"111222333\"")
+        assert info.stdout.contains("\"title\":\"Cool WS\"")
+        assert info.stdout.contains("\"fileSizeBytes\":2048")
+        let human = dispatch(["workshop", "info", "111222333"], context)
+        assert human.stdout == "Cool WS (111222333) for app 294100"
+        let bad = dispatch(["workshop", "info", "nope", "--json"], context)
+        assert bad.exit_code == 2
+        assert bad.stderr.contains("\"code\":\"invalid_argument\"")
     }
 }
 
