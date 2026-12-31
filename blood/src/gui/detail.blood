@@ -174,6 +174,12 @@ pub struct State {
     /// Home from its cover cache (real PNG/JPEG decoded by the
     /// host, vía K). `none` renders the initials placeholder.
     pub cover_image: ui.ImageId = ui.ImageId.none()
+    /// Screenshot gallery uploaded by the host from appdetails +
+    /// the shared image cache; URLs remain for count/fallback text.
+    pub screenshot_images: Vec<ui.ImageId> = []
+    pub screenshot_urls: Vec<str> = []
+    pub screenshots_loading: bool = false
+    pub screenshots_notice: str = ""
     pub tab: Tab = .Overview
     pub version_mode: VersionMode = .Latest
     pub selected_depots: Vec<u64> = []
@@ -1337,7 +1343,45 @@ priv fn overview_tab(mut v: ui.View<Msg>, s: State) {
             if metadata.release_date is .Some(release) {
                 fact_row(mut v, t(s, "String_ReleaseDate"), release)
             }
-            if metadata.screenshots.len() > 0 {
+            if s.screenshot_images.len() > 0 {
+                v.text(
+                    "screenshots-title",
+                    t_or(s, "String_Screenshots", "Screenshots"),
+                    v.style(ui.Style {
+                        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD),
+                    }),
+                )
+                v.row("screenshots", ui.Box { gap: 8.0 }) { mut v =>
+                    let shown = if s.screenshot_images.len() > 4 {
+                        4
+                    } else {
+                        s.screenshot_images.len()
+                    }
+                    for i in 0..shown {
+                        v.image(
+                            "screenshot-${i}",
+                            ui.Size { w: 160.0, h: 90.0 },
+                            s.screenshot_images[i],
+                        )
+                    }
+                }
+            } else if s.screenshots_loading {
+                fact_row(
+                    mut v,
+                    t_or(s, "String_Screenshots", "Screenshots"),
+                    t_or(
+                        s,
+                        "String_ExploreLoadingCatalog",
+                        "Loading screenshots…",
+                    ),
+                )
+            } else if s.screenshots_notice.len() > 0 {
+                fact_row(
+                    mut v,
+                    t_or(s, "String_Screenshots", "Screenshots"),
+                    s.screenshots_notice,
+                )
+            } else if metadata.screenshots.len() > 0 {
                 fact_row(mut v, "Screenshots", "${metadata.screenshots.len()}")
             }
         } else {

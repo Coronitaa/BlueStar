@@ -27,12 +27,12 @@
 /// facet/sort keys) with bilingual fallbacks for labels the tables
 /// do not have; colours come from `GuiTheme` like Home/Detail.
 ///
-/// Named gaps: no cover pixels (initials placeholder; the host cover
-/// cache is Home's), no pagination/virtualisation over the loaded
-/// rows, Tab moves the focus zone but focusing the search field
-/// needs host `ui.Cmds` (this `on` returns an `Effect`, like
-/// Detail), and changing the store list only emits
-/// `Effect.LoadStoreList` until the host answers with `Msg.SetRows`.
+/// Cover/screenshot pixels arrive from the host in `AppMeta`
+/// (downloaded to the shared cache, decoded, uploaded to preallocated
+/// `ui.ImageId` slots); initials remain the honest fallback. Named
+/// gaps: no pagination/virtualisation over the loaded rows, and Tab
+/// moves the focus zone but focusing the search field needs host
+/// `ui.Cmds` (this `on` returns an `Effect`, like Detail).
 namespace bluestar.gui.explore
 
 
@@ -43,6 +43,17 @@ pub struct AppMeta {
     pub app_id: u64 = 0
     pub developer: Option<str> = .None
     pub genres: Vec<str> = []
+    /// Steam ranking position (1-based) for curated store lists;
+    /// 0 when the rows are local/unranked.
+    pub rank: u64 = 0
+    /// Uploaded cover pixels from the host cache; `none` renders
+    /// the initials placeholder.
+    pub cover_image: ui.ImageId = ui.ImageId.none()
+    pub description: str = ""
+    pub screenshot_urls: Vec<str> = []
+    pub screenshot_images: Vec<ui.ImageId> = []
+    pub screenshots_loading: bool = false
+    pub screenshots_notice: str = ""
 }
 
 /// The catalog module's local sorts (`sort_sql` in
@@ -149,6 +160,10 @@ pub enum Msg {
     /// Host answers a load (initial or `Effect.LoadStoreList`)
     /// with fresh rows; filters/sort/focus survive.
     SetRows { apps: Vec<bluestar.catalog.CatalogApp>, meta: Vec<AppMeta> }
+    /// Host enrichment update for one row (details/screenshots/
+    /// cover) without replacing the loaded rows.
+    SetAppMeta { meta: AppMeta }
+    SetLoading { loading: bool, message: str }
     OpenDetail
     OpenApp { app_id: u64 }
     CloseDetail
@@ -202,6 +217,11 @@ pub struct State {
     pub detail_open: bool = false
     pub detail_app_id: u64 = 0
     pub notice: str = ""
+    /// True only after the user picks a sort/direction; until then
+    /// curated rows keep Steam's ranking (`AppMeta.rank`).
+    pub sort_explicit: bool = false
+    pub loading: bool = false
+    pub load_requested: bool = false
 }
 
 pub fn default_state() -> State {
@@ -680,6 +700,15 @@ priv fn compare_apps(
     }
 }
 
+priv fn rank_of(meta: Vec<AppMeta>, app_id: u64) -> u64 {
+    for entry in meta {
+        if entry.app_id == app_id {
+            return entry.rank
+        }
+    }
+    0
+}
+
 /// Rows currently visible: search + genre filter + NSFW/DRM
 /// toggles, then the chosen sort. Pure; the view calls it every
 /// frame and the model keeps only inputs.
@@ -697,7 +726,26 @@ pub fn visible(s: State) -> Vec<bluestar.catalog.CatalogApp> {
     let sort = s.sort
     let descending = s.descending
     let query = s.query.clone()
-    rows.sort_by { a, b => compare_apps(sort, descending, query.clone(), a, b) }
+    let ranked = !s.sort_explicit && s.store_list is .Some(_)
+        && s.meta.len() > 0
+    if ranked {
+        let meta = s.meta.clone()
+        rows.sort_by { a, b =>
+            let rank_a = rank_of(meta, a.app_id)
+            let rank_b = rank_of(meta, b.app_id)
+            if rank_a == 0 && rank_b == 0 {
+                compare_apps(sort, descending, query.clone(), a, b)
+            } else if rank_a == 0 {
+                .Greater
+            } else if rank_b == 0 {
+                .Less
+            } else {
+                cmp_u64(rank_a, rank_b)
+            }
+        }
+    } else {
+        rows.sort_by { a, b => compare_apps(sort, descending, query.clone(), a, b) }
+    }
     move rows
 }
 
@@ -881,16 +929,19 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
             .None
         }
         .CycleSort => {
+            s.sort_explicit = true
             s.sort = s.sort.next()
             clamp_focus(mut s)
             .None
         }
         .SetSort { sort } => {
+            s.sort_explicit = true
             s.sort = sort
             clamp_focus(mut s)
             .None
         }
         .ToggleSortDirection => {
+            s.sort_explicit = true
             s.descending = !s.descending
             clamp_focus(mut s)
             .None
@@ -955,6 +1006,8 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
                 }
             }
             s.store_list = next.clone()
+            s.loading = true
+            s.load_requested = true
             s.notice = if s.language == "es" {
                 "Lista solicitada: ${store_list_label(s, next)} — el host carga las filas."
             } else {
@@ -967,6 +1020,8 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
                 return .None
             }
             s.store_list = store_list.clone()
+            s.loading = true
+            s.load_requested = true
             s.notice = if s.language == "es" {
                 "Lista solicitada: ${store_list_label(s, store_list)} — el host carga las filas."
             } else {
@@ -986,7 +1041,36 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
                     s.genre_filter = .None
                 }
             }
+            s.loading = false
             clamp_focus(mut s)
+            .None
+        }
+        .SetAppMeta { meta } => {
+            let replaced = false
+            for i in 0..s.meta.len() {
+                if s.meta[i].app_id == meta.app_id {
+                    // Preserve ranking/cover when a details update
+                    // does not carry them.
+                    if meta.rank == 0 {
+                        meta.rank = s.meta[i].rank
+                    }
+                    if meta.cover_image.is_none() {
+                        meta.cover_image = s.meta[i].cover_image
+                    }
+                    s.meta[i] = meta.clone()
+                    replaced = true
+                }
+            }
+            if !replaced {
+                s.meta.push(meta.clone())
+            }
+            .None
+        }
+        .SetLoading { loading, message } => {
+            s.loading = loading
+            if message.len() > 0 {
+                s.notice = message.clone()
+            }
             .None
         }
         .OpenDetail => {
@@ -1119,10 +1203,17 @@ priv fn cover_color(app: bluestar.catalog.CatalogApp) -> ui.Color {
     ui.Color.srgb(hue, hue.wrapping_add(85u8), hue.wrapping_add(170u8), 1.0)
 }
 
-/// Cover leaf: initials over the placeholder colour. Real pixels
-/// live in Home's cover cache; Explore rows carry only the header
-/// URL, shown in the detail panel.
+/// Cover leaf: uploaded remote/cache pixels when the host supplied
+/// them in `AppMeta`, initials over the placeholder colour otherwise.
 priv fn cover(mut v: ui.View<Msg>, s: State, app: bluestar.catalog.CatalogApp, height: f32) {
+    if meta_for(s, app.app_id) is .Some(entry) && !entry.cover_image.is_none() {
+        v.image(
+            "cover",
+            ui.Size { w: 280.0, h: height },
+            entry.cover_image,
+        )
+        return
+    }
     let style = v.style(ui.Style {
         radius: s.theme.radius,
         bg: .Some(cover_color(app)),
@@ -1637,12 +1728,63 @@ priv fn detail_panel(mut v: ui.View<Msg>, s: State, app: bluestar.catalog.Catalo
             }
             fact_row(mut v, s, "fact-tags", "Tags", std.text.join(tags, ", "))
         }
-        if app.header_image_url is .Some(url) {
-            v.text(
-                "detail-cover-url",
-                url,
-                v.style(ui.Style { color: .Some(p.muted) }),
-            )
+        if meta_for(s, app.app_id) is .Some(entry) {
+            if entry.description.len() > 0 {
+                v.text(
+                    "detail-description",
+                    entry.description,
+                    v.style(ui.Style { color: .Some(p.secondary_text) }),
+                )
+            }
+            if entry.screenshot_images.len() > 0 {
+                v.text(
+                    "detail-screenshots-title",
+                    label(s, "String_Screenshots", "Screenshots", "Capturas"),
+                    v.style(ui.Style {
+                        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+                        color: .Some(p.text),
+                    }),
+                )
+                v.row("detail-screenshots", ui.Box { gap: 6.0 }) { mut v =>
+                    let shown = if entry.screenshot_images.len() > 3 {
+                        3
+                    } else {
+                        entry.screenshot_images.len()
+                    }
+                    for i in 0..shown {
+                        v.image(
+                            "screenshot-${i}",
+                            ui.Size { w: 92.0, h: 52.0 },
+                            entry.screenshot_images[i],
+                        )
+                    }
+                }
+            } else if entry.screenshots_loading {
+                v.text(
+                    "detail-screenshots-loading",
+                    label(
+                        s,
+                        "String_ExploreLoadingCatalog",
+                        "Loading screenshots…",
+                        "Cargando capturas…",
+                    ),
+                    v.style(ui.Style { color: .Some(p.muted) }),
+                )
+            } else if entry.screenshots_notice.len() > 0 {
+                v.text(
+                    "detail-screenshots-notice",
+                    entry.screenshots_notice,
+                    v.style(ui.Style { color: .Some(p.muted) }),
+                )
+            } else if entry.screenshot_urls.len() > 0 {
+                fact_row(
+                    mut v,
+                    s,
+                    "fact-screenshots",
+                    label(s, "String_Screenshots", "Screenshots", "Capturas"),
+                    "${entry.screenshot_urls.len()}",
+                )
+            }
         }
         v.space()
         v.row("detail-actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
@@ -2019,4 +2161,29 @@ test "explore renders in spanish with empty host rows" {
     // Host answers with rows; filters survive the reload.
     let _ = on(mut s, .SetRows { apps: fixture_apps(), meta: fixture_meta() })
     assert visible(s).len() == 3
+}
+
+test "explore curated rank wins until user picks a sort" {
+    let s = fixture_state("en")
+    let meta: Vec<AppMeta> = [
+        AppMeta { app_id: 999010, rank: 1 },
+        AppMeta { app_id: 1145360, rank: 2 },
+        AppMeta { app_id: 999001, rank: 3 },
+    ]
+    let _ = on(mut s, .SetRows { apps: fixture_apps(), meta: meta })
+    let ranked = visible(s)
+    assert ranked[0].app_id == 999010
+    assert ranked[1].app_id == 1145360
+    assert ranked[2].app_id == 999001
+    // Details enrichment preserves rank/cover slots.
+    let _ = on(mut s, .SetAppMeta { meta: AppMeta {
+        app_id: 999010,
+        developer: .Some("Studio"),
+        screenshot_urls: ["https://example/shot.jpg"],
+    } })
+    assert visible(s)[0].app_id == 999010
+    assert developer_for(s, visible(s)[0]) == .Some("Studio")
+    let _ = on(mut s, .SetSort { sort: .Reviews })
+    assert s.sort_explicit
+    assert visible(s)[0].app_id == 999001
 }

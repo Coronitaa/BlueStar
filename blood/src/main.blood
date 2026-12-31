@@ -386,8 +386,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             }
         }
         return provide {
+            std.sys.Host, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live,
             std.tasks.PoolTasks, ui.WindowHost,
             bluestar.platform.webview.Sys, bluestar.platform.webview.Live,
+            http.Client.Reactor(http.ClientReactorConfig {
+                allow_http: false,
+                allow_private_ips: false,
+            }),
+            http.Client.Redirects(http.RedirectConfig {}),
         } {
             bluestar.gui.main.run(bluestar.gui.main.HostFacts {
                 app_data: app_data.clone(),

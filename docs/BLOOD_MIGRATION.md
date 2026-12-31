@@ -448,3 +448,47 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     cada vía (runtime WebView2 sin verificar, embedding sin
     HWND, ejecución host de diálogos, Explore online por
     host, arm64/Windows solo IR).
+
+19. Vía Q Explore online (2026-12-31,
+    `feat/blood-track-explore-online` sobre 88cd04a): store lists
+    reales `popularnew`/`globaltopsellers`/`comingsoon` con el
+    contrato .NET (search JSON `results_html`, sin `sort_by` para
+    conservar ranking curado, timeout 12 s, cap 8 MiB, parseo de
+    filas/tags/descriptores/plataformas/precio/reviews/release,
+    merge con catálogo local sin perder orden, síntesis de filas
+    ausentes y filtro `popularnew` de 365 días); `None` sigue
+    siendo catálogo local. Fallo/429/403/HTML de rate limit cae al
+    top local con aviso explícito y cooldown de 5 min para
+    appdetails, nunca disfrazado de lista online. Host GUI:
+    efectos con token/secuencia (solo la última carga/detalle se
+    aplica), carga inicial según settings, polling Elm 250 ms,
+    reactor estricto HTTPS sin IPs privadas en ambos entries GUI
+    (sin relajar el builder ni copiar el reactor permisivo del
+    CLI), portadas Explore/Home y screenshots de detalle
+    descargadas a la caché compartida (`covers/<app_id>.jpg`,
+    `screenshots/<app_id>-<i>.jpg`), validadas por magic +
+    decoder PNG/JPEG acotado y aplicadas a slots `ui.ImageId`
+    preasignados (48 portadas, 6 screenshots; Home reemplaza su
+    slot existente). Appdetails ahora extrae capsule y screenshots
+    (`path_full` > `path_thumbnail`) y alimenta developer/géneros/
+    descripción/metadata de Explore e InstanceDetail. Workshop:
+    `HttpRequestSpec.body_kind` explícito y transporte
+    form/texto, cerrando el riesgo de la vía F —
+    `GetPublishedFileDetails` viaja
+    `application/x-www-form-urlencoded` con body texto, verificado
+    en stub capturando headers/body/caps/timeout. Catálogo vivo:
+    no se relajó seguridad ni se publicó nada; el generador sigue
+    con reactor estricto y su corrida real queda para CI/dispatch
+    de Valen. Lectura pública en vivo desde la VM con curl (no
+    prueba del reactor Blood): las tres listas respondieron 200
+    (`popularnew` total 413, `globaltopsellers` 6909,
+    `comingsoon` 17385 en ese momento), appdetails 730 200 con 19
+    screenshots y Workshop form POST 200 con 1 detalle/result 1.
+    Brechas: egress Blood en VM puede seguir bloqueado por DNS
+    fake-IP contra `allow_private_ips:false` (no verificado en
+    vivo por GUI; stub sí), reemplazo directo `WindowHost.image`
+    salta invalidación de ghosts de `Window.replace_image` hasta
+    que `ui` exponga upload por comandos Elm, portadas más allá
+    de las primeras 48/screenshots más allá de 6 no se suben,
+    sin paginación/virtualización nueva, arm64/Windows solo IR
+    sin build+run, y paridad visual WPF sigue pendiente.

@@ -85,6 +85,9 @@ pub enum Msg {
     /// (`bluestar.gui.main`) pumps/drains the native surface on
     /// every message, this keeps messages coming.
     WebViewTick
+    /// Poll tick while host Explore/details/image work is pending;
+    /// the host applies mailbox results around this message.
+    HostTick
     TabFocus
     FocusSearch
     ImportNotice
@@ -139,6 +142,7 @@ pub struct State {
     pub explore_state: bluestar.gui.explore.State = bluestar.gui.explore.default_state()
     pub settings_effects: Vec<bluestar.gui.settings.Effect> = []
     pub explore_effects: Vec<bluestar.gui.explore.Effect> = []
+    pub host_polling: bool = false
     /// Pila modal del shell (vía M): import, eliminar, toasts.
     pub dialog: bluestar.gui.dialogs.State = bluestar.gui.dialogs.State {}
 }
@@ -1475,6 +1479,8 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
     // messages do not spawn parallel loops).
     let webview_was_open = s.detail.webview_open
     let webview_is_tick = msg is .WebViewTick
+    let host_was_polling = s.host_polling
+    let host_is_tick = msg is .HostTick
     match msg {
         .Select(index) => {
             s.focus_index = index
@@ -1569,6 +1575,14 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .ShowExplore => {
             s.screen = .Explore
             s.zone = .Grid
+            if !s.explore_state.load_requested {
+                s.explore_state.load_requested = true
+                s.explore_state.loading = true
+                s.host_polling = true
+                s.explore_effects.push(.LoadStoreList {
+                    store_list: s.explore_state.store_list.clone(),
+                })
+            }
         }
         .ShowLibrary => {
             s.screen = .Library
@@ -1621,16 +1635,23 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                     s.notice = s.explore_state.notice.clone()
                 }
                 .LoadStoreList { store_list } => {
+                    s.host_polling = true
                     s.explore_effects.push(.LoadStoreList { store_list: store_list.clone() })
                 }
                 .Notice { message } => { s.notice = message.clone() }
                 .Back => { s.screen = .Home }
-                .OpenDetail { app: _ } => {}
+                .OpenDetail { app } => {
+                    s.host_polling = true
+                    s.explore_effects.push(.OpenDetail { app: app.clone() })
+                }
                 .None => {}
             }
         }
         .OpenDetail => {
-            let _ = open_detail(mut s)
+            if open_detail(mut s) && s.detail.record.app_id > 0 {
+                s.host_polling = true
+                s.detail.screenshots_loading = true
+            }
         }
         .Detail(detail_msg) => {
             apply_detail(mut s, move detail_msg)
@@ -1717,9 +1738,16 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             // Nothing to update here: the host pumps the native
             // surface and drains its events around this message.
         }
+        .HostTick => {
+            // Host mailbox results are applied by gui.main around
+            // this message; re-arm below while work remains.
+        }
     }
     if s.detail.webview_open && (webview_is_tick || !webview_was_open) {
         cmds.after(std.time.millis(100), .WebViewTick)
+    }
+    if s.host_polling && (host_is_tick || !host_was_polling) {
+        cmds.after(std.time.millis(250), .HostTick)
     }
     move cmds
 }
@@ -2042,7 +2070,7 @@ test "gui settings and explore screens compose with effects" {
     assert bluestar.gui.explore.visible(s.explore_state).len() > 0
     let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
     ui.dispatch_with(mut w, mut s, .Explore(.AddInstance), draw, on)
-    assert s.explore_effects.len() == 1
+    assert s.explore_effects.len() == 2
 }
 
 test "gui modal dialog gates background keys and import chains picker" {

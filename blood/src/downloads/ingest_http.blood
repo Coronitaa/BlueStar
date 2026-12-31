@@ -244,6 +244,13 @@ pub struct AppDetails {
     pub publishers: Vec<str>
     pub short_description: str
     pub header_image: str
+    /// `capsule_image` / `capsule_imagev5` when Steam sends them;
+    /// empty when absent (the canonical header URL is the fallback).
+    pub capsule_image: str = ""
+    /// Screenshot URLs in payload order, `path_full` preferred over
+    /// `path_thumbnail`, blanks omitted (the .NET `GetScreenshots`
+    /// rule; no dedupe or cap at parse time).
+    pub screenshots: Vec<str> = []
     pub dlc_ids: Vec<u64>
     pub categories: Vec<str>
     pub genres: Vec<str>
@@ -263,6 +270,19 @@ pub fn app_details_request(
 /// immediately; the .NET cooldown is five minutes.
 pub fn store_rate_limited(status: u64, body: str) -> bool {
     status == 429 || status == 403 || body.contains("Access Denied")
+}
+
+priv fn screenshot_urls(details: JsonValue) -> Vec<str> {
+    let urls: Vec<str> = []
+    for shot in child_array(details, "screenshots") {
+        let full = child_str(shot, "path_full") ?? ""
+        let thumb = child_str(shot, "path_thumbnail") ?? ""
+        let url = if full.trim().len() > 0 { full } else { thumb }
+        if url.trim().len() > 0 {
+            urls.push(url.trim().clone())
+        }
+    }
+    move urls
 }
 
 /// Parses `{"<appid>": {"success": bool, "data": {...}}}`.
@@ -298,6 +318,10 @@ pub fn parse_app_details(json: str, app_id: u64) -> Option<AppDetails> {
         publishers: child_str_list(details, "publishers"),
         short_description: child_str(details, "short_description") ?? "",
         header_image: child_str(details, "header_image") ?? "",
+        capsule_image: child_str(details, "capsule_image")
+            ?? child_str(details, "capsule_imagev5")
+            ?? "",
+        screenshots: screenshot_urls(details),
         dlc_ids: child_u64_list(details, "dlc"),
         categories: child_description_list(details, "categories"),
         genres: child_description_list(details, "genres"),
@@ -902,10 +926,14 @@ test "store items parse with nsfw rules" {
 
 test "app details parse and rate limit shapes" {
     let details = parse_app_details(
-        r#"{"730":{"success":true,"data":{"name":"Counter-Strike 2","developers":["Valve"],"publishers":["Valve"],"short_description":"FPS","header_image":"https://example/h.jpg","dlc":[101,102],"categories":[{"description":"Multi-player"}],"genres":[{"description":"Action"}]}}}"#,
+        r#"{"730":{"success":true,"data":{"name":"Counter-Strike 2","developers":["Valve"],"publishers":["Valve"],"short_description":"FPS","header_image":"https://example/h.jpg","capsule_imagev5":"https://example/capsule.jpg","screenshots":[{"path_full":"https://example/full.jpg","path_thumbnail":"https://example/thumb.jpg"},{"path_full":"","path_thumbnail":"https://example/thumb-only.jpg"},{"path_full":" ","path_thumbnail":""}],"dlc":[101,102],"categories":[{"description":"Multi-player"}],"genres":[{"description":"Action"}]}}}"#,
         730,
     )
     assert details is .Some(value) && value.success && value.name == "Counter-Strike 2"
+    assert details is .Some(value) && value.capsule_image == "https://example/capsule.jpg"
+    assert details is .Some(value) && value.screenshots.len() == 2
+    assert details is .Some(value) && value.screenshots[0] == "https://example/full.jpg"
+    assert details is .Some(value) && value.screenshots[1] == "https://example/thumb-only.jpg"
     assert details is .Some(value) && value.dlc_ids.len() == 2
     assert details is .Some(value) && value.categories[0] == "Multi-player"
     let missing = parse_app_details(r#"{"730":{"success":false}}"#, 730)
