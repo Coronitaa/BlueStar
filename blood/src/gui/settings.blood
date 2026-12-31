@@ -1,0 +1,1715 @@
+/// Settings GUI: the real settings screen over `ui`, mirroring
+/// `Views/SettingsView.xaml` + `SettingsViewModel.cs` in structure
+/// and behaviour, grouped into five sections instead of the XAML
+/// expander stack: General (language, storage directory, default
+/// Explore listing, requirements check), Appearance (the BLU
+/// layout/style/colour/preset choices, animations, library
+/// columns), Downloads (cleanup, pause while playing, bandwidth
+/// limit, schedule window, post-download power action, download
+/// server), Content (catalog filters, Explore grid, community
+/// telemetry, requirements comparison) and Advanced (advanced
+/// builds, debug system, Big Picture, Import DLCs warning, API
+/// keys, cache cleanup).
+///
+/// The model is pure Elm like `bluestar.gui.detail`: `on` mutates
+/// the in-memory `SettingsRecord` and returns structured `Effect`s;
+/// it never does IO. The host drains the effects and persists with
+/// `bluestar.storage.persist_settings` (or `save_settings_json`),
+/// relocalizes on `LanguageChanged`, and repaints the shell theme
+/// on `ThemeChanged`. Appearance applies live here too: every
+/// style/layout/colour/preset/column change recomputes `theme`
+/// through `bluestar.gui.library.resolve_theme`, so `draw` and the
+/// host see the same effective theme in the same step.
+///
+/// BLU gate: style/layout/accent/secondary/preset options are
+/// always visible; cycling into a choice that requires BLU
+/// (`bluestar.core.appearance.*_requires_blu`) without membership
+/// is refused with a `BlockedBlu` effect plus the localized
+/// `String_BluAppearanceLocked` notice, and the saved record is
+/// left untouched. Accent/secondary are the current per-style
+/// colour overrides (`settings.style_colours[effective style]`),
+/// exactly what `AppearanceService.SetColourAsync` writes; the
+/// legacy `accent_id` / `secondary_color_id` fields are not
+/// resurrected. Animations stay free for everyone, as in .NET.
+///
+/// Named gaps (host work, surfaced as `HostRequired` effects, never
+/// faked): BLU activation-code entry, API-key editing (only the
+/// configured flags from storage are shown; secret values never
+/// enter this state), the download-directory picker, the download
+/// server catalog (no Blood catalog yet; `SetDownloadServerCell`
+/// is the host's way in), cache cleanup / data wipe, per-colour
+/// hex editing and reset, page-section variants, and the
+/// About/credits expander.
+namespace bluestar.gui.settings
+
+
+/// The five settings sections, in rail order.
+@derive(Copy, Eq, Show)
+pub enum Section {
+    General
+    Appearance
+    Downloads
+    Content
+    Advanced
+}
+
+pub fn Section.id(section: Section) -> str {
+    match section {
+        .General => "general"
+        .Appearance => "appearance"
+        .Downloads => "downloads"
+        .Content => "content"
+        .Advanced => "advanced"
+    }
+}
+
+pub fn all_sections() -> Vec<Section> {
+    [.General, .Appearance, .Downloads, .Content, .Advanced]
+}
+
+/// Boolean settings, one variant per `SettingsRecord` flag the
+/// screen toggles. `id` is the stable changed-key hosts log and
+/// tests assert on.
+@derive(Copy, Eq, Show)
+pub enum Toggle {
+    Animations
+    DeleteDepotsAfterInstall
+    PauseDownloadsWhilePlaying
+    DownloadSchedule
+    ShowNsfw
+    ShowDrm
+    ExploreGridView
+    CheckRequirementsOnStartup
+    AdvancedBuildOptions
+    DebugSystem
+    BigPicture
+    RequirementsComparison
+    CommunityTelemetry
+    HideForceDlcWarning
+    ExploreSortDescending
+}
+
+pub fn Toggle.id(toggle: Toggle) -> str {
+    match toggle {
+        .Animations => "animations_enabled"
+        .DeleteDepotsAfterInstall => "delete_depots_after_install"
+        .PauseDownloadsWhilePlaying => "pause_downloads_while_playing"
+        .DownloadSchedule => "download_schedule_enabled"
+        .ShowNsfw => "show_nsfw_content"
+        .ShowDrm => "show_drm_content"
+        .ExploreGridView => "explore_grid_view"
+        .CheckRequirementsOnStartup => "check_system_requirements_on_startup"
+        .AdvancedBuildOptions => "enable_advanced_build_options"
+        .DebugSystem => "enable_debug_system"
+        .BigPicture => "enable_big_picture"
+        .RequirementsComparison => "enable_requirements_comparison"
+        .CommunityTelemetry => "enable_community_telemetry"
+        .HideForceDlcWarning => "hide_force_dlc_warning"
+        .ExploreSortDescending => "default_explore_sort_descending"
+    }
+}
+
+/// One row of a section: a toggle, a cycle, or a host action.
+/// `controls(section)` is the row order `draw` renders and the
+/// keyboard focus walks.
+@derive(Copy, Eq, Show)
+pub enum Control {
+    Language
+    DownloadDirectory
+    ExploreStoreList
+    ExploreSort
+    ExploreSortDescending
+    CheckRequirementsOnStartup
+    Style
+    Layout
+    Accent
+    Secondary
+    Preset
+    Animations
+    Columns
+    DeleteDepotsAfterInstall
+    PauseDownloadsWhilePlaying
+    DownloadSpeed
+    ScheduleEnabled
+    ScheduleStart
+    ScheduleEnd
+    PostDownloadPower
+    DownloadServer
+    ShowNsfw
+    ShowDrm
+    ExploreGridView
+    CommunityTelemetry
+    RequirementsComparison
+    AdvancedBuildOptions
+    DebugSystem
+    BigPicture
+    HideForceDlcWarning
+    ApiKeys
+    ModApiKeys
+    CacheCleanup
+}
+
+pub fn Control.id(control: Control) -> str {
+    match control {
+        .Language => "language"
+        .DownloadDirectory => "download_directory"
+        .ExploreStoreList => "default_explore_store_list"
+        .ExploreSort => "default_explore_sort"
+        .ExploreSortDescending => "default_explore_sort_descending"
+        .CheckRequirementsOnStartup => "check_system_requirements_on_startup"
+        .Style => "style"
+        .Layout => "layout"
+        .Accent => "accent"
+        .Secondary => "secondary"
+        .Preset => "preset"
+        .Animations => "animations_enabled"
+        .Columns => "instances_column_count"
+        .DeleteDepotsAfterInstall => "delete_depots_after_install"
+        .PauseDownloadsWhilePlaying => "pause_downloads_while_playing"
+        .DownloadSpeed => "max_download_speed_kbps"
+        .ScheduleEnabled => "download_schedule_enabled"
+        .ScheduleStart => "download_schedule_start_minute"
+        .ScheduleEnd => "download_schedule_end_minute"
+        .PostDownloadPower => "post_download_power_action"
+        .DownloadServer => "download_server_cell_id"
+        .ShowNsfw => "show_nsfw_content"
+        .ShowDrm => "show_drm_content"
+        .ExploreGridView => "explore_grid_view"
+        .CommunityTelemetry => "enable_community_telemetry"
+        .RequirementsComparison => "enable_requirements_comparison"
+        .AdvancedBuildOptions => "enable_advanced_build_options"
+        .DebugSystem => "enable_debug_system"
+        .BigPicture => "enable_big_picture"
+        .HideForceDlcWarning => "hide_force_dlc_warning"
+        .ApiKeys => "api_keys"
+        .ModApiKeys => "mod_api_keys"
+        .CacheCleanup => "cache_cleanup"
+    }
+}
+
+/// Rows of one section, in XAML expander order within the group.
+pub fn controls(section: Section) -> Vec<Control> {
+    match section {
+        .General => [
+            .Language,
+            .DownloadDirectory,
+            .ExploreStoreList,
+            .ExploreSort,
+            .ExploreSortDescending,
+            .CheckRequirementsOnStartup,
+        ]
+        .Appearance => [
+            .Layout,
+            .Style,
+            .Accent,
+            .Secondary,
+            .Preset,
+            .Animations,
+            .Columns,
+        ]
+        .Downloads => [
+            .DeleteDepotsAfterInstall,
+            .PauseDownloadsWhilePlaying,
+            .DownloadSpeed,
+            .ScheduleEnabled,
+            .ScheduleStart,
+            .ScheduleEnd,
+            .PostDownloadPower,
+            .DownloadServer,
+        ]
+        .Content => [
+            .ShowNsfw,
+            .ShowDrm,
+            .ExploreGridView,
+            .CommunityTelemetry,
+            .RequirementsComparison,
+        ]
+        .Advanced => [
+            .AdvancedBuildOptions,
+            .DebugSystem,
+            .BigPicture,
+            .HideForceDlcWarning,
+            .ApiKeys,
+            .ModApiKeys,
+            .CacheCleanup,
+        ]
+    }
+}
+
+/// One structured outcome of a settings message. `PersistSettings`
+/// always carries the whole updated record so the host can hand it
+/// straight to `persist_settings`; `LanguageChanged` and
+/// `ThemeChanged` carry it too, so a host that only reacts to
+/// those still persists. Nothing here has touched disk yet.
+pub enum Effect {
+    PersistSettings {
+        settings: bluestar.storage.SettingsRecord,
+        changed: str,
+    }
+    LanguageChanged {
+        language: str,
+        settings: bluestar.storage.SettingsRecord,
+    }
+    ThemeChanged {
+        theme: bluestar.gui.library.GuiTheme,
+        settings: bluestar.storage.SettingsRecord,
+    }
+    BlockedBlu { control: str, attempted: str }
+    Notice { code: str, message: str }
+    HostRequired { action: str }
+    Back
+}
+
+/// Stable effect kind for hosts that log or route without matching.
+pub fn Effect.kind(effect: Effect) -> str {
+    match effect {
+        .PersistSettings { .. } => "persist_settings"
+        .LanguageChanged { .. } => "language_changed"
+        .ThemeChanged { .. } => "theme_changed"
+        .BlockedBlu { .. } => "blocked_blu"
+        .Notice { .. } => "notice"
+        .HostRequired { .. } => "host_required"
+        .Back => "back"
+    }
+}
+
+@derive(Eq)
+pub enum Msg {
+    SelectSection(Section)
+    NextSection
+    PrevSection
+    FocusControl(u64)
+    Nav(bluestar.core.bigpicture.NavAction)
+    ActivateFocused { reverse: bool }
+    Toggle(Toggle)
+    CycleLanguage { reverse: bool }
+    CycleStyle { reverse: bool }
+    CycleLayout { reverse: bool }
+    CycleAccent { reverse: bool }
+    CycleSecondary { reverse: bool }
+    CyclePreset { reverse: bool }
+    CycleColumns { reverse: bool }
+    CycleDownloadSpeed { reverse: bool }
+    CycleScheduleStart { reverse: bool }
+    CycleScheduleEnd { reverse: bool }
+    CyclePostDownloadPower { reverse: bool }
+    CycleExploreSort { reverse: bool }
+    CycleExploreStoreList { reverse: bool }
+    SetLanguage { language: str }
+    SetDownloadDirectory { path: str }
+    SetColumns(i64)
+    SetDownloadSpeedKbps(i64)
+    SetScheduleStartHour(i64)
+    SetScheduleEndHour(i64)
+    SetDownloadServerCell(i64)
+    HostAction { action: str }
+    Back
+}
+
+/// Settings state: the record being edited plus the shell facts
+/// (membership, language, strings, resolved theme) copied from
+/// Home so the view is self-contained and FakeShell-testable.
+/// `effects` is the append-only log `on` also returns from; the
+/// host either uses the return value or drains the log.
+pub struct State {
+    pub settings: bluestar.storage.SettingsRecord = bluestar.storage.default_settings()
+    pub member: bool = false
+    pub language: str = "en"
+    pub strings: bluestar.i18n.localization.StringTable =
+        bluestar.i18n.localization.StringTable { keys: [], en: [], es: [] }
+    pub theme: bluestar.gui.library.GuiTheme = bluestar.gui.library.resolve_theme(
+        bluestar.storage.default_settings(),
+        false,
+    )
+    pub section: Section = .General
+    pub focus_index: u64 = 0
+    pub notice: str = ""
+    pub effects: Vec<Effect> = []
+}
+
+pub fn default_state() -> State {
+    State {}
+}
+
+/// Builds the screen from the loaded record. Language and theme
+/// resolve from settings + membership exactly like Home, so the
+/// screen opens already painted with the effective appearance.
+pub fn new_state(
+    settings: bluestar.storage.SettingsRecord,
+    member: bool,
+    strings: bluestar.i18n.localization.StringTable,
+) -> State {
+    State {
+        settings: settings.clone(),
+        member: member,
+        language: bluestar.i18n.localization.normalize_language(
+            bluestar.storage.settings_language(settings),
+        ),
+        strings: strings.clone(),
+        theme: bluestar.gui.library.resolve_theme(settings, member),
+    }
+}
+
+/// `new_state` with the bundled EN/ES tables loaded.
+pub fn new_state_loaded(
+    settings: bluestar.storage.SettingsRecord,
+    member: bool,
+) -> State {
+    new_state(settings, member, bluestar.i18n.localization.load())
+}
+
+/// Demo/test state over the .NET defaults in one language.
+pub fn fixture_state(language: str, member: bool) -> State {
+    let settings = bluestar.storage.default_settings()
+    settings.language = .Some(language.clone())
+    new_state_loaded(settings, member)
+}
+
+/// Re-syncs the shell facts after the host reloads settings or
+/// membership changes (e.g. BLU activation): record, language and
+/// theme refresh, section/focus/notice survive. Returns the
+/// `ThemeChanged` effect when the effective theme moved.
+pub fn refresh(
+    mut s: State,
+    settings: bluestar.storage.SettingsRecord,
+    member: bool,
+) -> Vec<Effect> {
+    let before_style = s.theme.style_id.clone()
+    let before_layout = s.theme.layout_id.clone()
+    let before_primary = s.theme.primary.clone()
+    let before_secondary = s.theme.secondary.clone()
+    s.settings = settings.clone()
+    s.member = member
+    s.language = bluestar.i18n.localization.normalize_language(
+        bluestar.storage.settings_language(settings),
+    )
+    refresh_theme(mut s)
+    clamp_focus(mut s)
+    if s.theme.style_id != before_style || s.theme.layout_id != before_layout
+        || s.theme.primary != before_primary || s.theme.secondary != before_secondary {
+        return emit(mut s, [theme_effect(s)])
+    }
+    []
+}
+
+/// Takes the accumulated effect log, leaving it empty. Hosts that
+/// use `on`'s return value do not need this.
+pub fn drain_effects(mut s: State) -> Vec<Effect> {
+    std.mem.take(mut s.effects)
+}
+
+priv fn t(s: State, key: str) -> str {
+    s.strings.text(s.language, key)
+}
+
+priv fn t_or(s: State, key: str, fallback: str) -> str {
+    s.strings.text_or(s.language, key, fallback)
+}
+
+/// Fallback for the few labels the string tables have no key for
+/// (section names General/Appearance, accent, columns, ...).
+priv fn fb(s: State, en: str, es: str) -> str {
+    if s.language == "es" { es.clone() } else { en.clone() }
+}
+
+priv fn refresh_theme(mut s: State) {
+    s.theme = bluestar.gui.library.resolve_theme(s.settings, s.member)
+}
+
+priv fn clamp_focus(mut s: State) {
+    let count = controls(s.section).len()
+    if count == 0 {
+        s.focus_index = 0
+    } else if s.focus_index >= count {
+        s.focus_index = count - 1
+    }
+}
+
+/// The row keyboard focus sits on (clamped into the section).
+pub fn focused_control(s: State) -> Control {
+    let rows = controls(s.section)
+    let index = if s.focus_index >= rows.len() { rows.len() - 1 } else { s.focus_index }
+    rows[index]
+}
+
+priv fn emit(mut s: State, move effects: Vec<Effect>) -> Vec<Effect> {
+    for effect in effects {
+        s.effects.push(effect.clone())
+    }
+    move effects
+}
+
+priv fn persist_effect(s: State, changed: str) -> Effect {
+    .PersistSettings { settings: s.settings.clone(), changed: changed.clone() }
+}
+
+priv fn theme_effect(s: State) -> Effect {
+    .ThemeChanged { theme: s.theme.clone(), settings: s.settings.clone() }
+}
+
+/// Persist + live-theme pair every appearance change returns.
+priv fn appearance_effects(s: State, changed: str) -> Vec<Effect> {
+    [persist_effect(s, changed), theme_effect(s)]
+}
+
+priv fn blocked(mut s: State, control: str, attempted: str) -> Vec<Effect> {
+    s.notice = t(s, "String_BluAppearanceLocked")
+    [
+        .BlockedBlu { control: control.clone(), attempted: attempted.clone() },
+        .Notice { code: "blu_required", message: s.notice.clone() },
+    ]
+}
+
+priv fn host_required(mut s: State, action: str) -> Vec<Effect> {
+    s.notice = fb(
+        s,
+        "This needs the host app (not wired in this screen yet).",
+        "Esto necesita la app anfitriona (todavía no está conectado en esta pantalla).",
+    )
+    [
+        .HostRequired { action: action.clone() },
+        .Notice { code: "host_required", message: s.notice.clone() },
+    ]
+}
+
+/// True when the row is a BLU appearance choice and the user is
+/// not a member: visible, marked locked, refused on activation.
+pub fn control_locked(s: State, control: Control) -> bool {
+    if s.member {
+        return false
+    }
+    match control {
+        .Style | .Layout | .Accent | .Secondary | .Preset => true
+        _ => false
+    }
+}
+
+priv fn toggle_of(control: Control) -> Option<Toggle> {
+    match control {
+        .ExploreSortDescending => .Some(.ExploreSortDescending)
+        .CheckRequirementsOnStartup => .Some(.CheckRequirementsOnStartup)
+        .Animations => .Some(.Animations)
+        .DeleteDepotsAfterInstall => .Some(.DeleteDepotsAfterInstall)
+        .PauseDownloadsWhilePlaying => .Some(.PauseDownloadsWhilePlaying)
+        .ScheduleEnabled => .Some(.DownloadSchedule)
+        .ShowNsfw => .Some(.ShowNsfw)
+        .ShowDrm => .Some(.ShowDrm)
+        .ExploreGridView => .Some(.ExploreGridView)
+        .CommunityTelemetry => .Some(.CommunityTelemetry)
+        .RequirementsComparison => .Some(.RequirementsComparison)
+        .AdvancedBuildOptions => .Some(.AdvancedBuildOptions)
+        .DebugSystem => .Some(.DebugSystem)
+        .BigPicture => .Some(.BigPicture)
+        .HideForceDlcWarning => .Some(.HideForceDlcWarning)
+        _ => .None
+    }
+}
+
+/// The message activating one row sends (button, Enter, Left/Right
+/// with `reverse`). Host rows map to their `HostAction`.
+pub fn control_msg(control: Control, reverse: bool) -> Msg {
+    let toggle = toggle_of(control)
+    if toggle is .Some(found) {
+        return .Toggle(found)
+    }
+    match control {
+        .Language => .CycleLanguage { reverse: reverse }
+        .DownloadDirectory => .HostAction { action: "browse_download_directory" }
+        .ExploreStoreList => .CycleExploreStoreList { reverse: reverse }
+        .ExploreSort => .CycleExploreSort { reverse: reverse }
+        .Style => .CycleStyle { reverse: reverse }
+        .Layout => .CycleLayout { reverse: reverse }
+        .Accent => .CycleAccent { reverse: reverse }
+        .Secondary => .CycleSecondary { reverse: reverse }
+        .Preset => .CyclePreset { reverse: reverse }
+        .Columns => .CycleColumns { reverse: reverse }
+        .DownloadSpeed => .CycleDownloadSpeed { reverse: reverse }
+        .ScheduleStart => .CycleScheduleStart { reverse: reverse }
+        .ScheduleEnd => .CycleScheduleEnd { reverse: reverse }
+        .PostDownloadPower => .CyclePostDownloadPower { reverse: reverse }
+        .DownloadServer => .HostAction { action: "download_server_catalog" }
+        .ApiKeys => .HostAction { action: "edit_api_keys" }
+        .ModApiKeys => .HostAction { action: "edit_mod_api_keys" }
+        .CacheCleanup => .HostAction { action: "clear_cache" }
+        _ => .Back
+    }
+}
+
+/// Localized section name. Downloads/Content/Advanced reuse the
+/// XAML expander titles; General/Appearance have no table key and
+/// fall back per language.
+pub fn section_label(s: State, section: Section) -> str {
+    match section {
+        .General => fb(s, "General", "General")
+        .Appearance => fb(s, "Appearance", "Apariencia")
+        .Downloads => t(s, "String_DownloadsCleanupTitle")
+        .Content => t(s, "String_CatalogContentFiltersTitle")
+        .Advanced => t(s, "String_AdvancedExperimentalTitle")
+    }
+}
+
+/// Localized row label, from the existing `String_*` keys wherever
+/// the XAML has one, with an EN/ES fallback where it does not.
+pub fn control_label(s: State, control: Control) -> str {
+    match control {
+        .Language => t(s, "String_LanguageSetting")
+        .DownloadDirectory => t(s, "String_DefaultDownloadsDirLabel")
+        .ExploreStoreList => t(s, "String_DefaultStoreListLabel")
+        .ExploreSort => t(s, "String_DefaultSortLabel")
+        .ExploreSortDescending => t(s, "String_DefaultSortDirectionLabel")
+        .CheckRequirementsOnStartup => t(s, "String_CheckReqsOnStartupLabel")
+        .Style => t(s, "String_BluSectionStyle")
+        .Layout => t(s, "String_BluSectionLayout")
+        .Accent => fb(s, "Accent colour", "Color de acento")
+        .Secondary => fb(s, "Secondary colour", "Color secundario")
+        .Preset => t(s, "String_BluPresets")
+        .Animations => t(s, "String_BluAnimations")
+        .Columns => fb(s, "Library columns", "Columnas de la biblioteca")
+        .DeleteDepotsAfterInstall => t(s, "String_AutoDeleteDepotsCheckbox")
+        .PauseDownloadsWhilePlaying => t(s, "String_PauseDownloadsWhilePlayingLabel")
+        .DownloadSpeed => t(s, "String_DownloadSpeedLimitLabel")
+        .ScheduleEnabled => t(s, "String_DownloadScheduleEnabledLabel")
+        .ScheduleStart => t(s, "String_DownloadScheduleStartHourLabel")
+        .ScheduleEnd => t(s, "String_DownloadScheduleEndHourLabel")
+        .PostDownloadPower => t(s, "String_PostDownloadPowerLabel")
+        .DownloadServer => t(s, "String_DownloadServerLabel")
+        .ShowNsfw => t(s, "String_ShowNsfwContentLabel")
+        .ShowDrm => t(s, "String_ShowDrmContentLabel")
+        .ExploreGridView => t(s, "String_ViewGrid")
+        .CommunityTelemetry => t(s, "String_CommunityTelemetryLabel")
+        .RequirementsComparison => t(s, "String_ExperimentalRequirementsLabel")
+        .AdvancedBuildOptions => t(s, "String_AdvancedBuildsLabel")
+        .DebugSystem => t(s, "String_DebugSystemLabel")
+        .BigPicture => t(s, "String_ExperimentalBigPictureLabel")
+        .HideForceDlcWarning => fb(
+            s,
+            "Hide the Import DLCs warning",
+            "Ocultar el aviso de Importar DLCs",
+        )
+        .ApiKeys => t(s, "String_ApiConfigHeader")
+        .ModApiKeys => t(s, "String_ModApiKeysHeader")
+        .CacheCleanup => t(s, "String_CacheCleanupTitle")
+    }
+}
+
+priv fn bool_label(s: State, value: bool) -> str {
+    if value {
+        t(s, "String_BigPictureEnabled")
+    } else {
+        t(s, "String_BigPictureDisabled")
+    }
+}
+
+priv fn toggle_value(s: State, toggle: Toggle) -> bool {
+    match toggle {
+        .Animations => s.settings.animations_enabled
+        .DeleteDepotsAfterInstall => s.settings.delete_depots_after_install
+        .PauseDownloadsWhilePlaying => s.settings.pause_downloads_while_playing
+        .DownloadSchedule => s.settings.download_schedule_enabled
+        .ShowNsfw => s.settings.show_nsfw_content
+        .ShowDrm => s.settings.show_drm_content
+        .ExploreGridView => s.settings.explore_grid_view
+        .CheckRequirementsOnStartup => s.settings.check_system_requirements_on_startup
+        .AdvancedBuildOptions => s.settings.enable_advanced_build_options
+        .DebugSystem => s.settings.enable_debug_system
+        .BigPicture => s.settings.enable_big_picture
+        .RequirementsComparison => s.settings.enable_requirements_comparison
+        .CommunityTelemetry => s.settings.enable_community_telemetry
+        .HideForceDlcWarning => s.settings.hide_force_dlc_warning
+        .ExploreSortDescending => s.settings.default_explore_sort_descending
+    }
+}
+
+priv fn set_toggle(mut s: State, toggle: Toggle, value: bool) {
+    match toggle {
+        .Animations => s.settings.animations_enabled = value
+        .DeleteDepotsAfterInstall => s.settings.delete_depots_after_install = value
+        .PauseDownloadsWhilePlaying => s.settings.pause_downloads_while_playing = value
+        .DownloadSchedule => s.settings.download_schedule_enabled = value
+        .ShowNsfw => s.settings.show_nsfw_content = value
+        .ShowDrm => s.settings.show_drm_content = value
+        .ExploreGridView => s.settings.explore_grid_view = value
+        .CheckRequirementsOnStartup =>
+            s.settings.check_system_requirements_on_startup = value
+        .AdvancedBuildOptions => s.settings.enable_advanced_build_options = value
+        .DebugSystem => s.settings.enable_debug_system = value
+        .BigPicture => s.settings.enable_big_picture = value
+        .RequirementsComparison => s.settings.enable_requirements_comparison = value
+        .CommunityTelemetry => s.settings.enable_community_telemetry = value
+        .HideForceDlcWarning => s.settings.hide_force_dlc_warning = value
+        .ExploreSortDescending => s.settings.default_explore_sort_descending = value
+    }
+}
+
+priv fn style_name(s: State, style_id: str) -> str {
+    let found = bluestar.core.appearance.find_style(style_id)
+    if found is .Some(style) {
+        return t_or(
+            s,
+            style.name_key,
+            if s.language == "es" { style.name_es } else { style.name_en },
+        )
+    }
+    style_id.clone()
+}
+
+priv fn layout_name(s: State, layout_id: str) -> str {
+    let found = bluestar.core.appearance.find_layout(layout_id)
+    if found is .Some(layout) {
+        return t_or(
+            s,
+            layout.name_key,
+            if s.language == "es" { layout.name_es } else { layout.name_en },
+        )
+    }
+    layout_id.clone()
+}
+
+/// Catalog colour whose hex paints `hex` now; `None` for a custom
+/// per-style override hex that is not a catalog colour.
+priv fn colour_for_hex(hex: str) -> Option<bluestar.core.appearance.ColourChoice> {
+    for colour in bluestar.core.appearance.appearance_colours() {
+        if std.text.ascii_lower_str(colour.hex) == std.text.ascii_lower_str(hex) {
+            return .Some(colour.clone())
+        }
+    }
+    .None
+}
+
+priv fn colour_name(s: State, hex: str) -> str {
+    let found = colour_for_hex(hex)
+    if found is .Some(colour) {
+        return t_or(
+            s,
+            colour.name_key,
+            if s.language == "es" { colour.name_es } else { colour.name_en },
+        )
+    }
+    hex.clone()
+}
+
+priv fn preset_for_theme(s: State) -> Option<bluestar.core.appearance.ColourPreset> {
+    for preset in bluestar.core.appearance.appearance_presets() {
+        if std.text.ascii_lower_str(preset.primary)
+            == std.text.ascii_lower_str(s.theme.primary)
+            && std.text.ascii_lower_str(preset.secondary)
+                == std.text.ascii_lower_str(s.theme.secondary) {
+            return .Some(preset.clone())
+        }
+    }
+    .None
+}
+
+priv fn hour_label(minute: i64) -> str {
+    let hour = minute / 60
+    if hour < 0 {
+        hour = 0
+    }
+    if hour > 23 {
+        hour = 23
+    }
+    if hour < 10 {
+        return "0${hour}:00"
+    }
+    "${hour}:00"
+}
+
+priv fn explore_sort_label(s: State, value: str) -> str {
+    match value {
+        "Reviews" => t_or(s, "String_Sort_Reviews", "User reviews")
+        "Released" => t_or(s, "String_Sort_Released", "Release date")
+        "Name" => t_or(s, "String_Sort_Name", "Name")
+        "Price" => t_or(s, "String_Sort_Price", "Price")
+        "DeckCompatDate" => t_or(s, "String_Sort_DeckCompatDate", "Steam Deck review date")
+        "Downloads" => t_or(s, "String_Sort_Downloads", "Downloads")
+        _ => t_or(s, "String_SortNone", "No particular order")
+    }
+}
+
+priv fn explore_store_list_label(s: State, value: str) -> str {
+    match value {
+        "popularnew" => t_or(s, "String_Facet_StoreList_popularnew", "Popular new releases")
+        "globaltopsellers" => t_or(s, "String_Facet_StoreList_globaltopsellers", "Top sellers")
+        "comingsoon" => t_or(s, "String_Facet_StoreList_comingsoon", "Coming soon")
+        _ => t_or(s, "String_StoreListNone", "Whole catalog")
+    }
+}
+
+priv fn power_label(s: State, value: str) -> str {
+    match std.text.ascii_lower_str(value) {
+        "sleep" => t(s, "String_PowerActionSleep")
+        "shutdown" => t(s, "String_PowerActionShutdown")
+        _ => t(s, "String_PowerActionNone")
+    }
+}
+
+/// Current value text of one row, as `draw` shows it. Appearance
+/// rows show the effective (BLU-gated) choice; a different saved
+/// choice is appended so a locked user sees what is stored.
+pub fn control_value(s: State, control: Control) -> str {
+    let toggle = toggle_of(control)
+    if toggle is .Some(found) && !(control is .ExploreSortDescending) {
+        return bool_label(s, toggle_value(s, found))
+    }
+    match control {
+        .Language => bluestar.i18n.localization.display_name(s.language)
+        .DownloadDirectory => {
+            let dir: Option<str> = s.settings.default_download_directory.clone()
+            if dir is .None {
+                dir = s.settings.last_install_directory.clone()
+            }
+            dir ?? fb(s, "Default", "Predeterminado")
+        }
+        .ExploreStoreList =>
+            explore_store_list_label(s, s.settings.default_explore_store_list.clone() ?? "")
+        .ExploreSort =>
+            explore_sort_label(s, s.settings.default_explore_sort.clone() ?? "")
+        .ExploreSortDescending => if s.settings.default_explore_sort_descending {
+            t(s, "String_SortDescending")
+        } else {
+            t(s, "String_SortAscending")
+        }
+        .Style => {
+            let label = style_name(s, s.theme.style_id)
+            let saved = s.settings.style_id.clone() ?? ""
+            if saved.len() > 0 && saved != s.theme.style_id {
+                return "${label} (${fb(s, "saved", "guardado")}: ${style_name(s, saved)})"
+            }
+            label
+        }
+        .Layout => {
+            let label = layout_name(s, s.theme.layout_id)
+            let saved = s.settings.layout_id.clone() ?? ""
+            if saved.len() > 0 && saved != s.theme.layout_id {
+                return "${label} (${fb(s, "saved", "guardado")}: ${layout_name(s, saved)})"
+            }
+            label
+        }
+        .Accent => colour_name(s, s.theme.primary)
+        .Secondary => colour_name(s, s.theme.secondary)
+        .Preset => {
+            let found = preset_for_theme(s)
+            if found is .Some(preset) {
+                return t_or(
+                    s,
+                    preset.name_key,
+                    if s.language == "es" { preset.name_es } else { preset.name_en },
+                )
+            }
+            fb(s, "Custom", "Personalizado")
+        }
+        .Columns => if s.settings.instances_column_count >= 2
+            && s.settings.instances_column_count <= 8 {
+            "${s.settings.instances_column_count}"
+        } else {
+            "${fb(s, "Auto", "Automático")} (${s.theme.columns})"
+        }
+        .DownloadSpeed => if s.settings.max_download_speed_kbps <= 0 {
+            fb(s, "Unlimited", "Sin límite")
+        } else {
+            "${s.settings.max_download_speed_kbps} KB/s"
+        }
+        .ScheduleStart => hour_label(s.settings.download_schedule_start_minute)
+        .ScheduleEnd => hour_label(s.settings.download_schedule_end_minute)
+        .PostDownloadPower =>
+            power_label(s, s.settings.post_download_power_action.clone() ?? "none")
+        .DownloadServer => if s.settings.download_server_cell_id <= 0 {
+            t(s, "String_DownloadServerAuto")
+        } else {
+            "${fb(s, "Cell", "Celda")} ${s.settings.download_server_cell_id}"
+        }
+        .ApiKeys => bool_label(s, s.settings.default_api_key_configured)
+        .ModApiKeys => {
+            let count: u64 = 0
+            if s.settings.curseforge_key_configured {
+                count += 1
+            }
+            if s.settings.nexusmods_key_configured {
+                count += 1
+            }
+            if s.settings.modio_key_configured {
+                count += 1
+            }
+            if s.settings.thunderstore_key_configured {
+                count += 1
+            }
+            if s.settings.modio_api_url_configured {
+                count += 1
+            }
+            "${count}/5"
+        }
+        .CacheCleanup => fb(s, "Host action", "Acción del anfitrión")
+        _ => ""
+    }
+}
+
+priv fn index_of(values: Vec<str>, value: str) -> Option<u64> {
+    for i in 0..values.len() {
+        if values[i] == value {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Next index in a cycle of `count`, wrapping; an absent current
+/// (`None`) enters at the first entry forward, the last in reverse.
+priv fn cycle_index(current: Option<u64>, count: u64, reverse: bool) -> u64 {
+    if current is .Some(index) {
+        if reverse {
+            if index == 0 {
+                return count - 1
+            }
+            return index - 1
+        }
+        if index + 1 >= count {
+            return 0
+        }
+        return index + 1
+    }
+    if reverse {
+        return count - 1
+    }
+    0
+}
+
+priv fn cycle_str(values: Vec<str>, current: str, reverse: bool) -> str {
+    values[cycle_index(index_of(values, current), values.len(), reverse)].clone()
+}
+
+/// Writes one or both colour slots of the effective style's
+/// override pair, preserving the other slots (background/surface
+/// and the untouched colour), like `SetColourAsync`.
+priv fn set_style_colours(
+    mut s: State,
+    primary: Option<str>,
+    secondary: Option<str>,
+) {
+    let style_id = s.theme.style_id.clone()
+    let colours = bluestar.storage.StyleColourRecord {
+        primary: .None,
+        secondary: .None,
+        background: .None,
+        surface: .None,
+    }
+    for pair in s.settings.style_colours {
+        if pair.style_id == style_id {
+            colours = pair.colours.clone()
+        }
+    }
+    if primary is .Some(hex) {
+        colours.primary = .Some(hex.clone())
+    }
+    if secondary is .Some(hex) {
+        colours.secondary = .Some(hex.clone())
+    }
+    let pairs: Vec<bluestar.storage.StyleColourPair> = []
+    for pair in s.settings.style_colours {
+        if pair.style_id != style_id {
+            pairs.push(pair.clone())
+        }
+    }
+    pairs.push(bluestar.storage.StyleColourPair {
+        style_id: style_id,
+        colours: colours,
+    })
+    s.settings.style_colours = pairs
+}
+
+priv fn apply_toggle(mut s: State, toggle: Toggle) -> Vec<Effect> {
+    set_toggle(mut s, toggle, !toggle_value(s, toggle))
+    s.notice = ""
+    [persist_effect(s, toggle.id())]
+}
+
+priv fn apply_language(mut s: State, language: str) -> Vec<Effect> {
+    let normalized = bluestar.i18n.localization.normalize_language(language)
+    if normalized == s.language
+        && s.settings.language == .Some(normalized.clone()) {
+        return []
+    }
+    s.language = normalized.clone()
+    s.settings.language = .Some(normalized.clone())
+    s.notice = t(s, "String_RestartLanguageModalDesc")
+    [
+        persist_effect(s, "language"),
+        .LanguageChanged { language: normalized, settings: s.settings.clone() },
+        .Notice { code: "restart_recommended", message: s.notice.clone() },
+    ]
+}
+
+priv fn apply_style(mut s: State, reverse: bool) -> Vec<Effect> {
+    let ids: Vec<str> = []
+    for style in bluestar.core.appearance.appearance_styles() {
+        ids.push(style.id.clone())
+    }
+    let next = cycle_str(ids, s.theme.style_id, reverse)
+    if !s.member && bluestar.core.appearance.style_requires_blu(next) {
+        return blocked(mut s, "style", next)
+    }
+    s.settings.style_id = .Some(next)
+    refresh_theme(mut s)
+    s.notice = t(s, "String_BluAppearanceRestart")
+    appearance_effects(s, "style_id")
+}
+
+priv fn apply_layout(mut s: State, reverse: bool) -> Vec<Effect> {
+    let ids: Vec<str> = []
+    for layout in bluestar.core.appearance.appearance_layouts() {
+        ids.push(layout.id.clone())
+    }
+    let next = cycle_str(ids, s.theme.layout_id, reverse)
+    if !s.member && bluestar.core.appearance.layout_requires_blu(next) {
+        return blocked(mut s, "layout", next)
+    }
+    s.settings.layout_id = .Some(next)
+    refresh_theme(mut s)
+    s.notice = ""
+    appearance_effects(s, "layout_id")
+}
+
+priv fn apply_accent(mut s: State, reverse: bool) -> Vec<Effect> {
+    let colours = bluestar.core.appearance.appearance_colours()
+    let current = colour_for_hex(s.theme.primary)
+    let current_index: Option<u64> = .None
+    if current is .Some(found) {
+        let ids: Vec<str> = []
+        for colour in colours {
+            ids.push(colour.id.clone())
+        }
+        current_index = index_of(ids, found.id)
+    }
+    let next = colours[cycle_index(current_index, colours.len(), reverse)].clone()
+    if !s.member && bluestar.core.appearance.accent_requires_blu(next.id) {
+        return blocked(mut s, "accent", next.id)
+    }
+    set_style_colours(mut s, .Some(next.hex.clone()), .None)
+    refresh_theme(mut s)
+    s.notice = ""
+    appearance_effects(s, "accent")
+}
+
+priv fn apply_secondary(mut s: State, reverse: bool) -> Vec<Effect> {
+    let colours = bluestar.core.appearance.appearance_colours()
+    let current = colour_for_hex(s.theme.secondary)
+    let current_index: Option<u64> = .None
+    if current is .Some(found) {
+        let ids: Vec<str> = []
+        for colour in colours {
+            ids.push(colour.id.clone())
+        }
+        current_index = index_of(ids, found.id)
+    }
+    let next = colours[cycle_index(current_index, colours.len(), reverse)].clone()
+    if !s.member && bluestar.core.appearance.secondary_requires_blu(next.id) {
+        return blocked(mut s, "secondary", next.id)
+    }
+    set_style_colours(mut s, .None, .Some(next.hex.clone()))
+    refresh_theme(mut s)
+    s.notice = ""
+    appearance_effects(s, "secondary")
+}
+
+priv fn apply_preset(mut s: State, reverse: bool) -> Vec<Effect> {
+    let presets = bluestar.core.appearance.appearance_presets()
+    let current = preset_for_theme(s)
+    let current_index: Option<u64> = .None
+    if current is .Some(found) {
+        let ids: Vec<str> = []
+        for preset in presets {
+            ids.push(preset.id.clone())
+        }
+        current_index = index_of(ids, found.id)
+    }
+    let next = presets[cycle_index(current_index, presets.len(), reverse)].clone()
+    if !s.member {
+        return blocked(mut s, "preset", next.id)
+    }
+    set_style_colours(mut s, .Some(next.primary.clone()), .Some(next.secondary.clone()))
+    refresh_theme(mut s)
+    s.notice = ""
+    appearance_effects(s, "preset")
+}
+
+/// Column cycle over the counts `resolve_theme` honours:
+/// 0 (auto) then 2..8. A saved out-of-cycle value enters at the
+/// nearest step in the cycle direction.
+priv fn apply_columns(mut s: State, value: i64) -> Vec<Effect> {
+    let clamped = value
+    if clamped < 0 {
+        clamped = 0
+    }
+    if clamped == 1 {
+        clamped = 2
+    }
+    if clamped > 8 {
+        clamped = 8
+    }
+    s.settings.instances_column_count = clamped
+    refresh_theme(mut s)
+    s.notice = ""
+    appearance_effects(s, "instances_column_count")
+}
+
+priv fn cycle_columns(mut s: State, reverse: bool) -> Vec<Effect> {
+    let steps: Vec<i64> = [0, 2, 3, 4, 5, 6, 7, 8]
+    let current = s.settings.instances_column_count
+    let next: i64 = if reverse { 8 } else { 0 }
+    if reverse {
+        for step in steps {
+            if step < current {
+                next = step
+            }
+        }
+    } else {
+        let found = false
+        for step in steps {
+            if !found && step > current {
+                next = step
+                found = true
+            }
+        }
+    }
+    apply_columns(mut s, next)
+}
+
+/// Bandwidth steps in KB/s; 0 is unlimited, as the label says.
+priv fn cycle_speed(mut s: State, reverse: bool) -> Vec<Effect> {
+    let steps: Vec<i64> = [0, 512, 1024, 2048, 5120, 10240, 25600, 51200]
+    let current = s.settings.max_download_speed_kbps
+    let next: i64 = if reverse { 51200 } else { 0 }
+    if reverse {
+        for step in steps {
+            if step < current {
+                next = step
+            }
+        }
+    } else {
+        let found = false
+        for step in steps {
+            if !found && step > current {
+                next = step
+                found = true
+            }
+        }
+    }
+    s.settings.max_download_speed_kbps = next
+    s.notice = ""
+    [persist_effect(s, "max_download_speed_kbps")]
+}
+
+priv fn cycle_schedule(mut s: State, start: bool, reverse: bool) -> Vec<Effect> {
+    let minute = if start {
+        s.settings.download_schedule_start_minute
+    } else {
+        s.settings.download_schedule_end_minute
+    }
+    let hour = minute / 60
+    if hour < 0 {
+        hour = 0
+    }
+    if hour > 23 {
+        hour = 23
+    }
+    let next_hour = if reverse {
+        if hour == 0 { 23 } else { hour - 1 }
+    } else if hour >= 23 {
+        0
+    } else {
+        hour + 1
+    }
+    if start {
+        s.settings.download_schedule_start_minute = next_hour * 60
+    } else {
+        s.settings.download_schedule_end_minute = next_hour * 60
+    }
+    s.notice = ""
+    [persist_effect(
+        s,
+        if start {
+            "download_schedule_start_minute"
+        } else {
+            "download_schedule_end_minute"
+        },
+    )]
+}
+
+priv fn select_section(mut s: State, section: Section) {
+    s.section = section
+    s.focus_index = 0
+}
+
+priv fn step_section(mut s: State, reverse: bool) {
+    let sections = all_sections()
+    let ids: Vec<str> = []
+    for section in sections {
+        ids.push(section.id())
+    }
+    let next = cycle_index(index_of(ids, s.section.id()), sections.len(), reverse)
+    select_section(mut s, sections[next])
+}
+
+/// Applies one message and returns its structured effects (also
+/// appended to `s.effects`). No IO: persistence, relocalization,
+/// shell repaint and host actions are the caller's job, driven by
+/// the returned effects. Pure navigation returns an empty vec.
+priv fn apply_msg(mut s: State, move msg: Msg) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    match msg {
+        .SelectSection(section) => select_section(mut s, section)
+        .NextSection => step_section(mut s, false)
+        .PrevSection => step_section(mut s, true)
+        .FocusControl(index) => {
+            s.focus_index = index
+            clamp_focus(mut s)
+        }
+        .Nav(action) => {
+            match action {
+                .MoveUp => {
+                    let count = controls(s.section).len()
+                    if s.focus_index == 0 {
+                        s.focus_index = count - 1
+                    } else {
+                        s.focus_index -= 1
+                    }
+                }
+                .MoveDown => {
+                    let count = controls(s.section).len()
+                    if s.focus_index + 1 >= count {
+                        s.focus_index = 0
+                    } else {
+                        s.focus_index += 1
+                    }
+                }
+                .MoveLeft => effects = apply_msg(mut s, control_msg(focused_control(s), true))
+                .MoveRight => effects = apply_msg(mut s, control_msg(focused_control(s), false))
+                .Confirm => effects = apply_msg(mut s, control_msg(focused_control(s), false))
+                .Back => effects = [.Back]
+                .JumpForward => step_section(mut s, false)
+                .JumpBack => step_section(mut s, true)
+                .None => {}
+            }
+        }
+        .ActivateFocused { reverse } =>
+            effects = apply_msg(mut s, control_msg(focused_control(s), reverse))
+        .Toggle(toggle) => effects = apply_toggle(mut s, toggle)
+        .CycleLanguage { reverse: _ } => {
+            let next = if s.language == "es" { "en" } else { "es" }
+            effects = apply_language(mut s, next)
+        }
+        .CycleStyle { reverse } => effects = apply_style(mut s, reverse)
+        .CycleLayout { reverse } => effects = apply_layout(mut s, reverse)
+        .CycleAccent { reverse } => effects = apply_accent(mut s, reverse)
+        .CycleSecondary { reverse } => effects = apply_secondary(mut s, reverse)
+        .CyclePreset { reverse } => effects = apply_preset(mut s, reverse)
+        .CycleColumns { reverse } => effects = cycle_columns(mut s, reverse)
+        .CycleDownloadSpeed { reverse } => effects = cycle_speed(mut s, reverse)
+        .CycleScheduleStart { reverse } => effects = cycle_schedule(mut s, true, reverse)
+        .CycleScheduleEnd { reverse } => effects = cycle_schedule(mut s, false, reverse)
+        .CyclePostDownloadPower { reverse } => {
+            let current = std.text.ascii_lower_str(
+                s.settings.post_download_power_action.clone() ?? "none",
+            )
+            s.settings.post_download_power_action = .Some(cycle_str(
+                ["none", "sleep", "shutdown"],
+                current,
+                reverse,
+            ))
+            s.notice = ""
+            effects = [persist_effect(s, "post_download_power_action")]
+        }
+        .CycleExploreSort { reverse } => {
+            let current = s.settings.default_explore_sort.clone() ?? ""
+            s.settings.default_explore_sort = .Some(cycle_str(
+                ["Reviews", "Released", "Name", "Price", "DeckCompatDate", "Downloads", ""],
+                current,
+                reverse,
+            ))
+            s.notice = ""
+            effects = [persist_effect(s, "default_explore_sort")]
+        }
+        .CycleExploreStoreList { reverse } => {
+            let current = s.settings.default_explore_store_list.clone() ?? ""
+            s.settings.default_explore_store_list = .Some(cycle_str(
+                ["popularnew", "", "globaltopsellers", "comingsoon"],
+                current,
+                reverse,
+            ))
+            s.notice = ""
+            effects = [persist_effect(s, "default_explore_store_list")]
+        }
+        .SetLanguage { language } => effects = apply_language(mut s, language)
+        .SetDownloadDirectory { path } => {
+            if path.trim().len() == 0 {
+                s.notice = fb(s, "Empty directory.", "Directorio vacío.")
+                effects = [.Notice { code: "invalid_directory", message: s.notice.clone() }]
+            } else {
+                // Same pair `apply_settings_set` "download-dir" writes.
+                s.settings.default_download_directory = .Some(path.clone())
+                s.settings.last_install_directory = .Some(path.clone())
+                s.notice = ""
+                effects = [persist_effect(s, "default_download_directory")]
+            }
+        }
+        .SetColumns(value) => effects = apply_columns(mut s, value)
+        .SetDownloadSpeedKbps(value) => {
+            let clamped = value
+            if clamped < 0 {
+                clamped = 0
+            }
+            if clamped > 10000000 {
+                clamped = 10000000
+            }
+            s.settings.max_download_speed_kbps = clamped
+            s.notice = ""
+            effects = [persist_effect(s, "max_download_speed_kbps")]
+        }
+        .SetScheduleStartHour(value) => {
+            let hour = value
+            if hour < 0 {
+                hour = 0
+            }
+            if hour > 23 {
+                hour = 23
+            }
+            s.settings.download_schedule_start_minute = hour * 60
+            s.notice = ""
+            effects = [persist_effect(s, "download_schedule_start_minute")]
+        }
+        .SetScheduleEndHour(value) => {
+            let hour = value
+            if hour < 0 {
+                hour = 0
+            }
+            if hour > 23 {
+                hour = 23
+            }
+            s.settings.download_schedule_end_minute = hour * 60
+            s.notice = ""
+            effects = [persist_effect(s, "download_schedule_end_minute")]
+        }
+        .SetDownloadServerCell(value) => {
+            s.settings.download_server_cell_id = if value < 0 { 0 } else { value }
+            s.notice = ""
+            effects = [persist_effect(s, "download_server_cell_id")]
+        }
+        .HostAction { action } => effects = host_required(mut s, action)
+        .Back => effects = [.Back]
+    }
+    move effects
+}
+
+pub fn on(mut s: State, move msg: Msg) -> Vec<Effect> {
+    emit(mut s, apply_msg(mut s, move msg))
+}
+
+priv fn theme_colors(s: State) -> ui.Theme {
+    let base = ui.Theme.dark()
+    ui.Theme {
+        bg: bluestar.gui.library.parse_hex_color(s.theme.background),
+        surface: bluestar.gui.library.parse_hex_color(s.theme.surface),
+        accent: bluestar.gui.library.parse_hex_color(s.theme.primary),
+        ..base
+    }
+}
+
+priv fn control_row(mut v: ui.View<Msg>, s: State, control: Control, focused: bool) {
+    let theme = theme_colors(s)
+    let locked = control_locked(s, control)
+    let marker = if focused { "● " } else { "○ " }
+    let label = "${marker}${control_label(s, control)}"
+    let style = v.style(ui.Style {
+        radius: s.theme.radius,
+        bg: .Some(theme.surface),
+        border_w: if focused { 1.0 } else { 0.0 },
+        border: .Some(theme.accent),
+        pad: ui.Insets.all(10.0),
+    })
+    v.row("control-${control.id()}", ui.Box { align: .Center, gap: 10.0, style: style }) {
+        mut v =>
+        v.text("label", label, v.style(ui.Style {}))
+        v.space()
+        if locked {
+            ui.kit.badge(mut v, "blu-lock", "🔒 ${t(s, "String_BluBadge")}", .Warn, .Dark)
+        }
+        v.text(
+            "value",
+            control_value(s, control),
+            v.style(ui.Style { color: .Some(theme.muted) }),
+        )
+        v.button(
+            "activate",
+            if locked { "🔒" } else { "›" },
+            control_msg(control, false),
+        )
+    }
+}
+
+priv fn section_panel(mut v: ui.View<Msg>, s: State) {
+    let theme = theme_colors(s)
+    v.col("section-${s.section.id()}", ui.Box { gap: 10.0 }) { mut v =>
+        v.text(
+            "section-title",
+            section_label(s, s.section),
+            v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) }),
+        )
+        if s.section is .Appearance {
+            v.text(
+                "appearance-summary",
+                "${t(s, "String_BluColoursOf")} ${style_name(s, s.theme.style_id)} · ${layout_name(s, s.theme.layout_id)}",
+                v.style(ui.Style { color: .Some(theme.muted) }),
+            )
+            if !s.member {
+                v.text(
+                    "blu-locked",
+                    t(s, "String_BluAppearanceLocked"),
+                    v.style(ui.Style { color: .Some(theme.accent) }),
+                )
+            }
+        }
+        let rows = controls(s.section)
+        for i in 0..rows.len() {
+            control_row(mut v, s, rows[i], i == s.focus_index)
+        }
+        if s.notice.len() > 0 {
+            v.text(
+                "notice",
+                s.notice,
+                v.style(ui.Style { color: .Some(theme.accent) }),
+            )
+        }
+    }
+}
+
+/// Renders the settings screen: header (back, title, subtitle, BLU
+/// badge for members), section rail and the active section's rows.
+/// Keyboard: Up/Down move row focus, Left/Right cycle the focused
+/// row (reverse/forward; toggles flip), Enter activates, Tab jumps
+/// section, Esc backs out. Colours come from the live `theme`, so
+/// an appearance change repaints this screen in the same step.
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let theme = theme_colors(s)
+    v.key(ui.KeyIn.Up, ui.Mods {}, .Nav(.MoveUp))
+    v.key(ui.KeyIn.Down, ui.Mods {}, .Nav(.MoveDown))
+    v.key(ui.KeyIn.Left, ui.Mods {}, .Nav(.MoveLeft))
+    v.key(ui.KeyIn.Right, ui.Mods {}, .Nav(.MoveRight))
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .Nav(.Confirm))
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
+    v.key(ui.KeyIn.Tab, ui.Mods {}, .NextSection)
+    v.col(
+        "settings",
+        ui.Box {
+            h: .Fill,
+            gap: 14.0,
+            style: v.style(ui.Style {
+                bg: .Some(theme.bg),
+                pad: ui.Insets.all(20.0),
+            }),
+        },
+    ) { mut v =>
+        v.row("settings-header", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.button("back", t(s, "String_Back"), .Back)
+            v.col("titles", ui.Box { gap: 2.0 }) { mut v =>
+                v.text(
+                    "title",
+                    t(s, "String_SettingsTitle"),
+                    v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD) }),
+                )
+                v.text(
+                    "subtitle",
+                    t(s, "String_SettingsSubtitle"),
+                    v.style(ui.Style { color: .Some(theme.muted) }),
+                )
+            }
+            v.space()
+            if s.member {
+                ui.kit.badge(mut v, "blu", t(s, "String_BluBadge"), .Accent, .Dark)
+            }
+        }
+        v.row("settings-body", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+            v.col(
+                "section-rail",
+                ui.Box {
+                    w: .Fixed { pt: 210.0 },
+                    h: .Fill,
+                    gap: 8.0,
+                    style: v.style(ui.Style {
+                        radius: s.theme.radius,
+                        bg: .Some(theme.surface),
+                        pad: ui.Insets.all(10.0),
+                    }),
+                },
+            ) { mut v =>
+                for section in all_sections() {
+                    let label = section_label(s, section)
+                    let marked = if section == s.section { "● ${label}" } else { label }
+                    v.button("section-${section.id()}", marked, .SelectSection(section))
+                }
+            }
+            v.scroll("section-scroll", ui.Box { h: .Fill }) { mut v =>
+                section_panel(mut v, s)
+            }
+        }
+    }
+}
+
+priv fn opened(s: State, mut shell: ui.FakeShell) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(256, 1180.0, 760.0)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_entry)
+    w
+}
+
+priv fn draw_entry(s: State, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { h: .Fill }) { mut v =>
+        draw(s, mut v)
+    }
+}
+
+priv fn dispatch(
+    mut w: ui.Scene<Msg>,
+    mut s: State,
+    move msg: Msg,
+    mut shell: ui.FakeShell,
+) -> Vec<Effect> {
+    let effects = on(mut s, move msg)
+    w.invalidate()
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_entry)
+    move effects
+}
+
+priv fn has_kind(effects: Vec<Effect>, kind: str) -> bool {
+    for effect in effects {
+        if effect.kind() == kind {
+            return true
+        }
+    }
+    false
+}
+
+test "settings gui renders sections and locked BLU appearance" {
+    let s = fixture_state("en", false)
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    assert w.a11y.speak(
+        ui.key("root").child("settings").child("settings-header").child("titles")
+            .child("title"),
+    ) == "Application Settings, text"
+    assert w.slab.v.decl.len() > 30
+    assert controls(.Appearance).len() == 7
+    assert control_locked(s, .Style)
+    assert !control_locked(s, .Animations)
+    let _ = dispatch(mut w, mut s, .SelectSection(.Appearance), mut shell)
+    assert s.section == .Appearance
+    assert w.a11y.speak(
+        ui.key("root").child("settings").child("settings-body").child("section-scroll")
+            .child("section-appearance").child("blu-locked"),
+    ).contains("BLU extra")
+    assert control_value(s, .Style) == "Classic"
+}
+
+test "settings gui toggle persists a structured effect" {
+    let s = fixture_state("en", false)
+    assert !s.settings.show_nsfw_content
+    let effects = on(mut s, .Toggle(.ShowNsfw))
+    assert s.settings.show_nsfw_content
+    assert effects.len() == 1
+    assert effects[0].kind() == "persist_settings"
+    if effects[0] is .PersistSettings { settings, changed } {
+        assert settings.show_nsfw_content
+        assert changed == "show_nsfw_content"
+    } else {
+        assert false
+    }
+    // The log mirrors the return value and drains once.
+    assert s.effects.len() == 1
+    let drained = drain_effects(mut s)
+    assert drained.len() == 1
+    assert s.effects.len() == 0
+    // The record the host persists round-trips through storage JSON.
+    let json = bluestar.storage.save_settings_json(.None, s.settings, .None)?
+    let reread = bluestar.storage.parse_settings(json)?
+    assert reread.show_nsfw_content
+}
+
+test "settings gui BLU style cycle blocked without member, applied with" {
+    let free = fixture_state("es", false)
+    let refused = on(mut free, .CycleStyle { reverse: false })
+    assert has_kind(refused, "blocked_blu")
+    assert has_kind(refused, "notice")
+    assert !has_kind(refused, "persist_settings")
+    assert free.settings.style_id is .None
+    assert free.theme.style_id == "classic"
+    assert free.notice.contains("BLU")
+    // Layout, accent, secondary and preset refuse the same way.
+    assert has_kind(on(mut free, .CycleLayout { reverse: false }), "blocked_blu")
+    assert has_kind(on(mut free, .CycleAccent { reverse: false }), "blocked_blu")
+    assert has_kind(on(mut free, .CycleSecondary { reverse: false }), "blocked_blu")
+    assert has_kind(on(mut free, .CyclePreset { reverse: false }), "blocked_blu")
+    assert free.theme.layout_id == "classic"
+    assert free.theme.primary == "#1B90FF"
+
+    let member = fixture_state("es", true)
+    let applied = on(mut member, .CycleStyle { reverse: false })
+    assert has_kind(applied, "persist_settings")
+    assert has_kind(applied, "theme_changed")
+    assert member.settings.style_id == .Some("oled")
+    assert member.theme.style_id == "oled"
+    assert member.theme.background == "#000000"
+    if applied[1] is .ThemeChanged { theme, settings } {
+        assert theme.style_id == "oled"
+        assert settings.style_id == .Some("oled")
+    } else {
+        assert false
+    }
+    // Reverse from classic wraps to the last catalog style.
+    let wrapped = fixture_state("en", true)
+    let _ = on(mut wrapped, .CycleStyle { reverse: true })
+    assert wrapped.theme.style_id
+        == bluestar.core.appearance.appearance_styles()[
+            bluestar.core.appearance.appearance_styles().len() - 1
+        ].id
+}
+
+test "settings gui language cycle changes strings and effects" {
+    let s = fixture_state("en", false)
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    assert section_label(s, .Downloads) == "Downloads & Staging Cleanup"
+    let effects = dispatch(mut w, mut s, .CycleLanguage { reverse: false }, mut shell)
+    assert s.language == "es"
+    assert s.settings.language == .Some("es")
+    assert has_kind(effects, "persist_settings")
+    assert has_kind(effects, "language_changed")
+    assert section_label(s, .Downloads) == "Limpieza de Descargas y Paquetes"
+    assert control_label(s, .Language) == "Idioma / Language"
+    assert w.a11y.speak(
+        ui.key("root").child("settings").child("settings-header").child("titles")
+            .child("title"),
+    ) == "Ajustes, text"
+    if effects[1] is .LanguageChanged { language, settings } {
+        assert language == "es"
+        assert settings.language == .Some("es")
+    } else {
+        assert false
+    }
+}
+
+test "settings gui navigation walks sections and focused rows" {
+    let s = fixture_state("en", false)
+    assert s.section == .General
+    let _ = on(mut s, .NextSection)
+    assert s.section == .Appearance
+    let _ = on(mut s, .Nav(.JumpForward))
+    assert s.section == .Downloads
+    assert focused_control(s) == .DeleteDepotsAfterInstall
+    let before = s.settings.delete_depots_after_install
+    let effects = on(mut s, .Nav(.Confirm))
+    assert s.settings.delete_depots_after_install != before
+    assert has_kind(effects, "persist_settings")
+    // Focus wraps inside the section; Left/Right cycle the row.
+    let _ = on(mut s, .Nav(.MoveUp))
+    assert focused_control(s) == .DownloadServer
+    let _ = on(mut s, .Nav(.MoveDown))
+    assert focused_control(s) == .DeleteDepotsAfterInstall
+    let _ = on(mut s, .FocusControl(2))
+    assert focused_control(s) == .DownloadSpeed
+    let _ = on(mut s, .Nav(.MoveRight))
+    assert s.settings.max_download_speed_kbps == 512
+    let _ = on(mut s, .PrevSection)
+    assert s.section == .Appearance
+    assert s.focus_index == 0
+    let back = on(mut s, .Back)
+    assert back.len() == 1
+    assert back[0].kind() == "back"
+    // Every section renders headless.
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    for section in all_sections() {
+        let _ = dispatch(mut w, mut s, .SelectSection(section), mut shell)
+        assert w.slab.v.decl.len() > 20
+    }
+}
+
+test "settings gui cycles appearance colours columns speed and schedule" {
+    let s = fixture_state("en", true)
+    // Accent blue -> aqua writes the classic style override pair,
+    // not the legacy accent id, and repaints the theme live.
+    let _ = on(mut s, .CycleAccent { reverse: false })
+    assert s.theme.primary == "#14B8A6"
+    assert s.settings.accent_id is .None
+    assert s.settings.style_colours.len() == 1
+    assert s.settings.style_colours[0].style_id == "classic"
+    assert s.settings.style_colours[0].colours.primary == .Some("#14B8A6")
+    // Secondary aqua -> violet keeps the accent override.
+    let _ = on(mut s, .CycleSecondary { reverse: false })
+    assert s.theme.secondary == "#A78BFA"
+    assert s.theme.primary == "#14B8A6"
+    // Preset applies its pair over both slots.
+    let _ = on(mut s, .CyclePreset { reverse: false })
+    assert s.theme.primary == "#FF8A28"
+    assert s.theme.secondary == "#FF4696"
+    assert control_value(s, .Preset) == "Sunset"
+    // Layout classic -> modern.
+    let _ = on(mut s, .CycleLayout { reverse: false })
+    assert s.theme.layout_id == "modern"
+    // Columns: auto -> 2 -> 3, theme follows; SetColumns clamps.
+    let _ = on(mut s, .CycleColumns { reverse: false })
+    assert s.settings.instances_column_count == 2
+    assert s.theme.columns == 2
+    let _ = on(mut s, .CycleColumns { reverse: false })
+    assert s.theme.columns == 3
+    let _ = on(mut s, .SetColumns(99))
+    assert s.settings.instances_column_count == 8
+    let _ = on(mut s, .SetColumns(1))
+    assert s.settings.instances_column_count == 2
+    // Speed steps and schedule wrap.
+    let _ = on(mut s, .CycleDownloadSpeed { reverse: false })
+    assert s.settings.max_download_speed_kbps == 512
+    let _ = on(mut s, .CycleDownloadSpeed { reverse: true })
+    assert s.settings.max_download_speed_kbps == 0
+    assert control_value(s, .DownloadSpeed) == "Unlimited"
+    let _ = on(mut s, .SetScheduleStartHour(23))
+    let _ = on(mut s, .CycleScheduleStart { reverse: false })
+    assert s.settings.download_schedule_start_minute == 0
+    let _ = on(mut s, .CycleScheduleEnd { reverse: true })
+    assert s.settings.download_schedule_end_minute == 300
+    assert control_value(s, .ScheduleEnd) == "05:00"
+    // Post-download power and Explore defaults cycle their values.
+    let _ = on(mut s, .CyclePostDownloadPower { reverse: false })
+    assert s.settings.post_download_power_action == .Some("sleep")
+    let _ = on(mut s, .CycleExploreSort { reverse: false })
+    assert s.settings.default_explore_sort == .Some("Released")
+    let _ = on(mut s, .CycleExploreStoreList { reverse: false })
+    assert s.settings.default_explore_store_list == .Some("")
+    assert control_value(s, .ExploreStoreList) == "Whole catalog"
+}
+
+test "settings gui host actions and directory set are honest" {
+    let s = fixture_state("en", false)
+    s.settings.default_api_key_configured = true
+    s.settings.curseforge_key_configured = true
+    assert control_value(s, .ApiKeys) == "On"
+    assert control_value(s, .ModApiKeys) == "1/5"
+    let effects = on(mut s, .HostAction { action: "edit_api_keys" })
+    assert has_kind(effects, "host_required")
+    assert !has_kind(effects, "persist_settings")
+    let empty = on(mut s, .SetDownloadDirectory { path: "  " })
+    assert has_kind(empty, "notice")
+    assert s.settings.default_download_directory is .None
+    let set = on(mut s, .SetDownloadDirectory { path: "/data/games" })
+    assert has_kind(set, "persist_settings")
+    assert s.settings.default_download_directory == .Some("/data/games")
+    assert s.settings.last_install_directory == .Some("/data/games")
+    let cell = on(mut s, .SetDownloadServerCell(123))
+    assert has_kind(cell, "persist_settings")
+    assert control_value(s, .DownloadServer) == "Cell 123"
+    // Membership refresh repaints a saved BLU style live.
+    let saved = bluestar.storage.default_settings()
+    saved.style_id = .Some("neon")
+    let locked = new_state_loaded(saved, false)
+    assert locked.theme.style_id == "classic"
+    assert control_value(locked, .Style).contains("Neon")
+    let refreshed = refresh(mut locked, saved, true)
+    assert has_kind(refreshed, "theme_changed")
+    assert locked.theme.style_id == "neon"
+}

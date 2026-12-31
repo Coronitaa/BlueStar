@@ -1,0 +1,2134 @@
+/// Diálogos/modales GUI (vía M): sistema modal genérico estilo Elm
+/// para los 47 `ModalOverlay` del WPF actual (inventario relevado
+/// 2026-12-31: InstanceDetail 29, ImportModalsOverlay 5, Settings 5,
+/// Library 4, MainWindow/Home/Browse/Downloads 1 c/u) más las
+/// superficies vecinas que no son `ModalOverlay` (toasts con acción,
+/// tarjeta BLU de activación, disclaimer Import DLCs, progreso de
+/// descargas y los 24 call-sites de file/folder picker nativos).
+///
+/// Decisiones:
+/// - Render con `ui.kit.dialog` (scrim con `blocks_input`, clic en el
+///   backdrop y Escape → `Msg.Close`, `describe_dialog` para a11y):
+///   compila con nuestro `Msg` porque `.clone()` es built-in y los
+///   payloads (`NavAction`, `PadButton`, `str`, enteros) son Clone.
+///   Limitación heredada del repo: el kit solo acepta
+///   `ui.tokens.Theme` (`.Dark`/`.Light`), así que el panel no sigue
+///   el estilo BLU; el contenido sí usa `GuiTheme` (accent/radio) y
+///   los textos salen de la tabla i18n con `t`/`t_or`.
+/// - Toasts propios en vez de `ui.kit.toast_stack`: el stack del kit
+///   solo trae botón de descarte y la paridad .NET exige acción
+///   opcional (`MainWindow.xaml` toasts con `ActionCommand`). La cola
+///   espeja la semántica del kit: cap 5 FIFO, TTL en ms que entra
+///   como dato (`Msg.Tick`, sin reloj), `ttl_ms == 0` = sticky.
+/// - Pila de diálogos (`State.stack`, como la pila de
+///   `ModalOverlay.cs`): solo se renderiza el de arriba; Esc/clic
+///   fuera ejecuta el «cancelar» de ese diálogo y revela el de abajo.
+///   El padre gatea sus teclas de fondo mientras la pila no está
+///   vacía y el scrim bloquea los clics de fondo.
+/// - Foco lógico por índice (patrón BigPicture): Tab/Shift+Tab y
+///   flechas recorren input → ítems → checkbox → acciones con wrap;
+///   Enter/A activa lo enfocado, Esc/B cancela. Gamepad entra por
+///   `Msg.Nav(NavAction)` o `Msg.Pad(PadButton)` (A/B/Lb/Rb/d-pad).
+/// - Efectos honestos (regla Detail): `Effect.confirmed` dice si el
+///   usuario resolvió afirmativamente; `ok` solo si el paso corrió
+///   en este proceso (gate de disclaimer, selección, picker ya
+///   resuelto por el host). Lo que debe ejecutar el host (borrar,
+///   instalar, activar BLU, abrir el picker nativo) sale con
+///   `ok=false` + `code="host_required"` (picker:
+///   `"host_required:open_file"` etc.), nunca éxito falso. El código
+///   BLU viaja solo en `Effect.value` para que el host lo consuma:
+///   jamás va en `message`, logs ni toasts, y el estado lo limpia al
+///   cerrar el diálogo.
+///
+/// Cobertura del inventario (47): variantes con estado/render/
+/// resultado para requisitos del sistema (1, parcial: instalar por
+/// ítem es host), selector de fuente de importación (6) + duplicado
+/// (B9), Steam necesario (13/30), eliminar en lote (14), quitar
+/// descarga (15), limpiar caché (16), borrar datos (17), reinicio
+/// por idioma (18), dimensiones de artwork (22), valoración
+/// post-juego (23, un paso), eliminar juego dos alcances (24),
+/// desinstalar archivos (25), actualizaciones de depots (27, ítems),
+/// aviso DLC sin registrar (29), aviso Online Fix (31), instalar
+/// one-click reducido (32: ruta/emulador/depots/DLCs + disclaimer de
+/// propiedad; faltan versión/rama/manifiesto, identidad SteamID,
+/// accesos, prerrequisitos, sección avanzada y método Smoke/Cream),
+/// forzar desbloqueador (33), forzar todos los DLCs (34), confirmar
+/// destino de mod (38), eliminar modpack (42), eliminar mod (43),
+/// eliminar mods en lote (44), desinstalar mod loader (45) y prompt
+/// UE4SS (46); más activación BLU (B10, como diálogo), disclaimer
+/// Import DLCs con texto exacto de `core/dlc` (B11), errores con
+/// callout/acción, progreso de descarga con barra/%/velocidad/ETA/
+/// cancelar (B2), toasts con acción y cola (B4) y pickers como
+/// efecto host estructurado (§C).
+///
+/// Fuera (brechas nombradas): páginas WebView2 tienda/mod (2–5, se
+/// mantiene WebView2), flujos de importación Steam/Epic/ZIP/carpeta/
+/// búsqueda (7–11, más allá de fuente/duplicado/picker), crear grupo
+/// (12), editores BLU de colores/secciones (19/20), accesos directos
+/// (21), custom build (26), asociación DepotBox (28), exportar (35),
+/// config ReFix (36), perfiles ReFix (37), navegador de mods (39),
+/// crear/gestionar modpack (40/41), ajustes UE4SS (47), command
+/// palette (B1), popups dropdown (B3), banner de update (B5),
+/// overlay de arranque (B6) y overlays Big Picture (B7, ya existen
+/// en `bigpicture.blood`).
+namespace bluestar.gui.dialogs
+
+
+/// Tono semántico compartido por toasts y callouts de error.
+@derive(Copy, Eq, Show)
+pub enum Tone {
+    Info
+    Success
+    Warning
+    Error
+}
+
+/// Familia de diálogo: decide render de cuerpo y semántica de
+/// activación. `Confirm`/`Choice` comparten máquina (acciones +
+/// checkbox opcional + ítems opcionales); el resto agrega campos.
+@derive(Copy, Eq, Show)
+pub enum DialogKind {
+    Confirm
+    Choice
+    ImportSource
+    ImportDuplicate
+    BluActivation
+    DlcDisclaimer
+    ErrorDialog
+    DownloadProgress
+    FilePicker
+    Install
+}
+
+/// Un botón del diálogo. `id` es el valor que sale en
+/// `Effect.value` al activarlo (`"cancel"` siempre cancela).
+pub struct DialogAction {
+    pub id: str = ""
+    pub label_key: str = ""
+    pub label_fallback: str = ""
+    pub destructive: bool = false
+    pub primary: bool = false
+}
+
+/// Una fila seleccionable: fuente de importación, emulador (radio,
+/// grupo `"emulator"`), depot/DLC (checkbox), requisito, etc.
+pub struct DialogItem {
+    pub id: str = ""
+    pub group: str = ""
+    pub label: str = ""
+    pub label_key: str = ""
+    pub detail: str = ""
+    pub checked: bool = false
+    pub enabled: bool = true
+}
+
+/// Un diálogo en la pila. Todos los campos con default para poder
+/// construir variantes por struct-update desde los constructores.
+pub struct Dialog {
+    pub id: u64 = 0
+    pub kind: DialogKind = .Confirm
+    /// Acción de dominio: `delete_instance`, `clear_cache`,
+    /// `wipe_data`, `remove_download`, `delete_mod`,
+    /// `delete_modpack`, `uninstall_files`, `steam_required`,
+    /// `install`, `blu_activation`, `file_picker`, ...
+    pub action_kind: str = ""
+    pub target: str = ""
+    pub title_key: str = ""
+    pub title_fallback: str = ""
+    pub body_key: str = ""
+    pub body_fallback: str = ""
+    /// Texto de cuerpo literal (nombre del juego, error del host);
+    /// se muestra después del cuerpo i18n si ambos existen.
+    pub body_text: str = ""
+    pub actions: Vec<DialogAction> = []
+    pub items: Vec<DialogItem> = []
+    pub focus_index: u64 = 0
+    pub show_checkbox: bool = false
+    pub checkbox_label_key: str = ""
+    pub checkbox_label: str = ""
+    pub checkbox_checked: bool = false
+    pub checkbox_required: bool = false
+    pub show_input: bool = false
+    pub input_label_key: str = ""
+    pub input_placeholder_key: str = ""
+    pub input_value: str = ""
+    /// Error inline de validación (gate sin cumplir); el diálogo
+    /// queda abierto, como el texto de error dentro del modal .NET.
+    pub error_text: str = ""
+    pub dismissible: bool = true
+    // Progreso de descarga (porcentaje en décimas, como la cola).
+    pub percentage_x10: u64 = 0
+    pub downloaded_bytes: i64 = 0
+    pub total_bytes: i64 = 0
+    pub speed_bps: i64 = 0
+    pub eta_seconds: i64 = -1
+    pub phase: str = ""
+    // File picker host: `open_file` / `open_folder` / `save_file`.
+    pub picker_kind: str = ""
+    pub picker_filter: str = ""
+    pub picker_multi: bool = false
+    // Install reducido.
+    pub emulator_id: str = ""
+    pub disclaimer_accepted: bool = false
+}
+
+/// Un toast en cola, con acción opcional (`action_id` vacío = sin
+/// acción). `ttl_ms == 0` es sticky hasta descarte manual.
+pub struct Toast {
+    pub id: u64 = 0
+    pub tone: Tone = .Info
+    pub title: str = ""
+    pub detail: str = ""
+    pub action_id: str = ""
+    pub action_label_key: str = ""
+    pub action_label: str = ""
+    pub ttl_ms: u64 = 4000
+    pub elapsed_ms: u64 = 0
+}
+
+/// Resultado honesto del último mensaje, para que el padre/host lo
+/// interprete (patrón `last_effect` de BigPicture). `value` lleva la
+/// acción/fuente/emulador elegido — y solo en `blu_activation`, el
+/// código tipeado, que el host consume sin loguearlo jamás.
+pub struct Effect {
+    pub kind: str = "none"
+    pub target: str = ""
+    pub confirmed: bool = false
+    pub ok: bool = true
+    pub code: str = "none"
+    pub message: str = ""
+    pub value: str = ""
+    pub path: str = ""
+    pub checked: bool = false
+    pub selected: Vec<str> = []
+}
+
+@derive(Eq)
+pub enum Msg {
+    Nav(bluestar.core.bigpicture.NavAction)
+    Pad(bluestar.gui.bigpicture.PadButton)
+    /// Click en la acción `index` del diálogo de arriba.
+    SelectAction(u64)
+    /// Click en el ítem `index` del diálogo de arriba.
+    SelectItem(u64)
+    ToggleCheckbox
+    SelectAllDlcs
+    TextChanged { value: str }
+    /// Botón Examinar del install / abrir el picker nativo (host).
+    Browse
+    /// El host resolvió el picker: ruta elegida (vacío = canceló).
+    PickerPicked { value: str }
+    /// Scrim / Escape del kit: cancelar el diálogo de arriba.
+    Close
+    ProgressUpdated {
+        downloaded: i64
+        total: i64
+        speed: i64
+        eta: i64
+        phase: str
+    }
+    ToastDismiss(u64)
+    ToastAction(u64)
+    /// Avanza TTL de toasts; el tiempo entra como dato, sin reloj.
+    Tick { ms: u64 }
+}
+
+pub struct State {
+    pub stack: Vec<Dialog> = []
+    pub toasts: Vec<Toast> = []
+    pub next_id: u64 = 1
+    pub strings: bluestar.i18n.localization.StringTable =
+        bluestar.i18n.localization.StringTable { keys: [], en: [], es: [] }
+    pub language: str = "en"
+    pub theme: bluestar.gui.library.GuiTheme = bluestar.gui.library.resolve_theme(
+        bluestar.storage.default_settings(),
+        false,
+    )
+    pub last_effect: Effect = Effect {}
+}
+
+pub fn new_state(
+    strings: bluestar.i18n.localization.StringTable,
+    language: str,
+    theme: bluestar.gui.library.GuiTheme,
+) -> State {
+    State {
+        strings: strings.clone(),
+        language: language.clone(),
+        theme: theme.clone(),
+    }
+}
+
+/// Estado demo/test con tabla real cargada.
+pub fn fixture_state(language: str) -> State {
+    new_state(
+        bluestar.i18n.localization.load(),
+        bluestar.i18n.localization.normalize_language(language),
+        bluestar.gui.library.resolve_theme(bluestar.storage.default_settings(), false),
+    )
+}
+
+priv fn t(s: State, key: str) -> str {
+    s.strings.text(s.language, key)
+}
+
+priv fn t_or(s: State, key: str, fallback: str) -> str {
+    s.strings.text_or(s.language, key, fallback)
+}
+
+pub fn is_open(s: State) -> bool {
+    s.stack.len() > 0
+}
+
+pub fn top(s: State) -> Option<Dialog> {
+    if s.stack.len() == 0 {
+        return .None
+    }
+    .Some(s.stack[s.stack.len() - 1].clone())
+}
+
+/// Empuja un diálogo a la pila y devuelve su id. El foco inicial es
+/// seguro: en confirmaciones destructivas arranca en Cancelar; en el
+/// resto, en el input/ítem/acción primaria según el orden de foco.
+pub fn open(mut s: State, dialog: Dialog) -> u64 {
+    let next = dialog.clone()
+    next.id = s.next_id
+    s.next_id += 1
+    next.focus_index = initial_focus(next)
+    let opened_dialog = next.clone()
+    s.stack.push(next)
+    let next = opened_dialog
+    if next.kind == .FilePicker {
+        // El picker nativo lo abre el host: efecto estructurado
+        // inmediato, el diálogo queda como superficie de espera.
+        s.last_effect = Effect {
+            kind: "file_picker",
+            target: next.target.clone(),
+            confirmed: false,
+            ok: false,
+            code: "host_required:${next.picker_kind}",
+            message: next.picker_filter.clone(),
+            value: next.picker_kind.clone(),
+            path: "",
+            checked: next.picker_multi,
+            selected: [],
+        }
+    }
+    next.id
+}
+
+/// Cierra todos los diálogos sin efecto (cambio de pantalla).
+pub fn close_all(mut s: State) {
+    s.stack = []
+}
+
+/// Encola un toast (cap 5, FIFO) y devuelve su id.
+pub fn push_toast(
+    mut s: State,
+    tone: Tone,
+    title: str,
+    detail: str,
+    action_id: str,
+    action_label_key: str,
+    ttl_ms: u64,
+) -> u64 {
+    loop {
+        if s.toasts.len() < 5 {
+            break
+        }
+        s.toasts = drop_first_toast(s.toasts)
+    }
+    let id = s.next_id
+    s.next_id += 1
+    s.toasts.push(Toast {
+        id: id,
+        tone: tone,
+        title: title.clone(),
+        detail: detail.clone(),
+        action_id: action_id.clone(),
+        action_label_key: action_label_key.clone(),
+        action_label: "",
+        ttl_ms: ttl_ms,
+        elapsed_ms: 0,
+    })
+    id
+}
+
+/// Toast de error con acción Reintentar, el canal principal de
+/// errores no bloqueantes del .NET.
+pub fn push_error_toast(mut s: State, title: str, detail: str, retry_action: str) -> u64 {
+    push_toast(mut s, .Error, title, detail, retry_action, "String_RetryAction", 0)
+}
+
+priv fn drop_first_toast(toasts: Vec<Toast>) -> Vec<Toast> {
+    let kept: Vec<Toast> = []
+    for i in 0..toasts.len() {
+        if i > 0 {
+            kept.push(toasts[i].clone())
+        }
+    }
+    move kept
+}
+
+// ---------- Constructores de variantes ----------
+
+priv fn action(id: str, label_key: str, fallback: str, destructive: bool, primary: bool) -> DialogAction {
+    DialogAction {
+        id: id.clone(),
+        label_key: label_key.clone(),
+        label_fallback: fallback.clone(),
+        destructive: destructive,
+        primary: primary,
+    }
+}
+
+priv fn cancel_action() -> DialogAction {
+    action("cancel", "String_Cancel", "Cancel", false, false)
+}
+
+/// Confirmación genérica reutilizable: título/cuerpo i18n, botón
+/// confirmar (destructivo o primario) + Cancelar.
+pub fn confirm_dialog(
+    action_kind: str,
+    target: str,
+    title_key: str,
+    body_key: str,
+    body_text: str,
+    confirm_key: str,
+    confirm_fallback: str,
+    destructive: bool,
+) -> Dialog {
+    Dialog {
+        kind: .Confirm,
+        action_kind: action_kind.clone(),
+        target: target.clone(),
+        title_key: title_key.clone(),
+        body_key: body_key.clone(),
+        body_text: body_text.clone(),
+        actions: [
+            action("confirm", confirm_key, confirm_fallback, destructive, !destructive),
+            cancel_action(),
+        ],
+    }
+}
+
+/// Eliminar instancia, dos alcances como el modal 24/14:
+/// desvincular (solo registro) vs eliminar todo (registro+archivos).
+pub fn delete_instance_dialog(target: str, name: str) -> Dialog {
+    Dialog {
+        kind: .Confirm,
+        action_kind: "delete_instance",
+        target: target.clone(),
+        title_key: "String_DeleteModalTitle",
+        title_fallback: "Delete instance",
+        body_text: name.clone(),
+        actions: [
+            action("unlink", "String_UnlinkBtn", "Unlink", false, false),
+            action("delete_all", "String_DeleteAllBtn", "Delete everything", true, false),
+            cancel_action(),
+        ],
+    }
+}
+
+pub fn bulk_delete_instances_dialog(count: u64) -> Dialog {
+    let dialog = delete_instance_dialog("", "${count}")
+    dialog.action_kind = "bulk_delete_instances"
+    dialog.title_key = "String_BulkDeleteModalSubtitle"
+    move dialog
+}
+
+pub fn remove_download_dialog(target: str, name: str) -> Dialog {
+    confirm_dialog(
+        "remove_download",
+        target,
+        "String_RemoveDownloadModalTitle",
+        "String_RemoveDownloadModalDesc",
+        name,
+        "String_RemoveDownloadConfirmBtn",
+        "Remove from queue",
+        true,
+    )
+}
+
+pub fn delete_mod_dialog(target: str, name: str) -> Dialog {
+    confirm_dialog(
+        "delete_mod",
+        target,
+        "String_DeleteModConfirmTitle",
+        "String_DeleteModConfirmSubtitle",
+        name,
+        "String_Delete",
+        "Delete",
+        true,
+    )
+}
+
+pub fn bulk_delete_mods_dialog(count: u64) -> Dialog {
+    confirm_dialog(
+        "bulk_delete_mods",
+        "",
+        "String_DeleteSelectedModsTitle",
+        "String_DeleteSelectedModsPrompt",
+        "${count}",
+        "String_Delete",
+        "Delete",
+        true,
+    )
+}
+
+pub fn delete_modpack_dialog(target: str, name: str) -> Dialog {
+    confirm_dialog(
+        "delete_modpack",
+        target,
+        "String_DeleteModpackConfirmTitle",
+        "String_DeleteModpackConfirmPrompt",
+        name,
+        "String_Delete",
+        "Delete",
+        true,
+    )
+}
+
+pub fn uninstall_mod_loader_dialog(target: str) -> Dialog {
+    confirm_dialog(
+        "uninstall_mod_loader",
+        target,
+        "String_UninstallEngineConfirmTitle",
+        "String_UninstallEngineConfirmSubtitle",
+        "",
+        "String_Uninstall",
+        "Uninstall",
+        true,
+    )
+}
+
+pub fn uninstall_game_files_dialog(target: str, name: str) -> Dialog {
+    confirm_dialog(
+        "uninstall_files",
+        target,
+        "String_UninstallGameFilesModalTitle",
+        "",
+        name,
+        "String_UninstallGameFilesBtnAction",
+        "Uninstall files",
+        true,
+    )
+}
+
+/// Limpiar caché (16) con checkbox de manifiestos anteriores.
+pub fn clear_cache_dialog() -> Dialog {
+    let dialog = confirm_dialog(
+        "clear_cache",
+        "",
+        "String_ClearCacheModalTitle",
+        "String_ClearCacheModalDesc",
+        "",
+        "String_ConfirmClearCacheBtn",
+        "Clear cache",
+        true,
+    )
+    dialog.show_checkbox = true
+    dialog.checkbox_label_key = "String_IncludePreviousManifestsCheckbox"
+    dialog.checkbox_label = "Also delete manifests from previous versions"
+    move dialog
+}
+
+/// Borrar datos (17): alcance usuario o app según `scope`.
+pub fn wipe_data_dialog(scope: str) -> Dialog {
+    let user_scope = scope == "user"
+    confirm_dialog(
+        "wipe_data",
+        scope,
+        if user_scope { "String_WipeUserDataTitle" } else { "String_WipeBlueStarDataTitle" },
+        if user_scope {
+            "String_WipeUserDataConfirmDesc"
+        } else {
+            "String_WipeBlueStarDataConfirmDesc"
+        },
+        "",
+        "String_WipeConfirmBtn",
+        "Confirm deletion",
+        true,
+    )
+}
+
+/// Selector de fuente de importación (6): Steam/Epic/Microsoft/ZIP/
+/// carpeta/explorar. Elegir resuelve con `value` = fuente.
+pub fn import_source_dialog() -> Dialog {
+    Dialog {
+        kind: .ImportSource,
+        action_kind: "import_source",
+        title_key: "String_ImportInstanceFrom",
+        title_fallback: "Import instance",
+        items: [
+            DialogItem { id: "steam", group: "source", label_key: "String_AddModalSteamTitle", label: "Steam" },
+            DialogItem { id: "epic", group: "source", label_key: "String_AddModalEpicTitle", label: "Epic" },
+            DialogItem { id: "microsoft", group: "source", label_key: "String_AddModalMicrosoftTitle", label: "Microsoft Store" },
+            DialogItem { id: "zip", group: "source", label_key: "String_AddModalZipTitle", label: "ZIP" },
+            DialogItem { id: "folder", group: "source", label_key: "String_AddModalFolderTitle", label: "Folder" },
+            DialogItem { id: "explore", group: "source", label_key: "String_AddModalExploreTitle", label: "Explore" },
+        ],
+        actions: [cancel_action()],
+    }
+}
+
+/// Sub-prompt de duplicado (B9): ya está en la biblioteca.
+pub fn import_duplicate_dialog(source: str, name: str) -> Dialog {
+    Dialog {
+        kind: .ImportDuplicate,
+        action_kind: "import_duplicate",
+        target: source.clone(),
+        title_key: "String_SteamGameAlreadyInLibrary",
+        title_fallback: "Already in your library",
+        body_key: "String_DuplicateSteamWarning",
+        body_text: name.clone(),
+        actions: [
+            action("confirm", "String_ConfirmImport", "Confirm import", false, true),
+            cancel_action(),
+        ],
+    }
+}
+
+/// Activación BLU (B10): input de código; Enter activa como en
+/// Settings. El código nunca se loguea (ver `Effect`).
+pub fn blu_activation_dialog() -> Dialog {
+    Dialog {
+        kind: .BluActivation,
+        action_kind: "blu_activation",
+        title_key: "String_BluTitle",
+        title_fallback: "BLU",
+        body_key: "String_BluDesc",
+        show_input: true,
+        input_label_key: "String_BluCodeLabel",
+        input_placeholder_key: "String_BluCodePlaceholder",
+        actions: [
+            action("activate", "String_BluActivateBtn", "Activate", false, true),
+            cancel_action(),
+        ],
+    }
+}
+
+/// Disclaimer Import DLCs (B11): título/cuerpo/checkbox exactos de
+/// `core/dlc`; sin checkbox no se puede continuar.
+pub fn dlc_disclaimer_dialog(target: str) -> Dialog {
+    Dialog {
+        kind: .DlcDisclaimer,
+        action_kind: "dlc_disclaimer",
+        target: target.clone(),
+        show_checkbox: true,
+        checkbox_required: true,
+        actions: [
+            action("accept", "", "Accept and Continue", false, true),
+            cancel_action(),
+        ],
+    }
+}
+
+/// Error con callout y acción opcional de reintento.
+pub fn error_dialog(
+    action_kind: str,
+    target: str,
+    title_key: str,
+    body_text: str,
+    error_code: str,
+    retry: bool,
+) -> Dialog {
+    let actions: Vec<DialogAction> = []
+    if retry {
+        actions.push(action("retry", "String_RetryAction", "Retry", false, true))
+    }
+    actions.push(action("close", "String_Close", "Close", false, !retry))
+    Dialog {
+        kind: .ErrorDialog,
+        action_kind: action_kind.clone(),
+        target: target.clone(),
+        title_key: title_key.clone(),
+        title_fallback: "Error",
+        body_text: body_text.clone(),
+        error_text: error_code.clone(),
+        actions: actions,
+    }
+}
+
+/// Progreso de descarga (B2): barra, %, velocidad/ETA, cancelar.
+pub fn download_progress_dialog(target: str, name: str) -> Dialog {
+    Dialog {
+        kind: .DownloadProgress,
+        action_kind: "download_progress",
+        target: target.clone(),
+        title_key: "String_Downloading",
+        title_fallback: "Downloading",
+        body_text: name.clone(),
+        actions: [
+            action("cancel_download", "String_Cancel", "Cancel", true, false),
+            action("close", "String_Close", "Close", false, true),
+        ],
+    }
+}
+
+/// Picker nativo como efecto host estructurado (§C): al abrir sale
+/// `host_required:<picker_kind>`; el host responde `PickerPicked`.
+pub fn file_picker_dialog(
+    action_kind: str,
+    target: str,
+    picker_kind: str,
+    filter: str,
+    multi: bool,
+) -> Dialog {
+    Dialog {
+        kind: .FilePicker,
+        action_kind: action_kind.clone(),
+        target: target.clone(),
+        title_key: "String_Browse",
+        title_fallback: "Browse",
+        body_text: filter.clone(),
+        picker_kind: picker_kind.clone(),
+        picker_filter: filter.clone(),
+        picker_multi: multi,
+        actions: [cancel_action()],
+    }
+}
+
+pub fn depot_item(id: u64, label: str, detail: str, checked: bool) -> DialogItem {
+    DialogItem {
+        id: "depot:${id}",
+        group: "depot",
+        label: label.clone(),
+        detail: detail.clone(),
+        checked: checked,
+    }
+}
+
+pub fn dlc_item(id: u64, label: str, checked: bool) -> DialogItem {
+    DialogItem {
+        id: "dlc:${id}",
+        group: "dlc",
+        label: label.clone(),
+        checked: checked,
+    }
+}
+
+/// Install one-click reducido (32): ruta + Examinar (picker host),
+/// emulador (ninguno + opciones ReFix reales), depots y DLCs con
+/// checkbox, y disclaimer de propiedad si hay DLCs elegidos y no
+/// fue aceptado antes. Brechas en el doc del módulo.
+pub fn install_dialog(
+    target: str,
+    name: str,
+    path: str,
+    depots: Vec<DialogItem>,
+    dlcs: Vec<DialogItem>,
+    emulator_id: str,
+    disclaimer_accepted: bool,
+) -> Dialog {
+    let items: Vec<DialogItem> = []
+    items.push(DialogItem {
+        id: "none",
+        group: "emulator",
+        label_key: "String_InstallModalEmulatorNone",
+        label: "No emulator",
+        checked: emulator_id == "" || emulator_id == "none",
+    })
+    for option in bluestar.core.emulator.all_options() {
+        items.push(DialogItem {
+            id: option.id(),
+            group: "emulator",
+            label: option.display_name(),
+            detail: option.badge(),
+            checked: option.id() == emulator_id,
+        })
+    }
+    for depot in depots {
+        items.push(depot.clone())
+    }
+    for dlc in dlcs {
+        items.push(dlc.clone())
+    }
+    Dialog {
+        kind: .Install,
+        action_kind: "install",
+        target: target.clone(),
+        title_key: "String_Install",
+        title_fallback: "Install",
+        body_text: name.clone(),
+        items: items,
+        show_input: true,
+        input_label_key: "String_InstallModalLocationTitle",
+        input_value: path.clone(),
+        show_checkbox: true,
+        checkbox_required: false,
+        emulator_id: if emulator_id == "" { "none" } else { emulator_id.clone() },
+        disclaimer_accepted: disclaimer_accepted,
+        actions: [
+            action("install", "String_DownloadInstallBtn", "Download and install", false, true),
+            cancel_action(),
+        ],
+    }
+}
+
+/// Elección genérica para avisos con 2–3 salidas (Steam necesario
+/// 13/30, reinicio 18, artwork 22, feedback 23, DLC 29, Online Fix
+/// 31, forzar 33/34, destino de mod 38, prompt UE4SS 46...).
+pub fn choice_dialog(
+    action_kind: str,
+    target: str,
+    title_key: str,
+    body_key: str,
+    body_text: str,
+    actions: Vec<DialogAction>,
+) -> Dialog {
+    Dialog {
+        kind: .Choice,
+        action_kind: action_kind.clone(),
+        target: target.clone(),
+        title_key: title_key.clone(),
+        body_key: body_key.clone(),
+        body_text: body_text.clone(),
+        actions: actions.clone(),
+    }
+}
+
+pub fn steam_required_dialog(target: str) -> Dialog {
+    choice_dialog(
+        "steam_required",
+        target,
+        "String_SteamRequiredModalTitle",
+        "String_SteamRequiredModalDesc",
+        "",
+        [
+            action("open_steam_and_play", "String_StartSteamAndPlayBtn", "Open Steam and play", false, true),
+            action("launch_anyway", "String_LaunchAnywayBtn", "Launch anyway", false, false),
+            cancel_action(),
+        ],
+    )
+}
+
+pub fn restart_language_dialog() -> Dialog {
+    choice_dialog(
+        "restart_language",
+        "",
+        "String_RestartLanguageModalTitle",
+        "String_RestartLanguageModalDesc",
+        "",
+        [
+            action("restart_now", "String_RestartNow", "Restart now", false, true),
+            action("later", "String_RestartLater", "Later", false, false),
+        ],
+    )
+}
+
+pub fn force_all_dlcs_dialog(target: str) -> Dialog {
+    let dialog = choice_dialog(
+        "force_all_dlcs",
+        target,
+        "String_ForceUnlockAllDlcs",
+        "String_ForceAllDlcsWarningDesc",
+        "",
+        [
+            action("confirm", "String_Continue", "Continue", false, true),
+            cancel_action(),
+        ],
+    )
+    dialog.show_checkbox = true
+    dialog.checkbox_label_key = "String_DoNotShowAgain"
+    dialog.checkbox_label = "Don't show again"
+    move dialog
+}
+
+pub fn system_requirements_dialog(missing: Vec<str>) -> Dialog {
+    let items: Vec<DialogItem> = []
+    for name in missing {
+        items.push(DialogItem { id: name.clone(), group: "requirement", label: name.clone() })
+    }
+    let dialog = choice_dialog(
+        "system_requirements",
+        "",
+        "String_MissingReqsDesc",
+        "",
+        "",
+        [
+            action("install_missing", "String_InstallAllMissingBtn", "Install missing", false, true),
+            action("rescan", "String_ReScanBtn", "Re-scan", false, false),
+            action("continue", "String_ContinueToBlueStar", "Continue to BlueStar", false, false),
+        ],
+    )
+    dialog.items = items
+    dialog.show_checkbox = true
+    dialog.checkbox_label_key = "String_CheckReqsOnStartupLabel"
+    dialog.checkbox_label = "Check automatically on startup"
+    dialog.checkbox_checked = true
+    move dialog
+}
+
+// ---------- Foco ----------
+
+/// Orden de foco como ids: `input`, `browse`, `item:<i>`,
+/// `select_all_dlcs`, `checkbox`, `action:<i>`.
+priv fn focus_ids(d: Dialog) -> Vec<str> {
+    let ids: Vec<str> = []
+    if d.show_input {
+        ids.push("input")
+    }
+    if d.kind == .Install {
+        ids.push("browse")
+    }
+    for i in 0..d.items.len() {
+        if d.items[i].enabled {
+            ids.push("item:${i}")
+        }
+    }
+    if d.kind == .Install && has_group(d, "dlc") {
+        ids.push("select_all_dlcs")
+    }
+    if d.show_checkbox {
+        ids.push("checkbox")
+    }
+    for i in 0..d.actions.len() {
+        ids.push("action:${i}")
+    }
+    move ids
+}
+
+priv fn has_group(d: Dialog, group: str) -> bool {
+    for item in d.items {
+        if item.group == group {
+            return true
+        }
+    }
+    false
+}
+
+priv fn initial_focus(d: Dialog) -> u64 {
+    let ids = focus_ids(d)
+    if ids.len() == 0 {
+        return 0
+    }
+    // Destructivo: foco seguro en Cancelar, como un modal que no
+    // quiere Enter accidental sobre «Eliminar todo».
+    for i in 0..d.actions.len() {
+        if d.actions[i].destructive {
+            for j in 0..ids.len() {
+                if ids[j] == "action:${d.actions.len() - 1}" {
+                    return j
+                }
+            }
+        }
+    }
+    if d.kind == .BluActivation {
+        return 0
+    }
+    for i in 0..d.actions.len() {
+        if d.actions[i].primary {
+            for j in 0..ids.len() {
+                if ids[j] == "action:${i}" {
+                    return j
+                }
+            }
+        }
+    }
+    0
+}
+
+pub fn focused_id(s: State) -> str {
+    let current = top(s)
+    if current is .Some(d) {
+        let ids = focus_ids(d)
+        if ids.len() > 0 {
+            let index = if d.focus_index >= ids.len() { ids.len() - 1 } else { d.focus_index }
+            return ids[index].clone()
+        }
+    }
+    ""
+}
+
+priv fn move_focus(mut s: State, forward: bool) {
+    if s.stack.len() == 0 {
+        return
+    }
+    let index = s.stack.len() - 1
+    let count = focus_ids(s.stack[index].clone()).len()
+    if count == 0 {
+        return
+    }
+    let current = s.stack[index].focus_index % count
+    s.stack[index].focus_index = if forward {
+        (current + 1) % count
+    } else if current == 0 {
+        count - 1
+    } else {
+        current - 1
+    }
+}
+
+// ---------- Update ----------
+
+priv fn none_effect() -> Effect {
+    Effect {}
+}
+
+priv fn cancelled_effect(d: Dialog) -> Effect {
+    Effect {
+        kind: d.action_kind.clone(),
+        target: d.target.clone(),
+        confirmed: false,
+        ok: true,
+        code: "cancelled",
+        message: "",
+        value: "cancel",
+        path: "",
+        checked: d.checkbox_checked,
+        selected: [],
+    }
+}
+
+priv fn pop_top(mut s: State) -> Option<Dialog> {
+    if s.stack.len() == 0 {
+        return .None
+    }
+    let kept: Vec<Dialog> = []
+    let last = s.stack[s.stack.len() - 1].clone()
+    for i in 0..s.stack.len() {
+        if i + 1 < s.stack.len() {
+            kept.push(s.stack[i].clone())
+        }
+    }
+    s.stack = kept
+    .Some(last)
+}
+
+priv fn selected_ids(d: Dialog, group: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    for item in d.items {
+        if item.group == group && item.checked {
+            ids.push(item.id.clone())
+        }
+    }
+    move ids
+}
+
+/// Resuelve la acción activada del diálogo de arriba: valida gates
+/// (queda abierto con error inline si no cumple) o lo cierra y deja
+/// el `Effect` honesto en `last_effect`.
+priv fn activate_action(mut s: State, action_index: u64) {
+    if s.stack.len() == 0 {
+        return
+    }
+    let d = s.stack[s.stack.len() - 1].clone()
+    if action_index >= d.actions.len() {
+        return
+    }
+    let chosen = d.actions[action_index].clone()
+    if chosen.id == "cancel" || chosen.id == "close" || chosen.id == "later" {
+        let _ = pop_top(mut s)
+        s.last_effect = cancelled_effect(d)
+        if chosen.id == "later" {
+            s.last_effect.value = "later"
+        }
+        return
+    }
+    match d.kind {
+        .BluActivation => {
+            let code = d.input_value.trim()
+            if code.len() == 0 {
+                set_error(mut s, t_or(s, "String_BluErrorBadCode", "Invalid code"))
+                return
+            }
+            let _ = pop_top(mut s)
+            // El código sale solo en `value`; mensaje sin secreto.
+            s.last_effect = Effect {
+                kind: "blu_activation",
+                target: "",
+                confirmed: true,
+                ok: false,
+                code: "host_required",
+                message: t_or(s, "String_BluActivating", "Activating BLU"),
+                value: code.clone(),
+                path: "",
+                checked: false,
+                selected: [],
+            }
+        }
+        .DlcDisclaimer => {
+            let gate = bluestar.core.dlc.DisclaimerGate.new(false)
+            let next = gate.accept(d.checkbox_checked)
+            if next.needs_acceptance() {
+                set_error(
+                    mut s,
+                    bluestar.core.dlc.gate_checkbox(
+                        bluestar.core.dlc.Locale.parse(s.language),
+                    ),
+                )
+                return
+            }
+            let _ = pop_top(mut s)
+            s.last_effect = Effect {
+                kind: "dlc_disclaimer",
+                target: d.target.clone(),
+                confirmed: true,
+                ok: true,
+                code: "accepted",
+                message: bluestar.core.dlc.gate_title(
+                    bluestar.core.dlc.Locale.parse(s.language),
+                ),
+                value: "accept",
+                path: "",
+                checked: true,
+                selected: [],
+            }
+        }
+        .Install => {
+            let depots = selected_ids(d, "depot")
+            let dlcs = selected_ids(d, "dlc")
+            if d.input_value.trim().len() == 0 {
+                set_error(mut s, t_or(s, "String_DestinationInstallPath", "Install path"))
+                return
+            }
+            if depots.len() == 0 && has_group(d, "depot") {
+                set_error(
+                    mut s,
+                    t_or(s, "String_InstallModalNoDepotsTitle", "No depots available"),
+                )
+                return
+            }
+            if dlcs.len() > 0 && !d.disclaimer_accepted && !d.checkbox_checked {
+                set_error(
+                    mut s,
+                    bluestar.core.dlc.disclaimer(
+                        bluestar.core.dlc.Locale.parse(s.language),
+                    ),
+                )
+                return
+            }
+            let _ = pop_top(mut s)
+            let selected = depots.clone()
+            for dlc in dlcs {
+                selected.push(dlc.clone())
+            }
+            s.last_effect = Effect {
+                kind: "install",
+                target: d.target.clone(),
+                confirmed: true,
+                ok: false,
+                code: "host_required",
+                message: "${t(s, "String_Install")}: ${d.body_text}",
+                value: d.emulator_id.clone(),
+                path: d.input_value.clone(),
+                checked: d.disclaimer_accepted || d.checkbox_checked,
+                selected: selected,
+            }
+        }
+        .DownloadProgress => {
+            let _ = pop_top(mut s)
+            s.last_effect = Effect {
+                kind: "download_progress",
+                target: d.target.clone(),
+                confirmed: true,
+                ok: false,
+                code: "cancel_host_required",
+                message: d.body_text.clone(),
+                value: chosen.id.clone(),
+                path: "",
+                checked: false,
+                selected: [],
+            }
+        }
+        .ErrorDialog => {
+            let _ = pop_top(mut s)
+            s.last_effect = Effect {
+                kind: d.action_kind.clone(),
+                target: d.target.clone(),
+                confirmed: true,
+                ok: false,
+                code: "retry_host_required",
+                message: d.body_text.clone(),
+                value: chosen.id.clone(),
+                path: "",
+                checked: false,
+                selected: [],
+            }
+        }
+        _ => {
+            if d.checkbox_required && !d.checkbox_checked {
+                set_error(mut s, checkbox_label(s, d))
+                return
+            }
+            let _ = pop_top(mut s)
+            s.last_effect = Effect {
+                kind: d.action_kind.clone(),
+                target: d.target.clone(),
+                confirmed: true,
+                ok: false,
+                code: "host_required",
+                message: d.body_text.clone(),
+                value: chosen.id.clone(),
+                path: "",
+                checked: d.checkbox_checked,
+                selected: selected_ids(d, "requirement"),
+            }
+        }
+    }
+}
+
+priv fn set_error(mut s: State, message: str) {
+    if s.stack.len() > 0 {
+        s.stack[s.stack.len() - 1].error_text = message.clone()
+    }
+    s.last_effect = Effect {
+        kind: "dialog",
+        target: "",
+        confirmed: false,
+        ok: false,
+        code: "validation",
+        message: message.clone(),
+        value: "",
+        path: "",
+        checked: false,
+        selected: [],
+    }
+}
+
+priv fn activate_item(mut s: State, item_index: u64) {
+    if s.stack.len() == 0 {
+        return
+    }
+    let top_index = s.stack.len() - 1
+    if item_index >= s.stack[top_index].items.len() {
+        return
+    }
+    let item = s.stack[top_index].items[item_index].clone()
+    if !item.enabled {
+        return
+    }
+    let kind = s.stack[top_index].kind
+    if kind == .ImportSource {
+        let d = s.stack[top_index].clone()
+        let _ = pop_top(mut s)
+        s.last_effect = Effect {
+            kind: "import_source",
+            target: "",
+            confirmed: true,
+            ok: true,
+            code: "source_selected",
+            message: item.label.clone(),
+            value: item.id.clone(),
+            path: "",
+            checked: false,
+            selected: [],
+        }
+        let _ = d
+        return
+    }
+    if item.group == "emulator" {
+        for i in 0..s.stack[top_index].items.len() {
+            if s.stack[top_index].items[i].group == "emulator" {
+                s.stack[top_index].items[i].checked = i == item_index
+            }
+        }
+        s.stack[top_index].emulator_id = item.id.clone()
+        return
+    }
+    s.stack[top_index].items[item_index].checked =
+        !s.stack[top_index].items[item_index].checked
+    s.stack[top_index].error_text = ""
+}
+
+priv fn activate_focused(mut s: State) {
+    let focused = focused_id(s)
+    if focused == "checkbox" {
+        toggle_checkbox(mut s)
+        return
+    }
+    if focused == "browse" {
+        browse(mut s)
+        return
+    }
+    if focused == "select_all_dlcs" {
+        select_all_dlcs(mut s)
+        return
+    }
+    if focused == "input" {
+        // Enter en el input = acción primaria (BLU activa con
+        // Enter en .NET; install confirma).
+        let current = top(s)
+        if current is .Some(d) {
+            for i in 0..d.actions.len() {
+                if d.actions[i].primary {
+                    activate_action(mut s, i)
+                    return
+                }
+            }
+        }
+        return
+    }
+    let current = top(s)
+    if current is .Some(d) {
+        for i in 0..d.items.len() {
+            if focused == "item:${i}" {
+                activate_item(mut s, i)
+                return
+            }
+        }
+        for i in 0..d.actions.len() {
+            if focused == "action:${i}" {
+                activate_action(mut s, i)
+                return
+            }
+        }
+    }
+}
+
+priv fn toggle_checkbox(mut s: State) {
+    if s.stack.len() > 0 {
+        let index = s.stack.len() - 1
+        s.stack[index].checkbox_checked = !s.stack[index].checkbox_checked
+        s.stack[index].error_text = ""
+    }
+}
+
+priv fn select_all_dlcs(mut s: State) {
+    if s.stack.len() == 0 {
+        return
+    }
+    let index = s.stack.len() - 1
+    let all = selected_ids(s.stack[index].clone(), "dlc").len()
+        == count_group(s.stack[index].clone(), "dlc")
+    for i in 0..s.stack[index].items.len() {
+        if s.stack[index].items[i].group == "dlc" {
+            s.stack[index].items[i].checked = !all
+        }
+    }
+}
+
+priv fn count_group(d: Dialog, group: str) -> u64 {
+    let count: u64 = 0
+    for item in d.items {
+        if item.group == group {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn browse(mut s: State) {
+    let current = top(s)
+    if current is .Some(d) {
+        s.last_effect = Effect {
+            kind: "file_picker",
+            target: d.target.clone(),
+            confirmed: false,
+            ok: false,
+            code: "host_required:open_folder",
+            message: t_or(s, "String_SelectInstallDirDialogTitle", "Select install folder"),
+            value: "open_folder",
+            path: d.input_value.clone(),
+            checked: false,
+            selected: [],
+        }
+    }
+}
+
+priv fn cancel_top(mut s: State) {
+    let current = top(s)
+    if current is .Some(d) {
+        if !d.dismissible {
+            return
+        }
+        let _ = pop_top(mut s)
+        s.last_effect = cancelled_effect(d)
+    }
+}
+
+priv fn handle_nav(mut s: State, nav: bluestar.core.bigpicture.NavAction) {
+    match nav {
+        .MoveLeft | .MoveUp | .JumpBack => move_focus(mut s, false)
+        .MoveRight | .MoveDown | .JumpForward => move_focus(mut s, true)
+        .Confirm => activate_focused(mut s)
+        .Back => cancel_top(mut s)
+        .None => {}
+    }
+}
+
+priv fn pad_nav(button: bluestar.gui.bigpicture.PadButton) -> bluestar.core.bigpicture.NavAction {
+    match button {
+        .A => .Confirm
+        .B => .Back
+        .Lb => .JumpBack
+        .Rb => .JumpForward
+        .DpadLeft => .MoveLeft
+        .DpadRight => .MoveRight
+        .DpadUp => .MoveUp
+        .DpadDown => .MoveDown
+        _ => .None
+    }
+}
+
+/// Actualiza el progreso del diálogo de descarga de arriba (el host
+/// alimenta desde la cola real).
+pub fn update_progress(
+    mut s: State,
+    downloaded: i64,
+    total: i64,
+    speed: i64,
+    eta: i64,
+    phase: str,
+) -> bool {
+    if s.stack.len() == 0 {
+        return false
+    }
+    let index = s.stack.len() - 1
+    if s.stack[index].kind != .DownloadProgress {
+        return false
+    }
+    s.stack[index].downloaded_bytes = downloaded
+    s.stack[index].total_bytes = total
+    s.stack[index].speed_bps = speed
+    s.stack[index].eta_seconds = eta
+    s.stack[index].phase = phase.clone()
+    s.stack[index].percentage_x10 = if total > 0 {
+        let pct = downloaded * 1000 / total
+        if pct > 1000 { 1000 } else if pct < 0 { 0 } else { pct.to_u64() }
+    } else {
+        0
+    }
+    true
+}
+
+pub fn on(mut s: State, move msg: Msg) -> Effect {
+    s.last_effect = none_effect()
+    match msg {
+        .Nav(nav) => handle_nav(mut s, nav)
+        .Pad(button) => handle_nav(mut s, pad_nav(button))
+        .SelectAction(index) => {
+            focus_on(mut s, "action:${index}")
+            activate_action(mut s, index)
+        }
+        .SelectItem(index) => {
+            focus_on(mut s, "item:${index}")
+            activate_item(mut s, index)
+        }
+        .ToggleCheckbox => toggle_checkbox(mut s)
+        .SelectAllDlcs => select_all_dlcs(mut s)
+        .TextChanged { value } => {
+            if s.stack.len() > 0 {
+                let index = s.stack.len() - 1
+                // BLU: máximo 64 como el input de Settings.
+                s.stack[index].input_value = if s.stack[index].kind == .BluActivation
+                    && value.len() > 64
+                {
+                    value[0..64].clone()
+                } else {
+                    value.clone()
+                }
+                s.stack[index].error_text = ""
+            }
+        }
+        .Browse => browse(mut s)
+        .PickerPicked { value } => {
+            let current = top(s)
+            if current is .Some(d) {
+                if d.kind == .Install {
+                    if value.len() > 0 {
+                        s.stack[s.stack.len() - 1].input_value = value.clone()
+                    }
+                    s.last_effect = Effect {
+                        kind: "file_picker",
+                        target: d.target.clone(),
+                        confirmed: value.len() > 0,
+                        ok: true,
+                        code: if value.len() > 0 { "picked" } else { "cancelled" },
+                        message: "",
+                        value: "open_folder",
+                        path: value.clone(),
+                        checked: false,
+                        selected: [],
+                    }
+                } else if d.kind == .FilePicker {
+                    let _ = pop_top(mut s)
+                    s.last_effect = Effect {
+                        kind: "file_picker",
+                        target: d.target.clone(),
+                        confirmed: value.len() > 0,
+                        ok: true,
+                        code: if value.len() > 0 { "picked" } else { "cancelled" },
+                        message: d.picker_filter.clone(),
+                        value: d.picker_kind.clone(),
+                        path: value.clone(),
+                        checked: d.picker_multi,
+                        selected: [],
+                    }
+                }
+            }
+        }
+        .Close => cancel_top(mut s)
+        .ProgressUpdated { downloaded, total, speed, eta, phase } => {
+            let _ = update_progress(mut s, downloaded, total, speed, eta, phase)
+        }
+        .ToastDismiss(id) => {
+            s.toasts = without_toast(s.toasts, id)
+        }
+        .ToastAction(id) => {
+            for toast in s.toasts {
+                if toast.id == id && toast.action_id.len() > 0 {
+                    s.last_effect = Effect {
+                        kind: "toast_action",
+                        target: "${id}",
+                        confirmed: true,
+                        ok: false,
+                        code: "host_required",
+                        message: toast.title.clone(),
+                        value: toast.action_id.clone(),
+                        path: "",
+                        checked: false,
+                        selected: [],
+                    }
+                }
+            }
+            s.toasts = without_toast(s.toasts, id)
+        }
+        .Tick { ms } => {
+            let kept: Vec<Toast> = []
+            for toast in s.toasts {
+                let next = toast.clone()
+                next.elapsed_ms += ms
+                if next.ttl_ms == 0 || next.elapsed_ms < next.ttl_ms {
+                    kept.push(next)
+                }
+            }
+            s.toasts = kept
+        }
+    }
+    s.last_effect.clone()
+}
+
+priv fn focus_on(mut s: State, id: str) {
+    let current = top(s)
+    if current is .Some(d) {
+        let ids = focus_ids(d)
+        for i in 0..ids.len() {
+            if ids[i] == id {
+                s.stack[s.stack.len() - 1].focus_index = i
+            }
+        }
+    }
+}
+
+priv fn without_toast(toasts: Vec<Toast>, id: u64) -> Vec<Toast> {
+    let kept: Vec<Toast> = []
+    for toast in toasts {
+        if toast.id != id {
+            kept.push(toast.clone())
+        }
+    }
+    move kept
+}
+
+// ---------- Render ----------
+
+priv fn title_text(s: State, d: Dialog) -> str {
+    if d.kind == .DlcDisclaimer {
+        return bluestar.core.dlc.gate_title(bluestar.core.dlc.Locale.parse(s.language))
+    }
+    if d.title_key.len() > 0 {
+        return t_or(s, d.title_key, d.title_fallback)
+    }
+    d.title_fallback.clone()
+}
+
+priv fn body_text(s: State, d: Dialog) -> str {
+    if d.kind == .DlcDisclaimer {
+        return bluestar.core.dlc.gate_body(bluestar.core.dlc.Locale.parse(s.language))
+    }
+    let parts: Vec<str> = []
+    if d.body_key.len() > 0 {
+        let text = t_or(s, d.body_key, d.body_fallback)
+        if text.len() > 0 && text != d.body_key {
+            parts.push(text)
+        }
+    } else if d.body_fallback.len() > 0 {
+        parts.push(d.body_fallback.clone())
+    }
+    if d.body_text.len() > 0 {
+        parts.push(d.body_text.clone())
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn checkbox_label(s: State, d: Dialog) -> str {
+    if d.kind == .DlcDisclaimer {
+        return bluestar.core.dlc.gate_checkbox(bluestar.core.dlc.Locale.parse(s.language))
+    }
+    if d.kind == .Install {
+        return bluestar.core.dlc.first_time_checkbox(
+            bluestar.core.dlc.Locale.parse(s.language),
+        )
+    }
+    if d.checkbox_label_key.len() > 0 {
+        return t_or(s, d.checkbox_label_key, d.checkbox_label)
+    }
+    d.checkbox_label.clone()
+}
+
+priv fn action_label(s: State, d: Dialog, a: DialogAction) -> str {
+    if d.kind == .DlcDisclaimer && a.id == "accept" {
+        return bluestar.core.dlc.gate_continue(bluestar.core.dlc.Locale.parse(s.language))
+    }
+    if a.label_key.len() > 0 {
+        return t_or(s, a.label_key, a.label_fallback)
+    }
+    a.label_fallback.clone()
+}
+
+priv fn item_label(s: State, item: DialogItem) -> str {
+    if item.label_key.len() > 0 {
+        return t_or(s, item.label_key, item.label)
+    }
+    item.label.clone()
+}
+
+priv fn format_bytes(bytes: i64) -> str {
+    if bytes < 1024 {
+        return "${bytes} B"
+    }
+    if bytes < 1048576 {
+        return "${bytes / 1024} KiB"
+    }
+    if bytes < 1073741824 {
+        let tenths = bytes * 10 / 1048576
+        return "${tenths / 10}.${tenths % 10} MiB"
+    }
+    let tenths = bytes * 10 / 1073741824
+    "${tenths / 10}.${tenths % 10} GiB"
+}
+
+priv fn format_eta(seconds: i64) -> str {
+    if seconds < 0 {
+        return "--:--"
+    }
+    let minutes = seconds / 60
+    let rest = seconds % 60
+    if rest < 10 {
+        return "${minutes}:0${rest}"
+    }
+    "${minutes}:${rest}"
+}
+
+/// Render: toasts (no bloqueantes) y, si hay pila, el diálogo de
+/// arriba con `ui.kit.dialog` (scrim/bloqueo/Esc/clic fuera). Las
+/// teclas del diálogo se registran solo con pila abierta; el padre
+/// no registra las de fondo en ese caso.
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    draw_toasts(s, mut v)
+    let current = top(s)
+    if current is .Some(d) {
+        ui.kit.dialog(mut v, "dialog", true, title_text(s, d), .Dark, .Close) { mut v =>
+            draw_body(s, d, mut v)
+        }
+    }
+}
+
+priv fn draw_toasts(s: State, mut v: ui.View<Msg>) {
+    if s.toasts.len() == 0 {
+        return
+    }
+    let accent = bluestar.gui.library.parse_hex_color(s.theme.primary)
+    let style = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("toasts", ui.Box { w: .Hug, h: .Hug, gap: 8.0, style: style }) { mut v =>
+        for toast in s.toasts {
+            let card = v.style(ui.Style {
+                overlay: true,
+                blocks_input: false,
+                radius: s.theme.radius,
+                border_w: 1.0,
+                border: .Some(accent),
+                pad: ui.Insets.all(10.0),
+            })
+            v.col("toast-${toast.id}", ui.Box { gap: 4.0, style: card }) { mut v =>
+                ui.kit.badge(mut v, "toast-tone", toast.title, match toast.tone {
+                    .Info => .Accent
+                    .Success => .Ok
+                    .Warning => .Warn
+                    .Error => .Danger
+                }, .Dark)
+                if toast.detail.len() > 0 {
+                    v.text("toast-detail", toast.detail, v.style(ui.Style {}))
+                }
+                v.row("toast-actions", ui.Box { gap: 8.0 }) { mut v =>
+                    if toast.action_id.len() > 0 {
+                        let label = if toast.action_label_key.len() > 0 {
+                            t_or(s, toast.action_label_key, toast.action_label)
+                        } else {
+                            toast.action_label.clone()
+                        }
+                        v.button("toast-action", label, .ToastAction(toast.id))
+                    }
+                    v.button("toast-dismiss", "✕", .ToastDismiss(toast.id))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_body(s: State, d: Dialog, mut v: ui.View<Msg>) {
+    // Teclas dentro del panel: el scrim del kit aísla los atajos
+    // registrados fuera de su scope. Escape lo registra el propio
+    // panel (on_close = .Close).
+    v.key(ui.KeyIn.Left, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowLeft.action()))
+    v.key(ui.KeyIn.Right, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowRight.action()))
+    v.key(ui.KeyIn.Up, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowUp.action()))
+    v.key(ui.KeyIn.Down, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowDown.action()))
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.Enter.action()))
+    v.key(ui.KeyIn.Tab, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.Tab.action()))
+    v.key(ui.KeyIn.Tab, ui.Mods { shift: true }, .Nav(bluestar.core.bigpicture.Input.ShiftTab.action()))
+    let accent = bluestar.gui.library.parse_hex_color(s.theme.primary)
+    let focused = focused_id(s)
+    let body = body_text(s, d)
+    if d.kind == .ErrorDialog {
+        ui.kit.callout(mut v, "error-callout", .Danger, title_text(s, d), body, .Dark)
+        if d.error_text.len() > 0 {
+            v.text("error-code", d.error_text, v.style(ui.Style {}))
+        }
+    } else if body.len() > 0 {
+        v.text("dialog-body", body, v.style(ui.Style {}))
+    }
+    if d.kind == .Install {
+        v.text(
+            "install-location-title",
+            t_or(s, "String_InstallModalLocationTitle", "Install location"),
+            v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }),
+        )
+    }
+    if d.show_input {
+        if d.input_label_key.len() > 0 {
+            v.text(
+                "input-label",
+                t_or(s, d.input_label_key, ""),
+                v.style(ui.Style { color: .Some(accent) }),
+            )
+        }
+        let placeholder = if d.input_placeholder_key.len() > 0 {
+            t_or(s, d.input_placeholder_key, "")
+        } else {
+            ""
+        }
+        v.field(
+            "dialog-input",
+            placeholder,
+            d.input_value,
+            ui.FieldSpec { w: .Fixed { pt: 320.0 } },
+            |move value| .TextChanged { value: move value },
+        )
+        if d.kind == .Install {
+            let mark = if focused == "browse" { "› " } else { "" }
+            v.button(
+                "browse",
+                "${mark}${t_or(s, "String_BrowseDirBtn", "Browse…")}",
+                .Browse,
+            )
+        }
+    }
+    draw_items(s, d, focused, mut v)
+    if d.kind == .Install && has_group(d, "dlc") {
+        let mark = if focused == "select_all_dlcs" { "› " } else { "" }
+        v.button(
+            "select-all-dlcs",
+            "${mark}${t_or(s, "String_InstallModalSelectAllDlcs", "Select all DLCs")}",
+            .SelectAllDlcs,
+        )
+        if selected_ids(d, "dlc").len() > 0 && !d.disclaimer_accepted {
+            v.text(
+                "dlc-first-time",
+                bluestar.core.dlc.first_time_body(
+                    bluestar.core.dlc.Locale.parse(s.language),
+                ),
+                v.style(ui.Style {}),
+            )
+            v.text(
+                "dlc-disclaimer",
+                bluestar.core.dlc.disclaimer(bluestar.core.dlc.Locale.parse(s.language)),
+                v.style(ui.Style {}),
+            )
+        }
+    }
+    if d.kind == .DownloadProgress {
+        let pct = d.percentage_x10
+        ui.kit.progress_bar(
+            mut v,
+            "download-progress",
+            (pct.to_f64() / 1000.0).to_f32(),
+            360.0,
+            .Dark,
+        )
+        v.text(
+            "progress-line",
+            "${pct / 10}.${pct % 10}% · ${format_bytes(d.downloaded_bytes)} / ${format_bytes(d.total_bytes)}",
+            v.style(ui.Style {}),
+        )
+        v.text(
+            "progress-speed",
+            "${t_or(s, "String_DownloadSpeed", "Speed")}: ${format_bytes(d.speed_bps)}/s · ${t_or(s, "String_EtaLabel", "ETA")}: ${format_eta(d.eta_seconds)}",
+            v.style(ui.Style {}),
+        )
+        if d.phase.len() > 0 {
+            v.text("progress-phase", d.phase, v.style(ui.Style {}))
+        }
+    }
+    if d.show_checkbox {
+        let mark = if focused == "checkbox" { "› " } else { "" }
+        ui.kit.checkbox(
+            mut v,
+            "dialog-checkbox",
+            "${mark}${checkbox_label(s, d)}",
+            if d.checkbox_checked { .Checked } else { .Unchecked },
+            .ToggleCheckbox,
+            .Dark,
+        )
+    }
+    if d.error_text.len() > 0 && d.kind != .ErrorDialog {
+        ui.kit.callout(mut v, "dialog-error", .Danger, "", d.error_text, .Dark)
+    }
+    v.row("dialog-actions", ui.Box { gap: 10.0, justify: .End }) { mut v =>
+        for i in 0..d.actions.len() {
+            let a = d.actions[i].clone()
+            let is_focused = focused == "action:${i}"
+            let mark = if is_focused { "› " } else { "" }
+            ui.kit.button(
+                mut v,
+                "action-${a.id}",
+                "${mark}${action_label(s, d, a)}",
+                ui.kit.ButtonStyle {
+                    kind: if a.destructive {
+                        .Danger
+                    } else if a.primary || is_focused {
+                        .Primary
+                    } else {
+                        .Secondary
+                    },
+                    size: .Md,
+                },
+                .Dark,
+                .SelectAction(i),
+            )
+        }
+    }
+}
+
+priv fn draw_items(s: State, d: Dialog, focused: str, mut v: ui.View<Msg>) {
+    let last_group = ""
+    for i in 0..d.items.len() {
+        let item = d.items[i].clone()
+        if d.kind == .Install && item.group != last_group {
+            last_group = item.group.clone()
+            let heading = match item.group {
+                "emulator" => t_or(s, "String_InstallModalEmulatorTitle", "Emulator")
+                "depot" => t_or(s, "String_SelectDepotsTitle", "Depots")
+                "dlc" => t_or(s, "String_InstallModalDlcsTitle", "DLCs")
+                _ => ""
+            }
+            if heading.len() > 0 {
+                v.text(
+                    "items-${item.group}-title",
+                    heading,
+                    v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }),
+                )
+            }
+        }
+        let mark = if focused == "item:${i}" { "› " } else { "" }
+        let glyph = if item.group == "emulator" {
+            if item.checked { "● " } else { "○ " }
+        } else if item.group == "depot" || item.group == "dlc" {
+            if item.checked { "☑ " } else { "☐ " }
+        } else {
+            ""
+        }
+        let detail = if item.detail.len() > 0 { " · ${item.detail}" } else { "" }
+        v.button(
+            "item-${item.id}",
+            "${mark}${glyph}${item_label(s, item)}${detail}",
+            .SelectItem(i),
+        )
+    }
+}
+
+// ---------- Tests ----------
+
+priv fn opened(s: State, mut shell: ui.FakeShell) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(256, 1180.0, 760.0)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w
+}
+
+priv fn on_entry(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let _ = on(mut s, move msg)
+    move cmds
+}
+
+priv fn dispatch(mut w: ui.Scene<Msg>, mut s: State, move msg: Msg) -> Effect {
+    let effect = on(mut s, move msg)
+    w.invalidate()
+    effect
+}
+
+test "dialogs confirm opens, renders and Escape cancels without confirming" {
+    let s = fixture_state("es")
+    let _ = open(mut s, delete_instance_dialog("inst-1", "Fixture Ready Game"))
+    assert is_open(s)
+    // Foco seguro: destructivo arranca en Cancelar (última acción).
+    assert focused_id(s) == "action:2"
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    assert w.slab.v.decl.len() > 10
+    w.input_with(mut s, .Key { key: ui.KeyIn.Escape }, draw, on_entry)
+    assert !is_open(s)
+    assert !s.last_effect.confirmed
+    assert s.last_effect.code == "cancelled"
+    assert s.last_effect.kind == "delete_instance"
+}
+
+test "dialogs destructive confirm yes and no are honest host effects" {
+    let s = fixture_state("en")
+    let _ = open(mut s, delete_instance_dialog("inst-1", "Game"))
+    // Click «Delete everything»: confirmado, pero el borrado es host.
+    let effect = on(mut s, .SelectAction(1))
+    assert effect.confirmed
+    assert !effect.ok
+    assert effect.code == "host_required"
+    assert effect.value == "delete_all"
+    assert effect.target == "inst-1"
+    assert !is_open(s)
+    // Desvincular es el otro alcance.
+    let _ = open(mut s, delete_instance_dialog("inst-1", "Game"))
+    let unlink = on(mut s, .SelectAction(0))
+    assert unlink.confirmed && unlink.value == "unlink"
+    // No: cancelar por gamepad B.
+    let _ = open(mut s, clear_cache_dialog())
+    let no = on(mut s, .Pad(.B))
+    assert !no.confirmed && no.code == "cancelled"
+    // Clear cache con checkbox de manifiestos viaja en el efecto.
+    let _ = open(mut s, clear_cache_dialog())
+    let _ = on(mut s, .ToggleCheckbox)
+    let cleared = on(mut s, .SelectAction(0))
+    assert cleared.confirmed && cleared.checked
+    assert cleared.kind == "clear_cache"
+}
+
+test "dialogs stack reveals the dialog below after closing the top" {
+    let s = fixture_state("en")
+    let _ = open(mut s, import_source_dialog())
+    let _ = open(mut s, import_duplicate_dialog("steam", "Game"))
+    assert s.stack.len() == 2
+    let top_kind = top(s)
+    assert top_kind is .Some(d) && d.kind == .ImportDuplicate
+    let cancelled = on(mut s, .Close)
+    assert cancelled.code == "cancelled"
+    assert s.stack.len() == 1
+    let below = top(s)
+    assert below is .Some(d) && d.kind == .ImportSource
+    // Elegir fuente resuelve la selección (ok: pasó en la GUI).
+    let picked = on(mut s, .SelectItem(3))
+    assert picked.confirmed && picked.ok
+    assert picked.value == "zip"
+    assert picked.code == "source_selected"
+    assert !is_open(s)
+}
+
+test "dialogs keyboard and gamepad focus wraps and Enter activates" {
+    let s = fixture_state("en")
+    let _ = open(mut s, steam_required_dialog("inst-1"))
+    assert focused_id(s) == "action:0"
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    w.input_with(mut s, .Key { key: ui.KeyIn.Tab }, draw, on_entry)
+    assert focused_id(s) == "action:1"
+    w.input_with(mut s, .Key { key: ui.KeyIn.Right }, draw, on_entry)
+    assert focused_id(s) == "action:2"
+    // Wrap al principio y Shift+Tab hacia atrás.
+    w.input_with(mut s, .Key { key: ui.KeyIn.Down }, draw, on_entry)
+    assert focused_id(s) == "action:0"
+    let _ = dispatch(mut w, mut s, .Pad(.Lb))
+    assert focused_id(s) == "action:2"
+    let _ = dispatch(mut w, mut s, .Nav(.MoveRight))
+    assert focused_id(s) == "action:0"
+    // Enter confirma la acción enfocada.
+    w.input_with(mut s, .Key { key: ui.KeyIn.Enter }, draw, on_entry)
+    assert !is_open(s)
+    assert s.last_effect.confirmed
+    assert s.last_effect.value == "open_steam_and_play"
+    // Gamepad A también confirma.
+    let _ = open(mut s, restart_language_dialog())
+    let effect = on(mut s, .Pad(.A))
+    assert effect.confirmed && effect.value == "restart_now"
+}
+
+test "dialogs BLU activation input validates and never logs the code" {
+    let s = fixture_state("es")
+    let _ = open(mut s, blu_activation_dialog())
+    assert focused_id(s) == "input"
+    // Vacío: queda abierto con error inline.
+    let refused = on(mut s, .SelectAction(0))
+    assert !refused.confirmed && refused.code == "validation"
+    assert is_open(s)
+    let _ = on(mut s, .TextChanged { value: "BLU-TEST-CODE" })
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    assert w.slab.v.decl.len() > 10
+    // Enter en el input activa; el código va solo en value.
+    w.input_with(mut s, .Key { key: ui.KeyIn.Enter }, draw, on_entry)
+    assert !is_open(s)
+    assert s.last_effect.confirmed
+    assert !s.last_effect.ok && s.last_effect.code == "host_required"
+    assert s.last_effect.value == "BLU-TEST-CODE"
+    assert !s.last_effect.message.contains("BLU-TEST-CODE")
+}
+
+test "dialogs Import DLCs disclaimer gate requires the exact checkbox" {
+    let s = fixture_state("es")
+    let _ = open(mut s, dlc_disclaimer_dialog("inst-1"))
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    assert w.slab.v.decl.len() > 10
+    // Sin checkbox no continúa y el error es el texto exacto.
+    let refused = on(mut s, .SelectAction(0))
+    assert !refused.confirmed && refused.code == "validation"
+    assert refused.message == bluestar.core.dlc.gate_checkbox(.Es)
+    assert is_open(s)
+    let _ = on(mut s, .ToggleCheckbox)
+    let accepted = on(mut s, .SelectAction(0))
+    assert accepted.confirmed && accepted.ok
+    assert accepted.code == "accepted"
+    assert accepted.message == bluestar.core.dlc.gate_title(.Es)
+    assert !is_open(s)
+}
+
+test "dialogs download progress renders percent speed ETA and cancels" {
+    let s = fixture_state("en")
+    let _ = open(mut s, download_progress_dialog("inst-1", "Game"))
+    let _ = on(mut s, .ProgressUpdated {
+        downloaded: 536870912,
+        total: 1073741824,
+        speed: 10485760,
+        eta: 51,
+        phase: "Downloading",
+    })
+    let current = top(s)
+    assert current is .Some(d) && d.percentage_x10 == 500
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    assert w.slab.v.decl.len() > 10
+    // Cerrar (acción primaria) no cancela la descarga.
+    let closed = on(mut s, .SelectAction(1))
+    assert !closed.confirmed && closed.code == "cancelled"
+    // Cancelar pide al host que cancele el job.
+    let _ = open(mut s, download_progress_dialog("inst-1", "Game"))
+    let cancelled = on(mut s, .SelectAction(0))
+    assert cancelled.confirmed
+    assert cancelled.code == "cancel_host_required"
+    assert !cancelled.ok
+}
+
+test "dialogs toasts queue with action, expire by tick and dismiss" {
+    let s = fixture_state("en")
+    let first = push_error_toast(mut s, "Download failed", "network", "retry_download")
+    let _ = push_toast(mut s, .Success, "Imported", "Game", "", "", 1000)
+    assert s.toasts.len() == 2
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    assert w.slab.v.decl.len() > 5
+    // Tick expira el de TTL; el sticky de error queda.
+    let _ = dispatch(mut w, mut s, .Tick { ms: 1000 })
+    assert s.toasts.len() == 1
+    assert s.toasts[0].id == first
+    // Acción del toast: efecto host honesto y se descarta.
+    let effect = on(mut s, .ToastAction(first))
+    assert effect.confirmed && !effect.ok
+    assert effect.value == "retry_download"
+    assert s.toasts.len() == 0
+    // Cap FIFO de 5.
+    for i in 0..7 {
+        let _ = push_toast(mut s, .Info, "t${i}", "", "", "", 0)
+    }
+    assert s.toasts.len() == 5
+    let dismiss_id = s.toasts[0].id
+    let _ = on(mut s, .ToastDismiss(dismiss_id))
+    assert s.toasts.len() == 4
+}
+
+test "dialogs file picker is a structured host effect" {
+    let s = fixture_state("en")
+    let _ = open(mut s, file_picker_dialog("import_zip", "", "open_file", "*.zip", false))
+    assert !s.last_effect.ok
+    assert s.last_effect.code == "host_required:open_file"
+    assert s.last_effect.kind == "file_picker"
+    // El host responde con la ruta elegida.
+    let picked = on(mut s, .PickerPicked { value: "/games/game.zip" })
+    assert picked.confirmed && picked.ok
+    assert picked.code == "picked"
+    assert picked.path == "/games/game.zip"
+    assert !is_open(s)
+    // Cancelar el picker nativo: ruta vacía, sin confirmar.
+    let _ = open(mut s, file_picker_dialog("import_folder", "", "open_folder", "", false))
+    let cancelled = on(mut s, .PickerPicked { value: "" })
+    assert !cancelled.confirmed && cancelled.code == "cancelled"
+}
+
+test "dialogs install reduced gates DLC disclaimer and reports selection" {
+    let s = fixture_state("es")
+    let _ = open(mut s, install_dialog(
+        "inst-1",
+        "Game",
+        "/games/game",
+        [depot_item(100, "Base", "1 GiB", true), depot_item(101, "HD", "", false)],
+        [dlc_item(200, "DLC A", true)],
+        "refix_goldberg",
+        false,
+    ))
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    assert w.slab.v.decl.len() > 15
+    // DLC elegido sin disclaimer: no instala, error exacto.
+    let refused = on(mut s, .SelectAction(0))
+    assert !refused.confirmed && refused.code == "validation"
+    assert refused.message == bluestar.core.dlc.disclaimer(.Es)
+    assert is_open(s)
+    // Examinar pide picker de carpeta al host y queda abierto.
+    let browse_effect = on(mut s, .Browse)
+    assert browse_effect.code == "host_required:open_folder"
+    assert is_open(s)
+    let picked = on(mut s, .PickerPicked { value: "/games/other" })
+    assert picked.ok && picked.path == "/games/other"
+    assert is_open(s)
+    // Cambiar emulador por ítem (radio) y aceptar disclaimer.
+    let current = top(s)
+    assert current is .Some(d) && d.input_value == "/games/other"
+    let _ = on(mut s, .SelectItem(1))
+    let _ = on(mut s, .ToggleCheckbox)
+    let effect = on(mut s, .SelectAction(0))
+    assert effect.confirmed && !effect.ok
+    assert effect.kind == "install" && effect.code == "host_required"
+    assert effect.path == "/games/other"
+    assert effect.checked
+    assert effect.selected.len() == 2
+    assert effect.selected[0] == "depot:100"
+    assert effect.selected[1] == "dlc:200"
+    assert !is_open(s)
+}
+
+test "dialogs error dialog retry is a host effect, close cancels" {
+    let s = fixture_state("en")
+    let _ = open(mut s, error_dialog(
+        "download_error",
+        "inst-1",
+        "String_DlNotifyErrorTitle",
+        "Connection lost",
+        "network_timeout",
+        true,
+    ))
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    assert w.slab.v.decl.len() > 10
+    let retry = on(mut s, .SelectAction(0))
+    assert retry.confirmed && retry.code == "retry_host_required"
+    assert retry.kind == "download_error"
+    let _ = open(mut s, error_dialog("x", "", "", "boom", "code", false))
+    let closed = on(mut s, .Close)
+    assert !closed.confirmed && closed.code == "cancelled"
+}

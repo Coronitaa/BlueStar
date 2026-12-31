@@ -21,6 +21,16 @@
 /// `kill_launch_group` are the primitives it will call, and the
 /// supervisor does not expose the session pid mid-run.
 ///
+/// The Detail WebView panel is hosted here too: Detail records
+/// open/command requests in its state, this host drains them
+/// against `bluestar.platform.webview.WebViewHost` (create /
+/// back / forward / reload / destroy), pumps the native surface
+/// and drains its events back into the panel state on every
+/// message (Home arms a 100ms `WebViewTick` while the panel is
+/// open). No runtime means an honest unavailable status in the
+/// panel, never a fake page. The native surface is its own
+/// window until HWND embedding into `ui` lands.
+///
 /// Wired into the package entry as
 /// `bluestar --gui [--fixture] [--detail]` (`bluestar.main`);
 /// every other invocation stays CLI. Running this namespace's
@@ -54,6 +64,7 @@ pub struct HostFacts {
     /// `--detail`: open InstanceDetail on the first Ready
     /// instance (or the first card) once the state is built.
     pub open_detail: bool = false
+    pub open_screen: str = ""
 }
 
 priv fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
@@ -87,6 +98,24 @@ priv fn load_catalog_apps(
     query.sort_by = "name"
     query.descending = false
     query.limit = ids.len().to_i64()
+    match (try bluestar.catalog.query(bluestar.catalog.catalog_path(app_data, separator), query)) {
+        .Ok(result) => result.items
+        .Err(_) => []
+    }
+}
+
+/// Explore rows: top catalog page by reviews from the local
+/// catalog DB (the online store lists are the host's reload on
+/// `LoadStoreList`; without a catalog DB Explore shows its honest
+/// empty state).
+priv fn load_explore_apps(
+    app_data: str,
+    separator: str,
+) -> Vec<bluestar.catalog.CatalogApp> needs { std.sys.Fs } {
+    let query = bluestar.catalog.default_query(0)
+    query.sort_by = "reviews"
+    query.descending = true
+    query.limit = 200
     match (try bluestar.catalog.query(bluestar.catalog.catalog_path(app_data, separator), query)) {
         .Ok(result) => result.items
         .Err(_) => []
@@ -176,11 +205,34 @@ pub fn initial_state_host(
             env: host.env.clone(),
         },
     )
+    if host.app_data is .Some(dir) && !host.use_fixtures {
+        let rows = load_explore_apps(dir, separator)
+        if rows.len() > 0 {
+            let _ = bluestar.gui.explore.on(
+                mut state.explore_state,
+                .SetRows { apps: rows, meta: [] },
+            )
+        }
+    }
+    if host.use_fixtures {
+        let _ = bluestar.gui.explore.on(
+            mut state.explore_state,
+            .SetRows {
+                apps: bluestar.gui.explore.fixture_apps(),
+                meta: bluestar.gui.explore.fixture_meta(),
+            },
+        )
+    }
     // Record which covers already sit in the on-disk cache.
     for entry in state.covers.entries.clone() {
         if entry.disk_path.len() > 0 && fs_exists(entry.disk_path) {
             state.covers.mark_on_disk(entry.key, true)
         }
+    }
+    if host.open_screen == "settings" {
+        state.screen = .Settings
+    } else if host.open_screen == "explore" {
+        state.screen = .Explore
     }
     if host.open_detail {
         let visible_cards = bluestar.gui.home.visible(state)
@@ -218,7 +270,32 @@ pub struct ExecutorBox {
     /// Launch intents already drained by the UI loop (kept here
     /// because the Elm `on` closure cannot mutate captured locals).
     pub drained: u64 = 0
+    pub settings_drained: u64 = 0
+    pub explore_drained: u64 = 0
+    pub settings_queue: Vec<bluestar.storage.SettingsRecord> = []
+    pub add_queue: Vec<bluestar.catalog.CatalogApp> = []
+    pub load_queue: u64 = 0
+    pub screen_notices: Vec<str> = []
+    pub added_apps: Vec<bluestar.catalog.CatalogApp> = []
+    pub explore_rows: Vec<bluestar.catalog.CatalogApp> = []
+    pub explore_rows_ready: bool = false
+    pub app_data: str = ""
+    pub separator: str = "/"
     pub stop: bool = false
+    /// WebView panel hosting: native handle + event box (0 = none)
+    /// and the Detail request/command sequences already drained,
+    /// so each open/command runs exactly once.
+    pub webview_handle: u64 = 0
+    pub webview_event_box: u64 = 0
+    pub webview_seen_request: u64 = 0
+    pub webview_seen_command: u64 = 0
+    pub webview_surface: str = ""
+    /// Elm -> webview task intent (the Elm closure cannot hold the
+    /// WebViewHost service, so it only publishes here) and the
+    /// task -> Elm outcomes it applies on the next message/tick.
+    pub webview_pending_config: Option<bluestar.platform.webview.Config> = .None
+    pub webview_pending_command: str = ""
+    pub webview_outcomes: Vec<bluestar.platform.webview.Event> = []
 }
 
 /// Creates the executor mailbox seeded with the launch facts; 0
@@ -440,6 +517,616 @@ pub fn apply_outcomes(
     outcomes.len()
 }
 
+/// Queues Settings/Explore effects the Home model logged into
+/// the mailbox (no IO in the Elm loop): the executor task
+/// persists settings, writes added instances and reloads
+/// Explore rows; `apply_screen_results` folds results back.
+pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
+    if box_id == 0 { return }
+    let settings_from = 0u64
+    let explore_from = 0u64
+    match std.hot.try_with_box_mut<ExecutorBox, (u64, u64)>(box_id, { mut box =>
+        (box.settings_drained, box.explore_drained)
+    }) {
+        .Some(values) => { settings_from = values.0; explore_from = values.1 }
+        .None => {}
+    }
+    let records: Vec<bluestar.storage.SettingsRecord> = []
+    let i = settings_from
+    loop {
+        if i >= state.settings_effects.len() { break }
+        match state.settings_effects[i].clone() {
+            .PersistSettings { settings, changed: _ } => { records.push(settings.clone()) }
+            .LanguageChanged { language: _, settings } => { records.push(settings.clone()) }
+            .ThemeChanged { theme: _, settings } => { records.push(settings.clone()) }
+            _ => {}
+        }
+        i += 1
+    }
+    let adds: Vec<bluestar.catalog.CatalogApp> = []
+    let loads = 0u64
+    let j = explore_from
+    loop {
+        if j >= state.explore_effects.len() { break }
+        match state.explore_effects[j].clone() {
+            .AddInstance { app } => { adds.push(app.clone()) }
+            .LoadStoreList { store_list: _ } => { loads += 1 }
+            _ => {}
+        }
+        j += 1
+    }
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        for record in records { box.settings_queue.push(record.clone()) }
+        for app in adds { box.add_queue.push(app.clone()) }
+        box.load_queue += loads
+        box.settings_drained = state.settings_effects.len()
+        box.explore_drained = state.explore_effects.len()
+        true
+    })
+}
+
+/// Snapshot of the WebView fields in the executor mailbox.
+priv struct WebViewBoxState {
+    handle: u64 = 0
+    event_box: u64 = 0
+    seen_request: u64 = 0
+    seen_command: u64 = 0
+    surface: str = ""
+}
+
+priv fn webview_box_get(box_id: u64) -> WebViewBoxState {
+    match std.hot.try_with_box_mut<ExecutorBox, WebViewBoxState>(
+        box_id,
+        { mut box =>
+            WebViewBoxState {
+                handle: box.webview_handle,
+                event_box: box.webview_event_box,
+                seen_request: box.webview_seen_request,
+                seen_command: box.webview_seen_command,
+                surface: box.webview_surface.clone(),
+            }
+        },
+    ) {
+        .Some(value) => value
+        .None => WebViewBoxState {}
+    }
+}
+
+priv fn webview_box_set(box_id: u64, value: WebViewBoxState) {
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        box.webview_handle = value.handle
+        box.webview_event_box = value.event_box
+        box.webview_seen_request = value.seen_request
+        box.webview_seen_command = value.seen_command
+        box.webview_surface = value.surface.clone()
+        true
+    })
+}
+
+/// Executor-side screen jobs: persist queued settings through
+/// the byte-preserving writer, write added instance.json files,
+/// reload Explore rows. Returns jobs done.
+pub fn screen_pump(box_id: u64) -> u64 needs { std.sys.Fs } {
+    if box_id == 0 { return 0 }
+    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<bluestar.storage.SettingsRecord>, Vec<bluestar.catalog.CatalogApp>, u64, str, str)>(box_id, { mut box =>
+        let records = std.mem.take(mut box.settings_queue)
+        let adds = std.mem.take(mut box.add_queue)
+        let loads = box.load_queue
+        box.load_queue = 0
+        (records, adds, loads, box.app_data.clone(), box.separator.clone())
+    }) {
+        .Some(values) => values
+        .None => return 0
+    }
+    let (records, adds, loads, app_data, separator) = job
+    let done = records.len() + adds.len() + loads
+    if done == 0 { return 0 }
+    let notices: Vec<str> = []
+    let added: Vec<bluestar.catalog.CatalogApp> = []
+    if app_data.len() > 0 {
+        for record in records {
+            match (try bluestar.storage.persist_settings(
+                "${app_data}${separator}settings.json", record, .None)) {
+                .Ok(_) => {}
+                .Err(error) => { notices.push("Settings could not be saved: ${error.message}") }
+            }
+        }
+        for app in adds {
+            let id = "explore-${app.app_id}"
+            let dir = "${app_data}${separator}instances${separator}${id}"
+            let _ = try std.sys.Fs.make_dir_all(dir)
+            let json = "{\"id\":\"${id}\",\"name\":\"${app.name}\",\"appId\":${app.app_id},\"status\":0}"
+            match (try std.sys.write_text("${dir}${separator}instance.json", json)) {
+                .Ok(_) => { added.push(app.clone()) }
+                .Err(error) => { notices.push("Could not add ${app.name}: ${error}") }
+            }
+        }
+    } else {
+        for app in adds { added.push(app.clone()) }
+    }
+    let rows: Vec<bluestar.catalog.CatalogApp> = []
+    let rows_ready = false
+    if loads > 0 && app_data.len() > 0 {
+        rows = load_explore_apps(app_data, separator)
+        rows_ready = true
+    }
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        for notice in notices { box.screen_notices.push(notice.clone()) }
+        for app in added { box.added_apps.push(app.clone()) }
+        if rows_ready {
+            box.explore_rows = rows.clone()
+            box.explore_rows_ready = true
+        }
+        true
+    })
+    done
+}
+
+/// Folds executor screen results into the state: notices, added
+/// instances as record+card, reloaded Explore rows.
+pub fn apply_screen_results(mut state: bluestar.gui.home.State, box_id: u64) {
+    if box_id == 0 { return }
+    let result = match std.hot.try_with_box_mut<ExecutorBox, (Vec<str>, Vec<bluestar.catalog.CatalogApp>, Vec<bluestar.catalog.CatalogApp>, bool)>(box_id, { mut box =>
+        let notices = std.mem.take(mut box.screen_notices)
+        let added = std.mem.take(mut box.added_apps)
+        let rows = std.mem.take(mut box.explore_rows)
+        let ready = box.explore_rows_ready
+        box.explore_rows_ready = false
+        (notices, added, rows, ready)
+    }) {
+        .Some(values) => values
+        .None => return
+    }
+    let (notices, added, rows, rows_ready) = result
+    for notice in notices { state.notice = notice.clone() }
+    for app in added {
+        let exists = false
+        for existing in state.records {
+            if existing.app_id == app.app_id && app.app_id > 0 { exists = true }
+        }
+        if exists {
+            state.notice = "${app.name} is already in your library."
+            continue
+        }
+        let record = bluestar.storage.empty_instance()
+        record.id = "explore-${app.app_id}"
+        record.name = app.name.clone()
+        record.app_id = app.app_id
+        state.records.push(record.clone())
+        state.cards.push(bluestar.gui.library.GameCard {
+            id: record.id.clone(), name: app.name.clone(), app_id: app.app_id,
+            status: .NotInstalled, status_code: 0,
+            genres: bluestar.gui.explore.genres_for(state.explore_state, app),
+            developer: bluestar.gui.explore.developer_for(state.explore_state, app),
+            release_date: app.release_date_text.clone(),
+            cover_url: app.header_image_url.clone(), cover_path: .None,
+            install_path: "", executable_path: .None, launch_arguments: .None,
+            origin_code: 0, emulator_enabled: false, fix_layer_count: 0,
+            compat_override: .None, compat_prefix_path: .None,
+            has_update_available: false, last_played_at: .None,
+            playtime_seconds: 0, review_percent: app.review_percent,
+        })
+        state.notice = "${app.name} added to your library."
+    }
+    if rows_ready {
+        let _ = bluestar.gui.explore.on(mut state.explore_state, .SetRows { apps: rows, meta: [] })
+    }
+}
+
+priv fn webview_surface_of(id: str) -> bluestar.platform.webview.Surface {
+    match id {
+        "workshop" | "Workshop" => .Workshop
+        "nexus" | "Nexus" => .Nexus
+        "mod_page" | "ModPage" | "modpage" => .ModPage
+        _ => .Store
+    }
+}
+
+priv fn webview_set_status(
+    mut state: bluestar.gui.home.State,
+    status: str,
+    loading: bool,
+    notice: bool,
+) {
+    state.detail.webview_status = status.clone()
+    state.detail.webview_loading = loading
+    state.detail.logs.push("webview: ${status}")
+    if notice {
+        state.detail.notice = status.clone()
+        state.notice = status.clone()
+    }
+}
+
+/// Destroys the native surface if one is live and clears the
+/// handle (the event box is kept for the next open; shutdown
+/// drops it). Best effort: destroy's code is not surfaced.
+priv fn webview_destroy(
+    box_id: u64,
+) needs { bluestar.platform.webview.WebViewHost } {
+    let box_state = webview_box_get(box_id)
+    if box_state.handle != 0 {
+        let _ = bluestar.platform.webview.WebViewHost.destroy(box_state.handle)
+        box_state.handle = 0
+        box_state.surface = ""
+        webview_box_set(box_id, box_state)
+    }
+}
+
+/// Window-close cleanup: destroy the surface and drop the event
+/// box so nothing native outlives the GUI loop.
+priv fn webview_shutdown(
+    box_id: u64,
+) needs { bluestar.platform.webview.WebViewHost } {
+    webview_destroy(box_id)
+    let box_state = webview_box_get(box_id)
+    if box_state.event_box != 0 {
+        bluestar.platform.webview.drop_event_box(box_state.event_box)
+        box_state.event_box = 0
+        webview_box_set(box_id, box_state)
+    }
+}
+
+/// Applies one drained native event to the panel state. Tokens
+/// from nxm captures are never copied into status/logs: only the
+/// domain/mod/file and the manual url travel.
+priv fn webview_apply_event(
+    mut state: bluestar.gui.home.State,
+    event: bluestar.platform.webview.Event,
+) {
+    match event.kind {
+        "ready" => {
+            webview_set_status(mut state, "ready", state.detail.webview_loading, false)
+        }
+        "source" | "source_changed" | "navigation_started" => {
+            if event.url.len() > 0 {
+                state.detail.webview_url = event.url.clone()
+            }
+            webview_set_status(mut state, "loading", true, false)
+        }
+        "title" | "title_changed" => {
+            if event.title.len() > 0 {
+                state.detail.webview_title = event.title.clone()
+            }
+        }
+        "navigation_completed" => {
+            if event.url.len() > 0 {
+                state.detail.webview_url = event.url.clone()
+            }
+            if event.title.len() > 0 {
+                state.detail.webview_title = event.title.clone()
+            }
+            if event.success {
+                webview_set_status(mut state, "ready", false, false)
+            } else {
+                webview_set_status(
+                    mut state,
+                    "navigation failed: ${event.message} (${event.code})",
+                    false,
+                    true,
+                )
+            }
+        }
+        "download_started" => {
+            webview_set_status(
+                mut state,
+                "download started: ${event.path} (${event.total_bytes} bytes)",
+                state.detail.webview_loading,
+                true,
+            )
+        }
+        "download_progress" => {
+            webview_set_status(
+                mut state,
+                "downloading: ${event.bytes_received} / ${event.total_bytes} bytes",
+                state.detail.webview_loading,
+                false,
+            )
+        }
+        "download_completed" => {
+            webview_set_status(
+                mut state,
+                if event.success {
+                    "download completed: ${event.path}"
+                } else {
+                    "download failed: ${event.message} (${event.code})"
+                },
+                state.detail.webview_loading,
+                true,
+            )
+        }
+        "download_failed" | "download_interrupted" => {
+            webview_set_status(
+                mut state,
+                "download failed: ${event.message} (${event.code})",
+                state.detail.webview_loading,
+                true,
+            )
+        }
+        "nxm_captured" => {
+            webview_set_status(
+                mut state,
+                "nxm captured: ${event.game_domain} mod ${event.mod_id} file ${event.file_id}",
+                state.detail.webview_loading,
+                true,
+            )
+            if event.manual_url.len() > 0 {
+                // The webview task already navigated the surface to
+                // the manual url; Elm only mirrors it.
+                state.detail.webview_url = event.manual_url.clone()
+                webview_set_status(mut state, "loading", true, false)
+            }
+        }
+        "error" | "process_failed" => {
+            webview_set_status(
+                mut state,
+                "WebView error: ${event.message} (${event.code})",
+                false,
+                true,
+            )
+        }
+        "closed" => {
+            state.detail.webview_open = false
+            webview_set_status(mut state, "closed", false, false)
+        }
+        "unavailable" => {
+            webview_set_status(mut state, event.message, false, true)
+        }
+        "web_message" => {
+            state.detail.logs.push("webview message: ${event.message}${event.json}")
+            webview_set_status(
+                mut state,
+                "web message received",
+                state.detail.webview_loading,
+                false,
+            )
+        }
+        "script_result" => {
+            state.detail.logs.push(
+                "webview script ${event.request_id}: success=${event.success} ${event.json}${event.message}",
+            )
+            webview_set_status(
+                mut state,
+                "script result ${event.request_id}: ${event.success}",
+                state.detail.webview_loading,
+                false,
+            )
+        }
+        "cookie_result" | "cookie_has" => {
+            webview_set_status(
+                mut state,
+                "cookie present: ${event.present}",
+                state.detail.webview_loading,
+                false,
+            )
+        }
+        _ => {
+            state.detail.logs.push("webview event: ${event.kind}")
+        }
+    }
+}
+
+/// Elm side of the WebView mailbox: publishes Detail's open /
+/// command intents for the dedicated webview task (the Elm closure
+/// cannot hold the WebViewHost service) and applies the outcomes
+/// that task posted. Runs on every GUI message; Home's tick keeps
+/// it polling while the panel is open, and the seen sequences make
+/// opens/commands exactly-once.
+pub fn service_webview(mut state: bluestar.gui.home.State, box_id: u64) {
+    if box_id == 0 {
+        if state.detail.webview_open
+            && !state.detail.webview_status.contains("unavailable") {
+            webview_set_status(
+                mut state,
+                "WebView unavailable: shared mailbox could not be created",
+                false,
+                true,
+            )
+        }
+        return
+    }
+    if state.detail.webview_request_seq != webview_box_get(box_id).seen_request {
+        let box_state = webview_box_get(box_id)
+        box_state.seen_request = state.detail.webview_request_seq
+        webview_box_set(box_id, box_state)
+        if state.detail.webview_open {
+            let surface = webview_surface_of(state.detail.webview_surface)
+            let app_data = if state.facts.app_data.len() > 0 {
+                state.facts.app_data.clone()
+            } else {
+                "."
+            }
+            let config = bluestar.platform.webview.default_config(
+                surface,
+                bluestar.platform.current_os(),
+                app_data,
+                state.detail.webview_url.clone(),
+            )
+            config.game_domain = state.detail.webview_game_domain.clone()
+            config.fixed_url = if surface is .ModPage {
+                state.detail.webview_url.clone()
+            } else {
+                ""
+            }
+            config.title = state.detail.webview_title.clone()
+            config.language = state.language.clone()
+            let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+                box.webview_pending_config = .Some(config.clone())
+                true
+            })
+            webview_set_status(mut state, "loading", true, false)
+        } else {
+            let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+                box.webview_pending_config = .None
+                box.webview_pending_command = "close"
+                true
+            })
+        }
+    }
+    if state.detail.webview_command_seq != webview_box_get(box_id).seen_command {
+        let box_state = webview_box_get(box_id)
+        box_state.seen_command = state.detail.webview_command_seq
+        webview_box_set(box_id, box_state)
+        let command = state.detail.webview_command.clone()
+        if command == "close" && !state.detail.webview_open {
+            let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+                box.webview_pending_command = "close"
+                true
+            })
+        } else if command == "back" || command == "forward" || command == "reload" {
+            if state.detail.webview_open {
+                let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+                    box.webview_pending_command = command.clone()
+                    true
+                })
+                webview_set_status(mut state, "loading", true, false)
+            }
+        }
+    }
+    let outcomes: Vec<bluestar.platform.webview.Event> =
+        match std.hot.try_with_box_mut<ExecutorBox, Vec<bluestar.platform.webview.Event>>(
+            box_id,
+            { mut box => std.mem.take(mut box.webview_outcomes) },
+        ) {
+            .Some(values) => values
+            .None => []
+        }
+    for event in outcomes {
+        webview_apply_event(mut state, event)
+    }
+}
+
+priv fn webview_push_outcome(box_id: u64, event: bluestar.platform.webview.Event) {
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        box.webview_outcomes.push(event.clone())
+        true
+    })
+}
+
+/// Webview-task side of the mailbox: executes the pending open /
+/// command against the native host, pumps it and posts events as
+/// outcomes for Elm. Every native call for a surface happens on
+/// this one task thread, which is the STA/GLib thread the shim
+/// window lives on. Returns how many actions/events it handled.
+pub fn webview_pump_once(
+    box_id: u64,
+) -> u64 needs { bluestar.platform.webview.WebViewHost } {
+    if box_id == 0 {
+        return 0
+    }
+    let handled: u64 = 0
+    let pending: Option<bluestar.platform.webview.Config> =
+        match std.hot.try_with_box_mut<ExecutorBox, Option<bluestar.platform.webview.Config>>(
+            box_id,
+            { mut box => std.mem.take(mut box.webview_pending_config) },
+        ) {
+            .Some(value) => value
+            .None => .None
+        }
+    if pending is .Some(config) {
+        handled += 1
+        webview_destroy(box_id)
+        let availability = bluestar.platform.webview.WebViewHost.available(
+            config.clone(),
+        )
+        if !availability.available {
+            webview_push_outcome(box_id, bluestar.platform.webview.Event {
+                kind: "unavailable",
+                message: "WebView unavailable: ${availability.message} (${availability.code})",
+                code: availability.code.clone(),
+            })
+        } else {
+            let box_state = webview_box_get(box_id)
+            if box_state.event_box == 0 {
+                box_state.event_box = bluestar.platform.webview.event_box_new()
+                webview_box_set(box_id, box_state)
+            }
+            let created = bluestar.platform.webview.WebViewHost.create(
+                config.clone(),
+                webview_box_get(box_id).event_box,
+            )
+            if created.handle == 0 {
+                webview_push_outcome(box_id, bluestar.platform.webview.Event {
+                    kind: "unavailable",
+                    message: "WebView unavailable: create failed: ${created.message} (${created.code})",
+                    code: created.code.clone(),
+                })
+            } else {
+                let box_state = webview_box_get(box_id)
+                box_state.handle = created.handle
+                box_state.surface = config.surface.id()
+                webview_box_set(box_id, box_state)
+                webview_push_outcome(box_id, bluestar.platform.webview.Event {
+                    kind: "ready",
+                    message: availability.version.clone(),
+                })
+            }
+        }
+    }
+    let command: str = match std.hot.try_with_box_mut<ExecutorBox, str>(
+        box_id,
+        { mut box => std.mem.take(mut box.webview_pending_command) },
+    ) {
+        .Some(value) => value
+        .None => ""
+    }
+    if command.len() > 0 {
+        handled += 1
+        if command == "close" {
+            webview_destroy(box_id)
+        } else {
+            let handle = webview_box_get(box_id).handle
+            if handle != 0 {
+                let native = match command {
+                    "back" => bluestar.platform.webview.Command.Back
+                    "forward" => bluestar.platform.webview.Command.Forward
+                    _ => bluestar.platform.webview.Command.Reload
+                }
+                let code = bluestar.platform.webview.WebViewHost.command(handle, native)
+                if code != 0 {
+                    webview_push_outcome(box_id, bluestar.platform.webview.Event {
+                        kind: "error",
+                        message: "command ${command} failed: ${bluestar.platform.webview.WebViewHost.last_error()}",
+                        code: "${code}",
+                    })
+                }
+            } else {
+                webview_push_outcome(box_id, bluestar.platform.webview.Event {
+                    kind: "unavailable",
+                    message: "WebView unavailable: no live surface for ${command}",
+                    code: "webview_unavailable",
+                })
+            }
+        }
+    }
+    let box_state = webview_box_get(box_id)
+    if box_state.handle != 0 {
+        let _ = bluestar.platform.webview.WebViewHost.pump(box_state.handle)
+    }
+    if box_state.event_box != 0 {
+        let events = bluestar.platform.webview.drain_events(box_state.event_box)
+        for event in events {
+            handled += 1
+            if event.kind == "nxm_captured" && event.manual_url.len() > 0 {
+                let handle = webview_box_get(box_id).handle
+                if handle != 0 {
+                    let _ = bluestar.platform.webview.WebViewHost.navigate(
+                        handle,
+                        event.manual_url.clone(),
+                    )
+                }
+            }
+            if event.kind == "closed" {
+                let current = webview_box_get(box_id)
+                current.handle = 0
+                current.surface = ""
+                webview_box_set(box_id, current)
+            }
+            webview_push_outcome(box_id, event)
+        }
+    }
+    handled
+}
+
 /// Elm `on` wrapper: apply finished executor outcomes, run Home's
 /// update, then queue any launch intent it recorded. Named (not a
 /// closure body) because the mailbox closures cannot expand inside
@@ -452,6 +1139,8 @@ pub fn on_with_executor(
 ) -> ui.Cmds<bluestar.gui.home.Msg> {
     let _ = apply_outcomes(mut state, box_id)
     let next = bluestar.gui.home.on(mut state, move msg, move cmds)
+    queue_screen_effects(mut state, box_id)
+    apply_screen_results(mut state, box_id)
     let already = match std.hot.try_with_box_mut<ExecutorBox, u64>(
         box_id,
         { mut box => box.drained },
@@ -467,6 +1156,7 @@ pub fn on_with_executor(
             true
         },
     )
+    service_webview(mut state, box_id)
     move next
 }
 
@@ -476,9 +1166,15 @@ pub fn run(
     host: HostFacts,
 ) -> u8 needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost,
+    bluestar.platform.webview.WebViewHost,
 } {
     let state = initial_state_host(host)
     let box_id = executor_box_new(state.facts)
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        box.app_data = state.facts.app_data.clone()
+        box.separator = state.separator.clone()
+        true
+    })
     {
         let window = ui.Window.open(1180.0, 760.0, "BlueStar", .Dark, ui.SurfaceMode.Standard {})
         if !window.is_open() {
@@ -532,10 +1228,33 @@ pub fn run(
                     if executor_should_stop(box_id) {
                         break
                     }
-                    if executor_pump(box_id) == 0 {
+                    if executor_pump(box_id) == 0 && screen_pump(box_id) == 0 {
                         std.sys.Clock.sleep(std.time.nanos(100000000))
                     }
                 }
+                true
+            }
+            // Webview task: owns every native WebView call on this
+            // one thread (STA/GLib affinity for the shim window);
+            // Elm only publishes intents and applies outcomes
+            // through the mailbox (`service_webview`).
+            let webview_task = fork {
+                loop {
+                    let stopping = match std.hot.try_with_box_mut<ExecutorBox, bool>(
+                        box_id,
+                        { mut box => box.stop },
+                    ) {
+                        .Some(value) => value
+                        .None => true
+                    }
+                    if stopping {
+                        break
+                    }
+                    if webview_pump_once(box_id) == 0 {
+                        std.sys.Clock.sleep(std.time.nanos(50000000))
+                    }
+                }
+                webview_shutdown(box_id)
                 true
             }
             window.run_with(
@@ -548,6 +1267,7 @@ pub fn run(
                 },
             )
             executor_request_stop(box_id)
+            let _ = std.tasks.Task.join_ok(move webview_task)
             let _ = std.tasks.Task.join_ok(move executor_task)
         }
         0u8
@@ -576,12 +1296,19 @@ pub fn main() -> u8 needs {
     }
     let use_fixtures = false
     let open_detail = false
+    let open_screen = ""
     for arg in std.os.args() {
         if arg == "--fixture" {
             use_fixtures = true
         }
         if arg == "--detail" {
             open_detail = true
+        }
+        if arg == "--settings" {
+            open_screen = "settings"
+        }
+        if arg == "--explore" {
+            open_screen = "explore"
         }
     }
     let now_unix = std.sys.Clock.wall().ns / 1000000000
@@ -607,7 +1334,10 @@ pub fn main() -> u8 needs {
             }
         }
     }
-    provide { std.tasks.PoolTasks, ui.WindowHost } {
+    provide {
+        std.tasks.PoolTasks, ui.WindowHost,
+        bluestar.platform.webview.Sys, bluestar.platform.webview.Live,
+    } {
         run(HostFacts {
             app_data: app_data.clone(),
             blu: bluestar.resolve_blu(os, app_data, now_unix),
@@ -619,6 +1349,7 @@ pub fn main() -> u8 needs {
             env: bluestar.launch_child_env(),
             use_fixtures: use_fixtures,
             open_detail: open_detail,
+            open_screen: open_screen,
         })
     }
 }
@@ -766,5 +1497,77 @@ test "gui executor queues intents, pumps a real session, applies outcome" {
         assert state.notice.contains("exited")
         assert state.cards[0].status == .Ready
         assert state.cards[0].playtime_seconds >= before
+    }
+}
+
+test "gui screen effects persist settings and add explore instance" {
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances")
+        let _ = try std.sys.write_text(
+            "/data/BlueStar/settings.json",
+            bluestar.storage.fixtures.SETTINGS_JSON,
+        )
+        let state = initial_state(.Some("/data/BlueStar"), true)
+        let box_id = executor_box_new(state.facts)
+        assert box_id != 0
+        let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+            box.app_data = "/data/BlueStar"
+            box.separator = "/"
+            true
+        })
+        bluestar.gui.home.apply(mut state, .Settings(.Toggle(.Animations)))
+        bluestar.gui.home.apply(mut state, .Explore(.AddInstance))
+        queue_screen_effects(mut state, box_id)
+        assert screen_pump(box_id) >= 2
+        apply_screen_results(mut state, box_id)
+        let saved = bluestar.storage.load_settings("/data/BlueStar/settings.json").settings
+        assert saved.animations_enabled
+        assert state.records.len() == 6
+        assert state.notice.contains("added to your library")
+    }
+}
+
+test "gui webview host without a runtime reports unavailable and close settles" {
+    provide { std.sys.MemFs, bluestar.platform.webview.NoWebView } {
+        let state = initial_state_host(HostFacts {
+            use_fixtures: true,
+            open_detail: true,
+        })
+        assert state.screen == .Detail
+        assert state.detail.present
+        let box_id = executor_box_new(state.facts)
+        assert box_id != 0
+        // Opening the store page records the request; the host
+        // drain answers honestly: no runtime in this layer, panel
+        // stays open with the fallback status, nothing faked.
+        let _ = on_with_executor(
+            mut state,
+            .Detail(.OpenStorePage),
+            ui.Cmds.new(),
+            box_id,
+        )
+        assert state.detail.webview_open
+        assert state.detail.webview_surface == "store"
+        // The webview task answers the intent; the next tick
+        // applies its outcome to the panel.
+        let _ = webview_pump_once(box_id)
+        let _ = on_with_executor(mut state, .WebViewTick, ui.Cmds.new(), box_id)
+        assert state.detail.webview_status.contains("unavailable")
+        assert !state.detail.webview_loading
+        assert state.notice.contains("unavailable")
+        // A poll tick neither retries the create nor closes it.
+        let _ = on_with_executor(mut state, .WebViewTick, ui.Cmds.new(), box_id)
+        assert state.detail.webview_open
+        assert state.detail.webview_status.contains("unavailable")
+        // Close settles the panel through the same host path.
+        let _ = on_with_executor(
+            mut state,
+            .Detail(.WebViewClose),
+            ui.Cmds.new(),
+            box_id,
+        )
+        assert !state.detail.webview_open
+        assert state.detail.webview_command == "close"
+        assert state.detail.webview_status == "closed"
     }
 }

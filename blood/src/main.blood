@@ -370,6 +370,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
     if gui_args.len() > 0 && gui_args[0] == "--gui" {
         let use_fixtures = false
         let open_detail = false
+    let open_screen = ""
         for arg in gui_args {
             if arg == "--fixture" {
                 use_fixtures = true
@@ -377,8 +378,17 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             if arg == "--detail" {
                 open_detail = true
             }
+            if arg == "--settings" {
+                open_screen = "settings"
+            }
+            if arg == "--explore" {
+                open_screen = "explore"
+            }
         }
-        return provide { std.tasks.PoolTasks, ui.WindowHost } {
+        return provide {
+            std.tasks.PoolTasks, ui.WindowHost,
+            bluestar.platform.webview.Sys, bluestar.platform.webview.Live,
+        } {
             bluestar.gui.main.run(bluestar.gui.main.HostFacts {
                 app_data: app_data.clone(),
                 blu: resolve_blu(os, app_data, now_unix),
@@ -390,6 +400,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
                 env: launch_child_env(),
                 use_fixtures: use_fixtures,
                 open_detail: open_detail,
+            open_screen: open_screen,
             })
         }
     }

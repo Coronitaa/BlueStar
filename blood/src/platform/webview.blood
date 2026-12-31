@@ -1,0 +1,1825 @@
+/// Embedded web surfaces (vía N): the Blood contract for the Steam
+/// Store, Steam Workshop, Nexus Mods and fixed mod-page browsers,
+/// replacing the .NET WebView2 windows (WebView2 stays, per Valen).
+///
+/// Three layers, deliberately separable so each is testable alone:
+///
+/// 1. Pure policy and wire formats: surface/download enums, config
+///    defaults, URLs, the lightweight browser arguments, tracker
+///    patterns, navigation decisions (`decide_navigation`), the
+///    injected bridge / slow-download scripts, and the JSON shapes
+///    (`config_json`, `command_json`, `parse_event`). No I/O, no FFI.
+/// 2. A shared event box: the native callback only parses one JSON
+///    event and queues it (bounded, 256); the GUI thread drains it
+///    and owns every decision, exactly like `depot_ffi`.
+/// 3. The native seam: `WebViewHost` (regular service) over the
+///    `bs_webview_*` C shim (`Sys`, extern, not shareable), with
+///    `Live` for hosts that link the shim and `NoWebView` for tests
+///    and hosts without it. `provide` of an extern service is only
+///    allowed at a `main`/`test` root, so callers hold `WebViewHost`
+///    and the root wires a layer, as with `DepotEngine`.
+///
+/// Honest status / gaps:
+/// - This file is only the Blood side. The C shim implementing
+///   `bs_webview_available/version/create/destroy/navigate/command/
+///   pump/last_error` (WebView2 on Windows, WKWebView/WebKitGTK
+///   elsewhere if ever) does not live here, and `package.blood`
+///   still has to declare those symbols plus the
+///   `bluestar_webview_event_cb` callback before `Live` can link.
+///   Until then `Live` is unverified against a real browser and
+///   `NoWebView` is the only layer exercised by tests.
+/// - Window parenting: `parent_handle` is reserved for the day
+///   `pkg/ui` exposes a native window handle (HWND). While it is 0
+///   the shim owns a top-level window of its own, positioned/sized
+///   from the config; embedding inside the BlueStar window, focus
+///   and z-order parity with .NET are not claimed.
+/// - Sessions persist in `profile_dir` (cookies and storage live
+///   there, like the .NET user-data folder), so a Nexus/Steam login
+///   survives restarts once done in this profile. Importing the
+///   existing .NET/WebView2 cookies is a gap: those cookies are
+///   DPAPI-protected on Windows and nothing here decrypts or
+///   migrates them. `SetCookie`/`CookieHas` only let the caller
+///   plant or probe cookies it already holds in plain form;
+///   otherwise the user logs in once in the new profile.
+/// - Navigation policy is pure Blood: the shim/GUI must ask
+///   `decide_navigation` (or mirror it) for every navigation and
+///   honour Allow/Cancel/Rewrite/CaptureNxm/External. Tracker
+///   blocking likewise depends on the shim applying
+///   `tracker_patterns()` when `block_trackers` is set; this file
+///   only ships the pattern list in `config_json`.
+/// - Secrets: an `nxm://` key/expires token and cookie values exist
+///   only inside in-memory JSON handed to the shim, never in logs
+///   or errors. `config_json` sanitizes nxm URLs to their manual
+///   page and redacts `key=`/`token=`-style query values, and
+///   `CaptureNxm` carries only the token-free manual URL.
+namespace bluestar.platform.webview
+
+/// Which embedded browser surface a config/decision belongs to.
+@derive(Copy, Eq, Show)
+pub enum Surface {
+    Store
+    Workshop
+    Nexus
+    ModPage
+}
+
+/// Stable lowercase surface id used in JSON and diagnostics.
+pub fn Surface.id(surface: Surface) -> str {
+    match surface {
+        .Store => "store"
+        .Workshop => "workshop"
+        .Nexus => "nexus"
+        .ModPage => "mod_page"
+    }
+}
+
+/// What the shim does with browser downloads: `Block` cancels them
+/// (fixed mod page), `Handle` lets the host own the download flow
+/// (Nexus, so mod files land in `download_dir` under host control),
+/// `Default` leaves the browser's own behaviour (Store/Workshop).
+@derive(Copy, Eq, Show)
+pub enum DownloadMode {
+    Block
+    Handle
+    Default
+}
+
+/// Stable lowercase download-mode id used in JSON.
+pub fn DownloadMode.id(mode: DownloadMode) -> str {
+    match mode {
+        .Block => "block"
+        .Handle => "handle"
+        .Default => "default"
+    }
+}
+
+/// One web surface's full configuration, as handed to the shim via
+/// `config_json`. Defaults are the generic surface; `default_config`
+/// fills the per-surface values. `parent_handle` 0 means the shim
+/// creates its own window (see module header). `background_color`
+/// is ARGB (`0xAARRGGBB`) painted before first load so the window
+/// does not flash white. `browser_executable_folder` blank means
+/// the system WebView2 runtime; `user_agent` blank means the
+/// runtime default.
+@derive(Eq, Show)
+pub struct Config {
+    pub surface: Surface = .Store
+    pub title: str = ""
+    pub profile_dir: str = ""
+    pub cache_dir: str = ""
+    pub download_dir: str = ""
+    pub initial_url: str = ""
+    pub parent_handle: u64 = 0
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub width: u32 = 1100
+    pub height: u32 = 720
+    pub visible: bool = true
+    pub block_trackers: bool = true
+    pub game_domain: str = ""
+    pub fixed_url: str = ""
+    pub download_mode: DownloadMode = .Default
+    pub browser_executable_folder: str = ""
+    pub additional_browser_arguments: str = ""
+    pub language: str = "en"
+    pub user_agent: str = ""
+    pub background_color: u32 = 0xFF101820
+}
+
+priv fn lower(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+priv fn find_opt(text: str, needle: str) -> Option<u64> {
+    try { .Some(text.find(needle)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn join_or_leaf(os: bluestar.platform.TargetOs, dir: str, leaf: str) -> str {
+    if dir.trim().len() == 0 {
+        return leaf.clone()
+    }
+    bluestar.platform.join_path(os, dir, leaf)
+}
+
+priv fn title_for(surface: Surface) -> str {
+    match surface {
+        .Store => "Steam Store"
+        .Workshop => "Steam Workshop"
+        .Nexus => "Nexus Mods"
+        .ModPage => "Mod Page"
+    }
+}
+
+/// Steam Store page for an app.
+pub fn store_url(app_id: u64) -> str {
+    "https://store.steampowered.com/app/${app_id}/"
+}
+
+/// Steam Workshop browse page for an app.
+pub fn workshop_url(app_id: u64) -> str {
+    "https://steamcommunity.com/app/${app_id}/workshop/"
+}
+
+/// Nexus Mods game subsite for a game domain
+/// (e.g. `skyrimspecialedition`).
+pub fn nexus_url(game_domain: str) -> str {
+    let domain = lower(game_domain.trim().clone()).replace("/", "")
+    "https://www.nexusmods.com/${domain}/mods"
+}
+
+/// The .NET lightweight browser arguments: no background networking,
+/// component updates, sync or first-run UI, QUIC on, a bounded
+/// 100 MiB disk cache, and the heavyweight Edge features off. One
+/// argument per element; `default_config` joins them with spaces
+/// into `additional_browser_arguments`.
+pub fn lightweight_browser_arguments() -> Vec<str> {
+    [
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-domain-reliability",
+        "--disable-sync",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--enable-quic",
+        "--disk-cache-size=104857600",
+        "--disable-features=msEdgeSmartScreen,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion,Translate,InterestFeedContentSuggestions,msEdgeAccountConsistency",
+    ]
+}
+
+/// Tracker/analytics URL patterns blocked when `block_trackers` is
+/// set, in the wildcard shape WebView2 resource filters accept.
+/// The shim applies them; this list is the .NET-relevado set.
+pub fn tracker_patterns() -> Vec<str> {
+    [
+        "*://*.google-analytics.com/*",
+        "*://*.googletagmanager.com/*",
+        "*://*.doubleclick.net/*",
+        "*://*.googlesyndication.com/*",
+        "*://*.googleadservices.com/*",
+        "*://analytics.google.com/*",
+        "*://*.facebook.net/*",
+        "*://connect.facebook.net/*",
+        "*://*.facebook.com/tr/*",
+        "*://analytics.twitter.com/*",
+        "*://*.ads-twitter.com/*",
+        "*://bat.bing.com/*",
+        "*://*.clarity.ms/*",
+        "*://*.hotjar.com/*",
+        "*://*.hotjar.io/*",
+        "*://*.segment.io/*",
+        "*://*.segment.com/*",
+        "*://*.mixpanel.com/*",
+        "*://*.amplitude.com/*",
+        "*://*.fullstory.com/*",
+        "*://*.mouseflow.com/*",
+        "*://*.crazyegg.com/*",
+        "*://*.quantserve.com/*",
+        "*://*.scorecardresearch.com/*",
+        "*://*.newrelic.com/*",
+        "*://*.nr-data.net/*",
+        "*://*.sentry.io/*",
+        "*://*.bugsnag.com/*",
+        "*://*.loggly.com/*",
+        "*://*.cloudflareinsights.com/*",
+        "*://*.matomo.cloud/*",
+        "*://*.plausible.io/*",
+        "*://*.adnxs.com/*",
+        "*://*.amazon-adsystem.com/*",
+        "*://*.criteo.com/*",
+        "*://*.taboola.com/*",
+        "*://*.outbrain.com/*",
+        "*://*.yieldmo.com/*",
+        "*://*.sharethis.com/*",
+        "*://*.addthis.com/*",
+    ]
+}
+
+/// Parsed http/https URL pieces the policy needs. `host` is
+/// lowercased without port/userinfo/trailing dot; `path` always
+/// starts with `/`.
+priv struct ParsedUrl {
+    pub scheme: str
+    pub host: str
+    pub path: str
+    pub query: str
+}
+
+/// Lowercase scheme of a URL (`nxm`, `https`, ...), empty when the
+/// text has no valid `scheme:` prefix.
+priv fn scheme_of(url: str) -> str {
+    let text = url.trim().clone()
+    let colon = find_opt(text, ":")
+    if colon is .None {
+        return ""
+    }
+    let at = colon ?? 0
+    if at == 0 {
+        return ""
+    }
+    for i in 0..at {
+        let byte = text.byte(i)
+        let ok = (byte >= 97 && byte <= 122) || (byte >= 65 && byte <= 90)
+            || (i > 0 && ((byte >= 48 && byte <= 57) || byte == 43 || byte == 45 || byte == 46))
+        if !ok {
+            return ""
+        }
+    }
+    lower(text[0..at].clone())
+}
+
+priv fn parse_http_url(url: str) -> Option<ParsedUrl> {
+    let text = url.trim().clone()
+    let scheme = scheme_of(text)
+    if scheme != "http" && scheme != "https" {
+        return .None
+    }
+    let rest_at = scheme.len() + 3
+    if text.len() <= rest_at || text[scheme.len()..rest_at] != "://" {
+        return .None
+    }
+    let rest = text[rest_at..text.len()].clone()
+    let cut = rest.len()
+    for marker in ["/", "?", "#"] {
+        let at = find_opt(rest, marker)
+        if at is .Some(found) && found < cut {
+            cut = found
+        }
+    }
+    let authority = rest[0..cut].clone()
+    let remainder = rest[cut..rest.len()].clone()
+    let hostport = authority.clone()
+    let userinfo_at = find_opt(authority, "@")
+    if userinfo_at is .Some(at) {
+        hostport = authority[at + 1..authority.len()].clone()
+    }
+    let host = hostport.clone()
+    if hostport.starts_with("[") {
+        let close = find_opt(hostport, "]")
+        if close is .None {
+            return .None
+        }
+        host = hostport[1..close ?? 0].clone()
+    } else {
+        let colon = find_opt(hostport, ":")
+        if colon is .Some(at) {
+            host = hostport[0..at].clone()
+        }
+    }
+    host = lower(host)
+    loop {
+        if host.len() > 0 && host.ends_with(".") {
+            host = host[0..host.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    if host.len() == 0 || host.contains(" ") {
+        return .None
+    }
+    let path = "/"
+    let query = ""
+    if remainder.starts_with("/") {
+        let path_cut = remainder.len()
+        for marker in ["?", "#"] {
+            let at = find_opt(remainder, marker)
+            if at is .Some(found) && found < path_cut {
+                path_cut = found
+            }
+        }
+        path = remainder[0..path_cut].clone()
+        if path_cut < remainder.len() && remainder[path_cut..path_cut + 1] == "?" {
+            let tail = remainder[path_cut + 1..remainder.len()].clone()
+            let hash = find_opt(tail, "#") ?? tail.len()
+            query = tail[0..hash].clone()
+        }
+    } else if remainder.starts_with("?") {
+        let tail = remainder[1..remainder.len()].clone()
+        let hash = find_opt(tail, "#") ?? tail.len()
+        query = tail[0..hash].clone()
+    }
+    .Some(ParsedUrl { scheme: scheme, host: host, path: path, query: query })
+}
+
+priv fn path_segments(path: str) -> Vec<str> {
+    let segments: Vec<str> = []
+    for part in path.split("/") {
+        if part.len() > 0 {
+            segments.push(lower(part))
+        }
+    }
+    move segments
+}
+
+priv fn segment_at(segments: Vec<str>, index: u64) -> str {
+    if index < segments.len() {
+        return segments[index].clone()
+    }
+    ""
+}
+
+priv fn normalize_domain(game_domain: str) -> str {
+    let domain = lower(game_domain.trim().clone())
+    loop {
+        if domain.starts_with("/") {
+            domain = domain[1..domain.len()].clone()
+        } else if domain.ends_with("/") {
+            domain = domain[0..domain.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    move domain
+}
+
+priv fn domain_from_nexus_url(url: str) -> str {
+    let parsed = parse_http_url(url)
+    if parsed is .None {
+        return ""
+    }
+    let value = parsed ?? ParsedUrl { scheme: "", host: "", path: "/", query: "" }
+    if value.host != "nexusmods.com" && value.host != "www.nexusmods.com" {
+        return ""
+    }
+    let segments = path_segments(value.path)
+    let first = segment_at(segments, 0)
+    if first == "games" {
+        return segment_at(segments, 1)
+    }
+    match first {
+        "" | "captcha" | "consent" | "sso" | "auth" | "profile" | "api"
+        | "ajax" | "assets" | "static" | "media" | "download" | "downloads"
+        | "cdn" | "content" | "users" | "account" | "login" => ""
+        _ => first
+    }
+}
+
+/// Per-surface default config rooted at the BlueStar app-data
+/// directory: persistent profile in `webview/`, cache in
+/// `webview-cache/`, handled downloads in `nexus_downloads/`,
+/// 1100x720 visible, trackers blocked, lightweight arguments,
+/// English. Nexus handles downloads, the fixed mod page blocks
+/// them, Store/Workshop keep the browser default. Backgrounds are
+/// the .NET surface colours (Nexus slate, mod page near-black,
+/// generic dark) so first paint matches the page.
+pub fn default_config(
+    surface: Surface,
+    os: bluestar.platform.TargetOs,
+    app_data: str,
+    initial_url: str,
+) -> Config {
+    let download_mode: DownloadMode = match surface {
+        .Nexus => .Handle
+        .ModPage => .Block
+        .Store | .Workshop => .Default
+    }
+    let background: u32 = match surface {
+        .Nexus => 0xFF1B2838
+        .ModPage => 0xFF121824
+        .Store | .Workshop => 0xFF101820
+    }
+    Config {
+        surface: surface,
+        title: title_for(surface),
+        profile_dir: join_or_leaf(os, app_data, "webview"),
+        cache_dir: join_or_leaf(os, app_data, "webview-cache"),
+        download_dir: join_or_leaf(os, app_data, "nexus_downloads"),
+        initial_url: initial_url.clone(),
+        width: 1100,
+        height: 720,
+        visible: true,
+        block_trackers: true,
+        game_domain: domain_from_nexus_url(initial_url),
+        fixed_url: if surface is .ModPage { initial_url.clone() } else { "" },
+        download_mode: download_mode,
+        additional_browser_arguments: std.text.join(lightweight_browser_arguments(), " "),
+        language: "en",
+        background_color: background,
+    }
+}
+
+/// True for `nxm://`, `vortex://` and `nxm-protocol://` links
+/// (scheme match is case-insensitive). Shape is not validated
+/// here; `nxm_manual_url` / `decide_navigation` do that.
+pub fn is_nxm_url(url: str) -> bool {
+    match scheme_of(url) {
+        "nxm" | "vortex" | "nxm-protocol" => true
+        _ => false
+    }
+}
+
+priv struct NxmParts {
+    pub game_domain: str
+    pub mod_id: u64
+    pub file_id: u64
+}
+
+/// Parses the routing part of an nxm link
+/// (`{domain}/mods/{mod_id}/files/{file_id}`) without requiring
+/// the ephemeral `key`/`expires` query and without retaining it:
+/// the token never enters the returned value, so nothing built
+/// from it can leak the token into a log or error.
+priv fn parse_nxm_parts(url: str) -> Option<NxmParts> {
+    if !is_nxm_url(url) {
+        return .None
+    }
+    let text = url.trim().clone()
+    let scheme_end = find_opt(text, "://")
+    if scheme_end is .None {
+        return .None
+    }
+    let rest = text[(scheme_end ?? 0) + 3..text.len()].clone()
+    let cut = rest.len()
+    for marker in ["?", "#"] {
+        let at = find_opt(rest, marker)
+        if at is .Some(found) && found < cut {
+            cut = found
+        }
+    }
+    let segments = path_segments(rest[0..cut].clone())
+    if segments.len() != 5 || segment_at(segments, 1) != "mods"
+        || segment_at(segments, 3) != "files" {
+        return .None
+    }
+    let domain = segment_at(segments, 0)
+    if domain.len() == 0 {
+        return .None
+    }
+    for i in 0..domain.len() {
+        let byte = domain.byte(i)
+        let ok = (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57)
+            || byte == 45 || byte == 95
+        if !ok {
+            return .None
+        }
+    }
+    let mod_id = bluestar.storage.parse_decimal_u64(segment_at(segments, 2))
+    let file_id = bluestar.storage.parse_decimal_u64(segment_at(segments, 4))
+    if mod_id is .None || file_id is .None || (mod_id ?? 0) == 0 || (file_id ?? 0) == 0 {
+        return .None
+    }
+    .Some(NxmParts {
+        game_domain: domain,
+        mod_id: mod_id ?? 0,
+        file_id: file_id ?? 0,
+    })
+}
+
+/// Token-free manual-download page for an nxm link:
+/// `https://www.nexusmods.com/{domain}/mods/{mod_id}?tab=files&file_id={file_id}`.
+/// `None` when the link does not parse; `key`/`expires` are
+/// neither required nor echoed.
+pub fn nxm_manual_url(url: str) -> Option<str> {
+    let parts = parse_nxm_parts(url)
+    if parts is .None {
+        return .None
+    }
+    let value = parts ?? NxmParts { game_domain: "", mod_id: 0, file_id: 0 }
+    .Some(
+        "https://www.nexusmods.com/${value.game_domain}/mods/${value.mod_id}?tab=files&file_id=${value.file_id}",
+    )
+}
+
+/// Rewrites the Nexus Mod Manager flag `nmm=1` to `nmm=0` so the
+/// site serves the browser (slow/manual) download flow instead of
+/// handing off to an external manager. Only the exact query pair
+/// is touched (`nmm=10` and path text are left alone); fragment
+/// and other parameters keep their order.
+pub fn rewrite_nmm(url: str) -> str {
+    let text = url.trim().clone()
+    let hash = find_opt(text, "#") ?? text.len()
+    let base = text[0..hash].clone()
+    let fragment = text[hash..text.len()].clone()
+    let query_at = find_opt(base, "?")
+    if query_at is .None {
+        return move text
+    }
+    let at = query_at ?? 0
+    let head = base[0..at].clone()
+    let query = base[at + 1..base.len()].clone()
+    let pairs: Vec<str> = []
+    for pair in query.split("&") {
+        if pair == "nmm=1" {
+            pairs.push("nmm=0")
+        } else {
+            pairs.push(pair.clone())
+        }
+    }
+    "${head}?${std.text.join(pairs, "&")}${fragment}"
+}
+
+priv fn host_is_or_subdomain(host: str, domain: str) -> bool {
+    host == domain || host.ends_with(".${domain}")
+}
+
+/// True when a URL may load inside the Nexus surface for
+/// `game_domain`: the game's own subsite (`/{domain}/...` or
+/// `/games/{domain}/...`), Nexus infrastructure (CDN/static/media/
+/// download/api/ajax/assets/content/auth/profile/sso/users and the
+/// matching subdomains), captcha and consent endpoints, and the
+/// SSO providers Nexus delegates login to (Google, Discord, Steam,
+/// Apple, GitHub) restricted to their login paths. Another game's
+/// subsite and every other host are rejected.
+pub fn allowed_nexus_url(url: str, game_domain: str) -> bool {
+    let parsed = parse_http_url(url)
+    if parsed is .None {
+        return false
+    }
+    let value = parsed ?? ParsedUrl { scheme: "", host: "", path: "/", query: "" }
+    let host = value.host.clone()
+    let path = lower(value.path.clone())
+    let domain = normalize_domain(game_domain)
+
+    if host == "nexusmods.com" || host == "www.nexusmods.com" {
+        let segments = path_segments(value.path)
+        if segments.len() == 0 {
+            return true
+        }
+        let first = segment_at(segments, 0)
+        if domain.len() > 0 && first == domain {
+            return true
+        }
+        if first == "games" {
+            return domain.len() > 0 && segment_at(segments, 1) == domain
+        }
+        return match first {
+            "captcha" | "consent" | "sso" | "auth" | "login" | "logout"
+            | "register" | "profile" | "users" | "account" | "api" | "ajax"
+            | "assets" | "static" | "media" | "download" | "downloads"
+            | "cdn" | "content" | "files" | "images" | "image" | "css"
+            | "js" | "fonts" | "favicon.ico" | "robots.txt" | "search"
+            | "news" | "support" | "help" | "about" | "premium" | "vortex"
+            | "collections" => true
+            _ => false
+        }
+    }
+    if host.ends_with(".nexusmods.com") {
+        let label = host[0..host.len() - 14].clone()
+        return match label {
+            "cdn" | "static" | "staticdelivery" | "media" | "download"
+            | "downloads" | "api" | "ajax" | "assets" | "content" | "auth"
+            | "profile" | "sso" | "users" | "files" | "images" | "help"
+            | "support" | "consent" | "captcha" => true
+            _ => label.ends_with("-files") || label.ends_with("-cdn")
+                || label.contains("download")
+        }
+    }
+
+    // Captcha / consent infrastructure.
+    if host_is_or_subdomain(host, "hcaptcha.com")
+        || host == "recaptcha.net" || host == "www.recaptcha.net"
+        || host == "www.gstatic.com" || host == "challenges.cloudflare.com"
+        || host == "cdn.cookielaw.org" || host_is_or_subdomain(host, "onetrust.com") {
+        return true
+    }
+    // SSO providers, login paths only.
+    if host == "accounts.google.com" || host == "consent.google.com" {
+        return true
+    }
+    if host == "www.google.com" {
+        return path.starts_with("/recaptcha") || path.starts_with("/consent")
+            || path.starts_with("/accounts")
+    }
+    if host_is_or_subdomain(host, "discord.com")
+        || host_is_or_subdomain(host, "discordapp.com") {
+        return path.starts_with("/oauth2") || path.starts_with("/login")
+    }
+    if host == "steamcommunity.com" || host == "www.steamcommunity.com" {
+        return path.starts_with("/openid") || path.starts_with("/login")
+    }
+    if host == "login.steampowered.com" {
+        return true
+    }
+    if host == "store.steampowered.com" {
+        return path.starts_with("/openid") || path.starts_with("/login")
+    }
+    if host == "appleid.apple.com" || host == "idmsa.apple.com" {
+        return true
+    }
+    if host == "github.com" {
+        return path.starts_with("/login") || path.starts_with("/session")
+            || path.starts_with("/oauth")
+    }
+    false
+}
+
+/// What the host must do with one navigation request.
+/// `CaptureNxm` carries only token-free routing data plus the
+/// manual page; the original nxm token stays with the caller that
+/// received the link and is never reproduced here.
+@derive(Eq, Show)
+pub enum Decision {
+    Allow
+    Cancel { reason: str }
+    Rewrite { url: str }
+    CaptureNxm { manual_url: str, game_domain: str, mod_id: u64, file_id: u64 }
+    External { scheme: str }
+}
+
+priv fn normalize_host(host: str) -> str {
+    if host.starts_with("www.") {
+        return host[4..host.len()].clone()
+    }
+    host.clone()
+}
+
+priv fn normalize_path(path: str) -> str {
+    let normalized = path.clone()
+    loop {
+        if normalized.len() > 1 && normalized.ends_with("/") {
+            normalized = normalized[0..normalized.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    move normalized
+}
+
+/// Pure navigation policy for every surface:
+///
+/// - nxm/vortex/nxm-protocol links are captured on Nexus/ModPage
+///   (token-free `CaptureNxm`; an unparseable one is cancelled,
+///   never handed out with its token) and external on
+///   Store/Workshop.
+/// - `about:`/`data:`/`blob:`/`javascript:` always load; any other
+///   non-http(s) scheme is external.
+/// - Nexus rewrites `nmm=1` to `nmm=0` and then requires
+///   `allowed_nexus_url` for `game_domain`.
+/// - ModPage loads anything http(s) until the fixed page has
+///   loaded (`initial_loaded`), then only the same host (ignoring
+///   `www.`) and same path as `fixed_url` (query may differ).
+/// - Store/Workshop load any http(s) URL.
+pub fn decide_navigation(
+    surface: Surface,
+    url: str,
+    game_domain: str,
+    fixed_url: str,
+    initial_loaded: bool,
+) -> Decision {
+    let text = url.trim().clone()
+    if text.len() == 0 {
+        return .Cancel { reason: "invalid_url" }
+    }
+    let scheme = scheme_of(text)
+    if scheme.len() == 0 {
+        return .Cancel { reason: "invalid_url" }
+    }
+    if is_nxm_url(text) {
+        if surface is .Nexus || surface is .ModPage {
+            let parts = parse_nxm_parts(text)
+            if parts is .None {
+                return .Cancel { reason: "invalid_nxm_url" }
+            }
+            let value = parts ?? NxmParts { game_domain: "", mod_id: 0, file_id: 0 }
+            return .CaptureNxm {
+                manual_url: nxm_manual_url(text) ?? "",
+                game_domain: value.game_domain.clone(),
+                mod_id: value.mod_id,
+                file_id: value.file_id,
+            }
+        }
+        return .External { scheme: scheme }
+    }
+    match scheme {
+        "about" | "data" | "blob" | "javascript" => return .Allow
+        "http" | "https" => {}
+        _ => return .External { scheme: scheme }
+    }
+    if parse_http_url(text) is .None {
+        return .Cancel { reason: "invalid_url" }
+    }
+    match surface {
+        .Store | .Workshop => .Allow
+        .Nexus => {
+            let rewritten = rewrite_nmm(text)
+            if !allowed_nexus_url(rewritten, game_domain) {
+                return .Cancel { reason: "nexus_url_not_allowed" }
+            }
+            if rewritten != text {
+                return .Rewrite { url: rewritten }
+            }
+            .Allow
+        }
+        .ModPage => {
+            if !initial_loaded {
+                return .Allow
+            }
+            let target = parse_http_url(text)
+            let fixed = parse_http_url(fixed_url)
+            if target is .None || fixed is .None {
+                return .Cancel { reason: "mod_page_navigation_restricted" }
+            }
+            let target_value = target
+                ?? ParsedUrl { scheme: "", host: "", path: "/", query: "" }
+            let fixed_value = fixed
+                ?? ParsedUrl { scheme: "", host: "", path: "/", query: "" }
+            if normalize_host(target_value.host) == normalize_host(fixed_value.host)
+                && normalize_path(target_value.path) == normalize_path(fixed_value.path) {
+                return .Allow
+            }
+            .Cancel { reason: "mod_page_navigation_restricted" }
+        }
+    }
+}
+
+/// Script injected on every page: exposes
+/// `window.BlueStar.postMessage(message)` to page code, forwarding
+/// strings (objects are JSON-stringified) to the host through
+/// WebView2's `window.chrome.webview.postMessage` when present,
+/// else WKWebView's `window.webkit.messageHandlers.bluestar`.
+/// Returns false when neither bridge exists instead of throwing.
+pub fn bridge_script() -> str {
+    "(function(){window.BlueStar=window.BlueStar||{};if(window.BlueStar.postMessage){return;}window.BlueStar.postMessage=function(message){var payload=typeof message==='string'?message:JSON.stringify(message);if(window.chrome&&window.chrome.webview&&window.chrome.webview.postMessage){window.chrome.webview.postMessage(payload);return true;}if(window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.bluestar){window.webkit.messageHandlers.bluestar.postMessage(payload);return true;}return false;};})();"
+}
+
+/// Script for the Nexus manual-download page: clicks
+/// `#slowDownloadButton` every 250 ms, up to 20 attempts, matching
+/// the .NET slow-download automation.
+pub fn slow_download_script() -> str {
+    "(function(){var attempts=0;var timer=setInterval(function(){attempts+=1;var button=document.querySelector('#slowDownloadButton');if(button){button.click();}if(attempts>=20){clearInterval(timer);}},250);})();"
+}
+
+/// One host-to-browser command, serialized by `command_json`.
+/// `ExecuteScript`/`CookieHas` carry a caller-chosen `request_id`
+/// echoed back in the resulting event. `SetCookie.value` is a
+/// secret: it exists only inside the in-memory command JSON handed
+/// to the shim and must never be logged.
+@derive(Eq, Show)
+pub enum Command {
+    Back
+    Forward
+    Reload
+    Stop
+    Focus
+    ExecuteScript { script: str, request_id: u64 }
+    PostMessage { json: str }
+    SetBounds { x: i32, y: i32, width: u32, height: u32, visible: bool }
+    SetVisible { visible: bool }
+    SetLowMemory { enabled: bool }
+    SetCookie {
+        name: str,
+        value: str,
+        domain: str,
+        path: str,
+        secure: bool,
+        http_only: bool,
+        expires_unix: u64,
+    }
+    ClearCookies
+    CookieHas { uri: str, name: str, request_id: u64 }
+}
+
+priv fn json_escape(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\"")
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        match byte {
+            34 => out.push_str("\\\"")
+            92 => out.push_str("\\\\")
+            8 => out.push_str("\\b")
+            9 => out.push_str("\\t")
+            10 => out.push_str("\\n")
+            12 => out.push_str("\\f")
+            13 => out.push_str("\\r")
+            _ => {
+                if byte < 32 {
+                    out.push_str("\\u00")
+                    let hi = byte / 16
+                    let lo = byte % 16
+                    out.push_byte(if hi < 10 { 48 + hi } else { 87 + hi })
+                    out.push_byte(if lo < 10 { 48 + lo } else { 87 + lo })
+                } else {
+                    out.push_byte(byte)
+                }
+            }
+        }
+    }
+    out.push_str("\"")
+    match (try out.to_str()) {
+        .Ok(escaped) => escaped
+        .Err(_) => "\"\""
+    }
+}
+
+priv fn json_str_array(items: Vec<str>) -> str {
+    let escaped: Vec<str> = []
+    for item in items {
+        escaped.push(json_escape(item))
+    }
+    "[${std.text.join(escaped, ",")}]"
+}
+
+/// URL safe to embed in config JSON: an nxm link becomes its
+/// token-free manual page (or empty when unparseable), and
+/// `key=`/`token=`-style query values are redacted. The shim only
+/// ever needs the page to load, never a download token.
+priv fn sanitize_url_for_json(url: str) -> str {
+    if is_nxm_url(url) {
+        return nxm_manual_url(url) ?? ""
+    }
+    let text = url.trim().clone()
+    let hash = find_opt(text, "#") ?? text.len()
+    let base = text[0..hash].clone()
+    let fragment = text[hash..text.len()].clone()
+    let query_at = find_opt(base, "?")
+    if query_at is .None {
+        return move text
+    }
+    let at = query_at ?? 0
+    let head = base[0..at].clone()
+    let query = base[at + 1..base.len()].clone()
+    let pairs: Vec<str> = []
+    for pair in query.split("&") {
+        let eq = find_opt(pair, "=")
+        let name = if eq is .Some(found) { lower(pair[0..found].clone()) } else { lower(pair.clone()) }
+        match name {
+            "key" | "token" | "api_key" | "access_token" | "auth" | "expires" => {
+                pairs.push("${name}=redacted")
+            }
+            _ => pairs.push(pair.clone())
+        }
+    }
+    "${head}?${std.text.join(pairs, "&")}${fragment}"
+}
+
+/// The `bs_webview_create`/`bs_webview_available` config document:
+/// `version: 1` plus every config field in snake_case, UTF-8 with
+/// JSON escaping, plus the tracker pattern list (empty when
+/// blocking is off) and the two injected scripts so the shim needs
+/// no second channel for them. URLs are sanitized (see
+/// `sanitize_url_for_json`); no nxm token can appear here.
+pub fn config_json(config: Config) -> str {
+    let fields: Vec<str> = []
+    fields.push("\"version\":1")
+    fields.push("\"surface\":${json_escape(config.surface.id())}")
+    fields.push("\"title\":${json_escape(config.title)}")
+    fields.push("\"profile_dir\":${json_escape(config.profile_dir)}")
+    fields.push("\"cache_dir\":${json_escape(config.cache_dir)}")
+    fields.push("\"download_dir\":${json_escape(config.download_dir)}")
+    fields.push("\"initial_url\":${json_escape(sanitize_url_for_json(config.initial_url))}")
+    fields.push("\"parent_handle\":${config.parent_handle}")
+    fields.push("\"x\":${config.x}")
+    fields.push("\"y\":${config.y}")
+    fields.push("\"width\":${config.width}")
+    fields.push("\"height\":${config.height}")
+    fields.push("\"visible\":${config.visible}")
+    fields.push("\"block_trackers\":${config.block_trackers}")
+    fields.push("\"game_domain\":${json_escape(config.game_domain)}")
+    fields.push("\"fixed_url\":${json_escape(sanitize_url_for_json(config.fixed_url))}")
+    fields.push("\"download_mode\":${json_escape(config.download_mode.id())}")
+    fields.push(
+        "\"browser_executable_folder\":${json_escape(config.browser_executable_folder)}",
+    )
+    fields.push(
+        "\"additional_browser_arguments\":${json_escape(config.additional_browser_arguments)}",
+    )
+    fields.push("\"language\":${json_escape(config.language)}")
+    fields.push("\"user_agent\":${json_escape(config.user_agent)}")
+    fields.push("\"background_color\":${config.background_color}")
+    let patterns: Vec<str> = if config.block_trackers { tracker_patterns() } else { [] }
+    fields.push("\"tracker_patterns\":${json_str_array(patterns)}")
+    fields.push("\"bridge_script\":${json_escape(bridge_script())}")
+    fields.push("\"slow_download_script\":${json_escape(slow_download_script())}")
+    "{${std.text.join(fields, ",")}}"
+}
+
+/// The `bs_webview_command` document: `version: 1`, a snake_case
+/// `command` name and that command's fields. `PostMessage.json`
+/// travels as an escaped string, exactly as the page bridge would
+/// deliver it. A `SetCookie` value appears here and nowhere else;
+/// callers must never log the result.
+pub fn command_json(command: Command) -> str {
+    match command {
+        .Back => "{\"version\":1,\"command\":\"back\"}"
+        .Forward => "{\"version\":1,\"command\":\"forward\"}"
+        .Reload => "{\"version\":1,\"command\":\"reload\"}"
+        .Stop => "{\"version\":1,\"command\":\"stop\"}"
+        .Focus => "{\"version\":1,\"command\":\"focus\"}"
+        .ExecuteScript { script: script_text, request_id: req_id } =>
+            "{\"version\":1,\"command\":\"execute_script\",\"script\":${json_escape(script_text)},\"request_id\":${req_id}}"
+        .PostMessage { json: payload } =>
+            "{\"version\":1,\"command\":\"post_message\",\"json\":${json_escape(payload)}}"
+        .SetBounds { x: bx, y: by, width: bw, height: bh, visible: bvisible } =>
+            "{\"version\":1,\"command\":\"set_bounds\",\"x\":${bx},\"y\":${by},\"width\":${bw},\"height\":${bh},\"visible\":${bvisible}}"
+        .SetVisible { visible: flag } =>
+            "{\"version\":1,\"command\":\"set_visible\",\"visible\":${flag}}"
+        .SetLowMemory { enabled: flag } =>
+            "{\"version\":1,\"command\":\"set_low_memory\",\"enabled\":${flag}}"
+        .SetCookie {
+            name: cookie_name,
+            value: cookie_value,
+            domain: cookie_domain,
+            path: cookie_path,
+            secure: cookie_secure,
+            http_only: cookie_http_only,
+            expires_unix: cookie_expires,
+        } =>
+            "{\"version\":1,\"command\":\"set_cookie\",\"name\":${json_escape(cookie_name)},\"value\":${json_escape(cookie_value)},\"domain\":${json_escape(cookie_domain)},\"path\":${json_escape(cookie_path)},\"secure\":${cookie_secure},\"http_only\":${cookie_http_only},\"expires_unix\":${cookie_expires}}"
+        .ClearCookies => "{\"version\":1,\"command\":\"clear_cookies\"}"
+        .CookieHas { uri: cookie_uri, name: cookie_name, request_id: req_id } =>
+            "{\"version\":1,\"command\":\"cookie_has\",\"uri\":${json_escape(cookie_uri)},\"name\":${json_escape(cookie_name)},\"request_id\":${req_id}}"
+    }
+}
+
+/// One shim-to-host event. `kind` names it (`navigated`,
+/// `title_changed`, `message`, `script_result`, `cookie_result`,
+/// `download_started`, `download_progress`, `download_completed`,
+/// `nxm_captured`, `external`, `error`, `closed`, ...); only the
+/// fields that kind carries are filled, the rest stay default.
+/// `json` is the page-bridge payload as a string; `present` is the
+/// `CookieHas` answer; the nxm fields mirror `CaptureNxm` and are
+/// token-free by construction.
+@derive(Eq, Show)
+pub struct Event {
+    pub kind: str = ""
+    pub handle: u64 = 0
+    pub url: str = ""
+    pub title: str = ""
+    pub message: str = ""
+    pub code: str = ""
+    pub request_id: u64 = 0
+    pub path: str = ""
+    pub bytes_received: u64 = 0
+    pub total_bytes: u64 = 0
+    pub success: bool = false
+    pub present: bool = false
+    pub json: str = ""
+    pub scheme: str = ""
+    pub game_domain: str = ""
+    pub mod_id: u64 = 0
+    pub file_id: u64 = 0
+    pub manual_url: str = ""
+}
+
+/// Parses one callback event JSON object. Unknown fields are
+/// skipped (syntax still checked), absent fields keep defaults,
+/// duplicate keys resolve last-wins, and a non-string `json`
+/// payload is dropped rather than failing the event. `kind` is
+/// required and must be non-empty; a wrong-typed known field,
+/// malformed JSON or a non-object root answers `None` so a stray
+/// event cannot break the GUI loop.
+pub fn parse_event(text: str) -> Option<Event> {
+    let trimmed = text.trim().clone()
+    if !trimmed.starts_with("{") {
+        return .None
+    }
+    let role = "webview event"
+    let object = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    let event = Event {}
+    let parsed: Option<Event> = try {
+        bluestar.storage.expect_object(role, object)?
+        loop {
+            let entry = bluestar.storage.next_field(role, mut object)?
+            if entry is .None {
+                break
+            }
+            if entry is .Some(pair) {
+                let key = bluestar.storage.field_key(role, pair)?
+                match key {
+                    "kind" => event.kind = bluestar.storage.as_str(role, key, pair.value)?
+                    "handle" => event.handle = bluestar.storage.as_u64(role, key, pair.value)?
+                    "url" => event.url = bluestar.storage.as_str(role, key, pair.value)?
+                    "title" => event.title = bluestar.storage.as_str(role, key, pair.value)?
+                    "message" => {
+                        event.message = bluestar.storage.as_str(role, key, pair.value)?
+                    }
+                    "code" => {
+                        let kind = bluestar.storage.value_kind(role, pair.value)?
+                        if kind is .Str {
+                            event.code = bluestar.storage.as_str(role, key, pair.value)?
+                        } else if kind is .Number {
+                            event.code = "${bluestar.storage.as_i64(role, key, pair.value)?}"
+                        } else {
+                            let skipped = pair.value
+                            bluestar.storage.skip_value(role, mut skipped)?
+                        }
+                    }
+                    "request_id" => {
+                        event.request_id = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    "path" => event.path = bluestar.storage.as_str(role, key, pair.value)?
+                    "bytes_received" | "received_bytes" => {
+                        event.bytes_received = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    "total_bytes" => {
+                        event.total_bytes = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    "success" => {
+                        event.success = bluestar.storage.as_bool(role, key, pair.value)?
+                    }
+                    "present" => {
+                        event.present = bluestar.storage.as_bool(role, key, pair.value)?
+                    }
+                    "json" => {
+                        let kind = bluestar.storage.value_kind(role, pair.value)?
+                        if kind is .Str {
+                            event.json = bluestar.storage.as_str(role, key, pair.value)?
+                        } else {
+                            let skipped = pair.value
+                            bluestar.storage.skip_value(role, mut skipped)?
+                        }
+                    }
+                    "scheme" => event.scheme = bluestar.storage.as_str(role, key, pair.value)?
+                    "game_domain" => {
+                        event.game_domain = bluestar.storage.as_str(role, key, pair.value)?
+                    }
+                    "mod_id" => event.mod_id = bluestar.storage.as_u64(role, key, pair.value)?
+                    "file_id" => {
+                        event.file_id = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    "manual_url" => {
+                        event.manual_url = bluestar.storage.as_str(role, key, pair.value)?
+                    }
+                    _ => {
+                        let skipped = pair.value
+                        bluestar.storage.skip_value(role, mut skipped)?
+                    }
+                }
+            }
+        }
+        bluestar.storage.close_object(role, object)?
+        .Some(event)
+    } catch {
+        bluestar.storage.StorageError { .. } => .None
+    }
+    match parsed {
+        .Some(value) => {
+            if value.kind.trim().len() == 0 {
+                .None
+            } else {
+                .Some(value)
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Shared callback state. The `@c_fn` callback (possibly on a
+/// shim/browser thread) only queues parsed events here; the GUI
+/// thread drains them with `drain_events` and owns every
+/// decision. At most 256 events queue; overflow is counted in
+/// `dropped` instead of blocking the browser thread.
+@derive(Eq)
+pub struct EventBox {
+    pub events: Vec<Event> = []
+    pub dropped: u64 = 0
+}
+
+/// Creates a shared event box and returns its id (the `user_data`
+/// handed to the shim), or 0 when the box could not be created.
+pub fn event_box_new() -> u64 {
+    match std.hot.try_box_new_shared<EventBox>(EventBox {}) {
+        .Ok(id) => id
+        .Err(_) => 0
+    }
+}
+
+/// Takes every queued event out of the box, oldest first. An
+/// unknown/dropped box (or one momentarily claimed by the
+/// callback) answers empty; the next drain picks events up.
+pub fn drain_events(box_id: u64) -> Vec<Event> {
+    if box_id == 0 {
+        return []
+    }
+    match std.hot.try_with_box_mut<EventBox, Vec<Event>>(
+        box_id,
+        { mut state => std.mem.take(mut state.events) },
+    ) {
+        .Some(events) => events
+        .None => []
+    }
+}
+
+/// Destroys an event box. The host must destroy the webview (or
+/// otherwise stop callbacks) before dropping its box.
+pub fn drop_event_box(box_id: u64) {
+    if box_id != 0 {
+        let _ = std.hot.try_box_into_inner<EventBox>(box_id)
+    }
+}
+
+priv fn dropped_count(box_id: u64) -> u64 {
+    if box_id == 0 {
+        return 0
+    }
+    match std.hot.try_with_box_mut<EventBox, u64>(box_id, { mut state => state.dropped }) {
+        .Some(count) => count
+        .None => 0
+    }
+}
+
+priv fn enqueue_event(event: Event, box_id: u64) {
+    if box_id == 0 {
+        return
+    }
+    let spins: u64 = 0
+    loop {
+        let landed = std.hot.try_with_box_mut<EventBox, bool>(box_id, { mut state =>
+            if state.events.len() >= 256 {
+                state.dropped += 1
+            } else {
+                state.events.push(event.clone())
+            }
+            true
+        })
+        if landed is .Some(_) {
+            return
+        }
+        spins += 1
+        if spins >= 100000 {
+            return
+        }
+    }
+}
+
+/// Event callback handed to the shim. Parses the JSON event and
+/// queues it in the shared box named by `user_data`. Bounded spin
+/// if the box is momentarily claimed by the draining thread; an
+/// event that still cannot land is dropped rather than blocking a
+/// browser thread, and a full queue counts `dropped` instead of
+/// growing without bound.
+@c_fn("bluestar_webview_event_cb")
+pub fn event_cb(event_json: Option<std.ffi.CStr>, user_data: u64) {
+    if user_data == 0 {
+        return
+    }
+    let text: str = match event_json {
+        .Some(cstr) => match (try cstr.to_str()) {
+            .Ok(value) => value
+            .Err(_) => return
+        }
+        .None => return
+    }
+    match parse_event(text) {
+        .Some(event) => enqueue_event(event, user_data)
+        .None => {}
+    }
+}
+
+/// Phantom C-ABI signature tag for the event callback
+/// (`void (*)(const char *, uint64_t)`), the `ProgressCAbi` shape:
+/// the checked slot a C function pointer travels in.
+@derive(Copy)
+@repr(C, nopad)
+pub struct EventCAbi { priv tag: u8 }
+
+/// The C shim's ABI, bound exactly. `shareable` so the GUI host
+/// can run it on its dedicated webview task (the Elm closure
+/// cannot hold services); the host serializes every call for a
+/// surface onto that one task thread, which is the STA/GLib
+/// thread the shim window lives on, and the callback only queues
+/// into the shared event box. The shim's last-error buffer is
+/// thread-local.
+/// Return codes are 0 on success, non-zero on failure, with
+/// `bs_webview_last_error` carrying the detail; a created handle
+/// is non-zero. Event JSON passed to the callback is valid only
+/// during the call.
+pub shareable extern service Sys {
+    fn available(config_json: std.ffi.CStr) -> i32 = "bs_webview_available"
+    fn version() -> Option<std.ffi.CStr> = "bs_webview_version"
+    fn create(
+        config_json: std.ffi.CStr,
+        callback: Option<std.ffi.CFn<EventCAbi>>,
+        user_data: u64,
+    ) -> u64 = "bs_webview_create"
+    fn destroy(handle: u64) -> i32 = "bs_webview_destroy"
+    fn navigate(handle: u64, url: std.ffi.CStr) -> i32 = "bs_webview_navigate"
+    fn command(handle: u64, command_json: std.ffi.CStr) -> i32 = "bs_webview_command"
+    fn pump(handle: u64) -> i32 = "bs_webview_pump"
+    fn last_error() -> Option<std.ffi.CStr> = "bs_webview_last_error"
+    @c_symbol("bluestar_webview_event_cb")
+    fn event_cb_sym() -> std.ffi.CFn<EventCAbi>
+}
+
+/// Whether the shim can serve a config on this host. `code` is
+/// empty when available, else `webview_unavailable` (no runtime /
+/// no shim for this config) with the shim's detail in `message`.
+@derive(Eq, Show)
+pub struct Availability {
+    pub available: bool = false
+    pub version: str = ""
+    pub code: str = ""
+    pub message: str = ""
+}
+
+/// Result of creating a surface: a non-zero `handle` on success,
+/// else `code` is `webview_unavailable` or `webview_error` and
+/// `message` carries the shim's detail.
+@derive(Eq, Show)
+pub struct CreateResult {
+    pub handle: u64 = 0
+    pub code: str = ""
+    pub message: str = ""
+}
+
+/// The seam GUI and native code depend on. A regular service, not
+/// the extern one: `provide` of an `extern service` is only
+/// allowed at a `main`/`test` root, so callers hold this and the
+/// root wires `Live` (which holds `Sys`); tests wire `NoWebView`
+/// and never touch the shim, exactly like `DepotEngine`.
+pub service WebViewHost {
+    fn available(config: Config) -> Availability
+    fn create(config: Config, event_box: u64) -> CreateResult
+    fn destroy(handle: u64) -> i32
+    fn navigate(handle: u64, url: str) -> i32
+    fn command(handle: u64, command: Command) -> i32
+    fn pump(handle: u64) -> i32
+    fn last_error() -> str
+}
+
+priv fn sys_last_error() -> str needs { Sys } {
+    match Sys.last_error() {
+        .Some(cstr) => match (try cstr.to_str()) {
+            .Ok(value) => value
+            .Err(_) => ""
+        }
+        .None => ""
+    }
+}
+
+priv fn sys_version() -> str needs { Sys } {
+    match Sys.version() {
+        .Some(cstr) => match (try cstr.to_str()) {
+            .Ok(value) => value
+            .Err(_) => ""
+        }
+        .None => ""
+    }
+}
+
+priv fn sys_available_code(json: str) -> i32 needs { Sys } {
+    provide { std.mem.Arena } {
+        match (try std.ffi.CStr.from_str(json)) {
+            .Ok(cstr) => Sys.available(cstr)
+            .Err(_) => 1
+        }
+    }
+}
+
+/// Live host over the C shim. Config/command JSON (which may carry
+/// a cookie value, in memory only) is handed over as a C string in
+/// an arena; nothing here logs it. `navigate` passes the caller's
+/// URL through untouched in memory — policy (`decide_navigation`)
+/// is the caller's job before navigating, so an nxm token is
+/// captured there and never reaches the browser.
+pub layer Live: WebViewHost needs { Sys } {
+    fn available(config: Config) -> Availability {
+        let code = sys_available_code(config_json(config))
+        let version = sys_version()
+        if code == 0 {
+            return Availability {
+                available: true,
+                version: version,
+                code: "",
+                message: "",
+            }
+        }
+        let detail = sys_last_error()
+        Availability {
+            available: false,
+            version: version,
+            code: "webview_unavailable",
+            message: if detail.trim().len() > 0 {
+                detail
+            } else {
+                "WebView host is not available on this machine (code ${code})."
+            },
+        }
+    }
+
+    fn create(config: Config, event_box: u64) -> CreateResult {
+        if event_box == 0 {
+            return CreateResult {
+                handle: 0,
+                code: "webview_error",
+                message: "WebView event box could not be created.",
+            }
+        }
+        let json = config_json(config.clone())
+        let handle = provide { std.mem.Arena } {
+            match (try std.ffi.CStr.from_str(json)) {
+                .Ok(cstr) => Sys.create(cstr, .Some(Sys.event_cb_sym()), event_box)
+                .Err(_) => 0
+            }
+        }
+        if handle != 0 {
+            return CreateResult { handle: handle, code: "", message: "" }
+        }
+        let detail = sys_last_error()
+        let unavailable = sys_available_code(json) != 0
+        CreateResult {
+            handle: 0,
+            code: if unavailable { "webview_unavailable" } else { "webview_error" },
+            message: if detail.trim().len() > 0 {
+                detail
+            } else if unavailable {
+                "WebView host is not available on this machine."
+            } else {
+                "WebView host could not create the surface."
+            },
+        }
+    }
+
+    fn destroy(handle: u64) -> i32 {
+        if handle == 0 {
+            return 0
+        }
+        Sys.destroy(handle)
+    }
+
+    fn navigate(handle: u64, url: str) -> i32 {
+        if handle == 0 || url.trim().len() == 0 {
+            return 1
+        }
+        provide { std.mem.Arena } {
+            match (try std.ffi.CStr.from_str(url)) {
+                .Ok(cstr) => Sys.navigate(handle, cstr)
+                .Err(_) => 1
+            }
+        }
+    }
+
+    fn command(handle: u64, command: Command) -> i32 {
+        if handle == 0 {
+            return 1
+        }
+        let json = command_json(command)
+        provide { std.mem.Arena } {
+            match (try std.ffi.CStr.from_str(json)) {
+                .Ok(cstr) => Sys.command(handle, cstr)
+                .Err(_) => 1
+            }
+        }
+    }
+
+    fn pump(handle: u64) -> i32 {
+        if handle == 0 {
+            return 1
+        }
+        Sys.pump(handle)
+    }
+
+    fn last_error() -> str {
+        sys_last_error()
+    }
+}
+
+priv const NO_WEBVIEW_MESSAGE: str =
+    "webview_unavailable: WebView host is not wired in this build."
+
+/// A `WebViewHost` that serves nothing: for tests and hosts where
+/// the shim must never run. Availability and creation report
+/// `webview_unavailable` honestly; destroying or pumping nothing
+/// succeeds (0), navigating or commanding fails (1).
+pub layer NoWebView: WebViewHost {
+    fn available(config: Config) -> Availability {
+        let _ = config.surface
+        Availability {
+            available: false,
+            version: "",
+            code: "webview_unavailable",
+            message: NO_WEBVIEW_MESSAGE,
+        }
+    }
+
+    fn create(config: Config, event_box: u64) -> CreateResult {
+        let _ = config.surface
+        let _ = event_box
+        CreateResult {
+            handle: 0,
+            code: "webview_unavailable",
+            message: NO_WEBVIEW_MESSAGE,
+        }
+    }
+
+    fn destroy(handle: u64) -> i32 {
+        let _ = handle
+        0
+    }
+
+    fn navigate(handle: u64, url: str) -> i32 {
+        let _ = handle
+        let _ = url.len()
+        1
+    }
+
+    fn command(handle: u64, command: Command) -> i32 {
+        let _ = handle
+        let _ = command
+        1
+    }
+
+    fn pump(handle: u64) -> i32 {
+        let _ = handle
+        0
+    }
+
+    fn last_error() -> str {
+        NO_WEBVIEW_MESSAGE
+    }
+}
+
+test "urls, surface ids and default configs" {
+    assert Surface.Store.id() == "store"
+    assert Surface.Workshop.id() == "workshop"
+    assert Surface.Nexus.id() == "nexus"
+    assert Surface.ModPage.id() == "mod_page"
+    assert DownloadMode.Block.id() == "block"
+    assert DownloadMode.Handle.id() == "handle"
+    assert DownloadMode.Default.id() == "default"
+    assert store_url(480) == "https://store.steampowered.com/app/480/"
+    assert workshop_url(480) == "https://steamcommunity.com/app/480/workshop/"
+    assert nexus_url("skyrimspecialedition")
+        == "https://www.nexusmods.com/skyrimspecialedition/mods"
+
+    let nexus = default_config(
+        .Nexus,
+        .Windows,
+        "C:\\Users\\valen\\AppData\\Roaming\\BlueStar",
+        nexus_url("skyrimspecialedition"),
+    )
+    assert nexus.profile_dir == "C:\\Users\\valen\\AppData\\Roaming\\BlueStar\\webview"
+    assert nexus.cache_dir == "C:\\Users\\valen\\AppData\\Roaming\\BlueStar\\webview-cache"
+    assert nexus.download_dir
+        == "C:\\Users\\valen\\AppData\\Roaming\\BlueStar\\nexus_downloads"
+    assert nexus.width == 1100 && nexus.height == 720 && nexus.visible
+    assert nexus.block_trackers && nexus.language == "en"
+    assert nexus.download_mode is .Handle
+    assert nexus.background_color == 0xFF1B2838
+    assert nexus.game_domain == "skyrimspecialedition"
+    assert nexus.fixed_url == ""
+    assert nexus.additional_browser_arguments.contains("--disable-background-networking")
+    assert nexus.additional_browser_arguments.contains("--disk-cache-size=104857600")
+    assert nexus.additional_browser_arguments.contains(
+        "--disable-features=msEdgeSmartScreen,OptimizationHints,MediaRouter,CalculateNativeWinOcclusion,Translate,InterestFeedContentSuggestions,msEdgeAccountConsistency",
+    )
+
+    let store = default_config(.Store, .Linux, "/home/valen/.config/BlueStar", store_url(480))
+    assert store.profile_dir == "/home/valen/.config/BlueStar/webview"
+    assert store.cache_dir == "/home/valen/.config/BlueStar/webview-cache"
+    assert store.download_dir == "/home/valen/.config/BlueStar/nexus_downloads"
+    assert store.download_mode is .Default
+    assert store.background_color == 0xFF101820
+
+    let workshop = default_config(.Workshop, .Linux, "/data/BlueStar", workshop_url(480))
+    assert workshop.download_mode is .Default
+    assert workshop.background_color == 0xFF101820
+
+    let mod_url = "https://www.nexusmods.com/skyrimspecialedition/mods/123"
+    let mod_page = default_config(.ModPage, .Linux, "/data/BlueStar", mod_url)
+    assert mod_page.download_mode is .Block
+    assert mod_page.background_color == 0xFF121824
+    assert mod_page.fixed_url == mod_url
+    assert mod_page.game_domain == "skyrimspecialedition"
+
+    let args = std.text.join(lightweight_browser_arguments(), " ")
+    for expected in [
+        "--disable-component-update",
+        "--disable-domain-reliability",
+        "--disable-sync",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--enable-quic",
+    ] {
+        assert args.contains(expected)
+    }
+    let trackers = std.text.join(tracker_patterns(), " ")
+    assert tracker_patterns().len() > 10
+    assert trackers.contains("google-analytics.com")
+    assert trackers.contains("googletagmanager.com")
+    assert trackers.contains("doubleclick.net")
+    assert trackers.contains("facebook.net")
+}
+
+test "nexus policy: allowlist, nmm rewrite and nxm capture" {
+    let domain = "skyrimspecialedition"
+    assert allowed_nexus_url("https://www.nexusmods.com/skyrimspecialedition/mods/1", domain)
+    assert allowed_nexus_url("https://www.nexusmods.com/games/skyrimspecialedition/mods/1", domain)
+    assert allowed_nexus_url("https://www.nexusmods.com/", domain)
+    assert allowed_nexus_url("https://staticdelivery.nexusmods.com/mods/1/file.zip", domain)
+    assert allowed_nexus_url("https://media.nexusmods.com/images/1.png", domain)
+    assert allowed_nexus_url("https://api.nexusmods.com/v1/games", domain)
+    assert allowed_nexus_url("https://auth.nexusmods.com/login", domain)
+    assert allowed_nexus_url("https://www.nexusmods.com/profile", domain)
+    assert allowed_nexus_url("https://www.nexusmods.com/captcha", domain)
+    assert allowed_nexus_url("https://www.nexusmods.com/consent", domain)
+    assert allowed_nexus_url("https://hcaptcha.com/1/api.js", domain)
+    assert allowed_nexus_url("https://www.google.com/recaptcha/api2/anchor", domain)
+    assert allowed_nexus_url("https://accounts.google.com/o/oauth2/auth", domain)
+    assert allowed_nexus_url("https://consent.google.com/save", domain)
+    assert allowed_nexus_url("https://discord.com/oauth2/authorize?client_id=1", domain)
+    assert allowed_nexus_url("https://steamcommunity.com/openid/login", domain)
+    assert allowed_nexus_url("https://appleid.apple.com/auth/authorize", domain)
+    assert allowed_nexus_url("https://github.com/login/oauth/authorize", domain)
+    // Another game, another host, and non-login SSO paths are out.
+    assert !allowed_nexus_url("https://www.nexusmods.com/fallout4/mods/1", domain)
+    assert !allowed_nexus_url("https://www.nexusmods.com/games/fallout4/mods/1", domain)
+    assert !allowed_nexus_url("https://example.com/skyrimspecialedition", domain)
+    assert !allowed_nexus_url("https://github.com/some/repo", domain)
+    assert !allowed_nexus_url("https://www.google.com/search?q=mods", domain)
+    assert !allowed_nexus_url("ftp://www.nexusmods.com/skyrimspecialedition", domain)
+
+    assert rewrite_nmm("https://www.nexusmods.com/skyrimspecialedition/mods/1?tab=files&nmm=1")
+        == "https://www.nexusmods.com/skyrimspecialedition/mods/1?tab=files&nmm=0"
+    assert rewrite_nmm("https://www.nexusmods.com/x?nmm=1#frag")
+        == "https://www.nexusmods.com/x?nmm=0#frag"
+    assert rewrite_nmm("https://www.nexusmods.com/x?nmm=10")
+        == "https://www.nexusmods.com/x?nmm=10"
+    assert decide_navigation(
+        .Nexus,
+        "https://www.nexusmods.com/skyrimspecialedition/mods/1?nmm=1",
+        domain,
+        "",
+        true,
+    ) == .Rewrite {
+        url: "https://www.nexusmods.com/skyrimspecialedition/mods/1?nmm=0",
+    }
+    assert decide_navigation(.Nexus, "https://example.com/", domain, "", true)
+        == .Cancel { reason: "nexus_url_not_allowed" }
+    assert decide_navigation(
+        .Nexus,
+        "https://www.nexusmods.com/skyrimspecialedition/mods/1",
+        domain,
+        "",
+        true,
+    ) is .Allow
+
+    let nxm = "nxm://skyrimspecialedition/mods/123/files/456?key=secret-token&expires=1893456000&user_id=789"
+    assert is_nxm_url(nxm) && is_nxm_url("VORTEX://skyrim/mods/1/files/2")
+    assert is_nxm_url("nxm-protocol://skyrim/mods/1/files/2")
+    assert !is_nxm_url("https://www.nexusmods.com/skyrim")
+    let manual = nxm_manual_url(nxm) ?? ""
+    assert manual
+        == "https://www.nexusmods.com/skyrimspecialedition/mods/123?tab=files&file_id=456"
+    assert !manual.contains("secret-token") && !manual.contains("key=")
+    // No key/expires required to route the link.
+    assert nxm_manual_url("nxm://fallout4/mods/1/files/2")
+        == .Some("https://www.nexusmods.com/fallout4/mods/1?tab=files&file_id=2")
+    assert nxm_manual_url("nxm://fallout4/mods/x/files/2?key=t") is .None
+    assert nxm_manual_url("https://example.com/mods/1") is .None
+
+    assert decide_navigation(.Nexus, nxm, domain, "", true) == .CaptureNxm {
+        manual_url: manual.clone(),
+        game_domain: "skyrimspecialedition",
+        mod_id: 123,
+        file_id: 456,
+    }
+    assert decide_navigation(.ModPage, nxm, domain, "https://example.com/mod", true)
+        == .CaptureNxm {
+            manual_url: manual,
+            game_domain: "skyrimspecialedition",
+            mod_id: 123,
+            file_id: 456,
+        }
+    assert decide_navigation(.Store, nxm, domain, "", true)
+        == .External { scheme: "nxm" }
+    assert decide_navigation(.Workshop, "vortex://skyrim/mods/1/files/2", domain, "", true)
+        == .External { scheme: "vortex" }
+    assert decide_navigation(.Nexus, "nxm://broken", domain, "", true)
+        == .Cancel { reason: "invalid_nxm_url" }
+}
+
+test "mod page, store and scheme policy" {
+    let fixed = "https://www.nexusmods.com/skyrimspecialedition/mods/123?tab=description"
+    // Before the fixed page loads, redirects may go anywhere http(s).
+    assert decide_navigation(.ModPage, "https://example.com/redirect", "", fixed, false)
+        is .Allow
+    // After load: same host (www ignored) and same path, any query.
+    assert decide_navigation(
+        .ModPage,
+        "https://nexusmods.com/skyrimspecialedition/mods/123?tab=files",
+        "",
+        fixed,
+        true,
+    ) is .Allow
+    assert decide_navigation(
+        .ModPage,
+        "https://www.nexusmods.com/skyrimspecialedition/mods/123/",
+        "",
+        fixed,
+        true,
+    ) is .Allow
+    assert decide_navigation(
+        .ModPage,
+        "https://www.nexusmods.com/skyrimspecialedition/mods/999",
+        "",
+        fixed,
+        true,
+    ) == .Cancel { reason: "mod_page_navigation_restricted" }
+    assert decide_navigation(.ModPage, "https://example.com/skyrimspecialedition/mods/123", "", fixed, true)
+        == .Cancel { reason: "mod_page_navigation_restricted" }
+
+    assert decide_navigation(.Store, store_url(480), "", "", true) is .Allow
+    assert decide_navigation(.Workshop, "https://steamcommunity.com/sharedfiles/1", "", "", true)
+        is .Allow
+    assert decide_navigation(.Store, "about:blank", "", "", true) is .Allow
+    assert decide_navigation(.Nexus, "data:text/plain,hi", "skyrim", "", true) is .Allow
+    assert decide_navigation(.ModPage, "blob:https://example.com/id", "", fixed, true) is .Allow
+    assert decide_navigation(.Store, "javascript:void(0)", "", "", true) is .Allow
+    assert decide_navigation(.Store, "steam://rungameid/480", "", "", true)
+        == .External { scheme: "steam" }
+    assert decide_navigation(.Workshop, "mailto:someone@example.com", "", "", true)
+        == .External { scheme: "mailto" }
+    assert decide_navigation(.Store, "not a url", "", "", true)
+        == .Cancel { reason: "invalid_url" }
+    assert decide_navigation(.Store, "", "", "", true)
+        == .Cancel { reason: "invalid_url" }
+
+    let bridge = bridge_script()
+    assert bridge.contains("window.BlueStar.postMessage")
+    assert bridge.contains("window.chrome.webview.postMessage")
+    assert bridge.contains("window.webkit.messageHandlers.bluestar")
+    let slow = slow_download_script()
+    assert slow.contains("#slowDownloadButton")
+    assert slow.contains("250") && slow.contains("20") && slow.contains(".click()")
+}
+
+test "config and command JSON carry no nxm token" {
+    let config = default_config(
+        .Nexus,
+        .Linux,
+        "/data/BlueStar",
+        "nxm://skyrimspecialedition/mods/123/files/456?key=secret-token&expires=1893456000",
+    )
+    config.title = "Nexus \"quoted\" \\ café"
+    let json = config_json(config)
+    assert !json.contains("secret-token")
+    assert !json.contains("key=")
+    assert json.contains("\"version\":1")
+    assert json.contains("\"surface\":\"nexus\"")
+    assert json.contains("\"download_mode\":\"handle\"")
+    assert json.contains("\"profile_dir\":\"/data/BlueStar/webview\"")
+    assert json.contains("\"width\":1100")
+    assert json.contains("\"height\":720")
+    assert json.contains("\"visible\":true")
+    assert json.contains("\"block_trackers\":true")
+    assert json.contains("\"language\":\"en\"")
+    assert json.contains("\"background_color\":4279969848")
+    assert json.contains("\"tracker_patterns\":[")
+    assert json.contains("google-analytics.com")
+    assert json.contains("\"bridge_script\":")
+    assert json.contains("window.BlueStar.postMessage")
+    assert json.contains("\\\"quoted\\\"")
+    assert json.contains("café")
+    // Sanitized initial URL is the manual page, token-free.
+    assert json.contains("tab=files&file_id=456")
+
+    config.block_trackers = false
+    assert config_json(config).contains("\"tracker_patterns\":[]")
+
+    assert command_json(.Back) == "{\"version\":1,\"command\":\"back\"}"
+    assert command_json(.ClearCookies).contains("\"clear_cookies\"")
+    let script = command_json(.ExecuteScript { script: "alert(\"hi\")", request_id: 7 })
+    assert script.contains("\"execute_script\"")
+    assert script.contains("alert(\\\"hi\\\")")
+    assert script.contains("\"request_id\":7")
+    assert !script.contains("secret-token")
+    let bounds = command_json(.SetBounds { x: -10, y: 20, width: 800, height: 600, visible: false })
+    assert bounds.contains("\"set_bounds\"") && bounds.contains("\"x\":-10")
+    assert bounds.contains("\"visible\":false")
+    assert command_json(.SetVisible { visible: true }).contains("\"set_visible\"")
+    assert command_json(.SetLowMemory { enabled: true }).contains("\"set_low_memory\"")
+    assert command_json(.PostMessage { json: "{\"a\":1}" }).contains("\\\"a\\\"")
+    let cookie = command_json(.SetCookie {
+        name: "session",
+        value: "cookie-value",
+        domain: ".nexusmods.com",
+        path: "/",
+        secure: true,
+        http_only: true,
+        expires_unix: 1893456000,
+    })
+    assert cookie.contains("\"set_cookie\"")
+    assert cookie.contains("\"value\":\"cookie-value\"")
+    assert cookie.contains("\"http_only\":true")
+    let has = command_json(.CookieHas {
+        uri: "https://www.nexusmods.com/",
+        name: "session",
+        request_id: 9,
+    })
+    assert has.contains("\"cookie_has\"") && has.contains("\"request_id\":9")
+}
+
+test "parse_event is tolerant but requires kind" {
+    let event = parse_event(
+        "{\"kind\":\"download_progress\",\"handle\":3,\"path\":\"/tmp/mod.zip\",\"bytes_received\":1024,\"total_bytes\":4096,\"success\":true,\"unknown\":{\"nested\":[1,2]},\"json\":\"{\\\"a\\\":1}\"}",
+    )
+    assert event is .Some(value) && value.kind == "download_progress"
+    assert event is .Some(value) && value.handle == 3
+    assert event is .Some(value) && value.bytes_received == 1024
+    assert event is .Some(value) && value.total_bytes == 4096
+    assert event is .Some(value) && value.success
+    assert event is .Some(value) && value.json == "{\"a\":1}"
+
+    let captured = parse_event(
+        "{\"kind\":\"nxm_captured\",\"game_domain\":\"skyrim\",\"mod_id\":1,\"file_id\":2,\"manual_url\":\"https://www.nexusmods.com/skyrim/mods/1?tab=files&file_id=2\",\"code\":200}",
+    )
+    assert captured is .Some(value) && value.mod_id == 1 && value.file_id == 2
+    assert captured is .Some(value) && value.code == "200"
+    assert captured is .Some(value) && !value.manual_url.contains("key=")
+
+    // A non-string json payload is dropped, not fatal.
+    let dropped_json = parse_event("{\"kind\":\"message\",\"json\":{\"a\":1}}")
+    assert dropped_json is .Some(value) && value.json == ""
+
+    assert parse_event("{\"url\":\"https://example.com\"}") is .None
+    assert parse_event("{\"kind\":\"\"}") is .None
+    assert parse_event("{\"kind\":") is .None
+    assert parse_event("not json") is .None
+    assert parse_event("") is .None
+    assert parse_event("{\"kind\":\"navigated\",\"handle\":\"x\"}") is .None
+}
+
+test "NoWebView layer and event box drain" {
+    let config = default_config(.Store, .Linux, "/data/BlueStar", store_url(480))
+    provide { NoWebView } {
+        let availability = WebViewHost.available(config.clone())
+        assert !availability.available
+        assert availability.code == "webview_unavailable"
+        let created = WebViewHost.create(config.clone(), 1)
+        assert created.handle == 0
+        assert created.code == "webview_unavailable"
+        assert WebViewHost.destroy(0) == 0
+        assert WebViewHost.pump(0) == 0
+        assert WebViewHost.navigate(1, store_url(480)) == 1
+        assert WebViewHost.command(1, .Back) == 1
+        assert WebViewHost.last_error().contains("webview_unavailable")
+    }
+
+    let box_id = event_box_new()
+    assert box_id != 0
+    assert drain_events(box_id).len() == 0
+    let delivered: bool = provide { std.mem.Arena } {
+        match (try std.ffi.CStr.from_str(
+            "{\"kind\":\"navigated\",\"url\":\"https://store.steampowered.com/app/480/\"}",
+        )) {
+            .Ok(cstr) => {
+                event_cb(.Some(cstr), box_id)
+                true
+            }
+            .Err(_) => false
+        }
+    }
+    assert delivered
+    // Malformed and null events are ignored, not queued.
+    event_cb(.None, box_id)
+    let events = drain_events(box_id)
+    assert events.len() == 1
+    assert events[0].kind == "navigated"
+    assert events[0].url.contains("store.steampowered.com")
+    assert drain_events(box_id).len() == 0
+    drop_event_box(box_id)
+    assert drain_events(box_id).len() == 0
+    assert drain_events(0).len() == 0
+
+    // The queue is bounded at 256; overflow counts as dropped.
+    let full_box = event_box_new()
+    assert full_box != 0
+    for i in 0..260 {
+        let _ = i
+        enqueue_event(Event { kind: "progress" }, full_box)
+    }
+    assert drain_events(full_box).len() == 256
+    assert dropped_count(full_box) == 4
+    drop_event_box(full_box)
+}
