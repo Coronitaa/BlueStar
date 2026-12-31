@@ -46,7 +46,8 @@
 /// Detail, not Explore yet); import (`+`), settings and Big
 /// Picture are notice-only until their flows land; there are no
 /// vector icons, hover states, carousels, skeletons, selection
-/// mode, groups or modals; the download banner has no progress
+/// mode or groups (modals/toasts: vía M, `gui/dialogs.blood`);
+/// the download banner has no progress
 /// percentages because `GameCard` carries none; Home scrolls
 /// only the grid, not the whole page.
 namespace bluestar.gui.home
@@ -78,6 +79,8 @@ namespace bluestar.gui.home
     TabFocus
     FocusSearch
     ImportNotice
+    DeleteSelected
+    Dialog(bluestar.gui.dialogs.Msg)
 }
 
 /// One instance's mod ledger, loaded by the entry point so opening
@@ -123,6 +126,8 @@ pub struct State {
     pub launch_log: Vec<bluestar.gui.library.LaunchIntent> = []
     pub notice: str = ""
     pub facts: bluestar.gui.library.LaunchFacts = bluestar.gui.library.LaunchFacts {}
+    /// Pila modal del shell (vía M): import, eliminar, toasts.
+    pub dialog: bluestar.gui.dialogs.State = bluestar.gui.dialogs.State {}
 }
 
 /// Builds the GUI state from loaded records: language and theme from
@@ -412,6 +417,80 @@ priv fn apply_detail(mut s: State, move msg: bluestar.gui.detail.Msg) {
     if effect.kind == "back" {
         s.screen = .Library
         s.zone = .Grid
+    }
+}
+
+/// ¿Hay un modal abierto (shell o Detail)? Gate de teclas de fondo.
+pub fn dialog_open(s: State) -> bool {
+    bluestar.gui.dialogs.is_open(s.dialog)
+        || (s.screen == .Detail && bluestar.gui.dialogs.is_open(s.detail.dialog))
+}
+
+priv fn open_dialog(mut s: State, dialog: bluestar.gui.dialogs.Dialog) {
+    s.dialog.strings = s.strings.clone()
+    s.dialog.language = s.language.clone()
+    s.dialog.theme = s.theme.clone()
+    let _ = bluestar.gui.dialogs.open(mut s.dialog, dialog)
+}
+
+/// Interpreta el resultado modal del shell: fuente de importación
+/// (ZIP/carpeta encadenan el picker host en la pila), eliminar
+/// confirmado como efecto host honesto + toast, picker resuelto.
+priv fn apply_dialog(mut s: State, move msg: bluestar.gui.dialogs.Msg) {
+    let effect = bluestar.gui.dialogs.on(mut s.dialog, move msg)
+    match effect.kind {
+        "import_source" => {
+            match effect.value {
+                "zip" => {
+                    open_dialog(mut s, bluestar.gui.dialogs.file_picker_dialog(
+                        "import_zip", "", "open_file", "*.zip", false,
+                    ))
+                    s.notice = "${s.dialog.last_effect.code}: ${t_or(s, "String_BrowseZipFile", "Browse ZIP file")}"
+                }
+                "folder" => {
+                    open_dialog(mut s, bluestar.gui.dialogs.file_picker_dialog(
+                        "import_folder", "", "open_folder", "", false,
+                    ))
+                    s.notice = "${s.dialog.last_effect.code}: ${t_or(s, "String_BrowseGameFolder", "Browse game folder")}"
+                }
+                "explore" => {
+                    s.screen = .Explore
+                    s.zone = .Grid
+                }
+                _ => {
+                    s.notice =
+                        "${effect.value}: ${t_or(s, "String_NotPortedYet", "host step required")}"
+                    let _ = bluestar.gui.dialogs.push_toast(
+                        mut s.dialog, .Info, s.notice, "", "", "", 4000,
+                    )
+                }
+            }
+        }
+        "delete_instance" => {
+            if effect.confirmed {
+                s.notice =
+                    "${t(s, "String_Delete")}: ${effect.target} (${effect.value}, host step required)"
+                let _ = bluestar.gui.dialogs.push_toast(
+                    mut s.dialog, .Warning, s.notice, "", "", "", 4000,
+                )
+            } else {
+                s.notice = t(s, "String_Cancel")
+            }
+        }
+        "file_picker" => {
+            if effect.code == "picked" {
+                s.notice = effect.path.clone()
+            } else if effect.code.starts_with("host_required") {
+                s.notice = "${effect.code}: ${effect.message}"
+            }
+        }
+        "dialog" => {
+            s.notice = effect.message.clone()
+        }
+        "toast_action" => {
+            s.notice = effect.value.clone()
+        }
+        _ => {}
     }
 }
 
@@ -1237,6 +1316,7 @@ priv fn library_main(mut v: ui.View<Msg>, s: State) {
             stat_chip(mut v, s, "count-pill", "${s.cards.len()}", t(s, "String_InstancesStat"), p.accent)
             v.space()
             v.button("new-instance", "+ ${t_or(s, "String_NewInstance", "New instance")}", .ImportNotice)
+            v.button("delete-selected", t(s, "String_Delete"), .DeleteSelected)
         }
         toolbar(mut v, s)
         library_grid(mut v, s)
@@ -1299,7 +1379,11 @@ priv fn screen_main(mut v: ui.View<Msg>, s: State) {
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let theme = theme_colors(s)
-    if s.screen == .Detail {
+    if dialog_open(s) {
+        // Modal abierto: solo teclas del diálogo (las registra su
+        // draw dentro del scope); el fondo queda gateado y el scrim
+        // del kit bloquea los clics.
+    } else if s.screen == .Detail {
         // InstanceDetail keyboard: Left/Right (and Tab) cycle the
         // visible rail tabs, Enter is the primary action, Esc backs
         // out to the library.
@@ -1317,6 +1401,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
         v.key(ui.KeyIn.Tab, ui.Mods {}, .TabFocus)
         v.key(ui.KeyIn.Char { ch: 100 }, ui.Mods {}, .OpenDetail)
+        v.key(ui.KeyIn.Char { ch: 120 }, ui.Mods {}, .DeleteSelected)
     }
     v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(theme.bg) }) }) { mut v =>
         titlebar(mut v, s)
@@ -1338,6 +1423,13 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         }
         statusbar(mut v, s)
     }
+    v.scope(
+        "dialogs",
+        |move m: bluestar.gui.dialogs.Msg| -> Msg { .Dialog(move m) },
+        |mut v| {
+            bluestar.gui.dialogs.draw(s.dialog, mut v)
+        },
+    )
 }
 
 priv fn search_field_id() -> ui.Id {
@@ -1427,6 +1519,8 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .ToggleLanguage => {
             s.language = if s.language == "es" { "en" } else { "es" }
             s.detail.language = s.language.clone()
+            s.dialog.language = s.language.clone()
+            s.detail.dialog.language = s.language.clone()
         }
         .ShowHome => {
             s.screen = .Home
@@ -1504,6 +1598,20 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .ImportNotice => {
             s.notice = t_or(s, "String_ImportInstanceFrom", "Import instance")
+            open_dialog(mut s, bluestar.gui.dialogs.import_source_dialog())
+        }
+        .DeleteSelected => {
+            let card = selected(s)
+            if card is .Some(found) {
+                s.notice = found.name.clone()
+                open_dialog(
+                    mut s,
+                    bluestar.gui.dialogs.delete_instance_dialog(found.id, found.name),
+                )
+            }
+        }
+        .Dialog(dialog_msg) => {
+            apply_dialog(mut s, move dialog_msg)
         }
     }
     move cmds
@@ -1792,4 +1900,31 @@ test "gui detail stop is refused while the executor session runs" {
     assert s.launch_log.len() == 1
     assert visible(s)[2].status == .Running
     assert s.notice.contains("not wired yet")
+}
+
+test "gui modal dialog gates background keys and import chains picker" {
+    let s = fixture_state("en")
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    ui.dispatch_with(mut w, mut s, .ShowLibrary, draw, on)
+    ui.dispatch_with(mut w, mut s, .DeleteSelected, draw, on)
+    assert dialog_open(s)
+    let focus_before = s.focus_index
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    // Flechas/Enter del fondo no mueven la grilla con modal abierto:
+    // Right mueve el foco del diálogo, no el de las cards.
+    w.input_with(mut s, .Key { key: ui.KeyIn.Right }, draw, on)
+    assert s.focus_index == focus_before
+    assert dialog_open(s)
+    w.input_with(mut s, .Key { key: ui.KeyIn.Escape }, draw, on)
+    assert !dialog_open(s)
+    // Import abre selector de fuente; ZIP encadena picker host.
+    ui.dispatch_with(mut w, mut s, .ImportNotice, draw, on)
+    assert dialog_open(s)
+    ui.dispatch_with(mut w, mut s, .Dialog(.SelectItem(3)), draw, on)
+    assert dialog_open(s)
+    assert s.notice.contains("host_required:open_file")
+    ui.dispatch_with(mut w, mut s, .Dialog(.PickerPicked { value: "/games/a.zip" }), draw, on)
+    assert !dialog_open(s)
+    assert s.notice == "/games/a.zip"
 }

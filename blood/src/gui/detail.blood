@@ -131,6 +131,7 @@ pub enum Msg {
     ExportInstance
     UninstallGameFiles
     DeleteInstance
+    Dialog(bluestar.gui.dialogs.Msg)
     Back
 }
 
@@ -171,6 +172,8 @@ pub struct State {
     pub effects: Vec<Effect> = []
     pub notice: str = ""
     pub launch_log: Vec<bluestar.gui.library.LaunchIntent> = []
+    /// Pila modal (vía M): confirmaciones, install, disclaimer.
+    pub dialog: bluestar.gui.dialogs.State = bluestar.gui.dialogs.State {}
 }
 
 pub fn default_state() -> State {
@@ -465,6 +468,117 @@ priv fn kill(mut s: State) {
     }
 }
 
+/// Abre un diálogo sincronizando shell facts (idioma/tema/tabla).
+priv fn open_dialog(mut s: State, dialog: bluestar.gui.dialogs.Dialog) {
+    s.dialog.strings = s.strings.clone()
+    s.dialog.language = s.language.clone()
+    s.dialog.theme = s.theme.clone()
+    let _ = bluestar.gui.dialogs.open(mut s.dialog, dialog)
+}
+
+/// Install one-click reducido (modal 32) desde el record real:
+/// ruta, emulador guardado, depots recomendados/descargados y DLCs
+/// instalados preseleccionados, disclaimer según aceptación previa.
+priv fn open_install_dialog(mut s: State) {
+    let depots: Vec<bluestar.gui.dialogs.DialogItem> = []
+    for depot in s.record.depots {
+        let name = depot.name.clone() ?? "Depot ${depot.depot_id}"
+        depots.push(bluestar.gui.dialogs.depot_item(
+            depot.depot_id,
+            name,
+            format_bytes(depot.size_bytes),
+            depot.is_recommended || depot.is_downloaded,
+        ))
+    }
+    let dlcs: Vec<bluestar.gui.dialogs.DialogItem> = []
+    for dlc in s.record.dlcs {
+        dlcs.push(bluestar.gui.dialogs.dlc_item(dlc.app_id, dlc.name, dlc.is_installed))
+    }
+    let emulator = s.record.emulator_id.clone() ?? "refix_goldberg"
+    open_dialog(mut s, bluestar.gui.dialogs.install_dialog(
+        s.record.id,
+        s.record.name,
+        s.record.install_path,
+        depots,
+        dlcs,
+        emulator,
+        s.disclaimer_accepted,
+    ))
+}
+
+/// Interpreta el resultado de un diálogo: lo confirmado que debe
+/// ejecutar el host queda `host_required`, nunca éxito falso; el
+/// install confirmado encola en la cola real de descargas.
+priv fn apply_dialog(mut s: State, move msg: bluestar.gui.dialogs.Msg) {
+    let effect = bluestar.gui.dialogs.on(mut s.dialog, move msg)
+    match effect.kind {
+        "install" => {
+            if effect.confirmed {
+                let outcome = s.queue.start(s.record.id, s.record.name)
+                let ok = outcome == .Enqueued || outcome == .Reused
+                if ok && status(s) == .NotInstalled {
+                    s.record.status_code = 1
+                }
+                record_effect(
+                    mut s,
+                    "install",
+                    ok,
+                    "queue:${outcome}",
+                    "${t(s, "String_Install")}: ${s.record.name} (${effect.value}) ${effect.path} [${effect.selected.len()}]",
+                )
+            } else {
+                record_effect(mut s, "install", true, "cancelled", t(s, "String_Cancel"))
+            }
+        }
+        "dlc_disclaimer" => {
+            if effect.confirmed {
+                s.disclaimer_accepted = true
+                s.disclaimer_checked = true
+            }
+            record_effect(
+                mut s,
+                "dlc_disclaimer",
+                effect.confirmed,
+                effect.code.clone(),
+                effect.message.clone(),
+            )
+        }
+        "delete_instance" | "uninstall_files" | "delete_mod" => {
+            if effect.confirmed {
+                record_effect(
+                    mut s,
+                    effect.kind.clone(),
+                    false,
+                    "confirmed:${effect.value}",
+                    "${effect.kind}: ${s.record.name} (host step required)",
+                )
+            } else {
+                s.notice = t(s, "String_Cancel")
+            }
+        }
+        "file_picker" => {
+            if effect.code == "picked" {
+                s.notice = effect.path.clone()
+            } else if effect.code.starts_with("host_required") {
+                record_effect(
+                    mut s,
+                    "file_picker",
+                    false,
+                    effect.code.clone(),
+                    effect.message.clone(),
+                )
+            }
+        }
+        "dialog" => {
+            s.notice = effect.message.clone()
+        }
+        "toast_action" => {
+            record_effect(mut s, "toast_action", false, "host_required", effect.value.clone())
+        }
+        _ => {}
+    }
+}
+
 /// Applies one message. Returns the effect recorded by this message
 /// (or a `none` effect for pure navigation) so Home/host can react,
 /// e.g. `back` returns to Library.
@@ -509,12 +623,15 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
             if is_running(s) {
                 kill(mut s)
             } else if status(s) == .NotInstalled {
-                // .NET opens the one-click install modal here.
+                // .NET opens the one-click install modal here
+                // (vía M: diálogo install reducido, ya no el efecto
+                // `install_modal_required`).
+                open_install_dialog(mut s)
                 record_effect(
                     mut s,
                     "install",
                     false,
-                    "install_modal_required",
+                    "install_dialog_opened",
                     "${t(s, "String_Install")}: ${s.record.name}",
                 )
             } else {
@@ -613,6 +730,7 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
         }
         .ImportDlcs => {
             if !s.disclaimer_accepted {
+                open_dialog(mut s, bluestar.gui.dialogs.dlc_disclaimer_dialog(s.record.id))
                 record_effect(
                     mut s,
                     "import_dlcs",
@@ -659,7 +777,16 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
         }
         .UninstallMod(id) => {
             match (try bluestar.services.mods.authorize_operation(s.membership, .Uninstall)) {
-                .Ok(_) => host_required(mut s, "mod_uninstall", "mod uninstall: ${id}"),
+                .Ok(_) => {
+                    open_dialog(mut s, bluestar.gui.dialogs.delete_mod_dialog(id, id))
+                    record_effect(
+                        mut s,
+                        "mod_uninstall",
+                        false,
+                        "confirmation_required",
+                        "mod uninstall: ${id}",
+                    )
+                }
                 .Err(error) => record_effect(
                     mut s,
                     "mod_uninstall",
@@ -748,12 +875,33 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
         }
         .CopyLogs => host_required(mut s, "logs_copy", t(s, "String_CopyLogsBtn"))
         .ExportInstance => host_required(mut s, "export", t(s, "String_ExportInstanceBtn"))
-        .UninstallGameFiles => host_required(mut s, "uninstall_files", t(s, "String_Uninstall"))
-        .DeleteInstance => host_required(
-            mut s,
-            "delete_instance",
-            t(s, "String_DeleteInstanceEntirelyBtn"),
-        )
+        .UninstallGameFiles => {
+            open_dialog(
+                mut s,
+                bluestar.gui.dialogs.uninstall_game_files_dialog(s.record.id, s.record.name),
+            )
+            record_effect(
+                mut s,
+                "uninstall_files",
+                false,
+                "confirmation_required",
+                t(s, "String_Uninstall"),
+            )
+        }
+        .DeleteInstance => {
+            open_dialog(
+                mut s,
+                bluestar.gui.dialogs.delete_instance_dialog(s.record.id, s.record.name),
+            )
+            record_effect(
+                mut s,
+                "delete_instance",
+                false,
+                "confirmation_required",
+                t(s, "String_DeleteInstanceEntirelyBtn"),
+            )
+        }
+        .Dialog(dialog_msg) => apply_dialog(mut s, move dialog_msg)
         .Back => {
             record_effect(mut s, "back", true, "library", t(s, "String_BackToInstances"))
         }
@@ -1275,6 +1423,13 @@ pub fn draw(mut v: ui.View<Msg>, s: State) {
             }
         }
     }
+    v.scope(
+        "dialogs",
+        |move m: bluestar.gui.dialogs.Msg| -> Msg { .Dialog(move m) },
+        |mut v| {
+            bluestar.gui.dialogs.draw(s.dialog, mut v)
+        },
+    )
 }
 
 /// Fixture records parsed from the real wire-format storage fixtures,
@@ -1496,4 +1651,24 @@ test "detail emulator and settings actions record structured effects" {
     let store = on(mut s, .OpenStorePage)
     assert !store.ok
     assert store.code == "webview2_host_required"
+}
+
+test "detail install and delete open modal dialogs instead of host stubs" {
+    let s = fixture_state("en", false)
+    s.record.status_code = 0
+    let opened_install = on(mut s, .PrimaryAction)
+    assert opened_install.code == "install_dialog_opened"
+    assert bluestar.gui.dialogs.is_open(s.dialog)
+    // Confirmar install encola en la cola real.
+    let _ = on(mut s, .Dialog(.ToggleCheckbox))
+    let confirmed = on(mut s, .Dialog(.SelectAction(0)))
+    assert confirmed.kind == "install"
+    assert !bluestar.gui.dialogs.is_open(s.dialog)
+    // Eliminar pide confirmación modal; cancelar no borra nada.
+    let opened_delete = on(mut s, .DeleteInstance)
+    assert opened_delete.code == "confirmation_required"
+    assert bluestar.gui.dialogs.is_open(s.dialog)
+    let _ = on(mut s, .Dialog(.Close))
+    assert !bluestar.gui.dialogs.is_open(s.dialog)
+    assert s.notice.len() > 0
 }
