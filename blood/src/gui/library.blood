@@ -1,0 +1,876 @@
+/// Home/Library data model (vía G): pure projection of the real storage
+/// records (`GameInstanceRecord`) enriched with catalog rows
+/// (`CatalogApp`) into the cards the GUI renders, plus the search /
+/// filter / sort pipeline, the cover cache, appearance-theme
+/// resolution and the launch intent. No IO here: the entry point
+/// (`bluestar.gui.main`) loads instances/settings/catalog from disk
+/// and hands the records in; tests build the same records from the
+/// real wire-format fixtures in `bluestar.storage.fixtures`.
+///
+/// Cover art honesty: there is no JPEG/PNG decoder in the current
+/// dependency set, so a cover starts as a cache entry keyed by its
+/// source (custom banner path, else metadata/catalog header URL) with
+/// a deterministic on-disk cache path and a generated placeholder
+/// uploaded through `ui.ImageId` by the entry point. When a decoder
+/// lands, `CoverCache.mark_uploaded` is where the real pixels replace
+/// the placeholder; until then cards whose entry is not uploaded draw
+/// the initials fallback.
+namespace bluestar.gui.library
+
+
+/// One library card: everything Home/Library/Detail render for an
+/// instance, flattened from the storage record and its catalog row.
+pub struct GameCard {
+    pub id: str
+    pub name: str
+    pub app_id: u64
+    pub status: bluestar.core.instances.InstanceStatus
+    pub status_code: i64
+    pub genres: Vec<str>
+    pub developer: Option<str>
+    pub release_date: Option<str>
+    pub cover_url: Option<str>
+    pub cover_path: Option<str>
+    pub install_path: str
+    pub executable_path: Option<str>
+    pub launch_arguments: Option<str>
+    pub origin_code: i64
+    pub emulator_enabled: bool
+    pub has_update_available: bool
+    pub last_played_at: Option<str>
+    pub playtime_seconds: i64
+    pub review_percent: Option<i64>
+}
+
+priv fn status_from_code(code: i64) -> bluestar.core.instances.InstanceStatus {
+    if code < 0 {
+        return .NotInstalled
+    }
+    bluestar.core.instances.InstanceStatus.from_code(code.to_u64()) ?? .NotInstalled
+}
+
+/// Projects one instance record into a card. Metadata wins for
+/// genres/developer/release/cover; the catalog row (matched by
+/// app id by the caller) fills cover, release date and review score
+/// when metadata is absent. A custom grid banner path beats every
+/// remote cover, like the .NET artwork precedence.
+pub fn card_from_instance(
+    record: bluestar.storage.GameInstanceRecord,
+    catalog: Option<bluestar.catalog.CatalogApp>,
+) -> GameCard {
+    let genres: Vec<str> = []
+    let developer: Option<str> = .None
+    let release_date: Option<str> = .None
+    let cover_url: Option<str> = .None
+    if record.metadata is .Some(metadata) {
+        for genre in metadata.genres {
+            genres.push(genre.clone())
+        }
+        developer = metadata.developer.clone()
+        release_date = metadata.release_date.clone()
+        cover_url = metadata.header_image_url.clone()
+        if cover_url is .None {
+            cover_url = metadata.capsule_image_url.clone()
+        }
+    }
+    let review_percent: Option<i64> = .None
+    if catalog is .Some(app) {
+        if cover_url is .None {
+            cover_url = app.header_image_url.clone()
+        }
+        if release_date is .None {
+            release_date = bluestar.catalog.effective_release_date_text(app)
+        }
+        review_percent = app.review_percent
+    }
+    let cover_path = record.custom_grid_banner_path.clone()
+    if cover_path is .None {
+        cover_path = record.custom_banner_path.clone()
+    }
+    GameCard {
+        id: record.id.clone(),
+        name: record.name.clone(),
+        app_id: record.app_id,
+        status: status_from_code(record.status_code),
+        status_code: record.status_code,
+        genres: move genres,
+        developer: move developer,
+        release_date: move release_date,
+        cover_url: move cover_url,
+        cover_path: move cover_path,
+        install_path: record.install_path.clone(),
+        executable_path: record.executable_path.clone(),
+        launch_arguments: record.launch_arguments.clone(),
+        origin_code: record.origin_code,
+        emulator_enabled: record.emulator_enabled,
+        has_update_available: record.has_update_available,
+        last_played_at: record.last_played_at.clone(),
+        playtime_seconds: record.total_play_time.total_seconds,
+        review_percent: review_percent,
+    }
+}
+
+/// Projects every instance, enriching each with the catalog row of
+/// the same app id when one was loaded.
+pub fn cards_from_instances(
+    instances: Vec<bluestar.storage.GameInstanceRecord>,
+    catalog: Vec<bluestar.catalog.CatalogApp>,
+) -> Vec<GameCard> {
+    let cards: Vec<GameCard> = []
+    for record in instances {
+        let app: Option<bluestar.catalog.CatalogApp> = .None
+        for candidate in catalog {
+            if candidate.app_id == record.app_id && record.app_id > 0 {
+                app = .Some(candidate.clone())
+            }
+        }
+        cards.push(card_from_instance(record, app))
+    }
+    move cards
+}
+
+/// Library sort orders offered by the GUI. `label_key` is the i18n
+/// key the view resolves; the ordering itself is pure.
+@derive(Copy, Eq, Show)
+pub enum SortMode {
+    Name
+    LastPlayed
+    Playtime
+    Status
+}
+
+pub fn SortMode.next(mode: SortMode) -> SortMode {
+    match mode {
+        .Name => .LastPlayed
+        .LastPlayed => .Playtime
+        .Playtime => .Status
+        .Status => .Name
+    }
+}
+
+pub fn SortMode.label_key(mode: SortMode) -> str {
+    match mode {
+        .Name => "String_SortByName"
+        .LastPlayed => "String_SortLastPlayed"
+        .Playtime => "String_SortHoursPlayed"
+        .Status => "String_SortByStatus"
+    }
+}
+
+/// Next status filter in the cycle All -> Ready -> Downloading ->
+/// Updating -> Running -> NotInstalled -> Error -> All.
+pub fn next_status_filter(
+    current: Option<bluestar.core.instances.InstanceStatus>,
+) -> Option<bluestar.core.instances.InstanceStatus> {
+    match current {
+        .None => .Some(.Ready)
+        .Some(.Ready) => .Some(.Downloading)
+        .Some(.Downloading) => .Some(.Updating)
+        .Some(.Updating) => .Some(.Running)
+        .Some(.Running) => .Some(.NotInstalled)
+        .Some(.NotInstalled) => .Some(.Error)
+        .Some(.Error) => .None
+    }
+}
+
+/// Distinct genres across the cards, sorted, for the genre filter.
+pub fn genres_of(cards: Vec<GameCard>) -> Vec<str> {
+    let genres: Vec<str> = []
+    for card in cards {
+        for genre in card.genres {
+            let seen = false
+            for existing in genres {
+                if existing == genre {
+                    seen = true
+                }
+            }
+            if !seen && genre.trim().len() > 0 {
+                genres.push(genre.clone())
+            }
+        }
+    }
+    genres.sort()
+    move genres
+}
+
+priv fn matches_query(card: GameCard, query: str) -> bool {
+    let needle = std.text.ascii_lower_str(query.trim())
+    if needle.len() == 0 {
+        return true
+    }
+    if std.text.ascii_lower_str(card.name).contains(needle) {
+        return true
+    }
+    if "${card.app_id}" == needle {
+        return true
+    }
+    for genre in card.genres {
+        if std.text.ascii_lower_str(genre).contains(needle) {
+            return true
+        }
+    }
+    if card.developer is .Some(developer) {
+        if std.text.ascii_lower_str(developer).contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn compare_name(a: GameCard, b: GameCard) -> Ordering {
+    let x = std.text.ascii_lower_str(a.name)
+    let y = std.text.ascii_lower_str(b.name)
+    if x < y {
+        return .Less
+    }
+    if x > y {
+        return .Greater
+    }
+    if a.id < b.id {
+        return .Less
+    }
+    if a.id > b.id {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn compare_last_played(a: GameCard, b: GameCard) -> Ordering {
+    // ISO timestamps order lexicographically; never-played goes last.
+    let x = a.last_played_at.clone() ?? ""
+    let y = b.last_played_at.clone() ?? ""
+    if x.len() == 0 && y.len() > 0 {
+        return .Greater
+    }
+    if y.len() == 0 && x.len() > 0 {
+        return .Less
+    }
+    if x > y {
+        return .Less
+    }
+    if x < y {
+        return .Greater
+    }
+    compare_name(a, b)
+}
+
+priv fn compare_playtime(a: GameCard, b: GameCard) -> Ordering {
+    if a.playtime_seconds > b.playtime_seconds {
+        return .Less
+    }
+    if a.playtime_seconds < b.playtime_seconds {
+        return .Greater
+    }
+    compare_name(a, b)
+}
+
+priv fn status_rank(status: bluestar.core.instances.InstanceStatus) -> u64 {
+    // Ready first (playable), then busy, then the rest.
+    match status {
+        .Ready => 0
+        .Running => 1
+        .Downloading => 2
+        .Updating => 3
+        .NotInstalled => 4
+        .Error => 5
+    }
+}
+
+priv fn compare_status(a: GameCard, b: GameCard) -> Ordering {
+    let x = status_rank(a.status)
+    let y = status_rank(b.status)
+    if x < y {
+        return .Less
+    }
+    if x > y {
+        return .Greater
+    }
+    compare_name(a, b)
+}
+
+/// The visible library: search text (name/genre/developer/app id),
+/// optional status and genre filters, then the chosen sort. Pure;
+/// the view calls it every frame and the model keeps only inputs.
+pub fn visible_cards(
+    cards: Vec<GameCard>,
+    query: str,
+    status_filter: Option<bluestar.core.instances.InstanceStatus>,
+    genre_filter: Option<str>,
+    sort: SortMode,
+) -> Vec<GameCard> {
+    let visible: Vec<GameCard> = []
+    for card in cards {
+        if !matches_query(card, query) {
+            continue
+        }
+        if status_filter is .Some(status) {
+            if !(card.status == status) {
+                continue
+            }
+        }
+        if genre_filter is .Some(genre) {
+            let has_genre = false
+            for candidate in card.genres {
+                if candidate == genre {
+                    has_genre = true
+                }
+            }
+            if !has_genre {
+                continue
+            }
+        }
+        visible.push(card.clone())
+    }
+    match sort {
+        .Name => visible.sort_by(compare_name)
+        .LastPlayed => visible.sort_by(compare_last_played)
+        .Playtime => visible.sort_by(compare_playtime)
+        .Status => visible.sort_by(compare_status)
+    }
+    move visible
+}
+
+/// One cover-cache entry. `image` is the renderer slot once the host
+/// uploaded pixels (`uploaded`); before that the view draws the
+/// initials fallback. `disk_path` is where the downloaded cover
+/// belongs under the app-data cache ("" when no cache dir is known).
+pub struct CoverEntry {
+    pub key: str
+    pub image: ui.ImageId
+    pub uploaded: bool
+    pub on_disk: bool
+    pub disk_path: str
+}
+
+/// In-memory cover cache: one entry per distinct cover source.
+pub struct CoverCache {
+    pub entries: Vec<CoverEntry> = []
+}
+
+/// Cache key for a card's cover: local path beats remote URL, and a
+/// card with neither keys by instance id (placeholder art).
+pub fn cover_key(card: GameCard) -> str {
+    if card.cover_path is .Some(path) {
+        if path.trim().len() > 0 {
+            return "file:${path}"
+        }
+    }
+    if card.cover_url is .Some(url) {
+        if url.trim().len() > 0 {
+            return "url:${url}"
+        }
+    }
+    "instance:${card.id}"
+}
+
+/// Deterministic on-disk cache path for a cover, under
+/// `<cache_dir>/covers/`. The file name is the app id when known,
+/// else the sanitized instance id; extension follows the source.
+pub fn cover_disk_path(cache_dir: str, separator: str, card: GameCard) -> str {
+    if cache_dir.trim().len() == 0 {
+        return ""
+    }
+    let stem = if card.app_id > 0 {
+        "${card.app_id}"
+    } else {
+        let clean = ""
+        let i: u64 = 0
+        loop {
+            if i >= card.id.len() {
+                break
+            }
+            let byte = card.id.byte(i)
+            let alnum = (byte >= 48 && byte <= 57)
+                || (byte >= 65 && byte <= 90)
+                || (byte >= 97 && byte <= 122)
+                || byte == 45
+                || byte == 95
+            clean.push(if alnum { card.id[i..i + 1] } else { "-" })
+            i += 1
+        }
+        if clean.len() == 0 { "cover" } else { clean }
+    }
+    let base = if cache_dir.ends_with(separator) {
+        cache_dir.clone()
+    } else {
+        "${cache_dir}${separator}"
+    }
+    "${base}covers${separator}${stem}.jpg"
+}
+
+pub fn CoverCache.get(cache: CoverCache, key: str) -> Option<CoverEntry> {
+    for entry in cache.entries {
+        if entry.key == key {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+/// Returns the entry for `card`, creating it (not uploaded, not on
+/// disk) on first sight. The host flips `uploaded`/`on_disk` through
+/// the mark functions once pixels exist.
+pub fn CoverCache.intern(
+    mut cache: CoverCache,
+    card: GameCard,
+    cache_dir: str,
+    separator: str,
+) -> CoverEntry {
+    let key = cover_key(card)
+    let existing = cache.get(key)
+    if existing is .Some(entry) {
+        return entry
+    }
+    let entry = CoverEntry {
+        key: key,
+        image: ui.ImageId.none(),
+        uploaded: false,
+        on_disk: false,
+        disk_path: cover_disk_path(cache_dir, separator, card),
+    }
+    cache.entries.push(entry.clone())
+    entry
+}
+
+pub fn CoverCache.mark_uploaded(mut cache: CoverCache, key: str, image: ui.ImageId) {
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].key == key {
+            cache.entries[i].image = image
+            cache.entries[i].uploaded = !image.is_none()
+        }
+    }
+}
+
+pub fn CoverCache.mark_on_disk(mut cache: CoverCache, key: str, on_disk: bool) {
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].key == key {
+            cache.entries[i].on_disk = on_disk
+        }
+    }
+}
+
+/// Initials for the fallback cover (first letters of the first two
+/// words, ASCII uppercased; "?" for an empty name).
+pub fn cover_initials(name: str) -> str {
+    let initials = ""
+    let word_start = true
+    let i: u64 = 0
+    loop {
+        if i >= name.len() || initials.len() >= 2 {
+            break
+        }
+        let byte = name.byte(i)
+        if byte == 32 || byte == 45 || byte == 95 {
+            word_start = true
+        } else if word_start {
+            let upper = if byte >= 97 && byte <= 122 { byte - 32 } else { byte }
+            if upper < 128 { initials.push_byte(upper) } else { initials.push("?") }
+            word_start = false
+        }
+        i += 1
+    }
+    if initials.len() == 0 { "?" } else { initials }
+}
+
+/// Stable placeholder hue (0..255) derived from the card name, so a
+/// cover keeps its colour across runs and filters.
+pub fn cover_hue(name: str) -> u8 {
+    let hash: u64 = 2166136261
+    let i: u64 = 0
+    loop {
+        if i >= name.len() {
+            break
+        }
+        hash = (hash ^ name.byte(i).to_u64()).wrapping_mul(16777619)
+        i += 1
+    }
+    (hash % 256).to_u8()
+}
+
+/// Placeholder RGBA pixels (vertical two-tone gradient from the hue)
+/// for the entry point to upload through `Window.upload_image` until
+/// a real decoder exists. Straight-alpha sRGB, `w*h*4` bytes.
+pub fn placeholder_rgba(name: str, w: u64, h: u64) -> Vec<u8> {
+    let hue = cover_hue(name)
+    let top_r = hue
+    let top_g = hue.wrapping_add(85u8)
+    let top_b = hue.wrapping_add(170u8)
+    let pixels: Vec<u8> = []
+    let y: u64 = 0
+    loop {
+        if y >= h {
+            break
+        }
+        let shade: u64 = if h <= 1 { 255 } else { 255 - (y * 110) / (h - 1) }
+        let x: u64 = 0
+        loop {
+            if x >= w {
+                break
+            }
+            pixels.push((top_r.to_u64() * shade / 255).to_u8())
+            pixels.push((top_g.to_u64() * shade / 255).to_u8())
+            pixels.push((top_b.to_u64() * shade / 255).to_u8())
+            pixels.push(255u8)
+            x += 1
+        }
+        y += 1
+    }
+    move pixels
+}
+
+/// Resolved GUI theme: effective style/layout ids (BLU gate applied
+/// by the appearance module), the four style colours with per-style
+/// settings overrides applied, card radius and the concrete layout
+/// numbers the view uses (columns, sidebar side, compact cards).
+pub struct GuiTheme {
+    pub style_id: str
+    pub layout_id: str
+    pub background: str
+    pub surface: str
+    pub primary: str
+    pub secondary: str
+    pub radius: f32
+    pub columns: u64
+    pub sidebar_right: bool
+    pub top_bar: bool
+    pub compact: bool
+}
+
+priv fn layout_columns(layout_id: str, configured: i64) -> u64 {
+    if configured >= 2 && configured <= 8 {
+        return configured.to_u64()
+    }
+    match layout_id {
+        "compact" => 6
+        "wide" | "theater" => 5
+        "top" | "bottom" => 5
+        _ => 4
+    }
+}
+
+/// Resolves settings + membership into the effective theme. Saved
+/// non-free choices only apply for BLU members (the appearance
+/// module's gate); per-style colour overrides from settings win over
+/// the style defaults for the effective style.
+pub fn resolve_theme(settings: bluestar.storage.SettingsRecord, member: bool) -> GuiTheme {
+    let style_id = bluestar.core.appearance.effective_style_id(settings.style_id, member)
+    let layout_id = bluestar.core.appearance.effective_layout_id(settings.layout_id, member)
+    let style = bluestar.core.appearance.find_style(style_id)
+    let background = "#0B0B0E"
+    let surface = "#16161B"
+    let primary = "#1B90FF"
+    let secondary = "#14B8A6"
+    let radius: f32 = 10.0
+    if style is .Some(choice) {
+        background = choice.background.clone()
+        surface = choice.surface.clone()
+        primary = choice.primary.clone()
+        secondary = choice.secondary.clone()
+        radius = choice.radius_tenths.to_f32() / 10.0
+        if radius < 0.0 {
+            radius = 0.0
+        }
+        if radius > 32.0 {
+            radius = 32.0
+        }
+    }
+    for pair in settings.style_colours {
+        if pair.style_id == style_id {
+            if pair.colours.primary is .Some(hex) {
+                primary = hex.clone()
+            }
+            if pair.colours.secondary is .Some(hex) {
+                secondary = hex.clone()
+            }
+            if pair.colours.background is .Some(hex) {
+                background = hex.clone()
+            }
+            if pair.colours.surface is .Some(hex) {
+                surface = hex.clone()
+            }
+        }
+    }
+    GuiTheme {
+        style_id: style_id,
+        layout_id: layout_id.clone(),
+        background: background,
+        surface: surface,
+        primary: primary,
+        secondary: secondary,
+        radius: radius,
+        columns: layout_columns(layout_id, settings.instances_column_count),
+        sidebar_right: layout_id == "right",
+        top_bar: layout_id == "top" || layout_id == "bottom",
+        compact: layout_id == "compact",
+    }
+}
+
+priv fn hex_digit(byte: u8) -> Option<u8> {
+    if byte >= 48 && byte <= 57 {
+        return .Some(byte - 48)
+    }
+    if byte >= 65 && byte <= 70 {
+        return .Some(byte - 55)
+    }
+    if byte >= 97 && byte <= 102 {
+        return .Some(byte - 87)
+    }
+    .None
+}
+
+/// Parses `#RRGGBB` (the appearance colour shape) into a `ui.Color`;
+/// anything else falls back to the classic accent.
+pub fn parse_hex_color(hex: str) -> ui.Color {
+    let text = hex.trim()
+    if text.len() == 7 && text.byte(0) == 35 {
+        let parts: Vec<u8> = []
+        let ok = true
+        let i: u64 = 1
+        loop {
+            if i >= 7 {
+                break
+            }
+            let hi = hex_digit(text.byte(i))
+            let lo = hex_digit(text.byte(i + 1))
+            if hi is .Some(h) && lo is .Some(l) {
+                parts.push(h * 16 + l)
+            } else {
+                ok = false
+            }
+            i += 2
+        }
+        if ok && parts.len() == 3 {
+            return ui.Color.srgb(parts[0], parts[1], parts[2], 1.0)
+        }
+    }
+    ui.Color.srgb(27u8, 144u8, 255u8, 1.0)
+}
+
+/// Host facts the launch plan needs, gathered by the entry point.
+/// `install_exists`/`exe_exists` are optimistic until the executor
+/// revalidates: the GUI records intent + plan, it does not spawn.
+pub struct LaunchFacts {
+    pub os: bluestar.platform.TargetOs = .Linux
+    pub arch: bluestar.services.launcher.TargetArch = .X64
+    pub separator: str = "/"
+    pub compat: bluestar.storage.CompatRecord = bluestar.storage.default_compat()
+    pub umu_run: str = ""
+    pub proton_script: str = ""
+    pub steam_root: str = ""
+}
+
+/// A recorded launch intention: which instance, and the plan the
+/// existing launcher logic produced for it (or why it refused).
+/// Nothing is executed from the GUI yet; the executor wiring is a
+/// named gap for the coordinator.
+pub struct LaunchIntent {
+    pub instance_id: str
+    pub instance_name: str
+    pub plan_kind: Option<str>
+    pub program: str
+    pub error: Option<str>
+}
+
+priv fn join_exe(install_path: str, exe: str, separator: str) -> str {
+    if exe.starts_with(separator) || exe.contains(":\\") {
+        return exe.clone()
+    }
+    if install_path.trim().len() == 0 {
+        return exe.clone()
+    }
+    if install_path.ends_with(separator) {
+        return "${install_path}${exe}"
+    }
+    "${install_path}${separator}${exe}"
+}
+
+/// Builds the launch intent for a card, or `None` when the instance
+/// is not Ready (the GUI never launches Downloading/Updating/Error/
+/// Running/NotInstalled instances). Ready instances go through the
+/// real `plan_launch`; a refused plan is recorded with its error
+/// instead of being hidden.
+pub fn launch_intent(card: GameCard, facts: LaunchFacts) -> Option<LaunchIntent> {
+    if !(card.status == .Ready) {
+        return .None
+    }
+    let exe_path = match card.executable_path {
+        .Some(exe) => join_exe(card.install_path, exe, facts.separator)
+        .None => ""
+    }
+    let request = bluestar.services.launcher.LaunchRequest {
+        instance_id: card.id.clone(),
+        instance_name: card.name.clone(),
+        app_id: card.app_id,
+        origin_code: card.origin_code,
+        install_path: card.install_path.clone(),
+        install_exists: true,
+        exe_path: exe_path,
+        exe_exists: card.executable_path is .Some(_),
+        launch_arguments: card.launch_arguments.clone(),
+        has_fix_layer: card.emulator_enabled,
+        os: facts.os,
+        arch: facts.arch,
+        via_steam_shortcut: false,
+        already_running: false,
+        allow_multiple: false,
+        compat: facts.compat.clone(),
+        compat_prefix: "",
+        compat_data_path: "",
+        steam_root: facts.steam_root.clone(),
+        umu_run: facts.umu_run.clone(),
+        umu_usable: facts.umu_run.trim().len() > 0,
+        umu_fallback_reason: "",
+        proton_script: facts.proton_script.clone(),
+        wineserver: .None,
+        detected_dll_overrides: [],
+    }
+    match (try bluestar.services.launcher.plan_launch(request)) {
+        .Ok(plan) => .Some(LaunchIntent {
+            instance_id: card.id.clone(),
+            instance_name: card.name.clone(),
+            plan_kind: .Some(plan.kind.id()),
+            program: plan.program.clone(),
+            error: plan.notice.clone(),
+        })
+        .Err(error) => .Some(LaunchIntent {
+            instance_id: card.id.clone(),
+            instance_name: card.name.clone(),
+            plan_kind: .None,
+            program: "",
+            error: .Some(error.message.clone()),
+        })
+    }
+}
+
+/// Fixture cards parsed from the real wire-format storage fixtures
+/// (Ready + Pending/NotInstalled + Broken/Error) plus two derived
+/// variants (Downloading, Running) so every status renders in tests
+/// and in the entry point's `--fixture` demo mode. The derived
+/// variants only flip the status code of a parsed record.
+pub fn fixture_cards() -> Vec<GameCard> {
+    let ready = bluestar.storage.parse_instance(
+        bluestar.storage.fixtures.READY_INSTANCE_JSON,
+        .None,
+    ) catch { bluestar.storage.StorageError { .. } => bluestar.storage.empty_instance() }
+    let pending = bluestar.storage.parse_instance(
+        bluestar.storage.fixtures.PENDING_INSTANCE_JSON,
+        .None,
+    ) catch { bluestar.storage.StorageError { .. } => bluestar.storage.empty_instance() }
+    let broken = bluestar.storage.parse_instance(
+        bluestar.storage.fixtures.BROKEN_INSTANCE_JSON,
+        .None,
+    ) catch { bluestar.storage.StorageError { .. } => bluestar.storage.empty_instance() }
+    let downloading = pending.clone()
+    downloading.id = "dddddddd-1111-2222-3333-444444444444"
+    downloading.name = "Fixture Downloading Game"
+    downloading.app_id = 999301
+    downloading.status_code = 1
+    if downloading.metadata is .None {
+        downloading.metadata = ready.metadata.clone()
+    }
+    let running = ready.clone()
+    running.id = "rrrrrrrr-1111-2222-3333-444444444444"
+    running.name = "Fixture Running Game"
+    running.app_id = 999401
+    running.status_code = 5
+    cards_from_instances([ready, pending, broken, downloading, running], [])
+}
+
+test "cards project the real storage fixtures with metadata and status" {
+    let cards = fixture_cards()
+    assert cards.len() == 5
+    assert cards[0].name == "Fixture Ready Game"
+    assert cards[0].status == .Ready
+    assert cards[0].genres.len() == 2
+    assert cards[0].cover_url == .Some("https://example.invalid/header.jpg")
+    assert cards[0].playtime_seconds > 0
+    assert cards[1].status == .NotInstalled
+    assert cards[2].status == .Error
+    assert cards[3].status == .Downloading
+    assert cards[4].status == .Running
+}
+
+test "search, status and genre filters compose" {
+    let cards = fixture_cards()
+    let all = visible_cards(cards, "", .None, .None, .Name)
+    assert all.len() == 5
+    let ready = visible_cards(cards, "", .Some(.Ready), .None, .Name)
+    assert ready.len() == 1 && ready[0].name == "Fixture Ready Game"
+    let by_name = visible_cards(cards, "downloading", .None, .None, .Name)
+    assert by_name.len() == 1 && by_name[0].status == .Downloading
+    let by_genre = visible_cards(cards, "", .None, .Some("Action"), .Name)
+    assert by_genre.len() == 3
+    let none = visible_cards(cards, "no-such-game", .None, .None, .Name)
+    assert none.len() == 0
+    let genres = genres_of(cards)
+    assert genres.len() == 2 && genres[0] == "Action" && genres[1] == "Indie"
+}
+
+test "sorts order by name, playtime, last played and status" {
+    let cards = fixture_cards()
+    let by_name = visible_cards(cards, "", .None, .None, .Name)
+    assert by_name[0].name == "Fixture Downloading Game"
+    let by_playtime = visible_cards(cards, "", .None, .None, .Playtime)
+    assert by_playtime[0].playtime_seconds >= by_playtime[1].playtime_seconds
+    assert by_playtime[by_playtime.len() - 1].playtime_seconds == 0
+    let by_status = visible_cards(cards, "", .None, .None, .Status)
+    assert by_status[0].status == .Ready
+    assert by_status[by_status.len() - 1].status == .Error
+    let by_recent = visible_cards(cards, "", .None, .None, .LastPlayed)
+    assert by_recent[0].last_played_at is .Some(_)
+    assert by_recent[by_recent.len() - 1].last_played_at is .None
+}
+
+test "cover cache interns once, tracks upload and disk path" {
+    let cards = fixture_cards()
+    let cache = CoverCache {}
+    let first = cache.intern(cards[0], "/data/cache", "/")
+    let again = cache.intern(cards[0], "/data/cache", "/")
+    assert cache.entries.len() == 1
+    assert first.key == again.key
+    assert !first.uploaded && !first.on_disk
+    assert first.disk_path == "/data/cache/covers/999001.jpg"
+    cache.mark_uploaded(first.key, ui.ImageId { raw: 7u32 })
+    cache.mark_on_disk(first.key, true)
+    let stored = cache.get(first.key) ?? first
+    assert stored.uploaded && stored.on_disk && stored.image.raw == 7u32
+    assert cover_initials("Fixture Ready Game") == "FR"
+    assert cover_initials("") == "?"
+    let rgba = placeholder_rgba("Fixture Ready Game", 4, 3)
+    assert rgba.len() == 48
+}
+
+test "theme resolves the BLU gate, overrides and layout numbers" {
+    let settings = bluestar.storage.parse_settings(
+        bluestar.storage.fixtures.SETTINGS_JSON,
+    ) catch { bluestar.storage.StorageError { .. } => bluestar.storage.default_settings() }
+    // Fixture settings: style classic, layout theater, classic
+    // primary override #112233, 4 columns configured.
+    let free = resolve_theme(settings, false)
+    assert free.style_id == "classic"
+    assert free.layout_id == "classic"
+    assert free.primary == "#112233"
+    assert free.columns == 4
+    let member = resolve_theme(settings, true)
+    assert member.layout_id == "theater"
+    assert member.columns == 4
+    let accent = parse_hex_color("#1B90FF")
+    assert accent.a == 1.0
+    let fallback = parse_hex_color("not-a-colour")
+    assert fallback.a == 1.0
+}
+
+test "launch intent only for Ready, through the real plan" {
+    let cards = fixture_cards()
+    let facts = LaunchFacts { os: .Windows, arch: .X64, separator: "\\" }
+    let intent = launch_intent(cards[0], facts)
+    assert intent is .Some(_)
+    if intent is .Some(value) {
+        assert value.plan_kind == .Some("direct")
+        assert value.program.contains("FixtureReady.exe")
+    }
+    assert launch_intent(cards[1], facts) is .None
+    assert launch_intent(cards[2], facts) is .None
+    assert launch_intent(cards[3], facts) is .None
+    assert launch_intent(cards[4], facts) is .None
+}

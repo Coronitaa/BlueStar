@@ -1,0 +1,200 @@
+/// GUI entry point (vía G): loads the real app-data snapshot
+/// (instances, settings, catalog rows for the installed app ids),
+/// builds the Home/Library state, uploads placeholder cover art
+/// through `Window.upload_image` so cards render real `ui.ImageId`
+/// leaves, and runs the Elm loop on a live window.
+///
+/// Not wired into the package entry yet (`bluestar.main` stays CLI):
+/// the coordinator decides the `--gui` switch. `--fixture` runs over
+/// the wire-format fixture cards instead of disk data, for demos.
+///
+/// Named gaps: BLU membership is not resolved here, so the theme is
+/// the free one whatever is saved; compat runners (umu/Proton) are
+/// not located, so a Linux launch plan may refuse and the GUI
+/// records that refusal; cover pixels are generated placeholders
+/// until an image decoder + download-to-disk-cache lands (the cache
+/// entry already tracks the on-disk path and whether it exists).
+namespace bluestar.gui.main
+
+
+priv fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
+    let value: Option<str> = try { std.os.env(name)? }
+    value
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(found) => found
+        .Err(_) => false
+    }
+}
+
+priv fn load_catalog_apps(
+    app_data: str,
+    separator: str,
+    instances: Vec<bluestar.storage.GameInstanceRecord>,
+) -> Vec<bluestar.catalog.CatalogApp> needs { std.sys.Fs } {
+    let ids: Vec<u64> = []
+    for record in instances {
+        if record.app_id > 0 {
+            ids.push(record.app_id)
+        }
+    }
+    if ids.len() == 0 {
+        return []
+    }
+    let query = bluestar.catalog.default_query(0)
+    query.restrict_to_app_ids = ids.clone()
+    query.sort_by = "name"
+    query.descending = false
+    query.limit = ids.len().to_i64()
+    match (try bluestar.catalog.query(bluestar.catalog.catalog_path(app_data, separator), query)) {
+        .Ok(result) => result.items
+        .Err(_) => []
+    }
+}
+
+/// Builds the initial state from disk (or fixtures with
+/// `use_fixtures`), exactly as the live entry runs it. Split out so
+/// tests can drive it against a `MemFs` app-data tree.
+pub fn initial_state(
+    app_data: Option<str>,
+    use_fixtures: bool,
+) -> bluestar.gui.home.State needs { std.sys.Fs } {
+    let os = bluestar.platform.current_os()
+    let separator = os.separator()
+    let settings = bluestar.storage.default_settings()
+    let cards: Vec<bluestar.gui.library.GameCard> = []
+    let cache_dir = ""
+    if app_data is .Some(dir) {
+        settings = bluestar.storage.load_settings(
+            bluestar.platform.join_path(os, dir, "settings.json"),
+        ).settings
+        cache_dir = bluestar.platform.join_path(os, dir, "cache")
+        if !use_fixtures {
+            let instances_root = bluestar.platform.join_path(os, dir, "instances")
+            let instances: Vec<bluestar.storage.GameInstanceRecord> = []
+            match (try bluestar.storage.load_instances(instances_root, separator)) {
+                .Ok(load) => instances = load.instances
+                .Err(_) => {}
+            }
+            let catalog = load_catalog_apps(dir, separator, instances)
+            cards = bluestar.gui.library.cards_from_instances(instances, catalog)
+        }
+    }
+    if use_fixtures {
+        cards = bluestar.gui.library.fixture_cards()
+    }
+    let arch = if bluestar.platform.current_arch() == "Arm64" {
+        bluestar.services.launcher.TargetArch.Arm64
+    } else {
+        bluestar.services.launcher.TargetArch.X64
+    }
+    let compat = settings.compat.clone() ?? bluestar.storage.default_compat()
+    let state = bluestar.gui.home.new_state(
+        cards,
+        settings,
+        false,
+        cache_dir,
+        separator,
+        bluestar.gui.library.LaunchFacts {
+            os: os,
+            arch: arch,
+            separator: separator.clone(),
+            compat: compat,
+        },
+    )
+    // Record which covers already sit in the on-disk cache.
+    for entry in state.covers.entries.clone() {
+        if entry.disk_path.len() > 0 && fs_exists(entry.disk_path) {
+            state.covers.mark_on_disk(entry.key, true)
+        }
+    }
+    move state
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
+    let os = bluestar.platform.current_os()
+    let override_dir = env_value("BLUESTAR_DATA_DIR")
+    let app_data: Option<str> = if override_dir is .Some(dir) && dir.trim().len() > 0 {
+        .Some(dir.clone())
+    } else {
+        bluestar.platform.app_data_dir(
+            os,
+            env_value("HOME"),
+            env_value("APPDATA"),
+            env_value("XDG_CONFIG_HOME"),
+        )
+    }
+    let use_fixtures = false
+    for arg in std.os.args() {
+        if arg == "--fixture" {
+            use_fixtures = true
+        }
+    }
+    let state = initial_state(app_data, use_fixtures)
+    provide { ui.WindowHost } {
+        let window = ui.Window.open(1180.0, 760.0, "BlueStar", .Dark, ui.SurfaceMode.Standard {})
+        if !window.is_open() {
+            return 2u8
+        }
+        defer window.close()
+        // Upload placeholder art per cover-cache entry so the first
+        // frame already renders `ui.ImageId` leaves; real decoded
+        // covers replace these through the same mark.
+        for card in state.cards.clone() {
+            let key = bluestar.gui.library.cover_key(card)
+            let entry = state.covers.get(key)
+            let already = false
+            if entry is .Some(found) {
+                already = found.uploaded
+            }
+            if !already {
+                let rgba = bluestar.gui.library.placeholder_rgba(card.name, 64, 36)
+                let image = window.upload_image(rgba.view_of(), 64, 36)
+                state.covers.mark_uploaded(key, image)
+            }
+        }
+        let scene = ui.Scene.new<bluestar.gui.home.Msg>(1180.0, 760.0)
+        window.run_with(
+            mut scene,
+            mut state,
+            16,
+            bluestar.gui.home.draw,
+            bluestar.gui.home.on,
+        )
+        0u8
+    }
+}
+
+test "gui entry state loads instances and settings from app data" {
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances/11111111-2222-3333-4444-555555555555")
+        let _ = try std.sys.write_text(
+            "/data/BlueStar/instances/11111111-2222-3333-4444-555555555555/instance.json",
+            bluestar.storage.fixtures.READY_INSTANCE_JSON,
+        )
+        let _ = try std.sys.write_text(
+            "/data/BlueStar/settings.json",
+            bluestar.storage.fixtures.SETTINGS_JSON,
+        )
+        let state = initial_state(.Some("/data/BlueStar"), false)
+        assert state.cards.len() == 1
+        assert state.cards[0].name == "Fixture Ready Game"
+        assert state.cards[0].status == .Ready
+        // Fixture settings are Spanish with 4 configured columns.
+        assert state.language == "es"
+        assert state.theme.columns == 4
+        assert state.covers.entries.len() == 1
+        assert state.covers.entries[0].disk_path == "/data/BlueStar/cache/covers/999001.jpg"
+        assert !state.covers.entries[0].on_disk
+    }
+}
+
+test "gui entry fixture mode needs no disk data" {
+    provide { std.sys.MemFs } {
+        let state = initial_state(.None, true)
+        assert state.cards.len() == 5
+        assert bluestar.gui.home.visible(state).len() == 5
+    }
+}

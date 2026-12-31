@@ -1,0 +1,794 @@
+/// In-process FFI embedding of the Rust depot engine
+/// (`Coronitaa/DepotDownloaderMod`, `rust/`, library
+/// `libdepotdownloader_mod`): the same download the bounded sidecar
+/// (`depot_sidecar`) runs as a child process, executed here through
+/// the engine's C ABI (`ddm_download_json`) with progress delivered
+/// by callback instead of JSON lines on a pipe.
+///
+/// Coexistence decision (sidecar stays the default, FFI is opt-in
+/// via `BLUESTAR_DEPOT_FFI=1`):
+/// - Sidecar: process isolation. A hung or crashing engine can
+///   always be group-killed after the cancel grace, its memory dies
+///   with it, and the hard timeout is a guarantee, not a request.
+///   Cost: process spawn, a second binary to ship and supervise,
+///   JSON-lines plumbing, secrets through a 0600 file.
+/// - FFI: no process, no spawn, no pipe; the request (including
+///   `branch_password` and the depot key) travels as JSON in this
+///   process's memory and never touches argv, environment or disk.
+///   Cost: the engine shares this process's fate — a native crash
+///   takes BlueStar down, and there is no kill: cancellation and
+///   the timeout are cooperative through the cancel token. If the
+///   engine ever wedges ignoring the token, this process wedges
+///   with it; only the sidecar can promise otherwise. That is why
+///   FFI is opt-in until it has the same field mileage, and why
+///   the timeout here settles `TimedOut` only once the blocking
+///   call actually returns after the cancel request.
+/// - Build: the library is linked at build time (`ffi` in
+///   `package.blood`, `lib_dirs: ["native"]`), so a build host must
+///   place `libdepotdownloader_mod.a` (or the platform equivalent)
+///   in `blood/native/` first; that directory is gitignored and
+///   the packaging step owns producing it per target. The runtime
+///   opt-in chooses the path, not the link.
+///
+/// Contract with the engine (fixed by `include/depotdownloader_mod.h`
+/// in the engine repo):
+/// - request JSON: `app_id` + `output_dir` always; without
+///   `manifest_file` the engine resolves the depot over an
+///   anonymous Steam CM session (`depot_id`, `branch`,
+///   `manifest_id`, `branch_password` optional); with
+///   `manifest_file` + `cdn_base` it runs the local fixture /
+///   LanCache form. `max_concurrent`, `validate` and `delta` ride
+///   along either way. Secrets (`depot_key_hex`,
+///   `branch_password`) exist only inside this JSON string in
+///   memory: it is never logged, and every error this module
+///   returns is redacted against them.
+/// - callback events (JSON, valid only during the call):
+///   `resolved`, `started`, `progress`, `delta_reuse`,
+///   `file_completed`, `done`. They are normalized into the
+///   sidecar's `ProgressEvent` so the runner, queue and history
+///   cannot tell the two paths apart; `bytes_per_sec` is derived
+///   here from progress deltas because the FFI events do not
+///   carry it.
+/// - return codes: 0 done, 1 engine error, 2 config, 3 cancelled,
+///   4 not implemented, 5 auth required. `ddm_last_error` carries
+///   the detail (thread-local: read on the thread that ran the
+///   download, before any other FFI call there). Exit 0 without a
+///   `done` event is a protocol failure, never a success — the
+///   same rule as the sidecar.
+/// - cancellation: `ddm_cancel_token_cancel` from the polling
+///   thread when the progress callback answers Pause/Cancel, when
+///   `cancel_after_ms` elapses, or when the timeout expires. The
+///   blocking call itself runs on a forked task so the caller's
+///   thread stays free to drain events and ask for cancellation;
+///   the `@c_fn` progress callback only parses and queues events
+///   into a shared box (it may run on an engine thread, so it
+///   never touches the queue, the store or the caller's closure).
+namespace bluestar.downloads.depot_ffi
+
+/// Phantom C-ABI signature tag for the progress callback
+/// (`void (*)(const char *, void *)`), the `pkg/ui` LiveEventCAbi
+/// shape: the checked slot a C function pointer travels in.
+@derive(Copy)
+@repr(C, nopad)
+pub struct ProgressCAbi { priv tag: u8 }
+
+/// The engine's C ABI, bound exactly. `shareable` because the
+/// blocking download runs on a forked task while cancellation is
+/// asked from the caller's thread; the engine documents its token
+/// as thread-safe and serializes the callback.
+pub shareable extern service Engine {
+    fn version() -> Option<std.ffi.CStr> = "ddm_version"
+    fn cancel_token_new() -> u64 = "ddm_cancel_token_new"
+    fn cancel_token_cancel(token: u64) = "ddm_cancel_token_cancel"
+    fn cancel_token_free(token: u64) = "ddm_cancel_token_free"
+    fn download_json(
+        request: std.ffi.CStr,
+        token: u64,
+        callback: Option<std.ffi.CFn<ProgressCAbi>>,
+        user_data: u64,
+    ) -> i32 = "ddm_download_json"
+    fn last_error() -> Option<std.ffi.CStr> = "ddm_last_error"
+    @c_symbol("bluestar_ddm_progress_cb")
+    fn progress_cb_sym() -> std.ffi.CFn<ProgressCAbi>
+}
+
+/// Depot-engine run parameters for the FFI path. `depot_key_hex`
+/// and `branch_password` are secrets: they only ever exist inside
+/// the in-memory request JSON and are redacted from every error.
+pub struct DepotFfiConfig {
+    pub app_id: u64
+    /// 0 = let the engine pick the depot (CM resolution).
+    pub depot_id: u64
+    /// Branch name; blank means the engine default (`public`).
+    pub branch: str
+    pub manifest_id: Option<u64>
+    /// Optional local `.manifest` override (fixture/LanCache).
+    /// `None` (or blank) means anonymous CM resolution.
+    pub manifest_file: Option<str>
+    pub install_path: str
+    pub cdn_base: Option<str>
+    pub depot_key_hex: Option<str>
+    pub branch_password: Option<str>
+    /// Cooperative wall-clock budget; 0 = none. Unlike the
+    /// sidecar there is no kill behind it (see module header).
+    pub timeout_ms: u64
+    /// Ask for cancellation this long after start; 0 = never.
+    pub cancel_after_ms: u64
+    pub max_concurrent: u64
+    pub validate: bool
+    pub delta: bool
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+priv fn json_escape(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\"")
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        match byte {
+            34 => out.push_str("\\\"")
+            92 => out.push_str("\\\\")
+            10 => out.push_str("\\n")
+            13 => out.push_str("\\r")
+            9 => out.push_str("\\t")
+            _ => {
+                if byte < 32 {
+                    out.push_str("\\u00")
+                    let hi = byte / 16
+                    let lo = byte % 16
+                    out.push_byte(if hi < 10 { 48 + hi } else { 87 + hi })
+                    out.push_byte(if lo < 10 { 48 + lo } else { 87 + lo })
+                } else {
+                    out.push_byte(byte)
+                }
+            }
+        }
+    }
+    out.push_str("\"")
+    match (try out.to_str()) {
+        .Ok(escaped) => escaped
+        .Err(_) => "\"\""
+    }
+}
+
+priv fn present(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => {
+            if text.trim().len() > 0 {
+                .Some(text.trim().clone())
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// The `ddm_download_json` request. Without a manifest override
+/// this is the anonymous-CM form (no `manifest_file` key at all,
+/// which is what tells the engine to resolve); with one it is the
+/// fixture form. Pure and unit-tested; the result may carry
+/// secrets, so callers must never log it.
+pub fn request_json(config: DepotFfiConfig) -> str {
+    let fields: Vec<str> = []
+    fields.push("\"app_id\":${config.app_id}")
+    if config.depot_id > 0 {
+        fields.push("\"depot_id\":${config.depot_id}")
+    }
+    if config.branch.trim().len() > 0 {
+        fields.push("\"branch\":${json_escape(config.branch.trim())}")
+    }
+    if config.manifest_id is .Some(manifest_id) {
+        if manifest_id > 0 {
+            fields.push("\"manifest_id\":${manifest_id}")
+        }
+    }
+    if present(config.manifest_file) is .Some(manifest) {
+        fields.push("\"manifest_file\":${json_escape(manifest)}")
+    }
+    fields.push("\"output_dir\":${json_escape(config.install_path)}")
+    if present(config.cdn_base) is .Some(base) {
+        fields.push("\"cdn_base\":${json_escape(base)}")
+    }
+    if present(config.depot_key_hex) is .Some(key) {
+        fields.push("\"depot_key_hex\":${json_escape(key)}")
+    }
+    // The engine rejects `branch_password` on the manifest-file
+    // form (no CM resolution to spend it on); only send it on
+    // the CM form instead of failing a fixture run over it.
+    if present(config.manifest_file) is .None {
+        if present(config.branch_password) is .Some(password) {
+            fields.push("\"branch_password\":${json_escape(password)}")
+        }
+    }
+    let max_concurrent = if config.max_concurrent == 0 { 8 } else { config.max_concurrent }
+    fields.push("\"max_concurrent\":${max_concurrent}")
+    fields.push("\"validate\":${config.validate}")
+    fields.push("\"delta\":${config.delta}")
+    "{${std.text.join(fields, ",")}}"
+}
+
+/// Parses one callback event into the sidecar's `ProgressEvent`.
+/// All six contract kinds are accepted; anything else (malformed
+/// JSON, unknown kind, wrong types) answers `None` so a stray
+/// event cannot break progress accounting. `resolved` carries the
+/// depot/manifest the engine picked in `done_chunks`/`total_chunks`
+/// slots (depot id / manifest id) since `ProgressEvent` has no
+/// dedicated fields; `delta_reuse` maps reused/total-reusable
+/// onto the chunk counters and `file_completed` counts one file.
+pub fn parse_ffi_event(line: str) -> Option<bluestar.downloads.depot_sidecar.ProgressEvent> {
+    let text = line.trim()
+    if !text.starts_with("{") {
+        return .None
+    }
+    let role = "depot engine ffi event"
+    let object = std.json.Cursor.new(std.bytes.of_str(text))
+    let event = bluestar.downloads.depot_sidecar.empty_event("")
+    let parsed: Option<bluestar.downloads.depot_sidecar.ProgressEvent> = try {
+        bluestar.storage.expect_object(role, object)?
+        loop {
+            let entry = bluestar.storage.next_field(role, mut object)?
+            if entry is .None {
+                break
+            }
+            if entry is .Some(pair) {
+                let key = bluestar.storage.field_key(role, pair)?
+                match key {
+                    "event" => event.kind = bluestar.storage.as_str(role, key, pair.value)?
+                    "done_bytes" | "downloaded_bytes" => {
+                        event.done_bytes = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    "total_bytes" => {
+                        event.total_bytes = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    "done_chunks" | "reused_chunks" | "depot_id" => {
+                        event.done_chunks = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    "total_chunks" | "total_reusable" | "manifest_id" | "gid" => {
+                        event.total_chunks = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    "bytes_per_sec" => {
+                        event.bytes_per_sec = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    "skipped_chunks" => {
+                        event.skipped_chunks = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    "chunks_downloaded" => {
+                        event.chunks_downloaded = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    "chunks_skipped" => {
+                        event.chunks_skipped = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    "files_completed" => {
+                        event.files_completed = bluestar.storage.as_u64(role, key, pair.value)?
+                    }
+                    _ => { let skipped = pair.value; bluestar.storage.skip_value(role, mut skipped)? }
+                }
+            }
+        }
+        bluestar.storage.close_object(role, object)?
+        .Some(event)
+    } catch {
+        bluestar.storage.StorageError { .. } => .None
+    }
+    match parsed {
+        .Some(value) => {
+            match value.kind {
+                "resolved" | "started" | "progress" | "delta_reuse"
+                | "file_completed" | "done" => .Some(value)
+                _ => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+/// Structured job error for a settled FFI run: return code plus
+/// the engine's `ddm_last_error` detail, bounded. Pure, so the
+/// mapping is unit-tested without the library.
+pub fn map_ffi_error(code: i32, detail: str) -> str {
+    let tail = bluestar.downloads.depot_sidecar.bounded_tail(detail.trim(), 512)
+    let suffix = if tail.len() > 0 { ": ${tail}" } else { "" }
+    match code {
+        0 => ""
+        2 => "Depot engine rejected its configuration (FFI exit 2)${suffix}"
+        3 => "Depot download cancelled${suffix}"
+        4 => "Depot engine cannot run this download yet (FFI exit 4, not implemented in the engine; anonymous CM covers public depots, account auth/QR/Workshop are not ported)${suffix}"
+        5 => "Depot engine needs account authentication for this download (FFI exit 5; anonymous CM covers public depots only)${suffix}"
+        _ => "Depot engine failed (FFI exit ${code})${suffix}"
+    }
+}
+
+/// How a return code settles, given what the caller asked for.
+/// Pure: timeout and explicit cancel both arrive as code 3 from
+/// the engine, so the caller's intent decides the outcome label.
+priv fn outcome_for(
+    code: i32,
+    done_seen: bool,
+    timed_out: bool,
+    stop: Option<bluestar.downloads.depot_sidecar.SidecarControl>,
+) -> bluestar.downloads.depot_sidecar.SidecarOutcome {
+    if timed_out {
+        return bluestar.downloads.depot_sidecar.SidecarOutcome.TimedOut
+    }
+    if code == 0 && done_seen {
+        return bluestar.downloads.depot_sidecar.SidecarOutcome.Completed
+    }
+    if code == 3 || stop is .Some(_) {
+        return bluestar.downloads.depot_sidecar.SidecarOutcome.Cancelled
+    }
+    bluestar.downloads.depot_sidecar.SidecarOutcome.Failed
+}
+
+/// Shared callback state. The `@c_fn` callback (possibly on an
+/// engine thread) only queues parsed events here; the caller's
+/// thread drains them and owns every decision.
+priv struct FfiShared {
+    pub pending: Vec<bluestar.downloads.depot_sidecar.ProgressEvent>
+    pub last: bluestar.downloads.depot_sidecar.ProgressEvent
+    pub events_seen: u64
+    pub done_seen: bool
+    pub last_done_bytes: u64
+    pub last_progress_ns: u64
+}
+
+/// Progress callback handed to the engine. Parses the event,
+/// derives `bytes_per_sec` from progress deltas, and queues it in
+/// the shared box named by `user_data`. Bounded spin if the box
+/// is momentarily claimed by the draining thread; an event that
+/// still cannot land is dropped rather than blocking an engine
+/// thread (progress accounting tolerates a lost sample, and the
+/// terminal `done` is also implied by return code 0 + counters).
+@c_fn("bluestar_ddm_progress_cb")
+pub fn progress_cb(event_json: Option<std.ffi.CStr>, user_data: u64) {
+    if user_data == 0 {
+        return
+    }
+    let text: str = match event_json {
+        .Some(cstr) => match (try cstr.to_str()) {
+            .Ok(value) => value
+            .Err(_) => return
+        }
+        .None => return
+    }
+    let event = match parse_ffi_event(text) {
+        .Some(value) => value
+        .None => return
+    }
+    let spins: u64 = 0
+    loop {
+        let landed = std.hot.try_with_box_mut<FfiShared, bool>(user_data, { mut shared =>
+            if event.kind == "progress" {
+                let now_ns = std.perf.now_ns()
+                if shared.last_progress_ns > 0 && now_ns > shared.last_progress_ns
+                    && event.done_bytes >= shared.last_done_bytes {
+                    let elapsed_ns = now_ns - shared.last_progress_ns
+                    event.bytes_per_sec = (event.done_bytes - shared.last_done_bytes)
+                        * 1000000000 / elapsed_ns
+                }
+                shared.last_done_bytes = event.done_bytes
+                shared.last_progress_ns = now_ns
+            }
+            shared.events_seen += 1
+            if event.kind == "done" {
+                shared.done_seen = true
+            }
+            // `resolved`/`delta_reuse`/`file_completed` must not
+            // overwrite the byte counters the result settles with.
+            if event.kind == "started" || event.kind == "progress"
+                || event.kind == "done" {
+                shared.last = event.clone()
+            }
+            shared.pending.push(event.clone())
+            true
+        })
+        if landed is .Some(_) {
+            return
+        }
+        spins += 1
+        if spins >= 100000 {
+            return
+        }
+    }
+}
+
+priv fn failed_result(
+    started_ms: u64,
+    message: str,
+) -> bluestar.downloads.depot_sidecar.SidecarResult needs { std.sys.Clock } {
+    bluestar.downloads.depot_sidecar.SidecarResult {
+        outcome: .Failed,
+        exit_code: .None,
+        signal: .None,
+        pid: 0,
+        done_bytes: 0,
+        total_bytes: 0,
+        done_chunks: 0,
+        total_chunks: 0,
+        bytes_per_sec: 0,
+        chunks_downloaded: 0,
+        chunks_skipped: 0,
+        files_completed: 0,
+        events_seen: 0,
+        stderr_tail: "",
+        error: .Some(message.clone()),
+        killed: false,
+        cancel_requested: false,
+        pause_requested: false,
+        elapsed_ms: now_ms() - started_ms,
+    }
+}
+
+/// Engine version string, for diagnostics (`doctor`-style
+/// reporting); empty when the library answers nothing.
+pub fn engine_version() -> str needs { Engine } {
+    match Engine.version() {
+        .Some(cstr) => match (try cstr.to_str()) {
+            .Ok(value) => value
+            .Err(_) => ""
+        }
+        .None => ""
+    }
+}
+
+/// Runs one depot download in-process through the FFI engine.
+/// Same result shape and callback contract as the sidecar's
+/// `run_depot`, so the runner settles both paths identically.
+/// The blocking call runs on a forked task; this thread drains
+/// callback events into `on_event`, and Pause/Cancel answers,
+/// `cancel_after_ms` and the timeout all ask the engine to stop
+/// through its cancel token (cooperative only — no kill exists
+/// in-process, see the module header).
+pub fn run_depot(
+    config: DepotFfiConfig,
+    on_event: (bluestar.downloads.depot_sidecar.ProgressEvent)
+        -> bluestar.downloads.depot_sidecar.SidecarControl from { on_event },
+) -> bluestar.downloads.depot_sidecar.SidecarResult
+needs { Engine, std.tasks.Tasks, std.sys.Clock } {
+    let started_ms = now_ms()
+    if config.install_path.trim().len() == 0 {
+        return failed_result(started_ms, "Depot install path cannot be empty.")
+    }
+    let request = request_json(config)
+    let secret_text = "${present(config.depot_key_hex) ?? ""}\n${present(config.branch_password) ?? ""}"
+    let token = Engine.cancel_token_new()
+    if token == 0 {
+        return failed_result(started_ms, "Depot engine could not create a cancel token.")
+    }
+    let shared = FfiShared {
+        pending: [],
+        last: bluestar.downloads.depot_sidecar.empty_event(""),
+        events_seen: 0,
+        done_seen: false,
+        last_done_bytes: 0,
+        last_progress_ns: 0,
+    }
+    let box_id = match std.hot.try_box_new_shared<FfiShared>(move shared) {
+        .Ok(id) => id
+        .Err(_) => {
+            Engine.cancel_token_free(token)
+            return failed_result(started_ms, "Depot FFI shared state could not be created.")
+        }
+    }
+    let stop: Option<bluestar.downloads.depot_sidecar.SidecarControl> = .None
+    let timed_out: bool = false
+    let cancel_sent: bool = false
+    let code: i32 = 1
+    let detail: str = ""
+    scope {
+        let task = fork {
+            let result = provide { std.mem.Arena } {
+                match (try std.ffi.CStr.from_str(request)) {
+                    .Ok(cstr) => Engine.download_json(
+                        cstr,
+                        token,
+                        .Some(Engine.progress_cb_sym()),
+                        box_id,
+                    )
+                    .Err(_) => 2
+                }
+            }
+            // `ddm_last_error` is thread-local: read it here, on
+            // the thread that ran the download, before returning.
+            let message: str = match Engine.last_error() {
+                .Some(cstr) => match (try cstr.to_str()) {
+                    .Ok(value) => value
+                    .Err(_) => ""
+                }
+                .None => ""
+            }
+            (result, message)
+        }
+        loop {
+            // Drain queued callback events into the caller.
+            let drained: Vec<bluestar.downloads.depot_sidecar.ProgressEvent> =
+                match std.hot.try_with_box_mut<FfiShared, Vec<bluestar.downloads.depot_sidecar.ProgressEvent>>(
+                    box_id,
+                    { mut state => std.mem.take(mut state.pending) },
+                ) {
+                    .Some(events) => events
+                    .None => []
+                }
+            for event in drained {
+                if stop is .None {
+                    let control = on_event(event)
+                    if !(control is .Continue) {
+                        stop = .Some(control)
+                    }
+                }
+            }
+            let now = now_ms()
+            if stop is .None && config.cancel_after_ms > 0
+                && now >= started_ms + config.cancel_after_ms {
+                stop = .Some(bluestar.downloads.depot_sidecar.SidecarControl.Cancel)
+            }
+            if !timed_out && config.timeout_ms > 0
+                && now >= started_ms + config.timeout_ms {
+                timed_out = true
+            }
+            if (stop is .Some(_) || timed_out) && !cancel_sent {
+                Engine.cancel_token_cancel(token)
+                cancel_sent = true
+            }
+            if std.tasks.Task.is_finished(task) {
+                break
+            }
+            std.sys.Clock.sleep(std.time.nanos(20000000))
+        }
+        let (result_code, result_detail) = std.tasks.Task.join_ok(move task)
+        code = result_code
+        detail = result_detail
+    }
+    // Final drain: events queued between the last poll and the
+    // blocking call returning still count (the `done` may sit
+    // there), but their control answer no longer matters.
+    let final_state = std.hot.try_box_into_inner<FfiShared>(box_id)
+    let last = bluestar.downloads.depot_sidecar.empty_event("")
+    let events_seen: u64 = 0
+    let done_seen: bool = false
+    if final_state is .Some(state) {
+        last = state.last.clone()
+        events_seen = state.events_seen
+        done_seen = state.done_seen
+        for event in state.pending {
+            if stop is .None {
+                let _ = on_event(event)
+            }
+        }
+    }
+    Engine.cancel_token_free(token)
+    let outcome = outcome_for(code, done_seen, timed_out, stop)
+    let clean_detail = bluestar.downloads.depot_sidecar.redact_secrets(detail, secret_text)
+    let result = bluestar.downloads.depot_sidecar.SidecarResult {
+        outcome: outcome,
+        exit_code: .Some(if code < 0 { 1 } else { code.to_u64() }),
+        signal: .None,
+        pid: 0,
+        done_bytes: last.done_bytes,
+        total_bytes: last.total_bytes,
+        done_chunks: last.done_chunks,
+        total_chunks: last.total_chunks,
+        bytes_per_sec: last.bytes_per_sec,
+        chunks_downloaded: last.chunks_downloaded,
+        chunks_skipped: last.chunks_skipped,
+        files_completed: last.files_completed,
+        events_seen: events_seen,
+        stderr_tail: bluestar.downloads.depot_sidecar.bounded_tail(clean_detail, 8192),
+        error: .None,
+        killed: false,
+        cancel_requested: stop is .Some(_) || timed_out,
+        pause_requested: stop is .Some(.Pause),
+        elapsed_ms: now_ms() - started_ms,
+    }
+    if outcome is .Completed {
+        return move result
+    }
+    if outcome is .TimedOut {
+        result.error = .Some(
+            "Depot engine timed out and was asked to cancel through its FFI token (in-process: no kill exists if it ignores the ask)${if clean_detail.trim().len() > 0 { ": ${bluestar.downloads.depot_sidecar.bounded_tail(clean_detail.trim(), 512)}" } else { "" }}",
+        )
+        return move result
+    }
+    if code == 0 && !done_seen {
+        result.error = .Some(
+            "Depot engine returned 0 without a done event; treating the download as failed.",
+        )
+        return move result
+    }
+    result.error = .Some(map_ffi_error(code, clean_detail))
+    move result
+}
+
+/// The seam the runner and CLI depend on. A regular service, not
+/// the extern one: `provide` of an `extern service` is only
+/// allowed at a `main`/`test` root, so callers hold this and the
+/// root wires `Live` (which holds `Engine`); tests wire `NoFfi`
+/// and never touch the native library, exactly like the
+/// sidecar's `NoProcess`.
+pub service DepotEngine {
+    fn run(
+        config: DepotFfiConfig,
+        on_event: (bluestar.downloads.depot_sidecar.ProgressEvent)
+            -> bluestar.downloads.depot_sidecar.SidecarControl,
+    ) -> bluestar.downloads.depot_sidecar.SidecarResult
+}
+
+/// Live FFI engine: the blocking download on a forked task, the
+/// caller's thread draining callback events (see `run_depot`).
+pub layer Live: DepotEngine needs { Engine, std.tasks.Tasks, std.sys.Clock } {
+    fn run(
+        config: DepotFfiConfig,
+        on_event: (bluestar.downloads.depot_sidecar.ProgressEvent)
+            -> bluestar.downloads.depot_sidecar.SidecarControl,
+    ) -> bluestar.downloads.depot_sidecar.SidecarResult {
+        run_depot(config, on_event)
+    }
+}
+
+/// A `DepotEngine` that runs nothing: for tests and hosts where
+/// the FFI path must never execute. Settles Failed immediately.
+pub layer NoFfi: DepotEngine {
+    fn run(
+        config: DepotFfiConfig,
+        on_event: (bluestar.downloads.depot_sidecar.ProgressEvent)
+            -> bluestar.downloads.depot_sidecar.SidecarControl,
+    ) -> bluestar.downloads.depot_sidecar.SidecarResult {
+        let _ = config.app_id
+        bluestar.downloads.depot_sidecar.SidecarResult {
+            outcome: .Failed,
+            exit_code: .None,
+            signal: .None,
+            pid: 0,
+            done_bytes: 0,
+            total_bytes: 0,
+            done_chunks: 0,
+            total_chunks: 0,
+            bytes_per_sec: 0,
+            chunks_downloaded: 0,
+            chunks_skipped: 0,
+            files_completed: 0,
+            events_seen: 0,
+            stderr_tail: "",
+            error: .Some("Depot FFI engine is not wired in this host."),
+            killed: false,
+            cancel_requested: false,
+            pause_requested: false,
+            elapsed_ms: 0,
+        }
+    }
+}
+
+test "request JSON: anonymous CM form carries no manifest_file" {
+    let config = DepotFfiConfig {
+        app_id: 480,
+        depot_id: 481,
+        branch: "public",
+        manifest_id: .None,
+        manifest_file: .None,
+        install_path: "/games/spacewar",
+        cdn_base: .None,
+        depot_key_hex: .None,
+        branch_password: .None,
+        timeout_ms: 0,
+        cancel_after_ms: 0,
+        max_concurrent: 8,
+        validate: false,
+        delta: true,
+    }
+    let json = request_json(config)
+    assert !json.contains("manifest_file")
+    assert !json.contains("cdn_base")
+    assert !json.contains("branch_password")
+    assert json.contains("\"app_id\":480")
+    assert json.contains("\"depot_id\":481")
+    assert json.contains("\"branch\":\"public\"")
+    assert json.contains("\"output_dir\":\"/games/spacewar\"")
+    assert json.contains("\"max_concurrent\":8")
+    assert json.contains("\"validate\":false")
+    assert json.contains("\"delta\":true")
+    // Depot 0 / blank branch / manifest id ride only when set.
+    config.depot_id = 0
+    config.branch = "  "
+    config.manifest_id = .Some(123456789)
+    config.max_concurrent = 0
+    let picked = request_json(config)
+    assert !picked.contains("depot_id")
+    assert !picked.contains("\"branch\"")
+    assert picked.contains("\"manifest_id\":123456789")
+    assert picked.contains("\"max_concurrent\":8")
+}
+
+test "request JSON: fixture form and in-process secrets" {
+    let key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let config = DepotFfiConfig {
+        app_id: 480,
+        depot_id: 481,
+        branch: "beta",
+        manifest_id: .None,
+        manifest_file: .Some("/data/481_999.manifest"),
+        install_path: "C:\\Games\\Fixture \"quoted\"",
+        cdn_base: .Some("http://127.0.0.1:18779"),
+        depot_key_hex: .Some(key.clone()),
+        branch_password: .Some("s3cret-branch"),
+        timeout_ms: 60000,
+        cancel_after_ms: 0,
+        max_concurrent: 4,
+        validate: true,
+        delta: false,
+    }
+    let json = request_json(config)
+    assert json.contains("\"manifest_file\":\"/data/481_999.manifest\"")
+    assert json.contains("\"cdn_base\":\"http://127.0.0.1:18779\"")
+    assert json.contains("\"depot_key_hex\":\"${key}\"")
+    // Branch password rides only the CM form; the engine rejects
+    // it alongside a local manifest.
+    assert !json.contains("branch_password")
+    assert json.contains("\"output_dir\":\"C:\\\\Games\\\\Fixture \\\"quoted\\\"\"")
+    assert json.contains("\"validate\":true")
+    assert json.contains("\"delta\":false")
+    // Blank overrides are no overrides; on the CM form the
+    // branch password does ride, in-process only.
+    config.manifest_file = .Some("  ")
+    let cm = request_json(config)
+    assert !cm.contains("manifest_file")
+    assert cm.contains("\"branch_password\":\"s3cret-branch\"")
+    config.branch_password = .Some("")
+    assert !request_json(config).contains("branch_password")
+}
+
+test "ffi events parse all six kinds, stray events are ignored" {
+    let resolved = parse_ffi_event(
+        "{\"event\":\"resolved\",\"app_id\":480,\"depot_id\":481,\"branch\":\"public\",\"gid\":999,\"cdn_bases\":3}",
+    )
+    assert resolved is .Some(event) && event.kind == "resolved"
+    assert resolved is .Some(event) && event.done_chunks == 481
+    assert resolved is .Some(event) && event.total_chunks == 999
+    let started = parse_ffi_event(
+        "{\"event\":\"started\",\"total_bytes\":4096,\"total_chunks\":4,\"skipped_chunks\":1}",
+    )
+    assert started is .Some(event) && event.total_bytes == 4096
+    let progress = parse_ffi_event(
+        "{\"event\":\"progress\",\"done_bytes\":1024,\"total_bytes\":4096,\"done_chunks\":1,\"total_chunks\":4}",
+    )
+    assert progress is .Some(event) && event.done_bytes == 1024
+    let reuse = parse_ffi_event(
+        "{\"event\":\"delta_reuse\",\"reused_chunks\":3,\"total_reusable\":5}",
+    )
+    assert reuse is .Some(event) && event.kind == "delta_reuse"
+    assert reuse is .Some(event) && event.done_chunks == 3
+    assert reuse is .Some(event) && event.total_chunks == 5
+    let file = parse_ffi_event("{\"event\":\"file_completed\",\"path\":\"bin/game.exe\"}")
+    assert file is .Some(event) && event.kind == "file_completed"
+    let done = parse_ffi_event(
+        "{\"event\":\"done\",\"downloaded_bytes\":3072,\"total_bytes\":4096,\"chunks_downloaded\":3,\"chunks_skipped\":1,\"files_completed\":2}",
+    )
+    assert done is .Some(event) && event.done_bytes == 3072
+    assert done is .Some(event) && event.files_completed == 2
+    assert parse_ffi_event("Depot 481 manifest 9") is .None
+    assert parse_ffi_event("{\"event\":") is .None
+    assert parse_ffi_event("{\"event\":\"mystery\",\"done_bytes\":1}") is .None
+    assert parse_ffi_event("{\"event\":\"progress\",\"done_bytes\":\"x\"}") is .None
+    assert parse_ffi_event("") is .None
+}
+
+test "ffi error and outcome mapping per return code" {
+    assert map_ffi_error(0, "") == ""
+    assert map_ffi_error(1, "GET chunk: refused").contains("FFI exit 1")
+    assert map_ffi_error(1, "GET chunk: refused").contains("refused")
+    assert map_ffi_error(2, "request sin output_dir").contains("FFI exit 2")
+    assert map_ffi_error(3, "cancelado").contains("cancelled")
+    assert map_ffi_error(4, "").contains("not implemented in the engine")
+    assert map_ffi_error(5, "").contains("account authentication")
+    assert map_ffi_error(9, "").contains("FFI exit 9")
+    let none: Option<bluestar.downloads.depot_sidecar.SidecarControl> = .None
+    assert outcome_for(0, true, false, none) is .Completed
+    // Exit 0 without done is a protocol failure, not success.
+    assert outcome_for(0, false, false, none) is .Failed
+    assert outcome_for(3, false, false, none) is .Cancelled
+    assert outcome_for(3, false, true, none) is .TimedOut
+    assert outcome_for(1, false, false, .Some(.Pause)) is .Cancelled
+    assert outcome_for(5, false, false, none) is .Failed
+}
