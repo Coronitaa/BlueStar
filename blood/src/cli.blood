@@ -8,7 +8,12 @@
 /// (`instances list`, `instances show`, `depots list`, `dlc list`,
 /// `settings show`), the local catalog commands (`catalog search`,
 /// `catalog show`, `catalog explore`, over `catalog.db` through
-/// `bluestar.catalog`) and the download surface that does not need the
+/// `bluestar.catalog`), the slice-10 service surface (`emulator
+/// options|deploy|uninstall`, `dlc status|install|uninstall`, `mods
+/// list|install|uninstall|toggle` behind the BLU gate with
+/// `mods search|communities` answering `blu_required` before
+/// `not_ported`, `blu status`, `shortcuts add`, `instances
+/// launch|kill`) and the download surface that does not need the
 /// depot engine (`downloads list`, `downloads history`,
 /// `downloads clear-completed`, pause/resume/retry/cancel no-op
 /// parity, and `downloads start` for direct-archive instances) are
@@ -52,11 +57,15 @@ pub const EXIT_NOT_FOUND: u8 = 3
 pub fn exit_code_for(code: str) -> u8 {
     match code {
         "usage" | "unknown_command" | "confirmation_required" | "missing_argument"
-        | "invalid_option" | "invalid_argument" => EXIT_USAGE
+        | "missing_option" | "needs_confirmation" | "invalid_option"
+        | "invalid_argument" => EXIT_USAGE
         "not_found" | "ambiguous" | "ambiguous_instance" => EXIT_NOT_FOUND
         _ => {
             if code.ends_with("_not_found") {
                 return EXIT_NOT_FOUND
+            }
+            if code.starts_with("invalid_") {
+                return EXIT_USAGE
             }
             EXIT_ERROR
         }
@@ -126,6 +135,58 @@ pub struct Context {
     /// (PATH, proxy, Windows system vars); the child environment is
     /// explicit, never inherited wholesale.
     pub depot_env: Vec<str> = []
+    /// BLU membership snapshot, verified by the entry point from
+    /// `blu.lic` when one exists (Windows only, like the .NET CLI
+    /// today: on Linux there is no licence path or machine-id, so
+    /// the honest state is `None`). The activation code and token
+    /// never reach this value.
+    pub blu_membership: bluestar.core.blu.BluMembership =
+        bluestar.core.blu.BluMembership.none()
+    /// Steam installation root discovered by the entry point
+    /// (`find_linux_steam_path` / `find_windows_steam_path`), `None`
+    /// when Steam was not found. Shortcuts and compat plans consume
+    /// it as data; nothing here reads a registry.
+    pub steam_root: Option<str> = .None
+    /// ReFix suite payload root (`<appData>/tools/ReFix_deploy` when
+    /// it exists): `emulator deploy` reads the
+    /// `bin/<online|lan|lan_offline>` tree under it. `None` (or a
+    /// missing tree) makes a real deploy fail `payload_unavailable`
+    /// instead of pretending the suite was downloaded.
+    pub emulator_payload_root: Option<str> = .None
+    /// Import DLCs payload directory (`<appData>/tools/dlc`, or the
+    /// .NET SmokeAPI cache) holding `steam_api64.dll` /
+    /// `steam_api.dll` (or the `smoke_api*` spellings). `None` means
+    /// the native install path has no DLL to deploy.
+    pub dlc_payload_root: Option<str> = .None
+    /// BlueStar binary a Steam shortcut should launch
+    /// (`--launch <guid> --via-steam-shortcut`), resolved by the
+    /// entry point with the `BlueStar*` name rule. `None` keeps
+    /// shortcuts pointed at the game exe, like .NET.
+    pub launcher_path: Option<str> = .None
+    /// OS user name stamped into a deployed `ReFix.ini` when the
+    /// instance has no custom emulator username.
+    pub user_name: Option<str> = .None
+    /// This process was started by a Steam shortcut
+    /// (`--via-steam-shortcut` / `BLUESTAR_VIA_STEAM_SHORTCUT=1`):
+    /// a ThroughSteam compat plan must run locally instead of
+    /// handing the launch back to Steam.
+    pub via_steam_shortcut: bool = false
+    /// Broad `KEY=VALUE` base environment for a launched game
+    /// (PATH, HOME, DISPLAY, XDG, session bus, Windows system
+    /// vars). Blood cannot enumerate the inherited environment, so
+    /// the entry point whitelists generously; the launch plan then
+    /// applies its removals and assignments on top.
+    pub launch_env: Vec<str> = []
+    /// Located compat runners for Linux launches, `None` when not
+    /// found: the plan then falls back or fails `proton_not_found`
+    /// honestly instead of inventing a runner.
+    pub umu_run: Option<str> = .None
+    pub proton_script: Option<str> = .None
+    pub wineserver: Option<str> = .None
+    /// Root for per-instance Wine prefixes
+    /// (`$XDG_DATA_HOME/BlueStar/prefixes`), `None` falls back to
+    /// `<appData>/prefixes`.
+    pub compat_prefix_root: Option<str> = .None
 }
 
 /// Result of one invocation: exit code plus exactly what goes to stdout
@@ -179,7 +240,7 @@ pub fn usage_lines() -> Vec<str> {
         "  refix update-outdated --yes [--dry-run]",
         "",
         "Mods / workshop / engine / dlc:",
-        "  mods list <ref> | mods install <ref> <file> [--dry-run]",
+        "  mods list <ref> | mods install <ref> <file> [--dry-run] [--allow-low-confidence]",
         "  mods uninstall <ref> <modId> --yes [--dry-run] | mods toggle <ref> <modId> --on|--off",
         "  workshop info <publishedFileId> | workshop support <appId>",
         "  engine detect <ref> | dlc list|status|install|uninstall <ref> | prerequisites check [<ref>]",
@@ -361,10 +422,10 @@ priv fn version_outcome(json: bool) -> Outcome {
     )
 }
 
-/// Doctor reports what this build can actually see. Instance counts come
-/// from the storage snapshot; Steam detection and the BLU licence are not
-/// ported yet, so those fields are null with an explicit `ported` map
-/// instead of invented values. Doctor reports; it never fails.
+/// Doctor reports what this build can actually see: instance counts
+/// from the storage snapshot, the Steam root and BLU membership the
+/// entry point resolved into the context. Doctor reports; it never
+/// fails.
 priv fn doctor_outcome(json: bool, context: Context) -> Outcome {
     let app_data_json = match context.app_data {
         .Some(dir) => json_string(dir)
@@ -403,8 +464,20 @@ priv fn doctor_outcome(json: bool, context: Context) -> Outcome {
     } else {
         "Catalog: not available (no local catalog.db)"
     }
-    let data = "{\"version\":${json_string(VERSION)},\"os\":${json_string(context.os_name)},\"architecture\":${json_string(context.architecture)},\"appData\":${app_data_json},\"steamInstalled\":null,\"steamPath\":null,\"instanceCount\":${instance_count_json},\"readyCount\":${ready_count_json},\"catalogCount\":${catalog_count_json},\"catalogSnapshotVersion\":${catalog_version_json},\"blu\":null,\"ported\":{\"steam\":false,\"instances\":${instances_ported},\"catalog\":true,\"blu\":false}}"
-    let human = "BlueStar ${VERSION} on ${context.os_name} (${context.architecture})\nApp data: ${app_data_human}\nSteam: not ported yet\n${instances_human}\n${catalog_human}\nBLU: not ported yet"
+    let steam_installed = context.steam_root is .Some(root) && root.trim().len() > 0
+    let steam_human = if steam_installed {
+        "Steam: ${context.steam_root ?? ""}"
+    } else {
+        "Steam: not found"
+    }
+    let blu = context.blu_membership
+    let blu_human = if blu.member_until is .Some(until) {
+        "BLU: ${blu.state.name()} (until ${until})"
+    } else {
+        "BLU: ${blu.state.name()}"
+    }
+    let data = "{\"version\":${json_string(VERSION)},\"os\":${json_string(context.os_name)},\"architecture\":${json_string(context.architecture)},\"appData\":${app_data_json},\"steamInstalled\":${steam_installed},\"steamPath\":${opt_json_string(context.steam_root)},\"instanceCount\":${instance_count_json},\"readyCount\":${ready_count_json},\"catalogCount\":${catalog_count_json},\"catalogSnapshotVersion\":${catalog_version_json},\"blu\":${blu_summary_json(blu)},\"ported\":{\"steam\":true,\"instances\":${instances_ported},\"catalog\":true,\"blu\":true}}"
+    let human = "BlueStar ${VERSION} on ${context.os_name} (${context.architecture})\nApp data: ${app_data_human}\n${steam_human}\n${instances_human}\n${catalog_human}\n${blu_human}"
     success(json, "doctor", data, human)
 }
 
@@ -834,7 +907,7 @@ priv fn dlc_list_outcome(json: bool, tail: Vec<str>, context: Context) -> Outcom
         let suffix = if dlc.is_installed { "  (installed)" } else { "" }
         lines.push("${dlc.app_id}  ${dlc.name}${suffix}")
     }
-    let data = "{\"instance\":${instance_summary_json(instance)},\"dlc\":[${std.text.join(items, ",")}],\"dlcUnlockerInstalled\":${instance.dlc_unlocker_installed},\"dlcUnlockerMethod\":${json_string(instance.dlc_unlocker_method)}}"
+    let data = "{\"instance\":${instance_summary_json(instance)},\"dlc\":[${std.text.join(items, ",")}],\"dlcUnlockerInstalled\":${instance.dlc_unlocker_installed},\"dlcUnlockerMethod\":${json_string(instance.dlc_unlocker_method)},\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)}}"
     let human = if instance.dlcs.len() == 0 {
         "No DLC recorded for ${instance.name}."
     } else {
@@ -1634,6 +1707,1921 @@ priv fn catalog_explore_outcome(
     }
 }
 
+// ── Slice 10 service surface: emulator, Import DLCs, mods, BLU,
+// shortcuts, launch ────────────────────────────────────────────────
+//
+// The handlers below wire the service layer (`bluestar.services.*`)
+// into the CLI contract: same envelope, exit codes, `--yes` on
+// destructive commands, `--dry-run` previews that touch nothing, the
+// Import DLCs disclaimer on every `dlc` answer, and the BLU gate in
+// front of every mods command (including the online ones, which
+// answer `blu_required` before `not_ported`). Payloads are never
+// downloaded here: the emulator suite tree and the Smoke/Cream DLLs
+// come from the context roots the entry point discovered under
+// app-data `tools/`, and without them a real deploy/install fails
+// `payload_unavailable` while `--dry-run` still previews.
+
+priv fn target_os(context: Context) -> bluestar.platform.TargetOs {
+    match context.os_name {
+        "Windows" => .Windows
+        "macOS" => .MacOs
+        "Linux" => .Linux
+        _ => .Other
+    }
+}
+
+priv fn join_sep(context: Context, dir: str, child: str) -> str {
+    if dir.len() == 0 {
+        return child.clone()
+    }
+    if dir.ends_with(context.separator) {
+        return "${dir}${child}"
+    }
+    "${dir}${context.separator}${child}"
+}
+
+priv fn path_join(context: Context, parts: Vec<str>) -> str {
+    let out = ""
+    for part in parts {
+        out = join_sep(context, out, part)
+    }
+    move out
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(found) => found
+        .Err(_) => false
+    }
+}
+
+priv fn fs_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => stat.kind is .Dir
+        .Err(_) => false
+    }
+}
+
+/// The .NET `Confirmation` failure, verbatim.
+priv fn confirmation_failure(json: bool, command: str, what: str) -> Outcome {
+    failure(
+        json,
+        command,
+        "confirmation_required",
+        "Refusing to ${what} without --yes. Re-run with --yes, or --dry-run to preview.",
+        "null",
+    )
+}
+
+/// `BluSummary` in the .NET CLI, plus `slotLost`.
+priv fn blu_summary_json(membership: bluestar.core.blu.BluMembership) -> str {
+    "{\"state\":${json_string(membership.state.name())},\"isActive\":${membership.is_active()},\"memberUntil\":${opt_json_string(membership.member_until)},\"slotLost\":${membership.slot_lost}}"
+}
+
+/// `blu_required` with `details.blu`, like `RequireBlu`.
+priv fn blu_required_failure(
+    json: bool,
+    command: str,
+    context: Context,
+    message: str,
+) -> Outcome {
+    failure(
+        json,
+        command,
+        "blu_required",
+        message,
+        "{\"blu\":${blu_summary_json(context.blu_membership)}}",
+    )
+}
+
+/// Resolves an explicit ref text against the snapshot, folding the
+/// unavailable-snapshot case into the same structured error shape.
+priv fn resolve_ref_text(
+    context: Context,
+    ref_text: str,
+) -> ResolvedInstance {
+    let available = available_instances(context)
+    if available is .None {
+        let message = match context.instances_error {
+            .Some(text) => text.clone()
+            .None => "Instance storage is not available in this host (no app data directory)."
+        }
+        return ResolvedInstance {
+            record: .None,
+            error_code: "unavailable",
+            error_message: message,
+            candidates: [],
+        }
+    }
+    resolve_instance(available ?? [], ref_text)
+}
+
+/// `<appData>/instances/<id>/instance.json`, when app-data exists.
+priv fn instance_json_path(context: Context, instance_id: str) -> Option<str> {
+    match context.app_data {
+        .Some(dir) => .Some(path_join(
+            context,
+            [dir.clone(), "instances", instance_id.clone(), "instance.json"],
+        ))
+        .None => .None
+    }
+}
+
+priv struct PersistResult {
+    pub persisted: bool
+    pub note: str
+}
+
+/// Stamps fields into `instance.json` byte-preservingly
+/// (`replace_instance_field`, tmp + rename). A missing file or
+/// app-data directory is reported, never silently swallowed: the
+/// caller surfaces `instancePersisted` and the note.
+priv fn persist_instance_fields(
+    context: Context,
+    instance: bluestar.storage.GameInstanceRecord,
+    fields: Vec<(str, str)>,
+) -> PersistResult needs { std.sys.Fs } {
+    let path = match instance_json_path(context, instance.id) {
+        .Some(value) => value.clone()
+        .None => return PersistResult {
+            persisted: false,
+            note: "no instance.json path was available to persist it",
+        }
+    }
+    let read: Option<str> = try { std.sys.Fs.read_text(path)? }
+    let text = match read {
+        .Some(value) => value.clone()
+        .None => return PersistResult {
+            persisted: false,
+            note: "instance.json could not be read at ${path}",
+        }
+    }
+    for field in fields {
+        match (try bluestar.storage.replace_instance_field(text, field.0, field.1)) {
+            .Ok(patched) => text = patched
+            .Err(error) => return PersistResult {
+                persisted: false,
+                note: "instance.json could not be patched: ${error.message}",
+            }
+        }
+    }
+    let tmp_path = "${path}.tmp"
+    match (try std.sys.Fs.write(tmp_path, std.bytes.of_str(text))) {
+        .Ok(_) => {}
+        .Err(_) => return PersistResult {
+            persisted: false,
+            note: "instance.json could not be written at ${path}",
+        }
+    }
+    match (try std.sys.Fs.rename(tmp_path, path)) {
+        .Ok(_) => PersistResult { persisted: true, note: "" }
+        .Err(_) => PersistResult {
+            persisted: false,
+            note: "instance.json could not be replaced at ${path}",
+        }
+    }
+}
+
+priv fn updated_at_field(context: Context) -> (str, str) {
+    (
+        "updatedAt",
+        json_string(bluestar.storage.timestamp_from_unix_utc(context.now_unix)),
+    )
+}
+
+/// Recursive payload tree under `root`, relative paths with `/`,
+/// sorted for determinism. Depth and file count are capped so a
+/// stray huge tree cannot turn a deploy into an unbounded read;
+/// hitting the cap is an error the caller reports, not a silent
+/// truncation. Returns `None` on any read failure.
+priv fn load_payload_tree(
+    context: Context,
+    root: str,
+) -> Option<Vec<bluestar.services.emulator_dlc.PayloadFile>> needs { std.sys.Fs } {
+    let files: Vec<bluestar.services.emulator_dlc.PayloadFile> = []
+    if !load_payload_into(context, root, "", 0, mut files) {
+        return .None
+    }
+    files.sort_by(compare_payload_files)
+    .Some(files)
+}
+
+priv fn compare_payload_files(
+    a: bluestar.services.emulator_dlc.PayloadFile,
+    b: bluestar.services.emulator_dlc.PayloadFile,
+) -> Ordering {
+    if a.relative_path < b.relative_path {
+        return .Less
+    }
+    if a.relative_path > b.relative_path {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn load_payload_into(
+    context: Context,
+    root: str,
+    relative_dir: str,
+    depth: u64,
+    mut files: Vec<bluestar.services.emulator_dlc.PayloadFile>,
+) -> bool needs { std.sys.Fs } {
+    if depth > 8 || files.len() > 4096 {
+        return false
+    }
+    let dir_path = if relative_dir.len() == 0 {
+        root.clone()
+    } else {
+        join_sep(context, root, relative_dir)
+    }
+    let entries = match (try std.sys.Fs.list(dir_path)) {
+        .Ok(value) => value
+        .Err(_) => return false
+    }
+    for entry in entries {
+        let relative = if relative_dir.len() == 0 {
+            entry.name.clone()
+        } else {
+            "${relative_dir}/${entry.name}"
+        }
+        if entry.kind is .Dir {
+            if !load_payload_into(context, root, relative, depth + 1, mut files) {
+                return false
+            }
+        } else if entry.kind is .File {
+            let full = join_sep(context, root, relative)
+            match (try std.sys.Fs.read(full)) {
+                .Ok(bytes) => files.push(
+                    bluestar.services.emulator_dlc.PayloadFile {
+                        relative_path: relative.clone(),
+                        bytes: bytes,
+                    },
+                )
+                .Err(_) => return false
+            }
+        }
+    }
+    true
+}
+
+/// The suite payload tree for one option:
+/// `<emulator_payload_root>/bin/<payload_dir>`. `None` when no root
+/// is configured, the tree is missing/empty, or it cannot be read.
+priv fn emulator_payload(
+    context: Context,
+    option: bluestar.core.emulator.EmulatorOption,
+) -> Option<Vec<bluestar.services.emulator_dlc.PayloadFile>> needs { std.sys.Fs } {
+    let root = match context.emulator_payload_root {
+        .Some(value) => value.clone()
+        .None => return .None
+    }
+    let tree_root = path_join(context, [root, "bin", option.payload_dir()])
+    if !fs_is_dir(tree_root) {
+        return .None
+    }
+    match load_payload_tree(context, tree_root) {
+        .Some(files) => {
+            if files.len() == 0 {
+                return .None
+            }
+            .Some(files)
+        }
+        .None => .None
+    }
+}
+
+priv fn payload_unavailable_failure(
+    json: bool,
+    command: str,
+    message: str,
+    details_json: str,
+) -> Outcome {
+    failure(json, command, "payload_unavailable", message, details_json)
+}
+
+/// Import DLCs DLL bytes from the payload root, accepting both the
+/// deployed names and the SmokeAPI zip spellings.
+priv fn dlc_payload_bytes(
+    context: Context,
+    names: Vec<str>,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let root = match context.dlc_payload_root {
+        .Some(value) => value.clone()
+        .None => return .None
+    }
+    for name in names {
+        let path = join_sep(context, root, name)
+        match (try std.sys.Fs.read(path)) {
+            .Ok(bytes) => {
+                if bytes.len() > 0 {
+                    return .Some(bytes)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    .None
+}
+
+/// The Import DLCs install request for an instance record: method
+/// and selection from the record (an empty selection means every
+/// recorded DLC, the whole-deployment shape `docs/CLI.md`
+/// describes), context DLC = first recorded DLC like the .NET CLI,
+/// payload bytes from the context root when available.
+priv fn dlc_install_request(
+    context: Context,
+    instance: bluestar.storage.GameInstanceRecord,
+) -> bluestar.services.emulator_dlc.DlcInstallRequest needs { std.sys.Fs } {
+    let dlcs: Vec<bluestar.services.emulator_dlc.DlcEntry> = []
+    for dlc in instance.dlcs {
+        dlcs.push(bluestar.services.emulator_dlc.DlcEntry {
+            app_id: dlc.app_id,
+            name: dlc.name.clone(),
+        })
+    }
+    let context_dlc: Option<bluestar.services.emulator_dlc.DlcEntry> =
+        if dlcs.len() > 0 { .Some(dlcs[0].clone()) } else { .None }
+    let unlocked: Option<Vec<u64>> = if instance.unlocked_dlc_ids.len() > 0 {
+        .Some(instance.unlocked_dlc_ids.clone())
+    } else {
+        .None
+    }
+    bluestar.services.emulator_dlc.DlcInstallRequest {
+        game_name: instance.name.clone(),
+        app_id: instance.app_id,
+        method: bluestar.services.emulator_dlc.DlcMethod.parse(
+            instance.dlc_unlocker_method,
+        ),
+        dlcs: dlcs,
+        unlocked_dlc_ids: unlocked,
+        force_install_all: instance.force_install_all_dlcs,
+        context_dlc: context_dlc,
+        payload64: dlc_payload_bytes(context, ["steam_api64.dll", "smoke_api64.dll"]),
+        payload32: dlc_payload_bytes(context, ["steam_api.dll", "smoke_api.dll"]),
+        newline: if target_os(context) is .Windows { "\r\n" } else { "\n" },
+    }
+}
+
+/// Whether Import DLCs currently counts as installed: the file
+/// heuristics (what `dlc status` reports) or the recorded flag.
+priv fn dlc_was_installed(
+    context: Context,
+    instance: bluestar.storage.GameInstanceRecord,
+    status: bluestar.services.emulator_dlc.EmulatorDlcStatus,
+) -> bool {
+    let _ = context
+    status.dlc_installed || instance.dlc_unlocker_installed
+}
+
+priv fn operation_actions_json(
+    outcome: bluestar.services.emulator_dlc.OperationOutcome,
+) -> str {
+    "\"actions\":${json_string_array(outcome.actions)},\"excluded\":${json_string_array(outcome.excluded)},\"sanitized\":${json_string_array(outcome.sanitized)}"
+}
+
+priv fn emulator_status_of(
+    context: Context,
+    instance: bluestar.storage.GameInstanceRecord,
+) -> bluestar.services.emulator_dlc.EmulatorDlcStatus needs { std.sys.Fs } {
+    bluestar.services.emulator_dlc.status(
+        context.separator,
+        instance.install_path,
+        instance.emulator_id,
+    )
+}
+
+/// `blu status`: membership state only; the code is never an
+/// argument and never printed.
+priv fn blu_status_outcome(json: bool, context: Context) -> Outcome {
+    let membership = context.blu_membership
+    let human = if membership.member_until is .Some(until) {
+        "BLU membership: ${membership.state.name()} (until ${until})"
+    } else {
+        "BLU membership: ${membership.state.name()}"
+    }
+    success(json, "blu status", blu_summary_json(membership), human)
+}
+
+/// `emulator options <ref>`: the three ReFix products with the
+/// active one marked from the stored option id. Community ratings
+/// are not ported yet, so votes/score report the zero-vote shape
+/// and `ratingsPorted` says so instead of inventing a ranking.
+priv fn emulator_options_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "emulator options"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(json, command, "missing_argument", "Missing instance ref.", "null")
+    }
+    let resolved = resolve_ref_text(context, std.text.join(options.positional, " "))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let status = emulator_status_of(context, instance)
+    let stored = std.text.ascii_lower_str(instance.emulator_id ?? "")
+    let items: Vec<str> = []
+    let lines: Vec<str> = []
+    for option in bluestar.core.emulator.all_options() {
+        let is_active = stored == option.id()
+            || (stored == "refix" && instance.emulator_enabled && option is .Valve)
+        items.push(
+            "{\"id\":${json_string(option.id())},\"emulatorId\":\"refix\",\"name\":${json_string(option.name())},\"mode\":${json_string(option.windows_script_mode())},\"description\":${json_string(option.description())},\"isActive\":${is_active},\"isRecommended\":false,\"scorePercentage\":0,\"totalVotes\":0}",
+        )
+        let suffix = if is_active { "  (active)" } else { "" }
+        lines.push("${option.id()}  ${option.name()}${suffix}")
+    }
+    let data = "{\"instance\":${instance_summary_json(instance)},\"options\":[${std.text.join(items, ",")}],\"installed\":${status.emulator_installed},\"installedMode\":${json_string(status.described_mode)},\"ratingsPorted\":false}"
+    success(json, command, data, std.text.join(lines, "\n"))
+}
+
+priv fn emulator_deploy_request(
+    context: Context,
+    instance: bluestar.storage.GameInstanceRecord,
+    option: bluestar.core.emulator.EmulatorOption,
+    payload: Vec<bluestar.services.emulator_dlc.PayloadFile>,
+) -> bluestar.services.emulator_dlc.EmulatorDeployRequest {
+    let fallback_name = match context.user_name {
+        .Some(name) => name.clone()
+        .None => "Player"
+    }
+    let user_name = match instance.custom_emulator_username {
+        .Some(name) => {
+            if name.trim().len() > 0 {
+                name.trim().clone()
+            } else {
+                fallback_name.clone()
+            }
+        }
+        .None => fallback_name.clone()
+    }
+    bluestar.services.emulator_dlc.EmulatorDeployRequest {
+        option: option,
+        payload: payload.clone(),
+        game_name: instance.name.clone(),
+        real_app_id: instance.app_id,
+        user_name: user_name,
+        dlc_bypass: target_os(context) is .Windows,
+    }
+}
+
+/// `emulator deploy <ref> --option <id> [--dry-run]`: reduced suite
+/// deploy over files, preserving Import DLCs through the switch
+/// sequence when either layer is already present. Without a suite
+/// payload tree a real deploy fails `payload_unavailable`; the
+/// dry-run preview still answers.
+priv fn emulator_deploy_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "emulator deploy"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(json, command, "missing_argument", "Missing instance ref.", "null")
+    }
+    let resolved = resolve_ref_text(context, std.text.join(options.positional, " "))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let option_id = match option_value(options, "option") {
+        .Some(value) => value.clone()
+        .None => return failure(
+            json,
+            command,
+            "missing_option",
+            "emulator deploy needs --option <id> (see 'emulator options <ref>').",
+            "null",
+        )
+    }
+    let option = match bluestar.core.emulator.EmulatorOption.parse(option_id) {
+        .Some(value) => value
+        .None => return failure(
+            json,
+            command,
+            "invalid_option",
+            "Unknown emulator option '${option_id}'. Valid: refix_valve, refix_goldberg, refix_goldberg_offline.",
+            "null",
+        )
+    }
+    let dry_run = has_flag(options, "dry-run")
+    let payload = emulator_payload(context, option)
+    let status = emulator_status_of(context, instance)
+    let was_dlc = dlc_was_installed(context, instance, status)
+    let switching = status.emulator_installed || was_dlc
+    if dry_run {
+        let plan_json = "\"actions\":[],\"excluded\":[],\"sanitized\":[]"
+        let note = "Dry run: would deploy '${option.id()}' on ${instance.name}."
+        if payload is .Some(files) {
+            let request = emulator_deploy_request(context, instance, option, files)
+            let dlc_request: Option<bluestar.services.emulator_dlc.DlcInstallRequest> =
+                if was_dlc { .Some(dlc_install_request(context, instance)) } else { .None }
+            let planned = if switching {
+                try bluestar.services.emulator_dlc.switch_emulator(
+                    context.separator,
+                    instance.install_path,
+                    request,
+                    dlc_request,
+                    true,
+                )
+            } else {
+                try bluestar.services.emulator_dlc.deploy_emulator(
+                    context.separator,
+                    instance.install_path,
+                    request,
+                    true,
+                )
+            }
+            match planned {
+                .Ok(outcome) => plan_json = operation_actions_json(outcome)
+                .Err(error) => note = "${note} Plan failed: ${error.message}"
+            }
+        } else {
+            note = "${note} No suite payload tree is available, so a real deploy would fail payload_unavailable."
+        }
+        let data = "{\"dryRun\":true,\"deployed\":false,\"instance\":${instance_summary_json(instance)},\"option\":${json_string(option.id())},\"payloadAvailable\":${payload is .Some(_)},${plan_json},\"note\":${json_string(note)}}"
+        return success(json, command, data, note)
+    }
+    let files = match payload {
+        .Some(value) => value
+        .None => return payload_unavailable_failure(
+            json,
+            command,
+            "No ReFix suite payload tree for '${option.id()}' is available (looked under app-data tools/ReFix_deploy/bin/${option.payload_dir()}); the suite download is not ported yet, so nothing was deployed.",
+            "{\"instance\":${instance_summary_json(instance)},\"option\":${json_string(option.id())}}",
+        )
+    }
+    let dlc_request: Option<bluestar.services.emulator_dlc.DlcInstallRequest> =
+        if was_dlc { .Some(dlc_install_request(context, instance)) } else { .None }
+    // Restoring a CreamAPI deployment after the switch needs its
+    // DLL; refuse before touching anything when it is missing.
+    if dlc_request is .Some(request)
+        && request.method is .Cream
+        && request.payload64 is .None
+        && request.payload32 is .None {
+        return payload_unavailable_failure(
+            json,
+            command,
+            "Import DLCs (CreamAPI) is installed on ${instance.name} but no CreamAPI payload DLL is available to restore it after the switch; nothing was changed.",
+            "{\"instance\":${instance_summary_json(instance)},\"option\":${json_string(option.id())},\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)}}",
+        )
+    }
+    let request = emulator_deploy_request(context, instance, option, files)
+    let deployed = if switching {
+        try bluestar.services.emulator_dlc.switch_emulator(
+            context.separator,
+            instance.install_path,
+            request,
+            dlc_request,
+            false,
+        )
+    } else {
+        try bluestar.services.emulator_dlc.deploy_emulator(
+            context.separator,
+            instance.install_path,
+            request,
+            false,
+        )
+    }
+    let outcome = match deployed {
+        .Ok(value) => value
+        .Err(error) => return failure(
+            json,
+            command,
+            "deploy_failed",
+            "Could not deploy '${option.id()}' on ${instance.name}: ${error.message}",
+            "{\"serviceCode\":${json_string(error.code)},\"instance\":${instance_summary_json(instance)},\"option\":${json_string(option.id())}}",
+        )
+    }
+    let persisted = persist_instance_fields(context, instance, [
+        ("emulatorEnabled", "true"),
+        ("emulatorId", json_string(option.id())),
+        ("dlcUnlockerInstalled", "${was_dlc}"),
+        updated_at_field(context),
+    ])
+    let note = if persisted.persisted {
+        "Reduced suite deploy over files; the full deploy_helper/AutoDeploy orchestration is not ported yet."
+    } else {
+        "Deployed over files, but persisting instance.json failed: ${persisted.note}."
+    }
+    let data = "{\"deployed\":true,\"instance\":${instance_summary_json(instance)},\"option\":${json_string(option.id())},${operation_actions_json(outcome)},\"dlcPreserved\":${was_dlc},\"instancePersisted\":${persisted.persisted},\"note\":${json_string(note)}}"
+    success(json, command, data, "Deployed '${option.id()}' on ${instance.name}.")
+}
+
+/// `emulator uninstall <ref> --yes [--dry-run]`: removes the
+/// deployment and restores originals, preserving Import DLCs the
+/// way the .NET lifecycle does (uninstall DLC, uninstall emulator,
+/// reinstall DLC natively). Restoring needs the DLC payload DLL;
+/// without it the command refuses before touching anything.
+priv fn emulator_uninstall_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "emulator uninstall"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(json, command, "missing_argument", "Missing instance ref.", "null")
+    }
+    let resolved = resolve_ref_text(context, std.text.join(options.positional, " "))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let status = emulator_status_of(context, instance)
+    let was_dlc = dlc_was_installed(context, instance, status)
+    if has_flag(options, "dry-run") {
+        let plan_json = "\"actions\":[],\"excluded\":[],\"sanitized\":[]"
+        match (try bluestar.services.emulator_dlc.uninstall_emulator(
+            context.separator,
+            instance.install_path,
+            true,
+        )) {
+            .Ok(outcome) => plan_json = operation_actions_json(outcome)
+            .Err(_) => {}
+        }
+        let note = if was_dlc {
+            "Dry run: would uninstall the emulator from ${instance.name} and restore Import DLCs afterwards."
+        } else {
+            "Dry run: would uninstall the emulator from ${instance.name}."
+        }
+        let data = "{\"dryRun\":true,\"uninstalled\":false,\"instance\":${instance_summary_json(instance)},${plan_json},\"dlcPreserved\":${was_dlc},\"note\":${json_string(note)}}"
+        return success(json, command, data, note)
+    }
+    if !has_flag(options, "yes") {
+        return confirmation_failure(
+            json,
+            command,
+            "uninstall the emulator from '${instance.name}'",
+        )
+    }
+    let dlc_request = dlc_install_request(context, instance)
+    if was_dlc && dlc_request.payload64 is .None && dlc_request.payload32 is .None {
+        return payload_unavailable_failure(
+            json,
+            command,
+            "Import DLCs is installed on ${instance.name} but no Smoke/Cream payload DLL is available to restore it after uninstalling the emulator; nothing was changed. Run 'dlc uninstall' first if removing both is intended.",
+            "{\"instance\":${instance_summary_json(instance)},\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)}}",
+        )
+    }
+    let actions: Vec<str> = []
+    if was_dlc {
+        match (try bluestar.services.emulator_dlc.uninstall_dlc(
+            context.separator,
+            instance.install_path,
+            false,
+        )) {
+            .Ok(outcome) => {
+                for action in outcome.actions {
+                    actions.push("dlc:${action}")
+                }
+            }
+            .Err(error) => return failure(
+                json,
+                command,
+                "uninstall_failed",
+                "Could not uninstall the emulator from ${instance.name}: ${error.message}",
+                "{\"serviceCode\":${json_string(error.code)},\"instance\":${instance_summary_json(instance)}}",
+            )
+        }
+    }
+    match (try bluestar.services.emulator_dlc.uninstall_emulator(
+        context.separator,
+        instance.install_path,
+        false,
+    )) {
+        .Ok(outcome) => {
+            for action in outcome.actions {
+                actions.push(action.clone())
+            }
+        }
+        .Err(error) => return failure(
+            json,
+            command,
+            "uninstall_failed",
+            "Could not uninstall the emulator from ${instance.name}: ${error.message}",
+            "{\"serviceCode\":${json_string(error.code)},\"instance\":${instance_summary_json(instance)}}",
+        )
+    }
+    if was_dlc {
+        match (try bluestar.services.emulator_dlc.install_dlc(
+            context.separator,
+            instance.install_path,
+            dlc_request,
+            false,
+        )) {
+            .Ok(outcome) => {
+                for action in outcome.actions {
+                    actions.push("dlc:${action}")
+                }
+            }
+            .Err(error) => return failure(
+                json,
+                command,
+                "uninstall_failed",
+                "The emulator was uninstalled from ${instance.name} but restoring Import DLCs failed: ${error.message}",
+                "{\"serviceCode\":${json_string(error.code)},\"instance\":${instance_summary_json(instance)},\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)}}",
+            )
+        }
+    }
+    let persisted = persist_instance_fields(context, instance, [
+        ("emulatorEnabled", "false"),
+        ("emulatorId", "null"),
+        ("installedEmulatorVersion", "null"),
+        ("dlcUnlockerInstalled", "${was_dlc}"),
+        updated_at_field(context),
+    ])
+    let note = if persisted.persisted {
+        ""
+    } else {
+        "Uninstalled over files, but persisting instance.json failed: ${persisted.note}."
+    }
+    let data = "{\"uninstalled\":true,\"instance\":${instance_summary_json(instance)},\"actions\":${json_string_array(actions)},\"dlcPreserved\":${was_dlc},\"instancePersisted\":${persisted.persisted},\"note\":${json_string(note)}}"
+    success(json, command, data, "Uninstalled the emulator from ${instance.name}.")
+}
+
+priv fn dlc_items_json(instance: bluestar.storage.GameInstanceRecord) -> str {
+    let items: Vec<str> = []
+    for dlc in instance.dlcs {
+        items.push(
+            "{\"appId\":${dlc.app_id},\"name\":${json_string(dlc.name)},\"isInstalled\":${dlc.is_installed},\"category\":${json_string(dlc.category)},\"platform\":${json_string(dlc.platform)}}",
+        )
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+/// `dlc status <ref>`: heuristic install state plus the disclaimer,
+/// in both shapes.
+priv fn dlc_status_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "dlc status"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(json, command, "missing_argument", "Missing instance ref.", "null")
+    }
+    let resolved = resolve_ref_text(context, std.text.join(options.positional, " "))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let status = emulator_status_of(context, instance)
+    let installed = status.dlc_installed
+    let data = "{\"instance\":${instance_summary_json(instance)},\"importDlcsInstalled\":${installed},\"recordedInstalled\":${instance.dlc_unlocker_installed},\"method\":${json_string(instance.dlc_unlocker_method)},\"dlcs\":${dlc_items_json(instance)},\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)}}"
+    let human = "${instance.name}: Import DLCs ${if installed { "installed" } else { "not installed" }} (${instance.dlcs.len()} DLCs recorded). ${bluestar.core.dlc.CLI_DISCLAIMER}"
+    success(json, command, data, human)
+}
+
+/// `dlc install <ref> --yes [--dry-run]`: the ini path (Smoke with a
+/// deployed `ReFix.ini`) needs no payload; the native path needs a
+/// Smoke/Cream DLL from the payload root and fails
+/// `payload_unavailable` without one. Dry-run previews either way.
+priv fn dlc_install_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "dlc install"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(json, command, "missing_argument", "Missing instance ref.", "null")
+    }
+    let resolved = resolve_ref_text(context, std.text.join(options.positional, " "))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let dry_run = has_flag(options, "dry-run")
+    if !has_flag(options, "yes") && !dry_run {
+        return failure(
+            json,
+            command,
+            "confirmation_required",
+            "Refusing to install Import DLCs for '${instance.name}' without --yes. ${bluestar.core.dlc.CLI_DISCLAIMER}",
+            "{\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)}}",
+        )
+    }
+    let request = dlc_install_request(context, instance)
+    let status = emulator_status_of(context, instance)
+    let ini_path = request.method is .Smoke && status.refix_ini_paths.len() > 0
+    let payload_available = request.payload64 is .Some(_) || request.payload32 is .Some(_)
+    if dry_run {
+        let plan_json = "\"actions\":[],\"excluded\":[],\"sanitized\":[]"
+        match (try bluestar.services.emulator_dlc.install_dlc(
+            context.separator,
+            instance.install_path,
+            request,
+            true,
+        )) {
+            .Ok(outcome) => plan_json = operation_actions_json(outcome)
+            .Err(_) => {}
+        }
+        let note = if ini_path {
+            "[dry-run] Would install Import DLCs for ${instance.name} through ReFix.ini. ${bluestar.core.dlc.CLI_DISCLAIMER}"
+        } else if payload_available {
+            "[dry-run] Would install Import DLCs for ${instance.name}. ${bluestar.core.dlc.CLI_DISCLAIMER}"
+        } else {
+            "[dry-run] Would install Import DLCs for ${instance.name}, but no Smoke/Cream payload DLL is available, so a real install would fail payload_unavailable. ${bluestar.core.dlc.CLI_DISCLAIMER}"
+        }
+        let data = "{\"dryRun\":true,\"installed\":false,\"instance\":${instance_summary_json(instance)},\"method\":${json_string(request.method.stored_name())},\"payloadAvailable\":${payload_available},${plan_json},\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)},\"note\":${json_string(note)}}"
+        return success(json, command, data, note)
+    }
+    if !ini_path && !payload_available {
+        return payload_unavailable_failure(
+            json,
+            command,
+            "No Smoke/Cream payload DLL is available for ${instance.name} (looked under app-data tools/dlc and the SmokeAPI cache); the payload download is not ported yet, so nothing was installed. ${bluestar.core.dlc.CLI_DISCLAIMER}",
+            "{\"instance\":${instance_summary_json(instance)},\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)}}",
+        )
+    }
+    let outcome = match (try bluestar.services.emulator_dlc.install_dlc(
+        context.separator,
+        instance.install_path,
+        request,
+        false,
+    )) {
+        .Ok(value) => value
+        .Err(error) => return failure(
+            json,
+            command,
+            "dlc_install_failed",
+            "Import DLCs installation failed for '${instance.name}': ${error.message}",
+            "{\"serviceCode\":${json_string(error.code)},\"steps\":[],\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)}}",
+        )
+    }
+    let persisted = persist_instance_fields(context, instance, [
+        ("dlcUnlockerInstalled", "true"),
+        ("dlcUnlockerMethod", json_string(request.method.stored_name())),
+        updated_at_field(context),
+    ])
+    let note = if persisted.persisted {
+        ""
+    } else {
+        "Installed over files, but persisting instance.json failed: ${persisted.note}."
+    }
+    let data = "{\"installed\":true,\"instance\":${instance_summary_json(instance)},\"method\":${json_string(request.method.stored_name())},\"steps\":${json_string_array(outcome.actions)},${operation_actions_json(outcome)},\"instancePersisted\":${persisted.persisted},\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)},\"note\":${json_string(note)}}"
+    success(
+        json,
+        command,
+        data,
+        "Import DLCs installed for ${instance.name}. ${bluestar.core.dlc.CLI_DISCLAIMER}",
+    )
+}
+
+/// `dlc uninstall <ref> --yes [--dry-run]`: restores the original
+/// Steam API DLL and turns the ini bypass off.
+priv fn dlc_uninstall_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "dlc uninstall"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(json, command, "missing_argument", "Missing instance ref.", "null")
+    }
+    let resolved = resolve_ref_text(context, std.text.join(options.positional, " "))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let dry_run = has_flag(options, "dry-run")
+    if !has_flag(options, "yes") && !dry_run {
+        return confirmation_failure(
+            json,
+            command,
+            "uninstall Import DLCs from '${instance.name}'",
+        )
+    }
+    if dry_run {
+        let plan_json = "\"actions\":[],\"excluded\":[],\"sanitized\":[]"
+        match (try bluestar.services.emulator_dlc.uninstall_dlc(
+            context.separator,
+            instance.install_path,
+            true,
+        )) {
+            .Ok(outcome) => plan_json = operation_actions_json(outcome)
+            .Err(_) => {}
+        }
+        let human = "[dry-run] Would uninstall Import DLCs from ${instance.name} and restore the original Steam API DLL. ${bluestar.core.dlc.CLI_DISCLAIMER}"
+        let data = "{\"dryRun\":true,\"uninstalled\":false,\"instance\":${instance_summary_json(instance)},${plan_json},\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)}}"
+        return success(json, command, data, human)
+    }
+    let outcome = match (try bluestar.services.emulator_dlc.uninstall_dlc(
+        context.separator,
+        instance.install_path,
+        false,
+    )) {
+        .Ok(value) => value
+        .Err(error) => return failure(
+            json,
+            command,
+            "dlc_uninstall_failed",
+            "Import DLCs uninstall failed for '${instance.name}': ${error.message}",
+            "{\"serviceCode\":${json_string(error.code)},\"steps\":[],\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)}}",
+        )
+    }
+    let persisted = persist_instance_fields(context, instance, [
+        ("dlcUnlockerInstalled", "false"),
+        ("unlockedDlcIds", "[]"),
+        updated_at_field(context),
+    ])
+    let note = if persisted.persisted {
+        ""
+    } else {
+        "Uninstalled over files, but persisting instance.json failed: ${persisted.note}."
+    }
+    let data = "{\"uninstalled\":true,\"instance\":${instance_summary_json(instance)},\"steps\":${json_string_array(outcome.actions)},${operation_actions_json(outcome)},\"instancePersisted\":${persisted.persisted},\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)},\"note\":${json_string(note)}}"
+    success(
+        json,
+        command,
+        data,
+        "Import DLCs uninstalled from ${instance.name}; original Steam API DLL restored. ${bluestar.core.dlc.CLI_DISCLAIMER}",
+    )
+}
+
+/// Mods service context for one instance: ledger under
+/// `<appData>/instances`, game files under the install path.
+priv fn mods_context(
+    context: Context,
+    instance: bluestar.storage.GameInstanceRecord,
+) -> bluestar.services.mods.ModsContext {
+    let instances_root = match context.app_data {
+        .Some(dir) => join_sep(context, dir, "instances")
+        .None => "instances"
+    }
+    bluestar.services.mods.ModsContext {
+        membership: context.blu_membership.clone(),
+        instances_root: instances_root,
+        separator: context.separator.clone(),
+        instance_id: instance.id.clone(),
+        install_path: instance.install_path.clone(),
+        now_unix: context.now_unix,
+    }
+}
+
+/// Structured mods failure in the envelope: `blu_required` carries
+/// `details.blu`, `conflict` the owning mods, `needs_confirmation`
+/// the refused plan and the flag that accepts it.
+priv fn mods_error_outcome(
+    json: bool,
+    command: str,
+    context: Context,
+    error: bluestar.services.mods.ModsError,
+) -> Outcome {
+    if error.code == "blu_required" {
+        return blu_required_failure(json, command, context, error.message)
+    }
+    let details = "null"
+    if error.conflicts.len() > 0 {
+        let items: Vec<str> = []
+        for conflict in error.conflicts {
+            items.push(
+                "{\"relativePath\":${json_string(conflict.relative_path)},\"ownerModId\":${json_string(conflict.owner_mod_id)}}",
+            )
+        }
+        details = "{\"conflicts\":[${std.text.join(items, ",")}]}"
+    }
+    if error.code == "needs_confirmation" {
+        details = "{\"strategy\":${opt_json_string(error.strategy)},\"destinations\":${json_string_array(error.destinations)},\"hint\":\"Re-run with --allow-low-confidence to accept this placement.\"}"
+    }
+    failure(json, command, error.code, error.message, details)
+}
+
+/// Gate first, then resolve, exactly like `ResolveModManagerAsync`:
+/// without BLU the answer is `blu_required` even for a bad ref, and
+/// nothing on disk is touched.
+priv fn mods_gate_and_resolve(
+    json: bool,
+    command: str,
+    context: Context,
+    ref_text: str,
+) -> ResolvedInstance {
+    match (try bluestar.services.mods.authorize(
+        context.blu_membership,
+        .List,
+    )) {
+        .Ok(_) => {}
+        .Err(error) => return ResolvedInstance {
+            record: .None,
+            error_code: "blu_required",
+            error_message: error.message.clone(),
+            candidates: [],
+        }
+    }
+    let _ = json
+    let _ = command
+    resolve_ref_text(context, ref_text)
+}
+
+priv fn mods_resolved_failure(
+    json: bool,
+    command: str,
+    context: Context,
+    resolved: ResolvedInstance,
+) -> Outcome {
+    if resolved.error_code == "blu_required" {
+        return blu_required_failure(json, command, context, resolved.error_message)
+    }
+    resolved_failure(json, command, resolved)
+}
+
+/// Ref text of a two-positional mods command: everything but the
+/// last positional (the file / mod id), like the .NET CLI.
+priv fn mods_ref_text(options: ParsedOptions) -> str {
+    let parts: Vec<str> = []
+    for i in 0..options.positional.len() - 1 {
+        parts.push(options.positional[i].clone())
+    }
+    std.text.join(parts, " ")
+}
+
+priv fn mods_manager_json(
+    context: Context,
+    instance: bluestar.storage.GameInstanceRecord,
+) -> str {
+    "{\"id\":\"blood-local\",\"displayName\":\"BlueStar local mod manager\",\"modsDirectory\":${json_string(join_sep(context, instance.install_path, "mods"))}}"
+}
+
+/// `mods list <ref>` (BLU): ledger + legacy entries.
+priv fn mods_list_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "mods list"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        // The gate still runs first in .NET (`ResolveModManagerAsync`
+        // authorizes before `RequirePositional` resolves), but the
+        // missing-ref usage error is what a member sees; without
+        // BLU it is `blu_required` either way.
+        let gated = mods_gate_and_resolve(json, command, context, "")
+        if gated.error_code == "blu_required" {
+            return mods_resolved_failure(json, command, context, gated)
+        }
+        return failure(json, command, "missing_argument", "Missing instance ref.", "null")
+    }
+    let resolved = mods_gate_and_resolve(
+        json,
+        command,
+        context,
+        std.text.join(options.positional, " "),
+    )
+    if resolved.record is .None {
+        return mods_resolved_failure(json, command, context, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let entries = match (try bluestar.services.mods.list_mods(
+        mods_context(context, instance),
+    )) {
+        .Ok(value) => value
+        .Err(error) => return mods_error_outcome(json, command, context, error)
+    }
+    let items: Vec<str> = []
+    let lines: Vec<str> = []
+    for entry in entries {
+        items.push(
+            "{\"id\":${json_string(entry.id)},\"name\":${json_string(entry.name)},\"version\":${opt_json_string(entry.version)},\"author\":null,\"isEnabled\":${entry.is_enabled},\"filePath\":${json_string(entry.file_path)},\"sizeBytes\":${entry.size_bytes},\"managed\":${entry.managed},\"strategy\":${opt_json_string(entry.strategy)}}",
+        )
+        let suffix = if entry.is_enabled { "" } else { "  (disabled)" }
+        lines.push("${entry.id}  ${entry.name}${suffix}")
+    }
+    let data = "{\"instance\":${instance_summary_json(instance)},\"manager\":${mods_manager_json(context, instance)},\"count\":${entries.len()},\"mods\":[${std.text.join(items, ",")}]}"
+    let human = if entries.len() == 0 {
+        "No mods installed for ${instance.name}."
+    } else {
+        std.text.join(lines, "\n")
+    }
+    success(json, command, data, human)
+}
+
+/// `mods install <ref> <file> [--dry-run] [--allow-low-confidence]`
+/// (BLU): local file/folder/zip through the transactional service.
+priv fn mods_install_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "mods install"
+    let options = parse_options(tail)
+    if options.positional.len() < 2 {
+        return failure(
+            json,
+            command,
+            "missing_argument",
+            "mods install needs <ref> and a mod file.",
+            "null",
+        )
+    }
+    let file = options.positional[options.positional.len() - 1].clone()
+    let resolved = mods_gate_and_resolve(json, command, context, mods_ref_text(options))
+    if resolved.record is .None {
+        return mods_resolved_failure(json, command, context, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    if !fs_exists(file) {
+        return failure(
+            json,
+            command,
+            "file_not_found",
+            "Mod file '${file}' does not exist.",
+            "null",
+        )
+    }
+    if has_flag(options, "dry-run") {
+        let data = "{\"dryRun\":true,\"installed\":false,\"instance\":${instance_summary_json(instance)},\"file\":${json_string(file)},\"manager\":\"blood-local\"}"
+        return success(
+            json,
+            command,
+            data,
+            "Dry run: would install '${file}' on ${instance.name} via BlueStar local mod manager.",
+        )
+    }
+    let outcome = match (try bluestar.services.mods.install_local(
+        mods_context(context, instance),
+        bluestar.services.mods.InstallRequest {
+            source_path: file.clone(),
+            mod_name: .None,
+            allow_low_confidence: has_flag(options, "allow-low-confidence"),
+        },
+    )) {
+        .Ok(value) => value
+        .Err(error) => return mods_error_outcome(json, command, context, error)
+    }
+    let data = "{\"installed\":true,\"instance\":${instance_summary_json(instance)},\"file\":${json_string(file)},\"mod\":{\"id\":${json_string(outcome.record.id)},\"name\":${json_string(outcome.record.name)},\"strategy\":${json_string(outcome.record.strategy)},\"confidence\":${json_string(outcome.confidence)},\"updated\":${outcome.updated}}}"
+    success(
+        json,
+        command,
+        data,
+        "Installed '${bluestar.services.shortcuts.base_name(file)}' on ${instance.name}.",
+    )
+}
+
+/// `mods uninstall <ref> <modId> --yes [--dry-run]` (BLU).
+priv fn mods_uninstall_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "mods uninstall"
+    let options = parse_options(tail)
+    if options.positional.len() < 2 {
+        return failure(
+            json,
+            command,
+            "missing_argument",
+            "mods uninstall needs <ref> and a mod id.",
+            "null",
+        )
+    }
+    let mod_id = options.positional[options.positional.len() - 1].clone()
+    let resolved = mods_gate_and_resolve(json, command, context, mods_ref_text(options))
+    if resolved.record is .None {
+        return mods_resolved_failure(json, command, context, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    if has_flag(options, "dry-run") {
+        let data = "{\"dryRun\":true,\"uninstalled\":false,\"instance\":${instance_summary_json(instance)},\"modId\":${json_string(mod_id)}}"
+        return success(
+            json,
+            command,
+            data,
+            "Dry run: would uninstall mod '${mod_id}' from ${instance.name}.",
+        )
+    }
+    if !has_flag(options, "yes") {
+        return confirmation_failure(
+            json,
+            command,
+            "uninstall mod '${mod_id}' from '${instance.name}'",
+        )
+    }
+    let outcome = match (try bluestar.services.mods.uninstall(
+        mods_context(context, instance),
+        mod_id,
+    )) {
+        .Ok(value) => value
+        .Err(error) => return mods_error_outcome(json, command, context, error)
+    }
+    let data = "{\"uninstalled\":true,\"instance\":${instance_summary_json(instance)},\"modId\":${json_string(outcome.id)},\"managed\":${outcome.managed}}"
+    success(
+        json,
+        command,
+        data,
+        "Uninstalled mod '${mod_id}' from ${instance.name}.",
+    )
+}
+
+/// `mods toggle <ref> <modId> --on|--off` (BLU).
+priv fn mods_toggle_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "mods toggle"
+    let options = parse_options(tail)
+    if options.positional.len() < 2 {
+        return failure(
+            json,
+            command,
+            "missing_argument",
+            "mods toggle needs <ref> and a mod id.",
+            "null",
+        )
+    }
+    if has_flag(options, "on") == has_flag(options, "off") {
+        return failure(
+            json,
+            command,
+            "missing_option",
+            "mods toggle needs exactly one of --on / --off.",
+            "null",
+        )
+    }
+    let mod_id = options.positional[options.positional.len() - 1].clone()
+    let resolved = mods_gate_and_resolve(json, command, context, mods_ref_text(options))
+    if resolved.record is .None {
+        return mods_resolved_failure(json, command, context, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let enabled = has_flag(options, "on")
+    let outcome = match (try bluestar.services.mods.set_enabled(
+        mods_context(context, instance),
+        mod_id,
+        enabled,
+    )) {
+        .Ok(value) => value
+        .Err(error) => return mods_error_outcome(json, command, context, error)
+    }
+    let data = "{\"instance\":${instance_summary_json(instance)},\"modId\":${json_string(outcome.id)},\"isEnabled\":${outcome.is_enabled},\"managed\":${outcome.managed}}"
+    success(
+        json,
+        command,
+        data,
+        "Mod '${mod_id}' is now ${if enabled { "enabled" } else { "disabled" }} on ${instance.name}.",
+    )
+}
+
+/// `mods search` / `mods communities`: online providers are not
+/// ported yet, but the BLU gate answers first, like .NET.
+priv fn mods_online_outcome(
+    json: bool,
+    command: str,
+    operation: bluestar.services.mods.ModOperation,
+    context: Context,
+) -> Outcome {
+    match (try bluestar.services.mods.authorize_not_ported(
+        context.blu_membership,
+        operation,
+    )) {
+        .Ok(_) => not_ported(json, command)
+        .Err(error) => mods_error_outcome(json, command, context, error)
+    }
+}
+
+/// Game exe for an instance: the recorded path (rooted, or under
+/// the install path) when it exists, else executable discovery.
+priv fn resolve_game_exe(
+    context: Context,
+    instance: bluestar.storage.GameInstanceRecord,
+) -> Option<str> needs { std.sys.Fs } {
+    if instance.executable_path is .Some(recorded) {
+        if recorded.trim().len() > 0 {
+            let rooted = recorded.starts_with("/")
+                || recorded.starts_with("\\")
+                || (recorded.len() > 2 && recorded.byte(1) == 58)
+            let candidate = if rooted {
+                recorded.clone()
+            } else {
+                join_sep(context, instance.install_path, recorded)
+            }
+            if fs_exists(candidate) {
+                return .Some(candidate)
+            }
+        }
+    }
+    let found = bluestar.services.shortcuts.find_game_executables(
+        instance.install_path,
+        instance.name,
+    )
+    if found.len() > 0 {
+        return .Some(found[0].clone())
+    }
+    .None
+}
+
+/// `shortcuts add <ref> [--steam] [--desktop] [--start-menu]
+/// [--dry-run]`: Steam is the default destination; desktop and
+/// start-menu report their structured per-destination failure
+/// (partial success when Steam worked). Artwork download/deploy is
+/// not ported yet and the answer says so.
+priv fn shortcuts_add_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "shortcuts add"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(json, command, "missing_argument", "Missing instance ref.", "null")
+    }
+    let resolved = resolve_ref_text(context, std.text.join(options.positional, " "))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let destinations: Vec<bluestar.services.shortcuts.ShortcutDestination> = []
+    if has_flag(options, "steam") {
+        destinations.push(.Steam)
+    }
+    if has_flag(options, "desktop") {
+        destinations.push(.Desktop)
+    }
+    if has_flag(options, "start-menu") {
+        destinations.push(.StartMenu)
+    }
+    if destinations.len() == 0 {
+        destinations.push(.Steam)
+    }
+    let destination_ids: Vec<str> = []
+    for destination in destinations {
+        destination_ids.push(destination.id())
+    }
+    let exe = match resolve_game_exe(context, instance) {
+        .Some(value) => value.clone()
+        .None => return failure(
+            json,
+            command,
+            "executable_not_found",
+            "No executable found for '${instance.name}' in ${instance.install_path}.",
+            "null",
+        )
+    }
+    if has_flag(options, "dry-run") {
+        let data = "{\"dryRun\":true,\"created\":false,\"instance\":${instance_summary_json(instance)},\"executable\":${json_string(exe)},\"destinations\":${json_string_array(destination_ids)}}"
+        return success(
+            json,
+            command,
+            data,
+            "Dry run: would create ${std.text.join(destination_ids, ", ")} shortcut(s) for ${instance.name}.",
+        )
+    }
+    let created: Vec<str> = []
+    let paths: Vec<str> = []
+    let failures: Vec<str> = []
+    let failure_lines: Vec<str> = []
+    let message = ""
+    let shortcut_app_id: u64 = 0
+    let via_bluestar = false
+    for destination in destinations {
+        if destination is .Steam {
+            let name = bluestar.services.shortcuts.clean_steam_name(instance.name)
+            let launcher_exists = match context.launcher_path {
+                .Some(path) => fs_exists(path)
+                .None => false
+            }
+            let target = bluestar.services.shortcuts.resolve_target(
+                exe,
+                name,
+                instance.launch_arguments,
+                .Some(instance.id.clone()),
+                context.launcher_path,
+                launcher_exists,
+            )
+            shortcut_app_id = target.shortcut_app_id
+            via_bluestar = target.via_bluestar
+            let icon = bluestar.services.shortcuts.ensure_ico_path(
+                instance.custom_icon_path,
+            )
+            let spec = bluestar.services.shortcuts.spec_from_target(
+                instance.name,
+                target,
+                icon,
+                exe,
+            )
+            let result = bluestar.services.shortcuts.add_steam_shortcuts(
+                context.steam_root,
+                spec,
+                false,
+            )
+            if result.success {
+                created.push("steam")
+                for profile in result.profiles {
+                    if profile.error is .None {
+                        paths.push(profile.vdf_path.clone())
+                    }
+                }
+                message = "Steam shortcut added to ${result.updated_profiles} user profile(s) (artwork download/deploy is not ported yet; restart Steam if the shortcut does not appear)."
+            } else {
+                let code = match result.error {
+                    .Some(error) => error.code.clone()
+                    .None => "shortcut_failed"
+                }
+                failures.push(
+                    "{\"destination\":\"steam\",\"code\":${json_string(code)},\"message\":${json_string(result.message)}}",
+                )
+                failure_lines.push("steam: ${result.message}")
+                message = result.message.clone()
+            }
+        } else {
+            let plan = bluestar.services.shortcuts.destination_plan(
+                target_os(context),
+                destination,
+            )
+            failures.push(
+                "{\"destination\":${json_string(destination.id())},\"code\":${json_string(plan.code)},\"message\":${json_string(plan.message)}}",
+            )
+            failure_lines.push("${destination.id()}: ${plan.message}")
+        }
+    }
+    if created.len() == 0 {
+        let shown = if message.len() > 0 {
+            message.clone()
+        } else if failure_lines.len() > 0 {
+            failure_lines[0].clone()
+        } else {
+            "Failed to create shortcuts."
+        }
+        return failure(
+            json,
+            command,
+            "shortcut_failed",
+            shown,
+            "{\"failures\":[${std.text.join(failures, ",")}]}",
+        )
+    }
+    let human = message.clone()
+    if failure_lines.len() > 0 {
+        human = "${human}\n${std.text.join(failure_lines, "\n")}"
+    }
+    let data = "{\"created\":true,\"instance\":${instance_summary_json(instance)},\"destinations\":${json_string_array(created)},\"paths\":${json_string_array(paths)},\"failures\":[${std.text.join(failures, ",")}],\"shortcutAppId\":${shortcut_app_id},\"viaBlueStar\":${via_bluestar},\"artworkPorted\":false,\"message\":${json_string(message)}}"
+    success(json, command, data, human)
+}
+
+/// Compat prefix paths for a launch: the recorded flat prefix, a
+/// Steam-owned compatdata folder when it exists, else the flat
+/// per-instance prefix under the prefix root.
+priv fn compat_prefix_paths(
+    context: Context,
+    instance: bluestar.storage.GameInstanceRecord,
+) -> (str, str) needs { std.sys.Fs } {
+    if instance.compat_prefix_path is .Some(path) {
+        if path.trim().len() > 0 {
+            return (path.clone(), path.clone())
+        }
+    }
+    if instance.origin_code == 1 && instance.app_id > 0 {
+        if context.steam_root is .Some(root) {
+            let compat_data = path_join(
+                context,
+                [root.clone(), "steamapps", "compatdata", "${instance.app_id}"],
+            )
+            if fs_is_dir(compat_data) {
+                return (join_sep(context, compat_data, "pfx"), compat_data)
+            }
+        }
+    }
+    let root = match context.compat_prefix_root {
+        .Some(value) => value.clone()
+        .None => match context.app_data {
+            .Some(dir) => join_sep(context, dir, "prefixes")
+            .None => "prefixes"
+        }
+    }
+    let flat = join_sep(context, root, instance.id)
+    (flat.clone(), flat)
+}
+
+/// Proxy DLL names sitting next to the exe, for WINEDLLOVERRIDES.
+priv fn detected_dll_overrides(
+    context: Context,
+    exe_path: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    if exe_path.trim().len() == 0 {
+        return move found
+    }
+    let dir = bluestar.services.shortcuts.parent_dir(exe_path)
+    for name in ["winhttp", "winmm", "version", "dinput8", "dxgi"] {
+        if fs_exists(join_sep(context, dir, "${name}.dll")) {
+            found.push(name.clone())
+        }
+    }
+    move found
+}
+
+priv fn launch_request(
+    context: Context,
+    instance: bluestar.storage.GameInstanceRecord,
+    exe_path: str,
+    allow_multiple: bool,
+) -> bluestar.services.launcher.LaunchRequest needs { std.sys.Fs } {
+    let settings = match context.settings {
+        .Some(value) => value.clone()
+        .None => bluestar.storage.default_settings()
+    }
+    let global_compat = match settings.compat {
+        .Some(value) => value.clone()
+        .None => bluestar.storage.default_compat()
+    }
+    let prefix = compat_prefix_paths(context, instance)
+    let umu_run = context.umu_run ?? ""
+    bluestar.services.launcher.LaunchRequest {
+        instance_id: instance.id.clone(),
+        instance_name: instance.name.clone(),
+        app_id: instance.app_id,
+        origin_code: instance.origin_code,
+        install_path: instance.install_path.clone(),
+        install_exists: fs_is_dir(instance.install_path),
+        exe_path: exe_path.clone(),
+        exe_exists: exe_path.len() > 0 && fs_exists(exe_path),
+        launch_arguments: instance.launch_arguments.clone(),
+        has_fix_layer: instance.emulator_enabled
+            || instance.installed_fix_layers.len() > 0,
+        os: target_os(context),
+        arch: if context.architecture == "Arm64" { .Arm64 } else { .X64 },
+        via_steam_shortcut: context.via_steam_shortcut,
+        already_running: false,
+        allow_multiple: allow_multiple,
+        compat: bluestar.services.launcher.merge_compat(
+            global_compat,
+            instance.compat_override,
+        ),
+        compat_prefix: prefix.0,
+        compat_data_path: prefix.1,
+        steam_root: context.steam_root.clone() ?? "",
+        umu_run: umu_run.clone(),
+        umu_usable: umu_run.len() > 0 && fs_exists(umu_run),
+        umu_fallback_reason: "umu-run was not found",
+        proton_script: context.proton_script.clone() ?? "",
+        wineserver: context.wineserver.clone(),
+        detected_dll_overrides: detected_dll_overrides(context, exe_path),
+    }
+}
+
+priv fn timespan_text(total_seconds: i64) -> str {
+    let clamped = if total_seconds < 0 { 0 } else { total_seconds }
+    let days = clamped / 86400
+    let hours = (clamped % 86400) / 3600
+    let minutes = (clamped % 3600) / 60
+    let seconds = clamped % 60
+    let hh = if hours < 10 { "0${hours}" } else { "${hours}" }
+    let mm = if minutes < 10 { "0${minutes}" } else { "${minutes}" }
+    let ss = if seconds < 10 { "0${seconds}" } else { "${seconds}" }
+    if days > 0 {
+        return "${days}.${hh}:${mm}:${ss}"
+    }
+    "${hh}:${mm}:${ss}"
+}
+
+/// Persists a finished session: playtime added to the recorded
+/// total (re-read from disk first so a concurrent GUI update is not
+/// clobbered), `lastPlayedAt` stamped, status back to Ready.
+priv fn persist_launch_session(
+    context: Context,
+    instance: bluestar.storage.GameInstanceRecord,
+    playtime_ms: u64,
+) -> PersistResult needs { std.sys.Fs } {
+    let base_seconds = instance.total_play_time.total_seconds
+    if instance_json_path(context, instance.id) is .Some(path) {
+        let read: Option<str> = try { std.sys.Fs.read_text(path)? }
+        if read is .Some(text) {
+            match (try bluestar.storage.parse_instance(text, .None)) {
+                .Ok(fresh) => base_seconds = fresh.total_play_time.total_seconds
+                .Err(_) => {}
+            }
+        }
+    }
+    let total = base_seconds + (playtime_ms / 1000).to_i64()
+    persist_instance_fields(context, instance, [
+        ("totalPlayTime", json_string(timespan_text(total))),
+        (
+            "lastPlayedAt",
+            json_string(bluestar.storage.timestamp_from_unix_utc(context.now_unix)),
+        ),
+        ("status", "2"),
+        updated_at_field(context),
+    ])
+}
+
+/// Runs a tracked plan as a real session and shapes the answer.
+/// Playtime is persisted when the session actually ran.
+priv fn launch_session_outcome(
+    json: bool,
+    command: str,
+    context: Context,
+    instance: bluestar.storage.GameInstanceRecord,
+    request: bluestar.services.launcher.LaunchRequest,
+    plan: bluestar.services.launcher.LaunchPlan,
+    waited: bool,
+    detached_note: str,
+) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let known_names: Vec<str> = []
+    let exe_name = bluestar.services.shortcuts.base_name(request.exe_path)
+    if exe_name.len() > 0 {
+        known_names.push(exe_name)
+    }
+    for candidate in bluestar.services.shortcuts.find_game_executables(
+        instance.install_path,
+        instance.name,
+    ) {
+        let name = bluestar.services.shortcuts.base_name(candidate)
+        if !known_names.contains(name)
+            && !bluestar.services.launcher.is_helper_or_launcher_exe(candidate)
+            && !bluestar.services.launcher.is_auxiliary_exe(name) {
+            known_names.push(name)
+        }
+    }
+    let spec = bluestar.services.launcher.SessionSpec {
+        plan: plan.clone(),
+        base_env: context.launch_env.clone(),
+        install_root: instance.install_path.clone(),
+        known_exe_names: known_names,
+        helper_candidate: bluestar.services.launcher.is_helper_candidate(request),
+        adopt_successors: target_os(context) is .Linux,
+        baseline_pids: [],
+        proc_root: "/proc",
+        case_insensitive_paths: target_os(context) is .Windows,
+        poll_ms: 50,
+        kill_after_ms: 0,
+        max_runtime_ms: 0,
+        handoff_delays_ms: [],
+    }
+    let result = bluestar.services.launcher.run_session(spec, { event =>
+        if event.kind == "stdout" && event.line.len() > 0 {
+            std.sys.Stdio.eprintln(event.line)
+        }
+        bluestar.services.launcher.SessionControl.Continue
+    })
+    if result.outcome is .SpawnFailed {
+        let error = result.error ?? bluestar.services.launcher.launch_error(
+            "spawn_failed",
+            "Cannot start '${plan.program}'.",
+        )
+        return failure(
+            json,
+            command,
+            "launch_failed",
+            error.message,
+            "{\"serviceCode\":${json_string(error.code)},\"instance\":${instance_summary_json(instance)}}",
+        )
+    }
+    let persisted = persist_launch_session(context, instance, result.playtime_ms)
+    let exit_code_json = match result.exit_code {
+        .Some(code) => "${code}"
+        .None => "null"
+    }
+    let notice_json = opt_json_string(plan.notice)
+    let note = detached_note.clone()
+    if !persisted.persisted {
+        note = "${note} Playtime could not be persisted: ${persisted.note}."
+    }
+    let message = if plan.notice is .Some(text) {
+        text.clone()
+    } else {
+        "${instance.name} exited."
+    }
+    let data = "{\"launched\":true,\"instance\":${instance_summary_json(instance)},\"processId\":${result.pid},\"waitedForExit\":${waited},\"tracked\":true,\"kind\":${json_string(plan.kind.id())},\"outcome\":${json_string(result.outcome.id())},\"exitCode\":${exit_code_json},\"playtimeMs\":${result.playtime_ms},\"instancePersisted\":${persisted.persisted},\"notice\":${notice_json},\"message\":${json_string(message)},\"note\":${json_string(note)}}"
+    let human = if waited {
+        "${instance.name} exited."
+    } else {
+        "Launched ${instance.name}. ${detached_note}"
+    }
+    success(json, command, data, human)
+}
+
+/// Detached launch on Linux: `exec` through a shell wrapper so the
+/// game's stdout/stderr go to /dev/null instead of a capture pipe
+/// nobody drains (which would block the game once full). There is
+/// no session afterwards: no playtime, no kill, and the answer
+/// declares exactly that.
+priv fn launch_detached_outcome(
+    json: bool,
+    command: str,
+    context: Context,
+    instance: bluestar.storage.GameInstanceRecord,
+    plan: bluestar.services.launcher.LaunchPlan,
+) -> Outcome needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "-c",
+        "exec \"$@\" >/dev/null 2>&1 </dev/null",
+        "bluestar-launch",
+        plan.program.clone(),
+    ]
+    for arg in plan.args {
+        args.push(arg.clone())
+    }
+    let spawn_command = std.sys.Command {
+        program: "/bin/sh",
+        args: args,
+        cwd: plan.cwd.clone(),
+        env: .Some(bluestar.services.launcher.apply_plan_env(
+            context.launch_env,
+            plan,
+        )),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let child = match (try std.sys.spawn_io(spawn_command, std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: false,
+    })) {
+        .Ok(value) => value
+        .Err(error) => return failure(
+            json,
+            command,
+            "launch_failed",
+            "Cannot start '${plan.program}': ${error}",
+            "{\"serviceCode\":\"spawn_failed\",\"instance\":${instance_summary_json(instance)}}",
+        )
+    }
+    let pid: u32 = 0
+    match std.sys.IoChild.detach(move child) {
+        .Ok(value) => pid = value
+        .Err(std.sys.IoDetachError { child: returned, error: _ }) => {
+            std.sys.IoChild.abort(move returned)
+            return failure(
+                json,
+                command,
+                "launch_failed",
+                "Started '${plan.program}' but detaching from it failed, so it was stopped.",
+                "{\"serviceCode\":\"detach_failed\",\"instance\":${instance_summary_json(instance)}}",
+            )
+        }
+    }
+    let note = "Detached launch: this process does not track the session, so playtime is not recorded and 'instances kill' cannot stop it. Use --wait to track the session."
+    let message = match plan.notice {
+        .Some(text) => text.clone()
+        .None => note.clone()
+    }
+    let data = "{\"launched\":true,\"instance\":${instance_summary_json(instance)},\"processId\":${pid},\"waitedForExit\":false,\"tracked\":false,\"kind\":${json_string(plan.kind.id())},\"notice\":${opt_json_string(plan.notice)},\"message\":${json_string(message)},\"note\":${json_string(note)}}"
+    success(
+        json,
+        command,
+        data,
+        "Launched ${instance.name}. Playtime is only tracked while this process waits; use --wait to track the session.",
+    )
+}
+
+/// `instances launch <ref> [--wait] [--allow-multiple] [--dry-run]`:
+/// real plan from the launcher service. `--wait` runs the tracked
+/// session (playtime persisted); without it Linux launches detached
+/// and declares the missing tracking, other OSes wait in-process
+/// and declare that instead. Steam-protocol plans are handed to
+/// Steam and never tracked.
+priv fn instances_launch_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let command = "instances launch"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(json, command, "missing_argument", "Missing instance ref.", "null")
+    }
+    let resolved = resolve_ref_text(context, std.text.join(options.positional, " "))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    if has_flag(options, "dry-run") {
+        let data = "{\"dryRun\":true,\"launched\":false,\"instance\":${instance_summary_json(instance)}}"
+        return success(
+            json,
+            command,
+            data,
+            "Dry run: would launch ${instance.name} (${instance.id}).",
+        )
+    }
+    let exe_path = resolve_game_exe(context, instance) ?? ""
+    let request = launch_request(
+        context,
+        instance,
+        exe_path,
+        has_flag(options, "allow-multiple"),
+    )
+    let plan = match (try bluestar.services.launcher.plan_launch(request)) {
+        .Ok(value) => value
+        .Err(error) => return failure(
+            json,
+            command,
+            "launch_failed",
+            error.message,
+            "{\"serviceCode\":${json_string(error.code)},\"instance\":${instance_summary_json(instance)}}",
+        )
+    }
+    if !plan.tracked {
+        // Hand the steam:// URL to the OS handler. On Windows the
+        // plan carries no program (ShellExecute is not ported), so
+        // that is a structured failure, never a fake launch.
+        if plan.program.trim().len() == 0 {
+            return failure(
+                json,
+                command,
+                "launch_failed",
+                "Handing ${plan.steam_url ?? "the launch"} to Steam needs the Windows protocol handler, which is not ported to Blood yet.",
+                "{\"serviceCode\":\"steam_protocol_not_ported\",\"instance\":${instance_summary_json(instance)}}",
+            )
+        }
+        let spawn_cwd = if plan.cwd.trim().len() > 0 {
+            plan.cwd.clone()
+        } else if fs_is_dir(instance.install_path) {
+            instance.install_path.clone()
+        } else {
+            context.home.clone() ?? "/"
+        }
+        let spawn_command = std.sys.Command {
+            program: plan.program.clone(),
+            args: plan.args.clone(),
+            cwd: spawn_cwd,
+            env: .Some(bluestar.services.launcher.apply_plan_env(
+                context.launch_env,
+                plan,
+            )),
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        }
+        match (try std.sys.Process.run_status(spawn_command)) {
+            .Ok(_) => {}
+            .Err(error) => return failure(
+                json,
+                command,
+                "launch_failed",
+                "Cannot hand the launch to Steam via '${plan.program}': ${error}",
+                "{\"serviceCode\":\"spawn_failed\",\"instance\":${instance_summary_json(instance)}}",
+            )
+        }
+        let note = "Handed to Steam (${plan.steam_url ?? ""}); BlueStar does not track this session, so playtime is not recorded here."
+        let data = "{\"launched\":true,\"instance\":${instance_summary_json(instance)},\"processId\":null,\"waitedForExit\":false,\"tracked\":false,\"kind\":${json_string(plan.kind.id())},\"steamUrl\":${opt_json_string(plan.steam_url.clone())},\"notice\":${opt_json_string(plan.notice)},\"message\":${json_string(note)},\"note\":${json_string(note)}}"
+        return success(json, command, data, "Launched ${instance.name} through Steam.")
+    }
+    if has_flag(options, "wait") {
+        return launch_session_outcome(
+            json,
+            command,
+            context,
+            instance,
+            request,
+            plan,
+            true,
+            "",
+        )
+    }
+    if target_os(context) is .Linux {
+        return launch_detached_outcome(json, command, context, instance, plan)
+    }
+    launch_session_outcome(
+        json,
+        command,
+        context,
+        instance,
+        request,
+        plan,
+        false,
+        "Detached launch is not available on this OS in Blood yet, so this process waited for the game to exit and tracked the session; use --wait to make that explicit.",
+    )
+}
+
+/// `instances kill <ref>`: sessions live in the process that
+/// launched them; a fresh CLI process tracks nothing, so this is
+/// the .NET `killed:false` answer, exit 0.
+priv fn instances_kill_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome {
+    let command = "instances kill"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(json, command, "missing_argument", "Missing instance ref.", "null")
+    }
+    let resolved = resolve_ref_text(context, std.text.join(options.positional, " "))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let note = "No process for this instance is tracked by this BlueStar process; games launched from the GUI or a Steam shortcut are tracked by that process."
+    let data = "{\"killed\":false,\"instance\":${instance_summary_json(instance)},\"note\":${json_string(note)}}"
+    success(
+        json,
+        command,
+        data,
+        "${instance.name} is not running under this process.",
+    )
+}
+
 /// Runs one CLI invocation. A leading `cli`/`--cli` is accepted like the
 /// current executable, `--json` may appear anywhere, and the hosted
 /// `--depotdownloader` mode answers `not_ported` until the engine lands.
@@ -1698,6 +3686,22 @@ pub fn dispatch(args: Vec<str>, context: Context) -> Outcome needs { std.sys.Fs,
                     "downloads retry" => return downloads_control_outcome(json, "retry", tail, context)
                     "downloads cancel" => return downloads_control_outcome(json, "cancel", tail, context)
                     "dlc list" => return dlc_list_outcome(json, tail, context)
+                    "instances launch" => return instances_launch_outcome(json, tail, context)
+                    "instances kill" => return instances_kill_outcome(json, tail, context)
+                    "emulator options" => return emulator_options_outcome(json, tail, context)
+                    "emulator deploy" => return emulator_deploy_outcome(json, tail, context)
+                    "emulator uninstall" => return emulator_uninstall_outcome(json, tail, context)
+                    "dlc status" => return dlc_status_outcome(json, tail, context)
+                    "dlc install" => return dlc_install_outcome(json, tail, context)
+                    "dlc uninstall" => return dlc_uninstall_outcome(json, tail, context)
+                    "mods list" => return mods_list_outcome(json, tail, context)
+                    "mods install" => return mods_install_outcome(json, tail, context)
+                    "mods uninstall" => return mods_uninstall_outcome(json, tail, context)
+                    "mods toggle" => return mods_toggle_outcome(json, tail, context)
+                    "mods search" => return mods_online_outcome(json, command, .Search, context)
+                    "mods communities" => return mods_online_outcome(json, command, .Communities, context)
+                    "blu status" => return blu_status_outcome(json, context)
+                    "shortcuts add" => return shortcuts_add_outcome(json, tail, context)
                     "settings show" => return settings_show_outcome(json, context)
                     "catalog search" => return catalog_search_outcome(json, tail, context)
                     "catalog show" => return catalog_show_outcome(json, tail, context)
@@ -1793,6 +3797,11 @@ test "exit codes follow the contract" {
     assert exit_code_for("missing_argument") == 2
     assert exit_code_for("invalid_option") == 2
     assert exit_code_for("blu_required") == 1
+    assert exit_code_for("missing_option") == 2
+    assert exit_code_for("needs_confirmation") == 2
+    assert exit_code_for("file_not_found") == 3
+    assert exit_code_for("invalid_archive") == 2
+    assert exit_code_for("payload_unavailable") == 1
     assert exit_code_for("not_ported") == 1
     assert exit_code_for("error") == 1
 }
@@ -1821,20 +3830,23 @@ test "help lists every group" {
     assert known_commands().len() == 54
 }
 
-test "doctor reports real fields and nulls for unported ones" {
+test "doctor reports real fields from the context" {
     let human = dispatch_test(["doctor"], test_context())
     assert human.exit_code == 0
     assert human.stdout.contains("BlueStar 1.9.1 on Linux (X64)")
     assert human.stdout.contains("App data: /home/valen/.config/BlueStar")
-    assert human.stdout.contains("Steam: not ported yet")
+    assert human.stdout.contains("Steam: not found")
+    assert human.stdout.contains("BLU: None")
     assert human.stdout.contains("Instances: 0 (0 ready)")
     let json = dispatch_test(["doctor", "--json"], test_context())
     assert json.stdout.contains("\"appData\":\"/home/valen/.config/BlueStar\"")
-    assert json.stdout.contains("\"steamInstalled\":null")
+    assert json.stdout.contains("\"steamInstalled\":false")
+    assert json.stdout.contains("\"steamPath\":null")
     assert json.stdout.contains("\"instanceCount\":0")
     assert json.stdout.contains("\"readyCount\":0")
     assert json.stdout.contains("\"instances\":true")
-    assert json.stdout.contains("\"blu\":null")
+    assert json.stdout.contains("\"blu\":{\"state\":\"None\",\"isActive\":false,\"memberUntil\":null,\"slotLost\":false}")
+    assert json.stdout.contains("\"blu\":true")
     let no_home = dispatch_test(["doctor", "--json"], Context {
         os_name: "Windows",
         architecture: "X64",
@@ -1858,10 +3870,9 @@ test "doctor reports real fields and nulls for unported ones" {
 
 test "known but unported commands fail structured, never false success" {
     let groups: Vec<str> = [
-        "instances launch", "catalog suggest", "catalog metadata", "emulator deploy",
-        "dlc status", "mods list", "blu status", "shortcuts add", "settings set",
-        "updates check", "engine detect", "prerequisites check",
-        "refix show", "workshop info",
+        "instances clone", "instances delete", "catalog suggest", "catalog metadata",
+        "settings set", "updates check", "engine detect", "prerequisites check",
+        "refix show", "refix check-update", "workshop info", "blu verify",
     ]
     for command in groups {
         let parts = command.split(" ")
@@ -1872,9 +3883,9 @@ test "known but unported commands fail structured, never false success" {
         assert outcome.stderr.contains("\"code\":\"not_ported\"")
         assert outcome.stderr.contains("\"command\":\"${command}\"")
     }
-    let human = dispatch_test(["mods", "list"], test_context())
+    let human = dispatch_test(["settings", "set"], test_context())
     assert human.exit_code == 1
-    assert human.stderr == "error [not_ported]: Command 'mods list' is not ported to Blood yet."
+    assert human.stderr == "error [not_ported]: Command 'settings set' is not ported to Blood yet."
 }
 
 test "aliases resolve to canonical commands" {
@@ -2229,5 +4240,581 @@ test "downloads start runs a direct archive end to end" {
         )?
         assert history.len() == 1
         assert history[0].status_code == 3
+    }
+}
+
+/// One slice-10 instance record over a MemFs install tree.
+priv fn slice10_instance() -> bluestar.storage.GameInstanceRecord {
+    let instance = bluestar.storage.empty_instance()
+    instance.id = "11111111-2222-3333-4444-555555555555"
+    instance.name = "Slice Game"
+    instance.app_id = 999001
+    instance.install_path = "/games/slice"
+    instance.executable_path = .Some("SliceGame.exe")
+    instance.status_code = 2
+    instance.dlcs = [
+        bluestar.storage.DlcRecord {
+            app_id: 999010,
+            name: "Slice Game - Expansion",
+            depots: [],
+            is_installed: true,
+            category: "DLC",
+            platform: "Windows",
+            architecture: .None,
+        },
+    ]
+    instance.unlocked_dlc_ids = [999010]
+    move instance
+}
+
+priv fn slice10_context() -> Context {
+    let context = test_context()
+    context.instances = .Some([slice10_instance()])
+    move context
+}
+
+priv fn active_blu_context() -> Context {
+    let context = slice10_context()
+    context.blu_membership = bluestar.core.blu.BluMembership {
+        state: .Active,
+        member_until: .Some("2027-12-30T00:00:00.0000000+00:00"),
+        slot_lost: false,
+    }
+    move context
+}
+
+test "blu status reports the membership snapshot, never a code" {
+    let free = dispatch_test(["blu", "status", "--json"], slice10_context())
+    assert free.exit_code == 0
+    assert free.stdout.contains("\"state\":\"None\",\"isActive\":false,\"memberUntil\":null")
+    let human = dispatch_test(["blu", "status"], slice10_context())
+    assert human.stdout == "BLU membership: None"
+    let active = dispatch_test(["blu", "status", "--json"], active_blu_context())
+    assert active.stdout.contains("\"state\":\"Active\",\"isActive\":true")
+    assert active.stdout.contains("\"memberUntil\":\"2027-12-30T00:00:00.0000000+00:00\"")
+    let active_human = dispatch_test(["blu", "status"], active_blu_context())
+    assert active_human.stdout.contains("BLU membership: Active (until ")
+}
+
+test "emulator options mark the stored option active" {
+    let context = fixture_context()?
+    let json = dispatch_test(["emulator", "options", "Fixture Ready", "--json"], context)
+    assert json.exit_code == 0
+    assert json.stdout.contains("\"id\":\"refix_valve\"")
+    assert json.stdout.contains("\"id\":\"refix_goldberg\"")
+    assert json.stdout.contains("\"id\":\"refix_goldberg_offline\"")
+    // The fixture stores the legacy `refix` id with the emulator
+    // enabled, which is the valve product.
+    assert json.stdout.contains("\"mode\":\"valve\"")
+    assert json.stdout.contains("\"isActive\":true")
+    assert json.stdout.contains("\"ratingsPorted\":false")
+    let human = dispatch_test(["emulator", "options", "Fixture Ready"], context)
+    assert human.stdout.contains("refix_valve  ReFix Online Legacy (Steam Spacewar)  (active)")
+    let missing = dispatch_test(["emulator", "options", "Nope", "--json"], context)
+    assert missing.exit_code == 3
+    assert missing.stderr.contains("\"code\":\"instance_not_found\"")
+}
+
+test "emulator deploy previews without payload and refuses honestly" {
+    let context = slice10_context()
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+    } {
+        std.sys.Fs.make_dir_all("/games/slice")?
+        std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
+        let dry = dispatch(
+            ["emulator", "deploy", "Slice Game", "--option", "refix_goldberg", "--dry-run", "--json"],
+            context,
+        )
+        assert dry.exit_code == 0
+        assert dry.stdout.contains("\"dryRun\":true,\"deployed\":false")
+        assert dry.stdout.contains("\"payloadAvailable\":false")
+        assert dry.stdout.contains("payload_unavailable")
+        let real = dispatch(
+            ["emulator", "deploy", "Slice Game", "--option", "refix_goldberg", "--json"],
+            context,
+        )
+        assert real.exit_code == 1
+        assert real.stderr.contains("\"code\":\"payload_unavailable\"")
+        // Nothing was written into the install tree.
+        assert !(std.sys.Fs.exists("/games/slice/ReFix.ini")?)
+        let missing_option = dispatch(["emulator", "deploy", "Slice Game", "--json"], context)
+        assert missing_option.exit_code == 2
+        assert missing_option.stderr.contains("\"code\":\"missing_option\"")
+        let bad_option = dispatch(
+            ["emulator", "deploy", "Slice Game", "--option", "bogus", "--json"],
+            context,
+        )
+        assert bad_option.exit_code == 2
+        assert bad_option.stderr.contains("\"code\":\"invalid_option\"")
+    }
+}
+
+test "emulator deploy and uninstall round-trip over MemFs" {
+    let context = slice10_context()
+    context.emulator_payload_root = .Some("/data/tools/ReFix_deploy")
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+    } {
+        std.sys.Fs.make_dir_all("/games/slice")?
+        std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
+        std.sys.write_text("/games/slice/steam_api64.dll", "original-api")?
+        std.sys.Fs.make_dir_all("/data/tools/ReFix_deploy/bin/lan")?
+        std.sys.write_text(
+            "/data/tools/ReFix_deploy/bin/lan/steam_api64.dll",
+            "refix-api",
+        )?
+        std.sys.write_text(
+            "/data/tools/ReFix_deploy/bin/lan/Install_ReFix_Steam_Shortcut.bat",
+            "shortcut-script",
+        )?
+        let instance_dir = "/home/valen/.config/BlueStar/instances/11111111-2222-3333-4444-555555555555"
+        std.sys.Fs.make_dir_all(instance_dir)?
+        std.sys.write_text(
+            "${instance_dir}/instance.json",
+            "{\"id\": \"11111111-2222-3333-4444-555555555555\", \"name\": \"Slice Game\", \"emulatorEnabled\": false, \"emulatorId\": null, \"dlcUnlockerInstalled\": false, \"updatedAt\": \"2026-12-01T00:00:00+00:00\"}",
+        )?
+        let dry = dispatch(
+            ["emulator", "deploy", "Slice Game", "--option", "refix_goldberg", "--dry-run", "--json"],
+            context,
+        )
+        assert dry.exit_code == 0
+        assert dry.stdout.contains("\"payloadAvailable\":true")
+        assert dry.stdout.contains("deploy:steam_api64.dll")
+        assert std.sys.Fs.read_text("/games/slice/steam_api64.dll")? == "original-api"
+        let deployed = dispatch(
+            ["emulator", "deploy", "Slice Game", "--option", "refix_goldberg", "--json"],
+            context,
+        )
+        assert deployed.exit_code == 0
+        assert deployed.stdout.contains("\"deployed\":true")
+        assert deployed.stdout.contains("\"instancePersisted\":true")
+        assert deployed.stdout.contains("Install_ReFix_Steam_Shortcut.bat")
+        assert std.sys.Fs.read_text("/games/slice/steam_api64.dll")? == "refix-api"
+        assert std.sys.Fs.read_text("/games/slice/steam_api64_original.dll")? == "original-api"
+        assert !(std.sys.Fs.exists("/games/slice/Install_ReFix_Steam_Shortcut.bat")?)
+        let ini = std.sys.Fs.read_text("/games/slice/ReFix.ini")?
+        assert ini.contains("Mode = goldberg")
+        let record = std.sys.Fs.read_text("${instance_dir}/instance.json")?
+        assert record.contains("\"emulatorEnabled\": true")
+        assert record.contains("\"emulatorId\": \"refix_goldberg\"")
+        let refused = dispatch(["emulator", "uninstall", "Slice Game", "--json"], context)
+        assert refused.exit_code == 2
+        assert refused.stderr.contains("\"code\":\"confirmation_required\"")
+        assert std.sys.Fs.exists("/games/slice/ReFix.ini")?
+        let dry_uninstall = dispatch(
+            ["emulator", "uninstall", "Slice Game", "--dry-run", "--json"],
+            context,
+        )
+        assert dry_uninstall.exit_code == 0
+        assert dry_uninstall.stdout.contains("\"dryRun\":true,\"uninstalled\":false")
+        assert std.sys.Fs.exists("/games/slice/ReFix.ini")?
+        let uninstalled = dispatch(
+            ["emulator", "uninstall", "Slice Game", "--yes", "--json"],
+            context,
+        )
+        assert uninstalled.exit_code == 0
+        assert uninstalled.stdout.contains("\"uninstalled\":true")
+        assert std.sys.Fs.read_text("/games/slice/steam_api64.dll")? == "original-api"
+        let record_after = std.sys.Fs.read_text("${instance_dir}/instance.json")?
+        assert record_after.contains("\"emulatorEnabled\": false")
+        assert record_after.contains("\"emulatorId\": null")
+    }
+}
+
+test "dlc status install uninstall carry the disclaimer" {
+    let context = slice10_context()
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+    } {
+        std.sys.Fs.make_dir_all("/games/slice")?
+        std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
+        std.sys.write_text(
+            "/games/slice/ReFix.ini",
+            "[Steam]\nBypassLicenseCheck = false\nDLCs =\n",
+        )?
+        let status = dispatch(["dlc", "status", "Slice Game", "--json"], context)
+        assert status.exit_code == 0
+        assert status.stdout.contains("\"importDlcsInstalled\":false")
+        assert status.stdout.contains("Import DLCs only imports DLCs you own")
+        let human = dispatch(["dlc", "status", "Slice Game"], context)
+        assert human.stdout.contains("Import DLCs not installed")
+        assert human.stdout.contains("not responsible for misuse")
+        let refused = dispatch(["dlc", "install", "Slice Game", "--json"], context)
+        assert refused.exit_code == 2
+        assert refused.stderr.contains("\"code\":\"confirmation_required\"")
+        assert refused.stderr.contains("Import DLCs only imports DLCs you own")
+        let dry = dispatch(["dlc", "install", "Slice Game", "--dry-run", "--json"], context)
+        assert dry.exit_code == 0
+        assert dry.stdout.contains("\"dryRun\":true,\"installed\":false")
+        assert dry.stdout.contains("disclaimer")
+        let ini_before = std.sys.Fs.read_text("/games/slice/ReFix.ini")?
+        assert ini_before.contains("BypassLicenseCheck = false")
+        // Ini path: no payload DLL needed.
+        let installed = dispatch(["dlc", "install", "Slice Game", "--yes", "--json"], context)
+        assert installed.exit_code == 0
+        assert installed.stdout.contains("\"installed\":true")
+        assert installed.stdout.contains("disclaimer")
+        let ini_after = std.sys.Fs.read_text("/games/slice/ReFix.ini")?
+        assert ini_after.contains("BypassLicenseCheck = true")
+        assert ini_after.contains("999010")
+        let status_after = dispatch(["dlc", "status", "Slice Game", "--json"], context)
+        assert status_after.stdout.contains("\"importDlcsInstalled\":true")
+        let refused_uninstall = dispatch(["dlc", "uninstall", "Slice Game", "--json"], context)
+        assert refused_uninstall.exit_code == 2
+        let uninstalled = dispatch(
+            ["dlc", "uninstall", "Slice Game", "--yes", "--json"],
+            context,
+        )
+        assert uninstalled.exit_code == 0
+        assert uninstalled.stdout.contains("\"uninstalled\":true")
+        assert uninstalled.stdout.contains("disclaimer")
+        let ini_final = std.sys.Fs.read_text("/games/slice/ReFix.ini")?
+        assert ini_final.contains("BypassLicenseCheck = false")
+    }
+}
+
+test "dlc native install needs a payload and uses it when present" {
+    let context = slice10_context()
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+    } {
+        std.sys.Fs.make_dir_all("/games/slice")?
+        std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
+        std.sys.write_text("/games/slice/steam_api64.dll", "original-api")?
+        let dry = dispatch(["dlc", "install", "Slice Game", "--dry-run", "--json"], context)
+        assert dry.exit_code == 0
+        assert dry.stdout.contains("\"payloadAvailable\":false")
+        assert dry.stdout.contains("payload_unavailable")
+        let refused = dispatch(["dlc", "install", "Slice Game", "--yes", "--json"], context)
+        assert refused.exit_code == 1
+        assert refused.stderr.contains("\"code\":\"payload_unavailable\"")
+        assert refused.stderr.contains("disclaimer")
+        assert std.sys.Fs.read_text("/games/slice/steam_api64.dll")? == "original-api"
+        assert !(std.sys.Fs.exists("/games/slice/cream_api.ini")?)
+        context.dlc_payload_root = .Some("/data/tools/dlc")
+        std.sys.Fs.make_dir_all("/data/tools/dlc")?
+        std.sys.write_text("/data/tools/dlc/steam_api64.dll", "smoke-api")?
+        let installed = dispatch(["dlc", "install", "Slice Game", "--yes", "--json"], context)
+        assert installed.exit_code == 0
+        assert installed.stdout.contains("\"installed\":true")
+        assert std.sys.Fs.read_text("/games/slice/steam_api64.dll")? == "smoke-api"
+        assert std.sys.Fs.read_text("/games/slice/steam_api64_o.dll")? == "original-api"
+        assert std.sys.Fs.exists("/games/slice/cream_api.ini")?
+        let uninstalled = dispatch(
+            ["dlc", "uninstall", "Slice Game", "--yes", "--json"],
+            context,
+        )
+        assert uninstalled.exit_code == 0
+        assert std.sys.Fs.read_text("/games/slice/steam_api64.dll")? == "original-api"
+    }
+}
+
+test "mods gate without BLU has zero effects and beats not_ported" {
+    let context = slice10_context()
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+    } {
+        std.sys.Fs.make_dir_all("/games/slice")?
+        std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
+        std.sys.Fs.make_dir_all("/mods-src")?
+        std.sys.write_text("/mods-src/CoolMod.dll", "mod-bytes")?
+        let commands: Vec<Vec<str>> = [
+            ["mods", "list", "Slice Game", "--json"],
+            ["mods", "install", "Slice Game", "/mods-src/CoolMod.dll", "--json"],
+            ["mods", "uninstall", "Slice Game", "local:coolmod", "--yes", "--json"],
+            ["mods", "toggle", "Slice Game", "local:coolmod", "--off", "--json"],
+            ["mods", "search", "Slice Game", "cool", "--json"],
+            ["mods", "communities", "--json"],
+            ["mods", "list", "No Such Game", "--json"],
+        ]
+        for args in commands {
+            let outcome = dispatch(args, context)
+            assert outcome.exit_code == 1
+            assert outcome.stderr.contains("\"code\":\"blu_required\"")
+            assert outcome.stderr.contains("\"details\":{\"blu\":{\"state\":\"None\"")
+            assert !outcome.stderr.contains("not_ported")
+        }
+        // Zero effects: no ledger, no mods folder, source intact.
+        assert !(std.sys.Fs.exists("/games/slice/mods")?)
+        assert !(std.sys.Fs.exists(
+            "/home/valen/.config/BlueStar/instances/11111111-2222-3333-4444-555555555555/mods.json",
+        )?)
+        assert std.sys.Fs.read_text("/mods-src/CoolMod.dll")? == "mod-bytes"
+        // With BLU the online commands reach not_ported.
+        let member = active_blu_context()
+        let search = dispatch(["mods", "search", "Slice Game", "cool", "--json"], member)
+        assert search.exit_code == 1
+        assert search.stderr.contains("\"code\":\"not_ported\"")
+        let communities = dispatch(["mods", "communities", "--json"], member)
+        assert communities.stderr.contains("\"code\":\"not_ported\"")
+    }
+}
+
+test "mods install toggle uninstall round-trip with BLU" {
+    let context = active_blu_context()
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+    } {
+        std.sys.Fs.make_dir_all("/games/slice")?
+        std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
+        std.sys.Fs.make_dir_all("/mods-src")?
+        std.sys.write_text("/mods-src/CoolMod.dll", "mod-bytes")?
+        let empty = dispatch(["mods", "list", "Slice Game", "--json"], context)
+        assert empty.exit_code == 0
+        assert empty.stdout.contains("\"count\":0")
+        let dry = dispatch(
+            ["mods", "install", "Slice Game", "/mods-src/CoolMod.dll", "--dry-run", "--json"],
+            context,
+        )
+        assert dry.exit_code == 0
+        assert dry.stdout.contains("\"dryRun\":true,\"installed\":false")
+        assert !(std.sys.Fs.exists("/games/slice/mods")?)
+        let low = dispatch(
+            ["mods", "install", "Slice Game", "/mods-src/CoolMod.dll", "--json"],
+            context,
+        )
+        assert low.exit_code == 2
+        assert low.stderr.contains("\"code\":\"needs_confirmation\"")
+        assert low.stderr.contains("--allow-low-confidence")
+        assert !(std.sys.Fs.exists("/games/slice/mods")?)
+        let installed = dispatch(
+            [
+                "mods", "install", "Slice Game", "/mods-src/CoolMod.dll",
+                "--allow-low-confidence", "--json",
+            ],
+            context,
+        )
+        assert installed.exit_code == 0
+        assert installed.stdout.contains("\"installed\":true")
+        assert installed.stdout.contains("\"id\":\"local:coolmod\"")
+        let listed = dispatch(["mods", "list", "Slice Game", "--json"], context)
+        assert listed.stdout.contains("\"count\":1")
+        assert listed.stdout.contains("\"id\":\"local:coolmod\"")
+        assert listed.stdout.contains("\"isEnabled\":true")
+        let toggled_off = dispatch(
+            ["mods", "toggle", "Slice Game", "local:coolmod", "--off", "--json"],
+            context,
+        )
+        assert toggled_off.exit_code == 0
+        assert toggled_off.stdout.contains("\"isEnabled\":false")
+        let toggled_on = dispatch(
+            ["mods", "toggle", "Slice Game", "local:coolmod", "--on", "--json"],
+            context,
+        )
+        assert toggled_on.stdout.contains("\"isEnabled\":true")
+        let bad_toggle = dispatch(
+            ["mods", "toggle", "Slice Game", "local:coolmod", "--json"],
+            context,
+        )
+        assert bad_toggle.exit_code == 2
+        assert bad_toggle.stderr.contains("\"code\":\"missing_option\"")
+        let refused = dispatch(
+            ["mods", "uninstall", "Slice Game", "local:coolmod", "--json"],
+            context,
+        )
+        assert refused.exit_code == 2
+        assert refused.stderr.contains("\"code\":\"confirmation_required\"")
+        let dry_uninstall = dispatch(
+            ["mods", "uninstall", "Slice Game", "local:coolmod", "--dry-run", "--json"],
+            context,
+        )
+        assert dry_uninstall.exit_code == 0
+        assert dry_uninstall.stdout.contains("\"dryRun\":true,\"uninstalled\":false")
+        let uninstalled = dispatch(
+            ["mods", "uninstall", "Slice Game", "local:coolmod", "--yes", "--json"],
+            context,
+        )
+        assert uninstalled.exit_code == 0
+        assert uninstalled.stdout.contains("\"uninstalled\":true")
+        let empty_after = dispatch(["mods", "list", "Slice Game", "--json"], context)
+        assert empty_after.stdout.contains("\"count\":0")
+        let missing_file = dispatch(
+            ["mods", "install", "Slice Game", "/mods-src/Nope.dll", "--json"],
+            context,
+        )
+        assert missing_file.exit_code == 3
+        assert missing_file.stderr.contains("\"code\":\"file_not_found\"")
+    }
+}
+
+test "shortcuts add dry-run, steam write and partial destination failure" {
+    let context = slice10_context()
+    context.steam_root = .Some("/steam")
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+    } {
+        std.sys.Fs.make_dir_all("/games/slice")?
+        std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
+        std.sys.Fs.make_dir_all("/steam/userdata/123456/config")?
+        let dry = dispatch(["shortcuts", "add", "Slice Game", "--dry-run", "--json"], context)
+        assert dry.exit_code == 0
+        assert dry.stdout.contains("\"dryRun\":true,\"created\":false")
+        assert dry.stdout.contains("\"destinations\":[\"steam\"]")
+        assert dry.stdout.contains("\"executable\":\"/games/slice/SliceGame.exe\"")
+        assert !(std.sys.Fs.exists("/steam/userdata/123456/config/shortcuts.vdf")?)
+        let added = dispatch(["shortcuts", "add", "Slice Game", "--json"], context)
+        assert added.exit_code == 0
+        assert added.stdout.contains("\"created\":true")
+        assert added.stdout.contains("\"destinations\":[\"steam\"]")
+        assert added.stdout.contains("\"artworkPorted\":false")
+        assert std.sys.Fs.exists("/steam/userdata/123456/config/shortcuts.vdf")?
+        let partial = dispatch(
+            ["shortcuts", "add", "Slice Game", "--steam", "--desktop", "--json"],
+            context,
+        )
+        assert partial.exit_code == 0
+        assert partial.stdout.contains("\"created\":true")
+        assert partial.stdout.contains("\"destination\":\"desktop\"")
+        assert partial.stdout.contains("lnk_unsupported_os")
+        let desktop_only = dispatch(
+            ["shortcuts", "add", "Slice Game", "--desktop", "--json"],
+            context,
+        )
+        assert desktop_only.exit_code == 1
+        assert desktop_only.stderr.contains("\"code\":\"shortcut_failed\"")
+        assert desktop_only.stderr.contains("lnk_unsupported_os")
+        let no_steam = slice10_context()
+        let failed = dispatch(["shortcuts", "add", "Slice Game", "--json"], no_steam)
+        assert failed.exit_code == 1
+        assert failed.stderr.contains("\"code\":\"shortcut_failed\"")
+        assert failed.stderr.contains("steam_not_found")
+    }
+}
+
+test "shortcuts add without an executable is not found" {
+    let context = slice10_context()
+    context.steam_root = .Some("/steam")
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+    } {
+        std.sys.Fs.make_dir_all("/games/slice")?
+        let outcome = dispatch(["shortcuts", "add", "Slice Game", "--json"], context)
+        assert outcome.exit_code == 3
+        assert outcome.stderr.contains("\"code\":\"executable_not_found\"")
+        let dry = dispatch(
+            ["shortcuts", "add", "Slice Game", "--dry-run", "--json"],
+            context,
+        )
+        assert dry.exit_code == 3
+    }
+}
+
+test "instances launch dry-run, kill and honest plan failures" {
+    let context = slice10_context()
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+    } {
+        std.sys.Fs.make_dir_all("/games/slice")?
+        std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
+        let dry = dispatch(
+            ["instances", "launch", "Slice Game", "--dry-run", "--json"],
+            context,
+        )
+        assert dry.exit_code == 0
+        assert dry.stdout.contains("\"dryRun\":true,\"launched\":false")
+        let kill = dispatch(["instances", "kill", "Slice Game", "--json"], context)
+        assert kill.exit_code == 0
+        assert kill.stdout.contains("\"killed\":false")
+        assert kill.stdout.contains("tracked by this BlueStar process")
+        let kill_human = dispatch(["instances", "kill", "Slice Game"], context)
+        assert kill_human.stdout == "Slice Game is not running under this process."
+        // Linux compat launch without umu/Proton facts fails with
+        // the plan's structured reason, never a fake launch.
+        let launched = dispatch(["instances", "launch", "Slice Game", "--json"], context)
+        assert launched.exit_code == 1
+        assert launched.stderr.contains("\"code\":\"launch_failed\"")
+        assert launched.stderr.contains("\"serviceCode\":\"proton_not_found\"")
+        let waited = dispatch(
+            ["instances", "launch", "Slice Game", "--wait", "--json"],
+            context,
+        )
+        assert waited.exit_code == 1
+        assert waited.stderr.contains("proton_not_found")
+    }
+}
+
+test "instances launch wait runs a real session and persists playtime" {
+    if !(bluestar.platform.current_os() is .Linux) {
+        return
+    }
+    provide {
+        std.sys.Host,
+        http.Client.Stub(.empty()),
+    } {
+        let root = "/tmp/bluestar-cli-launch-${std.sys.Process.pid()}"
+        let context = slice10_context()
+        context.app_data = .Some("${root}/data")
+        context.proton_script = .Some("/bin/true")
+        context.launch_env = ["PATH=/usr/bin:/bin"]
+        let instance = slice10_instance()
+        instance.install_path = "${root}/game"
+        context.instances = .Some([instance])
+        std.sys.Fs.make_dir_all("${root}/game")?
+        std.sys.write_text("${root}/game/SliceGame.exe", "exe")?
+        let instance_dir = "${root}/data/instances/11111111-2222-3333-4444-555555555555"
+        std.sys.Fs.make_dir_all(instance_dir)?
+        std.sys.write_text(
+            "${instance_dir}/instance.json",
+            "{\"id\": \"11111111-2222-3333-4444-555555555555\", \"name\": \"Slice Game\", \"status\": 2, \"totalPlayTime\": \"00:10:00\", \"lastPlayedAt\": null, \"updatedAt\": \"2026-12-01T00:00:00+00:00\"}",
+        )?
+        let waited = dispatch(
+            ["instances", "launch", "Slice Game", "--wait", "--json"],
+            context,
+        )
+        assert waited.exit_code == 0
+        assert waited.stdout.contains("\"launched\":true")
+        assert waited.stdout.contains("\"waitedForExit\":true")
+        assert waited.stdout.contains("\"tracked\":true")
+        assert waited.stdout.contains("\"outcome\":\"exited\"")
+        assert waited.stdout.contains("\"instancePersisted\":true")
+        let record = std.sys.Fs.read_text("${instance_dir}/instance.json")?
+        assert record.contains("\"lastPlayedAt\": \"20")
+        assert record.contains("\"status\": 2")
+        // Detached: returns at once and declares the missing
+        // tracking instead of pretending playtime is recorded.
+        let detached = dispatch(["instances", "launch", "Slice Game", "--json"], context)
+        assert detached.exit_code == 0
+        assert detached.stdout.contains("\"launched\":true")
+        assert detached.stdout.contains("\"waitedForExit\":false")
+        assert detached.stdout.contains("\"tracked\":false")
+        assert detached.stdout.contains("Detached launch")
+        assert detached.stdout.contains("playtime is not recorded")
     }
 }

@@ -1,0 +1,1896 @@
+/// File-level emulator (ReFix) deploy/undeploy and Import DLCs
+/// install/uninstall, ported from `ReFixEmulator`,
+/// `EmulatorLifecycleService` and `CreamInstallerService` (contract:
+/// slice 10, sections 3 and 5). This is the reduced, verifiable core:
+/// it operates on files inside one install path, with payloads handed
+/// in as data by the caller. It never downloads anything and never
+/// invokes a script or process in this stage — suite orchestration
+/// (detect_game, deploy_helper/AutoDeploy, firewall, SteamStub,
+/// Unity IL patching, EOS/EAC shims, mods, DirectX portable,
+/// restore_saves, XStore/Scream tools) is a declared gap for the
+/// coordinator, so there is no child exit code here to swallow; when
+/// process invocation lands it must propagate exit != 0 as a
+/// structured error, unlike the .NET deploy which logs and returns
+/// true.
+///
+/// Safety contract, stricter than .NET on purpose:
+/// - every path written or deleted is built from the install path plus
+///   a validated relative entry; absolute entries, drive letters and
+///   `..` segments (either separator) are refused before anything is
+///   touched, so a payload tree cannot Zip-Slip out of the game;
+/// - payload files named like the shortcut scripts
+///   (`Install_ReFix_Steam_Shortcut.bat`, `add_steam_shortcut.ps1`)
+///   are never copied into the game, and any payload text file
+///   containing `-Verb RunAs` or a `sudo` invocation is sanitized
+///   (the line is commented out) before it lands — the product rules
+///   "no shortcut script in the game dir" and "no elevation" hold by
+///   construction, and the outcome reports what was excluded or
+///   sanitized;
+/// - backups are never overwritten: `steam_api64_o.dll` /
+///   `steam_api64_original.dll` keep the first original they captured;
+/// - uninstall removes only known ReFix/DLC artifacts and restores
+///   known backups; user saves and unrelated files are left alone
+///   (the .NET fallback recursively deletes `saves/`, `steam_settings/`
+///   and `BepInEx/` without checking authorship — not replicated);
+/// - `dry_run` plans the same operations, reports the same actions
+///   and writes nothing.
+///
+/// Deliberate correction versus .NET: uninstalling Import DLCs turns
+/// `BypassLicenseCheck` off and clears `DLCs=` in `ReFix.ini` (and
+/// `UnlockDLCs` in `[EOS]`). Historically no uninstall path did this,
+/// so the bypass stayed on after the unlocker was removed; here the
+/// ini path is fully reversible.
+namespace bluestar.services.emulator_dlc
+
+/// Structured failure of a file operation. `code` is stable for CLI
+/// mapping; `message` names the path or entry that failed.
+pub struct EmulatorDlcError {
+    pub code: str
+    pub message: str
+}
+
+priv fn fail_with(code: str, message: str) -> EmulatorDlcError {
+    EmulatorDlcError { code: code.clone(), message: message.clone() }
+}
+
+/// One payload file handed in by the caller: a path relative to the
+/// install root (forward slashes; backslashes are normalized) and its
+/// exact bytes. Suite trees, Smoke/Cream DLLs and test fixtures all
+/// arrive in this shape, so nothing here knows about downloads.
+pub struct PayloadFile {
+    pub relative_path: str
+    pub bytes: Vec<u8>
+}
+
+/// What one operation did (or, in dry-run, would do). `actions` are
+/// stable, human-readable lines in execution order; `excluded` lists
+/// payload entries refused by the shortcut/elevation rules;
+/// `sanitized` lists payload text files whose elevation lines were
+/// commented out.
+pub struct OperationOutcome {
+    pub dry_run: bool
+    pub actions: Vec<str>
+    pub excluded: Vec<str>
+    pub sanitized: Vec<str>
+}
+
+priv fn outcome(dry_run: bool, move actions: Vec<str>) -> OperationOutcome {
+    OperationOutcome {
+        dry_run: dry_run,
+        actions: actions,
+        excluded: [],
+        sanitized: [],
+    }
+}
+
+/// Import DLCs engine. Smoke is the default method; Cream is the
+/// exact-mapping alternative. The name shown to users is always
+/// "Import DLCs" / "Importar DLCs" (`bluestar.core.dlc`).
+@derive(Copy, Eq, Show)
+pub enum DlcMethod {
+    Smoke
+    Cream
+}
+
+/// Stored method name (`DlcUnlockerMethod`): `SmokeAPI` / `CreamAPI`.
+pub fn DlcMethod.stored_name(method: DlcMethod) -> str {
+    match method {
+        .Smoke => "SmokeAPI"
+        .Cream => "CreamAPI"
+    }
+}
+
+/// Parses a stored method name; anything unknown is Smoke, matching
+/// the .NET default (`DlcUnlockerMethod ?? "SmokeAPI"` and the
+/// fall-through to the Smoke installer).
+pub fn DlcMethod.parse(name: str) -> DlcMethod {
+    if std.text.ascii_lower_str(name.trim()) == "creamapi" {
+        return .Cream
+    }
+    .Smoke
+}
+
+/// One known DLC of the game (`DlcInfo` reduced to what the configs
+/// need).
+pub struct DlcEntry {
+    pub app_id: u64
+    pub name: str
+}
+
+/// Import DLCs install request. `unlocked_dlc_ids` is `None` for "all
+/// known DLCs" and `Some(ids)` for an explicit selection (possibly
+/// empty); `force_install_all` is the `ForceInstallAllDlcs` flag;
+/// `context_dlc` is the DLC the user clicked, used by the historical
+/// fallback when the selection matches nothing known. `payload64` /
+/// `payload32` are the Smoke or Cream DLL bytes for each architecture
+/// (`None` when the caller has none: the config is still written, as
+/// in .NET, and the outcome says so). `newline` is the line ending
+/// for generated configs: `\n` by default, `\r\n` to byte-match the
+/// .NET writers on Windows (`StringBuilder.AppendLine`).
+pub struct DlcInstallRequest {
+    pub game_name: str
+    pub app_id: u64
+    pub method: DlcMethod
+    pub dlcs: Vec<DlcEntry>
+    pub unlocked_dlc_ids: Option<Vec<u64>>
+    pub force_install_all: bool
+    pub context_dlc: Option<DlcEntry>
+    pub payload64: Option<Vec<u8>>
+    pub payload32: Option<Vec<u8>>
+    pub newline: str
+}
+
+/// Emulator deploy request: the product, the suite payload tree for
+/// that product (relative to the install root), and the identity
+/// stamped into the generated `ReFix.ini`. `dlc_bypass` mirrors the
+/// Windows deploy, which always passed `-DLCs all -DLCMode all` and
+/// therefore left `BypassLicenseCheck = true`; pass false for the
+/// Linux behavior. The coordinator decides per OS; the file layer
+/// just writes what it is told.
+pub struct EmulatorDeployRequest {
+    pub option: bluestar.core.emulator.EmulatorOption
+    pub payload: Vec<PayloadFile>
+    pub game_name: str
+    pub real_app_id: u64
+    pub user_name: str
+    pub dlc_bypass: bool
+}
+
+/// Snapshot of what the heuristics see in an install tree.
+pub struct EmulatorDlcStatus {
+    pub emulator_installed: bool
+    /// Detected mode label (`ReFix LAN` / `ReFix Online (Steam)`),
+    /// `None` when nothing was detected.
+    pub detected_mode: Option<str>
+    /// `describe_installed_mode` result for the stored option id.
+    pub described_mode: str
+    pub dlc_installed: bool
+    /// Relative paths of every `ReFix.ini` found, in scan order.
+    pub refix_ini_paths: Vec<str>
+    /// Relative paths of every file found (depth <= 6), scan order.
+    pub files: Vec<str>
+}
+
+// ── Path guards ──────────────────────────────────────────────────────
+
+/// True when a payload/entry relative path stays inside the install
+/// root: non-empty, not absolute, no drive letter, no `..` segment on
+/// either separator, no NUL. `.` segments and duplicate separators
+/// are normalized away by `normalize_relative`.
+pub fn relative_path_is_safe(path: str) -> bool {
+    if path.len() == 0 {
+        return false
+    }
+    if path.starts_with("/") || path.starts_with("\\") {
+        return false
+    }
+    if path.len() >= 2 && path.byte(1) == 58 {
+        return false
+    }
+    for segment in path.replace("\\", "/").split("/") {
+        if segment == ".." {
+            return false
+        }
+        for i in 0..segment.len() {
+            if segment.byte(i) == 0 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Normalized relative path with forward slashes, `.` and empty
+/// segments removed. `None` when the path is unsafe or names nothing.
+pub fn normalize_relative(path: str) -> Option<str> {
+    if !relative_path_is_safe(path) {
+        return .None
+    }
+    let segments: Vec<str> = []
+    for segment in path.replace("\\", "/").split("/") {
+        if segment.len() > 0 && segment != "." {
+            segments.push(segment.clone())
+        }
+    }
+    if segments.len() == 0 {
+        return .None
+    }
+    .Some(std.text.join(segments, "/"))
+}
+
+priv fn join(separator: str, root: str, leaf: str) -> str {
+    if root.len() == 0 {
+        return leaf.clone()
+    }
+    if root.ends_with(separator) {
+        return "${root}${leaf}"
+    }
+    "${root}${separator}${leaf}"
+}
+
+/// Absolute path of a normalized relative entry under the install
+/// root, using the caller's separator. The entry is already known
+/// safe; this only joins.
+priv fn under(separator: str, root: str, relative: str) -> str {
+    let path = root.clone()
+    for segment in relative.split("/") {
+        path = join(separator, path, segment)
+    }
+    move path
+}
+
+priv fn leaf_of(relative: str) -> str {
+    let parts = relative.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn parent_of(relative: str) -> str {
+    let parts = relative.split("/")
+    if parts.len() <= 1 {
+        return ""
+    }
+    std.text.join(parts.slice(0, parts.len() - 1), "/")
+}
+
+priv fn eq_ci(a: str, b: str) -> bool {
+    std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b)
+}
+
+// ── Filesystem helpers (all confined to the install root) ───────────
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(found) => found
+        .Err(_) => false
+    }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => stat.kind is .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn read_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => .Some(bytes)
+        .Err(_) => .None
+    }
+}
+
+priv fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    match read_bytes(path) {
+        .Some(bytes) => read_text_bytes(bytes)
+        .None => .None
+    }
+}
+
+priv fn read_text_bytes(bytes: Vec<u8>) -> Option<str> {
+    match (try std.text.from_utf8(bytes)) {
+        .Ok(text) => .Some(text)
+        .Err(_) => .None
+    }
+}
+
+priv fn write_bytes(
+    path: str,
+    bytes: Vec<u8>,
+) needs { std.sys.Fs } fails { EmulatorDlcError } {
+    match (try std.sys.Fs.write(path, bytes)) {
+        .Ok(_) => {}
+        .Err(error) => fail fail_with("io_error", "cannot write '${path}': ${error}")
+    }
+}
+
+priv fn write_text_file(
+    path: str,
+    text: str,
+) needs { std.sys.Fs } fails { EmulatorDlcError } {
+    write_bytes(path, std.bytes.of_str(text))?
+}
+
+priv fn remove_file(path: str) needs { std.sys.Fs } fails { EmulatorDlcError } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => {}
+        .Err(error) => fail fail_with("io_error", "cannot remove '${path}': ${error}")
+    }
+}
+
+priv fn rename_file(
+    from: str,
+    to: str,
+) needs { std.sys.Fs } fails { EmulatorDlcError } {
+    match (try std.sys.Fs.rename(from, to)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            fail fail_with("io_error", "cannot rename '${from}' to '${to}': ${error}")
+        }
+    }
+}
+
+priv fn make_dirs(path: str) needs { std.sys.Fs } fails { EmulatorDlcError } {
+    match (try std.sys.Fs.make_dir_all(path)) {
+        .Ok(_) => {}
+        .Err(error) => fail fail_with("io_error", "cannot create '${path}': ${error}")
+    }
+}
+
+/// Recursive relative file list of the install tree, depth <= 6 like
+/// the .NET `SafeEnumOptions`, sorted for determinism (the .NET scan
+/// order was filesystem order; sorting only stabilizes which
+/// `ReFix.ini` is "first"). Symlinks are listed, never followed.
+priv fn scan_files(
+    separator: str,
+    root: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    scan_into(separator, root, "", 0, mut found)
+    found.sort()
+    move found
+}
+
+priv fn scan_into(
+    separator: str,
+    root: str,
+    relative_dir: str,
+    depth: u64,
+    mut found: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth > 6 {
+        return
+    }
+    let dir_path = if relative_dir.len() == 0 {
+        root.clone()
+    } else {
+        under(separator, root, relative_dir)
+    }
+    let entries = match (try std.sys.Fs.list(dir_path)) {
+        .Ok(value) => value
+        .Err(_) => return
+    }
+    for entry in entries {
+        let relative = if relative_dir.len() == 0 {
+            entry.name.clone()
+        } else {
+            "${relative_dir}/${entry.name}"
+        }
+        match entry.kind {
+            .Dir => scan_into(separator, root, relative, depth + 1, mut found)
+            _ => found.push(relative)
+        }
+    }
+}
+
+/// Validates the install path argument shared by every operation.
+priv fn require_install_path(install_path: str) fails { EmulatorDlcError } {
+    if install_path.trim().len() == 0 {
+        fail fail_with("invalid_install_path", "install path cannot be empty")
+    }
+}
+
+/// Directories (relative, "" for root) that contain a live
+/// `steam_api64.dll` or `steam_api.dll`, in scan order. Backups
+/// (`*_o.dll`, `*_original.dll`, `*_valve.dll`) do not count.
+priv fn steam_api_dirs(files: Vec<str>) -> Vec<str> {
+    let dirs: Vec<str> = []
+    for file in files {
+        let leaf = std.text.ascii_lower_str(leaf_of(file))
+        if leaf == "steam_api64.dll" || leaf == "steam_api.dll" {
+            let dir = parent_of(file)
+            if !dirs.contains(dir) {
+                dirs.push(dir)
+            }
+        }
+    }
+    move dirs
+}
+
+priv fn has_file(files: Vec<str>, relative: str) -> bool {
+    for file in files {
+        if eq_ci(file, relative) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn refix_ini_paths(files: Vec<str>) -> Vec<str> {
+    let paths: Vec<str> = []
+    for file in files {
+        if eq_ci(leaf_of(file), "ReFix.ini") {
+            paths.push(file.clone())
+        }
+    }
+    move paths
+}
+
+// ── Status ───────────────────────────────────────────────────────────
+
+/// Emulator + Import DLCs status of an install tree, using the pure
+/// heuristics of `bluestar.core.emulator` over a fresh scan. A missing
+/// install path reports "not installed" rather than failing, like
+/// `IsEmulatorInstalled` / `IsDlcInstalledAsync`.
+pub fn status(
+    separator: str,
+    install_path: str,
+    stored_option_id: Option<str>,
+) -> EmulatorDlcStatus needs { std.sys.Fs } {
+    let files = if install_path.trim().len() == 0 || !is_dir(install_path) {
+        []
+    } else {
+        scan_files(separator, install_path)
+    }
+    let ini_paths = refix_ini_paths(files)
+    let ini_texts: Vec<str> = []
+    for relative in ini_paths {
+        if read_text(under(separator, install_path, relative)) is .Some(text) {
+            ini_texts.push(text)
+        }
+    }
+    let detected = bluestar.core.emulator.installed_mode_from_files(files, ini_texts)
+    EmulatorDlcStatus {
+        emulator_installed: bluestar.core.emulator.emulator_installed_from_files(files),
+        detected_mode: detected.clone(),
+        described_mode: bluestar.core.emulator.describe_installed_mode(
+            detected,
+            stored_option_id,
+        ),
+        dlc_installed: bluestar.core.emulator.dlc_installed_from_files(files, ini_texts),
+        refix_ini_paths: ini_paths,
+        files: files,
+    }
+}
+
+// ── Import DLCs config generation (pure, byte-exact) ─────────────────
+
+priv fn compare_dlc(a: DlcEntry, b: DlcEntry) -> Ordering {
+    if a.app_id < b.app_id {
+        return .Less
+    }
+    if a.app_id > b.app_id {
+        return .Greater
+    }
+    .Equal
+}
+
+/// DLC selection shared by both config writers, ported from
+/// `WriteCreamApiIni` / `WriteSmokeZonConfig`: an explicit selection
+/// keeps only matching known DLCs (sorted by AppID); no selection
+/// keeps every known DLC; when that yields nothing, a valid context
+/// DLC (nonzero, not the base game, and selected when a selection
+/// exists) is used alone. The Smoke writer historically called the
+/// cream writer without context, so `cream_api.ini` could list fewer
+/// DLCs than `smoke.config.zon`; here both writers share the
+/// selection, a documented unification.
+pub fn select_dlcs(request: DlcInstallRequest) -> Vec<DlcEntry> {
+    let active: Vec<DlcEntry> = []
+    match request.unlocked_dlc_ids {
+        .Some(ids) => {
+            for dlc in request.dlcs {
+                if ids.contains(dlc.app_id) {
+                    active.push(dlc.clone())
+                }
+            }
+        }
+        .None => {
+            for dlc in request.dlcs {
+                active.push(dlc.clone())
+            }
+        }
+    }
+    active.sort_by(compare_dlc)
+    if active.len() == 0 {
+        if request.context_dlc is .Some(context) {
+            let selected = match request.unlocked_dlc_ids {
+                .Some(ids) => ids.contains(context.app_id)
+                .None => true
+            }
+            if context.app_id > 0 && context.app_id != request.app_id && selected {
+                active.push(context.clone())
+            }
+        }
+    }
+    move active
+}
+
+/// `cream_api.ini` exactly as `WriteCreamApiIni` emits it: header,
+/// `[steam]` with `unlockall = force_install_all`, orgapi names,
+/// `[steam_misc]`, then `[dlc]` with one `appid = name` per selected
+/// DLC. Written for both engines (Smoke reads it too).
+pub fn render_cream_api_ini(request: DlcInstallRequest) -> str {
+    let nl = request.newline
+    let unlock_all = if request.force_install_all { "true" } else { "false" }
+    let text = "; Generated by BlueStar for ${request.game_name}${nl}"
+    text.push("[steam]${nl}")
+    text.push("appid = ${request.app_id}${nl}")
+    text.push("unlockall = ${unlock_all}${nl}")
+    text.push("orgapi = steam_api_o.dll${nl}")
+    text.push("orgapi64 = steam_api64_o.dll${nl}")
+    text.push("extraprotection = false${nl}")
+    text.push("forceoffline = false${nl}")
+    text.push(nl)
+    text.push("[steam_misc]${nl}")
+    text.push("disableuserinterface = false${nl}")
+    text.push(nl)
+    text.push("[dlc]${nl}")
+    for dlc in select_dlcs(request) {
+        text.push("${dlc.app_id} = ${dlc.name}${nl}")
+    }
+    move text
+}
+
+/// `smoke.config.zon` exactly as `WriteSmokeZonConfig` emits it.
+/// `unlockAll` is `force_install_all || unlocked_dlc_ids == None`:
+/// with no explicit selection Smoke unlocks everything by default
+/// status; with a selection the default stays `.original` and each
+/// selected DLC gets an override. `extra_dlcs` is only emitted for a
+/// real AppID (not 480) with at least one selected DLC, with
+/// backslash/quote escaping in names.
+pub fn render_smoke_config_zon(request: DlcInstallRequest) -> str {
+    let nl = request.newline
+    let unlock_all = request.force_install_all || request.unlocked_dlc_ids is .None
+    let active = select_dlcs(request)
+    let default_status = if unlock_all { ".unlocked" } else { ".original" }
+    let text = ".{${nl}"
+    text.push("    .version = 4,${nl}")
+    text.push("    .logging = false,${nl}")
+    text.push("    .default_app_status = ${default_status},${nl}")
+    text.push("    .auto_inject_inventory = true,${nl}")
+    text.push("    .override_app_status = .{},${nl}")
+    if !unlock_all && active.len() > 0 {
+        text.push("    .override_dlc_status = .{${nl}")
+        for dlc in active {
+            text.push("        .{ .id = ${dlc.app_id}, .status = .unlocked },${nl}")
+        }
+        text.push("    },${nl}")
+    } else {
+        text.push("    .override_dlc_status = .{},${nl}")
+    }
+    if request.app_id > 0 && request.app_id != 480 && active.len() > 0 {
+        text.push("    .extra_dlcs = .{${nl}")
+        text.push("        .{ .app_id = ${request.app_id}, .dlcs = .{${nl}")
+        for dlc in active {
+            let safe_name = dlc.name.replace("\\", "\\\\").replace("\"", "\\\"")
+            text.push("            .{ .id = ${dlc.app_id}, .name = \"${safe_name}\" },${nl}")
+        }
+        text.push("        } },${nl}")
+        text.push("    },${nl}")
+    } else {
+        text.push("    .extra_dlcs = .{},${nl}")
+    }
+    text.push("    .extra_inventory_items = .{},${nl}")
+    text.push("}${nl}")
+    move text
+}
+
+/// `DLCs=` value for the ReFix.ini path: `all` when everything is
+/// unlocked (force-all or no explicit selection), otherwise the
+/// selected AppIDs comma-joined in ascending order. Mirrors
+/// `import_dlcs.ps1`, which BlueStar always called with `-DLCMode
+/// all`; honoring the selection here is the documented fix for the
+/// historical "selection ignored on the script path" gap.
+pub fn refix_dlcs_value(request: DlcInstallRequest) -> str {
+    if request.force_install_all || request.unlocked_dlc_ids is .None {
+        return "all"
+    }
+    let ids: Vec<str> = []
+    for dlc in select_dlcs(request) {
+        ids.push("${dlc.app_id}")
+    }
+    std.text.join(ids, ",")
+}
+
+// ── Import DLCs install / uninstall ──────────────────────────────────
+
+/// Config files of the other engine, removed on install so Smoke and
+/// Cream never fight over the same directory (the .NET cleanup lists,
+/// per engine).
+priv fn other_engine_configs(method: DlcMethod) -> Vec<str> {
+    match method {
+        .Cream => [
+            "smoke.config.zon", "smoke.log.jsonl", "SmokeAPI.config.json",
+            "SmokeAPI.json", "SmokeAPI.log", "SmokeAPI.cache.json",
+        ]
+        .Smoke => [
+            "SmokeAPI.config.json", "SmokeAPI.json", "SmokeAPI.log",
+            "SmokeAPI.cache.json",
+        ]
+    }
+}
+
+/// Every Import DLCs config/log file uninstall removes.
+priv fn dlc_config_files() -> Vec<str> {
+    [
+        "cream_api.ini", "smoke.config.zon", "smoke.log.jsonl",
+        "SmokeAPI.config.json", "SmokeAPI.json", "SmokeAPI.log",
+        "SmokeAPI.cache.json",
+    ]
+}
+
+/// Installs Import DLCs over the files of one install path.
+///
+/// With a `ReFix.ini` present (and the Smoke method, which is the
+/// path the suite script took), this is the ini path: set
+/// `[Steam] BypassLicenseCheck = true`, `[Steam] DLCs = <selection>`
+/// and `[EOS] UnlockDLCs = true` in the first `ReFix.ini`, touching
+/// no DLL — the emulator already declares the DLCs. Cream always
+/// takes the native path, like .NET, because the script path deploys
+/// Smoke semantics.
+///
+/// Native path, per directory containing a live steam_api DLL (the
+/// script deployed to every such directory; the .NET native installer
+/// only the first — every-directory is the safer superset and matches
+/// uninstall): back up `steam_api64.dll` → `steam_api64_o.dll` and
+/// `steam_api.dll` → `steam_api_o.dll` without ever overwriting an
+/// existing backup, deploy the payload bytes over the live DLLs,
+/// remove the other engine's configs, and write `cream_api.ini`
+/// (both engines) plus `smoke.config.zon` (Smoke). With no steam_api
+/// DLL anywhere, configs and the x64 payload land in the install root,
+/// as .NET did. A missing payload for an architecture still writes
+/// the configs and reports `payload-missing` in the actions instead
+/// of pretending the DLL was deployed.
+pub fn install_dlc(
+    separator: str,
+    install_path: str,
+    request: DlcInstallRequest,
+    dry_run: bool,
+) -> OperationOutcome needs { std.sys.Fs } fails { EmulatorDlcError } {
+    require_install_path(install_path)?
+    if !is_dir(install_path) {
+        fail fail_with(
+            "install_path_missing",
+            "install path '${install_path}' does not exist",
+        )
+    }
+    let files = scan_files(separator, install_path)
+    let ini_paths = refix_ini_paths(files)
+    let actions: Vec<str> = []
+    if request.method is .Smoke && ini_paths.len() > 0 {
+        let relative = ini_paths[0].clone()
+        actions.push("refix-ini:${relative}")
+        if !dry_run {
+            let path = under(separator, install_path, relative)
+            let text = read_text(path) ?? ""
+            let doc = bluestar.core.ini.parse(text)
+                .set("Steam", "BypassLicenseCheck", "true")
+                .set("Steam", "DLCs", refix_dlcs_value(request))
+                .set("EOS", "UnlockDLCs", "true")
+            write_text_file(path, doc.render())?
+        }
+        return outcome(dry_run, actions)
+    }
+    let dirs = steam_api_dirs(files)
+    let targets: Vec<str> = if dirs.len() > 0 { dirs } else { [""] }
+    for dir in targets {
+        install_dlc_in_dir(separator, install_path, dir, files, request, dry_run, mut actions)?
+    }
+    outcome(dry_run, actions)
+}
+
+priv fn install_dlc_in_dir(
+    separator: str,
+    install_path: str,
+    dir: str,
+    files: Vec<str>,
+    request: DlcInstallRequest,
+    dry_run: bool,
+    mut actions: Vec<str>,
+) needs { std.sys.Fs } fails { EmulatorDlcError } {
+    let prefix = if dir.len() == 0 { "" } else { "${dir}/" }
+    let has64 = has_file(files, "${prefix}steam_api64.dll")
+    let has32 = has_file(files, "${prefix}steam_api.dll")
+    // No DLL found anywhere: root target assumes x64, like .NET.
+    let deploy64 = has64 || (!has64 && !has32)
+    let deploy32 = has32
+    if deploy64 {
+        deploy_dlc_dll(
+            separator, install_path, dir, "steam_api64.dll", "steam_api64_o.dll",
+            request.payload64, dry_run, mut actions,
+        )?
+    }
+    if deploy32 {
+        deploy_dlc_dll(
+            separator, install_path, dir, "steam_api.dll", "steam_api_o.dll",
+            request.payload32, dry_run, mut actions,
+        )?
+    }
+    for config in other_engine_configs(request.method) {
+        let relative = "${prefix}${config}"
+        if has_file(files, relative) {
+            actions.push("remove:${relative}")
+            if !dry_run {
+                remove_file(under(separator, install_path, relative))?
+            }
+        }
+    }
+    let cream_relative = "${prefix}cream_api.ini"
+    actions.push("write:${cream_relative}")
+    if !dry_run {
+        write_text_file(
+            under(separator, install_path, cream_relative),
+            render_cream_api_ini(request),
+        )?
+    }
+    if request.method is .Smoke {
+        let zon_relative = "${prefix}smoke.config.zon"
+        actions.push("write:${zon_relative}")
+        if !dry_run {
+            write_text_file(
+                under(separator, install_path, zon_relative),
+                render_smoke_config_zon(request),
+            )?
+        }
+    }
+}
+
+/// Backs up the live DLL (never overwriting an existing backup, so a
+/// second install cannot capture the unlocker as the "original") and
+/// deploys the payload over it.
+priv fn deploy_dlc_dll(
+    separator: str,
+    install_path: str,
+    dir: str,
+    dll_name: str,
+    backup_name: str,
+    payload: Option<Vec<u8>>,
+    dry_run: bool,
+    mut actions: Vec<str>,
+) needs { std.sys.Fs } fails { EmulatorDlcError } {
+    let prefix = if dir.len() == 0 { "" } else { "${dir}/" }
+    let dll_relative = "${prefix}${dll_name}"
+    let backup_relative = "${prefix}${backup_name}"
+    let dll_path = under(separator, install_path, dll_relative)
+    let backup_path = under(separator, install_path, backup_relative)
+    if exists(dll_path) && !exists(backup_path) {
+        actions.push("backup:${dll_relative}->${backup_relative}")
+        if !dry_run {
+            if read_bytes(dll_path) is .Some(bytes) {
+                write_bytes(backup_path, bytes)?
+            }
+        }
+    }
+    match payload {
+        .Some(bytes) => {
+            actions.push("deploy:${dll_relative}")
+            if !dry_run {
+                write_bytes(dll_path, bytes)?
+            }
+        }
+        .None => actions.push("payload-missing:${dll_relative}")
+    }
+}
+
+/// Uninstalls Import DLCs: restores `steam_api*_o.dll` backups over
+/// the live DLLs in every directory that has them, removes the
+/// Smoke/Cream configs, and — the deliberate correction — turns the
+/// ReFix.ini bypass off (`BypassLicenseCheck = false`, `DLCs =`
+/// cleared, `[EOS] UnlockDLCs = false`) in every `ReFix.ini`, so
+/// removing the unlocker really stops declaring DLCs. Idempotent:
+/// a second uninstall finds nothing and reports no actions. User
+/// files and the emulator itself are untouched.
+pub fn uninstall_dlc(
+    separator: str,
+    install_path: str,
+    dry_run: bool,
+) -> OperationOutcome needs { std.sys.Fs } fails { EmulatorDlcError } {
+    require_install_path(install_path)?
+    let actions: Vec<str> = []
+    if !is_dir(install_path) {
+        return outcome(dry_run, actions)
+    }
+    let files = scan_files(separator, install_path)
+    for file in files {
+        let leaf = std.text.ascii_lower_str(leaf_of(file))
+        let restore_to: Option<str> = match leaf {
+            "steam_api64_o.dll" => .Some("steam_api64.dll")
+            "steam_api_o.dll" => .Some("steam_api.dll")
+            _ => .None
+        }
+        if restore_to is .Some(dll_name) {
+            let dir = parent_of(file)
+            let prefix = if dir.len() == 0 { "" } else { "${dir}/" }
+            let dll_relative = "${prefix}${dll_name}"
+            actions.push("restore:${file}->${dll_relative}")
+            if !dry_run {
+                let dll_path = under(separator, install_path, dll_relative)
+                if exists(dll_path) {
+                    remove_file(dll_path)?
+                }
+                rename_file(under(separator, install_path, file), dll_path)?
+            }
+        }
+    }
+    for file in files {
+        let leaf = leaf_of(file)
+        for config in dlc_config_files() {
+            if eq_ci(leaf, config) {
+                actions.push("remove:${file}")
+                if !dry_run {
+                    remove_file(under(separator, install_path, file))?
+                }
+            }
+        }
+    }
+    for relative in refix_ini_paths(files) {
+        let path = under(separator, install_path, relative)
+        let text = read_text(path) ?? ""
+        let doc = bluestar.core.ini.parse(text)
+        let bypass = doc.get("Steam", "BypassLicenseCheck")
+        let dlcs = doc.get("Steam", "DLCs")
+        let eos = doc.get("EOS", "UnlockDLCs")
+        let bypass_on = match bypass {
+            .Some(value) => std.text.ascii_lower_str(value.trim()) == "true"
+            .None => false
+        }
+        let dlcs_set = match dlcs {
+            .Some(value) => value.trim().len() > 0
+            .None => false
+        }
+        let eos_on = match eos {
+            .Some(value) => std.text.ascii_lower_str(value.trim()) == "true"
+            .None => false
+        }
+        if bypass_on || dlcs_set || eos_on {
+            actions.push("refix-ini-off:${relative}")
+            if !dry_run {
+                let updated = doc
+                    .set("Steam", "BypassLicenseCheck", "false")
+                    .set("Steam", "DLCs", "")
+                    .set("EOS", "UnlockDLCs", "false")
+                write_text_file(path, updated.render())?
+            }
+        }
+    }
+    outcome(dry_run, actions)
+}
+
+// ── Emulator deploy / undeploy / switch (reduced, file-level) ────────
+
+/// Payload entries that must never land in the game directory: the
+/// Steam shortcut scripts. Matched by leaf name, case-insensitively,
+/// at any depth (suites have shipped them at the root and in `bin/`).
+pub fn is_shortcut_script(relative_path: str) -> bool {
+    let leaf = std.text.ascii_lower_str(leaf_of(relative_path.replace("\\", "/")))
+    leaf == "install_refix_steam_shortcut.bat" || leaf == "add_steam_shortcut.ps1"
+}
+
+/// True when a payload text line asks for elevation: `-Verb RunAs`
+/// (PowerShell) or a `sudo` invocation at the start of a command.
+/// The bundled suite must contain neither; anything that does is
+/// sanitized, never executed or copied verbatim.
+pub fn line_requests_elevation(line: str) -> bool {
+    let lower = std.text.ascii_lower_str(line)
+    if lower.contains("-verb runas") {
+        return true
+    }
+    let trimmed = lower.trim()
+    trimmed.starts_with("sudo ") || trimmed.contains("; sudo ") || trimmed.contains("&& sudo ")
+}
+
+/// Comments out elevation lines in a payload text file (`#` prefix,
+/// valid in PowerShell, batch-rem is not needed because `.bat` files
+/// are excluded or handled by the same prefix rule of the suite
+/// sanitizer, which commented with `#` too). Returns the sanitized
+/// text and how many lines changed. Non-UTF8 payloads are returned
+/// unchanged by the caller, which only sanitizes text extensions.
+pub fn sanitize_script_text(text: str) -> (str, u64) {
+    let lines: Vec<str> = []
+    let changed: u64 = 0
+    for line in text.split("\n") {
+        if line_requests_elevation(line) {
+            lines.push("# disabled-by-bluestar: ${line}")
+            changed = changed + 1
+        } else {
+            lines.push(line.clone())
+        }
+    }
+    (std.text.join(lines, "\n"), changed)
+}
+
+priv fn is_script_text(relative: str) -> bool {
+    let lower = std.text.ascii_lower_str(relative)
+    lower.ends_with(".ps1") || lower.ends_with(".bat") || lower.ends_with(".cmd")
+        || lower.ends_with(".sh")
+}
+
+/// Backup suffix for the steam_api original in each mode. Both LAN
+/// and Online keep the pristine DLL as `*_original.dll` in suite
+/// 2.x; the legacy `_valve` name is only read back on uninstall.
+priv fn emulator_backup_name(dll_name: str) -> str {
+    match dll_name {
+        "steam_api64.dll" => "steam_api64_original.dll"
+        _ => "steam_api_original.dll"
+    }
+}
+
+/// `ReFix.ini` generated by the reduced deploy: the sections the
+/// status heuristics, Import DLCs and identity overrides read, with
+/// the suite's key spellings. The full suite template (228 lines of
+/// tuning keys) is not reproduced; unknown keys a user added survive
+/// a redeploy because deploy merges into an existing ini instead of
+/// replacing it (see `deploy_emulator`).
+pub fn render_refix_ini(request: EmulatorDeployRequest) -> str {
+    let option = request.option
+    let mask = option.mask_app_id(request.real_app_id)
+    let bypass = if request.dlc_bypass { "true" } else { "false" }
+    let dlcs = if request.dlc_bypass { "all" } else { "" }
+    let internet = if option is .GoldbergOffline { "block" } else { "allow" }
+    let text = "; ReFix configuration generated by BlueStar\n"
+    text.push("\n[Game]\n")
+    text.push("GameName = ${request.game_name}\n")
+    text.push("\n[Network]\n")
+    text.push("Mode = auto\n")
+    text.push("InternetAccess = ${internet}\n")
+    text.push("DiscoveryPort = 47584\n")
+    text.push("\n[Online]\n")
+    text.push("Mode = ${option.ini_online_mode()}\n")
+    text.push("\n[Steam]\n")
+    text.push("MaskAppId = ${mask}\n")
+    text.push("RealAppId = ${request.real_app_id}\n")
+    text.push("BypassLicenseCheck = ${bypass}\n")
+    text.push("DLCs = ${dlcs}\n")
+    text.push("\n[User]\n")
+    text.push("IdentityMode = auto\n")
+    text.push("Name = ${request.user_name}\n")
+    text.push("\n[EOS]\n")
+    text.push("UnlockDLCs = ${bypass}\n")
+    move text
+}
+
+/// Applies the mode keys of a deploy onto an existing `ReFix.ini`
+/// document, preserving every other line (user tuning, identity).
+priv fn merge_refix_ini(existing: str, request: EmulatorDeployRequest) -> str {
+    let option = request.option
+    let bypass = if request.dlc_bypass { "true" } else { "false" }
+    let dlcs = if request.dlc_bypass { "all" } else { "" }
+    bluestar.core.ini.parse(existing)
+        .set("Game", "GameName", request.game_name)
+        .set("Online", "Mode", option.ini_online_mode())
+        .set("Steam", "MaskAppId", "${option.mask_app_id(request.real_app_id)}")
+        .set("Steam", "RealAppId", "${request.real_app_id}")
+        .set("Steam", "BypassLicenseCheck", bypass)
+        .set("Steam", "DLCs", dlcs)
+        .set("EOS", "UnlockDLCs", bypass)
+        .render()
+}
+
+/// Deploys one emulator product over the files of an install path:
+/// validates the whole payload first (unsafe relative paths refuse
+/// the deploy before anything is written; shortcut scripts are
+/// excluded and reported), backs up the live steam_api DLLs to
+/// `*_original.dll` without overwriting an existing backup, copies
+/// the payload tree (sanitizing elevation lines in script texts),
+/// writes/merges `ReFix.ini` for the mode, `steam_appid.txt` with the
+/// mask AppID, and for LAN products the `steam_settings/` identity
+/// files plus `local_save.txt`. Deploying over an existing deploy is
+/// the caller's switch sequence (uninstall first); deploy itself
+/// only overwrites payload files and merges the ini, so user saves
+/// and unrelated files survive — unlike the .NET pre-uninstall, which
+/// recursively deleted `saves/` and `steam_settings/`.
+pub fn deploy_emulator(
+    separator: str,
+    install_path: str,
+    request: EmulatorDeployRequest,
+    dry_run: bool,
+) -> OperationOutcome needs { std.sys.Fs } fails { EmulatorDlcError } {
+    require_install_path(install_path)?
+    if !is_dir(install_path) {
+        fail fail_with(
+            "install_path_missing",
+            "install path '${install_path}' does not exist",
+        )
+    }
+    // Validate everything before writing anything.
+    let planned: Vec<PayloadFile> = []
+    let excluded: Vec<str> = []
+    for file in request.payload {
+        let normalized = normalize_relative(file.relative_path)
+        if normalized is .None {
+            fail fail_with(
+                "unsafe_payload_path",
+                "payload entry '${file.relative_path}' escapes the install path",
+            )
+        }
+        if normalized is .Some(relative) {
+            if is_shortcut_script(relative) {
+                excluded.push(relative)
+            } else {
+                planned.push(PayloadFile {
+                    relative_path: relative,
+                    bytes: file.bytes.clone(),
+                })
+            }
+        }
+    }
+    let files = scan_files(separator, install_path)
+    let actions: Vec<str> = []
+    let sanitized: Vec<str> = []
+    // Back up live steam_api DLLs the payload will replace.
+    for file in planned {
+        let leaf = std.text.ascii_lower_str(leaf_of(file.relative_path))
+        if leaf == "steam_api64.dll" || leaf == "steam_api.dll" {
+            let dir = parent_of(file.relative_path)
+            let prefix = if dir.len() == 0 { "" } else { "${dir}/" }
+            let backup_relative = "${prefix}${emulator_backup_name(leaf)}"
+            if has_file(files, file.relative_path) && !has_file(files, backup_relative) {
+                actions.push("backup:${file.relative_path}->${backup_relative}")
+                if !dry_run {
+                    let dll_path = under(separator, install_path, file.relative_path)
+                    if read_bytes(dll_path) is .Some(bytes) {
+                        write_bytes(under(separator, install_path, backup_relative), bytes)?
+                    }
+                }
+            }
+        }
+    }
+    for file in planned {
+        let bytes = file.bytes.clone()
+        if is_script_text(file.relative_path) {
+            if read_text_bytes(bytes) is .Some(text) {
+                let (clean, changed) = sanitize_script_text(text)
+                if changed > 0 {
+                    sanitized.push(file.relative_path.clone())
+                    bytes = std.bytes.of_str(clean)
+                }
+            }
+        }
+        actions.push("deploy:${file.relative_path}")
+        if !dry_run {
+            let dest = under(separator, install_path, file.relative_path)
+            let dir = parent_of(file.relative_path)
+            if dir.len() > 0 {
+                make_dirs(under(separator, install_path, dir))?
+            }
+            write_bytes(dest, bytes)?
+        }
+    }
+    // ReFix.ini for the mode: merge into the existing one when the
+    // payload did not already provide it.
+    if !payload_has(planned, "ReFix.ini") {
+        actions.push("write:ReFix.ini")
+        if !dry_run {
+            let ini_path = under(separator, install_path, "ReFix.ini")
+            let text = match read_text(ini_path) {
+                .Some(existing) => merge_refix_ini(existing, request)
+                .None => render_refix_ini(request)
+            }
+            write_text_file(ini_path, text)?
+        }
+    }
+    let mask = request.option.mask_app_id(request.real_app_id)
+    actions.push("write:steam_appid.txt")
+    if !dry_run {
+        write_text_file(
+            under(separator, install_path, "steam_appid.txt"),
+            "${mask}\n",
+        )?
+    }
+    if request.option.is_lan() {
+        let settings: Vec<(str, str)> = [
+            ("steam_settings/force_account_name.txt", "${request.user_name}\n"),
+            ("steam_settings/force_listen_port.txt", "47584\n"),
+            ("local_save.txt", "saves\n"),
+        ]
+        for (relative, text) in settings {
+            actions.push("write:${relative}")
+            if !dry_run {
+                let dir = parent_of(relative)
+                if dir.len() > 0 {
+                    make_dirs(under(separator, install_path, dir))?
+                }
+                write_text_file(under(separator, install_path, relative), text)?
+            }
+        }
+    }
+    OperationOutcome {
+        dry_run: dry_run,
+        actions: actions,
+        excluded: excluded,
+        sanitized: sanitized,
+    }
+}
+
+priv fn payload_has(planned: Vec<PayloadFile>, relative: str) -> bool {
+    for file in planned {
+        if eq_ci(file.relative_path, relative) {
+            return true
+        }
+    }
+    false
+}
+
+/// Known ReFix artifact leaf names uninstall removes (the .NET
+/// fallback list, minus the Import DLCs configs, which belong to
+/// `uninstall_dlc`, and minus `steam_settings/`/`saves/`/`BepInEx/`
+/// directory trees, which may hold user data).
+priv fn emulator_artifact_files() -> Vec<str> {
+    [
+        "ReFix.ini", "ReFix.log", "ReFixFusionShared.log",
+        "steam_appid.txt", "local_save.txt", "steam_interfaces.txt",
+        "doorstop_config.ini", "Kirigiri.ini",
+        "refix_steamlink64.dll", "refix_steamlink.dll",
+        "refix_steamhost64.exe", "refix_steamhost.exe", "refixmod.exe",
+        "add_steam_shortcut.ps1", "add_steam_shortcut.py",
+        "Install_ReFix_Steam_Shortcut.bat",
+        "Configure_LAN_Firewall.bat", "Configurar_Firewall_LAN.bat",
+        "goldberg_steam_api64.dll", "goldberg_steam_api.dll",
+        ".refix_launch_options.txt",
+    ]
+}
+
+/// Undeploys the emulator: restores the steam_api originals from
+/// `*_original.dll` (winning over legacy `*_valve.dll`, which is then
+/// removed), restores `winmm_o.dll` / `winhttp_original.dll` /
+/// `EOSSDK_original.dll` when present, removes RedboneEOS proxies and
+/// the known artifact files, and removes the `steam_settings/`
+/// identity files this layer wrote (leaving the directory and any
+/// other content). Saves, `BepInEx/` content, Import DLCs backups
+/// (`*_o.dll`) and unrelated files are not touched, so uninstalling
+/// the emulator never destroys user data or a separately installed
+/// unlocker. Idempotent.
+pub fn uninstall_emulator(
+    separator: str,
+    install_path: str,
+    dry_run: bool,
+) -> OperationOutcome needs { std.sys.Fs } fails { EmulatorDlcError } {
+    require_install_path(install_path)?
+    let actions: Vec<str> = []
+    if !is_dir(install_path) {
+        return outcome(dry_run, actions)
+    }
+    let files = scan_files(separator, install_path)
+    // Restore steam_api originals: _original wins, _valve is legacy.
+    let restored_dirs: Vec<str> = []
+    for suffix in ["_original", "_valve"] {
+        for base in ["steam_api64", "steam_api"] {
+            let backup_leaf = "${base}${suffix}.dll"
+            for file in files {
+                if eq_ci(leaf_of(file), backup_leaf) {
+                    let dir = parent_of(file)
+                    let prefix = if dir.len() == 0 { "" } else { "${dir}/" }
+                    let dll_relative = "${prefix}${base}.dll"
+                    if restored_dirs.contains(dll_relative) {
+                        actions.push("remove:${file}")
+                        if !dry_run {
+                            remove_file(under(separator, install_path, file))?
+                        }
+                    } else {
+                        restored_dirs.push(dll_relative.clone())
+                        actions.push("restore:${file}->${dll_relative}")
+                        if !dry_run {
+                            let dll_path = under(separator, install_path, dll_relative)
+                            if exists(dll_path) {
+                                remove_file(dll_path)?
+                            }
+                            rename_file(under(separator, install_path, file), dll_path)?
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Other known backup pairs.
+    let pairs: Vec<(str, str)> = [
+        ("winmm_o.dll", "winmm.dll"),
+        ("winhttp_original.dll", "winhttp.dll"),
+        ("EOSSDK_original.dll", "EOSSDK-Win64-Shipping.dll"),
+    ]
+    for (backup_leaf, dll_leaf) in pairs {
+        for file in files {
+            if eq_ci(leaf_of(file), backup_leaf) {
+                let dir = parent_of(file)
+                let prefix = if dir.len() == 0 { "" } else { "${dir}/" }
+                let dll_relative = "${prefix}${dll_leaf}"
+                actions.push("restore:${file}->${dll_relative}")
+                if !dry_run {
+                    let dll_path = under(separator, install_path, dll_relative)
+                    if exists(dll_path) {
+                        remove_file(dll_path)?
+                    }
+                    rename_file(under(separator, install_path, file), dll_path)?
+                }
+            }
+        }
+    }
+    for file in files {
+        let leaf = leaf_of(file)
+        let lower = std.text.ascii_lower_str(leaf)
+        let is_redbone = lower.starts_with("redboneeos") && lower.ends_with(".dll")
+        let is_artifact = is_redbone || contains_ci(emulator_artifact_files(), leaf)
+            || eq_ci(file, "steam_settings/force_account_name.txt")
+            || eq_ci(file, "steam_settings/force_listen_port.txt")
+            || eq_ci(file, "steam_settings/force_steamid.txt")
+            || eq_ci(file, "steam_settings/user_steam_id.txt")
+            || eq_ci(file, "steam_settings/account_name.txt")
+        if is_artifact {
+            actions.push("remove:${file}")
+            if !dry_run {
+                remove_file(under(separator, install_path, file))?
+            }
+        }
+    }
+    outcome(dry_run, actions)
+}
+
+priv fn contains_ci(names: Vec<str>, leaf: str) -> bool {
+    for name in names {
+        if eq_ci(name, leaf) {
+            return true
+        }
+    }
+    false
+}
+
+/// Switches emulator product: uninstall, then deploy, preserving an
+/// installed Import DLCs across the switch (the lifecycle contract).
+/// When DLC was installed, it is uninstalled first and reinstalled
+/// after the deploy with the caller's request — over the new
+/// emulator's ini when one is present, which is the normal end state.
+/// A failed deploy propagates the structured error and does not
+/// reinstall DLC over a half-switched tree; the caller reports it.
+/// (The .NET lifecycle also skipped the DLC restore on deploy
+/// failure but hid the failure itself; here the error is explicit.)
+/// In dry-run the DLC reinstall is planned against the current tree,
+/// so when the deploy would create the `ReFix.ini` the plan may show
+/// the native path where the real run takes the ini path.
+pub fn switch_emulator(
+    separator: str,
+    install_path: str,
+    request: EmulatorDeployRequest,
+    dlc_request: Option<DlcInstallRequest>,
+    dry_run: bool,
+) -> OperationOutcome needs { std.sys.Fs } fails { EmulatorDlcError } {
+    require_install_path(install_path)?
+    let before = status(separator, install_path, .None)
+    let preserve_dlc = before.dlc_installed && dlc_request is .Some(_)
+    let actions: Vec<str> = []
+    let excluded: Vec<str> = []
+    let sanitized: Vec<str> = []
+    if preserve_dlc {
+        let removed = uninstall_dlc(separator, install_path, dry_run)?
+        for action in removed.actions {
+            actions.push("dlc:${action}")
+        }
+    }
+    let undeployed = uninstall_emulator(separator, install_path, dry_run)?
+    for action in undeployed.actions {
+        actions.push(action.clone())
+    }
+    let deployed = deploy_emulator(separator, install_path, request, dry_run)?
+    for action in deployed.actions {
+        actions.push(action.clone())
+    }
+    for entry in deployed.excluded {
+        excluded.push(entry.clone())
+    }
+    for entry in deployed.sanitized {
+        sanitized.push(entry.clone())
+    }
+    if preserve_dlc {
+        if dlc_request is .Some(dlc) {
+            let installed = install_dlc(separator, install_path, dlc, dry_run)?
+            for action in installed.actions {
+                actions.push("dlc:${action}")
+            }
+        }
+    }
+    OperationOutcome {
+        dry_run: dry_run,
+        actions: actions,
+        excluded: excluded,
+        sanitized: sanitized,
+    }
+}
+
+// ── Tests ────────────────────────────────────────────────────────────
+
+priv fn fixture_dlcs() -> Vec<DlcEntry> {
+    [
+        DlcEntry { app_id: 222, name: "DLC Two" },
+        DlcEntry { app_id: 111, name: "DLC One" },
+    ]
+}
+
+priv fn fixture_request(method: DlcMethod) -> DlcInstallRequest {
+    DlcInstallRequest {
+        game_name: "Fixture Game",
+        app_id: 999000,
+        method: method,
+        dlcs: fixture_dlcs(),
+        unlocked_dlc_ids: .None,
+        force_install_all: false,
+        context_dlc: .None,
+        payload64: .Some(std.bytes.of_str("SMOKE64")),
+        payload32: .Some(std.bytes.of_str("SMOKE32")),
+        newline: "\n",
+    }
+}
+
+priv fn fixture_payload(option: bluestar.core.emulator.EmulatorOption) -> Vec<PayloadFile> {
+    let tag = option.id()
+    [
+        PayloadFile {
+            relative_path: "steam_api64.dll",
+            bytes: std.bytes.of_str("REFIX64-${tag}"),
+        },
+        PayloadFile {
+            relative_path: "steam_api.dll",
+            bytes: std.bytes.of_str("REFIX32-${tag}"),
+        },
+        PayloadFile {
+            relative_path: "winmm.dll",
+            bytes: std.bytes.of_str("REFIX-WINMM-${tag}"),
+        },
+    ]
+}
+
+priv fn fixture_deploy(
+    option: bluestar.core.emulator.EmulatorOption,
+) -> EmulatorDeployRequest {
+    EmulatorDeployRequest {
+        option: option,
+        payload: fixture_payload(option),
+        game_name: "Fixture Game",
+        real_app_id: 999000,
+        user_name: "Valen",
+        dlc_bypass: true,
+    }
+}
+
+priv fn seed_game() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/games/fixture")?
+    std.sys.write_text("/games/fixture/Game.exe", "GAME")?
+    std.sys.write_text("/games/fixture/steam_api64.dll", "ORIGINAL64")?
+    std.sys.write_text("/games/fixture/steam_api.dll", "ORIGINAL32")?
+    std.sys.Fs.make_dir_all("/games/fixture/saves")?
+    std.sys.write_text("/games/fixture/saves/profile.sav", "USER-SAVE")?
+    std.sys.write_text("/games/fixture/readme.txt", "USER-FILE")?
+}
+
+/// Joins expected lines with `\n` and a trailing newline, for
+/// byte-exact config comparisons.
+priv fn text_of(lines: Vec<str>) -> str {
+    let text = std.text.join(lines, "\n")
+    text.push("\n")
+    move text
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } {
+    read_text(path) ?? "<missing>"
+}
+
+test "cream_api.ini is byte-exact for all, subset and force-all" {
+    let all = render_cream_api_ini(fixture_request(.Smoke))
+    assert all == text_of([
+        "; Generated by BlueStar for Fixture Game",
+        "[steam]",
+        "appid = 999000",
+        "unlockall = false",
+        "orgapi = steam_api_o.dll",
+        "orgapi64 = steam_api64_o.dll",
+        "extraprotection = false",
+        "forceoffline = false",
+        "",
+        "[steam_misc]",
+        "disableuserinterface = false",
+        "",
+        "[dlc]",
+        "111 = DLC One",
+        "222 = DLC Two",
+    ])
+    let subset = fixture_request(.Cream)
+    subset.unlocked_dlc_ids = .Some([222])
+    let subset_text = render_cream_api_ini(subset)
+    assert subset_text.contains("[dlc]\n222 = DLC Two\n")
+    assert !subset_text.contains("111 = DLC One")
+    assert subset_text.contains("unlockall = false\n")
+    let forced = fixture_request(.Smoke)
+    forced.force_install_all = true
+    assert render_cream_api_ini(forced).contains("unlockall = true\n")
+    // CRLF variant byte-matches the .NET writer on Windows.
+    let crlf = fixture_request(.Smoke)
+    crlf.newline = "\r\n"
+    assert render_cream_api_ini(crlf).starts_with(
+        "; Generated by BlueStar for Fixture Game\r\n[steam]\r\n",
+    )
+    // Selection matching nothing falls back to a valid context DLC.
+    let context = fixture_request(.Cream)
+    context.unlocked_dlc_ids = .Some([333])
+    context.context_dlc = .Some(DlcEntry { app_id: 333, name: "Context DLC" })
+    assert render_cream_api_ini(context).contains("[dlc]\n333 = Context DLC\n")
+    // ...but never to the base game itself.
+    let base = fixture_request(.Cream)
+    base.unlocked_dlc_ids = .Some([999000])
+    base.context_dlc = .Some(DlcEntry { app_id: 999000, name: "Base" })
+    assert render_cream_api_ini(base).ends_with("[dlc]\n")
+}
+
+test "smoke.config.zon is byte-exact for all, subset and force-all" {
+    // No selection: unlock-all by default status, extra_dlcs listed.
+    let all = render_smoke_config_zon(fixture_request(.Smoke))
+    assert all == text_of([
+        ".{",
+        "    .version = 4,",
+        "    .logging = false,",
+        "    .default_app_status = .unlocked,",
+        "    .auto_inject_inventory = true,",
+        "    .override_app_status = .{},",
+        "    .override_dlc_status = .{},",
+        "    .extra_dlcs = .{",
+        "        .{ .app_id = 999000, .dlcs = .{",
+        "            .{ .id = 111, .name = \"DLC One\" },",
+        "            .{ .id = 222, .name = \"DLC Two\" },",
+        "        } },",
+        "    },",
+        "    .extra_inventory_items = .{},",
+        "}",
+    ])
+    // Explicit subset: original default plus per-DLC overrides.
+    let subset = fixture_request(.Smoke)
+    subset.unlocked_dlc_ids = .Some([111])
+    let subset_text = render_smoke_config_zon(subset)
+    assert subset_text.contains("    .default_app_status = .original,\n")
+    assert subset_text.contains(text_of([
+        "    .override_dlc_status = .{",
+        "        .{ .id = 111, .status = .unlocked },",
+        "    },",
+    ]))
+    assert subset_text.contains(".{ .id = 111, .name = \"DLC One\" }")
+    assert !subset_text.contains("222")
+    // Force-all wins over a subset for the default status.
+    let forced = fixture_request(.Smoke)
+    forced.unlocked_dlc_ids = .Some([111])
+    forced.force_install_all = true
+    let forced_text = render_smoke_config_zon(forced)
+    assert forced_text.contains("    .default_app_status = .unlocked,\n")
+    assert forced_text.contains("    .override_dlc_status = .{},\n")
+    // AppID 480 gets no extra_dlcs block.
+    let spacewar = fixture_request(.Smoke)
+    spacewar.app_id = 480
+    assert render_smoke_config_zon(spacewar).contains("    .extra_dlcs = .{},\n")
+    // Names are escaped for the zon string.
+    let tricky = fixture_request(.Smoke)
+    tricky.dlcs = [DlcEntry { app_id: 111, name: "A \"quoted\" \\ DLC" }]
+    assert render_smoke_config_zon(tricky)
+        .contains(".name = \"A \\\"quoted\\\" \\\\ DLC\"")
+}
+
+test "refix DLCs value honors the selection" {
+    assert refix_dlcs_value(fixture_request(.Smoke)) == "all"
+    let subset = fixture_request(.Smoke)
+    subset.unlocked_dlc_ids = .Some([222, 111])
+    assert refix_dlcs_value(subset) == "111,222"
+    let forced = fixture_request(.Smoke)
+    forced.unlocked_dlc_ids = .Some([111])
+    forced.force_install_all = true
+    assert refix_dlcs_value(forced) == "all"
+    let empty = fixture_request(.Smoke)
+    empty.unlocked_dlc_ids = .Some([])
+    assert refix_dlcs_value(empty) == ""
+}
+
+test "relative path guards refuse zip-slip shapes" {
+    assert relative_path_is_safe("steam_api64.dll")
+    assert relative_path_is_safe("bin/lan/steam_api64.dll")
+    assert relative_path_is_safe("bin\\lan\\steam_api64.dll")
+    assert !relative_path_is_safe("../evil.dll")
+    assert !relative_path_is_safe("bin/../../evil.dll")
+    assert !relative_path_is_safe("bin\\..\\evil.dll")
+    assert !relative_path_is_safe("/etc/passwd")
+    assert !relative_path_is_safe("\\windows\\evil.dll")
+    assert !relative_path_is_safe("C:\\evil.dll")
+    assert !relative_path_is_safe("c:evil.dll")
+    assert !relative_path_is_safe("")
+    assert normalize_relative("./bin//lan/./steam_api64.dll")
+        == .Some("bin/lan/steam_api64.dll")
+    assert normalize_relative("..\\evil") == .None
+    assert normalize_relative(".") == .None
+}
+
+test "shortcut scripts and elevation lines are recognized and sanitized" {
+    assert is_shortcut_script("Install_ReFix_Steam_Shortcut.bat")
+    assert is_shortcut_script("bin/add_steam_shortcut.ps1")
+    assert is_shortcut_script("BIN\\ADD_STEAM_SHORTCUT.PS1")
+    assert !is_shortcut_script("deploy_helper.ps1")
+    assert line_requests_elevation("Start-Process x -Verb RunAs")
+    assert line_requests_elevation("sudo systemctl restart x")
+    assert line_requests_elevation("echo hi && sudo rm x")
+    assert !line_requests_elevation("echo sudo is a word")
+    let (clean, changed) = sanitize_script_text(
+        "echo ok\nStart-Process x -Verb RunAs\nsudo true\n",
+    )
+    assert changed == 2
+    assert clean == text_of([
+        "echo ok",
+        "# disabled-by-bluestar: Start-Process x -Verb RunAs",
+        "# disabled-by-bluestar: sudo true",
+    ])
+}
+
+test "native smoke install backs up, deploys and writes both configs" {
+    provide { std.sys.MemFs } {
+        seed_game()?
+        let outcome = install_dlc("/", "/games/fixture", fixture_request(.Smoke), false)?
+        assert !outcome.dry_run
+        assert read("/games/fixture/steam_api64.dll") == "SMOKE64"
+        assert read("/games/fixture/steam_api64_o.dll") == "ORIGINAL64"
+        assert read("/games/fixture/steam_api.dll") == "SMOKE32"
+        assert read("/games/fixture/steam_api_o.dll") == "ORIGINAL32"
+        assert read("/games/fixture/cream_api.ini")
+            == render_cream_api_ini(fixture_request(.Smoke))
+        assert read("/games/fixture/smoke.config.zon")
+            == render_smoke_config_zon(fixture_request(.Smoke))
+        let snapshot = status("/", "/games/fixture", .None)
+        assert snapshot.dlc_installed
+        assert !snapshot.emulator_installed
+        // Second install never overwrites the captured originals.
+        install_dlc("/", "/games/fixture", fixture_request(.Smoke), false)?
+        assert read("/games/fixture/steam_api64_o.dll") == "ORIGINAL64"
+        assert read("/games/fixture/steam_api_o.dll") == "ORIGINAL32"
+        // Uninstall restores the originals and removes the configs.
+        uninstall_dlc("/", "/games/fixture", false)?
+        assert read("/games/fixture/steam_api64.dll") == "ORIGINAL64"
+        assert read("/games/fixture/steam_api.dll") == "ORIGINAL32"
+        assert read("/games/fixture/steam_api64_o.dll") == "<missing>"
+        assert read("/games/fixture/cream_api.ini") == "<missing>"
+        assert read("/games/fixture/smoke.config.zon") == "<missing>"
+        assert !status("/", "/games/fixture", .None).dlc_installed
+        // Second uninstall is a no-op; user files survive everything.
+        let again = uninstall_dlc("/", "/games/fixture", false)?
+        assert again.actions.len() == 0
+        assert read("/games/fixture/saves/profile.sav") == "USER-SAVE"
+        assert read("/games/fixture/readme.txt") == "USER-FILE"
+    }
+}
+
+test "cream over smoke and smoke over cream clean the other configs" {
+    provide { std.sys.MemFs } {
+        seed_game()?
+        install_dlc("/", "/games/fixture", fixture_request(.Smoke), false)?
+        let cream = fixture_request(.Cream)
+        cream.payload64 = .Some(std.bytes.of_str("CREAM64"))
+        cream.payload32 = .Some(std.bytes.of_str("CREAM32"))
+        install_dlc("/", "/games/fixture", cream, false)?
+        assert read("/games/fixture/steam_api64.dll") == "CREAM64"
+        // The backup still holds the true original, not Smoke.
+        assert read("/games/fixture/steam_api64_o.dll") == "ORIGINAL64"
+        assert read("/games/fixture/smoke.config.zon") == "<missing>"
+        assert read("/games/fixture/cream_api.ini")
+            == render_cream_api_ini(fixture_request(.Cream))
+        install_dlc("/", "/games/fixture", fixture_request(.Smoke), false)?
+        assert read("/games/fixture/steam_api64.dll") == "SMOKE64"
+        assert read("/games/fixture/smoke.config.zon") != "<missing>"
+        uninstall_dlc("/", "/games/fixture", false)?
+        assert read("/games/fixture/steam_api64.dll") == "ORIGINAL64"
+    }
+}
+
+test "dlc install with refix.ini takes the ini path and touches no dll" {
+    provide { std.sys.MemFs } {
+        seed_game()?
+        std.sys.write_text(
+            "/games/fixture/ReFix.ini",
+            "[Online]\nMode = goldberg\n\n[Steam]\nBypassLicenseCheck = false\nDLCs = \n",
+        )?
+        let subset = fixture_request(.Smoke)
+        subset.unlocked_dlc_ids = .Some([222])
+        let outcome = install_dlc("/", "/games/fixture", subset, false)?
+        assert outcome.actions.len() == 1
+        assert outcome.actions[0] == "refix-ini:ReFix.ini"
+        assert read("/games/fixture/steam_api64.dll") == "ORIGINAL64"
+        assert read("/games/fixture/steam_api64_o.dll") == "<missing>"
+        assert read("/games/fixture/cream_api.ini") == "<missing>"
+        let ini = read("/games/fixture/ReFix.ini")
+        assert ini.contains("BypassLicenseCheck = true\n")
+        assert ini.contains("DLCs = 222\n")
+        assert ini.contains("[EOS]\nUnlockDLCs = true\n")
+        assert status("/", "/games/fixture", .Some("refix_goldberg")).dlc_installed
+        // Uninstall turns the bypass off: the deliberate correction of
+        // the historical gap where it stayed on forever.
+        uninstall_dlc("/", "/games/fixture", false)?
+        let off = read("/games/fixture/ReFix.ini")
+        assert off.contains("BypassLicenseCheck = false\n")
+        assert off.contains("DLCs = \n")
+        assert off.contains("UnlockDLCs = false\n")
+        assert !status("/", "/games/fixture", .Some("refix_goldberg")).dlc_installed
+        // Cream ignores the ini path and deploys natively, like .NET.
+        install_dlc("/", "/games/fixture", fixture_request(.Cream), false)?
+        assert read("/games/fixture/steam_api64_o.dll") == "ORIGINAL64"
+        assert read("/games/fixture/cream_api.ini") != "<missing>"
+    }
+}
+
+test "dlc dry-run plans without touching anything" {
+    provide { std.sys.MemFs } {
+        seed_game()?
+        let outcome = install_dlc("/", "/games/fixture", fixture_request(.Smoke), true)?
+        assert outcome.dry_run
+        assert outcome.actions.len() > 0
+        assert read("/games/fixture/steam_api64.dll") == "ORIGINAL64"
+        assert read("/games/fixture/steam_api64_o.dll") == "<missing>"
+        assert read("/games/fixture/cream_api.ini") == "<missing>"
+        install_dlc("/", "/games/fixture", fixture_request(.Smoke), false)?
+        let planned = uninstall_dlc("/", "/games/fixture", true)?
+        assert planned.actions.len() > 0
+        assert read("/games/fixture/steam_api64.dll") == "SMOKE64"
+        assert read("/games/fixture/cream_api.ini") != "<missing>"
+    }
+}
+
+test "dlc install without steam_api dll writes configs in the root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/games/empty")?
+        std.sys.write_text("/games/empty/Game.exe", "GAME")?
+        install_dlc("/", "/games/empty", fixture_request(.Smoke), false)?
+        assert read("/games/empty/steam_api64.dll") == "SMOKE64"
+        assert read("/games/empty/cream_api.ini") != "<missing>"
+        // Missing payload: configs land, the outcome says so.
+        std.sys.Fs.make_dir_all("/games/nopayload")?
+        std.sys.write_text("/games/nopayload/steam_api64.dll", "ORIGINAL64")?
+        let bare = fixture_request(.Smoke)
+        bare.payload64 = .None
+        bare.payload32 = .None
+        let outcome = install_dlc("/", "/games/nopayload", bare, false)?
+        assert outcome.actions.contains("payload-missing:steam_api64.dll")
+        assert read("/games/nopayload/steam_api64.dll") == "ORIGINAL64"
+        assert read("/games/nopayload/steam_api64_o.dll") == "ORIGINAL64"
+        assert read("/games/nopayload/smoke.config.zon") != "<missing>"
+    }
+}
+
+test "status reports emulator and dlc heuristics over the tree" {
+    provide { std.sys.MemFs } {
+        seed_game()?
+        let clean = status("/", "/games/fixture", .None)
+        assert !clean.emulator_installed
+        assert clean.detected_mode == .None
+        assert !clean.dlc_installed
+        // False positive, documented: a lone local_save.txt is "LAN".
+        std.sys.write_text("/games/fixture/local_save.txt", "saves\n")?
+        let stray = status("/", "/games/fixture", .Some("refix_goldberg_offline"))
+        assert stray.emulator_installed
+        assert stray.detected_mode == .Some("ReFix LAN")
+        assert stray.described_mode == "ReFix LAN Offline"
+        let missing = status("/", "/games/absent", .None)
+        assert !missing.emulator_installed
+        assert missing.files.len() == 0
+    }
+}
+
+test "deploy writes payload, backups, ini and appid per mode" {
+    provide { std.sys.MemFs } {
+        seed_game()?
+        deploy_emulator("/", "/games/fixture", fixture_deploy(.Valve), false)?
+        assert read("/games/fixture/steam_api64.dll") == "REFIX64-refix_valve"
+        assert read("/games/fixture/steam_api64_original.dll") == "ORIGINAL64"
+        assert read("/games/fixture/steam_api_original.dll") == "ORIGINAL32"
+        assert read("/games/fixture/winmm.dll") == "REFIX-WINMM-refix_valve"
+        assert read("/games/fixture/steam_appid.txt") == "480\n"
+        let ini = read("/games/fixture/ReFix.ini")
+        assert ini.contains("[Online]\nMode = valve\n")
+        assert ini.contains("MaskAppId = 480\n")
+        assert ini.contains("RealAppId = 999000\n")
+        assert ini.contains("BypassLicenseCheck = true\n")
+        assert ini.contains("DLCs = all\n")
+        let snapshot = status("/", "/games/fixture", .Some("refix_valve"))
+        assert snapshot.emulator_installed
+        assert snapshot.detected_mode == .Some("ReFix Online (Steam)")
+        // Windows deploy leaves the bypass on: DLC reads installed.
+        assert snapshot.dlc_installed
+        // Undeploy restores originals and removes known artifacts.
+        uninstall_emulator("/", "/games/fixture", false)?
+        assert read("/games/fixture/steam_api64.dll") == "ORIGINAL64"
+        assert read("/games/fixture/steam_api.dll") == "ORIGINAL32"
+        assert read("/games/fixture/steam_api64_original.dll") == "<missing>"
+        assert read("/games/fixture/ReFix.ini") == "<missing>"
+        assert read("/games/fixture/steam_appid.txt") == "<missing>"
+        assert read("/games/fixture/saves/profile.sav") == "USER-SAVE"
+        assert read("/games/fixture/readme.txt") == "USER-FILE"
+        assert !status("/", "/games/fixture", .None).emulator_installed
+        // Idempotent undeploy.
+        let again = uninstall_emulator("/", "/games/fixture", false)?
+        assert again.actions.len() == 0
+    }
+}
+
+test "lan deploy writes steam_settings and local_save, undeploy keeps saves" {
+    provide { std.sys.MemFs } {
+        seed_game()?
+        let request = fixture_deploy(.GoldbergOffline)
+        request.dlc_bypass = false
+        deploy_emulator("/", "/games/fixture", request, false)?
+        assert read("/games/fixture/steam_appid.txt") == "999000\n"
+        assert read("/games/fixture/steam_settings/force_account_name.txt") == "Valen\n"
+        assert read("/games/fixture/steam_settings/force_listen_port.txt") == "47584\n"
+        assert read("/games/fixture/local_save.txt") == "saves\n"
+        let ini = read("/games/fixture/ReFix.ini")
+        assert ini.contains("Mode = goldberg\n")
+        assert ini.contains("InternetAccess = block\n")
+        assert ini.contains("BypassLicenseCheck = false\n")
+        let snapshot = status("/", "/games/fixture", .Some("refix_goldberg_offline"))
+        assert snapshot.detected_mode == .Some("ReFix LAN")
+        assert snapshot.described_mode == "ReFix LAN Offline"
+        assert !snapshot.dlc_installed
+        uninstall_emulator("/", "/games/fixture", false)?
+        assert read("/games/fixture/steam_api64.dll") == "ORIGINAL64"
+        assert read("/games/fixture/local_save.txt") == "<missing>"
+        assert read("/games/fixture/steam_settings/force_account_name.txt") == "<missing>"
+        // The user's portable saves are not deleted (unlike .NET).
+        assert read("/games/fixture/saves/profile.sav") == "USER-SAVE"
+    }
+}
+
+test "deploy excludes shortcut scripts and sanitizes elevation" {
+    provide { std.sys.MemFs } {
+        seed_game()?
+        let request = fixture_deploy(.Goldberg)
+        request.payload.push(PayloadFile {
+            relative_path: "Install_ReFix_Steam_Shortcut.bat",
+            bytes: std.bytes.of_str("@echo off\n"),
+        })
+        request.payload.push(PayloadFile {
+            relative_path: "bin/add_steam_shortcut.ps1",
+            bytes: std.bytes.of_str("Write-Host hi\n"),
+        })
+        request.payload.push(PayloadFile {
+            relative_path: "bin/deploy_helper.ps1",
+            bytes: std.bytes.of_str(
+                "Write-Host deploy\nStart-Process x -Verb RunAs\n",
+            ),
+        })
+        let outcome = deploy_emulator("/", "/games/fixture", request, false)?
+        assert outcome.excluded.len() == 2
+        assert outcome.sanitized.contains("bin/deploy_helper.ps1")
+        assert read("/games/fixture/Install_ReFix_Steam_Shortcut.bat") == "<missing>"
+        assert read("/games/fixture/bin/add_steam_shortcut.ps1") == "<missing>"
+        let helper = read("/games/fixture/bin/deploy_helper.ps1")
+        assert helper.contains("# disabled-by-bluestar: Start-Process x -Verb RunAs")
+        assert !helper.contains("\nStart-Process")
+    }
+}
+
+test "deploy refuses unsafe payload paths before writing anything" {
+    provide { std.sys.MemFs } {
+        seed_game()?
+        for evil in ["../evil.dll", "bin/../../evil.dll", "/abs.dll", "C:\\evil.dll"] {
+            let request = fixture_deploy(.Valve)
+            request.payload.push(PayloadFile {
+                relative_path: evil.clone(),
+                bytes: std.bytes.of_str("EVIL"),
+            })
+            let refused = try deploy_emulator("/", "/games/fixture", request, false)
+            assert refused.is_err()
+            if refused is .Err(error) {
+                assert error.code == "unsafe_payload_path"
+            }
+            // Nothing from the good part of the payload landed either.
+            assert read("/games/fixture/steam_api64.dll") == "ORIGINAL64"
+            assert read("/games/fixture/ReFix.ini") == "<missing>"
+        }
+        let missing = try deploy_emulator("/", "/games/absent", fixture_deploy(.Valve), false)
+        assert missing.is_err()
+        let empty = try install_dlc("/", "", fixture_request(.Smoke), false)
+        assert empty.is_err()
+    }
+}
+
+test "deploy dry-run writes nothing" {
+    provide { std.sys.MemFs } {
+        seed_game()?
+        let outcome = deploy_emulator("/", "/games/fixture", fixture_deploy(.Valve), true)?
+        assert outcome.dry_run
+        assert outcome.actions.len() > 0
+        assert read("/games/fixture/steam_api64.dll") == "ORIGINAL64"
+        assert read("/games/fixture/ReFix.ini") == "<missing>"
+        deploy_emulator("/", "/games/fixture", fixture_deploy(.Valve), false)?
+        let planned = uninstall_emulator("/", "/games/fixture", true)?
+        assert planned.actions.len() > 0
+        assert read("/games/fixture/ReFix.ini") != "<missing>"
+        assert read("/games/fixture/steam_api64.dll") == "REFIX64-refix_valve"
+    }
+}
+
+test "sequence deploy, dlc, switch, uninstall keeps dlc and originals" {
+    provide { std.sys.MemFs } {
+        seed_game()?
+        deploy_emulator("/", "/games/fixture", fixture_deploy(.Valve), false)?
+        install_dlc("/", "/games/fixture", fixture_request(.Smoke), false)?
+        // DLC over the emulator is the ini path; DLLs stay ReFix's.
+        assert read("/games/fixture/steam_api64.dll") == "REFIX64-refix_valve"
+        let switched = switch_emulator(
+            "/",
+            "/games/fixture",
+            fixture_deploy(.Goldberg),
+            .Some(fixture_request(.Smoke)),
+            false,
+        )?
+        assert switched.actions.len() > 0
+        assert read("/games/fixture/steam_api64.dll") == "REFIX64-refix_goldberg"
+        // The pristine original survived the switch, not the proxy.
+        assert read("/games/fixture/steam_api64_original.dll") == "ORIGINAL64"
+        let snapshot = status("/", "/games/fixture", .Some("refix_goldberg"))
+        assert snapshot.detected_mode == .Some("ReFix LAN")
+        assert snapshot.dlc_installed
+        assert read("/games/fixture/ReFix.ini").contains("BypassLicenseCheck = true\n")
+        // Uninstall emulator, then DLC: back to the pristine game.
+        uninstall_emulator("/", "/games/fixture", false)?
+        assert read("/games/fixture/steam_api64.dll") == "ORIGINAL64"
+        uninstall_dlc("/", "/games/fixture", false)?
+        assert read("/games/fixture/steam_api64.dll") == "ORIGINAL64"
+        assert read("/games/fixture/saves/profile.sav") == "USER-SAVE"
+        let clean = status("/", "/games/fixture", .None)
+        assert !clean.emulator_installed
+        assert !clean.dlc_installed
+    }
+}
+
+test "sequence dlc, deploy, uninstall emulator restores unlocker state" {
+    provide { std.sys.MemFs } {
+        seed_game()?
+        // Import DLCs first, without any emulator.
+        install_dlc("/", "/games/fixture", fixture_request(.Smoke), false)?
+        assert read("/games/fixture/steam_api64.dll") == "SMOKE64"
+        assert read("/games/fixture/steam_api64_o.dll") == "ORIGINAL64"
+        // Deploy over it via switch semantics: DLC preserved.
+        switch_emulator(
+            "/",
+            "/games/fixture",
+            fixture_deploy(.Valve),
+            .Some(fixture_request(.Smoke)),
+            false,
+        )?
+        assert read("/games/fixture/steam_api64.dll") == "REFIX64-refix_valve"
+        assert read("/games/fixture/steam_api64_original.dll") == "ORIGINAL64"
+        assert status("/", "/games/fixture", .Some("refix_valve")).dlc_installed
+        // Uninstalling the emulator alone leaves the ini bypass gone
+        // with the ini; DLC status clears and originals are back.
+        uninstall_emulator("/", "/games/fixture", false)?
+        assert read("/games/fixture/steam_api64.dll") == "ORIGINAL64"
+        assert read("/games/fixture/ReFix.ini") == "<missing>"
+        assert !status("/", "/games/fixture", .None).dlc_installed
+        assert read("/games/fixture/saves/profile.sav") == "USER-SAVE"
+    }
+}
+
+test "redeploy merges ini and preserves user tuning and identity" {
+    provide { std.sys.MemFs } {
+        seed_game()?
+        deploy_emulator("/", "/games/fixture", fixture_deploy(.Valve), false)?
+        std.sys.write_text(
+            "/games/fixture/ReFix.ini",
+            text_of([
+                "[Online]", "Mode = valve", "", "[Steam]",
+                "BypassLicenseCheck = true", "DLCs = all", "",
+                "[User]", "Name = CustomName", "", "[Debug]", "DevMode = true",
+            ]),
+        )?
+        deploy_emulator("/", "/games/fixture", fixture_deploy(.Goldberg), false)?
+        let ini = read("/games/fixture/ReFix.ini")
+        assert ini.contains("Mode = goldberg\n")
+        assert ini.contains("Name = CustomName\n")
+        assert ini.contains("[Debug]\nDevMode = true\n")
+        // Backup still holds the pristine DLL after redeploy.
+        assert read("/games/fixture/steam_api64_original.dll") == "ORIGINAL64"
+    }
+}

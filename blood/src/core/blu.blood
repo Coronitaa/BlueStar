@@ -1,7 +1,11 @@
-/// BLU membership domain, ported from `BlueStar.Core/Interfaces/IBluMembership.cs`
-/// and the CLI rules in docs/CLI.md. Reading and verifying the licence file
-/// itself (signature, device fingerprint) is not ported yet; this module is
-/// the state model and the gates every feature checks before it runs.
+/// BLU membership domain, ported from `BlueStar.Core/Interfaces/IBluMembership.cs`,
+/// the CLI rules in docs/CLI.md, and the offline licence check in
+/// `BlueStar.Infrastructure/Services/BluMembershipService.cs` (itself a port
+/// of ReFix's `blu_license.cpp`). Verification is a pure function of the
+/// licence text, the machine id bytes and the clock: no disk, no registry,
+/// no network, and the activation code and token never leave it — the
+/// result is only state, member-until and the slot-lost flag. Reading
+/// `blu.lic` and the machine id from the platform is the caller's job.
 namespace bluestar.core.blu
 
 /// State of the BLU licence stored on this PC. Only `Active` unlocks
@@ -174,3 +178,881 @@ test "code source prefers environment, then stdin" {
     assert code_source(false, true) == .Stdin
     assert code_source(false, false) == .Missing
 }
+
+/// Canonical `BLU-XXXX-XXXX-XXXX-XXXX`, or `""` when the typed text is not
+/// a code (`NormalizeCode` in the .NET service): separators `-`, space and
+/// tab are dropped, letters upper-case, and the usual misreadings O/I/L
+/// fold to 0/1/1 before the Crockford base32 alphabet (no I, L, O, U) is
+/// checked. Private on purpose: the normalized code is a secret and
+/// never leaves this module.
+priv fn normalize_code(typed: str) -> str {
+    let plain = ""
+    for i in 0..typed.len() {
+        let byte = typed.byte(i)
+        if (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) {
+            plain.push_byte(byte)
+        } else if byte >= 97 && byte <= 122 {
+            plain.push_byte(byte - 32)
+        } else if byte != 45 && byte != 32 && byte != 9 && byte != 13 && byte != 10 {
+            return ""
+        }
+        if plain.len() > 19 {
+            return ""
+        }
+    }
+    if plain.len() != 19 || !plain.starts_with("BLU") {
+        return ""
+    }
+    let alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    let code = "BLU"
+    for i in 0..16 {
+        let raw = plain.byte(3 + i)
+        let folded = if raw == 79 {
+            48
+        } else if raw == 73 || raw == 76 {
+            49
+        } else {
+            raw
+        }
+        let found = false
+        for j in 0..alphabet.len() {
+            if alphabet.byte(j) == folded {
+                found = true
+            }
+        }
+        if !found {
+            return ""
+        }
+        if i % 4 == 0 {
+            code.push("-")
+        }
+        code.push_byte(folded & 127)
+    }
+    move code
+}
+
+/// SHA-256 of `ReFix-BLU-device|<machineId>|<code>` as 64 lowercase hex
+/// characters; `""` without a machine id (`DeviceTag` in .NET). The tag is
+/// what the signed token carries, so it reveals neither input.
+priv fn device_tag(machine_id: Vec<u8>, code: str) -> str {
+    if machine_id.len() == 0 {
+        return ""
+    }
+    let data: Vec<u8> = []
+    let prefix = "ReFix-BLU-device|"
+    for i in 0..prefix.len() {
+        data.push(prefix.byte(i))
+    }
+    for i in 0..machine_id.len() {
+        data.push(machine_id[i])
+    }
+    data.push(124)
+    for i in 0..code.len() {
+        data.push(code.byte(i))
+    }
+    let digest = std.crypto.sha256(data.view_of())
+    std.enc.hex_32(digest)
+}
+
+/// Like C's `atoll` (`ParseLeadingNumber` in .NET): leading blanks,
+/// optional sign, digits up to the first other character, 0 if none,
+/// saturating on overflow.
+priv fn parse_leading_number(text: str) -> i64 {
+    let i: u64 = 0
+    loop {
+        if i >= text.len() {
+            break
+        }
+        let byte = text.byte(i)
+        if byte != 32 && byte != 9 && byte != 10 && byte != 13 {
+            break
+        }
+        i += 1
+    }
+    let negative = false
+    if i < text.len() && (text.byte(i) == 43 || text.byte(i) == 45) {
+        negative = text.byte(i) == 45
+        i += 1
+    }
+    let value: i64 = 0
+    let digits: u64 = 0
+    loop {
+        if i >= text.len() {
+            break
+        }
+        let byte = text.byte(i)
+        if byte < 48 || byte > 57 {
+            break
+        }
+        digits += 1
+        if value <= 922337203685477580 {
+            value = value * 10 + (byte - 48).to_i64()
+        } else {
+            value = 9223372036854775807
+        }
+        i += 1
+    }
+    if digits == 0 {
+        return 0
+    }
+    if negative {
+        if value == 9223372036854775807 {
+            return -9223372036854775807 - 1
+        }
+        return -value
+    }
+    value
+}
+
+/// Base64url without padding, exactly as ReFix writes it: padding and
+/// whitespace are rejected before decoding, stray trailing bits too.
+priv fn from_base64url(text: str) -> Option<Vec<u8>> {
+    if text.len() == 0 {
+        return .None
+    }
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        let ok = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122) || byte == 45 || byte == 95
+        if !ok {
+            return .None
+        }
+    }
+    match (try std.enc.base64_decode_vec_with(
+        std.bytes.of_str(text).view_of(),
+        .UrlNoPad,
+        .Strict,
+    )) {
+        .Ok(bytes) => .Some(bytes)
+        .Err(_) => .None
+    }
+}
+
+/// ECDSA P-256 verification, implemented here because Blood's std has no
+/// ECDSA (checked against 0.0.28: ed25519/x25519 only). Everything it
+/// touches is public — public key, signature, token text — so plain
+/// double-and-add is fine; it never sees a private key or the code.
+/// Field elements are 4 little-endian u64 limbs. Point arithmetic runs in
+/// Montgomery form (CIOS) so a verification is thousands of limb
+/// multiplications, not the 512-step reduction per multiply a naive
+/// implementation would pay; the naive multiply stays for the scalar
+/// arithmetic mod n and as the cross-check in tests.
+priv fn fe_zero() -> Vec<u64> {
+    [0, 0, 0, 0]
+}
+
+priv fn fe_one() -> Vec<u64> {
+    [1, 0, 0, 0]
+}
+
+priv fn fe_from_hex(text: str) -> Vec<u64> {
+    let limbs = fe_zero()
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        let nibble = if byte >= 48 && byte <= 57 {
+            (byte - 48).to_u64()
+        } else if byte >= 97 && byte <= 102 {
+            (byte - 87).to_u64()
+        } else {
+            (byte - 55).to_u64()
+        }
+        let carry = nibble
+        for j in 0..4 {
+            let next_carry = limbs[j] / 1152921504606846976
+            limbs[j] = std.u64.wrapping_mul(limbs[j], 16) + carry
+            carry = next_carry
+        }
+    }
+    move limbs
+}
+
+priv fn fe_from_bytes_be(bytes: Vec<u8>) -> Vec<u64> {
+    let limbs = fe_zero()
+    for i in 0..bytes.len() {
+        let carry = bytes[i].to_u64()
+        for j in 0..4 {
+            let next_carry = limbs[j] / 72057594037927936
+            limbs[j] = std.u64.wrapping_mul(limbs[j], 256) + carry
+            carry = next_carry
+        }
+    }
+    move limbs
+}
+
+/// -1, 0 or 1 as `a` compares to `b` (both 4 limbs).
+priv fn fe_cmp(a: Vec<u64>, b: Vec<u64>) -> i64 {
+    let i: u64 = 4
+    loop {
+        if i == 0 {
+            break
+        }
+        i -= 1
+        if a[i] != b[i] {
+            if a[i] > b[i] {
+                return 1
+            }
+            return -1
+        }
+    }
+    0
+}
+
+priv fn fe_is_zero(a: Vec<u64>) -> bool {
+    a[0] == 0 && a[1] == 0 && a[2] == 0 && a[3] == 0
+}
+
+/// `a - b`, assuming `a >= b`.
+priv fn fe_sub(a: Vec<u64>, b: Vec<u64>) -> Vec<u64> {
+    let out = fe_zero()
+    let borrow: u64 = 0
+    for i in 0..4 {
+        let pair = std.u64.sub_borrow(a[i], b[i], borrow)
+        out[i] = pair.0
+        borrow = pair.1
+    }
+    move out
+}
+
+priv fn fe_addmod(a: Vec<u64>, b: Vec<u64>, modulus: Vec<u64>) -> Vec<u64> {
+    let out = fe_zero()
+    let carry: u64 = 0
+    for i in 0..4 {
+        let pair = std.u64.add_carry(a[i], b[i], carry)
+        out[i] = pair.0
+        carry = pair.1
+    }
+    if carry != 0 || fe_cmp(out, modulus) >= 0 {
+        return fe_sub(out, modulus)
+    }
+    move out
+}
+
+priv fn fe_submod(a: Vec<u64>, b: Vec<u64>, modulus: Vec<u64>) -> Vec<u64> {
+    if fe_cmp(a, b) >= 0 {
+        return fe_sub(a, b)
+    }
+    fe_sub(modulus, fe_sub(b, a))
+}
+
+/// Naive `(a * b) mod modulus`: schoolbook product, then bit-by-bit
+/// reduction. Only used where the count is small (scalar arithmetic,
+/// Montgomery conversion) and as the test oracle for `mont_mul`.
+priv fn fe_mulmod(a: Vec<u64>, b: Vec<u64>, modulus: Vec<u64>) -> Vec<u64> {
+    let product: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0..4 {
+        let carry: u64 = 0
+        for j in 0..4 {
+            let wide = std.u64.mul_wide(a[i], b[j])
+            let first = std.u64.add_carry(product[i + j], wide.lo, 0)
+            let second = std.u64.add_carry(first.0, carry, 0)
+            product[i + j] = second.0
+            carry = wide.hi + first.1 + second.1
+        }
+        product[i + 4] = carry
+    }
+    let remainder = fe_zero()
+    let bit: u64 = 512
+    loop {
+        if bit == 0 {
+            break
+        }
+        bit -= 1
+        // remainder = remainder * 2 + product bit
+        let carry: u64 = if std.u64.bit(product[bit / 64], bit % 64) { 1 } else { 0 }
+        for j in 0..4 {
+            let next_carry = remainder[j] / 9223372036854775808
+            remainder[j] = std.u64.wrapping_mul(remainder[j], 2) + carry
+            carry = next_carry
+        }
+        if carry != 0 || fe_cmp(remainder, modulus) >= 0 {
+            let reduced = fe_sub(remainder, modulus)
+            for j in 0..4 {
+                remainder[j] = reduced[j]
+            }
+        }
+    }
+    move remainder
+}
+
+priv fn fe_powmod(base: Vec<u64>, exponent: Vec<u64>, modulus: Vec<u64>) -> Vec<u64> {
+    let result = fe_one()
+    let bit: u64 = 256
+    loop {
+        if bit == 0 {
+            break
+        }
+        bit -= 1
+        result = fe_mulmod(result, result, modulus)
+        if std.u64.bit(exponent[bit / 64], bit % 64) {
+            result = fe_mulmod(result, base, modulus)
+        }
+    }
+    move result
+}
+
+/// `-modulus^-1 mod 2^64`, the Montgomery reduction constant (Newton).
+priv fn mont_prime(modulus: Vec<u64>) -> u64 {
+    let inverse: u64 = 1
+    for _ in 0..6 {
+        inverse = std.u64.wrapping_mul(
+            inverse,
+            std.u64.wrapping_sub(2, std.u64.wrapping_mul(modulus[0], inverse)),
+        )
+    }
+    std.u64.wrapping_neg(inverse)
+}
+
+/// Montgomery product `a * b * R^-1 mod modulus` (CIOS, R = 2^256).
+priv fn mont_mul(a: Vec<u64>, b: Vec<u64>, modulus: Vec<u64>, prime: u64) -> Vec<u64> {
+    let t: Vec<u64> = [0, 0, 0, 0, 0, 0]
+    for i in 0..4 {
+        let carry: u64 = 0
+        for j in 0..4 {
+            let wide = std.u64.mul_wide(a[j], b[i])
+            let first = std.u64.add_carry(t[j], wide.lo, 0)
+            let second = std.u64.add_carry(first.0, carry, 0)
+            t[j] = second.0
+            carry = wide.hi + first.1 + second.1
+        }
+        let tail = std.u64.add_carry(t[4], carry, 0)
+        t[4] = tail.0
+        t[5] = tail.1
+        let u = std.u64.wrapping_mul(t[0], prime)
+        let reduce_carry: u64 = 0
+        for j in 0..4 {
+            let wide = std.u64.mul_wide(u, modulus[j])
+            let first = std.u64.add_carry(t[j], wide.lo, 0)
+            let second = std.u64.add_carry(first.0, reduce_carry, 0)
+            t[j] = second.0
+            reduce_carry = wide.hi + first.1 + second.1
+        }
+        let reduced_tail = std.u64.add_carry(t[4], reduce_carry, 0)
+        t[4] = reduced_tail.0
+        t[5] = std.u64.wrapping_add(t[5], reduced_tail.1)
+        for j in 0..5 {
+            t[j] = t[j + 1]
+        }
+        t[5] = 0
+    }
+    let out: Vec<u64> = [t[0], t[1], t[2], t[3]]
+    if t[4] != 0 || fe_cmp(out, modulus) >= 0 {
+        return fe_sub(out, modulus)
+    }
+    move out
+}
+
+priv fn mont_powmod(
+    base: Vec<u64>,
+    exponent: Vec<u64>,
+    modulus: Vec<u64>,
+    prime: u64,
+    mont_one: Vec<u64>,
+) -> Vec<u64> {
+    let result = mont_one.clone()
+    let bit: u64 = 256
+    loop {
+        if bit == 0 {
+            break
+        }
+        bit -= 1
+        result = mont_mul(result, result, modulus, prime)
+        if std.u64.bit(exponent[bit / 64], bit % 64) {
+            result = mont_mul(result, base, modulus, prime)
+        }
+    }
+    move result
+}
+
+priv struct EcPoint {
+    x: Vec<u64>
+    y: Vec<u64>
+    z: Vec<u64>
+    infinity: bool
+}
+
+priv fn ec_infinity() -> EcPoint {
+    EcPoint { x: fe_zero(), y: fe_one(), z: fe_zero(), infinity: true }
+}
+
+/// Jacobian doubling for a = -3 (the P-256 curve), Montgomery form.
+priv fn ec_double(point: EcPoint, p: Vec<u64>, prime: u64) -> EcPoint {
+    if point.infinity || fe_is_zero(point.y) {
+        return ec_infinity()
+    }
+    let delta = mont_mul(point.z, point.z, p, prime)
+    let gamma = mont_mul(point.y, point.y, p, prime)
+    let beta = mont_mul(point.x, gamma, p, prime)
+    let alpha_base = mont_mul(
+        fe_submod(point.x, delta, p),
+        fe_addmod(point.x, delta, p),
+        p,
+        prime,
+    )
+    let alpha = fe_addmod(
+        fe_addmod(alpha_base, alpha_base, p),
+        alpha_base,
+        p,
+    )
+    let beta2 = fe_addmod(beta, beta, p)
+    let beta4 = fe_addmod(beta2, beta2, p)
+    let beta8 = fe_addmod(beta4, beta4, p)
+    let x = fe_submod(mont_mul(alpha, alpha, p, prime), beta8, p)
+    let y_plus_z = fe_addmod(point.y, point.z, p)
+    let z = fe_submod(
+        fe_submod(mont_mul(y_plus_z, y_plus_z, p, prime), gamma, p),
+        delta,
+        p,
+    )
+    let gamma2 = mont_mul(gamma, gamma, p, prime)
+    let gamma4 = fe_addmod(gamma2, gamma2, p)
+    let gamma8 = fe_addmod(fe_addmod(gamma4, gamma4, p), fe_addmod(gamma4, gamma4, p), p)
+    let y = fe_submod(
+        mont_mul(alpha, fe_submod(beta4, x, p), p, prime),
+        gamma8,
+        p,
+    )
+    EcPoint { x: x, y: y, z: z, infinity: false }
+}
+
+/// Jacobian + Jacobian (add-2007-bl), Montgomery form.
+priv fn ec_add(left: EcPoint, right: EcPoint, p: Vec<u64>, prime: u64) -> EcPoint {
+    if left.infinity {
+        return right.clone()
+    }
+    if right.infinity {
+        return left.clone()
+    }
+    let z1z1 = mont_mul(left.z, left.z, p, prime)
+    let z2z2 = mont_mul(right.z, right.z, p, prime)
+    let u1 = mont_mul(left.x, z2z2, p, prime)
+    let u2 = mont_mul(right.x, z1z1, p, prime)
+    let s1 = mont_mul(mont_mul(left.y, right.z, p, prime), z2z2, p, prime)
+    let s2 = mont_mul(mont_mul(right.y, left.z, p, prime), z1z1, p, prime)
+    let h = fe_submod(u2, u1, p)
+    let s_diff = fe_submod(s2, s1, p)
+    if fe_is_zero(h) {
+        if fe_is_zero(s_diff) {
+            return ec_double(left, p, prime)
+        }
+        return ec_infinity()
+    }
+    let h2 = fe_addmod(h, h, p)
+    let i = mont_mul(h2, h2, p, prime)
+    let j = mont_mul(h, i, p, prime)
+    let r = fe_addmod(s_diff, s_diff, p)
+    let v = mont_mul(u1, i, p, prime)
+    let v2 = fe_addmod(v, v, p)
+    let x = fe_submod(fe_submod(mont_mul(r, r, p, prime), j, p), v2, p)
+    let s1j = mont_mul(s1, j, p, prime)
+    let y = fe_submod(
+        mont_mul(r, fe_submod(v, x, p), p, prime),
+        fe_addmod(s1j, s1j, p),
+        p,
+    )
+    let z_sum = fe_addmod(left.z, right.z, p)
+    let z = mont_mul(
+        fe_submod(fe_submod(mont_mul(z_sum, z_sum, p, prime), z1z1, p), z2z2, p),
+        h,
+        p,
+        prime,
+    )
+    EcPoint { x: x, y: y, z: z, infinity: false }
+}
+
+/// Verifies an ECDSA P-256/SHA-256 signature (`r || s`, 64 bytes) over
+/// `message` against the 64-byte uncompressed public key `x || y`, the
+/// exact shape `ECDsa.VerifyData` checks in .NET. False for any malformed
+/// key or signature, never an error: a bad licence is a state, not a crash.
+pub fn ecdsa_p256_verify(public_key: Vec<u8>, message: Vec<u8>, signature: Vec<u8>) -> bool {
+    if public_key.len() != 64 || signature.len() != 64 {
+        return false
+    }
+    let p = fe_from_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff")
+    let n = fe_from_hex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551")
+    let b = fe_from_hex("5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b")
+    let qx_bytes: Vec<u8> = []
+    let qy_bytes: Vec<u8> = []
+    let r_bytes: Vec<u8> = []
+    let s_bytes: Vec<u8> = []
+    for i in 0..32 {
+        qx_bytes.push(public_key[i])
+        qy_bytes.push(public_key[32 + i])
+        r_bytes.push(signature[i])
+        s_bytes.push(signature[32 + i])
+    }
+    let qx = fe_from_bytes_be(qx_bytes)
+    let qy = fe_from_bytes_be(qy_bytes)
+    let r = fe_from_bytes_be(r_bytes)
+    let s = fe_from_bytes_be(s_bytes)
+    if fe_cmp(qx, p) >= 0 || fe_cmp(qy, p) >= 0 {
+        return false
+    }
+    if fe_is_zero(r) || fe_cmp(r, n) >= 0 || fe_is_zero(s) || fe_cmp(s, n) >= 0 {
+        return false
+    }
+    // The key must be on the curve: y^2 = x^3 - 3x + b (mod p).
+    let left = fe_mulmod(qy, qy, p)
+    let x_cubed = fe_mulmod(fe_mulmod(qx, qx, p), qx, p)
+    let three_x = fe_addmod(fe_addmod(qx, qx, p), qx, p)
+    if fe_cmp(left, fe_addmod(fe_submod(x_cubed, three_x, p), b, p)) != 0 {
+        return false
+    }
+    let digest = std.crypto.sha256(message.view_of())
+    let digest_bytes: Vec<u8> = []
+    for i in 0..32 {
+        digest_bytes.push(digest[i])
+    }
+    let e = fe_from_bytes_be(digest_bytes)
+    let n_minus_2 = fe_sub(n, [2, 0, 0, 0])
+    let w = fe_powmod(s, n_minus_2, n)
+    let u1 = fe_mulmod(e, w, n)
+    let u2 = fe_mulmod(r, w, n)
+    // Montgomery setup: R = 2^256, convert by multiplying by R^2 mod p.
+    let prime = mont_prime(p)
+    let r_squared = fe_one()
+    for _ in 0..512 {
+        r_squared = fe_addmod(r_squared, r_squared, p)
+    }
+    let mont_one = fe_one()
+    for _ in 0..256 {
+        mont_one = fe_addmod(mont_one, mont_one, p)
+    }
+    let generator = EcPoint {
+        x: mont_mul(fe_from_hex(
+            "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+        ), r_squared, p, prime),
+        y: mont_mul(fe_from_hex(
+            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+        ), r_squared, p, prime),
+        z: mont_one.clone(),
+        infinity: false,
+    }
+    let public_point = EcPoint {
+        x: mont_mul(qx, r_squared, p, prime),
+        y: mont_mul(qy, r_squared, p, prime),
+        z: mont_one.clone(),
+        infinity: false,
+    }
+    let both = ec_add(generator, public_point, p, prime)
+    // Shamir: u1*G + u2*Q in one double-and-add pass.
+    let result = ec_infinity()
+    let bit: u64 = 256
+    loop {
+        if bit == 0 {
+            break
+        }
+        bit -= 1
+        result = ec_double(result, p, prime)
+        let in_u1 = std.u64.bit(u1[bit / 64], bit % 64)
+        let in_u2 = std.u64.bit(u2[bit / 64], bit % 64)
+        if in_u1 && in_u2 {
+            result = ec_add(result, both, p, prime)
+        } else if in_u1 {
+            result = ec_add(result, generator, p, prime)
+        } else if in_u2 {
+            result = ec_add(result, public_point, p, prime)
+        }
+    }
+    if result.infinity {
+        return false
+    }
+    let p_minus_2 = fe_sub(p, [2, 0, 0, 0])
+    let z_inverse = mont_powmod(result.z, p_minus_2, p, prime, mont_one)
+    let z_inverse2 = mont_mul(z_inverse, z_inverse, p, prime)
+    let affine_x_mont = mont_mul(result.x, z_inverse2, p, prime)
+    let affine_x = mont_mul(affine_x_mont, fe_one(), p, prime)
+    let reduced = if fe_cmp(affine_x, n) >= 0 {
+        fe_sub(affine_x, n)
+    } else {
+        affine_x
+    }
+    fe_cmp(reduced, r) == 0
+}
+
+/// Public half of the BLU signing key (ReFix `blu_keys.h`, same constant
+/// the .NET service embeds): it can only check licences, never create them.
+pub fn blu_public_key() -> Vec<u8> {
+    let hex = "10f5f3c9716b7fe551121a987518c8081dfbec47dc4f70d698b0b821adfbd1de6a5f0014dbc8ac6a2588b1ba8013317cd3893b6c498ab4eb811d7b0655d0469f"
+    match (try std.enc.hex_decode_vec(hex)) {
+        .Ok(bytes) => bytes
+        .Err(_) => []
+    }
+}
+
+priv fn membership(state: BluState, member_until: Option<str>, slot_lost: bool) -> BluMembership {
+    BluMembership { state: state, member_until: member_until.clone(), slot_lost: slot_lost }
+}
+
+priv fn pad2(value: i64) -> str {
+    if value < 10 {
+        return "0${value}"
+    }
+    "${value}"
+}
+
+priv fn pad4(value: i64) -> str {
+    if value < 10 {
+        return "000${value}"
+    }
+    if value < 100 {
+        return "00${value}"
+    }
+    if value < 1000 {
+        return "0${value}"
+    }
+    "${value}"
+}
+
+/// Round-trip ("o") timestamp text for a Unix time in UTC, the shape the
+/// .NET CLI prints for `memberUntil`.
+priv fn iso_from_unix_utc(unix_seconds: i64) -> str {
+    let days = if unix_seconds >= 0 {
+        unix_seconds / 86400
+    } else {
+        (unix_seconds - 86399) / 86400
+    }
+    let secs = unix_seconds - days * 86400
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days + 719468
+    let era = if z >= 0 { z } else { z - 146096 } / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let year_base = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if month <= 2 { year_base + 1 } else { year_base }
+    "${pad4(year)}-${pad2(month)}-${pad2(day)}T${pad2(secs / 3600)}:${pad2((secs % 3600) / 60)}:${pad2(secs % 60)}.0000000+00:00"
+}
+
+/// Verifies one `BLU2.payload.signature` token against a device tag and
+/// clock (`Verify` in .NET). The signature covers everything before the
+/// second dot, version prefix included; payload is
+/// `2|device|issued|token_exp|member_exp` in Unix seconds. Clock slack is
+/// two days, and `last_seen` (the newest time the licence file has seen)
+/// counts for both the clock check and expiry, so winding the clock back
+/// does not revive a token.
+priv fn verify_token(
+    token: str,
+    tag: str,
+    public_key: Vec<u8>,
+    now_unix: i64,
+    last_seen: i64,
+) -> BluMembership {
+    let invalid = membership(.Invalid, .None, false)
+    if token.len() > 1024 || !token.starts_with("BLU2.") {
+        return invalid
+    }
+    let dot = token.find_from(".", 5) catch {
+        std.NotFound { .. } => return invalid
+    }
+    let payload = from_base64url(token[5..dot])
+    let signature = from_base64url(token[dot + 1..token.len()])
+    if payload is .None || signature is .None {
+        return invalid
+    }
+    let payload_bytes = payload ?? []
+    let signature_bytes = signature ?? []
+    if signature_bytes.len() != 64 {
+        return invalid
+    }
+    if !ecdsa_p256_verify(
+        public_key,
+        std.bytes.of_str(token[0..dot]),
+        signature_bytes,
+    ) {
+        return invalid
+    }
+    let payload_text = match (try std.text.from_utf8(payload_bytes)) {
+        .Ok(text) => text
+        .Err(_) => return invalid
+    }
+    let fields = payload_text.split("|")
+    if fields.len() < 5 || fields[0] != "2" {
+        return invalid
+    }
+    let issued = parse_leading_number(fields[2])
+    let token_exp = parse_leading_number(fields[3])
+    let member_exp = parse_leading_number(fields[4])
+    if issued <= 0 || token_exp <= issued || member_exp < token_exp {
+        return invalid
+    }
+    if tag.len() == 0 || fields[1] != tag {
+        return membership(.WrongDevice, .None, false)
+    }
+    let newest = if issued > last_seen { issued } else { last_seen }
+    let state = if now_unix + 172800 < newest {
+        BluState.ClockWrong
+    } else if now_unix < token_exp && last_seen < token_exp {
+        BluState.Active
+    } else {
+        BluState.Expired
+    }
+    membership(state, .Some(iso_from_unix_utc(member_exp)), false)
+}
+
+/// Offline verification of a whole `blu.lic` text against an explicit
+/// public key (the fixture-key entry point tests use; production calls
+/// `verify_licence`). Lines are `code, token, lastSeen, slots, slotLost`;
+/// only the first 4096 bytes are read, like the .NET service. Missing or
+/// token-less text is `None` (free tier), a malformed code `Invalid`, and
+/// `slotLost = 1` is reported alongside whatever state the token earns.
+/// The code and token never leave this function.
+pub fn verify_licence_with_key(
+    text: str,
+    machine_id: Vec<u8>,
+    now_unix: i64,
+    public_key: Vec<u8>,
+) -> BluMembership {
+    let bounded = if text.len() > 4096 {
+        text[0..text.floor_char_boundary(4096)].clone()
+    } else {
+        text.clone()
+    }
+    let lines = bounded.split("\n")
+    if lines.len() < 2 || lines[1].len() == 0 {
+        return BluMembership.none()
+    }
+    let code = normalize_code(lines[0])
+    if code.len() == 0 {
+        return membership(.Invalid, .None, false)
+    }
+    let last_seen = if lines.len() > 2 {
+        parse_leading_number(lines[2])
+    } else {
+        0
+    }
+    let info = verify_token(
+        lines[1].clone(),
+        device_tag(machine_id, code),
+        public_key,
+        now_unix,
+        last_seen,
+    )
+    if lines.len() > 4 && lines[4] == "1" {
+        return membership(info.state, info.member_until, true)
+    }
+    info
+}
+
+/// Offline verification of `blu.lic` text against the embedded BLU public
+/// key. `machine_id` is the platform identifier bytes (Windows:
+/// MachineGuid plus the raw SMBIOS UUID when present; empty when the
+/// platform has none, which verifies as `WrongDevice`, never `Active`).
+/// `now_unix` is the current Unix time. Pure: no disk, no network, no
+/// logging, and the code/token are not part of the result.
+pub fn verify_licence(text: str, machine_id: Vec<u8>, now_unix: i64) -> BluMembership {
+    verify_licence_with_key(text, machine_id, now_unix, blu_public_key())
+}
+
+test "normalize_code folds misreadings and rejects non-codes" {
+    assert normalize_code("BLU-0000-0000-0000-0000") == "BLU-0000-0000-0000-0000"
+    assert normalize_code("blu oooo oooo oooo oooo") == "BLU-0000-0000-0000-0000"
+    assert normalize_code("BLU-1111-1111-1111-111L") == "BLU-1111-1111-1111-1111"
+    assert normalize_code("BLU-0000-0000-0000-000U") == ""
+    assert normalize_code("BLU-0000-0000-0000") == ""
+    assert normalize_code("XYZ-0000-0000-0000-0000") == ""
+    assert normalize_code("BLU_0000_0000_0000_0000") == ""
+    assert normalize_code("") == ""
+}
+
+test "montgomery multiply matches the naive multiply" {
+    let p = fe_from_hex("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff")
+    let prime = mont_prime(p)
+    let r_squared = fe_one()
+    for _ in 0..512 {
+        r_squared = fe_addmod(r_squared, r_squared, p)
+    }
+    let a = fe_from_hex("1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcd")
+    let b = fe_from_hex("fedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321")
+    let product_mont = mont_mul(
+        mont_mul(a, r_squared, p, prime),
+        mont_mul(b, r_squared, p, prime),
+        p,
+        prime,
+    )
+    let product = mont_mul(product_mont, fe_one(), p, prime)
+    assert fe_cmp(product, fe_mulmod(a, b, p)) == 0
+}
+
+// Fixture licence signed by an ephemeral test key (only its public half
+// and these tokens are here; it cannot sign real licences because the
+// production public key is a different one). Code BLU-0000-0000-0000-0000,
+// machine id "fixture-machine-id", issued 2026-01-01, token until
+// 2027-06-01, member until 2027-12-31.
+priv fn fixture_public_key() -> Vec<u8> {
+    match (try std.enc.hex_decode_vec(
+        "aa4d2d09f2c9d9f3f68a07fb0367fcb6671ec5df982aa2ab57615fabef2800426ceca7daba7b4a55073d2e9c4866db9008c5e00682f379bce936aa7de3a49663",
+    )) {
+        .Ok(bytes) => bytes
+        .Err(_) => []
+    }
+}
+
+priv fn fixture_licence() -> str {
+    "BLU-0000-0000-0000-0000\nBLU2.MnxkOWM1OWUwMmI2MTg1ZTM1Y2Q5NmE0Y2JhMTE4NDI3YjEzMDkzNjlkOGJmNWIxYjIyZjg2OTRmOGI5MDQ1ZTI1fDE3NjcyMjU2MDB8MTgxMTgwODAwMHwxODMwMjExMjAw.UHZrsd1J80S9kTY003XEAbVRDLgu8fEeifc1tMkRxkvmz8Ee41jajF_VHgQkkl73mwkY_eiIjPwxmRiARMATBQ\n1798588800\n1\n0"
+}
+
+test "fixture licence verifies Active and unlocks the gate" {
+    let info = verify_licence_with_key(
+        fixture_licence(),
+        std.bytes.of_str("fixture-machine-id"),
+        1798588800,
+        fixture_public_key(),
+    )
+    assert info.state == .Active
+    assert info.is_active()
+    assert info.member_until == .Some("2027-12-31T00:00:00.0000000+00:00")
+    assert !info.slot_lost
+    require_blu(info, "Mods")?
+    // The same text under the production key is not a licence.
+    let production = verify_licence(
+        fixture_licence(),
+        std.bytes.of_str("fixture-machine-id"),
+        1798588800,
+    )
+    assert production.state == .Invalid
+}
+
+test "licence states: slot lost, wrong device, expired, clock, invalid, none" {
+    let machine = std.bytes.of_str("fixture-machine-id")
+    let key = fixture_public_key()
+    let slot_lost_text = fixture_licence().replace("\n1\n0", "\n1\n1")
+    let slot_lost = verify_licence_with_key(slot_lost_text, machine, 1798588800, key)
+    assert slot_lost.state == .Active
+    assert slot_lost.slot_lost
+    let wrong_device = verify_licence_with_key(
+        fixture_licence(),
+        std.bytes.of_str("other-machine"),
+        1798588800,
+        key,
+    )
+    assert wrong_device.state == .WrongDevice
+    assert wrong_device.member_until is .None
+    let no_machine = verify_licence_with_key(fixture_licence(), [], 1798588800, key)
+    assert no_machine.state == .WrongDevice
+    let expired_text = "BLU-0000-0000-0000-0000\nBLU2.MnxkOWM1OWUwMmI2MTg1ZTM1Y2Q5NmE0Y2JhMTE4NDI3YjEzMDkzNjlkOGJmNWIxYjIyZjg2OTRmOGI5MDQ1ZTI1fDE3MDQwNjcyMDB8MTczNTY4OTYwMHwxNzQ4NzM2MDAw.p7ZMzkKlWIwYGC76IN-QELbhQWTTDKCzV57Opl7I3a5hLXgg5hMsvVQPOPcs8zApe6lXSOuI1QerK0-8Vq3tlw\n0\n1\n0"
+    let expired = verify_licence_with_key(expired_text, machine, 1798588800, key)
+    assert expired.state == .Expired
+    assert expired.member_until == .Some("2025-06-01T00:00:00.0000000+00:00")
+    // Clock three days before the token was issued (slack is two).
+    let clock_wrong = verify_licence_with_key(
+        fixture_licence(),
+        machine,
+        1767225600 - 259200,
+        key,
+    )
+    assert clock_wrong.state == .ClockWrong
+    // One flipped signature character.
+    let tampered = fixture_licence().replace("UHZrsd1J", "UHZrsd1K")
+    assert verify_licence_with_key(tampered, machine, 1798588800, key).state == .Invalid
+    assert verify_licence_with_key("not-a-code\nBLU2.x.y", machine, 1798588800, key).state
+        == .Invalid
+    assert verify_licence_with_key("", machine, 1798588800, key).state == .None
+    assert verify_licence_with_key("BLU-0000-0000-0000-0000", machine, 1798588800, key).state
+        == .None
+    assert verify_licence_with_key("BLU-0000-0000-0000-0000\n", machine, 1798588800, key).state
+        == .None
+}
+

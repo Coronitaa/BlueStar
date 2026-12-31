@@ -12,6 +12,16 @@
 /// has no equivalent override, so this is a Blood-only convenience for
 /// tests and support, with the default unchanged.
 ///
+/// The entry point also resolves the slice-10 context facts: BLU
+/// membership from `blu.lic` (Windows only, empty machine-id until
+/// Win32 FFI exists, so never a fabricated `Active`), the Steam
+/// root, emulator/DLC payload roots under app-data `tools/`, the
+/// BlueStar launcher path for shortcuts, compat runners
+/// (umu-run/Proton) and the broad game environment whitelist.
+/// `--launch <guid> [--via-steam-shortcut]` is the headless entry
+/// Steam shortcuts point at: exit 2 on a bad id, otherwise the
+/// tracked `instances launch --wait` session.
+///
 /// Depot downloads run through the bounded Rust sidecar when
 /// `BLUESTAR_DEPOT_ENGINE` (engine program) is set: public depots
 /// resolve over the engine's anonymous Steam CM session (PICS, key,
@@ -54,7 +64,178 @@ priv fn depot_child_env() -> Vec<str> needs { std.sys.Env } {
     move env
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(found) => found
+        .Err(_) => false
+    }
+}
+
+priv fn fs_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => stat.kind is .Dir
+        .Err(_) => false
+    }
+}
+
+/// Broad whitelisted environment for a launched game. Blood cannot
+/// enumerate the inherited environment, and a short whitelist would
+/// break games that need DISPLAY/XDG/session-bus, so this lists the
+/// usual desktop, session, GPU, audio and Windows system variables.
+/// The anti-loop marker is never included: the launch plan removes
+/// it, and it must not reach the child.
+priv fn launch_child_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for name in [
+        "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL",
+        "LC_CTYPE", "TERM", "TMPDIR", "TEMP", "TMP", "DISPLAY",
+        "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
+        "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "XDG_DATA_HOME",
+        "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "DBUS_SESSION_BUS_ADDRESS",
+        "PULSE_SERVER", "PIPEWIRE_REMOTE", "ALSA_CONFIG_PATH",
+        "VK_ICD_FILENAMES", "VK_LAYER_PATH", "MANGOHUD", "MANGOHUD_CONFIG",
+        "STEAM_COMPAT_CLIENT_INSTALL_PATH", "SteamAppId", "SteamGameId",
+        "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "no_proxy",
+        "SystemRoot", "WINDIR", "SystemDrive", "ProgramFiles",
+        "ProgramFiles(x86)", "ProgramData", "APPDATA", "LOCALAPPDATA",
+        "USERPROFILE", "USERNAME", "COMSPEC", "PATHEXT", "NUMBER_OF_PROCESSORS",
+        "PROCESSOR_ARCHITECTURE",
+    ] {
+        if env_value(name) is .Some(value) {
+            env.push("${name}=${value}")
+        }
+    }
+    move env
+}
+
+/// BLU membership from `blu.lic`, resolved the way the .NET CLI does
+/// today: the licence only exists on Windows (`%APPDATA%\ReFix\
+/// blu.lic`, the sibling of the BlueStar app-data directory), and
+/// there is no machine-id source in Blood yet (MachineGuid/SMBIOS
+/// need Win32 FFI), so verification runs with an empty machine-id
+/// and a genuine licence reports `WrongDevice`, never a fabricated
+/// `Active`. On Linux the honest state is `None`, like .NET. The
+/// code and token are read only to verify; they never leave this
+/// function.
+priv fn resolve_blu(
+    os: bluestar.platform.TargetOs,
+    app_data: Option<str>,
+    now_unix: i64,
+) -> bluestar.core.blu.BluMembership needs { std.sys.Fs } {
+    if !(os is .Windows) {
+        return bluestar.core.blu.BluMembership.none()
+    }
+    let dir = match app_data {
+        .Some(value) => value.clone()
+        .None => return bluestar.core.blu.BluMembership.none()
+    }
+    let separator = os.separator()
+    let parent = bluestar.services.shortcuts.parent_dir(dir)
+    if parent.len() == 0 {
+        return bluestar.core.blu.BluMembership.none()
+    }
+    let licence_path = "${parent}${separator}ReFix${separator}blu.lic"
+    let text: Option<str> = try { std.sys.Fs.read_text(licence_path)? }
+    match text {
+        .Some(contents) => bluestar.core.blu.verify_licence(contents, [], now_unix)
+        .None => bluestar.core.blu.BluMembership.none()
+    }
+}
+
+/// Steam root discovery without a registry: the service layer's
+/// candidate lists, validated on disk.
+priv fn discover_steam_root(
+    os: bluestar.platform.TargetOs,
+    home: Option<str>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    match os {
+        .Linux => bluestar.services.shortcuts.find_linux_steam_path(home ?? "")
+        .Windows => bluestar.services.shortcuts.find_windows_steam_path(
+            env_value("ProgramFiles(x86)"),
+            env_value("ProgramFiles"),
+        )
+        _ => .None
+    }
+}
+
+/// First existing directory among `candidates`.
+priv fn first_existing_dir(candidates: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    for candidate in candidates {
+        if fs_is_dir(candidate) {
+            return .Some(candidate.clone())
+        }
+    }
+    .None
+}
+
+/// `umu-run` on PATH, else the copy BlueStar keeps under the data
+/// home (`runtimes/umu`), mirroring `CompatRunnerLocator`.
+priv fn locate_umu_run(
+    home: Option<str>,
+    separator: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if env_value("PATH") is .Some(path_value) {
+        for dir in path_value.split(":") {
+            if dir.len() > 0 {
+                let candidate = "${dir}${separator}umu-run"
+                if fs_exists(candidate) {
+                    return .Some(candidate)
+                }
+            }
+        }
+    }
+    let data_home = match env_value("XDG_DATA_HOME") {
+        .Some(value) => value.clone()
+        .None => match home {
+            .Some(value) => "${value}${separator}.local${separator}share"
+            .None => return .None
+        }
+    }
+    let bundled = "${data_home}${separator}BlueStar${separator}runtimes${separator}umu${separator}umu-run"
+    if fs_exists(bundled) {
+        return .Some(bundled)
+    }
+    .None
+}
+
+/// A Proton script under the Steam root: `compatibilitytools.d`
+/// builds and `steamapps/common/Proton*`, lexicographically last
+/// name wins (newest GE-Proton spelling). No health checks here;
+/// the plan reports what it used.
+priv fn locate_proton_script(
+    steam_root: Option<str>,
+    separator: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let root = match steam_root {
+        .Some(value) => value.clone()
+        .None => return .None
+    }
+    let best = ""
+    for base in [
+        "${root}${separator}compatibilitytools.d",
+        "${root}${separator}steamapps${separator}common",
+    ] {
+        let entries = match (try std.sys.Fs.list(base)) {
+            .Ok(value) => value
+            .Err(_) => continue
+        }
+        for entry in entries {
+            if entry.kind is .Dir {
+                let candidate = "${base}${separator}${entry.name}${separator}proton"
+                if fs_exists(candidate) && candidate > best {
+                    best = candidate.clone()
+                }
+            }
+        }
+    }
+    if best.len() == 0 {
+        return .None
+    }
+    .Some(best)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let os = bluestar.platform.current_os()
     let separator = os.separator()
     let home = env_value("HOME")
@@ -106,6 +287,93 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             .Err(_) => {}
         }
     }
+    let now_unix = std.sys.Clock.wall().ns / 1000000000
+    let steam_root = discover_steam_root(os, home)
+    let emulator_payload_root: Option<str> = .None
+    let dlc_payload_root: Option<str> = .None
+    if app_data is .Some(dir) {
+        emulator_payload_root = first_existing_dir([
+            "${dir}${separator}tools${separator}ReFix_deploy",
+        ])
+        dlc_payload_root = first_existing_dir([
+            "${dir}${separator}tools${separator}dlc",
+            "${dir}${separator}cache${separator}smokeapi",
+            "${dir}${separator}cache${separator}creamapi",
+        ])
+    }
+    let self_path: Option<str> = try { std.sys.Process.self_path()? }
+    let appimage = env_value("APPIMAGE")
+    let launcher_path = bluestar.services.shortcuts.resolve_launcher_path(
+        bluestar.services.shortcuts.LauncherPathFacts {
+            appimage: appimage.clone(),
+            appimage_exists: match appimage {
+                .Some(path) => fs_exists(path)
+                .None => false
+            },
+            process_path: self_path.clone(),
+            process_exists: match self_path {
+                .Some(path) => fs_exists(path)
+                .None => false
+            },
+        },
+    )
+    let proton_script = locate_proton_script(steam_root, separator)
+    let wineserver: Option<str> = .None
+    if proton_script is .Some(script) {
+        let proton_dir = bluestar.services.shortcuts.parent_dir(script)
+        let candidate = "${proton_dir}${separator}files${separator}bin${separator}wineserver"
+        if fs_exists(candidate) {
+            wineserver = .Some(candidate)
+        }
+    }
+    let compat_prefix_root: Option<str> = .None
+    if os is .Linux {
+        compat_prefix_root = match env_value("XDG_DATA_HOME") {
+            .Some(value) => .Some("${value}${separator}BlueStar${separator}prefixes")
+            .None => match home {
+                .Some(value) => .Some(
+                    "${value}${separator}.local${separator}share${separator}BlueStar${separator}prefixes",
+                )
+                .None => .None
+            }
+        }
+    }
+    let user_name: Option<str> = match env_value("USERNAME") {
+        .Some(value) => .Some(value.clone())
+        .None => env_value("USER")
+    }
+    // Headless launch (`--launch <guid> [--via-steam-shortcut]`, what
+    // Steam shortcuts point at): validate the id here for the
+    // exit-2 contract, then run the tracked `instances launch
+    // --wait` session so Steam credits playtime to the shortcut.
+    let raw_args = std.os.args()
+    let dispatch_args: Vec<str> = []
+    let via_steam_shortcut = env_value(
+        bluestar.services.launcher.VIA_STEAM_SHORTCUT_ENV,
+    ) == .Some("1")
+    if raw_args.len() > 0 && raw_args[0] == "--launch" {
+        let id_arg = if raw_args.len() > 1 { raw_args[1].clone() } else { "" }
+        let guid = bluestar.storage.normalize_guid(id_arg)
+        if guid is .None {
+            std.sys.Stdio.eprintln("Invalid instance id: ${id_arg}")
+            return 2
+        }
+        dispatch_args.push("instances")
+        dispatch_args.push("launch")
+        dispatch_args.push(guid ?? "")
+        dispatch_args.push("--wait")
+        for i in 2..raw_args.len() {
+            if raw_args[i] == "--via-steam-shortcut" {
+                via_steam_shortcut = true
+            } else {
+                dispatch_args.push(raw_args[i].clone())
+            }
+        }
+    } else {
+        for arg in raw_args {
+            dispatch_args.push(arg.clone())
+        }
+    }
     let context = bluestar.cli.Context {
         os_name: os.display_name(),
         architecture: bluestar.platform.current_arch(),
@@ -118,7 +386,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         catalog_path: catalog_path,
         catalog_count: catalog_count,
         catalog_snapshot_version: catalog_snapshot_version,
-        now_unix: std.sys.Clock.wall().ns / 1000000000,
+        now_unix: now_unix,
         download_history: download_history,
         download_history_path: download_history_path,
         depot_engine_path: env_value("BLUESTAR_DEPOT_ENGINE"),
@@ -129,6 +397,18 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         depot_cancel_grace_ms: env_u64("BLUESTAR_DEPOT_CANCEL_GRACE_MS", 2000),
         depot_cancel_after_ms: env_u64("BLUESTAR_DEPOT_CANCEL_AFTER_MS", 0),
         depot_env: depot_child_env(),
+        blu_membership: resolve_blu(os, app_data, now_unix),
+        steam_root: steam_root,
+        emulator_payload_root: emulator_payload_root,
+        dlc_payload_root: dlc_payload_root,
+        launcher_path: launcher_path,
+        user_name: user_name,
+        via_steam_shortcut: via_steam_shortcut,
+        launch_env: launch_child_env(),
+        umu_run: locate_umu_run(home, separator),
+        proton_script: proton_script,
+        wineserver: wineserver,
+        compat_prefix_root: compat_prefix_root,
     }
     // HTTP wiring for `downloads start` (direct archives). The runner
     // itself enforces the DirectHttp URL rule (HTTPS anywhere, plain
@@ -156,7 +436,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         }),
         http.Client.Redirects(http.RedirectConfig {}),
     } {
-        bluestar.cli.dispatch(std.os.args(), context)
+        bluestar.cli.dispatch(dispatch_args, context)
     }
     if outcome.stderr.len() > 0 {
         std.sys.Stdio.eprintln(outcome.stderr)

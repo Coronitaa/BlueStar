@@ -2,11 +2,12 @@
 /// and the `ModLedger` record in BlueStar.Core. The ledger sits next to
 /// `instance.json` at `<appData>/instances/<guid>/mods.json`.
 ///
-/// This is storage only. The `mods` CLI commands stay `not_ported`:
-/// they require the BLU gate and a mod manager, neither of which this
-/// slice ports. Read-only: a corrupt ledger reads as empty with a
+/// This is storage only; the gated service that drives it lives in
+/// `bluestar.services.mods`. A corrupt ledger reads as empty with a
 /// warning, where the .NET store also moves the file aside to
-/// `mods.json.corrupt-<timestamp>` — the reader never renames user files.
+/// `mods.json.corrupt-<timestamp>` — the reader never renames user files,
+/// and the writer refuses to overwrite a corrupt ledger at all, so a
+/// damaged file is never silently replaced by an empty one.
 namespace bluestar.storage
 
 /// Where a mod came from (`ModSourceRef`).
@@ -346,5 +347,214 @@ test "load_mod_ledger missing and corrupt read as empty" {
         std.sys.write_text("/data/instances/abc/mods.json", bluestar.storage.fixtures.MODS_JSON)?
         let loaded = load_mod_ledger("/data/instances", "/", "abc")
         assert loaded.ledger.mods.len() == 1
+    }
+}
+
+priv fn json_escape(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\"")
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        match byte {
+            34 => out.push_str("\\\"")
+            92 => out.push_str("\\\\")
+            10 => out.push_str("\\n")
+            13 => out.push_str("\\r")
+            9 => out.push_str("\\t")
+            8 => out.push_str("\\b")
+            12 => out.push_str("\\f")
+            _ => {
+                if byte < 32 {
+                    out.push_str("\\u00")
+                    let hi = byte / 16
+                    let lo = byte % 16
+                    out.push_byte(if hi < 10 { 48 + hi } else { 87 + hi })
+                    out.push_byte(if lo < 10 { 48 + lo } else { 87 + lo })
+                } else {
+                    out.push_byte(byte)
+                }
+            }
+        }
+    }
+    out.push_str("\"")
+    match (try out.to_str()) {
+        .Ok(escaped) => escaped
+        .Err(_) => "\"\""
+    }
+}
+
+priv fn opt_json(value: Option<str>) -> str {
+    match value {
+        .Some(text) => json_escape(text)
+        .None => "null"
+    }
+}
+
+priv fn str_list_json(items: Vec<str>, indent: str) -> str {
+    if items.len() == 0 {
+        return "[]"
+    }
+    let lines: Vec<str> = ["["]
+    for i in 0..items.len() {
+        let comma = if i + 1 < items.len() { "," } else { "" }
+        lines.push("${indent}  ${json_escape(items[i])}${comma}")
+    }
+    lines.push("${indent}]")
+    std.text.join(lines, "\n")
+}
+
+/// Serializes a ledger exactly as `JsonModLedgerStore` writes it:
+/// camelCase, two-space indent, no computed properties (`version`,
+/// `totalSizeBytes`, `ledgerId` are `[JsonIgnore]` in .NET and stay out),
+/// timestamps as stored. Parsing the result returns the same record.
+pub fn mod_ledger_json(ledger: ModLedgerRecord) -> str {
+    let lines: Vec<str> = ["{"]
+    lines.push("  \"schemaVersion\": ${ledger.schema_version},")
+    if ledger.mods.len() == 0 {
+        lines.push("  \"mods\": []")
+        lines.push("}")
+        return std.text.join(lines, "\n")
+    }
+    lines.push("  \"mods\": [")
+    for m in 0..ledger.mods.len() {
+        let record = ledger.mods[m].clone()
+        lines.push("    {")
+        lines.push("      \"id\": ${json_escape(record.id)},")
+        lines.push("      \"name\": ${json_escape(record.name)},")
+        lines.push("      \"source\": {")
+        lines.push("        \"provider\": ${json_escape(record.source.provider)},")
+        lines.push("        \"remoteId\": ${json_escape(record.source.remote_id)},")
+        lines.push("        \"version\": ${opt_json(record.source.version)},")
+        lines.push("        \"fileId\": ${opt_json(record.source.file_id)},")
+        lines.push("        \"pageUrl\": ${opt_json(record.source.page_url)},")
+        lines.push("        \"iconUrl\": ${opt_json(record.source.icon_url)}")
+        lines.push("      },")
+        lines.push("      \"strategy\": ${json_escape(record.strategy)},")
+        lines.push("      \"isEnabled\": ${record.is_enabled},")
+        lines.push("      \"installedAt\": ${json_escape(record.installed_at)},")
+        lines.push("      \"updatedAt\": ${json_escape(record.updated_at)},")
+        if record.files.len() == 0 {
+            lines.push("      \"files\": [],")
+        } else {
+            lines.push("      \"files\": [")
+            for f in 0..record.files.len() {
+                let file = record.files[f].clone()
+                lines.push("        {")
+                lines.push("          \"relativePath\": ${json_escape(file.relative_path)},")
+                lines.push("          \"sizeBytes\": ${file.size_bytes},")
+                lines.push("          \"sha256\": ${json_escape(file.sha256)},")
+                lines.push("          \"replacedExisting\": ${file.replaced_existing}")
+                lines.push(if f + 1 < record.files.len() { "        }," } else { "        }" })
+            }
+            lines.push("      ],")
+        }
+        lines.push(
+            "      \"createdDirectories\": ${str_list_json(record.created_directories, "      ")},",
+        )
+        lines.push(
+            "      \"dependencies\": ${str_list_json(record.dependencies, "      ")}",
+        )
+        lines.push(if m + 1 < ledger.mods.len() { "    }," } else { "    }" })
+    }
+    lines.push("  ]")
+    lines.push("}")
+    std.text.join(lines, "\n")
+}
+
+/// Atomically saves `<instancesRoot>/<id>/mods.json` (tmp file + rename,
+/// like `JsonModLedgerStore.SaveAsync`), creating the instance directory.
+/// A ledger that exists but does not parse is never overwritten: the save
+/// fails and the corrupt bytes stay exactly where they were, so the user
+/// (or a future repair flow) still has them. That is deliberately safer
+/// than .NET, which renames the corrupt file aside on load and would then
+/// happily write a fresh one.
+pub fn save_mod_ledger(
+    instances_root: str,
+    separator: str,
+    instance_id: str,
+    ledger: ModLedgerRecord,
+) needs { std.sys.Fs } fails { StorageError } {
+    let directory = "${instances_root}${separator}${instance_id}"
+    let path = "${directory}${separator}mods.json"
+    let existing = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind is .NotFound {
+                return save_mod_ledger_fresh(directory, separator, path, ledger)?
+            } else {
+                fail storage_error("${path}: cannot read: ${kind}")
+            }
+        }
+        std.Malformed { .. } => {
+            fail storage_error("${path}: not valid UTF-8; refusing to overwrite")
+        }
+    }
+    match (try parse_mod_ledger(existing)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            fail storage_error(
+                "${path}: existing ledger is corrupt (${error.message}); refusing to overwrite",
+            )
+        }
+    }
+    save_mod_ledger_fresh(directory, separator, path, ledger)?
+}
+
+priv fn save_mod_ledger_fresh(
+    directory: str,
+    separator: str,
+    path: str,
+    ledger: ModLedgerRecord,
+) needs { std.sys.Fs } fails { StorageError } {
+    let _ = separator
+    match (try std.sys.Fs.make_dir_all(directory)) {
+        .Ok(_) => {}
+        .Err(error) => fail storage_error("${directory}: cannot create: ${error}")
+    }
+    let tmp_path = "${path}.tmp"
+    match (try std.sys.write_text(tmp_path, mod_ledger_json(ledger))) {
+        .Ok(_) => {}
+        .Err(error) => fail storage_error("${tmp_path}: cannot write: ${error}")
+    }
+    match (try std.sys.Fs.rename(tmp_path, path)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            match (try std.sys.Fs.remove(tmp_path)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            fail storage_error("${path}: cannot replace: ${error}")
+        }
+    }
+}
+
+test "ledger writer round-trips the dotnet fixture byte for byte" {
+    let ledger = parse_mod_ledger(bluestar.storage.fixtures.MODS_JSON)?
+    let written = mod_ledger_json(ledger)
+    assert written == bluestar.storage.fixtures.MODS_JSON.trim()
+    let reparsed = parse_mod_ledger(written)?
+    assert reparsed.schema_version == ledger.schema_version
+    assert reparsed.mods.len() == 1
+    assert reparsed.mods[0].id == ledger.mods[0].id
+    assert reparsed.mods[0].files[0].sha256 == ledger.mods[0].files[0].sha256
+    assert reparsed.mods[0].created_directories == ledger.mods[0].created_directories
+    assert mod_ledger_json(empty_mod_ledger())
+        == "{\n  \"schemaVersion\": 1,\n  \"mods\": []\n}"
+}
+
+test "save_mod_ledger is atomic and refuses to overwrite a corrupt ledger" {
+    provide { std.sys.MemFs } {
+        let ledger = parse_mod_ledger(bluestar.storage.fixtures.MODS_JSON)?
+        save_mod_ledger("/data/instances", "/", "abc", ledger)?
+        assert !(std.sys.Fs.exists("/data/instances/abc/mods.json.tmp")?)
+        let loaded = load_mod_ledger("/data/instances", "/", "abc")
+        assert loaded.warning is .None
+        assert loaded.ledger.mods.len() == 1
+        assert loaded.ledger.mods[0].name == "FixtureMod"
+        // Corrupt on disk: save must fail and leave the bytes untouched.
+        std.sys.write_text("/data/instances/abc/mods.json", "{corrupt")?
+        let refused = try save_mod_ledger("/data/instances", "/", "abc", empty_mod_ledger())
+        assert refused.is_err()
+        assert std.sys.Fs.read_text("/data/instances/abc/mods.json")? == "{corrupt"
+        assert !(std.sys.Fs.exists("/data/instances/abc/mods.json.tmp")?)
     }
 }

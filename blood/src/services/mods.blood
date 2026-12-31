@@ -2,8 +2,19 @@
 /// lives here, in the service every head calls, not in a view model or in
 /// the CLI dispatch: no head can reach mod operations without an active
 /// membership, and the refusal is the same structured `blu_required` error
-/// everywhere. The mod managers themselves (descriptor, generic, Unity,
-/// Unreal, remote catalogs) are not ported yet.
+/// everywhere, before any file is touched.
+///
+/// Local operations run on the ledger pipeline (the GUI's system in
+/// .NET), not the legacy per-engine managers the .NET CLI used: every
+/// installed file is recorded in `mods.json`, replaced game files are
+/// backed up under `mod-backups/<id>/`, conflicts with another enabled
+/// mod refuse before writing, and a failure mid-operation rolls the
+/// install tree back to its pre-images. Placement is the reduced rule
+/// set (BepInEx package, game-root mirror, Bethesda `Data`, Unreal paks,
+/// low-confidence `mods/<ModName>` fallback); the per-game address book
+/// (`GameModPathResolver`), descriptor games, loaders, profiles and the
+/// online providers are not ported — online operations still pass the
+/// gate first and then answer `not_ported`, never a fake success.
 namespace bluestar.services.mods
 
 /// Operations the mods service exposes. Each one is gated the same way.
@@ -15,6 +26,7 @@ pub enum ModOperation {
     Toggle
     Search
     Communities
+    Workshop
 }
 
 /// CLI verb of an operation (`mods list`, `mods install`, ...).
@@ -26,6 +38,7 @@ pub fn ModOperation.verb(operation: ModOperation) -> str {
         .Toggle => "toggle"
         .Search => "search"
         .Communities => "communities"
+        .Workshop => "workshop"
     }
 }
 
@@ -40,7 +53,7 @@ pub fn authorize(
 }
 
 test "every mod operation requires active BLU" {
-    let operations: Vec<ModOperation> = [.List, .Install, .Uninstall, .Toggle, .Search, .Communities]
+    let operations: Vec<ModOperation> = [.List, .Install, .Uninstall, .Toggle, .Search, .Communities, .Workshop]
     let free = bluestar.core.blu.BluMembership.none()
     for operation in operations {
         let refused = try authorize(free, operation)
@@ -58,4 +71,2110 @@ test "every mod operation requires active BLU" {
         authorize(active, operation)?
     }
     assert ModOperation.Install.verb() == "install"
+}
+
+/// One destination another enabled mod already owns.
+pub struct ModConflict {
+    pub relative_path: str
+    pub owner_mod_id: str
+}
+
+/// Structured service failure, shaped for the CLI envelope: stable `code`
+/// for scripts (`blu_required`, `needs_confirmation`, `conflict`,
+/// `unsupported_archive`, `not_ported`, ...), human `message`, and the
+/// details a head needs to render or retry. `blu_state` is set only for
+/// `blu_required`; `conflicts` only for `conflict`; `strategy` and
+/// `destinations` describe the refused plan for `needs_confirmation`.
+pub struct ModsError {
+    pub code: str
+    pub message: str
+    pub blu_state: Option<bluestar.core.blu.BluState>
+    pub conflicts: Vec<ModConflict>
+    pub strategy: Option<str>
+    pub destinations: Vec<str>
+}
+
+priv fn mods_error(code: str, message: str) -> ModsError {
+    ModsError {
+        code: code.clone(),
+        message: message.clone(),
+        blu_state: .None,
+        conflicts: [],
+        strategy: .None,
+        destinations: [],
+    }
+}
+
+/// The gate as a service error: identical code and message to the CLI's
+/// `RequireBlu`, so heads can forward it unchanged.
+priv fn gate(membership: bluestar.core.blu.BluMembership, operation: ModOperation) -> () fails { ModsError } {
+    match (try authorize(membership, operation)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            fail ModsError {
+                code: error.code.clone(),
+                message: error.message.clone(),
+                blu_state: .Some(error.state),
+                conflicts: [],
+                strategy: .None,
+                destinations: [],
+            }
+        }
+    }
+}
+
+/// Online operations (search, communities, workshop, provider installs)
+/// are not ported yet, but the gate still runs first: without BLU the
+/// answer is `blu_required`, exactly like the .NET CLI, and only an
+/// active member hears `not_ported`. The CLI wires its online commands
+/// to this until the providers land.
+pub fn authorize_not_ported(
+    membership: bluestar.core.blu.BluMembership,
+    operation: ModOperation,
+) -> () fails { ModsError } {
+    gate(membership, operation)?
+    fail mods_error(
+        "not_ported",
+        "Mods ${operation.verb()} is not ported to Blood yet.",
+    )
+}
+
+/// Everything a local operation needs, injected so tests run on MemFs:
+/// the membership snapshot (already verified by the caller), where the
+/// instance ledger lives, the game install folder, and the clock used
+/// for ledger timestamps.
+pub struct ModsContext {
+    pub membership: bluestar.core.blu.BluMembership
+    pub instances_root: str
+    pub separator: str
+    pub instance_id: str
+    pub install_path: str
+    pub now_unix: i64
+}
+
+/// One row of `list_mods`: a ledger mod (`managed`) or a legacy file or
+/// folder found in a known mods folder. Legacy ids are the entry name as
+/// it sits on disk (`.disabled` included); managed ids are ledger ids.
+pub struct ModListEntry {
+    pub id: str
+    pub name: str
+    pub version: Option<str>
+    pub is_enabled: bool
+    pub file_path: str
+    pub size_bytes: i64
+    pub managed: bool
+    pub strategy: Option<str>
+}
+
+/// A local install request. `mod_name` defaults to the source file or
+/// folder name without its extension; the ledger id is
+/// `local:<name in lowercase>`, so installing the same source again is
+/// an update. A low-confidence placement refuses with
+/// `needs_confirmation` unless `allow_low_confidence` is set.
+pub struct InstallRequest {
+    pub source_path: str
+    pub mod_name: Option<str>
+    pub allow_low_confidence: bool
+}
+
+pub struct InstallOutcome {
+    pub record: bluestar.storage.ModRecord
+    pub confidence: str
+    pub updated: bool
+}
+
+pub struct ToggleOutcome {
+    pub id: str
+    pub is_enabled: bool
+    pub managed: bool
+}
+
+pub struct UninstallOutcome {
+    pub id: str
+    pub managed: bool
+}
+
+priv fn join(separator: str, root: str, leaf: str) -> str {
+    if root.len() == 0 {
+        return leaf.clone()
+    }
+    if root.ends_with(separator) {
+        return "${root}${leaf}"
+    }
+    "${root}${separator}${leaf}"
+}
+
+/// Joins a `/`-separated relative path under `root`. Every segment is
+/// validated first, so the result cannot escape `root`: no empty, `.` or
+/// `..` segments, no drive or separator characters inside a segment.
+priv fn join_relative(
+    separator: str,
+    root: str,
+    relative: str,
+) -> str fails { ModsError } {
+    let path = root.clone()
+    for segment in relative.split("/") {
+        if segment.len() == 0 || segment == "." || segment == ".."
+            || segment.contains("\\") || segment.contains(":") {
+            fail mods_error(
+                "unsafe_path",
+                "Refusing mod path outside the install folder: '${relative}'.",
+            )
+        }
+        path = join(separator, path, segment)
+    }
+    move path
+}
+
+priv fn lower(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+priv fn eq_ci(left: str, right: str) -> bool {
+    lower(left) == lower(right)
+}
+
+/// Relative paths compare case-insensitively with either separator, the
+/// way the .NET transaction compares destinations on Windows.
+priv fn rel_key(relative: str) -> str {
+    lower(relative.replace("\\", "/"))
+}
+
+priv fn base_name(path: str) -> str {
+    let trimmed = path.clone()
+    loop {
+        if trimmed.len() > 1
+            && (trimmed.ends_with("/") || trimmed.ends_with("\\")) {
+            trimmed = trimmed[0..trimmed.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    let name = trimmed.clone()
+    for separator in ["/", "\\"] {
+        let parts = name.split(separator)
+        if parts.len() > 1 {
+            name = parts[parts.len() - 1].clone()
+        }
+    }
+    move name
+}
+
+priv fn stem_of(name: str) -> str {
+    let dot: i64 = -1
+    for i in 0..name.len() {
+        if name.byte(i) == 46 && i > 0 {
+            dot = i.to_i64()
+        }
+    }
+    if dot > 0 {
+        return name[0..dot.to_u64()].clone()
+    }
+    name.clone()
+}
+
+priv fn extension_of(name: str) -> str {
+    let dot: i64 = -1
+    for i in 0..name.len() {
+        if name.byte(i) == 46 {
+            dot = i.to_i64()
+        }
+    }
+    if dot >= 0 {
+        return lower(name[dot.to_u64()..name.len()].clone())
+    }
+    ""
+}
+
+priv fn instance_dir(context: ModsContext) -> str {
+    join(context.separator, context.instances_root, context.instance_id)
+}
+
+/// Folder name for a mod id under `mod-backups/` and `mods-disabled/`:
+/// `:` becomes `_`, anything else unsafe becomes `_` too (`safeId`).
+priv fn safe_id(mod_id: str) -> str {
+    let out = ""
+    for i in 0..mod_id.len() {
+        let byte = mod_id.byte(i)
+        let ok = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122) || byte == 45 || byte == 95 || byte == 46
+        out.push_byte((if ok { byte } else { 95 }) & 127)
+    }
+    move out
+}
+
+priv fn backup_path(
+    context: ModsContext,
+    mod_id: str,
+    relative: str,
+) -> str fails { ModsError } {
+    let root = join(
+        context.separator,
+        join(context.separator, instance_dir(context), "mod-backups"),
+        safe_id(mod_id),
+    )
+    join_relative(context.separator, root, relative)?
+}
+
+priv fn load_ledger(
+    context: ModsContext,
+) -> bluestar.storage.ModLedgerRecord needs { std.sys.Fs } fails { ModsError } {
+    let loaded = bluestar.storage.load_mod_ledger(
+        context.instances_root,
+        context.separator,
+        context.instance_id,
+    )
+    if loaded.warning is .Some(warning) {
+        fail mods_error(
+            "ledger_corrupt",
+            "The mod ledger cannot be read and will not be overwritten: ${warning}",
+        )
+    }
+    move loaded.ledger
+}
+
+priv fn save_ledger(
+    context: ModsContext,
+    ledger: bluestar.storage.ModLedgerRecord,
+) needs { std.sys.Fs } fails { ModsError } {
+    match (try bluestar.storage.save_mod_ledger(
+        context.instances_root,
+        context.separator,
+        context.instance_id,
+        ledger,
+    )) {
+        .Ok(_) => {}
+        .Err(error) => fail mods_error("ledger_write_failed", error.message)
+    }
+}
+
+priv fn find_mod(
+    ledger: bluestar.storage.ModLedgerRecord,
+    mod_id: str,
+) -> Option<bluestar.storage.ModRecord> {
+    for i in 0..ledger.mods.len() {
+        if eq_ci(ledger.mods[i].id, mod_id) {
+            return .Some(ledger.mods[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn sha256_hex(data: Vec<u8>) -> str {
+    std.enc.hex_32(std.crypto.sha256(data.view_of()))
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(value) => value
+        .Err(_) => false
+    }
+}
+
+priv fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => stat.kind is .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ModsError } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => bytes
+        .Err(error) => fail mods_error("io_error", "Cannot read '${path}': ${error}")
+    }
+}
+
+priv fn write_bytes(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { ModsError } {
+    match (try std.sys.Fs.write(path, bytes)) {
+        .Ok(_) => {}
+        .Err(error) => fail mods_error("io_error", "Cannot write '${path}': ${error}")
+    }
+}
+
+priv fn remove_path(path: str) needs { std.sys.Fs } fails { ModsError } {
+    match (try std.sys.Fs.remove_tree(path)) {
+        .Ok(_) => {}
+        .Err(error) => fail mods_error("io_error", "Cannot remove '${path}': ${error}")
+    }
+}
+
+priv fn rename_path(from: str, to: str) needs { std.sys.Fs } fails { ModsError } {
+    match (try std.sys.Fs.rename(from, to)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            fail mods_error("io_error", "Cannot move '${from}' to '${to}': ${error}")
+        }
+    }
+}
+
+/// One path's pre-image inside a transaction.
+priv struct PreImage {
+    path: str
+    existed: bool
+    bytes: Vec<u8>
+}
+
+/// In-memory journal over every path an operation may touch, the reduced
+/// counterpart of `ModFileTransaction`: snapshot before first touch,
+/// roll back by restoring pre-images and removing created directories
+/// that end up empty. Pre-images live in memory (zip staging already
+/// does), so very large replaced files cost RAM; the .NET journal on
+/// disk is the known upgrade if that ever matters.
+priv struct Tx {
+    separator: str
+    images: Vec<PreImage>
+    created_dirs: Vec<str>
+}
+
+priv fn tx_new(separator: str) -> Tx {
+    Tx { separator: separator.clone(), images: [], created_dirs: [] }
+}
+
+priv fn tx_snapshot(mut tx: Tx, path: str) needs { std.sys.Fs } fails { ModsError } {
+    for i in 0..tx.images.len() {
+        if tx.images[i].path == path {
+            return
+        }
+    }
+    if path_exists(path) {
+        if is_directory(path) {
+            fail mods_error(
+                "io_error",
+                "Expected a file but found a folder: '${path}'.",
+            )
+        }
+        tx.images.push(PreImage { path: path.clone(), existed: true, bytes: read_bytes(path)? })
+    } else {
+        tx.images.push(PreImage { path: path.clone(), existed: false, bytes: [] })
+    }
+}
+
+/// Creates `directory` and missing parents, remembering which ones this
+/// transaction created so rollback and uninstall can remove them again
+/// (only while empty). Returns the created relative directories when
+/// `relative_root` is given, for the ledger's `createdDirectories`.
+priv fn tx_make_dir_all(
+    mut tx: Tx,
+    directory: str,
+) needs { std.sys.Fs } fails { ModsError } {
+    if path_exists(directory) {
+        if is_directory(directory) {
+            return
+        }
+        fail mods_error("io_error", "Expected a folder but found a file: '${directory}'.")
+    }
+    // Record missing ancestors, shallowest first.
+    let missing: Vec<str> = []
+    let current = directory.clone()
+    loop {
+        if path_exists(current) || current.len() == 0 {
+            break
+        }
+        missing.push(current.clone())
+        let parent = parent_of(tx.separator, current)
+        if parent == current {
+            break
+        }
+        current = parent
+    }
+    match (try std.sys.Fs.make_dir_all(directory)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            fail mods_error("io_error", "Cannot create '${directory}': ${error}")
+        }
+    }
+    let i = missing.len()
+    loop {
+        if i == 0 {
+            break
+        }
+        i -= 1
+        tx.created_dirs.push(missing[i].clone())
+    }
+}
+
+priv fn parent_of(separator: str, path: str) -> str {
+    let trimmed = path.clone()
+    loop {
+        if trimmed.len() > 1 && trimmed.ends_with(separator) {
+            trimmed = trimmed[0..trimmed.len() - separator.len()].clone()
+        } else {
+            break
+        }
+    }
+    let cut: i64 = -1
+    for i in 0..trimmed.len() {
+        if trimmed[i..i + 1] == separator {
+            cut = i.to_i64()
+        }
+    }
+    if cut <= 0 {
+        return trimmed.clone()
+    }
+    trimmed[0..cut.to_u64()].clone()
+}
+
+priv fn tx_write(
+    mut tx: Tx,
+    path: str,
+    bytes: Vec<u8>,
+) needs { std.sys.Fs } fails { ModsError } {
+    tx_snapshot(mut tx, path)?
+    tx_make_dir_all(mut tx, parent_of(tx.separator, path))?
+    write_bytes(path, bytes)?
+}
+
+priv fn tx_remove(mut tx: Tx, path: str) needs { std.sys.Fs } fails { ModsError } {
+    tx_snapshot(mut tx, path)?
+    if path_exists(path) {
+        remove_path(path)?
+    }
+}
+
+priv fn tx_rename(
+    mut tx: Tx,
+    from: str,
+    to: str,
+) needs { std.sys.Fs } fails { ModsError } {
+    tx_snapshot(mut tx, from)?
+    tx_snapshot(mut tx, to)?
+    tx_make_dir_all(mut tx, parent_of(tx.separator, to))?
+    if path_exists(to) {
+        remove_path(to)?
+    }
+    rename_path(from, to)?
+}
+
+/// Restores every pre-image and removes created directories that are
+/// empty again. Best effort per path: rollback must not stop halfway
+/// because one restore failed.
+priv fn tx_rollback(tx: Tx) needs { std.sys.Fs } {
+    for i in 0..tx.images.len() {
+        let image = tx.images[i].clone()
+        if image.existed {
+            match (try std.sys.Fs.make_dir_all(parent_of(tx.separator, image.path))) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            match (try std.sys.Fs.write(image.path, image.bytes)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        } else {
+            match (try std.sys.Fs.remove_tree(image.path)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+    remove_empty_dirs(tx.separator, tx.created_dirs)
+}
+
+priv fn remove_empty_dirs(separator: str, dirs: Vec<str>) needs { std.sys.Fs } {
+    let _ = separator
+    // Deepest first: longer paths before their parents.
+    let ordered = dirs.clone()
+    let i: u64 = 0
+    loop {
+        if i >= ordered.len() {
+            break
+        }
+        let j = i + 1
+        loop {
+            if j >= ordered.len() {
+                break
+            }
+            if ordered[j].len() > ordered[i].len() {
+                let swap = ordered[i].clone()
+                ordered[i] = ordered[j].clone()
+                ordered[j] = swap
+            }
+            j += 1
+        }
+        i += 1
+    }
+    for dir in ordered {
+        match (try std.sys.Fs.list(dir)) {
+            .Ok(entries) => {
+                if entries.len() == 0 {
+                    match (try std.sys.Fs.remove(dir)) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+}
+
+priv struct StagedFile {
+    relative: str
+    bytes: Vec<u8>
+}
+
+priv fn collect_folder(
+    separator: str,
+    root: str,
+    relative: str,
+    depth: u64,
+    mut out: Vec<StagedFile>,
+) needs { std.sys.Fs } fails { ModsError } {
+    if depth > 32 {
+        fail mods_error("invalid_source", "Mod folder is nested too deep: '${root}'.")
+    }
+    let directory = if relative.len() == 0 {
+        root.clone()
+    } else {
+        join_relative(separator, root, relative)?
+    }
+    let entries = match (try std.sys.Fs.list(directory)) {
+        .Ok(value) => value
+        .Err(error) => {
+            fail mods_error("io_error", "Cannot list '${directory}': ${error}")
+        }
+    }
+    for entry in entries {
+        let child_relative = if relative.len() == 0 {
+            entry.name.clone()
+        } else {
+            "${relative}/${entry.name}"
+        }
+        if entry.kind is .Dir {
+            collect_folder(separator, root, child_relative, depth + 1, mut out)?
+        } else if entry.kind is .File {
+            let path = join_relative(separator, root, child_relative)?
+            out.push(StagedFile { relative: child_relative, bytes: read_bytes(path)? })
+        } else {
+            fail mods_error(
+                "unsafe_path",
+                "Refusing to install a link or special file: '${child_relative}'.",
+            )
+        }
+    }
+}
+
+priv fn zip_options() -> zip.Options {
+    zip.Options {
+        max_entries: 100000,
+        max_archive_bytes: 64 * 1024 * 1024 * 1024,
+        max_entry_bytes: 64 * 1024 * 1024 * 1024,
+        max_inflated_bytes: 256 * 1024 * 1024 * 1024,
+        max_inflate_bytes: 64 * 1024 * 1024 * 1024,
+    }
+}
+
+/// Reads a local source into staged files: a folder as-is, a `.zip`
+/// extracted in memory with every entry validated before anything is
+/// used (Zip-Slip entries refuse the whole package), any other file as
+/// a single payload file. `rar`/`7z`/`tar` family archives have no
+/// extractor in Blood yet and answer `unsupported_archive` instead of
+/// installing garbage.
+priv fn stage_source(
+    context: ModsContext,
+    source_path: str,
+) -> Vec<StagedFile> needs { std.sys.Fs } fails { ModsError } {
+    let stat = match (try std.sys.Fs.stat(source_path)) {
+        .Ok(value) => value
+        .Err(_) => {
+            fail mods_error("file_not_found", "Mod source not found: '${source_path}'.")
+        }
+    }
+    if stat.kind is .Dir {
+        let files: Vec<StagedFile> = []
+        collect_folder(context.separator, source_path, "", 0, mut files)?
+        return move files
+    }
+    if !(stat.kind is .File) {
+        fail mods_error("invalid_source", "Mod source is not a file or folder: '${source_path}'.")
+    }
+    let name = base_name(source_path)
+    let extension = extension_of(name)
+    if extension == ".rar" || extension == ".7z" || extension == ".tar"
+        || extension == ".gz" || extension == ".tgz" || extension == ".bz2"
+        || extension == ".xz" {
+        fail mods_error(
+            "unsupported_archive",
+            "Archive format '${extension}' is not supported yet; extract it or use a .zip.",
+        )
+    }
+    if extension != ".zip" {
+        return [StagedFile { relative: name, bytes: read_bytes(source_path)? }]
+    }
+    let bytes = read_bytes(source_path)?
+    let options = zip_options()
+    let archive = match (try zip.Archive.from_bytes_with(bytes.view_of(), options)) {
+        .Ok(value) => value
+        .Err(error) => {
+            fail mods_error("invalid_archive", "Not a valid zip archive: ${error}")
+        }
+    }
+    let entries = archive.entries()
+    for entry in entries {
+        if !bluestar.downloads.runner.entry_path_is_safe(entry.path) {
+            fail mods_error(
+                "unsafe_path",
+                "Blocked unsafe Zip-Slip entry path: ${entry.path}",
+            )
+        }
+    }
+    let files: Vec<StagedFile> = []
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        if entry.path.ends_with("/") || entry.path.ends_with("\\") {
+            continue
+        }
+        let segments: Vec<str> = []
+        for segment in entry.path.split("/") {
+            for part in segment.split("\\") {
+                if part.len() > 0 && part != "." {
+                    segments.push(part.clone())
+                }
+            }
+        }
+        if segments.len() == 0 {
+            continue
+        }
+        let data = match (try archive.bytes_at(i, options)) {
+            .Ok(value) => value
+            .Err(error) => {
+                fail mods_error(
+                    "invalid_archive",
+                    "Cannot extract '${entry.path}': ${error}",
+                )
+            }
+        }
+        files.push(StagedFile {
+            relative: std.text.join(segments, "/"),
+            bytes: data,
+        })
+    }
+    move files
+}
+
+priv fn is_root_metadata(relative: str) -> bool {
+    if relative.contains("/") {
+        return false
+    }
+    let name = lower(relative)
+    name == "manifest.json" || name == "icon.png"
+        || name.starts_with("readme") || name.starts_with("changelog")
+        || name.starts_with("license")
+}
+
+/// Drops root metadata, then unwraps up to three single wrapper folders
+/// that do not exist in the game (`MyMod-1.2/...`), dropping the new
+/// root's metadata again after each unwrap. Known layout folders
+/// (`BepInEx`, `Data`, `plugins`, ...) are never unwrapped.
+priv fn unwrap_and_clean(
+    context: ModsContext,
+    staged: Vec<StagedFile>,
+) -> Vec<StagedFile> needs { std.sys.Fs } {
+    let files = staged.clone()
+    let depth: u64 = 0
+    loop {
+        let kept: Vec<StagedFile> = []
+        for file in files {
+            if !is_root_metadata(file.relative) {
+                kept.push(file.clone())
+            }
+        }
+        files = kept
+        if depth >= 3 || files.len() == 0 {
+            break
+        }
+        let wrapper: Option<str> = .None
+        let single = true
+        for file in files {
+            let parts = file.relative.split("/")
+            if parts.len() < 2 {
+                single = false
+            } else if wrapper is .None {
+                wrapper = .Some(parts[0].clone())
+            } else if !eq_ci(wrapper ?? "", parts[0]) {
+                single = false
+            }
+        }
+        if !single || wrapper is .None {
+            break
+        }
+        let folder = wrapper ?? ""
+        let known = ["bepinex", "data", "content", "mods", "plugins", "patchers",
+            "monomod", "config", "core", "melonloader"]
+        let is_known = false
+        for name in known {
+            if eq_ci(folder, name) {
+                is_known = true
+            }
+        }
+        if is_known {
+            break
+        }
+        if is_directory(join(context.separator, context.install_path, folder)) {
+            break
+        }
+        let unwrapped: Vec<StagedFile> = []
+        for file in files {
+            let parts = file.relative.split("/")
+            let rest: Vec<str> = []
+            for i in 1..parts.len() {
+                rest.push(parts[i].clone())
+            }
+            unwrapped.push(StagedFile {
+                relative: std.text.join(rest, "/"),
+                bytes: file.bytes.clone(),
+            })
+        }
+        files = unwrapped
+        depth += 1
+    }
+    move files
+}
+
+priv struct Placement {
+    strategy: str
+    confidence: str
+    reason: str
+    destinations: Vec<str>
+}
+
+priv fn top_folders(files: Vec<StagedFile>) -> Vec<str> {
+    let folders: Vec<str> = []
+    for file in files {
+        let parts = file.relative.split("/")
+        if parts.len() > 1 {
+            let seen = false
+            for folder in folders {
+                if eq_ci(folder, parts[0]) {
+                    seen = true
+                }
+            }
+            if !seen {
+                folders.push(parts[0].clone())
+            }
+        }
+    }
+    move folders
+}
+
+priv fn has_extension(files: Vec<StagedFile>, extensions: Vec<str>) -> bool {
+    for file in files {
+        let extension = extension_of(base_name(file.relative))
+        for wanted in extensions {
+            if extension == wanted {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn all_extensions(files: Vec<StagedFile>, extensions: Vec<str>) -> bool {
+    if files.len() == 0 {
+        return false
+    }
+    for file in files {
+        let extension = extension_of(base_name(file.relative))
+        let matched = false
+        for wanted in extensions {
+            if extension == wanted {
+                matched = true
+            }
+        }
+        if !matched {
+            return false
+        }
+    }
+    true
+}
+
+priv fn dir_exists(context: ModsContext, relative: str) -> bool needs { std.sys.Fs } {
+    match (try join_relative(context.separator, context.install_path, relative)) {
+        .Ok(path) => is_directory(path)
+        .Err(_) => false
+    }
+}
+
+/// Bounded search for a `Content/Paks` folder (or any `Paks`) within
+/// four levels of the install root, returned relative with `/`.
+priv fn find_paks(
+    context: ModsContext,
+    relative: str,
+    depth: u64,
+) -> Option<str> needs { std.sys.Fs } {
+    if depth > 4 {
+        return .None
+    }
+    let directory = if relative.len() == 0 {
+        context.install_path.clone()
+    } else {
+        match (try join_relative(context.separator, context.install_path, relative)) {
+            .Ok(path) => path
+            .Err(_) => return .None
+        }
+    }
+    let entries = match (try std.sys.Fs.list(directory)) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    for entry in entries {
+        if entry.kind is .Dir && eq_ci(entry.name, "Paks") {
+            if relative.len() == 0 {
+                return .Some(entry.name.clone())
+            }
+            return .Some("${relative}/${entry.name}")
+        }
+    }
+    for entry in entries {
+        if entry.kind is .Dir {
+            let child = if relative.len() == 0 {
+                entry.name.clone()
+            } else {
+                "${relative}/${entry.name}"
+            }
+            let found = find_paks(context, child, depth + 1)
+            if found is .Some(_) {
+                return found
+            }
+        }
+    }
+    .None
+}
+
+priv fn game_has_bethesda_data(context: ModsContext) -> bool needs { std.sys.Fs } {
+    if !dir_exists(context, "Data") {
+        return false
+    }
+    let data_dir = match (try join_relative(context.separator, context.install_path, "Data")) {
+        .Ok(path) => path
+        .Err(_) => return false
+    }
+    match (try std.sys.Fs.list(data_dir)) {
+        .Ok(entries) => {
+            for entry in entries {
+                if entry.kind is .File && extension_of(entry.name) == ".esm" {
+                    return true
+                }
+            }
+            false
+        }
+        .Err(_) => false
+    }
+}
+
+/// The reduced placement rules, in order: a package carrying `BepInEx/`
+/// mirrors the game root; a BepInEx package shape (`plugins/`,
+/// `patchers/`, `monomod/`, `config/`, `core/`) maps into `BepInEx/`
+/// with per-mod subfolders except shared `config`/`core`; Bethesda
+/// plugins/assets go to `Data/` when the game has `Data/*.esm`; Unreal
+/// pak files flatten into `Paks/~mods`; a loose `.dll` with BepInEx
+/// installed goes to `BepInEx/plugins/<ModName>`; top folders that all
+/// already exist in the game mirror the root; anything else is the
+/// low-confidence `mods/<ModName>` fallback that needs confirmation.
+priv fn place(
+    context: ModsContext,
+    mod_name: str,
+    files: Vec<StagedFile>,
+) -> Placement needs { std.sys.Fs } {
+    let folders = top_folders(files)
+    let destinations: Vec<str> = []
+    let has_bepinex_folder = false
+    for folder in folders {
+        if eq_ci(folder, "BepInEx") {
+            has_bepinex_folder = true
+        }
+    }
+    if has_bepinex_folder {
+        for file in files {
+            destinations.push(file.relative.clone())
+        }
+        return Placement {
+            strategy: "GameRoot",
+            confidence: "High",
+            reason: "The package mirrors the game folder.",
+            destinations: destinations,
+        }
+    }
+    let bepinex_subfolders = ["plugins", "patchers", "monomod", "config", "core"]
+    if folders.len() > 0 {
+        let all_bepinex = true
+        for folder in folders {
+            let matched = false
+            for wanted in bepinex_subfolders {
+                if eq_ci(folder, wanted) {
+                    matched = true
+                }
+            }
+            if !matched {
+                all_bepinex = false
+            }
+        }
+        if all_bepinex {
+            for file in files {
+                let parts = file.relative.split("/")
+                if parts.len() > 1 {
+                    let folder = lower(parts[0])
+                    let rest: Vec<str> = []
+                    for i in 1..parts.len() {
+                        rest.push(parts[i].clone())
+                    }
+                    if folder == "config" || folder == "core" {
+                        destinations.push("BepInEx/${folder}/${std.text.join(rest, "/")}")
+                    } else {
+                        destinations.push(
+                            "BepInEx/${folder}/${mod_name}/${std.text.join(rest, "/")}",
+                        )
+                    }
+                } else {
+                    destinations.push("BepInEx/plugins/${mod_name}/${file.relative}")
+                }
+            }
+            return Placement {
+                strategy: "BepInExPackage",
+                confidence: "High",
+                reason: "BepInEx package layout.",
+                destinations: destinations,
+            }
+        }
+    }
+    if game_has_bethesda_data(context) {
+        let plugin = has_extension(files, [".esp", ".esm", ".esl", ".bsa", ".ba2"])
+        let data_folders = ["meshes", "textures", "scripts", "sound", "music",
+            "interface", "materials", "shaders", "strings", "video", "lodsettings",
+            "grass", "trees", "actors", "animations", "seq", "dialogueviews"]
+        let only_data = folders.len() > 0
+        for folder in folders {
+            let matched = eq_ci(folder, "Data")
+            for wanted in data_folders {
+                if eq_ci(folder, wanted) {
+                    matched = true
+                }
+            }
+            if !matched {
+                only_data = false
+            }
+        }
+        if plugin || only_data {
+            for file in files {
+                let parts = file.relative.split("/")
+                if parts.len() > 1 && eq_ci(parts[0], "Data") {
+                    destinations.push(file.relative.clone())
+                } else {
+                    destinations.push("Data/${file.relative}")
+                }
+            }
+            return Placement {
+                strategy: "BethesdaData",
+                confidence: if plugin { "High" } else { "Medium" },
+                reason: "Creation Engine plugins and assets go into Data.",
+                destinations: destinations,
+            }
+        }
+    }
+    if all_extensions(files, [".pak", ".ucas", ".utoc"]) {
+        let paks = find_paks(context, "", 0)
+        for file in files {
+            let name = base_name(file.relative)
+            if paks is .Some(found) {
+                destinations.push("${found}/~mods/${name}")
+            } else {
+                destinations.push("Content/Paks/~mods/${name}")
+            }
+        }
+        return Placement {
+            strategy: "UnrealPaks",
+            confidence: if paks is .Some(_) { "High" } else { "Low" },
+            reason: "Unreal Engine pak mods load from Paks/~mods.",
+            destinations: destinations,
+        }
+    }
+    if has_extension(files, [".dll"]) && dir_exists(context, "BepInEx") {
+        for file in files {
+            destinations.push("BepInEx/plugins/${mod_name}/${file.relative}")
+        }
+        return Placement {
+            strategy: "BepInExPackage",
+            confidence: "High",
+            reason: "Unity plugin for BepInEx.",
+            destinations: destinations,
+        }
+    }
+    if folders.len() > 0 {
+        let all_exist = true
+        for folder in folders {
+            if !dir_exists(context, folder) {
+                all_exist = false
+            }
+        }
+        if all_exist {
+            for file in files {
+                destinations.push(file.relative.clone())
+            }
+            return Placement {
+                strategy: "GameRoot",
+                confidence: "High",
+                reason: "The package folders match folders that already exist in the game.",
+                destinations: destinations,
+            }
+        }
+    }
+    let mods_folder = if dir_exists(context, "Mods") { "Mods" } else { "mods" }
+    for file in files {
+        destinations.push("${mods_folder}/${mod_name}/${file.relative}")
+    }
+    Placement {
+        strategy: "ModsFolder",
+        confidence: "Low",
+        reason: "Could not tell where this mod belongs. Check the destination before installing.",
+        destinations: destinations,
+    }
+}
+
+priv fn validate_context(context: ModsContext) -> () fails { ModsError } {
+    if context.install_path.trim().len() == 0 {
+        fail mods_error("invalid_instance", "The instance has no install path.")
+    }
+    let id = context.instance_id
+    if id.len() == 0 || id == "." || id == ".." || id.contains("/")
+        || id.contains("\\") || id.contains(":") {
+        fail mods_error("invalid_instance", "Invalid instance id: '${id}'.")
+    }
+}
+
+priv fn conflicts_for(
+    ledger: bluestar.storage.ModLedgerRecord,
+    exclude_mod_id: str,
+    destinations: Vec<str>,
+) -> Vec<ModConflict> {
+    let conflicts: Vec<ModConflict> = []
+    for destination in destinations {
+        for i in 0..ledger.mods.len() {
+            let owner = ledger.mods[i].clone()
+            if !owner.is_enabled || eq_ci(owner.id, exclude_mod_id) {
+                continue
+            }
+            for j in 0..owner.files.len() {
+                if rel_key(owner.files[j].relative_path) == rel_key(destination) {
+                    conflicts.push(ModConflict {
+                        relative_path: destination.clone(),
+                        owner_mod_id: owner.id.clone(),
+                    })
+                }
+            }
+        }
+    }
+    move conflicts
+}
+
+priv struct PlannedFile {
+    staged: StagedFile
+    destination: str
+}
+
+priv fn sort_planned(mut planned: Vec<PlannedFile>) {
+    let i: u64 = 0
+    loop {
+        if i >= planned.len() {
+            break
+        }
+        let j = i + 1
+        loop {
+            if j >= planned.len() {
+                break
+            }
+            if rel_key(planned[j].destination) < rel_key(planned[i].destination) {
+                let swap = planned[i].clone()
+                planned[i] = planned[j].clone()
+                planned[j] = swap
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+priv fn relative_under(separator: str, root: str, path: str) -> Option<str> {
+    let prefix = if root.ends_with(separator) {
+        root.clone()
+    } else {
+        "${root}${separator}"
+    }
+    if !path.starts_with(prefix) {
+        return .None
+    }
+    .Some(path[prefix.len()..path.len()].clone().replace(separator, "/"))
+}
+
+priv fn apply_install(
+    mut tx: Tx,
+    context: ModsContext,
+    mod_id: str,
+    mod_name: str,
+    placement: Placement,
+    planned: Vec<PlannedFile>,
+    ledger: bluestar.storage.ModLedgerRecord,
+    existing: Option<bluestar.storage.ModRecord>,
+) -> InstallOutcome needs { std.sys.Fs } fails { ModsError } {
+    let file_records: Vec<bluestar.storage.ModFileRecord> = []
+    for item in planned {
+        let destination = item.destination.clone()
+        let dest_path = join_relative(context.separator, context.install_path, destination)?
+        let backup = backup_path(context, mod_id, destination)?
+        tx_snapshot(mut tx, dest_path)?
+        tx_snapshot(mut tx, backup)?
+        let old_file: Option<bluestar.storage.ModFileRecord> = .None
+        if existing is .Some(record) {
+            for i in 0..record.files.len() {
+                if rel_key(record.files[i].relative_path) == rel_key(destination) {
+                    old_file = .Some(record.files[i].clone())
+                }
+            }
+        }
+        let replaced = if old_file is .Some(old) {
+            old.replaced_existing
+        } else {
+            path_exists(dest_path)
+        }
+        if replaced && old_file is .None && !path_exists(backup) {
+            // First original wins: an existing backup is never replaced.
+            tx_write(mut tx, backup, read_bytes(dest_path)?)?
+        }
+        tx_write(mut tx, dest_path, item.staged.bytes)?
+        file_records.push(bluestar.storage.ModFileRecord {
+            relative_path: destination,
+            size_bytes: item.staged.bytes.len().to_i64(),
+            sha256: sha256_hex(item.staged.bytes),
+            replaced_existing: replaced,
+        })
+    }
+    // Update: files the new version no longer carries disappear,
+    // restoring whatever they had replaced.
+    if existing is .Some(record) {
+        for i in 0..record.files.len() {
+            let old = record.files[i].clone()
+            let still_present = false
+            for item in planned {
+                if rel_key(item.destination) == rel_key(old.relative_path) {
+                    still_present = true
+                }
+            }
+            if still_present {
+                continue
+            }
+            let dest_path = join_relative(
+                context.separator,
+                context.install_path,
+                old.relative_path.replace("\\", "/"),
+            )?
+            let backup = backup_path(
+                context,
+                mod_id,
+                old.relative_path.replace("\\", "/"),
+            )?
+            tx_snapshot(mut tx, dest_path)?
+            tx_snapshot(mut tx, backup)?
+            if path_exists(dest_path) {
+                tx_remove(mut tx, dest_path)?
+            }
+            if old.replaced_existing && path_exists(backup) {
+                tx_write(mut tx, dest_path, read_bytes(backup)?)?
+                tx_remove(mut tx, backup)?
+            }
+        }
+    }
+    let created_directories: Vec<str> = []
+    if existing is .Some(record) {
+        for relative in record.created_directories {
+            created_directories.push(relative.replace("\\", "/"))
+        }
+    }
+    for dir in tx.created_dirs {
+        if relative_under(context.separator, context.install_path, dir) is .Some(relative) {
+            let seen = false
+            for existing_dir in created_directories {
+                if rel_key(existing_dir) == rel_key(relative) {
+                    seen = true
+                }
+            }
+            if !seen {
+                created_directories.push(relative)
+            }
+        }
+    }
+    let now = bluestar.storage.timestamp_from_unix_utc(context.now_unix)
+    let record = bluestar.storage.ModRecord {
+        id: mod_id.clone(),
+        name: mod_name.clone(),
+        source: bluestar.storage.ModSourceRecord {
+            provider: "local",
+            remote_id: mod_name.clone(),
+            version: .None,
+            file_id: .None,
+            page_url: .None,
+            icon_url: .None,
+        },
+        strategy: placement.strategy.clone(),
+        is_enabled: true,
+        installed_at: if existing is .Some(old) {
+            old.installed_at.clone()
+        } else {
+            now.clone()
+        },
+        updated_at: now,
+        files: file_records,
+        created_directories: created_directories,
+        dependencies: [],
+    }
+    let updated_ledger = ledger.clone()
+    let replaced_in_ledger = false
+    for i in 0..updated_ledger.mods.len() {
+        if eq_ci(updated_ledger.mods[i].id, mod_id) {
+            updated_ledger.mods[i] = record.clone()
+            replaced_in_ledger = true
+        }
+    }
+    if !replaced_in_ledger {
+        updated_ledger.mods.push(record.clone())
+    }
+    save_ledger(context, updated_ledger)?
+    InstallOutcome {
+        record: record,
+        confidence: placement.confidence.clone(),
+        updated: existing is .Some(_),
+    }
+}
+
+/// Installs a local file, folder or `.zip` behind the BLU gate, or
+/// updates the same source in place when it is already installed
+/// (keeping `installedAt`, dropping files the new version no longer
+/// carries, refusing while the mod is disabled). Nothing is written
+/// when the gate, placement confirmation or a conflict refuses, and a
+/// failure mid-write rolls the install tree and backups back.
+pub fn install_local(
+    context: ModsContext,
+    request: InstallRequest,
+) -> InstallOutcome needs { std.sys.Fs } fails { ModsError } {
+    gate(context.membership, .Install)?
+    validate_context(context)?
+    let mod_name = match request.mod_name {
+        .Some(name) => name.trim().clone()
+        .None => stem_of(base_name(request.source_path))
+    }
+    if mod_name.len() == 0 || mod_name.contains("/") || mod_name.contains("\\")
+        || mod_name.contains(":") || mod_name == "." || mod_name == ".." {
+        fail mods_error("invalid_source", "Invalid mod name: '${mod_name}'.")
+    }
+    let staged = unwrap_and_clean(context, stage_source(context, request.source_path)?)
+    if staged.len() == 0 {
+        fail mods_error(
+            "empty_package",
+            "The mod package contains no installable files.",
+        )
+    }
+    let placement = place(context, mod_name, staged)
+    if placement.confidence == "Low" && !request.allow_low_confidence {
+        fail ModsError {
+            code: "needs_confirmation",
+            message: placement.reason.clone(),
+            blu_state: .None,
+            conflicts: [],
+            strategy: .Some(placement.strategy.clone()),
+            destinations: placement.destinations.clone(),
+        }
+    }
+    let planned: Vec<PlannedFile> = []
+    for i in 0..staged.len() {
+        let destination = placement.destinations[i].clone()
+        let _ = join_relative(context.separator, context.install_path, destination)?
+        for j in 0..planned.len() {
+            if rel_key(planned[j].destination) == rel_key(destination) {
+                fail mods_error(
+                    "invalid_package",
+                    "The mod package writes '${destination}' twice.",
+                )
+            }
+        }
+        planned.push(PlannedFile { staged: staged[i].clone(), destination: destination })
+    }
+    sort_planned(mut planned)
+    let ledger = load_ledger(context)?
+    let mod_id = "local:${lower(mod_name)}"
+    let existing = find_mod(ledger, mod_id)
+    if existing is .Some(record) && !record.is_enabled {
+        fail mods_error(
+            "mod_disabled",
+            "Enable the mod before updating it.",
+        )
+    }
+    let destinations: Vec<str> = []
+    for item in planned {
+        destinations.push(item.destination.clone())
+    }
+    let conflicts = conflicts_for(ledger, mod_id, destinations)
+    if conflicts.len() > 0 {
+        fail ModsError {
+            code: "conflict",
+            message: "Another enabled mod already owns a destination file.",
+            blu_state: .None,
+            conflicts: conflicts,
+            strategy: .None,
+            destinations: [],
+        }
+    }
+    let tx = tx_new(context.separator)
+    match (try apply_install(
+        mut tx,
+        context,
+        mod_id,
+        mod_name,
+        placement,
+        planned,
+        ledger,
+        existing,
+    )) {
+        .Ok(outcome) => outcome
+        .Err(error) => {
+            tx_rollback(tx)
+            fail error
+        }
+    }
+}
+
+/// Updates an already-installed local mod from a new copy of its source.
+/// Same pipeline as `install_local`, but a mod that is not installed is
+/// `not_found` instead of a fresh install.
+pub fn update_local(
+    context: ModsContext,
+    request: InstallRequest,
+) -> InstallOutcome needs { std.sys.Fs } fails { ModsError } {
+    gate(context.membership, .Install)?
+    validate_context(context)?
+    let mod_name = match request.mod_name {
+        .Some(name) => name.trim().clone()
+        .None => stem_of(base_name(request.source_path))
+    }
+    let ledger = load_ledger(context)?
+    if find_mod(ledger, "local:${lower(mod_name)}") is .None {
+        fail mods_error("not_found", "Mod is not installed: '${mod_name}'.")
+    }
+    install_local(context, request)?
+}
+
+priv struct LegacyEntry {
+    entry: ModListEntry
+    path: str
+}
+
+priv fn tree_size(separator: str, path: str, depth: u64) -> i64 needs { std.sys.Fs } {
+    if depth > 16 {
+        return 0
+    }
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => {
+            if stat.kind is .File {
+                return stat.len.to_i64()
+            }
+            if !(stat.kind is .Dir) {
+                return 0
+            }
+        }
+        .Err(_) => return 0
+    }
+    let total: i64 = 0
+    match (try std.sys.Fs.list(path)) {
+        .Ok(entries) => {
+            for entry in entries {
+                total += tree_size(separator, join(separator, path, entry.name), depth + 1)
+            }
+        }
+        .Err(_) => {}
+    }
+    total
+}
+
+/// Legacy scan, bounded to the folders the legacy managers looked in:
+/// `mods/`, `Mods/`, `BepInEx/plugins`, `BepInEx/patchers`. Entries the
+/// ledger already accounts for (the file itself, its `.disabled` twin,
+/// or a folder containing ledger files) are not listed twice.
+priv fn scan_legacy(
+    context: ModsContext,
+    ledger: bluestar.storage.ModLedgerRecord,
+) -> Vec<LegacyEntry> needs { std.sys.Fs } {
+    let found: Vec<LegacyEntry> = []
+    for folder in ["mods", "Mods", "BepInEx/plugins", "BepInEx/patchers"] {
+        if !dir_exists(context, folder) {
+            continue
+        }
+        let directory = match (try join_relative(
+            context.separator,
+            context.install_path,
+            folder,
+        )) {
+            .Ok(path) => path
+            .Err(_) => continue
+        }
+        let entries = match (try std.sys.Fs.list(directory)) {
+            .Ok(value) => value
+            .Err(_) => continue
+        }
+        for entry in entries {
+            let relative = "${folder}/${entry.name}"
+            let key = rel_key(relative)
+            let managed = false
+            for i in 0..ledger.mods.len() {
+                for j in 0..ledger.mods[i].files.len() {
+                    let file_key = rel_key(ledger.mods[i].files[j].relative_path)
+                    if key == file_key || key == "${file_key}.disabled"
+                        || file_key.starts_with("${key}/")
+                        || key.starts_with("${file_key}/") {
+                        managed = true
+                    }
+                }
+            }
+            if managed {
+                continue
+            }
+            let path = join(context.separator, directory, entry.name)
+            let disabled = lower(entry.name).ends_with(".disabled")
+            let name = if disabled {
+                entry.name[0..entry.name.len() - 9].clone()
+            } else {
+                entry.name.clone()
+            }
+            found.push(LegacyEntry {
+                entry: ModListEntry {
+                    id: entry.name.clone(),
+                    name: name,
+                    version: .None,
+                    is_enabled: !disabled,
+                    file_path: path.clone(),
+                    size_bytes: tree_size(context.separator, path, 0),
+                    managed: false,
+                    strategy: .None,
+                },
+                path: path,
+            })
+        }
+    }
+    move found
+}
+
+/// Lists installed mods behind the gate: ledger mods first (by name),
+/// then legacy entries the ledger does not account for.
+pub fn list_mods(
+    context: ModsContext,
+) -> Vec<ModListEntry> needs { std.sys.Fs } fails { ModsError } {
+    gate(context.membership, .List)?
+    validate_context(context)?
+    let ledger = load_ledger(context)?
+    let entries: Vec<ModListEntry> = []
+    let records = ledger.mods.clone()
+    let i: u64 = 0
+    loop {
+        if i >= records.len() {
+            break
+        }
+        let j = i + 1
+        loop {
+            if j >= records.len() {
+                break
+            }
+            if lower(records[j].name) < lower(records[i].name) {
+                let swap = records[i].clone()
+                records[i] = records[j].clone()
+                records[j] = swap
+            }
+            j += 1
+        }
+        i += 1
+    }
+    for record in records {
+        let size: i64 = 0
+        for file in record.files {
+            size += file.size_bytes
+        }
+        let first_path = if record.files.len() > 0 {
+            match (try join_relative(
+                context.separator,
+                context.install_path,
+                record.files[0].relative_path.replace("\\", "/"),
+            )) {
+                .Ok(path) => path
+                .Err(_) => context.install_path.clone()
+            }
+        } else {
+            context.install_path.clone()
+        }
+        entries.push(ModListEntry {
+            id: record.id.clone(),
+            name: record.name.clone(),
+            version: record.source.version.clone(),
+            is_enabled: record.is_enabled,
+            file_path: first_path,
+            size_bytes: size,
+            managed: true,
+            strategy: .Some(record.strategy.clone()),
+        })
+    }
+    for legacy in scan_legacy(context, ledger) {
+        entries.push(legacy.entry.clone())
+    }
+    move entries
+}
+
+priv fn apply_set_enabled(
+    mut tx: Tx,
+    context: ModsContext,
+    ledger: bluestar.storage.ModLedgerRecord,
+    record: bluestar.storage.ModRecord,
+    enabled: bool,
+) -> ToggleOutcome needs { std.sys.Fs } fails { ModsError } {
+    for i in 0..record.files.len() {
+        let file = record.files[i].clone()
+        let relative = file.relative_path.replace("\\", "/")
+        let dest_path = join_relative(context.separator, context.install_path, relative)?
+        let disabled_path = "${dest_path}.disabled"
+        if enabled {
+            if path_exists(disabled_path) {
+                tx_rename(mut tx, disabled_path, dest_path)?
+            } else if !path_exists(dest_path) {
+                fail mods_error(
+                    "missing_file",
+                    "Mod file is missing and cannot be enabled: '${relative}'.",
+                )
+            }
+        } else {
+            if path_exists(dest_path) {
+                tx_rename(mut tx, dest_path, disabled_path)?
+            } else if !path_exists(disabled_path) {
+                fail mods_error(
+                    "missing_file",
+                    "Mod file is missing and cannot be disabled: '${relative}'.",
+                )
+            }
+            if file.replaced_existing {
+                let backup = backup_path(context, record.id, relative)?
+                if path_exists(backup) {
+                    tx_write(mut tx, dest_path, read_bytes(backup)?)?
+                }
+            }
+        }
+    }
+    let updated_ledger = ledger.clone()
+    for i in 0..updated_ledger.mods.len() {
+        if eq_ci(updated_ledger.mods[i].id, record.id) {
+            updated_ledger.mods[i].is_enabled = enabled
+        }
+    }
+    save_ledger(context, updated_ledger)?
+    ToggleOutcome { id: record.id.clone(), is_enabled: enabled, managed: true }
+}
+
+/// Enables or disables a mod behind the gate. Managed mods move each
+/// file to or from `<path>.disabled` in place, restoring replaced game
+/// files while disabled; enabling refuses when another enabled mod now
+/// owns a destination. Legacy entries rename the file or folder.
+/// Asking for the state the mod already has is a no-op success.
+pub fn set_enabled(
+    context: ModsContext,
+    mod_id: str,
+    enabled: bool,
+) -> ToggleOutcome needs { std.sys.Fs } fails { ModsError } {
+    gate(context.membership, .Toggle)?
+    validate_context(context)?
+    let ledger = load_ledger(context)?
+    if find_mod(ledger, mod_id) is .Some(record) {
+        if record.is_enabled == enabled {
+            return ToggleOutcome {
+                id: record.id.clone(),
+                is_enabled: enabled,
+                managed: true,
+            }
+        }
+        if enabled {
+            let destinations: Vec<str> = []
+            for file in record.files {
+                destinations.push(file.relative_path.replace("\\", "/"))
+            }
+            let conflicts = conflicts_for(ledger, record.id, destinations)
+            if conflicts.len() > 0 {
+                fail ModsError {
+                    code: "conflict",
+                    message: "Another enabled mod already owns a destination file.",
+                    blu_state: .None,
+                    conflicts: conflicts,
+                    strategy: .None,
+                    destinations: [],
+                }
+            }
+        }
+        let tx = tx_new(context.separator)
+        match (try apply_set_enabled(mut tx, context, ledger, record, enabled)) {
+            .Ok(outcome) => return outcome
+            .Err(error) => {
+                tx_rollback(tx)
+                fail error
+            }
+        }
+    }
+    for legacy in scan_legacy(context, ledger) {
+        if eq_ci(legacy.entry.id, mod_id) {
+            if legacy.entry.is_enabled == enabled {
+                return ToggleOutcome {
+                    id: legacy.entry.id.clone(),
+                    is_enabled: enabled,
+                    managed: false,
+                }
+            }
+            let target = if enabled {
+                legacy.path[0..legacy.path.len() - 9].clone()
+            } else {
+                "${legacy.path}.disabled"
+            }
+            if path_exists(target) {
+                fail mods_error(
+                    "conflict",
+                    "Cannot rename '${legacy.entry.id}': the target already exists.",
+                )
+            }
+            rename_path(legacy.path, target)?
+            return ToggleOutcome {
+                id: base_name(target),
+                is_enabled: enabled,
+                managed: false,
+            }
+        }
+    }
+    fail mods_error("not_found", "Mod is not installed: '${mod_id}'.")
+}
+
+priv fn apply_uninstall(
+    mut tx: Tx,
+    context: ModsContext,
+    ledger: bluestar.storage.ModLedgerRecord,
+    record: bluestar.storage.ModRecord,
+) -> () needs { std.sys.Fs } fails { ModsError } {
+    for i in 0..record.files.len() {
+        let file = record.files[i].clone()
+        let relative = file.relative_path.replace("\\", "/")
+        let dest_path = join_relative(context.separator, context.install_path, relative)?
+        let disabled_path = "${dest_path}.disabled"
+        tx_snapshot(mut tx, dest_path)?
+        tx_snapshot(mut tx, disabled_path)?
+        if path_exists(disabled_path) {
+            tx_remove(mut tx, disabled_path)?
+        }
+        if record.is_enabled {
+            if path_exists(dest_path) {
+                tx_remove(mut tx, dest_path)?
+            }
+            if file.replaced_existing {
+                let backup = backup_path(context, record.id, relative)?
+                if path_exists(backup) {
+                    tx_write(mut tx, dest_path, read_bytes(backup)?)?
+                }
+            }
+        }
+    }
+    let updated_ledger = ledger.clone()
+    let kept: Vec<bluestar.storage.ModRecord> = []
+    for i in 0..updated_ledger.mods.len() {
+        if !eq_ci(updated_ledger.mods[i].id, record.id) {
+            kept.push(updated_ledger.mods[i].clone())
+        }
+    }
+    updated_ledger.mods = kept
+    save_ledger(context, updated_ledger)?
+}
+
+/// Uninstalls a mod behind the gate. Managed mods remove their files
+/// and restore replaced game files byte for byte from backup (a
+/// disabled mod only loses its `.disabled` files; the restored
+/// originals stay), then the ledger entry, backups, parked files and
+/// now-empty created directories are cleaned up. Legacy entries are
+/// deleted from their known folder. A failure before the ledger save
+/// rolls everything back.
+pub fn uninstall(
+    context: ModsContext,
+    mod_id: str,
+) -> UninstallOutcome needs { std.sys.Fs } fails { ModsError } {
+    gate(context.membership, .Uninstall)?
+    validate_context(context)?
+    let ledger = load_ledger(context)?
+    if find_mod(ledger, mod_id) is .Some(record) {
+        let tx = tx_new(context.separator)
+        match (try apply_uninstall(mut tx, context, ledger, record)) {
+            .Ok(_) => {}
+            .Err(error) => {
+                tx_rollback(tx)
+                fail error
+            }
+        }
+        // Cleanup after the ledger commit, best effort like .NET.
+        for folder in ["mod-backups", "mods-disabled"] {
+            let path = join(
+                context.separator,
+                join(context.separator, instance_dir(context), folder),
+                safe_id(record.id),
+            )
+            match (try std.sys.Fs.remove_tree(path)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+        let created: Vec<str> = []
+        for relative in record.created_directories {
+            match (try join_relative(
+                context.separator,
+                context.install_path,
+                relative.replace("\\", "/"),
+            )) {
+                .Ok(path) => created.push(path)
+                .Err(_) => {}
+            }
+        }
+        remove_empty_dirs(context.separator, created)
+        return UninstallOutcome { id: record.id.clone(), managed: true }
+    }
+    for legacy in scan_legacy(context, ledger) {
+        if eq_ci(legacy.entry.id, mod_id) {
+            remove_path(legacy.path)?
+            return UninstallOutcome { id: legacy.entry.id.clone(), managed: false }
+        }
+    }
+    fail mods_error("not_found", "Mod is not installed: '${mod_id}'.")
+}
+
+priv fn test_context(membership: bluestar.core.blu.BluMembership) -> ModsContext {
+    ModsContext {
+        membership: membership.clone(),
+        instances_root: "/data/instances",
+        separator: "/",
+        instance_id: "abc",
+        install_path: "/games/fixture",
+        now_unix: 1798588800,
+    }
+}
+
+priv fn active_membership() -> bluestar.core.blu.BluMembership {
+    bluestar.core.blu.BluMembership {
+        state: .Active,
+        member_until: .Some("2027-12-31T00:00:00.0000000+00:00"),
+        slot_lost: false,
+    }
+}
+
+priv fn write_fixture(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(parent_of("/", path))?
+    std.sys.write_text(path, text)?
+}
+
+priv fn install_request(source: str) -> InstallRequest {
+    InstallRequest { source_path: source.clone(), mod_name: .None, allow_low_confidence: false }
+}
+
+test "gate refuses every operation without touching files, online included" {
+    provide { std.sys.MemFs } {
+        write_fixture("/games/fixture/game.exe", "game")?
+        write_fixture("/src/Cool.dll", "dll")?
+        let free = test_context(bluestar.core.blu.BluMembership.none())
+        assert (try list_mods(free)).is_err()
+        let install = try install_local(free, install_request("/src/Cool.dll"))
+        assert install.is_err()
+        if install is .Err(error) {
+            assert error.code == "blu_required"
+            assert error.blu_state == .Some(.None)
+            assert error.message
+                == "Mods requires an active BLU membership (current state: None). Activate BLU in BlueStar, then retry."
+        }
+        assert (try set_enabled(free, "local:cool", false)).is_err()
+        assert (try uninstall(free, "local:cool")).is_err()
+        for operation in [ModOperation.Search, .Communities, .Workshop] {
+            let refused = try authorize_not_ported(free.membership, operation)
+            assert refused.is_err()
+            if refused is .Err(error) {
+                assert error.code == "blu_required"
+            }
+        }
+        // Zero effects: no ledger, no installed file, source intact.
+        assert !(std.sys.Fs.exists("/data/instances/abc/mods.json")?)
+        assert !(std.sys.Fs.exists("/games/fixture/BepInEx")?)
+        assert std.sys.Fs.read_text("/games/fixture/game.exe")? == "game"
+        assert std.sys.Fs.read_text("/src/Cool.dll")? == "dll"
+        // With BLU, online answers not_ported instead of fake success.
+        let online = try authorize_not_ported(active_membership(), .Search)
+        assert online.is_err()
+        if online is .Err(error) {
+            assert error.code == "not_ported"
+        }
+    }
+}
+
+test "install dll, toggle off and on, uninstall leaves nothing behind" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/games/fixture/BepInEx/plugins")?
+        write_fixture("/src/Cool.dll", "cool-dll")?
+        let context = test_context(active_membership())
+        let outcome = install_local(context, install_request("/src/Cool.dll"))?
+        assert outcome.record.id == "local:cool"
+        assert outcome.record.strategy == "BepInExPackage"
+        assert !outcome.updated
+        assert outcome.record.files.len() == 1
+        assert outcome.record.files[0].relative_path == "BepInEx/plugins/Cool/Cool.dll"
+        assert outcome.record.files[0].sha256 == sha256_hex(std.bytes.of_str("cool-dll"))
+        assert std.sys.Fs.read_text("/games/fixture/BepInEx/plugins/Cool/Cool.dll")?
+            == "cool-dll"
+        let listed = list_mods(context)?
+        assert listed.len() == 1
+        assert listed[0].managed && listed[0].is_enabled
+        let off = set_enabled(context, "local:cool", false)?
+        assert !off.is_enabled && off.managed
+        assert !(std.sys.Fs.exists("/games/fixture/BepInEx/plugins/Cool/Cool.dll")?)
+        assert std.sys.Fs.read_text("/games/fixture/BepInEx/plugins/Cool/Cool.dll.disabled")?
+            == "cool-dll"
+        assert std.sys.Fs.read_text("/data/instances/abc/mods.json")?
+            .contains("\"isEnabled\": false")
+        // Same state again is a no-op success.
+        assert !(set_enabled(context, "local:cool", false)?.is_enabled)
+        let on = set_enabled(context, "local:cool", true)?
+        assert on.is_enabled
+        assert std.sys.Fs.exists("/games/fixture/BepInEx/plugins/Cool/Cool.dll")?
+        let removed = uninstall(context, "local:cool")?
+        assert removed.managed
+        assert !(std.sys.Fs.exists("/games/fixture/BepInEx/plugins/Cool")?)
+        assert list_mods(context)?.len() == 0
+        assert (try uninstall(context, "local:cool")).is_err()
+    }
+}
+
+test "replaced game file is backed up, restored on disable and uninstall" {
+    provide { std.sys.MemFs } {
+        write_fixture("/games/fixture/Data/Game.esm", "master")?
+        write_fixture("/games/fixture/Data/x.esp", "original-bytes")?
+        write_fixture("/src/BethMod/x.esp", "modded-bytes")?
+        write_fixture("/src/BethMod/readme.md", "docs")?
+        let context = test_context(active_membership())
+        let outcome = install_local(context, install_request("/src/BethMod"))?
+        assert outcome.record.strategy == "BethesdaData"
+        assert outcome.record.files.len() == 1
+        assert outcome.record.files[0].replaced_existing
+        assert std.sys.Fs.read_text("/games/fixture/Data/x.esp")? == "modded-bytes"
+        assert std.sys.Fs.read_text(
+            "/data/instances/abc/mod-backups/local_bethmod/Data/x.esp",
+        )? == "original-bytes"
+        set_enabled(context, "local:bethmod", false)?
+        assert std.sys.Fs.read_text("/games/fixture/Data/x.esp")? == "original-bytes"
+        assert std.sys.Fs.read_text("/games/fixture/Data/x.esp.disabled")?
+            == "modded-bytes"
+        set_enabled(context, "local:bethmod", true)?
+        assert std.sys.Fs.read_text("/games/fixture/Data/x.esp")? == "modded-bytes"
+        uninstall(context, "local:bethmod")?
+        assert std.sys.Fs.read_text("/games/fixture/Data/x.esp")? == "original-bytes"
+        assert !(std.sys.Fs.exists("/games/fixture/Data/x.esp.disabled")?)
+        assert !(std.sys.Fs.exists("/data/instances/abc/mod-backups/local_bethmod")?)
+    }
+}
+
+test "zip wrapper unwraps, evil and corrupt archives write nothing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/games/fixture/BepInEx/plugins")?
+        let context = test_context(active_membership())
+        let evil = zip.Archive.new()
+        evil.put("../evil.txt", b"evil", .Stored)?
+        evil.put("plugins/Cool.dll", b"cool", .Stored)?
+        std.sys.Fs.make_dir_all("/src")?
+        std.sys.Fs.write("/src/Evil.zip", zip.Archive.to_bytes(evil))?
+        let refused = try install_local(context, install_request("/src/Evil.zip"))
+        assert refused.is_err()
+        if refused is .Err(error) {
+            assert error.code == "unsafe_path"
+        }
+        assert !(std.sys.Fs.exists("/games/evil.txt")?)
+        assert !(std.sys.Fs.exists("/data/instances/abc/mods.json")?)
+        write_fixture("/src/Broken.zip", "not a zip at all")?
+        let broken = try install_local(context, install_request("/src/Broken.zip"))
+        assert broken.is_err()
+        if broken is .Err(error) {
+            assert error.code == "invalid_archive"
+        }
+        write_fixture("/src/Old.rar", "rar-bytes")?
+        let rar = try install_local(context, install_request("/src/Old.rar"))
+        assert rar.is_err()
+        if rar is .Err(error) {
+            assert error.code == "unsupported_archive"
+        }
+        assert !(std.sys.Fs.exists("/data/instances/abc/mods.json")?)
+        let good = zip.Archive.new()
+        good.put("readme.md", b"docs", .Stored)?
+        good.put("ZipMod-1.2/plugins/Cool.dll", b"cool-dll", .Deflated)?
+        good.put("ZipMod-1.2/config/cool.cfg", b"cfg", .Stored)?
+        std.sys.Fs.write("/src/ZipMod.zip", zip.Archive.to_bytes(good))?
+        let outcome = install_local(context, install_request("/src/ZipMod.zip"))?
+        assert outcome.record.strategy == "BepInExPackage"
+        assert std.sys.Fs.read_text("/games/fixture/BepInEx/plugins/ZipMod/Cool.dll")?
+            == "cool-dll"
+        assert std.sys.Fs.read_text("/games/fixture/BepInEx/config/cool.cfg")? == "cfg"
+        assert !(std.sys.Fs.exists("/games/fixture/readme.md")?)
+    }
+}
+
+test "low confidence needs confirmation, then installs with the flag" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/games/fixture")?
+        write_fixture("/src/mystery.bin", "data")?
+        let context = test_context(active_membership())
+        let refused = try install_local(context, install_request("/src/mystery.bin"))
+        assert refused.is_err()
+        if refused is .Err(error) {
+            assert error.code == "needs_confirmation"
+            assert error.strategy == .Some("ModsFolder")
+            assert error.destinations == ["mods/mystery/mystery.bin"]
+        }
+        assert !(std.sys.Fs.exists("/games/fixture/mods")?)
+        let outcome = install_local(context, InstallRequest {
+            source_path: "/src/mystery.bin",
+            mod_name: .None,
+            allow_low_confidence: true,
+        })?
+        assert outcome.confidence == "Low"
+        assert std.sys.Fs.read_text("/games/fixture/mods/mystery/mystery.bin")? == "data"
+    }
+}
+
+test "conflict refuses without writing, disabling the owner unblocks" {
+    provide { std.sys.MemFs } {
+        write_fixture("/games/fixture/Data/Game.esm", "master")?
+        write_fixture("/src/ModA/x.esp", "from-a")?
+        write_fixture("/src/ModB/x.esp", "from-b")?
+        let context = test_context(active_membership())
+        install_local(context, install_request("/src/ModA"))?
+        let refused = try install_local(context, install_request("/src/ModB"))
+        assert refused.is_err()
+        if refused is .Err(error) {
+            assert error.code == "conflict"
+            assert error.conflicts.len() == 1
+            assert error.conflicts[0].owner_mod_id == "local:moda"
+            assert error.conflicts[0].relative_path == "Data/x.esp"
+        }
+        assert std.sys.Fs.read_text("/games/fixture/Data/x.esp")? == "from-a"
+        set_enabled(context, "local:moda", false)?
+        install_local(context, install_request("/src/ModB"))?
+        assert std.sys.Fs.read_text("/games/fixture/Data/x.esp")? == "from-b"
+        let reenable = try set_enabled(context, "local:moda", true)
+        assert reenable.is_err()
+        if reenable is .Err(error) {
+            assert error.code == "conflict"
+        }
+        assert std.sys.Fs.read_text("/games/fixture/Data/x.esp")? == "from-b"
+        assert std.sys.Fs.read_text("/games/fixture/Data/x.esp.disabled")? == "from-a"
+    }
+}
+
+test "update same source drops removed files and keeps installedAt" {
+    provide { std.sys.MemFs } {
+        write_fixture("/games/fixture/Data/Game.esm", "master")?
+        write_fixture("/games/fixture/Data/b.esp", "original-b")?
+        write_fixture("/src/ModA/a.esp", "a-v1")?
+        write_fixture("/src/ModA/b.esp", "b-v1")?
+        let context = test_context(active_membership())
+        let first = install_local(context, install_request("/src/ModA"))?
+        write_fixture("/src/ModA2/a.esp", "a-v2")?
+        let later = test_context(active_membership())
+        later.now_unix = 1798588800 + 86400
+        let second = update_local(later, InstallRequest {
+            source_path: "/src/ModA2",
+            mod_name: .Some("ModA"),
+            allow_low_confidence: false,
+        })?
+        assert second.updated
+        assert second.record.installed_at == first.record.installed_at
+        assert second.record.updated_at != first.record.updated_at
+        assert second.record.files.len() == 1
+        assert std.sys.Fs.read_text("/games/fixture/Data/a.esp")? == "a-v2"
+        // b.esp left the mod, so its replaced original is back.
+        assert std.sys.Fs.read_text("/games/fixture/Data/b.esp")? == "original-b"
+        set_enabled(later, "local:moda", false)?
+        let refused = try update_local(later, InstallRequest {
+            source_path: "/src/ModA2",
+            mod_name: .Some("ModA"),
+            allow_low_confidence: false,
+        })
+        assert refused.is_err()
+        if refused is .Err(error) {
+            assert error.code == "mod_disabled"
+        }
+        let missing = try update_local(later, install_request("/src/ModA2"))
+        assert missing.is_err()
+        if missing is .Err(error) {
+            assert error.code == "not_found"
+        }
+    }
+}
+
+test "failure mid-install rolls back files, dirs and ledger" {
+    provide { std.sys.MemFs } {
+        write_fixture("/games/fixture/BepInEx/blocked", "i am a file")?
+        write_fixture("/src/Pkg/BepInEx/a.txt", "first")?
+        write_fixture("/src/Pkg/BepInEx/blocked/b.txt", "second")?
+        let context = test_context(active_membership())
+        let refused = try install_local(context, install_request("/src/Pkg"))
+        assert refused.is_err()
+        assert !(std.sys.Fs.exists("/games/fixture/BepInEx/a.txt")?)
+        assert std.sys.Fs.read_text("/games/fixture/BepInEx/blocked")? == "i am a file"
+        assert !(std.sys.Fs.exists("/data/instances/abc/mods.json")?)
+        // Ledger save failure also rolls the installed files back.
+        std.sys.Fs.make_dir_all("/games/fixture/BepInEx/plugins")?
+        std.sys.Fs.make_dir_all("/data/instances/abc/mods.json.tmp")?
+        write_fixture("/src/Cool.dll", "cool")?
+        let save_refused = try install_local(context, install_request("/src/Cool.dll"))
+        assert save_refused.is_err()
+        assert !(std.sys.Fs.exists("/games/fixture/BepInEx/plugins/Cool")?)
+        assert !(std.sys.Fs.exists("/data/instances/abc/mods.json")?)
+    }
+}
+
+test "legacy entries list, toggle and uninstall without a ledger" {
+    provide { std.sys.MemFs } {
+        write_fixture("/games/fixture/mods/loose.txt", "loose")?
+        write_fixture("/games/fixture/mods/Old.disabled", "old")?
+        write_fixture("/games/fixture/BepInEx/plugins/Legacy.dll", "legacy")?
+        let context = test_context(active_membership())
+        let listed = list_mods(context)?
+        assert listed.len() == 3
+        let loose: Option<ModListEntry> = .None
+        for entry in listed {
+            assert !entry.managed
+            if entry.id == "loose.txt" {
+                loose = .Some(entry.clone())
+            }
+            if entry.id == "Old.disabled" {
+                assert !entry.is_enabled
+                assert entry.name == "Old"
+            }
+        }
+        assert loose is .Some(_)
+        let off = set_enabled(context, "loose.txt", false)?
+        assert !off.managed && !off.is_enabled
+        assert std.sys.Fs.exists("/games/fixture/mods/loose.txt.disabled")?
+        let removed = uninstall(context, "Old.disabled")?
+        assert !removed.managed
+        assert !(std.sys.Fs.exists("/games/fixture/mods/Old.disabled")?)
+        assert !(std.sys.Fs.exists("/data/instances/abc/mods.json")?)
+    }
+}
+
+test "unreal paks flatten into Paks tilde-mods" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/games/fixture/Game/Content/Paks")?
+        write_fixture("/src/PakMod/nested/cool.pak", "pak")?
+        write_fixture("/src/PakMod/nested/cool.ucas", "ucas")?
+        let context = test_context(active_membership())
+        let outcome = install_local(context, install_request("/src/PakMod"))?
+        assert outcome.record.strategy == "UnrealPaks"
+        assert std.sys.Fs.read_text("/games/fixture/Game/Content/Paks/~mods/cool.pak")?
+            == "pak"
+        assert std.sys.Fs.read_text("/games/fixture/Game/Content/Paks/~mods/cool.ucas")?
+            == "ucas"
+    }
 }

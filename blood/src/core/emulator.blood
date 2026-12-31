@@ -1,0 +1,437 @@
+/// ReFix emulator options and the pure status heuristics, ported from
+/// `EmulatorRatingService` (the three options), `ReFixEmulator`
+/// (`DescribeInstalledMode`, `GetOptionDisplayName`, `ShellMode`,
+/// `IsEmulatorInstalled`, `GetInstalledMode`) and the Import DLCs
+/// status check in `CreamInstallerService.IsDlcInstalledAsync`.
+///
+/// Three products share one emulator id (`refix`): Online Legacy on
+/// the Steam client with Spacewar 480, Mixed LAN + Online, and LAN
+/// Offline. Switching modes is a full uninstall plus a fresh deploy;
+/// there is no in-place transition, and Mixed and LAN Offline deploy
+/// the same file names, so telling them apart after the fact needs the
+/// option id stored on the instance (`describe_installed_mode`).
+///
+/// The status heuristics are deliberately the historical ones, false
+/// positives included, because the CLI and the GUI have shown them for
+/// releases: a lone `ReFix.ini` or an unrelated `local_save.txt`
+/// already counts as "emulator installed", and `BypassLicenseCheck =
+/// true` in any `ReFix.ini` counts as "Import DLCs installed" even
+/// though every Windows deploy leaves it on. They take the relative
+/// file list of the install tree (plus the text of any `ReFix.ini`
+/// files) as data, so they are pure and testable without a filesystem;
+/// the service layer gathers that snapshot. One deliberate correction
+/// versus .NET: the mode scan accepts `Mode = goldberg` with spaces,
+/// which is what the suite actually writes — the .NET scan required
+/// the literal `Mode=` and therefore never matched a suite-generated
+/// ini, falling back to the Goldberg-indicator guess.
+namespace bluestar.core.emulator
+
+/// One deployable ReFix product. The option id is what instances store
+/// in `emulatorId`.
+@derive(Copy, Eq, Show)
+pub enum EmulatorOption {
+    /// `refix_valve`: Online Legacy, Steam client, Spacewar 480.
+    Valve
+    /// `refix_goldberg`: Mixed LAN + Online (`bin/lan`).
+    Goldberg
+    /// `refix_goldberg_offline`: LAN Offline (`bin/lan_offline`).
+    GoldbergOffline
+}
+
+/// All options in rating-service order (valve, mixed, offline); the
+/// community ranking reorders them for display elsewhere.
+pub fn all_options() -> Vec<EmulatorOption> {
+    [.Valve, .Goldberg, .GoldbergOffline]
+}
+
+/// Stored option id (`refix_valve`, `refix_goldberg`,
+/// `refix_goldberg_offline`).
+pub fn EmulatorOption.id(option: EmulatorOption) -> str {
+    match option {
+        .Valve => "refix_valve"
+        .Goldberg => "refix_goldberg"
+        .GoldbergOffline => "refix_goldberg_offline"
+    }
+}
+
+/// Parses a stored or user-supplied option id, case-insensitively.
+/// The legacy bare `refix` id means the valve product, matching
+/// `EmulatorRatingService`'s active check. Unknown ids are `None`,
+/// never a silent default: deploying the wrong product is worse than
+/// refusing.
+pub fn EmulatorOption.parse(id: str) -> Option<EmulatorOption> {
+    match std.text.ascii_lower_str(id.trim()) {
+        "refix_valve" | "refix" => .Some(.Valve)
+        "refix_goldberg" => .Some(.Goldberg)
+        "refix_goldberg_offline" => .Some(.GoldbergOffline)
+        _ => .None
+    }
+}
+
+/// Short display name of the product, as in `GetOptionDisplayName`.
+pub fn EmulatorOption.display_name(option: EmulatorOption) -> str {
+    match option {
+        .Valve => "ReFix Online Legacy (Steam)"
+        .Goldberg => "ReFix Mixed (LAN + Online)"
+        .GoldbergOffline => "ReFix LAN Offline"
+    }
+}
+
+/// Full option name from the rating service.
+pub fn EmulatorOption.name(option: EmulatorOption) -> str {
+    match option {
+        .Valve => "ReFix Online Legacy (Steam Spacewar)"
+        .Goldberg => "ReFix Mixed (LAN + Online)"
+        .GoldbergOffline => "ReFix LAN Offline"
+    }
+}
+
+/// Badge text from the rating service.
+pub fn EmulatorOption.badge(option: EmulatorOption) -> str {
+    match option {
+        .Valve => "Steam Online"
+        .Goldberg => "Mixed"
+        .GoldbergOffline => "LAN Offline"
+    }
+}
+
+/// Option description from the rating service, verbatim.
+pub fn EmulatorOption.description(option: EmulatorOption) -> str {
+    match option {
+        .Valve => "The previous ReFix Online: uses the Steam client with Spacewar (AppID 480) for matchmaking, invites and online multiplayer. The game's public servers show up in its server list."
+        .Goldberg => "ReFix's own Steam emulator, no Steam client needed. Players on the same network find each other automatically and the game reaches the Internet when it needs it; with Steam installed, the overlay's Steam button adds your Steam friends to the same rooms."
+        .GoldbergOffline => "The previous ReFix LAN, unchanged: local network play only, no Steam client and no Steam services."
+    }
+}
+
+/// True for the two LAN products (the stored id contains `goldberg`,
+/// which is how every LAN check in .NET is spelled).
+pub fn EmulatorOption.is_lan(option: EmulatorOption) -> bool {
+    match option {
+        .Valve => false
+        .Goldberg | .GoldbergOffline => true
+    }
+}
+
+/// Mode argument for the Windows suite (`deploy_helper.ps1
+/// -OnlineMode`): `valve`, `goldberg` or `lanoffline`.
+pub fn EmulatorOption.windows_script_mode(option: EmulatorOption) -> str {
+    match option {
+        .Valve => "valve"
+        .Goldberg => "goldberg"
+        .GoldbergOffline => "lanoffline"
+    }
+}
+
+/// Mode argument for the Linux suite (`AutoDeploy.sh <dir> <mode>`):
+/// `online`, `lan` or `offline` (`ShellMode` in .NET).
+pub fn EmulatorOption.linux_script_mode(option: EmulatorOption) -> str {
+    match option {
+        .Valve => "online"
+        .Goldberg => "lan"
+        .GoldbergOffline => "offline"
+    }
+}
+
+/// Script mode for a target OS, so callers do not branch on the OS
+/// themselves. macOS/other have no suite; they get the Linux spelling
+/// and the deploy layer refuses before invoking anything.
+pub fn EmulatorOption.script_mode(option: EmulatorOption, os: bluestar.platform.TargetOs) -> str {
+    match os {
+        .Windows => option.windows_script_mode()
+        _ => option.linux_script_mode()
+    }
+}
+
+/// Value written to `[Online] Mode` in `ReFix.ini` by the suite:
+/// `valve` for Online Legacy, `goldberg` for both LAN products (the
+/// offline product is normalized to `goldberg` before generation).
+pub fn EmulatorOption.ini_online_mode(option: EmulatorOption) -> str {
+    match option {
+        .Valve => "valve"
+        .Goldberg | .GoldbergOffline => "goldberg"
+    }
+}
+
+/// Suite payload folder for the product (`bin/online`, `bin/lan`,
+/// `bin/lan_offline`).
+pub fn EmulatorOption.payload_dir(option: EmulatorOption) -> str {
+    match option {
+        .Valve => "online"
+        .Goldberg => "lan"
+        .GoldbergOffline => "lan_offline"
+    }
+}
+
+/// Steam AppID the game is masked as: Spacewar 480 for Online Legacy,
+/// the real AppID for the LAN products. A missing real AppID (0) falls
+/// back to 480 everywhere, like the deploy paths.
+pub fn EmulatorOption.mask_app_id(option: EmulatorOption, real_app_id: u64) -> u64 {
+    match option {
+        .Valve => 480
+        .Goldberg | .GoldbergOffline => if real_app_id > 0 { real_app_id } else { 480 }
+    }
+}
+
+/// Name of what is deployed, given the mode detected on disk
+/// (`installed_mode` below, `None` when nothing was detected) and the
+/// option id stored on the instance. Both LAN products deploy the
+/// same files, so for a LAN detection the stored option decides
+/// between Mixed and LAN Offline; with no detection at all the stored
+/// option is shown. Ported from `DescribeInstalledMode` +
+/// `GetOptionDisplayName`, including the default: an unknown or absent
+/// option id displays as Online Legacy.
+pub fn describe_installed_mode(detected_mode: Option<str>, option_id: Option<str>) -> str {
+    let option_is_lan = match option_id {
+        .Some(id) => std.text.ascii_lower_str(id).contains("goldberg")
+        .None => false
+    }
+    let use_option = match detected_mode {
+        .None => true
+        .Some(mode) => option_is_lan && mode.contains("LAN")
+    }
+    if use_option {
+        return option_display_name(option_id)
+    }
+    match detected_mode {
+        .Some(mode) => mode.clone()
+        .None => option_display_name(option_id)
+    }
+}
+
+/// `GetOptionDisplayName`: LAN Offline by exact id, Mixed for any id
+/// containing `goldberg`, Online Legacy otherwise (including `None`).
+pub fn option_display_name(option_id: Option<str>) -> str {
+    match option_id {
+        .Some(id) => {
+            let lower = std.text.ascii_lower_str(id.trim())
+            if lower == "refix_goldberg_offline" {
+                return "ReFix LAN Offline"
+            }
+            if lower.contains("goldberg") {
+                return "ReFix Mixed (LAN + Online)"
+            }
+            "ReFix Online Legacy (Steam)"
+        }
+        .None => "ReFix Online Legacy (Steam)"
+    }
+}
+
+/// Leaf file name of a relative path on either separator, lowercased
+/// for the case-insensitive marker checks.
+priv fn leaf_lower(path: str) -> str {
+    let normalized = path.replace("\\", "/")
+    let parts = normalized.split("/")
+    std.text.ascii_lower_str(parts[parts.len() - 1])
+}
+
+priv fn has_leaf(files: Vec<str>, names: Vec<str>) -> bool {
+    for file in files {
+        let leaf = leaf_lower(file)
+        for name in names {
+            if leaf == name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Marker files that make `IsEmulatorInstalled` answer true: any
+/// `ReFix.ini`, a valve/original steam_api backup, a Goldberg binary
+/// or a `local_save.txt`, anywhere in the tree. The false positives
+/// are contractual: a stray `ReFix.ini` or an unrelated
+/// `local_save.txt` counts as installed.
+pub fn emulator_installed_from_files(files: Vec<str>) -> bool {
+    has_leaf(files, [
+        "refix.ini",
+        "steam_api64_valve.dll", "steam_api_valve.dll",
+        "steam_api64_original.dll", "steam_api_original.dll",
+        "goldberg_steam_api64.dll", "goldberg_steam_api.dll",
+        "local_save.txt",
+    ])
+}
+
+/// Detected mode label from the install tree, `GetInstalledMode`
+/// order: 1) first recognized `Mode` value in any `ReFix.ini` text
+/// (`goldberg|offline|lan` → LAN, `valve` → Online; unrecognized
+/// values like `[Network] Mode = auto` are skipped, in any section);
+/// 2) Goldberg indicators (`goldberg_steam_api*.dll`,
+/// `local_save.txt`) → LAN; 3) `ReFix.ini` or a valve/original backup
+/// → Online. `None` when nothing matches. With several `ReFix.ini`
+/// files the caller passes their texts in scan order; the first
+/// recognized mode wins, as in .NET (whose order was filesystem
+/// order).
+pub fn installed_mode_from_files(files: Vec<str>, refix_ini_texts: Vec<str>) -> Option<str> {
+    for text in refix_ini_texts {
+        let doc = bluestar.core.ini.parse(text)
+        for value in doc.get_all_key("Mode") {
+            match std.text.ascii_lower_str(value.trim()) {
+                "goldberg" | "offline" | "lan" => return .Some("ReFix LAN")
+                "valve" => return .Some("ReFix Online (Steam)")
+                _ => {}
+            }
+        }
+    }
+    if has_leaf(files, [
+        "goldberg_steam_api64.dll", "goldberg_steam_api.dll", "local_save.txt",
+    ]) {
+        return .Some("ReFix LAN")
+    }
+    if has_leaf(files, [
+        "refix.ini",
+        "steam_api64_valve.dll", "steam_api_valve.dll",
+        "steam_api64_original.dll", "steam_api_original.dll",
+    ]) {
+        return .Some("ReFix Online (Steam)")
+    }
+    .None
+}
+
+/// Import DLCs status heuristic (`IsDlcInstalledAsync`): true when a
+/// `steam_api*_o.dll` backup and a Smoke/Cream config
+/// (`cream_api.ini`, `smoke.config.zon`, `SmokeAPI.config.json`)
+/// exist anywhere in the tree, or when any `ReFix.ini` has
+/// `BypassLicenseCheck = true` (any section, first occurrence per
+/// file decides nothing — any true wins, like the .NET regex scan).
+/// False positives are contractual: the bypass is on after every
+/// Windows deploy, and no check verifies the live DLL really is
+/// Smoke/Cream/ReFix.
+pub fn dlc_installed_from_files(files: Vec<str>, refix_ini_texts: Vec<str>) -> bool {
+    let has_backup = has_leaf(files, ["steam_api64_o.dll", "steam_api_o.dll"])
+    let has_config = has_leaf(files, [
+        "cream_api.ini", "smoke.config.zon", "smokeapi.config.json",
+    ])
+    if has_backup && has_config {
+        return true
+    }
+    for text in refix_ini_texts {
+        let doc = bluestar.core.ini.parse(text)
+        for value in doc.get_all_key("BypassLicenseCheck") {
+            if std.text.ascii_lower_str(value.trim()) == "true" {
+                return true
+            }
+        }
+    }
+    false
+}
+
+test "options carry the rating-service ids, names and badges" {
+    let options = all_options()
+    assert options.len() == 3
+    assert options[0].id() == "refix_valve"
+    assert options[1].id() == "refix_goldberg"
+    assert options[2].id() == "refix_goldberg_offline"
+    assert EmulatorOption.Valve.name() == "ReFix Online Legacy (Steam Spacewar)"
+    assert EmulatorOption.Goldberg.display_name() == "ReFix Mixed (LAN + Online)"
+    assert EmulatorOption.GoldbergOffline.badge() == "LAN Offline"
+    assert EmulatorOption.Valve.description().contains("Spacewar (AppID 480)")
+    assert !EmulatorOption.Valve.is_lan()
+    assert EmulatorOption.Goldberg.is_lan()
+    assert EmulatorOption.GoldbergOffline.is_lan()
+}
+
+test "option parsing is case-insensitive and refuses unknown ids" {
+    assert EmulatorOption.parse("refix_valve") == .Some(.Valve)
+    assert EmulatorOption.parse("REFIX_GOLDBERG") == .Some(.Goldberg)
+    assert EmulatorOption.parse(" refix_goldberg_offline ") == .Some(.GoldbergOffline)
+    assert EmulatorOption.parse("refix") == .Some(.Valve)
+    assert EmulatorOption.parse("goldberg") == .None
+    assert EmulatorOption.parse("") == .None
+    assert EmulatorOption.parse("smokeapi") == .None
+}
+
+test "script modes map per os and ini mode normalizes offline" {
+    assert EmulatorOption.Valve.windows_script_mode() == "valve"
+    assert EmulatorOption.Goldberg.windows_script_mode() == "goldberg"
+    assert EmulatorOption.GoldbergOffline.windows_script_mode() == "lanoffline"
+    assert EmulatorOption.Valve.linux_script_mode() == "online"
+    assert EmulatorOption.Goldberg.linux_script_mode() == "lan"
+    assert EmulatorOption.GoldbergOffline.linux_script_mode() == "offline"
+    assert EmulatorOption.Goldberg.script_mode(.Windows) == "goldberg"
+    assert EmulatorOption.Goldberg.script_mode(.Linux) == "lan"
+    assert EmulatorOption.Valve.ini_online_mode() == "valve"
+    assert EmulatorOption.GoldbergOffline.ini_online_mode() == "goldberg"
+    assert EmulatorOption.Valve.payload_dir() == "online"
+    assert EmulatorOption.Goldberg.payload_dir() == "lan"
+    assert EmulatorOption.GoldbergOffline.payload_dir() == "lan_offline"
+    assert EmulatorOption.Valve.mask_app_id(123456) == 480
+    assert EmulatorOption.Goldberg.mask_app_id(123456) == 123456
+    assert EmulatorOption.Goldberg.mask_app_id(0) == 480
+}
+
+test "describe_installed_mode lets the stored option split the LAN products" {
+    // LAN detection + stored offline id: offline wins (same files).
+    assert describe_installed_mode(.Some("ReFix LAN"), .Some("refix_goldberg_offline"))
+        == "ReFix LAN Offline"
+    assert describe_installed_mode(.Some("ReFix LAN"), .Some("refix_goldberg"))
+        == "ReFix Mixed (LAN + Online)"
+    // LAN detection with a valve stored id: detection stands.
+    assert describe_installed_mode(.Some("ReFix LAN"), .Some("refix_valve")) == "ReFix LAN"
+    // Online detection is never overridden by a LAN stored id.
+    assert describe_installed_mode(.Some("ReFix Online (Steam)"), .Some("refix_goldberg"))
+        == "ReFix Online (Steam)"
+    // No detection: the stored option is displayed, defaulting to valve.
+    assert describe_installed_mode(.None, .Some("refix_goldberg_offline"))
+        == "ReFix LAN Offline"
+    assert describe_installed_mode(.None, .None) == "ReFix Online Legacy (Steam)"
+    assert option_display_name(.Some("whatever_goldberg_x")) == "ReFix Mixed (LAN + Online)"
+}
+
+test "emulator installed heuristic keeps its false positives" {
+    assert emulator_installed_from_files(["Game.exe", "steam_api64.dll"]) == false
+    assert emulator_installed_from_files([]) == false
+    // A lone ReFix.ini counts, wherever it sits.
+    assert emulator_installed_from_files(["bin/ReFix.ini"])
+    // An unrelated local_save.txt counts too (documented false positive).
+    assert emulator_installed_from_files(["saves/local_save.txt"])
+    assert emulator_installed_from_files(["steam_api64_original.dll"])
+    assert emulator_installed_from_files(["x86\\steam_api_valve.dll"])
+    assert emulator_installed_from_files(["GOLDBERG_STEAM_API64.DLL"])
+    // Backups of the DLC unlocker alone do not count as emulator.
+    assert emulator_installed_from_files(["steam_api64_o.dll", "cream_api.ini"]) == false
+}
+
+test "installed mode follows ini, then goldberg markers, then online" {
+    let ini_lan = "[Network]\nMode = auto\n[Online]\nMode = goldberg\n"
+    assert installed_mode_from_files(["ReFix.ini"], [ini_lan.clone()]) == .Some("ReFix LAN")
+    let ini_valve = "[Network]\nMode = auto\n[Online]\nMode = valve\n"
+    assert installed_mode_from_files(["ReFix.ini"], [ini_valve.clone()])
+        == .Some("ReFix Online (Steam)")
+    // Mode in the wrong section still decides (heuristic, not parsing).
+    assert installed_mode_from_files([], ["[Whatever]\nMode=lan\n"]) == .Some("ReFix LAN")
+    assert installed_mode_from_files([], ["[Whatever]\nMode = offline\n"]) == .Some("ReFix LAN")
+    // Unrecognized modes fall through to the file markers.
+    assert installed_mode_from_files(
+        ["local_save.txt"],
+        ["[Network]\nMode = auto\n"],
+    ) == .Some("ReFix LAN")
+    assert installed_mode_from_files(["steam_api64_original.dll"], [])
+        == .Some("ReFix Online (Steam)")
+    assert installed_mode_from_files(["ReFix.ini"], ["[Steam]\nDLCs = all\n"])
+        == .Some("ReFix Online (Steam)")
+    assert installed_mode_from_files(["Game.exe"], []) == .None
+    // First recognized mode across several inis wins.
+    assert installed_mode_from_files([], [ini_valve, ini_lan])
+        == .Some("ReFix Online (Steam)")
+}
+
+test "dlc installed heuristic needs backup plus config, or the bypass" {
+    assert dlc_installed_from_files(["steam_api64_o.dll", "cream_api.ini"], [])
+    assert dlc_installed_from_files(["bin/steam_api_o.dll", "bin/smoke.config.zon"], [])
+    assert dlc_installed_from_files(["steam_api64_o.dll", "SmokeAPI.config.json"], [])
+    // Backup without config, config without backup: not installed.
+    assert dlc_installed_from_files(["steam_api64_o.dll"], []) == false
+    assert dlc_installed_from_files(["cream_api.ini", "smoke.config.zon"], []) == false
+    // Bypass on in any ReFix.ini counts, even with no unlocker files:
+    // every Windows deploy leaves it on (documented false positive).
+    assert dlc_installed_from_files(
+        ["ReFix.ini"],
+        ["[Steam]\nBypassLicenseCheck = true\n"],
+    )
+    assert dlc_installed_from_files(
+        ["ReFix.ini"],
+        ["[Steam]\nBypassLicenseCheck=false\n"],
+    ) == false
+    assert dlc_installed_from_files([], []) == false
+}

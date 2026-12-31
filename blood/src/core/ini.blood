@@ -1,0 +1,323 @@
+/// Line-preserving INI reader/writer for the emulator and Import DLCs
+/// configuration files (`ReFix.ini`, `cream_api.ini`, identity overrides
+/// in `OnlineFix*.ini`). Unlike the profile INI writer in .NET, which
+/// re-serializes a map and loses comments, this document keeps every
+/// original line byte for byte: `set` rewrites only the matched
+/// `key = value` line, inserts a missing key at the end of its section,
+/// and appends a missing section at the end of the file. Section and
+/// key matching is ASCII case-insensitive, like every consumer of these
+/// files (the ReFix suite scripts, `EmulatorIniHelper`, the status
+/// heuristics). Comments (`;` and `#`), blank lines and unknown keys
+/// are never touched.
+///
+/// Line endings: the first line ending found (`\r\n` or `\n`) becomes
+/// the document newline and rendering uses it throughout, so a CRLF
+/// `ReFix.ini` written by the Windows suite stays CRLF and a fresh
+/// document renders with `\n`. A missing trailing newline is preserved
+/// until an insertion at the end needs one. Values are trimmed on read;
+/// inline comments are part of the value (no consumer of these files
+/// strips them, and `DLCs = 1,2 ; note` must not silently change).
+namespace bluestar.core.ini
+
+/// One INI document: original lines without terminators, plus the
+/// newline style detected on parse.
+pub struct IniDocument {
+    pub lines: Vec<str>
+    pub newline: str
+}
+
+/// Parses INI text into a line-preserving document. Never fails:
+/// malformed lines are kept verbatim and simply never match a key.
+pub fn parse(text: str) -> IniDocument {
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" }
+    let lines: Vec<str> = []
+    if text.len() > 0 {
+        for raw in text.split("\n") {
+            if raw.ends_with("\r") {
+                lines.push(raw[0..raw.len() - 1].clone())
+            } else {
+                lines.push(raw.clone())
+            }
+        }
+    }
+    IniDocument { lines: lines, newline: newline.clone() }
+}
+
+/// Renders the document back to text, joining lines with the detected
+/// newline. `parse(text).render() == text` for any text with uniform
+/// line endings.
+pub fn IniDocument.render(doc: IniDocument) -> str {
+    std.text.join(doc.lines, doc.newline)
+}
+
+priv fn eq_ci(a: str, b: str) -> bool {
+    std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b)
+}
+
+/// Section name of a line, when the trimmed line is `[name]` (anything
+/// after the closing bracket is ignored, like the suite scripts).
+priv fn section_of(line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("[") {
+        return .None
+    }
+    let close: Option<u64> = try { .Some(trimmed.find("]")?) } catch { std.NotFound { .. } => .None }
+    if close is .Some(at) {
+        if at > 1 {
+            return .Some(trimmed[1..at].trim().clone())
+        }
+    }
+    .None
+}
+
+/// `(key, value)` of a `key = value` line, both trimmed. Comment lines
+/// and section headers are not key lines; a line without `=` is not
+/// either. The first `=` splits, so values may contain `=`.
+priv fn key_value_of(line: str) -> Option<(str, str)> {
+    let trimmed = line.trim()
+    if trimmed.len() == 0
+        || trimmed.starts_with(";")
+        || trimmed.starts_with("#")
+        || trimmed.starts_with("[") {
+        return .None
+    }
+    let eq: Option<u64> = try { .Some(trimmed.find("=")?) } catch { std.NotFound { .. } => .None }
+    if eq is .Some(at) {
+        let key = trimmed[0..at].trim()
+        if key.len() > 0 {
+            return .Some((key.clone(), trimmed[at + 1..trimmed.len()].trim().clone()))
+        }
+    }
+    .None
+}
+
+/// Value of `key` in `section` (case-insensitive), first occurrence
+/// wins. `None` when the section or the key is absent. An empty
+/// section name reads keys before the first section header.
+pub fn IniDocument.get(doc: IniDocument, section: str, key: str) -> Option<str> {
+    let current = ""
+    for line in doc.lines {
+        if section_of(line) is .Some(name) {
+            current = name
+            continue
+        }
+        if eq_ci(current, section) {
+            if key_value_of(line) is .Some((found_key, value)) {
+                if eq_ci(found_key, key) {
+                    return .Some(value)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// First value of `key` anywhere in the document, ignoring sections.
+/// This is the shape of the historical status heuristics, which scan
+/// for the first `Mode=` / `BypassLicenseCheck=` line in `ReFix.ini`
+/// without looking at which section it sits in; callers that need the
+/// sectioned value use `get`.
+pub fn IniDocument.get_first_key(doc: IniDocument, key: str) -> Option<str> {
+    for line in doc.lines {
+        if key_value_of(line) is .Some((found_key, value)) {
+            if eq_ci(found_key, key) {
+                return .Some(value)
+            }
+        }
+    }
+    .None
+}
+
+/// Every value of `key` anywhere in the document, in file order. The
+/// mode heuristic needs this: `[Network] Mode = auto` precedes
+/// `[Online] Mode = goldberg`, and only a recognized value decides.
+pub fn IniDocument.get_all_key(doc: IniDocument, key: str) -> Vec<str> {
+    let values: Vec<str> = []
+    for line in doc.lines {
+        if key_value_of(line) is .Some((found_key, value)) {
+            if eq_ci(found_key, key) {
+                values.push(value)
+            }
+        }
+    }
+    move values
+}
+
+/// True when the section header exists (case-insensitive).
+pub fn IniDocument.has_section(doc: IniDocument, section: str) -> bool {
+    for line in doc.lines {
+        if section_of(line) is .Some(name) {
+            if eq_ci(name, section) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Sets `key = value` in `section`, returning the new document; the
+/// input is not mutated. An existing key line is rewritten in place
+/// as `key = value` with the caller's key spelling (the suite scripts
+/// do the same); every other line is preserved. A missing key is
+/// inserted at the end of the section, before trailing blank lines so
+/// section spacing survives. A missing section is appended at the end
+/// of the file, separated by one blank line when the file has content.
+/// Setting the same value twice is a no-op the second time.
+pub fn IniDocument.set(doc: IniDocument, section: str, key: str, value: str) -> IniDocument {
+    let lines = doc.lines.clone()
+    let entry = "${key} = ${value}"
+    let current = ""
+    let section_start: Option<u64> = .None
+    let insert_at: Option<u64> = .None
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        if section_of(line) is .Some(name) {
+            if section_start is .Some(_) && insert_at is .None {
+                // First header after the target section ends it; insert
+                // before its trailing blank lines.
+                let at = i
+                loop {
+                    if at == 0 || lines[at - 1].trim().len() > 0 {
+                        break
+                    }
+                    at = at - 1
+                }
+                insert_at = .Some(at)
+            }
+            current = name
+            if eq_ci(current, section) && section_start is .None {
+                section_start = .Some(i)
+            }
+            continue
+        }
+        if eq_ci(current, section) && section_start is .Some(_) {
+            if key_value_of(line) is .Some((found_key, _)) {
+                if eq_ci(found_key, key) {
+                    lines[i] = entry.clone()
+                    return IniDocument { lines: lines, newline: doc.newline.clone() }
+                }
+            }
+        }
+    }
+    if section_start is .Some(_) {
+        // Section runs to end of file (or `insert_at` was found above).
+        let at = match insert_at {
+            .Some(found) => found
+            .None => {
+                let end = lines.len()
+                loop {
+                    if end == 0 || lines[end - 1].trim().len() > 0 {
+                        break
+                    }
+                    end = end - 1
+                }
+                end
+            }
+        }
+        let out: Vec<str> = []
+        for i in 0..at {
+            out.push(lines[i].clone())
+        }
+        out.push(entry.clone())
+        for i in at..lines.len() {
+            out.push(lines[i].clone())
+        }
+        // An insertion at the very end of a file that ended with a
+        // newline keeps that trailing newline.
+        if at == lines.len() {
+            out.push("")
+        }
+        return IniDocument { lines: out, newline: doc.newline.clone() }
+    }
+    // Missing section: append, keeping a trailing newline trailing.
+    let out = lines.clone()
+    if out.len() > 0 && out[out.len() - 1].len() == 0 {
+        out = out.slice(0, out.len() - 1)
+    }
+    if out.len() > 0 && out[out.len() - 1].trim().len() > 0 {
+        out.push("")
+    }
+    out.push("[${section}]")
+    out.push(entry.clone())
+    out.push("")
+    IniDocument { lines: out, newline: doc.newline.clone() }
+}
+
+test "parse and render round-trip byte for byte" {
+    let text = "; comment\r\n[Steam]\r\nBypassLicenseCheck = true\r\nDLCs = 1,2\r\n"
+    let doc = parse(text)
+    assert doc.newline == "\r\n"
+    assert doc.render() == text
+    let lf = "[User]\nName = Player\n"
+    assert parse(lf).render() == lf
+    let no_trailing = "[User]\nName = Player"
+    assert parse(no_trailing).render() == no_trailing
+    assert parse("").render() == ""
+}
+
+test "get is sectioned and case-insensitive" {
+    let doc = parse("[Network]\nMode = auto\n\n[Online]\nmode = goldberg\n[Steam]\nDLCs = 111,222\n")
+    assert doc.get("Online", "Mode") == .Some("goldberg")
+    assert doc.get("online", "MODE") == .Some("goldberg")
+    assert doc.get("Network", "Mode") == .Some("auto")
+    assert doc.get("Steam", "dlcs") == .Some("111,222")
+    assert doc.get("Steam", "Mode") == .None
+    assert doc.get("Missing", "Mode") == .None
+    assert doc.has_section("steam")
+    assert !doc.has_section("EOS")
+    // Comments and keyless lines never match.
+    let commented = parse("[Steam]\n; BypassLicenseCheck = true\n# DLCs = all\nbroken line\n")
+    assert commented.get("Steam", "BypassLicenseCheck") == .None
+    assert commented.get("Steam", "DLCs") == .None
+    // Keys before the first section live in the empty section.
+    let headless = parse("appid = 480\n[dlc]\n111 = X\n")
+    assert headless.get("", "appid") == .Some("480")
+    assert headless.get("dlc", "111") == .Some("X")
+}
+
+test "get_first_key and get_all_key ignore sections" {
+    let doc = parse("[Network]\nMode = auto\n[Online]\nMode = valve\n")
+    assert doc.get_first_key("Mode") == .Some("auto")
+    let all = doc.get_all_key("mode")
+    assert all.len() == 2 && all[0] == "auto" && all[1] == "valve"
+    assert doc.get_first_key("Nope") == .None
+}
+
+test "set rewrites in place and preserves every other line" {
+    let text = "; header\n[Steam]\nMaskAppId = 480\nbypasslicensecheck=false\nDLCs = \n\n[User]\nName = Player\n"
+    let doc = parse(text).set("Steam", "BypassLicenseCheck", "true")
+    assert doc.render() ==
+        "; header\n[Steam]\nMaskAppId = 480\nBypassLicenseCheck = true\nDLCs = \n\n[User]\nName = Player\n"
+    // Idempotent.
+    assert doc.set("Steam", "BypassLicenseCheck", "true").render() == doc.render()
+    // The input document is not mutated.
+    assert parse(text).get("Steam", "BypassLicenseCheck") == .Some("false")
+}
+
+test "set inserts a missing key at the end of its section" {
+    let text = "[Steam]\nMaskAppId = 480\n\n[User]\nName = Player\n"
+    let doc = parse(text).set("Steam", "DLCs", "all")
+    assert doc.render() ==
+        "[Steam]\nMaskAppId = 480\nDLCs = all\n\n[User]\nName = Player\n"
+    // Last section, file ends with newline: insertion keeps it.
+    let tail = parse("[EOS]\nMode = passthrough\n").set("EOS", "UnlockDLCs", "true")
+    assert tail.render() == "[EOS]\nMode = passthrough\nUnlockDLCs = true\n"
+    // Last section without trailing newline gains one.
+    let bare = parse("[EOS]\nMode = passthrough").set("EOS", "UnlockDLCs", "true")
+    assert bare.render() == "[EOS]\nMode = passthrough\nUnlockDLCs = true\n"
+}
+
+test "set appends a missing section" {
+    let doc = parse("[Steam]\nDLCs = all\n").set("EOS", "UnlockDLCs", "true")
+    assert doc.render() == "[Steam]\nDLCs = all\n\n[EOS]\nUnlockDLCs = true\n"
+    let empty = parse("").set("Steam", "BypassLicenseCheck", "true")
+    assert empty.render() == "[Steam]\nBypassLicenseCheck = true\n"
+    // CRLF documents stay CRLF through insertions.
+    let crlf = parse("[Steam]\r\nDLCs = all\r\n").set("EOS", "UnlockDLCs", "true")
+    assert crlf.render() == "[Steam]\r\nDLCs = all\r\n\r\n[EOS]\r\nUnlockDLCs = true\r\n"
+}
+
+test "values may contain equals signs and keep inline comments" {
+    let doc = parse("[Steam]\nAppendCommandLine = -x=1 ; note\n")
+    assert doc.get("Steam", "AppendCommandLine") == .Some("-x=1 ; note")
+}

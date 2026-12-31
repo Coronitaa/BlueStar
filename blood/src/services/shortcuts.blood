@@ -1,0 +1,2502 @@
+/// Steam non-Steam shortcuts (`shortcuts.vdf`) and the shortcut half of
+/// playtime: the binary VDF parser/writer, the CRC32 shortcut identity,
+/// target resolution (game exe direct, or BlueStar `--launch` so Steam
+/// credits playtime to the shortcut), multi-profile upsert under an
+/// injected Steam root, grid artwork file names, and game-exe discovery.
+///
+/// Mirrors `ShortcutHelper.cs` semantics (see
+/// `slices/slice10-shortcuts-launcher-contract.md`): a new entry is
+/// byte-identical to the .NET writer, an update rewrites only the fields
+/// BlueStar owns (`appid`, `AppName`, `Exe`, `StartDir`, `LaunchOptions`,
+/// and `icon` when one is supplied) and copies every other field --
+/// `LastPlayTime`, `tags` with content, fields Steam added that BlueStar
+/// never wrote, non-UTF-8 keys/values -- through byte for byte. Matching
+/// is by `appid` first, then name+exe, then name+LaunchOptions, which is
+/// what lets an old direct shortcut be retargeted at BlueStar without
+/// duplicating it or losing its playtime/artwork identity.
+///
+/// Deliberate guards beyond the .NET code, all fail-closed: a corrupt or
+/// truncated VDF is a structured error and the file is never touched;
+/// trailing bytes after the root terminator are an error instead of
+/// being silently dropped on rewrite; writes go to a temp file in the
+/// same directory and rename over the target; the unique `.bak` backup
+/// is created only when bytes actually change (and never overwritten);
+/// and every write path must lexically live inside the injected Steam
+/// root. Nothing here discovers a Steam root by registry or by scanning
+/// a running process, and nothing writes a Windows `.lnk`: both need
+/// COM/Win32 FFI Blood does not have yet, so desktop/start-menu
+/// destinations report a structured unsupported outcome instead of
+/// pretending (on Linux that is also the current .NET behaviour).
+namespace bluestar.services.shortcuts
+
+/// Why a shortcuts operation refused. `code` is stable for CLI mapping;
+/// `message` is human-readable and safe to show.
+pub struct ShortcutError {
+    pub code: str
+    pub message: str
+}
+
+pub fn shortcut_error(code: str, message: str) -> ShortcutError {
+    ShortcutError { code: code.clone(), message: message.clone() }
+}
+
+/// Why a binary VDF document could not be parsed. `offset` is the byte
+/// position where parsing stopped, for diagnostics.
+pub struct VdfError {
+    pub code: str
+    pub message: str
+    pub offset: u64
+}
+
+priv fn vdf_error(code: str, message: str, offset: u64) -> VdfError {
+    VdfError { code: code.clone(), message: message.clone(), offset: offset }
+}
+
+// ── CRC32 and shortcut identity ─────────────────────────────────────
+
+/// IEEE 802.3 CRC32 (reflected, polynomial 0xEDB88320), table-less like
+/// the .NET implementation. Empty input hashes to 0, matching
+/// `ComputeCrc32("")`. Known vector: `"123456789"` -> 0xCBF43926.
+pub fn crc32_bytes(data: Vec<u8>) -> u64 {
+    if data.len() == 0 {
+        return 0
+    }
+    let crc: u64 = 4294967295
+    for byte in data {
+        crc = crc ^ byte.to_u64()
+        let bit: u64 = 0
+        loop {
+            if bit >= 8 {
+                break
+            }
+            if crc & 1 == 1 {
+                crc = (crc >> 1) ^ 3988292384
+            } else {
+                crc = crc >> 1
+            }
+            bit += 1
+        }
+    }
+    crc ^ 4294967295
+}
+
+/// CRC32 of the UTF-8 bytes of `text`.
+pub fn crc32_str(text: str) -> u64 {
+    crc32_bytes(std.bytes.of_str(text))
+}
+
+/// The 32-bit shortcut appid Steam keys local playtime and grid artwork
+/// by: `crc32(exe + name) | 0x80000000`. Derived from the *game* exe and
+/// name even when the shortcut itself points at BlueStar, so retargeting
+/// preserves the identity (and therefore playtime and artwork).
+pub fn shortcut_app_id(exe_path: str, app_name: str) -> u64 {
+    crc32_str("${exe_path}${app_name}") | 2147483648
+}
+
+/// The 64-bit game id used in grid file names and
+/// `steam://rungameid/<id>`: `(app_id32 << 32) | 0x02000000`.
+pub fn shortcut_game_id64(app_id32: u64) -> u64 {
+    (app_id32 << 32) | 33554432
+}
+
+/// The appid reinterpreted as a signed 32-bit integer, as some Steam
+/// versions spell it in grid file names (typically negative).
+pub fn signed_app_id(app_id32: u64) -> i64 {
+    if app_id32 >= 2147483648 {
+        return app_id32.to_i64() - 4294967296
+    }
+    app_id32.to_i64()
+}
+
+// ── Names and paths ─────────────────────────────────────────────────
+
+/// `CleanSteamShortcutName`: only NULs are stripped and the result is
+/// trimmed; colons, trademarks, quotes and unicode survive. Empty
+/// becomes `"Game"`.
+pub fn clean_steam_name(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        let scalar: u32 = c
+        if scalar != 0 {
+            out.push_char(c)
+        }
+    }
+    let trimmed = out.trim()
+    if trimmed.len() == 0 {
+        return "Game"
+    }
+    trimmed.clone()
+}
+
+/// `SanitizeShortcutFileName`: the nine Win32-forbidden characters are
+/// replaced with visual Unicode homoglyphs instead of `_`, NULs are
+/// dropped, everything else (including accents and symbols) survives.
+/// Used for `.lnk` file names when that writer lands; kept here so the
+/// naming rule is already the .NET one.
+pub fn sanitize_shortcut_file_name(name: str) -> str {
+    if name.trim().len() == 0 {
+        return "Game"
+    }
+    let out = ""
+    for c in name.chars() {
+        let scalar: u32 = c
+        match scalar {
+            0 => {}
+            58 => out.push("∶")
+            47 => out.push("∕")
+            92 => out.push("∕")
+            42 => out.push("＊")
+            63 => out.push("？")
+            34 => out.push("”")
+            60 => out.push("＜")
+            62 => out.push("＞")
+            124 => out.push("｜")
+            _ => out.push_char(c)
+        }
+    }
+    let trimmed = out.trim()
+    if trimmed.len() == 0 {
+        return "Game"
+    }
+    trimmed.clone()
+}
+
+/// Parent directory of a path in either separator style, without a
+/// trailing separator (except a root such as `/` or `C:\`, which keeps
+/// it). `""` when the path has no directory part.
+pub fn parent_dir(path: str) -> str {
+    let i = path.len()
+    loop {
+        if i == 0 {
+            return ""
+        }
+        i -= 1
+        let byte = path.byte(i)
+        if byte == 47 || byte == 92 {
+            if i == 0 {
+                return path[0..1].clone()
+            }
+            if i == 2 && path.byte(1) == 58 {
+                return path[0..3].clone()
+            }
+            return path[0..i].clone()
+        }
+    }
+}
+
+/// Last path component in either separator style.
+pub fn base_name(path: str) -> str {
+    let trimmed = trim_trailing_separators(path)
+    let parent = parent_dir(trimmed)
+    if parent.len() == 0 {
+        return trimmed.clone()
+    }
+    if parent.len() >= trimmed.len() {
+        return trimmed.clone()
+    }
+    let start = parent.len()
+    if start < trimmed.len() {
+        let byte = trimmed.byte(start)
+        if byte == 47 || byte == 92 {
+            return trimmed[start + 1..trimmed.len()].clone()
+        }
+    }
+    trimmed[start..trimmed.len()].clone()
+}
+
+priv fn trim_trailing_separators(path: str) -> str {
+    let end = path.len()
+    loop {
+        if end <= 1 {
+            break
+        }
+        let byte = path.byte(end - 1)
+        if byte != 47 && byte != 92 {
+            break
+        }
+        // Keep a drive root (`C:\`) intact.
+        if end == 3 && path.byte(1) == 58 {
+            break
+        }
+        end -= 1
+    }
+    path[0..end].clone()
+}
+
+/// `FormatStartDir`: trims trailing separators and adds exactly one,
+/// keeping the style of the path (a Linux path must not gain `\`).
+/// Empty stays empty.
+pub fn format_start_dir(start_dir: str) -> str {
+    let clean = start_dir.clone()
+    loop {
+        if clean.len() == 0 {
+            break
+        }
+        let byte = clean.byte(clean.len() - 1)
+        if byte != 47 && byte != 92 {
+            break
+        }
+        clean = clean[0..clean.len() - 1].clone()
+    }
+    if clean.len() == 0 {
+        return ""
+    }
+    let separator = if clean.contains("/") && !clean.contains("\\") {
+        "/"
+    } else {
+        "\\"
+    }
+    "${clean}${separator}"
+}
+
+/// Joins with the separator style already present in `dir` (backslash
+/// when it contains one and no slash, slash otherwise).
+pub fn join_path(dir: str, child: str) -> str {
+    if dir.len() == 0 {
+        return child.clone()
+    }
+    let separator = if dir.contains("\\") && !dir.contains("/") {
+        "\\"
+    } else {
+        "/"
+    }
+    if dir.ends_with(separator) {
+        return "${dir}${child}"
+    }
+    "${dir}${separator}${child}"
+}
+
+/// Lexical containment check for the write guard: `path` must equal
+/// `root` or live under `root/`, after unifying separators and removing
+/// trailing ones. Any `..` component in `path` fails closed, so a
+/// crafted profile id or vdf path cannot escape the injected Steam
+/// root. This is lexical only -- it does not resolve symlinks, which
+/// Blood's Fs surface cannot do portably; callers inject a root they
+/// trust.
+pub fn is_path_within(root: str, path: str, case_insensitive: bool) -> bool {
+    if root.trim().len() == 0 || path.trim().len() == 0 {
+        return false
+    }
+    let normalized_path = path.replace("\\", "/")
+    for part in normalized_path.split("/") {
+        if part == ".." {
+            return false
+        }
+    }
+    let clean_root = trim_trailing_separators(root.replace("\\", "/"))
+    let clean_path = trim_trailing_separators(normalized_path)
+    let root_cmp = if case_insensitive {
+        std.text.ascii_lower_str(clean_root)
+    } else {
+        clean_root.clone()
+    }
+    let path_cmp = if case_insensitive {
+        std.text.ascii_lower_str(clean_path)
+    } else {
+        clean_path.clone()
+    }
+    if path_cmp == root_cmp {
+        return true
+    }
+    path_cmp.starts_with("${root_cmp}/")
+}
+
+// ── Target resolution ───────────────────────────────────────────────
+
+/// What a Steam shortcut entry should point at, and the id Steam keys
+/// its playtime by (`SteamShortcutTarget`).
+pub struct ShortcutTarget {
+    pub exe_path: str
+    pub start_dir: str
+    pub launch_options: Option<str>
+    pub shortcut_app_id: u64
+    pub via_bluestar: bool
+}
+
+/// `ResolveSteamShortcutTarget` as a pure decision: with an instance id,
+/// no custom launch options, and an existing BlueStar binary, the
+/// shortcut starts BlueStar headless
+/// (`--launch <guid> --via-steam-shortcut`) so the game runs inside the
+/// process tree Steam launched and Steam credits playtime to the
+/// shortcut. Custom launch options are arguments for the game exe, so
+/// they keep the direct target, as does a missing BlueStar binary.
+/// Existence is passed in as data so this stays testable without a disk;
+/// `resolve_launcher_path` applies the binary-name rule.
+pub fn resolve_target(
+    game_exe_path: str,
+    shortcut_name: str,
+    launch_options: Option<str>,
+    instance_id: Option<str>,
+    bluestar_launcher_path: Option<str>,
+    launcher_exists: bool,
+) -> ShortcutTarget {
+    let app_id = shortcut_app_id(game_exe_path, shortcut_name)
+    let custom_options = match launch_options {
+        .Some(options) => options.trim().len() > 0
+        .None => false
+    }
+    if instance_id is .Some(id) {
+        if id.trim().len() > 0 && !custom_options && launcher_exists {
+            if bluestar_launcher_path is .Some(launcher) {
+                if launcher.trim().len() > 0 {
+                    return ShortcutTarget {
+                        exe_path: launcher.clone(),
+                        start_dir: parent_dir(launcher),
+                        launch_options: .Some("--launch ${id} --via-steam-shortcut"),
+                        shortcut_app_id: app_id,
+                        via_bluestar: true,
+                    }
+                }
+            }
+        }
+    }
+    ShortcutTarget {
+        exe_path: game_exe_path.clone(),
+        start_dir: parent_dir(game_exe_path),
+        launch_options: launch_options.clone(),
+        shortcut_app_id: app_id,
+        via_bluestar: false,
+    }
+}
+
+/// Host facts for launcher-path resolution, injected so the decision
+/// stays pure and testable.
+pub struct LauncherPathFacts {
+    pub appimage: Option<str>
+    pub appimage_exists: bool
+    pub process_path: Option<str>
+    pub process_exists: bool
+}
+
+/// `ResolveBlueStarLauncherPath` as a pure decision over injected
+/// facts: `$APPIMAGE` wins when it exists (the process path inside an
+/// AppImage is a temporary mount), otherwise the process path only
+/// counts when its file name starts with `BlueStar` (a test host or a
+/// differently named binary falls back to the direct game target, so a
+/// release binary must be named `BlueStar*` for shortcut playtime).
+pub fn resolve_launcher_path(facts: LauncherPathFacts) -> Option<str> {
+    if facts.appimage is .Some(path) {
+        if path.trim().len() > 0 && facts.appimage_exists {
+            return .Some(path.clone())
+        }
+    }
+    if facts.process_path is .Some(path) {
+        if path.trim().len() > 0 && facts.process_exists {
+            let file = base_name(path)
+            let stem = strip_extension(file)
+            if std.text.ascii_lower_str(stem).starts_with("bluestar") {
+                return .Some(path.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn strip_extension(file_name: str) -> str {
+    let i = file_name.len()
+    loop {
+        if i == 0 {
+            return file_name.clone()
+        }
+        i -= 1
+        if file_name.byte(i) == 46 && i > 0 {
+            return file_name[0..i].clone()
+        }
+    }
+}
+
+// ── Binary VDF ──────────────────────────────────────────────────────
+
+/// One parsed binary-VDF field. `raw` is the exact original byte span
+/// of the whole field and `header_raw` the type+key span; rewriting a
+/// document copies both verbatim for every field BlueStar does not own,
+/// so unknown Steam fields round-trip byte for byte. `key` and
+/// `string_value` are `None` when the original bytes are not valid
+/// UTF-8: such a field is preserved raw and simply never matches the
+/// owned-field names.
+pub struct VdfField {
+    pub kind: u8
+    pub key: Option<str>
+    pub string_value: Option<str>
+    pub int_value: Option<u64>
+    pub children: Vec<VdfField>
+    pub raw: Vec<u8>
+    pub header_raw: Vec<u8>
+}
+
+/// The minimum empty `shortcuts.vdf`: `00 "shortcuts" 00 08 08`.
+pub fn empty_shortcuts_vdf() -> Vec<u8> {
+    let out: Vec<u8> = [0u8]
+    push_cstring(mut out, "shortcuts")
+    out.push(8u8)
+    out.push(8u8)
+    move out
+}
+
+priv fn push_cstring(mut out: Vec<u8>, text: str) {
+    for byte in std.bytes.of_str(text) {
+        out.push(byte)
+    }
+    out.push(0u8)
+}
+
+priv fn push_string_field(mut out: Vec<u8>, key: str, value: str) {
+    out.push(1u8)
+    push_cstring(mut out, key)
+    push_cstring(mut out, value)
+}
+
+priv fn push_int_field(mut out: Vec<u8>, key: str, value: u64) {
+    out.push(2u8)
+    push_cstring(mut out, key)
+    let shift: u64 = 0
+    loop {
+        if shift >= 32 {
+            break
+        }
+        out.push(((value >> shift) & 255).to_u8())
+        shift += 8
+    }
+}
+
+priv fn string_field_bytes(key: str, value: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_string_field(mut out, key, value)
+    move out
+}
+
+priv fn int_field_bytes(key: str, value: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_int_field(mut out, key, value)
+    move out
+}
+
+/// Builds one shortcut entry exactly as the .NET `BuildVdfEntry`:
+/// same field order, same defaults, `Exe`/`StartDir` quoted, empty
+/// `tags` object. `app_id` overrides the derived identity (retargeting
+/// passes the original id); `None` derives `crc32(exe + name) |
+/// 0x80000000`.
+pub fn build_vdf_entry(
+    index: u64,
+    app_name: str,
+    exe_path: str,
+    start_dir: str,
+    icon_path: Option<str>,
+    launch_options: Option<str>,
+    app_id: Option<u64>,
+) -> Vec<u8> {
+    let resolved_app_id = app_id ?? shortcut_app_id(exe_path, app_name)
+    let out: Vec<u8> = [0u8]
+    push_cstring(mut out, "${index}")
+    push_int_field(mut out, "appid", resolved_app_id)
+    push_string_field(mut out, "AppName", app_name)
+    push_string_field(mut out, "Exe", "\"${exe_path}\"")
+    push_string_field(mut out, "StartDir", "\"${format_start_dir(start_dir)}\"")
+    push_string_field(mut out, "icon", icon_path ?? "")
+    push_string_field(mut out, "ShortcutPath", "")
+    push_string_field(mut out, "LaunchOptions", launch_options ?? "")
+    push_int_field(mut out, "IsHidden", 0)
+    push_int_field(mut out, "AllowDesktopConfig", 1)
+    push_int_field(mut out, "AllowOverlay", 1)
+    push_int_field(mut out, "OpenVR", 0)
+    push_int_field(mut out, "Devkit", 0)
+    push_string_field(mut out, "DevkitGameID", "")
+    push_int_field(mut out, "DevkitOverrideAppID", 0)
+    push_int_field(mut out, "LastPlayTime", 0)
+    push_string_field(mut out, "FlatpakAppID", "")
+    out.push(0u8)
+    push_cstring(mut out, "tags")
+    out.push(8u8)
+    out.push(8u8)
+    move out
+}
+
+priv fn valid_utf8(data: Vec<u8>) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= data.len() {
+            return true
+        }
+        let first = data[i].to_u64()
+        if first < 128 {
+            i += 1
+            continue
+        }
+        let width: u64 = 0
+        let scalar: u64 = 0
+        let minimum: u64 = 0
+        if first >= 194 && first <= 223 {
+            width = 2
+            scalar = first & 31
+            minimum = 128
+        } else if first >= 224 && first <= 239 {
+            width = 3
+            scalar = first & 15
+            minimum = 2048
+        } else if first >= 240 && first <= 244 {
+            width = 4
+            scalar = first & 7
+            minimum = 65536
+        } else {
+            return false
+        }
+        if i + width > data.len() {
+            return false
+        }
+        let j: u64 = 1
+        loop {
+            if j >= width {
+                break
+            }
+            let cont = data[i + j].to_u64()
+            if cont < 128 || cont > 191 {
+                return false
+            }
+            scalar = (scalar << 6) | (cont & 63)
+            j += 1
+        }
+        if scalar < minimum || scalar > 1114111 {
+            return false
+        }
+        if scalar >= 55296 && scalar <= 57343 {
+            return false
+        }
+        i += width
+    }
+}
+
+priv fn decode_utf8(data: Vec<u8>) -> Option<str> {
+    if !valid_utf8(data) {
+        return .None
+    }
+    .Some(std.text.from_utf8_lossy(data.view_of()))
+}
+
+/// Reads one NUL-terminated string starting at `pos`; returns the raw
+/// bytes (without the terminator) and the position after it.
+priv fn read_cstring(raw: Vec<u8>, pos: u64) -> (Vec<u8>, u64) fails { VdfError } {
+    let end = pos
+    loop {
+        if end >= raw.len() {
+            fail vdf_error("unterminated_string", "Unterminated VDF string", pos)
+        }
+        if raw[end] == 0 {
+            break
+        }
+        end += 1
+    }
+    (raw.slice(pos, end), end + 1)
+}
+
+/// Parses fields until the `0x08` object terminator. Types mirror the
+/// .NET reader: 0 object, 1 string, 2 int32, 3/4/6 four raw bytes,
+/// 5 wide string (double-NUL terminated, raw), 7/9 eight raw bytes,
+/// 8 end of object; anything else is a structured error. Depth is
+/// capped so a crafted file cannot exhaust the stack.
+priv fn parse_fields(
+    raw: Vec<u8>,
+    start: u64,
+    depth: u64,
+) -> (Vec<VdfField>, u64) fails { VdfError } {
+    if depth > 64 {
+        fail vdf_error("too_deep", "VDF object nesting is too deep", start)
+    }
+    let fields: Vec<VdfField> = []
+    let pos = start
+    loop {
+        if pos >= raw.len() {
+            fail vdf_error("truncated_object", "Truncated VDF object", pos)
+        }
+        let field_start = pos
+        let kind = raw[pos]
+        pos += 1
+        if kind == 8 {
+            return (move fields, pos)
+        }
+        let (key_bytes, after_key) = read_cstring(raw, pos)?
+        pos = after_key
+        let header_raw = raw.slice(field_start, pos)
+        let string_value: Option<str> = .None
+        let int_value: Option<u64> = .None
+        let children: Vec<VdfField> = []
+        match kind {
+            0 => {
+                let (parsed, after) = parse_fields(raw, pos, depth + 1)?
+                children = parsed
+                pos = after
+            }
+            1 => {
+                let (value_bytes, after) = read_cstring(raw, pos)?
+                string_value = decode_utf8(value_bytes)
+                pos = after
+            }
+            2 | 3 | 4 | 6 => {
+                if pos + 4 > raw.len() {
+                    fail vdf_error("truncated_number", "Truncated VDF number", pos)
+                }
+                if kind == 2 {
+                    let value: u64 = 0
+                    let i: u64 = 0
+                    loop {
+                        if i >= 4 {
+                            break
+                        }
+                        value = value | (raw[pos + i].to_u64() << (i * 8))
+                        i += 1
+                    }
+                    int_value = .Some(value)
+                }
+                pos += 4
+            }
+            5 => {
+                loop {
+                    if pos + 1 >= raw.len() {
+                        fail vdf_error(
+                            "unterminated_wide_string",
+                            "Unterminated VDF wide string",
+                            pos,
+                        )
+                    }
+                    if raw[pos] == 0 && raw[pos + 1] == 0 {
+                        pos += 2
+                        break
+                    }
+                    pos += 2
+                }
+            }
+            7 | 9 => {
+                if pos + 8 > raw.len() {
+                    fail vdf_error("truncated_number", "Truncated VDF number", pos)
+                }
+                pos += 8
+            }
+            _ => {
+                fail vdf_error(
+                    "unsupported_type",
+                    "Unsupported VDF field type ${kind}",
+                    field_start,
+                )
+            }
+        }
+        fields.push(VdfField {
+            kind: kind,
+            key: decode_utf8(key_bytes),
+            string_value: string_value.clone(),
+            int_value: int_value,
+            children: children,
+            raw: raw.slice(field_start, pos),
+            header_raw: header_raw,
+        })
+    }
+}
+
+/// Parses a whole `shortcuts.vdf` and returns its entries. The root
+/// must be a `shortcuts` object (case-insensitive, like .NET) closed by
+/// the two terminators with nothing after them; anything else is a
+/// structured error and the caller must not touch the file.
+pub fn parse_shortcuts_vdf(raw: Vec<u8>) -> Vec<VdfField> fails { VdfError } {
+    if raw.len() == 0 || raw[0] != 0 {
+        fail vdf_error("invalid_root", "shortcuts.vdf root is not an object", 0)
+    }
+    let (key_bytes, after_key) = read_cstring(raw, 1)?
+    let root_key = decode_utf8(key_bytes) ?? ""
+    if std.text.ascii_lower_str(root_key) != "shortcuts" {
+        fail vdf_error("invalid_root", "shortcuts.vdf root key is not 'shortcuts'", 1)
+    }
+    let (entries, after_entries) = parse_fields(raw, after_key, 0)?
+    if after_entries >= raw.len() || raw[after_entries] != 8 {
+        fail vdf_error("truncated_root", "shortcuts.vdf is missing its root terminator", after_entries)
+    }
+    if after_entries + 1 != raw.len() {
+        fail vdf_error("trailing_data", "shortcuts.vdf has bytes after the root terminator", after_entries + 1)
+    }
+    move entries
+}
+
+/// First string field of an entry with `key` (ASCII case-insensitive),
+/// or `None` when absent or not valid UTF-8.
+pub fn entry_string(entry: VdfField, key: str) -> Option<str> {
+    for field in entry.children {
+        if field.kind == 1 {
+            if field.key is .Some(field_key) {
+                if std.text.ascii_lower_str(field_key) == std.text.ascii_lower_str(key) {
+                    return field.string_value.clone()
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// The entry's `appid`, when present as an int field.
+pub fn entry_app_id(entry: VdfField) -> Option<u64> {
+    for field in entry.children {
+        if field.kind == 2 {
+            if field.key is .Some(field_key) {
+                if std.text.ascii_lower_str(field_key) == "appid" {
+                    return field.int_value
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// What an upsert did to the document.
+@derive(Copy, Eq, Show)
+pub enum UpsertAction {
+    Appended
+    Updated
+    Unchanged
+}
+
+/// Result of a pure upsert: the new document bytes and what happened.
+/// `index` is the entry key (appended index, or the matched entry's
+/// numeric key when it has one).
+pub struct UpsertOutcome {
+    pub bytes: Vec<u8>
+    pub action: UpsertAction
+    pub index: Option<u64>
+    pub changed: bool
+}
+
+priv struct OwnedField {
+    pub key: str
+    pub bytes: Vec<u8>
+}
+
+priv fn trim_quotes(text: str) -> str {
+    let start: u64 = 0
+    let end = text.len()
+    loop {
+        if start >= end || text.byte(start) != 34 {
+            break
+        }
+        start += 1
+    }
+    loop {
+        if end <= start || text.byte(end - 1) != 34 {
+            break
+        }
+        end -= 1
+    }
+    text[start..end].clone()
+}
+
+priv fn numeric_key(key: Option<str>) -> Option<u64> {
+    if key is .Some(text) {
+        let trimmed = text.trim()
+        if trimmed.len() == 0 || trimmed.len() > 10 {
+            return .None
+        }
+        let value: u64 = 0
+        let i: u64 = 0
+        loop {
+            if i >= trimmed.len() {
+                break
+            }
+            let byte = trimmed.byte(i)
+            if byte < 48 || byte > 57 {
+                return .None
+            }
+            value = value * 10 + (byte - 48).to_u64()
+            i += 1
+        }
+        return .Some(value)
+    }
+    .None
+}
+
+/// Pure upsert over document bytes (`UpsertSteamShortcutEntry`):
+/// matches an existing entry by appid, or by name plus exe, or by name
+/// plus exact non-blank LaunchOptions (first match wins); appends a
+/// new entry at `max(numeric keys) + 1` before the closing `08 08`
+/// when nothing matches; otherwise rewrites only the owned fields of
+/// the matched entry in place (missing owned fields are inserted
+/// before the first child object, typically `tags`), preserving every
+/// other field and every other entry byte for byte. Repeating the same
+/// upsert yields identical bytes (`Unchanged`). A parse failure is a
+/// structured error; the input is never mutated.
+pub fn upsert_shortcut_entry(
+    raw: Vec<u8>,
+    app_name: str,
+    exe_path: str,
+    start_dir: str,
+    icon_path: Option<str>,
+    launch_options: Option<str>,
+    app_id: u64,
+) -> UpsertOutcome fails { VdfError } {
+    let entries = parse_shortcuts_vdf(raw)?
+    let wanted_options = launch_options ?? ""
+    let match_at: Option<u64> = .None
+    let i: u64 = 0
+    loop {
+        if i >= entries.len() {
+            break
+        }
+        let entry = entries[i].clone()
+        let by_app_id = entry_app_id(entry) == .Some(app_id)
+        let name_matches = match entry_string(entry, "AppName") {
+            .Some(existing) => std.text.ascii_lower_str(existing)
+                == std.text.ascii_lower_str(app_name)
+            .None => false
+        }
+        let exe_matches = match entry_string(entry, "Exe") {
+            .Some(existing) => std.text.ascii_lower_str(trim_quotes(existing))
+                == std.text.ascii_lower_str(exe_path)
+            .None => false
+        }
+        let options_match = wanted_options.trim().len() > 0
+            && entry_string(entry, "LaunchOptions") == .Some(wanted_options.clone())
+        if by_app_id || (name_matches && (exe_matches || options_match)) {
+            match_at = .Some(i)
+            break
+        }
+        i += 1
+    }
+
+    if match_at is .None {
+        let next_index: u64 = 0
+        for entry in entries {
+            if numeric_key(entry.key) is .Some(value) {
+                if value + 1 > next_index {
+                    next_index = value + 1
+                }
+            }
+        }
+        // parse_shortcuts_vdf proved the document ends in 08 08; the new
+        // entry goes before both terminators, inside the root object.
+        let out = raw.slice(0, raw.len() - 2)
+        for byte in build_vdf_entry(
+            next_index,
+            app_name,
+            exe_path,
+            start_dir,
+            icon_path,
+            launch_options,
+            .Some(app_id),
+        ) {
+            out.push(byte)
+        }
+        out.push(8u8)
+        out.push(8u8)
+        return UpsertOutcome {
+            bytes: out,
+            action: .Appended,
+            index: .Some(next_index),
+            changed: true,
+        }
+    }
+
+    let matched_index = match_at ?? 0
+    let owned: Vec<OwnedField> = [
+        OwnedField { key: "appid", bytes: int_field_bytes("appid", app_id) },
+        OwnedField { key: "AppName", bytes: string_field_bytes("AppName", app_name) },
+        OwnedField { key: "Exe", bytes: string_field_bytes("Exe", "\"${exe_path}\"") },
+        OwnedField {
+            key: "StartDir",
+            bytes: string_field_bytes("StartDir", "\"${format_start_dir(start_dir)}\""),
+        },
+        OwnedField {
+            key: "LaunchOptions",
+            bytes: string_field_bytes("LaunchOptions", wanted_options),
+        },
+    ]
+    if icon_path is .Some(icon) {
+        if icon.trim().len() > 0 {
+            owned.push(OwnedField { key: "icon", bytes: string_field_bytes("icon", icon) })
+        }
+    }
+    let used: Vec<bool> = []
+    for _owned in owned {
+        used.push(false)
+    }
+
+    let matched = entries[matched_index].clone()
+    let rebuilt_fields: Vec<Vec<u8>> = []
+    let insert_at: Option<u64> = .None
+    for field in matched.children {
+        if insert_at is .None && field.kind == 0 {
+            insert_at = .Some(rebuilt_fields.len())
+        }
+        let replacement: Option<Vec<u8>> = .None
+        if field.key is .Some(field_key) {
+            let j: u64 = 0
+            loop {
+                if j >= owned.len() {
+                    break
+                }
+                if !used[j]
+                    && std.text.ascii_lower_str(owned[j].key)
+                        == std.text.ascii_lower_str(field_key) {
+                    used[j] = true
+                    replacement = .Some(owned[j].bytes.clone())
+                    break
+                }
+                j += 1
+            }
+        }
+        rebuilt_fields.push(replacement ?? field.raw.clone())
+    }
+    let missing: Vec<Vec<u8>> = []
+    let j: u64 = 0
+    loop {
+        if j >= owned.len() {
+            break
+        }
+        if !used[j] {
+            missing.push(owned[j].bytes.clone())
+        }
+        j += 1
+    }
+    let final_fields: Vec<Vec<u8>> = []
+    let at = insert_at ?? rebuilt_fields.len()
+    let k: u64 = 0
+    loop {
+        if k >= rebuilt_fields.len() {
+            break
+        }
+        if k == at {
+            for field_bytes in missing {
+                final_fields.push(field_bytes.clone())
+            }
+        }
+        final_fields.push(rebuilt_fields[k].clone())
+        k += 1
+    }
+    if at >= rebuilt_fields.len() {
+        for field_bytes in missing {
+            final_fields.push(field_bytes.clone())
+        }
+    }
+
+    let out: Vec<u8> = [0u8]
+    push_cstring(mut out, "shortcuts")
+    let e: u64 = 0
+    loop {
+        if e >= entries.len() {
+            break
+        }
+        if e == matched_index {
+            for byte in matched.header_raw {
+                out.push(byte)
+            }
+            for field_bytes in final_fields {
+                for byte in field_bytes {
+                    out.push(byte)
+                }
+            }
+            out.push(8u8)
+        } else {
+            for byte in entries[e].raw {
+                out.push(byte)
+            }
+        }
+        e += 1
+    }
+    out.push(8u8)
+    out.push(8u8)
+    let changed = out != raw
+    UpsertOutcome {
+        bytes: out,
+        action: if changed { UpsertAction.Updated } else { UpsertAction.Unchanged },
+        index: numeric_key(matched.key),
+        changed: changed,
+    }
+}
+
+// ── Writing under an injected Steam root ────────────────────────────
+
+/// Everything needed to upsert one shortcut. `fallback_icon_path` is
+/// used only by the multi-profile writer when `icon_path` is blank
+/// (the .NET orchestration falls back to the game exe as the icon).
+pub struct SteamShortcutSpec {
+    pub app_name: str
+    pub exe_path: str
+    pub start_dir: str
+    pub icon_path: Option<str>
+    pub fallback_icon_path: Option<str>
+    pub launch_options: Option<str>
+    pub shortcut_app_id: u64
+}
+
+/// Builds a spec from a resolved target. `game_exe_path` becomes the
+/// fallback icon, mirroring `AddSteamShortcutsAsync`.
+pub fn spec_from_target(
+    app_name: str,
+    target: ShortcutTarget,
+    icon_path: Option<str>,
+    game_exe_path: str,
+) -> SteamShortcutSpec {
+    SteamShortcutSpec {
+        app_name: clean_steam_name(app_name),
+        exe_path: target.exe_path.clone(),
+        start_dir: target.start_dir.clone(),
+        icon_path: icon_path.clone(),
+        fallback_icon_path: .Some(game_exe_path.clone()),
+        launch_options: target.launch_options.clone(),
+        shortcut_app_id: target.shortcut_app_id,
+    }
+}
+
+/// Per-profile outcome. On failure `action` is `Unchanged`, `changed`
+/// is false and `error` carries the structured reason; the file was
+/// not touched. In dry-run, `changed`/`action` describe what would
+/// happen and nothing was written, created or backed up.
+pub struct ProfileOutcome {
+    pub profile_id: str
+    pub vdf_path: str
+    pub action: UpsertAction
+    pub changed: bool
+    pub backup_created: bool
+    pub dry_run: bool
+    pub error: Option<ShortcutError>
+}
+
+/// Multi-profile result, with the .NET messages verbatim. Partial
+/// success counts: `success` when at least one profile was updated.
+pub struct AddShortcutsResult {
+    pub success: bool
+    pub updated_profiles: u64
+    pub profiles: Vec<ProfileOutcome>
+    pub message: str
+    pub dry_run: bool
+    pub error: Option<ShortcutError>
+}
+
+priv fn failed_profile(
+    profile_id: str,
+    vdf_path: str,
+    dry_run: bool,
+    error: ShortcutError,
+) -> ProfileOutcome {
+    ProfileOutcome {
+        profile_id: profile_id.clone(),
+        vdf_path: vdf_path.clone(),
+        action: .Unchanged,
+        changed: false,
+        backup_created: false,
+        dry_run: dry_run,
+        error: .Some(error.clone()),
+    }
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(value) => value
+        .Err(_) => false
+    }
+}
+
+priv fn is_all_digits(text: str) -> bool {
+    if text.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    loop {
+        if i >= text.len() {
+            return true
+        }
+        let byte = text.byte(i)
+        if byte < 48 || byte > 57 {
+            return false
+        }
+        i += 1
+    }
+}
+
+/// Digit-only profile ids under `<steam_root>/userdata`, sorted for
+/// determinism (the .NET side keeps directory order). A missing
+/// userdata directory is a structured error, not an empty list.
+pub fn steam_profiles(steam_root: str) -> Vec<str>
+needs { std.sys.Fs } fails { ShortcutError } {
+    let userdata = join_path(steam_root, "userdata")
+    let entries = match (try std.sys.Fs.list(userdata)) {
+        .Ok(value) => value
+        .Err(_) => fail shortcut_error(
+            "steam_userdata_not_found",
+            "Steam userdata directory not found.",
+        )
+    }
+    let profiles: Vec<str> = []
+    for entry in entries {
+        if entry.kind is .Dir && is_all_digits(entry.name) {
+            profiles.push(entry.name.clone())
+        }
+    }
+    profiles.sort_by(compare_profile_ids)
+    move profiles
+}
+
+priv fn compare_profile_ids(a: str, b: str) -> Ordering {
+    if a.len() < b.len() {
+        return .Less
+    }
+    if a.len() > b.len() {
+        return .Greater
+    }
+    if a < b {
+        return .Less
+    }
+    if a > b {
+        return .Greater
+    }
+    .Equal
+}
+
+/// Upserts into one explicit `shortcuts.vdf` path, refusing any path
+/// outside the injected Steam root before reading or writing anything.
+/// Creates `config/` when needed (never in dry-run), backs the
+/// original up to a unique `shortcuts.vdf.bak` (created once, never
+/// overwritten) only when bytes actually change, and writes through a
+/// temp file + rename in the same directory. A corrupt existing file
+/// is reported and left byte-identical.
+pub fn add_steam_shortcut_to_vdf_path(
+    steam_root: str,
+    profile_id: str,
+    vdf_path: str,
+    spec: SteamShortcutSpec,
+    dry_run: bool,
+) -> ProfileOutcome needs { std.sys.Fs } {
+    let case_insensitive = steam_root.contains("\\")
+    if !is_path_within(steam_root, vdf_path, case_insensitive) {
+        return failed_profile(
+            profile_id,
+            vdf_path,
+            dry_run,
+            shortcut_error(
+                "outside_steam_root",
+                "Refusing to write a shortcut outside the Steam root '${steam_root}': '${vdf_path}'.",
+            ),
+        )
+    }
+    let existed = fs_exists(vdf_path)
+    let raw = if existed {
+        match (try std.sys.Fs.read(vdf_path)) {
+            .Ok(bytes) => bytes
+            .Err(error) => return failed_profile(
+                profile_id,
+                vdf_path,
+                dry_run,
+                shortcut_error("read_failed", "Cannot read '${vdf_path}': ${error}"),
+            )
+        }
+    } else {
+        empty_shortcuts_vdf()
+    }
+    let outcome = match (try upsert_shortcut_entry(
+        raw,
+        spec.app_name,
+        spec.exe_path,
+        spec.start_dir,
+        spec.icon_path,
+        spec.launch_options,
+        spec.shortcut_app_id,
+    )) {
+        .Ok(value) => value
+        .Err(error) => return failed_profile(
+            profile_id,
+            vdf_path,
+            dry_run,
+            shortcut_error(
+                "invalid_shortcuts_vdf",
+                "Existing shortcuts.vdf cannot be parsed (${error.code} at byte ${error.offset}: ${error.message}); leaving it untouched.",
+            ),
+        )
+    }
+    if dry_run || !outcome.changed {
+        return ProfileOutcome {
+            profile_id: profile_id.clone(),
+            vdf_path: vdf_path.clone(),
+            action: outcome.action,
+            changed: outcome.changed,
+            backup_created: false,
+            dry_run: dry_run,
+            error: .None,
+        }
+    }
+    let config_dir = parent_dir(vdf_path)
+    if config_dir.len() > 0 {
+        match (try std.sys.Fs.make_dir_all(config_dir)) {
+            .Ok(_) => {}
+            .Err(error) => return failed_profile(
+                profile_id,
+                vdf_path,
+                dry_run,
+                shortcut_error("write_failed", "Cannot create '${config_dir}': ${error}"),
+            )
+        }
+    }
+    let backup_created = false
+    if existed {
+        let backup_path = "${vdf_path}.bak"
+        if !fs_exists(backup_path) {
+            match (try std.sys.Fs.write(backup_path, raw)) {
+                .Ok(_) => backup_created = true
+                .Err(error) => return failed_profile(
+                    profile_id,
+                    vdf_path,
+                    dry_run,
+                    shortcut_error(
+                        "backup_failed",
+                        "Cannot create backup '${backup_path}': ${error}",
+                    ),
+                )
+            }
+        }
+    }
+    let tmp_path = "${vdf_path}.bluestar-tmp"
+    match (try std.sys.Fs.write(tmp_path, outcome.bytes)) {
+        .Ok(_) => {}
+        .Err(error) => return failed_profile(
+            profile_id,
+            vdf_path,
+            dry_run,
+            shortcut_error("write_failed", "Cannot write '${tmp_path}': ${error}"),
+        )
+    }
+    match (try std.sys.Fs.rename(tmp_path, vdf_path)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            match (try std.sys.Fs.remove(tmp_path)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            return failed_profile(
+                profile_id,
+                vdf_path,
+                dry_run,
+                shortcut_error("write_failed", "Cannot replace '${vdf_path}': ${error}"),
+            )
+        }
+    }
+    ProfileOutcome {
+        profile_id: profile_id.clone(),
+        vdf_path: vdf_path.clone(),
+        action: outcome.action,
+        changed: true,
+        backup_created: backup_created,
+        dry_run: false,
+        error: .None,
+    }
+}
+
+/// Upserts into `<steam_root>/userdata/<profile_id>/config/shortcuts.vdf`.
+/// The profile id must be digits only, like a real Steam profile.
+pub fn add_steam_shortcut_to_user(
+    steam_root: str,
+    profile_id: str,
+    spec: SteamShortcutSpec,
+    dry_run: bool,
+) -> ProfileOutcome needs { std.sys.Fs } {
+    if !is_all_digits(profile_id) {
+        return failed_profile(
+            profile_id,
+            "",
+            dry_run,
+            shortcut_error(
+                "invalid_profile",
+                "Steam profile id '${profile_id}' is not a numeric userdata folder.",
+            ),
+        )
+    }
+    let vdf_path = join_path(
+        join_path(join_path(join_path(steam_root, "userdata"), profile_id), "config"),
+        "shortcuts.vdf",
+    )
+    add_steam_shortcut_to_vdf_path(steam_root, profile_id, vdf_path, spec, dry_run)
+}
+
+/// Multi-profile orchestration (`AddSteamShortcutsAsync`, minus artwork
+/// download/deploy, which is not ported yet): every digit profile under
+/// the injected root gets the same upsert, with the game exe as the
+/// fallback icon when none was supplied. `steam_root` is injected --
+/// discovery is `find_linux_steam_path` / `find_windows_steam_path` or
+/// the caller's own configuration, never a registry read here.
+pub fn add_steam_shortcuts(
+    steam_root: Option<str>,
+    spec: SteamShortcutSpec,
+    dry_run: bool,
+) -> AddShortcutsResult needs { std.sys.Fs } {
+    let root = match steam_root {
+        .Some(value) => value.clone()
+        .None => ""
+    }
+    if root.trim().len() == 0 {
+        return AddShortcutsResult {
+            success: false,
+            updated_profiles: 0,
+            profiles: [],
+            message: "Steam installation could not be found.",
+            dry_run: dry_run,
+            error: .Some(shortcut_error(
+                "steam_not_found",
+                "Steam installation could not be found.",
+            )),
+        }
+    }
+    let profiles = match (try steam_profiles(root)) {
+        .Ok(value) => value
+        .Err(error) => return AddShortcutsResult {
+            success: false,
+            updated_profiles: 0,
+            profiles: [],
+            message: error.message.clone(),
+            dry_run: dry_run,
+            error: .Some(error.clone()),
+        }
+    }
+    if profiles.len() == 0 {
+        return AddShortcutsResult {
+            success: false,
+            updated_profiles: 0,
+            profiles: [],
+            message: "No Steam user profiles found in userdata.",
+            dry_run: dry_run,
+            error: .Some(shortcut_error(
+                "steam_profiles_not_found",
+                "No Steam user profiles found in userdata.",
+            )),
+        }
+    }
+    let effective = spec.clone()
+    let icon_blank = match effective.icon_path {
+        .Some(icon) => icon.trim().len() == 0
+        .None => true
+    }
+    if icon_blank {
+        effective.icon_path = effective.fallback_icon_path.clone()
+    }
+    let outcomes: Vec<ProfileOutcome> = []
+    let updated: u64 = 0
+    for profile_id in profiles {
+        let outcome = add_steam_shortcut_to_user(root, profile_id, effective, dry_run)
+        if outcome.error is .None {
+            updated += 1
+        }
+        outcomes.push(outcome)
+    }
+    if updated > 0 {
+        return AddShortcutsResult {
+            success: true,
+            updated_profiles: updated,
+            profiles: outcomes,
+            message: "Steam shortcut & artwork added to ${updated} user profile(s).",
+            dry_run: dry_run,
+            error: .None,
+        }
+    }
+    AddShortcutsResult {
+        success: false,
+        updated_profiles: 0,
+        profiles: outcomes,
+        message: "Failed to update Steam shortcuts.",
+        dry_run: dry_run,
+        error: .Some(shortcut_error(
+            "shortcut_failed",
+            "Failed to update Steam shortcuts.",
+        )),
+    }
+}
+
+// ── Steam root discovery (injected facts only) ──────────────────────
+
+/// Linux Steam candidates in .NET order: native first, then Flatpak.
+/// Snap is excluded on purpose (its confinement cannot run Proton
+/// launched from outside).
+pub fn linux_steam_candidates(home: str) -> Vec<str> {
+    [
+        join_path(join_path(home, ".steam"), "steam"),
+        join_path(join_path(home, ".steam"), "root"),
+        join_path(join_path(join_path(home, ".local"), "share"), "Steam"),
+        join_path(
+            join_path(
+                join_path(
+                    join_path(join_path(join_path(home, ".var"), "app"), "com.valvesoftware.Steam"),
+                    ".local",
+                ),
+                "share",
+            ),
+            "Steam",
+        ),
+        join_path(
+            join_path(
+                join_path(join_path(join_path(home, ".var"), "app"), "com.valvesoftware.Steam"),
+                "data",
+            ),
+            "Steam",
+        ),
+    ]
+}
+
+/// First Linux candidate that looks like Steam (`steamapps/` or
+/// `steam.sh` present).
+pub fn find_linux_steam_path(home: str) -> Option<str> needs { std.sys.Fs } {
+    for candidate in linux_steam_candidates(home) {
+        if fs_exists(join_path(candidate, "steamapps"))
+            || fs_exists(join_path(candidate, "steam.sh")) {
+            return .Some(candidate.clone())
+        }
+    }
+    .None
+}
+
+/// Windows Steam candidates from injected Program Files roots plus the
+/// fixed-drive fallbacks. Registry (`SteamPath`, `ActiveProcess`) and
+/// running-process discovery are NOT implemented: they need Win32 FFI
+/// Blood does not have, so a Steam installed in a non-standard folder
+/// must be injected by the caller until that lands.
+pub fn windows_steam_candidates(
+    program_files_x86: Option<str>,
+    program_files: Option<str>,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if program_files_x86 is .Some(dir) {
+        if dir.trim().len() > 0 {
+            out.push(join_path(dir, "Steam"))
+        }
+    }
+    if program_files is .Some(dir) {
+        if dir.trim().len() > 0 {
+            out.push(join_path(dir, "Steam"))
+        }
+    }
+    for drive in ["C", "D", "E", "F", "G"] {
+        out.push("${drive}:\\Steam")
+    }
+    move out
+}
+
+/// First Windows candidate containing `steam.exe`/`Steam.exe`. Unlike
+/// the .NET last resort, an unverified existing directory is not
+/// accepted: writing shortcuts into a guessed folder is worse than
+/// reporting Steam not found.
+pub fn find_windows_steam_path(
+    program_files_x86: Option<str>,
+    program_files: Option<str>,
+) -> Option<str> needs { std.sys.Fs } {
+    for candidate in windows_steam_candidates(program_files_x86, program_files) {
+        if fs_exists(join_path(candidate, "steam.exe"))
+            || fs_exists(join_path(candidate, "Steam.exe")) {
+            return .Some(candidate.clone())
+        }
+    }
+    .None
+}
+
+// ── Grid artwork names ──────────────────────────────────────────────
+
+/// Artwork slots Steam shows for a shortcut.
+@derive(Copy, Eq, Show)
+pub enum ArtworkSlot {
+    Capsule
+    Hero
+    Logo
+    Header
+    Icon
+}
+
+/// Every grid file name the download path writes for a slot: the
+/// unsigned id32, the signed id32 and the id64, each with the suffix
+/// spellings different Steam versions read. Because the names derive
+/// only from the appid, a retarget that preserves the appid preserves
+/// the artwork with no file moves.
+pub fn grid_file_names(app_id32: u64, slot: ArtworkSlot) -> Vec<str> {
+    let ids: Vec<str> = [
+        "${app_id32}",
+        "${signed_app_id(app_id32)}",
+        "${shortcut_game_id64(app_id32)}",
+    ]
+    let out: Vec<str> = []
+    for id in ids {
+        match slot {
+            .Capsule => {
+                out.push("${id}p.jpg")
+                out.push("${id}_p.jpg")
+                out.push("${id}p.png")
+                out.push("${id}_p.png")
+            }
+            .Hero => {
+                out.push("${id}_hero.jpg")
+                out.push("${id}hero.jpg")
+                out.push("${id}_hero.png")
+                out.push("${id}hero.png")
+            }
+            .Logo => {
+                out.push("${id}_logo.png")
+                out.push("${id}logo.png")
+                out.push("${id}_logo.jpg")
+                out.push("${id}logo.jpg")
+            }
+            .Header => {
+                out.push("${id}.jpg")
+                out.push("${id}.png")
+                out.push("${id}_header.jpg")
+                out.push("${id}_grid.jpg")
+            }
+            .Icon => {
+                out.push("${id}_icon.ico")
+                out.push("${id}.ico")
+            }
+        }
+    }
+    move out
+}
+
+/// Grid file names the cached-artwork deploy writes for a slot, using
+/// the artwork file's real extension (`DeployArtworkSlotToSteamGrid`).
+pub fn deployed_grid_file_names(
+    app_id32: u64,
+    slot: ArtworkSlot,
+    extension: str,
+) -> Vec<str> {
+    let ext = std.text.ascii_lower_str(extension.trim())
+    let dotted = if ext.starts_with(".") { ext.clone() } else { ".${ext}" }
+    let ids: Vec<str> = [
+        "${app_id32}",
+        "${signed_app_id(app_id32)}",
+        "${shortcut_game_id64(app_id32)}",
+    ]
+    let out: Vec<str> = []
+    for id in ids {
+        match slot {
+            .Capsule => {
+                out.push("${id}p${dotted}")
+                out.push("${id}_p${dotted}")
+            }
+            .Hero => {
+                out.push("${id}_hero${dotted}")
+                out.push("${id}hero${dotted}")
+            }
+            .Logo => {
+                out.push("${id}_logo${dotted}")
+                out.push("${id}logo${dotted}")
+            }
+            .Header => {
+                out.push("${id}${dotted}")
+                out.push("${id}_header${dotted}")
+                out.push("${id}_grid${dotted}")
+            }
+            .Icon => {
+                out.push("${id}_icon${dotted}")
+                out.push("${id}${dotted}")
+            }
+        }
+    }
+    move out
+}
+
+/// `EnsureIcoPath` without the GUI image converter: an existing `.ico`
+/// stays, a sibling `<name>.ico` or `icon.ico` wins, otherwise the
+/// candidate is returned unchanged (conversion is a WPF delegate in
+/// .NET and is not ported; the CLI never converted either).
+pub fn ensure_ico_path(candidate: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    if candidate is .Some(path) {
+        if path.trim().len() == 0 || !fs_exists(path) {
+            return .Some(path.clone())
+        }
+        if std.text.ascii_lower_str(path).ends_with(".ico") {
+            return .Some(path.clone())
+        }
+        let dir = parent_dir(path)
+        let stem = strip_extension(base_name(path))
+        let sibling = join_path(dir, "${stem}.ico")
+        if fs_exists(sibling) {
+            return .Some(sibling)
+        }
+        let slot = join_path(dir, "icon.ico")
+        if fs_exists(slot) {
+            return .Some(slot)
+        }
+        return .Some(path.clone())
+    }
+    .None
+}
+
+// ── Desktop / start-menu destinations ───────────────────────────────
+
+/// Shortcut destinations the CLI can ask for.
+@derive(Copy, Eq, Show)
+pub enum ShortcutDestination {
+    Steam
+    Desktop
+    StartMenu
+}
+
+/// CLI flag spelling of a destination (`steam`, `desktop`,
+/// `start-menu`).
+pub fn ShortcutDestination.id(destination: ShortcutDestination) -> str {
+    match destination {
+        .Steam => "steam"
+        .Desktop => "desktop"
+        .StartMenu => "start-menu"
+    }
+}
+
+/// Whether one destination can actually be created by this build, and
+/// why not when it cannot. Steam is supported everywhere; desktop and
+/// start-menu need a Windows `.lnk` writer (COM `WScript.Shell` /
+/// `IShellLink` in .NET) that Blood cannot call yet, and on Linux the
+/// .NET code already fails those destinations. The CLI must surface
+/// this as a per-destination failure (partial success when Steam
+/// worked), never as a created shortcut.
+pub struct DestinationPlan {
+    pub destination: ShortcutDestination
+    pub supported: bool
+    pub code: str
+    pub message: str
+}
+
+pub fn destination_plan(
+    os: bluestar.platform.TargetOs,
+    destination: ShortcutDestination,
+) -> DestinationPlan {
+    match destination {
+        .Steam => DestinationPlan {
+            destination: destination,
+            supported: true,
+            code: "",
+            message: "",
+        }
+        _ => {
+            if os is .Windows {
+                return DestinationPlan {
+                    destination: destination,
+                    supported: false,
+                    code: "lnk_not_ported",
+                    message: "Windows .lnk shortcuts need COM (WScript.Shell/IShellLink), which is not ported to Blood yet.",
+                }
+            }
+            DestinationPlan {
+                destination: destination,
+                supported: false,
+                code: "lnk_unsupported_os",
+                message: "Desktop/start-menu .lnk shortcuts are Windows-only; no .desktop shortcut is created on this OS.",
+            }
+        }
+    }
+}
+
+// ── Game executable discovery ───────────────────────────────────────
+
+priv fn excluded_exe_name(file_name_lower: str) -> bool {
+    let prefixes: Vec<str> = [
+        "unitycrashhandler",
+        "crashpad_handler",
+        "dxsetup",
+        "vcredist",
+        "dotnetfx",
+        "unins",
+        "setup",
+        "easyanticheat",
+        "epiconlineservices",
+        "ue4prereqsetup",
+        "ue5prereqsetup",
+        "steam_api",
+        "steamclient",
+        "installer",
+        "cleanup",
+        "touchup",
+        "support",
+        "redist",
+    ]
+    for prefix in prefixes {
+        if file_name_lower.contains(prefix) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn alphanumeric_key(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if std.text.is_alphanumeric(c) {
+            out.push_char(c)
+        }
+    }
+    std.text.lower(out)
+}
+
+priv struct RankedExe {
+    pub path: str
+    pub score: i64
+}
+
+priv fn compare_ranked(a: RankedExe, b: RankedExe) -> Ordering {
+    if a.score > b.score {
+        return .Less
+    }
+    if a.score < b.score {
+        return .Greater
+    }
+    if a.path.len() < b.path.len() {
+        return .Less
+    }
+    if a.path.len() > b.path.len() {
+        return .Greater
+    }
+    if a.path < b.path {
+        return .Less
+    }
+    if a.path > b.path {
+        return .Greater
+    }
+    .Equal
+}
+
+/// `FindGameExecutables` ranking as a pure function over candidate
+/// paths: crash handlers/redists/uninstallers and friends are dropped,
+/// then root-of-install (+50), game-name match (+100 exact, +40
+/// contains either way, alphanumeric-folded) and `Win64`/`Shipping`
+/// (+30) score, shortest path breaking ties.
+pub fn rank_game_executables(
+    install_path: str,
+    game_name: str,
+    candidates: Vec<str>,
+) -> Vec<str> {
+    let clean_game = alphanumeric_key(game_name)
+    let install_clean = trim_trailing_separators(install_path)
+    let ranked: Vec<RankedExe> = []
+    for path in candidates {
+        let file = base_name(path)
+        let stem = strip_extension(file)
+        if excluded_exe_name(std.text.ascii_lower_str(stem)) {
+            continue
+        }
+        let score: i64 = 0
+        if std.text.ascii_lower_str(parent_dir(path))
+            == std.text.ascii_lower_str(install_clean) {
+            score += 50
+        }
+        if clean_game.len() > 0 {
+            let name_key = alphanumeric_key(stem)
+            if name_key == clean_game {
+                score += 100
+            } else if name_key.contains(clean_game) || clean_game.contains(name_key) {
+                if name_key.len() > 0 {
+                    score += 40
+                }
+            }
+        }
+        let lower_path = std.text.ascii_lower_str(path)
+        if lower_path.contains("win64") || lower_path.contains("shipping") {
+            score += 30
+        }
+        ranked.push(RankedExe { path: path.clone(), score: score })
+    }
+    ranked.sort_by(compare_ranked)
+    let out: Vec<str> = []
+    for entry in ranked {
+        out.push(entry.path.clone())
+    }
+    move out
+}
+
+priv fn collect_executables(
+    dir: str,
+    depth: u64,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    let entries = match (try std.sys.Fs.list(dir)) {
+        .Ok(value) => value
+        .Err(_) => return
+    }
+    for entry in entries {
+        let path = join_path(dir, entry.name)
+        if entry.kind is .File {
+            if std.text.ascii_lower_str(entry.name).ends_with(".exe") {
+                out.push(path)
+            }
+        } else if entry.kind is .Dir && depth < 3 {
+            collect_executables(path, depth + 1, mut out)
+        }
+    }
+}
+
+/// Recursive `*.exe` discovery (depth 3, unreadable folders skipped)
+/// plus the .NET ranking. Empty when the install path is blank or
+/// missing.
+pub fn find_game_executables(install_path: str, game_name: str) -> Vec<str>
+needs { std.sys.Fs } {
+    if install_path.trim().len() == 0 {
+        return []
+    }
+    let candidates: Vec<str> = []
+    collect_executables(install_path, 0, mut candidates)
+    rank_game_executables(install_path, game_name, candidates)
+}
+
+// ── Tests ───────────────────────────────────────────────────────────
+
+priv fn hex_bytes(hex: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    loop {
+        if i + 1 >= hex.len() {
+            break
+        }
+        let hi = hex_digit(hex.byte(i))
+        let lo = hex_digit(hex.byte(i + 1))
+        out.push((hi * 16 + lo).to_u8())
+        i += 2
+    }
+    move out
+}
+
+priv fn hex_digit(byte: u8) -> u64 {
+    if byte >= 48 && byte <= 57 {
+        return (byte - 48).to_u64()
+    }
+    if byte >= 97 && byte <= 102 {
+        return (byte - 87).to_u64()
+    }
+    (byte - 55).to_u64()
+}
+
+priv fn contains_bytes(haystack: Vec<u8>, needle: Vec<u8>) -> bool {
+    if needle.len() == 0 || needle.len() > haystack.len() {
+        return needle.len() == 0
+    }
+    let i: u64 = 0
+    loop {
+        if i + needle.len() > haystack.len() {
+            return false
+        }
+        if haystack.slice(i, i + needle.len()) == needle {
+            return true
+        }
+        i += 1
+    }
+}
+
+priv fn entry_int(entry: VdfField, key: str) -> Option<u64> {
+    for field in entry.children {
+        if field.key is .Some(field_key) {
+            if std.text.ascii_lower_str(field_key) == std.text.ascii_lower_str(key) {
+                return field.int_value
+            }
+        }
+    }
+    .None
+}
+
+priv fn wrap_entries(entries: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = [0u8]
+    push_cstring(mut out, "shortcuts")
+    for entry in entries {
+        for byte in entry {
+            out.push(byte)
+        }
+    }
+    out.push(8u8)
+    out.push(8u8)
+    move out
+}
+
+test "crc32 vectors and shortcut identity" {
+    assert crc32_str("") == 0
+    assert crc32_str("123456789") == 3421780262
+    assert crc32_str("a") == 3904355907
+    assert shortcut_app_id("/games/game.exe", "Game") == 3505842537
+    assert shortcut_game_id64(3505842537) == 15057479041374224384
+    assert signed_app_id(3505842537) == -789124759
+    assert signed_app_id(480) == 480
+}
+
+test "names, start dir and target resolution" {
+    assert clean_steam_name("  Juego: ™  ") == "Juego: ™"
+    assert clean_steam_name("   ") == "Game"
+    assert sanitize_shortcut_file_name("A/B:C*D?\"E<F>G|H\\I") == "A∕B∶C＊D？”E＜F＞G｜H∕I"
+    assert sanitize_shortcut_file_name("") == "Game"
+    assert format_start_dir("/games/game/") == "/games/game/"
+    assert format_start_dir("/games/game") == "/games/game/"
+    assert format_start_dir("C:\\Games\\Game\\") == "C:\\Games\\Game\\"
+    assert format_start_dir("") == ""
+    assert parent_dir("/games/game/game.exe") == "/games/game"
+    assert parent_dir("C:\\Games\\game.exe") == "C:\\Games"
+    assert base_name("/games/game.exe") == "game.exe"
+
+    let guid = "11111111-2222-3333-4444-555555555555"
+    let via = resolve_target(
+        "/games/game.exe",
+        "Game",
+        .None,
+        .Some(guid.clone()),
+        .Some("/opt/BlueStar/BlueStar"),
+        true,
+    )
+    assert via.via_bluestar
+    assert via.exe_path == "/opt/BlueStar/BlueStar"
+    assert via.start_dir == "/opt/BlueStar"
+    assert via.launch_options == .Some("--launch ${guid} --via-steam-shortcut")
+    assert via.shortcut_app_id == shortcut_app_id("/games/game.exe", "Game")
+    // Custom options are game arguments: direct target.
+    let custom = resolve_target(
+        "/games/game.exe",
+        "Game",
+        .Some("-windowed"),
+        .Some(guid.clone()),
+        .Some("/opt/BlueStar/BlueStar"),
+        true,
+    )
+    assert !custom.via_bluestar
+    assert custom.exe_path == "/games/game.exe"
+    assert custom.launch_options == .Some("-windowed")
+    // No identifiable BlueStar binary: direct target, same appid.
+    let direct = resolve_target("/games/game.exe", "Game", .None, .Some(guid.clone()), .None, false)
+    assert !direct.via_bluestar
+    assert direct.shortcut_app_id == via.shortcut_app_id
+
+    assert resolve_launcher_path(LauncherPathFacts {
+        appimage: .Some("/tmp/Game.AppImage"),
+        appimage_exists: true,
+        process_path: .Some("/usr/bin/dotnet"),
+        process_exists: true,
+    }) == .Some("/tmp/Game.AppImage")
+    assert resolve_launcher_path(LauncherPathFacts {
+        appimage: .None,
+        appimage_exists: false,
+        process_path: .Some("/opt/BlueStar/BlueStar"),
+        process_exists: true,
+    }) == .Some("/opt/BlueStar/BlueStar")
+    assert resolve_launcher_path(LauncherPathFacts {
+        appimage: .None,
+        appimage_exists: false,
+        process_path: .Some("C:\\BlueStar\\BlueStar.exe"),
+        process_exists: true,
+    }) == .Some("C:\\BlueStar\\BlueStar.exe")
+    assert resolve_launcher_path(LauncherPathFacts {
+        appimage: .None,
+        appimage_exists: false,
+        process_path: .Some("/usr/bin/dotnet"),
+        process_exists: true,
+    }) == .None
+    assert resolve_launcher_path(LauncherPathFacts {
+        appimage: .Some("/tmp/gone.AppImage"),
+        appimage_exists: false,
+        process_path: .None,
+        process_exists: false,
+    }) == .None
+}
+
+test "vdf entry is byte-identical to the known writer output" {
+    // Expected bytes generated independently from the documented
+    // BuildVdfEntry layout (field order, quoting, defaults, tags).
+    let linux = build_vdf_entry(0, "Game", "/games/game.exe", "/games", .None, .None, .None)
+    assert linux == hex_bytes(
+        "0030000261707069640069e9f6d0014170704e616d650047616d65000145786500222f67616d65732f67616d652e657865220001537461727444697200222f67616d65732f22000169636f6e00000153686f7274637574506174680000014c61756e63684f7074696f6e73000002497348696464656e000000000002416c6c6f774465736b746f70436f6e666967000100000002416c6c6f774f7665726c61790001000000024f70656e56520000000000024465766b69740000000000014465766b697447616d6549440000024465766b69744f7665727269646541707049440000000000024c617374506c617954696d65000000000001466c617470616b417070494400000074616773000808",
+    )
+    let windows = build_vdf_entry(
+        2,
+        "Juego: ™",
+        "C:\\Games\\Juego\\juego.exe",
+        "C:\\Games\\Juego",
+        .Some("C:\\icon.ico"),
+        .Some("-windowed"),
+        .None,
+    )
+    assert windows == hex_bytes(
+        "0032000261707069640070dddeae014170704e616d65004a7565676f3a20e284a200014578650022433a5c47616d65735c4a7565676f5c6a7565676f2e65786522000153746172744469720022433a5c47616d65735c4a7565676f5c22000169636f6e00433a5c69636f6e2e69636f000153686f7274637574506174680000014c61756e63684f7074696f6e73002d77696e646f7765640002497348696464656e000000000002416c6c6f774465736b746f70436f6e666967000100000002416c6c6f774f7665726c61790001000000024f70656e56520000000000024465766b69740000000000014465766b697447616d6549440000024465766b69744f7665727269646541707049440000000000024c617374506c617954696d65000000000001466c617470616b417070494400000074616773000808",
+    )
+    assert empty_shortcuts_vdf().len() == 13
+    assert parse_shortcuts_vdf(empty_shortcuts_vdf())?.len() == 0
+}
+
+test "upsert sequence: new, same again, retarget preserving playtime" {
+    let app_id = shortcut_app_id("/games/game.exe", "Game")
+    let first = upsert_shortcut_entry(
+        empty_shortcuts_vdf(),
+        "Game",
+        "/games/game.exe",
+        "/games",
+        .Some("/games/icon.ico"),
+        .None,
+        app_id,
+    )?
+    assert first.action == .Appended
+    assert first.index == .Some(0)
+    assert parse_shortcuts_vdf(first.bytes)?.len() == 1
+
+    let second = upsert_shortcut_entry(
+        first.bytes,
+        "Game",
+        "/games/game.exe",
+        "/games",
+        .Some("/games/icon.ico"),
+        .None,
+        app_id,
+    )?
+    assert second.action == .Unchanged
+    assert !second.changed
+    assert second.bytes == first.bytes
+
+    // Steam rewrote the entry meanwhile: LastPlayTime, tags with
+    // content, IsHidden, unknown typed fields and a non-UTF-8 field.
+    let steam_entry: Vec<u8> = [0u8]
+    push_cstring(mut steam_entry, "0")
+    push_int_field(mut steam_entry, "appid", app_id)
+    push_string_field(mut steam_entry, "AppName", "Game")
+    push_string_field(mut steam_entry, "Exe", "\"/games/game.exe\"")
+    push_string_field(mut steam_entry, "StartDir", "\"/games/\"")
+    push_string_field(mut steam_entry, "icon", "/art/custom.ico")
+    push_string_field(mut steam_entry, "LaunchOptions", "")
+    push_int_field(mut steam_entry, "IsHidden", 1)
+    push_int_field(mut steam_entry, "LastPlayTime", 123456)
+    // Unknown uint64 (type 7), float (type 3) and wide string (type 5).
+    steam_entry.push(7u8)
+    push_cstring(mut steam_entry, "future64")
+    for byte in [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8] {
+        steam_entry.push(byte)
+    }
+    steam_entry.push(3u8)
+    push_cstring(mut steam_entry, "futurefloat")
+    for byte in [0u8, 0u8, 192u8, 63u8] {
+        steam_entry.push(byte)
+    }
+    steam_entry.push(5u8)
+    push_cstring(mut steam_entry, "futurewide")
+    for byte in [65u8, 0u8, 66u8, 0u8, 0u8, 0u8] {
+        steam_entry.push(byte)
+    }
+    // Non-UTF-8 key and value, preserved raw.
+    steam_entry.push(1u8)
+    steam_entry.push(255u8)
+    steam_entry.push(120u8)
+    steam_entry.push(0u8)
+    steam_entry.push(254u8)
+    steam_entry.push(0u8)
+    steam_entry.push(0u8)
+    push_cstring(mut steam_entry, "tags")
+    push_string_field(mut steam_entry, "0", "favourite")
+    push_string_field(mut steam_entry, "1", "coop")
+    steam_entry.push(8u8)
+    steam_entry.push(8u8)
+    let steam_doc = wrap_entries([steam_entry])
+
+    let grid_before = grid_file_names(app_id, .Capsule)
+    let retargeted = upsert_shortcut_entry(
+        steam_doc,
+        "Game",
+        "/opt/BlueStar/BlueStar",
+        "/opt/BlueStar",
+        .None,
+        .Some("--launch 11111111-2222-3333-4444-555555555555 --via-steam-shortcut"),
+        app_id,
+    )?
+    assert retargeted.action == .Updated
+    let entries = parse_shortcuts_vdf(retargeted.bytes)?
+    assert entries.len() == 1
+    let entry = entries[0].clone()
+    assert entry_app_id(entry) == .Some(app_id)
+    assert entry_string(entry, "Exe") == .Some("\"/opt/BlueStar/BlueStar\"")
+    assert entry_string(entry, "StartDir") == .Some("\"/opt/BlueStar/\"")
+    assert entry_string(entry, "LaunchOptions")
+        == .Some("--launch 11111111-2222-3333-4444-555555555555 --via-steam-shortcut")
+    // Icon not supplied: the user's icon survives.
+    assert entry_string(entry, "icon") == .Some("/art/custom.ico")
+    assert entry_int(entry, "LastPlayTime") == .Some(123456)
+    assert entry_int(entry, "IsHidden") == .Some(1)
+    // Unknown fields survive byte for byte.
+    assert contains_bytes(
+        retargeted.bytes,
+        hex_bytes("076675747572653634000102030405060708"),
+    )
+    assert contains_bytes(retargeted.bytes, hex_bytes("03667574757265666c6f6174000000c03f"))
+    assert contains_bytes(retargeted.bytes, hex_bytes("056675747572657769646500410042000000"))
+    assert contains_bytes(retargeted.bytes, [1u8, 255u8, 120u8, 0u8, 254u8, 0u8])
+    // Tags survive with content.
+    let tags_seen = false
+    for field in entry.children {
+        if field.key == .Some("tags") {
+            tags_seen = true
+            assert field.children.len() == 2
+            assert field.children[0].string_value == .Some("favourite")
+            assert field.children[1].string_value == .Some("coop")
+        }
+    }
+    assert tags_seen
+    // Artwork identity is the appid: grid names are unchanged.
+    assert grid_file_names(app_id, .Capsule) == grid_before
+
+    let again = upsert_shortcut_entry(
+        retargeted.bytes,
+        "Game",
+        "/opt/BlueStar/BlueStar",
+        "/opt/BlueStar",
+        .None,
+        .Some("--launch 11111111-2222-3333-4444-555555555555 --via-steam-shortcut"),
+        app_id,
+    )?
+    assert again.action == .Unchanged
+    assert again.bytes == retargeted.bytes
+}
+
+test "upsert matching, append index and missing owned fields" {
+    // Non-contiguous indices append at max+1, existing bytes untouched.
+    let doc = wrap_entries([
+        build_vdf_entry(0, "A", "/a/a.exe", "/a", .None, .None, .Some(100)),
+        build_vdf_entry(2, "B", "/b/b.exe", "/b", .None, .None, .Some(200)),
+        build_vdf_entry(5, "C", "/c/c.exe", "/c", .None, .None, .Some(300)),
+    ])
+    let appended = upsert_shortcut_entry(
+        doc,
+        "D",
+        "/d/d.exe",
+        "/d",
+        .None,
+        .None,
+        400,
+    )?
+    assert appended.action == .Appended
+    assert appended.index == .Some(6)
+    assert appended.bytes.slice(0, doc.len() - 2) == doc.slice(0, doc.len() - 2)
+    assert parse_shortcuts_vdf(appended.bytes)?.len() == 4
+
+    // Name+exe matches even when the stored appid differs.
+    let by_exe = upsert_shortcut_entry(
+        appended.bytes,
+        "b",
+        "/B/B.EXE",
+        "/b",
+        .None,
+        .Some("-x"),
+        999,
+    )?
+    assert by_exe.action == .Updated
+    assert parse_shortcuts_vdf(by_exe.bytes)?.len() == 4
+    assert entry_app_id(parse_shortcuts_vdf(by_exe.bytes)?[1].clone()) == .Some(999)
+
+    // Name+LaunchOptions matches when the exe moved.
+    let by_options = upsert_shortcut_entry(
+        by_exe.bytes,
+        "B",
+        "/elsewhere/b.exe",
+        "/elsewhere",
+        .None,
+        .Some("-x"),
+        555,
+    )?
+    assert by_options.action == .Updated
+    assert parse_shortcuts_vdf(by_options.bytes)?.len() == 4
+
+    // Same name but different exe and options: a new entry.
+    let separate = upsert_shortcut_entry(
+        by_options.bytes,
+        "B",
+        "/other/b.exe",
+        "/other",
+        .None,
+        .Some("-y"),
+        777,
+    )?
+    assert separate.action == .Appended
+    assert parse_shortcuts_vdf(separate.bytes)?.len() == 5
+
+    // Entry missing owned fields: they are inserted before tags.
+    let sparse: Vec<u8> = [0u8]
+    push_cstring(mut sparse, "3")
+    push_string_field(mut sparse, "AppName", "Sparse")
+    push_int_field(mut sparse, "appid", 4242)
+    sparse.push(0u8)
+    push_cstring(mut sparse, "tags")
+    push_string_field(mut sparse, "0", "keepme")
+    sparse.push(8u8)
+    sparse.push(8u8)
+    let filled = upsert_shortcut_entry(
+        wrap_entries([sparse]),
+        "Sparse",
+        "/sparse/game.exe",
+        "/sparse",
+        .Some("/sparse/icon.ico"),
+        .Some("--launch x --via-steam-shortcut"),
+        4242,
+    )?
+    let entry = parse_shortcuts_vdf(filled.bytes)?[0].clone()
+    assert entry_app_id(entry) == .Some(4242)
+    assert entry_string(entry, "Exe") == .Some("\"/sparse/game.exe\"")
+    assert entry_string(entry, "icon") == .Some("/sparse/icon.ico")
+    let keys: Vec<str> = []
+    for field in entry.children {
+        keys.push((field.key ?? "?").clone())
+    }
+    assert keys == ["AppName", "appid", "Exe", "StartDir", "LaunchOptions", "icon", "tags"]
+}
+
+test "corrupt vdf is a structured error" {
+    let good = upsert_shortcut_entry(
+        empty_shortcuts_vdf(),
+        "Game",
+        "/games/game.exe",
+        "/games",
+        .None,
+        .None,
+        123,
+    )?.bytes
+    let truncated = good.slice(0, good.len() - 5)
+    let result = try upsert_shortcut_entry(truncated, "Game", "/g.exe", "/g", .None, .None, 123)
+    assert result.is_err()
+    if result is .Err(error) {
+        assert error.code.len() > 0
+    }
+    let bad_root = try parse_shortcuts_vdf(hex_bytes("006e6f7065000808"))
+    assert bad_root.is_err()
+    if bad_root is .Err(error) {
+        assert error.code == "invalid_root"
+    }
+    // Unsupported field type 42 inside an entry.
+    let weird: Vec<u8> = [0u8]
+    push_cstring(mut weird, "shortcuts")
+    weird.push(0u8)
+    push_cstring(mut weird, "0")
+    weird.push(42u8)
+    push_cstring(mut weird, "mystery")
+    weird.push(8u8)
+    weird.push(8u8)
+    weird.push(8u8)
+    let unsupported = try parse_shortcuts_vdf(weird)
+    assert unsupported.is_err()
+    if unsupported is .Err(error) {
+        assert error.code == "unsupported_type"
+    }
+    let trailing = good.clone()
+    trailing.push(0u8)
+    let trailing_result = try parse_shortcuts_vdf(trailing)
+    assert trailing_result.is_err()
+    if trailing_result is .Err(error) {
+        assert error.code == "trailing_data"
+    }
+    assert (try parse_shortcuts_vdf([])).is_err()
+    assert (try parse_shortcuts_vdf(hex_bytes("0073686f72746375747300"))).is_err()
+}
+
+test "grid names and destination plans" {
+    let app_id = shortcut_app_id("/games/game.exe", "Game")
+    let capsule = grid_file_names(app_id, .Capsule)
+    assert capsule.len() == 12
+    assert capsule[0] == "3505842537p.jpg"
+    assert capsule[4] == "-789124759p.jpg"
+    assert capsule[8] == "15057479041374224384p.jpg"
+    assert grid_file_names(app_id, .Hero).len() == 12
+    assert grid_file_names(app_id, .Logo).len() == 12
+    assert grid_file_names(app_id, .Header).len() == 12
+    assert grid_file_names(app_id, .Icon).len() == 6
+    assert deployed_grid_file_names(app_id, .Capsule, "jpg").len() == 6
+    assert deployed_grid_file_names(app_id, .Header, ".png").len() == 9
+    assert deployed_grid_file_names(app_id, .Icon, "ico")[0] == "3505842537_icon.ico"
+
+    assert destination_plan(.Linux, .Steam).supported
+    assert destination_plan(.Windows, .Steam).supported
+    let linux_desktop = destination_plan(.Linux, .Desktop)
+    assert !linux_desktop.supported
+    assert linux_desktop.code == "lnk_unsupported_os"
+    let windows_desktop = destination_plan(.Windows, .StartMenu)
+    assert !windows_desktop.supported
+    assert windows_desktop.code == "lnk_not_ported"
+    assert ShortcutDestination.StartMenu.id() == "start-menu"
+}
+
+test "multi-profile upsert with dry-run, backup and idempotence" {
+    provide { std.sys.MemFs } {
+        let root = "/steam"
+        std.sys.Fs.make_dir_all("/steam/userdata/123/config")?
+        std.sys.Fs.make_dir_all("/steam/userdata/456")?
+        std.sys.Fs.make_dir_all("/steam/userdata/notaprofile")?
+        let original = upsert_shortcut_entry(
+            empty_shortcuts_vdf(),
+            "Other",
+            "/other/other.exe",
+            "/other",
+            .None,
+            .None,
+            111,
+        )?.bytes
+        std.sys.Fs.write("/steam/userdata/123/config/shortcuts.vdf", original)?
+
+        let target = resolve_target(
+            "/games/game.exe",
+            "Game",
+            .None,
+            .Some("11111111-2222-3333-4444-555555555555"),
+            .Some("/opt/BlueStar/BlueStar"),
+            true,
+        )
+        let spec = spec_from_target("Game", target, .None, "/games/game.exe")
+
+        // Dry-run reports both profiles and touches nothing.
+        let dry = add_steam_shortcuts(.Some(root.clone()), spec, true)
+        assert dry.success
+        assert dry.updated_profiles == 2
+        assert dry.profiles.len() == 2
+        assert !(std.sys.Fs.exists("/steam/userdata/456/config/shortcuts.vdf")?)
+        assert std.sys.Fs.read("/steam/userdata/123/config/shortcuts.vdf")? == original
+        assert !(std.sys.Fs.exists("/steam/userdata/123/config/shortcuts.vdf.bak")?)
+
+        let done = add_steam_shortcuts(.Some(root.clone()), spec, false)
+        assert done.success
+        assert done.message == "Steam shortcut & artwork added to 2 user profile(s)."
+        for profile in ["123", "456"] {
+            let path = "/steam/userdata/${profile}/config/shortcuts.vdf"
+            let entries = parse_shortcuts_vdf(std.sys.Fs.read(path)?)?
+            let found = false
+            for entry in entries {
+                if entry_string(entry, "AppName") == .Some("Game") {
+                    found = true
+                    assert entry_string(entry, "Exe") == .Some("\"/opt/BlueStar/BlueStar\"")
+                    assert entry_string(entry, "LaunchOptions")
+                        == .Some("--launch 11111111-2222-3333-4444-555555555555 --via-steam-shortcut")
+                    // Fallback icon is the game exe.
+                    assert entry_string(entry, "icon") == .Some("/games/game.exe")
+                    assert entry_app_id(entry)
+                        == .Some(shortcut_app_id("/games/game.exe", "Game"))
+                }
+            }
+            assert found
+            assert !(std.sys.Fs.exists("${path}.bluestar-tmp")?)
+        }
+        // Existing profile got a unique backup of the original bytes;
+        // the fresh profile had nothing to back up.
+        assert std.sys.Fs.read("/steam/userdata/123/config/shortcuts.vdf.bak")? == original
+        assert !(std.sys.Fs.exists("/steam/userdata/456/config/shortcuts.vdf.bak")?)
+        let after_first = std.sys.Fs.read("/steam/userdata/123/config/shortcuts.vdf")?
+
+        // Second run: byte-identical, backup not overwritten.
+        let again = add_steam_shortcuts(.Some(root.clone()), spec, false)
+        assert again.success
+        for outcome in again.profiles {
+            assert outcome.action == .Unchanged
+            assert !outcome.changed
+            assert !outcome.backup_created
+        }
+        assert std.sys.Fs.read("/steam/userdata/123/config/shortcuts.vdf")? == after_first
+        assert std.sys.Fs.read("/steam/userdata/123/config/shortcuts.vdf.bak")? == original
+    }
+}
+
+test "corrupt profile is left untouched, other profiles still update" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/steam/userdata/111/config")?
+        std.sys.Fs.make_dir_all("/steam/userdata/222/config")?
+        let corrupt = hex_bytes("0073686f72746375747300003000")
+        std.sys.Fs.write("/steam/userdata/111/config/shortcuts.vdf", corrupt)?
+        let spec = SteamShortcutSpec {
+            app_name: "Game",
+            exe_path: "/games/game.exe",
+            start_dir: "/games",
+            icon_path: .None,
+            fallback_icon_path: .None,
+            launch_options: .None,
+            shortcut_app_id: shortcut_app_id("/games/game.exe", "Game"),
+        }
+        let result = add_steam_shortcuts(.Some("/steam"), spec, false)
+        assert result.success
+        assert result.updated_profiles == 1
+        assert std.sys.Fs.read("/steam/userdata/111/config/shortcuts.vdf")? == corrupt
+        assert !(std.sys.Fs.exists("/steam/userdata/111/config/shortcuts.vdf.bak")?)
+        let failed = result.profiles[0].clone()
+        assert failed.error is .Some(error) && error.code == "invalid_shortcuts_vdf"
+        assert std.sys.Fs.exists("/steam/userdata/222/config/shortcuts.vdf")?
+
+        // No root / no userdata / no profiles: exact .NET messages.
+        let no_root = add_steam_shortcuts(.None, spec, false)
+        assert !no_root.success
+        assert no_root.message == "Steam installation could not be found."
+        let no_userdata = add_steam_shortcuts(.Some("/nowhere"), spec, false)
+        assert no_userdata.message == "Steam userdata directory not found."
+        std.sys.Fs.make_dir_all("/empty/userdata")?
+        let no_profiles = add_steam_shortcuts(.Some("/empty"), spec, false)
+        assert no_profiles.message == "No Steam user profiles found in userdata."
+    }
+}
+
+test "write guard refuses paths outside the steam root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/steam/userdata/123/config")?
+        let spec = SteamShortcutSpec {
+            app_name: "Game",
+            exe_path: "/games/game.exe",
+            start_dir: "/games",
+            icon_path: .None,
+            fallback_icon_path: .None,
+            launch_options: .None,
+            shortcut_app_id: 123,
+        }
+        let outside = add_steam_shortcut_to_vdf_path(
+            "/steam",
+            "123",
+            "/etc/shortcuts.vdf",
+            spec,
+            false,
+        )
+        assert outside.error is .Some(error) && error.code == "outside_steam_root"
+        assert !(std.sys.Fs.exists("/etc/shortcuts.vdf")?)
+        let escape = add_steam_shortcut_to_vdf_path(
+            "/steam",
+            "123",
+            "/steam/userdata/../evil/shortcuts.vdf",
+            spec,
+            false,
+        )
+        assert escape.error is .Some(error) && error.code == "outside_steam_root"
+        let bad_profile = add_steam_shortcut_to_user("/steam", "../123", spec, false)
+        assert bad_profile.error is .Some(error) && error.code == "invalid_profile"
+        assert is_path_within("/steam", "/steam/userdata/1/config/shortcuts.vdf", false)
+        assert !is_path_within("/steam", "/steam2/userdata", false)
+        assert is_path_within("C:\\Steam", "c:\\steam\\userdata\\1", true)
+    }
+}
+
+test "steam discovery over injected roots" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/valen/.steam/steam")?
+        std.sys.Fs.make_dir_all("/home/valen/.local/share/Steam/steamapps")?
+        assert find_linux_steam_path("/home/valen")
+            == .Some("/home/valen/.local/share/Steam")
+        std.sys.Fs.make_dir_all("/home/valen/.steam/steam/steamapps")?
+        assert find_linux_steam_path("/home/valen") == .Some("/home/valen/.steam/steam")
+        assert find_linux_steam_path("/home/nobody") == .None
+        assert linux_steam_candidates("/home/valen").len() == 5
+        let windows = windows_steam_candidates(
+            .Some("C:\\Program Files (x86)"),
+            .Some("C:\\Program Files"),
+        )
+        assert windows[0] == "C:\\Program Files (x86)\\Steam"
+        assert windows.contains("C:\\Steam")
+        assert find_windows_steam_path(.None, .None) == .None
+        // ensure_ico_path: sibling .ico wins, no conversion invented.
+        std.sys.Fs.make_dir_all("/art")?
+        std.sys.Fs.write("/art/icon.png", [1u8])?
+        assert ensure_ico_path(.Some("/art/icon.png")) == .Some("/art/icon.png")
+        std.sys.Fs.write("/art/icon.ico", [1u8])?
+        assert ensure_ico_path(.Some("/art/icon.png")) == .Some("/art/icon.ico")
+        assert ensure_ico_path(.None) == .None
+    }
+}
+
+test "game executable discovery and ranking" {
+    let ranked = rank_game_executables("/games/fixture", "Fixture Game", [
+        "/games/fixture/UnityCrashHandler64.exe",
+        "/games/fixture/unins000.exe",
+        "/games/fixture/Redist/vcredist_x64.exe",
+        "/games/fixture/Binaries/Win64/FixtureGame-Win64-Shipping.exe",
+        "/games/fixture/FixtureGame.exe",
+        "/games/fixture/helper.exe",
+    ])
+    assert ranked.len() == 3
+    assert ranked[0] == "/games/fixture/FixtureGame.exe"
+    assert !ranked.contains("/games/fixture/UnityCrashHandler64.exe")
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/games/fixture/Binaries/Win64")?
+        std.sys.Fs.make_dir_all("/games/fixture/a/b/c/d")?
+        std.sys.Fs.write("/games/fixture/FixtureGame.exe", [1u8])?
+        std.sys.Fs.write("/games/fixture/Binaries/Win64/FixtureGame-Win64-Shipping.exe", [1u8])?
+        std.sys.Fs.write("/games/fixture/a/b/c/d/deep.exe", [1u8])?
+        std.sys.Fs.write("/games/fixture/readme.txt", [1u8])?
+        let found = find_game_executables("/games/fixture", "Fixture Game")
+        assert found.len() == 2
+        assert found[0] == "/games/fixture/FixtureGame.exe"
+        assert find_game_executables("", "Fixture Game").len() == 0
+        assert find_game_executables("/missing", "Fixture Game").len() == 0
+    }
+}
