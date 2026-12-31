@@ -1,0 +1,273 @@
+/// GUI spike (vía D): Home + BigPicture sobre `ui` de Blood.
+///
+/// Prueba de concepto, no la GUI final: sidebar de navegación, grilla de
+/// instancias con portadas fixture (rect de color + iniciales; la subida de
+/// imágenes reales es `ui.ImageId`, ver smoke upstream), estados con badge,
+/// foco de teclado con flechas sobre la lógica ya portada de BigPicture
+/// (`GridFocus`/`Input.action`), tema oscuro y vista BigPicture con layout
+/// Horizon. Todo corre headless con `ui.FakeShell` en los tests de abajo;
+/// la ventana real es `main` (Linux: Vulkan + wgpu-native v29; Windows
+/// experimental Win32/D3D12). Sin gamepad: `ui` no lo trae, queda FFI
+/// evdev/XInput como brecha nombrada.
+namespace bluestar.gui_spike.home
+
+
+@derive(Copy, Eq) pub enum Screen { Home, BigPicture }
+
+@derive(Copy, Eq) pub enum Msg {
+    Select(u64)
+    Nav(bluestar.core.bigpicture.NavAction)
+    ToggleBigPicture
+    Launch
+    Back
+}
+
+/// Una instancia fixture: nombre, estado y color de portada.
+pub struct Fixture {
+    pub name: str
+    pub status: bluestar.core.instances.InstanceStatus
+    pub hue: u8
+}
+
+pub const FIXTURES: [Fixture; 12] = [
+    Fixture { name: "Spacewar", status: .Ready, hue: 210u8 },
+    Fixture { name: "Portal 2", status: .Ready, hue: 28u8 },
+    Fixture { name: "Hades II", status: .Downloading, hue: 9u8 },
+    Fixture { name: "Celeste", status: .Ready, hue: 84u8 },
+    Fixture { name: "Factorio", status: .Updating, hue: 45u8 },
+    Fixture { name: "Stardew Valley", status: .Ready, hue: 120u8 },
+    Fixture { name: "Elden Ring", status: .Error, hue: 55u8 },
+    Fixture { name: "Hollow Knight", status: .NotInstalled, hue: 190u8 },
+    Fixture { name: "Terraria", status: .Ready, hue: 150u8 },
+    Fixture { name: "Baldur's Gate 3", status: .Running, hue: 0u8 },
+    Fixture { name: "Slay the Spire", status: .Ready, hue: 24u8 },
+    Fixture { name: "Dead Cells", status: .NotInstalled, hue: 100u8 },
+]
+
+pub const COLUMNS: u64 = 4
+
+pub struct State {
+    pub screen: Screen = .Home
+    pub focus: bluestar.core.bigpicture.GridFocus = bluestar.core.bigpicture.GridFocus.new(COLUMNS, 12, false)
+    pub launched: u64 = 0
+    pub last_launched: str = ""
+}
+
+priv fn status_label(status: bluestar.core.instances.InstanceStatus) -> str {
+    match status {
+        .NotInstalled => "Instalar"
+        .Downloading => "Descargando"
+        .Ready => "Listo"
+        .Error => "Error"
+        .Updating => "Actualizando"
+        .Running => "En ejecución"
+    }
+}
+
+priv fn status_tone(status: bluestar.core.instances.InstanceStatus) -> ui.kit.BadgeTone {
+    match status {
+        .Ready => .Ok
+        .Downloading | .Updating => .Accent
+        .Error => .Danger
+        .Running => .Warn
+        .NotInstalled => .Neutral
+    }
+}
+
+priv fn cover_color(hue: u8) -> ui.Color {
+    // Portada fixture: color pleno derivado del hue, sin assets.
+    let r = hue
+    let g = hue.wrapping_add(85u8)
+    let b = hue.wrapping_add(170u8)
+    ui.Color.srgb(r, g, b, 1.0)
+}
+
+priv fn card(mut v: ui.View<Msg>, i: u64, selected: bool) {
+    let t = ui.Theme.dark()
+    let f = FIXTURES[i]
+    let border = if selected { t.accent } else { t.border }
+    let card_style = v.style(ui.Style {
+        radius: 12.0, bg: .Some(t.surface)
+        border_w: if selected { 2.0 } else { 1.0 }, border: .Some(border)
+        pad: ui.Insets.all(10.0), clip_children: true
+    })
+    v.col_ix(i, ui.Box { gap: 8.0, style: card_style }) { mut v =>
+        v.on_click(.Select(i))
+        let cover = v.style(ui.Style { radius: 8.0, bg: .Some(cover_color(f.hue)) })
+        v.rect("cover", ui.Box { h: .Fixed { pt: 84.0 }, style: cover })
+        v.text("name", f.name, v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }))
+        v.row("meta", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            ui.kit.badge(mut v, "status", status_label(f.status), status_tone(f.status), .Dark)
+            v.space()
+            if selected { v.text("hint", "Enter: jugar", v.style(ui.Style { color: .Some(t.muted) })) }
+        }
+    }
+}
+
+priv fn sidebar(mut v: ui.View<Msg>, s: State) {
+    let t = ui.Theme.dark()
+    let side = v.style(ui.Style { bg: .Some(t.surface), pad: ui.Insets.all(16.0) })
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fill, gap: 10.0, style: side }) { mut v =>
+        v.text("logo", "BlueStar", v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) }))
+        v.button("nav-home", "Inicio", .Back)
+        v.button("nav-library", "Biblioteca", .Back)
+        v.button("nav-downloads", "Descargas", .Back)
+        v.button("nav-bigpicture", "Big Picture", .ToggleBigPicture)
+        v.space()
+        v.text("sel", "Seleccionado: ${FIXTURES[s.focus.index].name}", v.style(ui.Style { color: .Some(t.muted) }))
+        if s.launched > 0 {
+            v.text("launched", "Lanzado: ${s.last_launched}", v.style(ui.Style { color: .Some(t.muted) }))
+        }
+    }
+}
+
+priv fn home(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    v.row("home", ui.Box { h: .Fill }) { mut v =>
+        sidebar(mut v, s)
+        v.col("main", ui.Box { h: .Fill, gap: 14.0, style: v.style(ui.Style { pad: ui.Insets.all(20.0) }) }) { mut v =>
+            v.row("head", ui.Box { align: .Center }) { mut v =>
+                v.text("title", "Tu biblioteca", v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD) }))
+                v.space()
+                v.text("count", "12 instancias", v.style(ui.Style { color: .Some(t.muted) }))
+            }
+            v.scroll("grid-scroll", ui.Box { h: .Fill }) { mut v =>
+                v.grid("grid", ui.Box { gap: 14.0 }, [.Fr(1.0), .Fr(1.0), .Fr(1.0), .Fr(1.0)]) { mut v =>
+                    for i in 0..12u64 { card(mut v, i, i == s.focus.index) }
+                }
+            }
+        }
+    }
+}
+
+priv fn bigpicture(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let f = FIXTURES[s.focus.index]
+    v.col("bigpicture", ui.Box { h: .Fill, gap: 18.0, style: v.style(ui.Style { pad: ui.Insets.all(36.0) }) }) { mut v =>
+        v.row("bp-head", ui.Box { align: .Center }) { mut v =>
+            v.text("bp-title", "Big Picture · Horizon", v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) }))
+            v.space()
+            v.button("bp-exit", "Salir (Esc)", .ToggleBigPicture)
+        }
+        // Hero del seleccionado, como el stage de Horizon.
+        let hero = v.style(ui.Style { radius: 16.0, bg: .Some(cover_color(f.hue)) })
+        v.rect("hero", ui.Box { h: .Fixed { pt: 220.0 }, style: hero })
+        v.row("bp-meta", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.text("bp-name", f.name, v.style(ui.Style { font: ui.Font.sized(30.0, ui.FACE_SEMIBOLD) }))
+            ui.kit.badge(mut v, "bp-status", status_label(f.status), status_tone(f.status), .Dark)
+            v.space()
+            ui.kit.button(mut v, "bp-play", "Jugar", ui.kit.ButtonStyle { kind: .Primary, size: .Lg }, .Dark, .Launch)
+        }
+        // Shelf horizontal de portadas con foco de la grilla portada.
+        v.row("shelf", ui.Box { gap: 12.0 }) { mut v =>
+            for i in 0..12u64 {
+                let selected = i == s.focus.index
+                let st = v.style(ui.Style {
+                    radius: 8.0, bg: .Some(cover_color(FIXTURES[i].hue))
+                    border_w: if selected { 3.0 } else { 0.0 }, border: .Some(t.accent)
+                })
+                v.rect("tile-${i}", ui.Box { w: .Fixed { pt: 72.0 }, h: .Fixed { pt: 96.0 }, style: st })
+                v.on_click(.Select(i))
+            }
+        }
+        v.text("bp-hint", "Flechas para navegar · Enter para jugar · Esc para salir", v.style(ui.Style { color: .Some(t.muted) }))
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    // Teclado: flechas/Enter/Esc entran por la misma traducción que el
+    // gamepad usará cuando exista FFI (Input.action de la lógica portada).
+    v.key(ui.KeyIn.Left, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowLeft.action()))
+    v.key(ui.KeyIn.Right, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowRight.action()))
+    v.key(ui.KeyIn.Up, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowUp.action()))
+    v.key(ui.KeyIn.Down, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowDown.action()))
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .Launch)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
+    v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(t.bg) }) }) { mut v =>
+        match s.screen {
+            .Home => home(s, mut v)
+            .BigPicture => bigpicture(s, mut v)
+        }
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Select(i) => { s.focus = bluestar.core.bigpicture.GridFocus { index: i, columns: COLUMNS, count: 12, wrap: false } }
+        .Nav(action) => { s.focus = s.focus.apply(action) }
+        .ToggleBigPicture => {
+            s.screen = match s.screen { .Home => .BigPicture, .BigPicture => .Home }
+        }
+        .Launch => {
+            let f = FIXTURES[s.focus.index]
+            if f.status == .Ready {
+                s.launched += 1
+                s.last_launched = f.name
+            }
+        }
+        .Back => { s.screen = .Home }
+    }
+    move cmds
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } { ui.run("BlueStar (spike GUI)", 1180.0, 760.0, State {}, draw, on) }
+}
+
+priv fn opened(s: State, mut shell: ui.FakeShell) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(256, 1180.0, 760.0)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w
+}
+
+test "home renders sidebar, grid and statuses headless" {
+    let s = State {}
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    assert w.a11y.speak(ui.key("root").child("home").child("sidebar").child("logo")) == "BlueStar, text"
+    assert w.slab.v.decl.len() > 60
+}
+
+test "clicking a card selects it and Enter launches only when Ready" {
+    let s = State {}
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    let card_id = ui.key("root").child("home").child("main").child("grid-scroll").child("grid").index(1)
+    w.input_with(mut s, .Activate { id: card_id }, draw, on)
+    assert s.focus.index == 1
+    w.input_with(mut s, .Key { key: ui.KeyIn.Enter }, draw, on)
+    assert s.launched == 1 && s.last_launched == "Portal 2"
+    // Hades II está Downloading: Enter no lanza.
+    ui.dispatch_with(mut w, mut s, .Select(2), draw, on)
+    w.input_with(mut s, .Key { key: ui.KeyIn.Enter }, draw, on)
+    assert s.launched == 1
+}
+
+test "arrow keys move grid focus with the ported BigPicture logic" {
+    let s = State {}
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    w.input_with(mut s, .Key { key: ui.KeyIn.Right }, draw, on)
+    assert s.focus.index == 1
+    w.input_with(mut s, .Key { key: ui.KeyIn.Down }, draw, on)
+    assert s.focus.index == 5
+    w.input_with(mut s, .Key { key: ui.KeyIn.Left }, draw, on)
+    assert s.focus.index == 4
+    w.input_with(mut s, .Key { key: ui.KeyIn.Up }, draw, on)
+    assert s.focus.index == 0
+}
+
+test "big picture toggles, renders hero and shelf, Escape returns home" {
+    let s = State {}
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    ui.dispatch_with(mut w, mut s, .ToggleBigPicture, draw, on)
+    assert s.screen == .BigPicture
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert w.a11y.speak(ui.key("root").child("bigpicture").child("bp-meta").child("bp-name")) == "Spacewar, text"
+    w.input_with(mut s, .Key { key: ui.KeyIn.Right }, draw, on)
+    assert s.focus.index == 1
+    w.input_with(mut s, .Key { key: ui.KeyIn.Escape }, draw, on)
+    assert s.screen == .Home
+}
