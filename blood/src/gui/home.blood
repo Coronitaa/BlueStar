@@ -41,10 +41,12 @@
 /// fixed dark tokens below are the classic `Colors.xaml` values
 /// for surfaces the style does not repaint.
 ///
-/// Named divergences: Explore renders the local cards instead of
-/// the discovery catalog (the catalog rows in `State` feed
-/// Detail, not Explore yet); import (`+`), settings and Big
-/// Picture are notice-only until their flows land; there are no
+/// Settings (`bluestar.gui.settings`, vía L) and Explore
+/// (`bluestar.gui.explore`, vía L) are real screens composed
+/// through `View.scope`; their effects log here for the host to
+/// persist settings / load catalog rows / add instances.
+/// Named divergences: import (`+`) and Big Picture entry are
+/// notice-only until their flows land; there are no
 /// vector icons, hover states, carousels, skeletons, selection
 /// mode, groups or modals; the download banner has no progress
 /// percentages because `GameCard` carries none; Home scrolls
@@ -52,12 +54,12 @@
 namespace bluestar.gui.home
 
 
-@derive(Copy, Eq, Show) pub enum Screen { Home, Explore, Library, Detail }
+@derive(Copy, Eq, Show) pub enum Screen { Home, Explore, Library, Detail, Settings }
 
 /// Keyboard focus zone, cycled with Tab.
 @derive(Copy, Eq, Show) pub enum Zone { Grid, Search, Controls }
 
-@derive(Eq) pub enum Msg {
+pub enum Msg {
     Select(u64)
     SelectId { id: str }
     Nav(bluestar.core.bigpicture.NavAction)
@@ -71,6 +73,9 @@ namespace bluestar.gui.home
     ShowHome
     ShowExplore
     ShowLibrary
+    ShowSettings
+    Settings(bluestar.gui.settings.Msg)
+    Explore(bluestar.gui.explore.Msg)
     OpenDetail
     Detail(bluestar.gui.detail.Msg)
     Launch
@@ -123,6 +128,10 @@ pub struct State {
     pub launch_log: Vec<bluestar.gui.library.LaunchIntent> = []
     pub notice: str = ""
     pub facts: bluestar.gui.library.LaunchFacts = bluestar.gui.library.LaunchFacts {}
+    pub settings_state: bluestar.gui.settings.State = bluestar.gui.settings.default_state()
+    pub explore_state: bluestar.gui.explore.State = bluestar.gui.explore.default_state()
+    pub settings_effects: Vec<bluestar.gui.settings.Effect> = []
+    pub explore_effects: Vec<bluestar.gui.explore.Effect> = []
 }
 
 /// Builds the GUI state from loaded records: language and theme from
@@ -182,6 +191,9 @@ pub fn new_state_with_data(
         member: member,
         facts: facts.clone(),
     }
+    state.settings_state = bluestar.gui.settings.new_state(settings, member, state.strings)
+    state.explore_state = bluestar.gui.explore.with_shell(
+        catalog_apps, [], state.strings, state.language, state.theme, settings)
     for card in state.cards {
         let _ = state.covers.intern(card, cache_dir, separator)
     }
@@ -805,6 +817,8 @@ priv fn nav_items(mut v: ui.View<Msg>, s: State) {
     v.button("nav-home", home_label, .ShowHome)
     v.button("nav-explore", explore_label, .ShowExplore)
     v.button("nav-library", library_label, .ShowLibrary)
+    let settings_label = if labelled { "⚙ ${t(s, "String_NavSettings")}" } else { "⚙" }
+    v.button("nav-settings", settings_label, .ShowSettings)
 }
 
 priv fn sidebar(mut v: ui.View<Msg>, s: State) {
@@ -919,6 +933,7 @@ priv fn titlebar(mut v: ui.View<Msg>, s: State) {
         .Explore => t(s, "String_NavExplore")
         .Library => t(s, "String_NavLibrary")
         .Detail => t_or(s, "String_BigPictureDetailsBtn", "Details")
+        .Settings => t(s, "String_NavSettings")
     }
     v.row("titlebar", ui.Box { align: .Center, gap: 10.0, style: style }) { mut v =>
         v.text(
@@ -1244,35 +1259,19 @@ priv fn library_main(mut v: ui.View<Msg>, s: State) {
 }
 
 priv fn explore_main(mut v: ui.View<Msg>, s: State) {
-    let p = palette(s)
-    v.col("main", ui.Box { h: .Fill, gap: 14.0, style: v.style(ui.Style { pad: ui.Insets.all(24.0) }) }) { mut v =>
-        v.text(
-            "title",
-            t(s, "String_ExploreDiscoverGames"),
-            v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
-        )
-        v.text(
-            "explore-desc",
-            t(s, "String_ExploreDiscoverGamesDesc"),
-            v.style(ui.Style { color: .Some(p.secondary_text) }),
-        )
-        toolbar(mut v, s)
-        // Genre suggestion chips, like the trending chips row.
-        let genres = bluestar.gui.library.genres_of(s.cards)
-        if genres.len() > 0 {
-            v.row("genre-chips", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                v.text(
-                    "chips-label",
-                    t_or(s, "String_TrendingSuggestions", "Trending"),
-                    v.style(ui.Style { color: .Some(p.muted) }),
-                )
-                for i in 0..genres.len() {
-                    v.button("chip-${i}", genres[i], .SelectGenre { genre: genres[i].clone() })
-                }
-            }
-        }
-        library_grid(mut v, s)
-    }
+    v.scope(
+        "main",
+        |move m: bluestar.gui.explore.Msg| -> Msg { .Explore(move m) },
+        |mut v| { bluestar.gui.explore.draw(mut v, s.explore_state) },
+    )
+}
+
+priv fn settings_main(mut v: ui.View<Msg>, s: State) {
+    v.scope(
+        "main",
+        |move m: bluestar.gui.settings.Msg| -> Msg { .Settings(move m) },
+        |mut v| { bluestar.gui.settings.draw(s.settings_state, mut v) },
+    )
 }
 
 /// InstanceDetail composed into Home's shell: `View.scope` maps its
@@ -1294,6 +1293,7 @@ priv fn screen_main(mut v: ui.View<Msg>, s: State) {
         .Explore => explore_main(mut v, s)
         .Library => library_main(mut v, s)
         .Detail => detail_main(mut v, s)
+        .Settings => settings_main(mut v, s)
     }
 }
 
@@ -1308,6 +1308,23 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Enter, ui.Mods {}, .Detail(.PrimaryAction))
         v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
         v.key(ui.KeyIn.Tab, ui.Mods {}, .Detail(.NextTab))
+    } else if s.screen == .Settings {
+        v.key(ui.KeyIn.Up, ui.Mods {}, .Settings(.Nav(bluestar.core.bigpicture.Input.ArrowUp.action())))
+        v.key(ui.KeyIn.Down, ui.Mods {}, .Settings(.Nav(bluestar.core.bigpicture.Input.ArrowDown.action())))
+        v.key(ui.KeyIn.Left, ui.Mods {}, .Settings(.Nav(bluestar.core.bigpicture.Input.ArrowLeft.action())))
+        v.key(ui.KeyIn.Right, ui.Mods {}, .Settings(.Nav(bluestar.core.bigpicture.Input.ArrowRight.action())))
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Settings(.ActivateFocused { reverse: false }))
+        v.key(ui.KeyIn.Tab, ui.Mods {}, .Settings(.NextSection))
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
+    } else if s.screen == .Explore {
+        v.key(ui.KeyIn.Left, ui.Mods {}, .Explore(.Nav(bluestar.core.bigpicture.Input.ArrowLeft.action())))
+        v.key(ui.KeyIn.Right, ui.Mods {}, .Explore(.Nav(bluestar.core.bigpicture.Input.ArrowRight.action())))
+        v.key(ui.KeyIn.Up, ui.Mods {}, .Explore(.Nav(bluestar.core.bigpicture.Input.ArrowUp.action())))
+        v.key(ui.KeyIn.Down, ui.Mods {}, .Explore(.Nav(bluestar.core.bigpicture.Input.ArrowDown.action())))
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Explore(.OpenDetail))
+        v.key(ui.KeyIn.Char { ch: 100 }, ui.Mods {}, .Explore(.AddInstance))
+        v.key(ui.KeyIn.Tab, ui.Mods {}, .Explore(.TabFocus))
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
     } else {
         v.key(ui.KeyIn.Left, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowLeft.action()))
         v.key(ui.KeyIn.Right, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowRight.action()))
@@ -1427,6 +1444,8 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .ToggleLanguage => {
             s.language = if s.language == "es" { "en" } else { "es" }
             s.detail.language = s.language.clone()
+            s.settings_state.language = s.language.clone()
+            s.explore_state.language = s.language.clone()
         }
         .ShowHome => {
             s.screen = .Home
@@ -1439,6 +1458,57 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .ShowLibrary => {
             s.screen = .Library
             s.zone = .Grid
+        }
+        .ShowSettings => {
+            s.screen = .Settings
+            s.zone = .Grid
+        }
+        .Settings(settings_msg) => {
+            let effects = bluestar.gui.settings.on(mut s.settings_state, move settings_msg)
+            for effect in effects.clone() {
+                match effect.clone() {
+                    .PersistSettings { settings, changed: _ } => {
+                        s.settings_effects.push(.PersistSettings { settings: settings.clone(), changed: "" })
+                    }
+                    .LanguageChanged { language, settings } => {
+                        s.language = language.clone()
+                        s.detail.language = language.clone()
+                        s.explore_state.language = language.clone()
+                        s.settings_effects.push(.LanguageChanged { language: language, settings: settings.clone() })
+                    }
+                    .ThemeChanged { theme, settings } => {
+                        s.theme = theme.clone()
+                        s.detail.theme = theme.clone()
+                        s.explore_state.theme = theme.clone()
+                        s.settings_effects.push(.ThemeChanged { theme: theme, settings: settings.clone() })
+                    }
+                    .Notice { code: _, message } => { s.notice = message.clone() }
+                    .BlockedBlu { control: _, attempted: _ } => {
+                        s.notice = s.settings_state.notice.clone()
+                    }
+                    .HostRequired { action } => { s.notice = action.clone() }
+                    .Back => { s.screen = .Home }
+                }
+            }
+            if s.settings_state.notice.len() > 0 {
+                s.notice = s.settings_state.notice.clone()
+            }
+        }
+        .Explore(explore_msg) => {
+            let effect = bluestar.gui.explore.on(mut s.explore_state, move explore_msg)
+            match effect {
+                .AddInstance { app } => {
+                    s.explore_effects.push(.AddInstance { app: app.clone() })
+                    s.notice = s.explore_state.notice.clone()
+                }
+                .LoadStoreList { store_list } => {
+                    s.explore_effects.push(.LoadStoreList { store_list: store_list.clone() })
+                }
+                .Notice { message } => { s.notice = message.clone() }
+                .Back => { s.screen = .Home }
+                .OpenDetail { app: _ } => {}
+                .None => {}
+            }
         }
         .OpenDetail => {
             let _ = open_detail(mut s)
@@ -1469,7 +1539,12 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             }
         }
         .Back => {
-            if s.screen == .Detail {
+            if s.screen == .Settings {
+                let _ = bluestar.gui.settings.on(mut s.settings_state, .Back)
+                s.screen = .Home
+            } else if s.screen == .Explore && s.explore_state.detail_open {
+                let _ = bluestar.gui.explore.on(mut s.explore_state, .CloseDetail)
+            } else if s.screen == .Detail {
                 apply_detail(mut s, .Back)
             } else if s.zone == .Search {
                 s.zone = .Grid
@@ -1513,6 +1588,13 @@ priv fn opened(s: State, mut shell: ui.FakeShell) -> ui.Scene<Msg> {
     let w = ui.Scene.open<Msg>(256, 1180.0, 760.0)
     let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
     w
+}
+
+/// Host/test entry: apply one message without a live window.
+pub fn apply(mut s: State, move msg: Msg) {
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    ui.dispatch_with(mut w, mut s, move msg, draw, on)
 }
 
 test "gui home renders sidebar, hero, grid and badges from fixture data" {
@@ -1590,8 +1672,10 @@ test "gui explore screen, genre chips and recent shortcuts select cards" {
     ui.dispatch_with(mut w, mut s, .ShowExplore, draw, on)
     assert s.screen == .Explore
     let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
-    assert w.a11y.speak(ui.key("root").child("shell").child("main").child("title"))
-        .contains("Explore")
+    assert w.a11y.speak(
+        ui.key("root").child("shell").child("main").child("explore")
+            .child("explore-header").child("explore-titles").child("title"),
+    ).contains("Explore")
     ui.dispatch_with(mut w, mut s, .SelectGenre { genre: "Indie" }, draw, on)
     assert s.genre_filter == .Some("Indie")
     assert visible(s).len() >= 1
@@ -1792,4 +1876,31 @@ test "gui detail stop is refused while the executor session runs" {
     assert s.launch_log.len() == 1
     assert visible(s)[2].status == .Running
     assert s.notice.contains("not wired yet")
+}
+
+test "gui settings and explore screens compose with effects" {
+    let s = fixture_state("en")
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    ui.dispatch_with(mut w, mut s, .ShowSettings, draw, on)
+    assert s.screen == .Settings
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    ui.dispatch_with(mut w, mut s, .Settings(.Toggle(.ShowNsfw)), draw, on)
+    assert s.settings_state.settings.show_nsfw_content
+    assert s.settings_effects.len() >= 1
+    ui.dispatch_with(mut w, mut s, .Settings(.SetLanguage { language: "es" }), draw, on)
+    assert s.language == "es"
+    assert s.explore_state.language == "es"
+    ui.dispatch_with(mut w, mut s, .Back, draw, on)
+    assert s.screen == .Home
+    ui.dispatch_with(mut w, mut s, .ShowExplore, draw, on)
+    assert s.screen == .Explore
+    ui.dispatch_with(mut w, mut s, .Explore(.SetRows {
+        apps: bluestar.gui.explore.fixture_apps(),
+        meta: bluestar.gui.explore.fixture_meta(),
+    }), draw, on)
+    assert bluestar.gui.explore.visible(s.explore_state).len() > 0
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    ui.dispatch_with(mut w, mut s, .Explore(.AddInstance), draw, on)
+    assert s.explore_effects.len() == 1
 }

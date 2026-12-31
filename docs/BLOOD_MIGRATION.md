@@ -376,3 +376,25 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     Brechas: sin botón Kill en Home, outcome al próximo mensaje,
     una sesión por vez, greeting_hour sin poblar desde host,
     arm64/Windows solo IR sin build+run.
+
+15. Vía L Settings+Explore GUI (2026-12-31,
+    `feat/blood-track-settings-gui` sobre ec1fe98): Settings real
+    en `gui/settings.blood` (5 secciones agrupando los expanders
+    XAML, toggles/ciclos con efectos estructurados sin IO,
+    apariencia BLU gateada aplicada en vivo vía resolve_theme,
+    idioma EN/ES) compuesta en `Screen.Settings`; Explore real en
+    `gui/explore.blood` sobre filas CatalogApp del host (búsqueda
+    nombre/developer/género/appId sin diacríticos, filtros
+    género/NSFW/DRM, 11 sorts locales, grilla/lista, panel
+    detalle, defaults desde settings). Host: filas desde catálogo
+    local (top 200 reviews) o fixture, efectos drenados por el
+    executor —persistencia settings con writer byte-preserving,
+    alta de instancia Explore (record+card+instance.json),
+    recarga de filas— y flags `--gui --settings|--explore`.
+    Evidencia: check ok, suite 462/462, lint exit 0 (356 advice
+    preexistentes), IR arm64/windows 278 shards, renders
+    headless lavapipe de ambas pantallas exit 0. Brechas: online
+    = host carga filas (store lists sin fetch propio), portadas
+    Explore placeholder, API keys/BLU activación/cache como
+    HostRequired, columnas modo .NET vs conteo Blood, sin
+    modales ni paridad pixel, arm64/Windows solo IR.

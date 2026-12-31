@@ -1,0 +1,2022 @@
+/// Explore GUI: the real discovery catalog screen over `ui`, in the
+/// Elm shape of `bluestar.gui.detail` (`draw(mut v, s)` +
+/// `on(mut s, msg) -> Effect`, composed by the host through
+/// `View.scope`). It renders catalog rows (`bluestar.catalog.CatalogApp`)
+/// the host loaded — from the local `catalog.db` query
+/// (`bluestar.catalog.query` / `search_candidates`) or from the online
+/// store lists — and does no IO in `on`: searching, genre/NSFW/DRM
+/// filtering and sorting are pure over the loaded rows, and anything
+/// the host still has to do (create the instance, reload rows for a
+/// store list, navigate) is a structured `Effect`, never a fake
+/// success. Online fetching itself is the host's job: this screen
+/// only ever sees rows, so an empty `apps` renders the honest
+/// "host has not loaded rows yet" state instead of inventing a
+/// catalog.
+///
+/// `CatalogApp` carries no developer or genre names (only Steam
+/// `tag_ids`), so the host may hand over `AppMeta` enrichment
+/// (developer + genre names, e.g. from appdetails/metadata); search
+/// and the genre filter use it when present and fall back to the
+/// canonical genre tag ids below when it is not. Defaults come from
+/// settings (`default_explore_sort` + direction,
+/// `default_explore_store_list`, `show_nsfw_content`,
+/// `show_drm_content`, `explore_grid_view`); the sorts are the
+/// catalog module's eleven local sorts (the community `Downloads`
+/// rank needs host-side data and is not offered here). Strings are
+/// the ported EN/ES tables (`String_Explore*`, `String_NavExplore`,
+/// facet/sort keys) with bilingual fallbacks for labels the tables
+/// do not have; colours come from `GuiTheme` like Home/Detail.
+///
+/// Named gaps: no cover pixels (initials placeholder; the host cover
+/// cache is Home's), no pagination/virtualisation over the loaded
+/// rows, Tab moves the focus zone but focusing the search field
+/// needs host `ui.Cmds` (this `on` returns an `Effect`, like
+/// Detail), and changing the store list only emits
+/// `Effect.LoadStoreList` until the host answers with `Msg.SetRows`.
+namespace bluestar.gui.explore
+
+
+/// Host-supplied enrichment for one catalog row. `CatalogApp` has
+/// neither field; both stay optional/empty when the host only has
+/// the local catalog.
+pub struct AppMeta {
+    pub app_id: u64 = 0
+    pub developer: Option<str> = .None
+    pub genres: Vec<str> = []
+}
+
+/// The catalog module's local sorts (`sort_sql` in
+/// `bluestar.catalog`, minus the community `Downloads` rank, which
+/// needs the host's download ledger). `token` is the catalog/CLI
+/// spelling; `from_token` also accepts the settings spellings
+/// (`"Reviews"`, `"HiddenGems"`, `"DeckCompatDate"`, ...).
+@derive(Copy, Eq, Show)
+pub enum Sort {
+    Relevance
+    Reviews
+    ReviewCount
+    Released
+    Modified
+    Name
+    Price
+    Discount
+    HiddenGems
+    Deck
+    AppId
+}
+
+pub fn Sort.token(sort: Sort) -> str {
+    match sort {
+        .Relevance => ""
+        .Reviews => "reviews"
+        .ReviewCount => "reviewcount"
+        .Released => "released"
+        .Modified => "modified"
+        .Name => "name"
+        .Price => "price"
+        .Discount => "discount"
+        .HiddenGems => "hiddengems"
+        .Deck => "deck"
+        .AppId => "appid"
+    }
+}
+
+/// Parses a sort token (settings `default_explore_sort`, catalog
+/// `sort_by`, CLI `--sort`); `None` for unknown tokens, including
+/// `"downloads"`, so callers fall back instead of mis-sorting.
+pub fn Sort.from_token(token: str) -> Option<Sort> {
+    match std.text.ascii_lower_str(token.trim()) {
+        "" | "relevance" => .Some(.Relevance)
+        "reviews" | "rating" => .Some(.Reviews)
+        "reviewcount" | "reviews_count" => .Some(.ReviewCount)
+        "released" => .Some(.Released)
+        "modified" | "last_modified" => .Some(.Modified)
+        "name" => .Some(.Name)
+        "price" => .Some(.Price)
+        "discount" => .Some(.Discount)
+        "hiddengems" => .Some(.HiddenGems)
+        "deck" | "deckcompatdate" => .Some(.Deck)
+        "appid" => .Some(.AppId)
+        _ => .None
+    }
+}
+
+/// Next sort in the toolbar cycle, .NET `SortOptions` order first
+/// (Reviews, HiddenGems, Released, Price, Name), then the rest of
+/// the catalog sorts.
+pub fn Sort.next(sort: Sort) -> Sort {
+    match sort {
+        .Reviews => .HiddenGems
+        .HiddenGems => .Released
+        .Released => .Price
+        .Price => .Name
+        .Name => .ReviewCount
+        .ReviewCount => .Discount
+        .Discount => .Modified
+        .Modified => .Deck
+        .Deck => .AppId
+        .AppId => .Relevance
+        .Relevance => .Reviews
+    }
+}
+
+/// Grid (cards) or list (rows); settings `explore_grid_view`
+/// picks the initial mode.
+@derive(Copy, Eq, Show)
+pub enum ViewMode { Grid, List }
+
+/// Keyboard focus zone, cycled with Tab like Home.
+@derive(Copy, Eq, Show)
+pub enum Zone { Grid, Search, Controls }
+
+/// No `Eq` derive: `SetRows` carries catalog rows.
+pub enum Msg {
+    Select(u64)
+    SelectApp { app_id: u64 }
+    Nav(bluestar.core.bigpicture.NavAction)
+    SearchChanged { value: str }
+    CycleSort
+    SetSort { sort: Sort }
+    ToggleSortDirection
+    CycleGenreFilter
+    SelectGenre { genre: str }
+    ToggleNsfw
+    ToggleDrm
+    ToggleViewMode
+    SetViewMode { mode: ViewMode }
+    CycleStoreList
+    SetStoreList { store_list: Option<str> }
+    /// Host answers a load (initial or `Effect.LoadStoreList`)
+    /// with fresh rows; filters/sort/focus survive.
+    SetRows { apps: Vec<bluestar.catalog.CatalogApp>, meta: Vec<AppMeta> }
+    OpenDetail
+    OpenApp { app_id: u64 }
+    CloseDetail
+    AddInstance
+    AddApp { app_id: u64 }
+    ClearFilters
+    Back
+    TabFocus
+    ToggleLanguage
+}
+
+/// One structured outcome for the host. `AddInstance` and
+/// `OpenDetail` carry the whole row so the host needs no second
+/// lookup; `LoadStoreList` asks the host to fetch/query rows for
+/// that curated list (`None` = whole catalog) and answer with
+/// `Msg.SetRows`; `Notice` is an honest refusal/status the host
+/// may surface; `Back` asks the host to leave Explore.
+pub enum Effect {
+    None
+    AddInstance { app: bluestar.catalog.CatalogApp }
+    OpenDetail { app: bluestar.catalog.CatalogApp }
+    LoadStoreList { store_list: Option<str> }
+    Notice { message: str }
+    Back
+}
+
+pub struct State {
+    /// Catalog rows loaded by the host (local query page or online
+    /// store list). Explore never fetches: see the module header.
+    pub apps: Vec<bluestar.catalog.CatalogApp> = []
+    pub meta: Vec<AppMeta> = []
+    pub strings: bluestar.i18n.localization.StringTable =
+        bluestar.i18n.localization.StringTable { keys: [], en: [], es: [] }
+    pub language: str = "en"
+    pub theme: bluestar.gui.library.GuiTheme = bluestar.gui.library.resolve_theme(
+        bluestar.storage.default_settings(),
+        false,
+    )
+    pub query: str = ""
+    pub genre_filter: Option<str> = .None
+    /// Settings defaults: NSFW hidden, DRM shown, grid view,
+    /// Reviews descending, `popularnew` store list.
+    pub show_nsfw: bool = false
+    pub show_drm: bool = true
+    pub sort: Sort = .Reviews
+    pub descending: bool = true
+    pub store_list: Option<str> = .Some("popularnew")
+    pub view_mode: ViewMode = .Grid
+    pub zone: Zone = .Grid
+    pub focus_index: u64 = 0
+    pub detail_open: bool = false
+    pub detail_app_id: u64 = 0
+    pub notice: str = ""
+}
+
+pub fn default_state() -> State {
+    State {}
+}
+
+/// Builds Explore from host-loaded rows + settings: language and
+/// theme like Home (`resolve_theme` BLU gate via `member`), sort /
+/// direction / store list / NSFW / DRM / grid-vs-list from the
+/// explore settings, unknown sort tokens falling back to Reviews.
+pub fn new_state(
+    apps: Vec<bluestar.catalog.CatalogApp>,
+    meta: Vec<AppMeta>,
+    settings: bluestar.storage.SettingsRecord,
+    member: bool,
+) -> State {
+    with_shell(
+        apps,
+        meta,
+        bluestar.i18n.localization.load(),
+        bluestar.i18n.localization.normalize_language(
+            bluestar.storage.settings_language(settings),
+        ),
+        bluestar.gui.library.resolve_theme(settings, member),
+        settings,
+    )
+}
+
+/// Variant for a host that already owns the string table, language
+/// and theme (Home's shell facts); explore defaults still come
+/// from `settings`.
+pub fn with_shell(
+    apps: Vec<bluestar.catalog.CatalogApp>,
+    meta: Vec<AppMeta>,
+    strings: bluestar.i18n.localization.StringTable,
+    language: str,
+    theme: bluestar.gui.library.GuiTheme,
+    settings: bluestar.storage.SettingsRecord,
+) -> State {
+    let sort = Sort.Reviews
+    if settings.default_explore_sort is .Some(token) {
+        if Sort.from_token(token) is .Some(parsed) {
+            sort = parsed
+        }
+    }
+    State {
+        apps: apps.clone(),
+        meta: meta.clone(),
+        strings: strings.clone(),
+        language: bluestar.i18n.localization.normalize_language(language),
+        theme: theme.clone(),
+        show_nsfw: settings.show_nsfw_content,
+        show_drm: settings.show_drm_content,
+        sort: sort,
+        descending: settings.default_explore_sort_descending,
+        store_list: settings.default_explore_store_list.clone(),
+        view_mode: if settings.explore_grid_view { .Grid } else { .List },
+    }
+}
+
+/// Curated store lists in toolbar cycle order (`SteamStoreFacets.
+/// StoreLists`); `None` is the whole catalog.
+pub fn store_list_options() -> Vec<Option<str>> {
+    [.None, .Some("popularnew"), .Some("globaltopsellers"), .Some("comingsoon")]
+}
+
+/// Canonical Steam genre tag ids, the fallback genre source when
+/// the host supplied no `AppMeta` genres. Deliberately only the
+/// stable top-level genres; the full tag catalogue is online data
+/// the host resolves (see `SteamTagGroups` in the .NET app).
+pub fn genre_name_for_tag(tag_id: i64) -> Option<str> {
+    match tag_id {
+        19 => .Some("Action")
+        21 => .Some("Adventure")
+        9 => .Some("Strategy")
+        122 => .Some("RPG")
+        492 => .Some("Indie")
+        597 => .Some("Casual")
+        599 => .Some("Simulation")
+        699 => .Some("Racing")
+        701 => .Some("Sports")
+        128 => .Some("Massively Multiplayer")
+        113 => .Some("Free to Play")
+        1716 => .Some("Roguelike")
+        _ => .None
+    }
+}
+
+priv fn t(s: State, key: str) -> str {
+    s.strings.text(s.language, key)
+}
+
+priv fn t_or(s: State, key: str, fallback: str) -> str {
+    s.strings.text_or(s.language, key, fallback)
+}
+
+/// Localized label with a bilingual fallback for keys the tables
+/// do not carry (the fallback is only used when the key is
+/// missing, matching `text_or`).
+priv fn label(s: State, key: str, en: str, es: str) -> str {
+    t_or(s, key, if s.language == "es" { es } else { en })
+}
+
+priv fn meta_for(s: State, app_id: u64) -> Option<AppMeta> {
+    for entry in s.meta {
+        if entry.app_id == app_id {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+/// Developer from host enrichment; `None` when the host only
+/// loaded catalog rows (the row itself has no developer).
+pub fn developer_for(s: State, app: bluestar.catalog.CatalogApp) -> Option<str> {
+    if meta_for(s, app.app_id) is .Some(entry) {
+        if entry.developer is .Some(developer) {
+            if developer.trim().len() > 0 {
+                return .Some(developer.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Genre names for a row: host enrichment when present, else the
+/// canonical genre tags in `tag_ids`, in tag order, deduped.
+pub fn genres_for(s: State, app: bluestar.catalog.CatalogApp) -> Vec<str> {
+    let genres: Vec<str> = []
+    if meta_for(s, app.app_id) is .Some(entry) {
+        for genre in entry.genres {
+            if genre.trim().len() > 0 && !genres.contains(genre) {
+                genres.push(genre.clone())
+            }
+        }
+    }
+    if genres.len() == 0 {
+        for tag_id in app.tag_ids {
+            if genre_name_for_tag(tag_id) is .Some(name) {
+                if !genres.contains(name) {
+                    genres.push(name)
+                }
+            }
+        }
+    }
+    move genres
+}
+
+/// Distinct genres across the rows the NSFW/DRM toggles let
+/// through, sorted, for the genre filter chips. Query-independent
+/// so the chips do not reshuffle while typing.
+pub fn genres_of(s: State) -> Vec<str> {
+    let genres: Vec<str> = []
+    for app in s.apps {
+        if !passes_content_toggles(s, app) {
+            continue
+        }
+        for genre in genres_for(s, app) {
+            if !genres.contains(genre) {
+                genres.push(genre.clone())
+            }
+        }
+    }
+    genres.sort()
+    move genres
+}
+
+priv fn passes_content_toggles(s: State, app: bluestar.catalog.CatalogApp) -> bool {
+    if app.is_nsfw && !s.show_nsfw {
+        return false
+    }
+    if app.has_drm && !s.show_drm {
+        return false
+    }
+    true
+}
+
+/// Search match: an AppID query (`570`, `appid:570`, store URL,
+/// via `bluestar.catalog.parse_app_id`) matches that row only;
+/// otherwise every normalized token must appear in the normalized
+/// name/developer/genres/app type, or in the compact name, so
+/// diacritics and punctuation do not matter (`nandu` finds
+/// `Ñandú`, `counterstrike` finds `Counter-Strike`).
+priv fn matches_query(s: State, app: bluestar.catalog.CatalogApp) -> bool {
+    if s.query.trim().len() == 0 {
+        return true
+    }
+    if bluestar.catalog.parse_app_id(s.query) is .Some(app_id) {
+        return app.app_id == app_id
+    }
+    let haystack = bluestar.catalog.normalize_name(app.name)
+    if developer_for(s, app) is .Some(developer) {
+        haystack.push(" ${bluestar.catalog.normalize_name(developer)}")
+    }
+    for genre in genres_for(s, app) {
+        haystack.push(" ${bluestar.catalog.normalize_name(genre)}")
+    }
+    haystack.push(" ${bluestar.catalog.normalize_name(app.app_type)}")
+    let compact = bluestar.catalog.compact_key(app.name)
+    let compact_query = bluestar.catalog.compact_key(s.query)
+    if compact_query.len() > 0 && compact.contains(compact_query) {
+        return true
+    }
+    for token in bluestar.catalog.normalize_name(s.query).split(" ") {
+        if token.len() > 0 && !haystack.contains(token) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn matches_genre(s: State, app: bluestar.catalog.CatalogApp) -> bool {
+    if s.genre_filter is .Some(genre) {
+        return genres_for(s, app).contains(genre)
+    }
+    true
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Applies the sort direction to a base comparison; `.Equal`
+/// stays equal so tie-breakers keep their own direction.
+priv fn directed(order: Ordering, descending: bool) -> Ordering {
+    if !descending {
+        return order
+    }
+    match order {
+        .Less => .Greater
+        .Greater => .Less
+        .Equal => .Equal
+    }
+}
+
+/// Optional integer comparison with SQL `NULLS LAST` in both
+/// directions, like the catalog sorts.
+priv fn cmp_opt_i64(a: Option<i64>, b: Option<i64>, descending: bool) -> Ordering {
+    if a is .Some(x) && b is .Some(y) {
+        return directed(cmp_i64(x, y), descending)
+    }
+    if a is .Some(_) {
+        return .Less
+    }
+    if b is .Some(_) {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn capped_percent(app: bluestar.catalog.CatalogApp) -> Option<i64> {
+    if app.review_percent is .Some(percent) {
+        return .Some(if percent >= 100 { 99 } else { percent })
+    }
+    .None
+}
+
+/// Effective price in cents for the price sort, mirroring the
+/// catalog SQL: stored cents, else free/gratis text is 0, else
+/// the parsed price text, else a large sentinel (unknown last
+/// when ascending).
+priv fn price_cents(app: bluestar.catalog.CatalogApp) -> i64 {
+    if app.price_cents is .Some(cents) {
+        return cents
+    }
+    if app.price_text is .Some(text) {
+        let lower = std.text.ascii_lower_str(text)
+        if lower.contains("free") || lower.contains("gratis") {
+            return 0
+        }
+        // Parse the first number in the text (`$24.99`, `1.299,00`
+        // style separators collapse like the SQL CAST path).
+        let whole: i64 = 0
+        let fraction: i64 = 0
+        let fraction_digits: u64 = 0
+        let seen_dot = false
+        let seen_digit = false
+        let i: u64 = 0
+        loop {
+            if i >= text.len() {
+                break
+            }
+            let byte = text.byte(i)
+            if byte >= 48 && byte <= 57 {
+                seen_digit = true
+                if seen_dot {
+                    if fraction_digits < 2 {
+                        fraction = fraction * 10 + (byte - 48).to_i64()
+                        fraction_digits += 1
+                    }
+                } else {
+                    whole = whole * 10 + (byte - 48).to_i64()
+                }
+            } else if (byte == 46 || byte == 44) && seen_digit && !seen_dot {
+                seen_dot = true
+            } else if seen_digit {
+                break
+            }
+            i += 1
+        }
+        if seen_digit {
+            let cents = if fraction_digits == 1 { fraction * 10 } else { fraction }
+            return whole * 100 + cents
+        }
+    }
+    999999
+}
+
+/// Replayability tags for the HiddenGems tiers, the catalog
+/// module's default list.
+priv fn has_replayability_tag(app: bluestar.catalog.CatalogApp) -> bool {
+    for tag_id in app.tag_ids {
+        match tag_id {
+            1716 | 3959 | 42804 | 1091588 | 1759 | 5125 | 3810 | 1662 | 4711
+            | 1669 | 9 | 1685 | 3843 => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn hidden_gems_tier(app: bluestar.catalog.CatalogApp) -> i64 {
+    let percent = app.review_percent ?? 0
+    let count = app.review_count ?? 0
+    let replayable = has_replayability_tag(app)
+    if percent >= 85 && count >= 30 && count <= 8000 {
+        return if replayable { 0 } else { 1 }
+    }
+    if percent >= 80 && count >= 15 && count <= 15000 && replayable {
+        return 2
+    }
+    if percent >= 80 && count >= 10 && count <= 15000 {
+        return 3
+    }
+    4
+}
+
+/// Relevance rank for a search query, mirroring the catalog FTS
+/// order: exact compact/normalized match, then prefix, then
+/// popularity (`review_count` weighted by capped percent).
+priv fn relevance_tier(query: str, app: bluestar.catalog.CatalogApp) -> i64 {
+    let normalized = bluestar.catalog.normalize_name(query)
+    let compact = bluestar.catalog.compact_key(query)
+    if app.compact_name == compact && compact.len() > 0 {
+        return 1
+    }
+    if app.normalized_name == normalized && normalized.len() > 0 {
+        return 2
+    }
+    if compact.len() > 0 && app.compact_name.starts_with(compact) {
+        return 3
+    }
+    if normalized.len() > 0 && app.normalized_name.starts_with(normalized) {
+        return 4
+    }
+    5
+}
+
+priv fn popularity(app: bluestar.catalog.CatalogApp) -> f64 {
+    let percent = capped_percent(app) ?? 50
+    (app.review_count ?? 0).to_f64() * (percent.to_f64() / 100.0)
+}
+
+priv fn compare_apps(
+    sort: Sort,
+    descending: bool,
+    query: str,
+    a: bluestar.catalog.CatalogApp,
+    b: bluestar.catalog.CatalogApp,
+) -> Ordering {
+    let by_id = directed(cmp_u64(a.app_id, b.app_id), descending)
+    match sort {
+        .Relevance => {
+            if query.trim().len() == 0 {
+                return cmp_u64(a.app_id, b.app_id)
+            }
+            let tier = cmp_i64(relevance_tier(query, a), relevance_tier(query, b))
+            if tier != .Equal {
+                return tier
+            }
+            let pop_a = popularity(a)
+            let pop_b = popularity(b)
+            if pop_a > pop_b {
+                return .Less
+            }
+            if pop_a < pop_b {
+                return .Greater
+            }
+            cmp_u64(a.app_id, b.app_id)
+        }
+        .Reviews => {
+            let order = cmp_opt_i64(capped_percent(a), capped_percent(b), descending)
+            if order != .Equal {
+                return order
+            }
+            let counts = cmp_opt_i64(a.review_count, b.review_count, true)
+            if counts != .Equal {
+                return counts
+            }
+            by_id
+        }
+        .ReviewCount => {
+            let order = cmp_opt_i64(a.review_count, b.review_count, descending)
+            if order != .Equal {
+                return order
+            }
+            by_id
+        }
+        .Released | .Deck => {
+            let order = cmp_opt_i64(a.release_date_utc, b.release_date_utc, descending)
+            if order != .Equal {
+                return order
+            }
+            by_id
+        }
+        .Modified => {
+            let order = directed(cmp_i64(a.last_modified, b.last_modified), descending)
+            if order != .Equal {
+                return order
+            }
+            by_id
+        }
+        .Name => {
+            let x = std.text.ascii_lower_str(a.name)
+            let y = std.text.ascii_lower_str(b.name)
+            if x < y {
+                return directed(.Less, descending)
+            }
+            if x > y {
+                return directed(.Greater, descending)
+            }
+            by_id
+        }
+        .Price => {
+            let order = directed(cmp_i64(price_cents(a), price_cents(b)), descending)
+            if order != .Equal {
+                return order
+            }
+            let released = cmp_opt_i64(a.release_date_utc, b.release_date_utc, true)
+            if released != .Equal {
+                return released
+            }
+            by_id
+        }
+        .Discount => {
+            let order = directed(
+                cmp_i64(a.discount_percent, b.discount_percent),
+                descending,
+            )
+            if order != .Equal {
+                return order
+            }
+            by_id
+        }
+        .HiddenGems => {
+            // Direction is fixed in the catalog SQL for this sort.
+            let tier = cmp_i64(hidden_gems_tier(a), hidden_gems_tier(b))
+            if tier != .Equal {
+                return tier
+            }
+            let percent = cmp_i64(capped_percent(b) ?? 0, capped_percent(a) ?? 0)
+            if percent != .Equal {
+                return percent
+            }
+            let counts = cmp_i64(a.review_count ?? 0, b.review_count ?? 0)
+            if counts != .Equal {
+                return counts
+            }
+            cmp_u64(a.app_id, b.app_id)
+        }
+        .AppId => by_id
+    }
+}
+
+/// Rows currently visible: search + genre filter + NSFW/DRM
+/// toggles, then the chosen sort. Pure; the view calls it every
+/// frame and the model keeps only inputs.
+pub fn visible(s: State) -> Vec<bluestar.catalog.CatalogApp> {
+    let rows: Vec<bluestar.catalog.CatalogApp> = []
+    for app in s.apps {
+        if !passes_content_toggles(s, app) {
+            continue
+        }
+        if !matches_query(s, app) || !matches_genre(s, app) {
+            continue
+        }
+        rows.push(app.clone())
+    }
+    let sort = s.sort
+    let descending = s.descending
+    let query = s.query.clone()
+    rows.sort_by { a, b => compare_apps(sort, descending, query.clone(), a, b) }
+    move rows
+}
+
+/// How many rows matching search + genre the NSFW/DRM toggles
+/// hide (the catalog query's `hidden_count` semantics).
+pub fn hidden_count(s: State) -> u64 {
+    let count: u64 = 0
+    for app in s.apps {
+        if passes_content_toggles(s, app) {
+            continue
+        }
+        if matches_query(s, app) && matches_genre(s, app) {
+            count += 1
+        }
+    }
+    count
+}
+
+/// The focused row, clamped into the visible list.
+pub fn selected(s: State) -> Option<bluestar.catalog.CatalogApp> {
+    let rows = visible(s)
+    if rows.len() == 0 {
+        return .None
+    }
+    let index = if s.focus_index >= rows.len() { rows.len() - 1 } else { s.focus_index }
+    .Some(rows[index].clone())
+}
+
+/// The row shown in the detail panel, looked up in all loaded
+/// rows so filtering it out of the grid does not close the panel.
+pub fn detail_app(s: State) -> Option<bluestar.catalog.CatalogApp> {
+    if !s.detail_open {
+        return .None
+    }
+    for app in s.apps {
+        if app.app_id == s.detail_app_id {
+            return .Some(app.clone())
+        }
+    }
+    .None
+}
+
+priv fn clamp_focus(mut s: State) {
+    let count = visible(s).len()
+    if count == 0 {
+        s.focus_index = 0
+    } else if s.focus_index >= count {
+        s.focus_index = count - 1
+    }
+}
+
+priv fn focus_app(mut s: State, app_id: u64) -> bool {
+    let rows = visible(s)
+    for i in 0..rows.len() {
+        if rows[i].app_id == app_id {
+            s.focus_index = i
+            s.zone = .Grid
+            if s.detail_open {
+                s.detail_app_id = app_id
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_app(s: State, app_id: u64) -> Option<bluestar.catalog.CatalogApp> {
+    for app in s.apps {
+        if app.app_id == app_id {
+            return .Some(app.clone())
+        }
+    }
+    .None
+}
+
+priv fn sort_label(s: State, sort: Sort) -> str {
+    match sort {
+        .Relevance => label(s, "String_Sort__ASC", "Relevance", "Relevancia")
+        .Reviews => label(s, "String_Sort_Reviews", "Best rated", "Mejor valorados")
+        .ReviewCount => label(s, "String_Sort_ReviewCount", "Most reviewed", "Más reseñados")
+        .Released => label(s, "String_Sort_Released", "Release date", "Fecha de lanzamiento")
+        .Modified => label(s, "String_Sort_Modified", "Recently updated", "Actualizados recientemente")
+        .Name => label(s, "String_Sort_Name", "Name", "Nombre")
+        .Price => label(s, "String_Sort_Price", "Price", "Precio")
+        .Discount => label(s, "String_Sort_Discount", "Discount", "Descuento")
+        .HiddenGems => label(s, "String_Sort_HiddenGems", "Hidden gems", "Joyas ocultas")
+        .Deck => label(s, "String_Sort_DeckCompatDate", "Deck compatibility date", "Fecha de compatibilidad Deck")
+        .AppId => label(s, "String_Sort_AppId", "AppID", "AppID")
+    }
+}
+
+priv fn store_list_label(s: State, store_list: Option<str>) -> str {
+    if store_list is .Some(token) {
+        return label(
+            s,
+            "String_Facet_StoreList_${token}",
+            match token {
+                "popularnew" => "Popular new releases"
+                "globaltopsellers" => "Global top sellers"
+                "comingsoon" => "Coming soon"
+                _ => token.clone()
+            },
+            match token {
+                "popularnew" => "Novedades populares"
+                "globaltopsellers" => "Más vendidos globales"
+                "comingsoon" => "Próximamente"
+                _ => token.clone()
+            },
+        )
+    }
+    label(s, "String_ExploreCatalogTitle", "Whole catalog", "Catálogo completo")
+}
+
+priv fn add_effect(mut s: State, app: bluestar.catalog.CatalogApp) -> Effect {
+    // Honest notice: the instance is not created here, the host
+    // creates it when it drains the effect.
+    s.notice = if s.language == "es" {
+        "Añadir solicitado: ${app.name} — el host crea la instancia."
+    } else {
+        "Add requested: ${app.name} — the host creates the instance."
+    }
+    .AddInstance { app: app.clone() }
+}
+
+priv fn open_detail_effect(mut s: State, app: bluestar.catalog.CatalogApp) -> Effect {
+    s.detail_open = true
+    s.detail_app_id = app.app_id
+    s.notice = ""
+    .OpenDetail { app: app.clone() }
+}
+
+priv fn no_selection(mut s: State) -> Effect {
+    s.notice = t_or(s, "String_NoResultsFound", "No results found")
+    .Notice { message: s.notice.clone() }
+}
+
+/// Applies one message. No IO: filters/sort/focus/detail panel
+/// are pure state, and host work is returned as an `Effect`.
+pub fn on(mut s: State, move msg: Msg) -> Effect {
+    match msg {
+        .Select(index) => {
+            s.focus_index = index
+            s.zone = .Grid
+            clamp_focus(mut s)
+            if s.detail_open {
+                if selected(s) is .Some(app) {
+                    s.detail_app_id = app.app_id
+                }
+            }
+            .None
+        }
+        .SelectApp { app_id } => {
+            let _ = focus_app(mut s, app_id)
+            .None
+        }
+        .Nav(action) => {
+            if s.zone == .Grid {
+                let count = visible(s).len()
+                if count > 0 {
+                    let columns = if s.view_mode == .Grid { s.theme.columns } else { 1 }
+                    let focus = bluestar.core.bigpicture.GridFocus {
+                        index: s.focus_index,
+                        columns: columns,
+                        count: count,
+                        wrap: false,
+                    }
+                    s.focus_index = focus.apply(action).index
+                    if s.detail_open {
+                        if selected(s) is .Some(app) {
+                            s.detail_app_id = app.app_id
+                        }
+                    }
+                }
+            }
+            .None
+        }
+        .SearchChanged { value } => {
+            s.query = value.clone()
+            s.focus_index = 0
+            clamp_focus(mut s)
+            .None
+        }
+        .CycleSort => {
+            s.sort = s.sort.next()
+            clamp_focus(mut s)
+            .None
+        }
+        .SetSort { sort } => {
+            s.sort = sort
+            clamp_focus(mut s)
+            .None
+        }
+        .ToggleSortDirection => {
+            s.descending = !s.descending
+            clamp_focus(mut s)
+            .None
+        }
+        .CycleGenreFilter => {
+            let genres = genres_of(s)
+            let next: Option<str> = .None
+            if genres.len() > 0 {
+                if s.genre_filter is .None {
+                    next = .Some(genres[0].clone())
+                } else if s.genre_filter is .Some(current) {
+                    for i in 0..genres.len() {
+                        if genres[i] == current && i + 1 < genres.len() {
+                            next = .Some(genres[i + 1].clone())
+                        }
+                    }
+                }
+            }
+            s.genre_filter = next
+            s.focus_index = 0
+            clamp_focus(mut s)
+            .None
+        }
+        .SelectGenre { genre } => {
+            if s.genre_filter is .Some(current) && current == genre {
+                s.genre_filter = .None
+            } else {
+                s.genre_filter = .Some(genre.clone())
+            }
+            s.focus_index = 0
+            clamp_focus(mut s)
+            .None
+        }
+        .ToggleNsfw => {
+            s.show_nsfw = !s.show_nsfw
+            s.focus_index = 0
+            clamp_focus(mut s)
+            .None
+        }
+        .ToggleDrm => {
+            s.show_drm = !s.show_drm
+            s.focus_index = 0
+            clamp_focus(mut s)
+            .None
+        }
+        .ToggleViewMode => {
+            s.view_mode = if s.view_mode == .Grid { .List } else { .Grid }
+            clamp_focus(mut s)
+            .None
+        }
+        .SetViewMode { mode } => {
+            s.view_mode = mode
+            clamp_focus(mut s)
+            .None
+        }
+        .CycleStoreList => {
+            let options = store_list_options()
+            let next = options[0].clone()
+            for i in 0..options.len() {
+                if options[i] == s.store_list && i + 1 < options.len() {
+                    next = options[i + 1].clone()
+                }
+            }
+            s.store_list = next.clone()
+            s.notice = if s.language == "es" {
+                "Lista solicitada: ${store_list_label(s, next)} — el host carga las filas."
+            } else {
+                "List requested: ${store_list_label(s, next)} — the host loads the rows."
+            }
+            .LoadStoreList { store_list: next }
+        }
+        .SetStoreList { store_list } => {
+            if store_list == s.store_list {
+                return .None
+            }
+            s.store_list = store_list.clone()
+            s.notice = if s.language == "es" {
+                "Lista solicitada: ${store_list_label(s, store_list)} — el host carga las filas."
+            } else {
+                "List requested: ${store_list_label(s, store_list)} — the host loads the rows."
+            }
+            .LoadStoreList { store_list: store_list.clone() }
+        }
+        .SetRows { apps, meta } => {
+            s.apps = apps.clone()
+            s.meta = meta.clone()
+            if s.detail_open && find_app(s, s.detail_app_id) is .None {
+                s.detail_open = false
+                s.detail_app_id = 0
+            }
+            if s.genre_filter is .Some(genre) {
+                if !genres_of(s).contains(genre) {
+                    s.genre_filter = .None
+                }
+            }
+            clamp_focus(mut s)
+            .None
+        }
+        .OpenDetail => {
+            if selected(s) is .Some(app) {
+                return open_detail_effect(mut s, app)
+            }
+            no_selection(mut s)
+        }
+        .OpenApp { app_id } => {
+            if find_app(s, app_id) is .Some(app) {
+                let _ = focus_app(mut s, app_id)
+                return open_detail_effect(mut s, app)
+            }
+            no_selection(mut s)
+        }
+        .CloseDetail => {
+            s.detail_open = false
+            s.detail_app_id = 0
+            .None
+        }
+        .AddInstance => {
+            if selected(s) is .Some(app) {
+                return add_effect(mut s, app)
+            }
+            no_selection(mut s)
+        }
+        .AddApp { app_id } => {
+            if find_app(s, app_id) is .Some(app) {
+                let _ = focus_app(mut s, app_id)
+                return add_effect(mut s, app)
+            }
+            s.notice = t_or(s, "String_NoResultsFound", "No results found")
+            .Notice { message: s.notice.clone() }
+        }
+        .ClearFilters => {
+            s.query = ""
+            s.genre_filter = .None
+            s.focus_index = 0
+            clamp_focus(mut s)
+            .None
+        }
+        .Back => {
+            if s.detail_open {
+                s.detail_open = false
+                s.detail_app_id = 0
+                return .None
+            }
+            if s.zone == .Search {
+                s.zone = .Grid
+                return .None
+            }
+            if s.query.len() > 0 || s.genre_filter is .Some(_) {
+                s.query = ""
+                s.genre_filter = .None
+                s.focus_index = 0
+                return .None
+            }
+            .Back
+        }
+        .TabFocus => {
+            s.zone = match s.zone {
+                .Grid => .Search
+                .Search => .Controls
+                .Controls => .Grid
+            }
+            .None
+        }
+        .ToggleLanguage => {
+            s.language = if s.language == "es" { "en" } else { "es" }
+            .None
+        }
+    }
+}
+
+/// Palette: style colours from `GuiTheme` over the classic
+/// `Colors.xaml` dark tokens, same split as Home/Detail.
+priv struct Palette {
+    bg: ui.Color
+    surface: ui.Color
+    elevated: ui.Color
+    input: ui.Color
+    accent: ui.Color
+    play: ui.Color
+    border: ui.Color
+    text: ui.Color
+    secondary_text: ui.Color
+    muted: ui.Color
+    success: ui.Color
+    warning: ui.Color
+    danger: ui.Color
+}
+
+priv fn hex(value: str) -> ui.Color {
+    bluestar.gui.library.parse_hex_color(value)
+}
+
+priv fn palette(s: State) -> Palette {
+    Palette {
+        bg: hex(s.theme.background),
+        surface: hex(s.theme.surface),
+        elevated: hex("#24242E"),
+        input: hex("#1B1B22"),
+        accent: hex(s.theme.primary),
+        play: hex(s.theme.secondary),
+        border: hex("#262630"),
+        text: hex("#FAFAFA"),
+        secondary_text: hex("#A1A1AA"),
+        muted: hex("#8E8E9E"),
+        success: hex("#10B981"),
+        warning: hex("#F59E0B"),
+        danger: hex("#EF4444"),
+    }
+}
+
+priv fn theme_colors(s: State) -> ui.Theme {
+    let base = ui.Theme.dark()
+    let p = palette(s)
+    ui.Theme {
+        bg: p.bg,
+        surface: p.surface,
+        accent: p.accent,
+        border: p.border,
+        muted: p.muted,
+        ..base
+    }
+}
+
+priv fn cover_color(app: bluestar.catalog.CatalogApp) -> ui.Color {
+    let hue = bluestar.gui.library.cover_hue(app.name)
+    ui.Color.srgb(hue, hue.wrapping_add(85u8), hue.wrapping_add(170u8), 1.0)
+}
+
+/// Cover leaf: initials over the placeholder colour. Real pixels
+/// live in Home's cover cache; Explore rows carry only the header
+/// URL, shown in the detail panel.
+priv fn cover(mut v: ui.View<Msg>, s: State, app: bluestar.catalog.CatalogApp, height: f32) {
+    let style = v.style(ui.Style {
+        radius: s.theme.radius,
+        bg: .Some(cover_color(app)),
+        pad: ui.Insets.all(10.0),
+    })
+    v.col("cover", ui.Box { h: .Fixed { pt: height }, style: style }) { mut v =>
+        v.text(
+            "initials",
+            bluestar.gui.library.cover_initials(app.name),
+            v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD) }),
+        )
+        v.space()
+        let genres = genres_for(s, app)
+        if genres.len() > 0 {
+            v.text("genre", genres[0], v.style(ui.Style {}))
+        }
+    }
+}
+
+priv fn price_label(s: State, app: bluestar.catalog.CatalogApp) -> str {
+    if bluestar.catalog.effective_price_text(app) is .Some(price) {
+        if price == "Free" {
+            return label(s, "String_Free", "Free", "Gratis")
+        }
+        return price
+    }
+    "—"
+}
+
+priv fn meta_line(s: State, app: bluestar.catalog.CatalogApp) -> str {
+    let line = "#${app.app_id} · ${price_label(s, app)}"
+    if app.discount_percent > 0 {
+        line.push(" · -${app.discount_percent}%")
+    }
+    if bluestar.catalog.effective_release_date_text(app) is .Some(released) {
+        line.push(" · ${released}")
+    }
+    line
+}
+
+priv fn content_badges(mut v: ui.View<Msg>, s: State, app: bluestar.catalog.CatalogApp) {
+    if app.review_percent is .Some(review) {
+        ui.kit.badge(mut v, "review", "${review}%", .Ok, .Dark)
+    }
+    if app.discount_percent > 0 {
+        ui.kit.badge(mut v, "discount", "-${app.discount_percent}%", .Warn, .Dark)
+    }
+    if app.is_nsfw {
+        ui.kit.badge(
+            mut v,
+            "nsfw",
+            label(s, "String_Filter_adult", "Adult", "Adultos"),
+            .Danger,
+            .Dark,
+        )
+    }
+    if app.has_drm {
+        ui.kit.badge(mut v, "drm", "DRM", .Warn, .Dark)
+    }
+}
+
+priv fn card_view(
+    mut v: ui.View<Msg>,
+    s: State,
+    index: u64,
+    app: bluestar.catalog.CatalogApp,
+    focused: bool,
+) {
+    let p = palette(s)
+    let card_style = v.style(ui.Style {
+        radius: s.theme.radius,
+        bg: .Some(p.surface),
+        border_w: if focused { 2.0 } else { 1.0 },
+        border: .Some(if focused { p.accent } else { p.border }),
+        pad: ui.Insets.all(if s.theme.compact { 8.0 } else { 12.0 }),
+        clip_children: true,
+    })
+    v.col_ix(index, ui.Box { gap: 8.0, style: card_style }) { mut v =>
+        v.on_click(.Select(index))
+        cover(mut v, s, app, if s.theme.compact { 72.0 } else { 110.0 })
+        v.text(
+            "name",
+            app.name,
+            v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
+        )
+        if developer_for(s, app) is .Some(developer) {
+            v.text(
+                "developer",
+                developer,
+                v.style(ui.Style { color: .Some(p.secondary_text) }),
+            )
+        }
+        v.text(
+            "meta-line",
+            meta_line(s, app),
+            v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(p.muted) }),
+        )
+        v.row("badges", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            let genres = genres_for(s, app)
+            if genres.len() > 0 {
+                ui.kit.badge(mut v, "tag-0", genres[0], .Neutral, .Dark)
+                if genres.len() > 1 {
+                    ui.kit.badge(mut v, "tag-1", genres[1], .Neutral, .Dark)
+                }
+            }
+            content_badges(mut v, s, app)
+        }
+        v.row("actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.button(
+                "detail",
+                label(s, "String_BigPictureDetailsBtn", "Details", "Detalles"),
+                .OpenApp { app_id: app.app_id },
+            )
+            v.space()
+            v.button(
+                "add",
+                "+ ${t_or(s, "String_AddToInstances", "Add to Instances")}",
+                .AddApp { app_id: app.app_id },
+            )
+        }
+    }
+}
+
+priv fn list_row(
+    mut v: ui.View<Msg>,
+    s: State,
+    index: u64,
+    app: bluestar.catalog.CatalogApp,
+    focused: bool,
+) {
+    let p = palette(s)
+    let row_style = v.style(ui.Style {
+        radius: s.theme.radius,
+        bg: .Some(p.surface),
+        border_w: if focused { 2.0 } else { 1.0 },
+        border: .Some(if focused { p.accent } else { p.border }),
+        pad: ui.Insets.all(10.0),
+    })
+    v.col_ix(index, ui.Box { style: row_style }) { mut v =>
+        v.on_click(.Select(index))
+        v.row("row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.col("texts", ui.Box { gap: 3.0 }) { mut v =>
+                v.text(
+                    "name",
+                    app.name,
+                    v.style(ui.Style {
+                        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD),
+                        color: .Some(p.text),
+                    }),
+                )
+                let sub = meta_line(s, app)
+                if developer_for(s, app) is .Some(developer) {
+                    sub.push(" · ${developer}")
+                }
+                let genres = genres_for(s, app)
+                if genres.len() > 0 {
+                    sub.push(" · ${std.text.join(genres, ", ")}")
+                }
+                v.text(
+                    "meta-line",
+                    sub,
+                    v.style(ui.Style { color: .Some(p.muted) }),
+                )
+            }
+            v.space()
+            content_badges(mut v, s, app)
+            v.button(
+                "detail",
+                label(s, "String_BigPictureDetailsBtn", "Details", "Detalles"),
+                .OpenApp { app_id: app.app_id },
+            )
+            v.button(
+                "add",
+                "+ ${t_or(s, "String_AddToInstances", "Add to Instances")}",
+                .AddApp { app_id: app.app_id },
+            )
+        }
+    }
+}
+
+priv fn grid_tracks(columns: u64) -> Vec<ui.GridTrack> {
+    let tracks: Vec<ui.GridTrack> = []
+    let i: u64 = 0
+    loop {
+        if i >= columns {
+            break
+        }
+        tracks.push(.Fr(1.0))
+        i += 1
+    }
+    move tracks
+}
+
+priv fn results(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s)
+    let rows = visible(s)
+    if rows.len() == 0 {
+        let empty_style = v.style(ui.Style {
+            radius: 12.0,
+            bg: .Some(p.surface),
+            border_w: 1.0,
+            border: .Some(p.border),
+            pad: ui.Insets.all(24.0),
+        })
+        v.col("empty", ui.Box { gap: 6.0, style: empty_style }) { mut v =>
+            if s.apps.len() == 0 {
+                // No rows loaded yet: online/local loading is the
+                // host's job, say so instead of faking a catalog.
+                v.text(
+                    "empty-title",
+                    t_or(s, "String_ExploreLoadingCatalog", "Loading Explore Catalog…"),
+                    v.style(ui.Style {
+                        font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD),
+                        color: .Some(p.text),
+                    }),
+                )
+                v.text(
+                    "empty-desc",
+                    if s.language == "es" {
+                        "El host todavía no cargó filas del catálogo (local u online)."
+                    } else {
+                        "The host has not loaded catalog rows yet (local or online)."
+                    },
+                    v.style(ui.Style { color: .Some(p.secondary_text) }),
+                )
+            } else {
+                v.text(
+                    "empty-title",
+                    t_or(s, "String_NoResultsFound", "No results found"),
+                    v.style(ui.Style {
+                        font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD),
+                        color: .Some(p.text),
+                    }),
+                )
+                v.button(
+                    "empty-clear",
+                    t_or(s, "String_ClearFilters", "Clear filters"),
+                    .ClearFilters,
+                )
+            }
+        }
+        return
+    }
+    v.scroll("results-scroll", ui.Box { h: .Fill }) { mut v =>
+        if s.view_mode == .Grid {
+            v.grid("grid", ui.Box { gap: 16.0 }, grid_tracks(s.theme.columns)) { mut v =>
+                for i in 0..rows.len() {
+                    card_view(mut v, s, i, rows[i], i == s.focus_index)
+                }
+            }
+        } else {
+            v.col("list", ui.Box { gap: 8.0 }) { mut v =>
+                for i in 0..rows.len() {
+                    list_row(mut v, s, i, rows[i], i == s.focus_index)
+                }
+            }
+        }
+    }
+}
+
+priv fn toggle_mark(on: bool) -> str {
+    if on { "✓" } else { "○" }
+}
+
+priv fn toolbar(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s)
+    v.col("toolbar", ui.Box { gap: 10.0 }) { mut v =>
+        v.row("search-row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.field(
+                "search",
+                label(
+                    s,
+                    "String_SearchGamesPlaceholder",
+                    "Search by name, developer, genre or AppID...",
+                    "Buscar por nombre, desarrollador, género o AppID...",
+                ),
+                s.query,
+                ui.FieldSpec { w: .Fixed { pt: 420.0 } },
+                |move value| .SearchChanged { value: move value },
+            )
+            v.space()
+            let hidden = hidden_count(s)
+            let count = "${visible(s).len()} / ${s.apps.len()}"
+            if hidden > 0 {
+                count.push(
+                    if s.language == "es" {
+                        " (${hidden} ocultos)"
+                    } else {
+                        " (${hidden} hidden)"
+                    },
+                )
+            }
+            v.text(
+                "count",
+                count,
+                v.style(ui.Style { color: .Some(p.muted) }),
+            )
+            v.button(
+                "view-mode",
+                if s.view_mode == .Grid {
+                    "☰ ${t_or(s, "String_ViewList", "List view")}"
+                } else {
+                    "▦ ${t_or(s, "String_ViewGrid", "Grid view")}"
+                },
+                .ToggleViewMode,
+            )
+        }
+        v.row("filter-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.button(
+                "store-list",
+                "◎ ${store_list_label(s, s.store_list)}",
+                .CycleStoreList,
+            )
+            v.button(
+                "sort",
+                "⇅ ${t_or(s, "String_SortBy", "Sort by")}: ${sort_label(s, s.sort)}",
+                .CycleSort,
+            )
+            v.button(
+                "sort-direction",
+                if s.descending { "↓" } else { "↑" },
+                .ToggleSortDirection,
+            )
+            let genre_label = s.genre_filter.clone()
+                ?? label(s, "String_Filter_genre", "Genre", "Género")
+            v.button("genre-filter", genre_label, .CycleGenreFilter)
+            v.button(
+                "nsfw-toggle",
+                "${toggle_mark(s.show_nsfw)} ${t_or(s, "String_ShowNsfwContentLabel", "Show NSFW & Adult Content")}",
+                .ToggleNsfw,
+            )
+            v.button(
+                "drm-toggle",
+                "${toggle_mark(s.show_drm)} ${t_or(s, "String_ShowDrmContentLabel", "Show 3rd-Party DRM Games")}",
+                .ToggleDrm,
+            )
+            if s.query.len() > 0 || s.genre_filter is .Some(_) {
+                v.button(
+                    "clear-filters",
+                    t_or(s, "String_ClearFilters", "Clear filters"),
+                    .ClearFilters,
+                )
+            }
+        }
+        let genres = genres_of(s)
+        if genres.len() > 0 {
+            v.row("genre-chips", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text(
+                    "chips-label",
+                    label(s, "String_Filter_genre", "Genre", "Género"),
+                    v.style(ui.Style { color: .Some(p.muted) }),
+                )
+                let shown = if genres.len() > 12 { 12 } else { genres.len() }
+                for i in 0..shown {
+                    let mark = if s.genre_filter is .Some(current) && current == genres[i] {
+                        "✓ "
+                    } else {
+                        ""
+                    }
+                    v.button(
+                        "chip-${i}",
+                        "${mark}${genres[i]}",
+                        .SelectGenre { genre: genres[i].clone() },
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv fn fact_row(mut v: ui.View<Msg>, s: State, id: str, name: str, value: str) {
+    let p = palette(s)
+    v.row(id, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.text(
+            "fact-name",
+            name,
+            v.style(ui.Style {
+                font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+                color: .Some(p.muted),
+            }),
+        )
+        v.space()
+        v.text(
+            "fact-value",
+            value,
+            v.style(ui.Style { color: .Some(p.text) }),
+        )
+    }
+}
+
+/// Selected-app panel: every fact the loaded row (plus host
+/// enrichment) actually carries; absent facts are omitted, not
+/// invented. Add emits `Effect.AddInstance` for the host.
+priv fn detail_panel(mut v: ui.View<Msg>, s: State, app: bluestar.catalog.CatalogApp) {
+    let p = palette(s)
+    let panel_style = v.style(ui.Style {
+        radius: 12.0,
+        bg: .Some(p.surface),
+        border_w: 1.0,
+        border: .Some(p.border),
+        pad: ui.Insets.all(14.0),
+    })
+    v.col(
+        "detail-panel",
+        ui.Box { w: .Fixed { pt: 320.0 }, h: .Fill, gap: 8.0, style: panel_style },
+    ) { mut v =>
+        cover(mut v, s, app, 120.0)
+        v.text(
+            "detail-name",
+            app.name,
+            v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
+        )
+        v.row("detail-badges", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            ui.kit.badge(mut v, "appid", "#${app.app_id}", .Neutral, .Dark)
+            if app.app_type.len() > 0 {
+                ui.kit.badge(mut v, "app-type", app.app_type, .Neutral, .Dark)
+            }
+            content_badges(mut v, s, app)
+        }
+        if developer_for(s, app) is .Some(developer) {
+            fact_row(mut v, s, "fact-developer", t_or(s, "String_Developer", "Developer:"), developer)
+        }
+        let genres = genres_for(s, app)
+        if genres.len() > 0 {
+            fact_row(
+                mut v,
+                s,
+                "fact-genres",
+                label(s, "String_OverviewGenresLabel", "Genres", "Géneros"),
+                std.text.join(genres, " · "),
+            )
+        }
+        fact_row(
+            mut v,
+            s,
+            "fact-price",
+            label(s, "String_Filter_price", "Price", "Precio"),
+            price_label(s, app),
+        )
+        if bluestar.catalog.effective_release_date_text(app) is .Some(released) {
+            fact_row(
+                mut v,
+                s,
+                "fact-release",
+                t_or(s, "String_ReleaseDate", "Release Date:"),
+                released,
+            )
+        }
+        if app.review_percent is .Some(review) {
+            let reviews = "${review}%"
+            if app.review_count is .Some(count) {
+                reviews.push(" (${count})")
+            }
+            fact_row(
+                mut v,
+                s,
+                "fact-reviews",
+                label(s, "String_Filter_rating", "Review rating", "Valoración"),
+                reviews,
+            )
+        }
+        let platforms: Vec<str> = []
+        if app.has_windows {
+            platforms.push("Windows")
+        }
+        if app.has_mac {
+            platforms.push("macOS")
+        }
+        if app.has_linux {
+            platforms.push("Linux")
+        }
+        if platforms.len() > 0 {
+            fact_row(
+                mut v,
+                s,
+                "fact-platforms",
+                label(s, "String_Platforms", "Platforms", "Plataformas"),
+                std.text.join(platforms, " · "),
+            )
+        }
+        if app.has_drm {
+            fact_row(
+                mut v,
+                s,
+                "fact-drm",
+                "DRM",
+                app.drm_name.clone() ?? t_or(s, "String_DrmNotice", "Requires 3rd-party DRM"),
+            )
+        }
+        if app.launcher_name is .Some(launcher) {
+            fact_row(mut v, s, "fact-launcher", "Launcher", launcher)
+        }
+        if app.anticheat_name is .Some(anticheat) {
+            fact_row(mut v, s, "fact-anticheat", "Anti-cheat", anticheat)
+        }
+        if app.dlc_count is .Some(dlcs) && dlcs > 0 {
+            fact_row(mut v, s, "fact-dlcs", "DLCs", "${dlcs}")
+        }
+        if app.storage_mb is .Some(storage) && storage > 0 {
+            fact_row(
+                mut v,
+                s,
+                "fact-storage",
+                label(s, "String_Size", "Size", "Tamaño"),
+                "${storage} MB",
+            )
+        }
+        if app.tag_ids.len() > 0 {
+            let tags: Vec<str> = []
+            for tag_id in app.tag_ids {
+                tags.push("${tag_id}")
+            }
+            fact_row(mut v, s, "fact-tags", "Tags", std.text.join(tags, ", "))
+        }
+        if app.header_image_url is .Some(url) {
+            v.text(
+                "detail-cover-url",
+                url,
+                v.style(ui.Style { color: .Some(p.muted) }),
+            )
+        }
+        v.space()
+        v.row("detail-actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.button(
+                "detail-add",
+                "+ ${t_or(s, "String_AddToInstances", "Add to Instances")}",
+                .AddApp { app_id: app.app_id },
+            )
+            v.space()
+            v.button(
+                "detail-close",
+                t_or(s, "String_Close", "Close"),
+                .CloseDetail,
+            )
+        }
+    }
+}
+
+/// Explore screen: header (NavExplore title + catalog subtitle +
+/// shortcuts hint), toolbar, results grid/list and the optional
+/// detail panel, over the `GuiTheme` background. Keyboard:
+/// arrows move focus, Enter opens the detail panel, `D` adds
+/// (the `String_ExploreShortcutsHint` pairing), Esc backs out
+/// (panel, then filters, then `Effect.Back`), Tab cycles zones.
+pub fn draw(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s)
+    let theme = theme_colors(s)
+    v.key(ui.KeyIn.Left, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowLeft.action()))
+    v.key(ui.KeyIn.Right, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowRight.action()))
+    v.key(ui.KeyIn.Up, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowUp.action()))
+    v.key(ui.KeyIn.Down, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowDown.action()))
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .OpenDetail)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
+    v.key(ui.KeyIn.Tab, ui.Mods {}, .TabFocus)
+    v.key(ui.KeyIn.Char { ch: 100 }, ui.Mods {}, .AddInstance)
+    v.col(
+        "explore",
+        ui.Box {
+            h: .Fill,
+            gap: 14.0,
+            style: v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(24.0) }),
+        },
+    ) { mut v =>
+        v.row("explore-header", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.col("explore-titles", ui.Box { gap: 4.0 }) { mut v =>
+                v.text(
+                    "title",
+                    "◎ ${t_or(s, "String_NavExplore", "Explore")}",
+                    v.style(ui.Style {
+                        font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD),
+                        color: .Some(p.text),
+                    }),
+                )
+                v.text(
+                    "subtitle",
+                    t_or(
+                        s,
+                        "String_ExploreDiscoverGamesDesc",
+                        "Search the whole Steam catalog and discover games by their tags.",
+                    ),
+                    v.style(ui.Style { color: .Some(p.secondary_text) }),
+                )
+            }
+            v.space()
+            v.text(
+                "shortcuts",
+                t_or(s, "String_ExploreShortcutsHint", "Enter open · D download"),
+                v.style(ui.Style { color: .Some(p.muted) }),
+            )
+            v.button(
+                "language",
+                bluestar.i18n.localization.display_name(s.language),
+                .ToggleLanguage,
+            )
+        }
+        toolbar(mut v, s)
+        v.row("explore-body", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+            v.col("results", ui.Box { h: .Fill }) { mut v =>
+                results(mut v, s)
+            }
+            if detail_app(s) is .Some(app) {
+                detail_panel(mut v, s, app)
+            }
+        }
+        if s.notice.len() > 0 {
+            v.text(
+                "notice",
+                s.notice,
+                v.style(ui.Style { color: .Some(p.accent) }),
+            )
+        }
+    }
+}
+
+priv fn fixture_app(app_id: u64, name: str) -> bluestar.catalog.CatalogApp {
+    bluestar.catalog.CatalogApp {
+        app_id: app_id,
+        name: name.clone(),
+        normalized_name: bluestar.catalog.normalize_name(name),
+        compact_name: bluestar.catalog.compact_key(name),
+        app_type: "game",
+        last_modified: 1735689600,
+        price_change_number: 0,
+        review_percent: .None,
+        review_count: .None,
+        positive_reviews: .None,
+        negative_reviews: .None,
+        rating_updated_at: .None,
+        header_image_url: .None,
+        price_text: .None,
+        price_cents: .None,
+        discount_percent: 0,
+        release_date_text: .None,
+        release_date_utc: .None,
+        has_windows: true,
+        has_mac: false,
+        has_linux: false,
+        is_nsfw: false,
+        has_drm: false,
+        drm_name: .None,
+        has_anticheat: false,
+        anticheat_name: .None,
+        has_external_launcher: false,
+        launcher_name: .None,
+        has_account: false,
+        account_name: .None,
+        has_eula: false,
+        eula_name: .None,
+        dlc_count: .None,
+        storage_mb: .None,
+        min_ram_mb: .None,
+        rec_ram_mb: .None,
+        min_vram_mb: .None,
+        rec_vram_mb: .None,
+        min_cpu_score: .None,
+        rec_cpu_score: .None,
+        min_gpu_score: .None,
+        rec_gpu_score: .None,
+        steam_deck_compat: 0,
+        is_enriched: false,
+        tag_ids: [],
+    }
+}
+
+/// Demo/test rows shaped like the catalog fixture: a roguelike, an
+/// action game with diacritics, an NSFW+DRM title and a free RPG,
+/// with developer/genre enrichment for two of them.
+pub fn fixture_apps() -> Vec<bluestar.catalog.CatalogApp> {
+    let hades = fixture_app(1145360, "Hades")
+    hades.review_percent = .Some(98)
+    hades.review_count = .Some(250000)
+    hades.price_text = .Some("$24.99")
+    hades.price_cents = .Some(2499)
+    hades.release_date_text = .Some("Sep 17, 2020")
+    hades.release_date_utc = .Some(1600300800)
+    hades.tag_ids = [1716, 3959]
+    hades.storage_mb = .Some(15000)
+    let nandu = fixture_app(999001, "Ñandú Épico")
+    nandu.review_percent = .Some(99)
+    nandu.review_count = .Some(4200)
+    nandu.price_text = .Some("$14.99")
+    nandu.price_cents = .Some(1499)
+    nandu.discount_percent = 25
+    nandu.release_date_utc = .Some(1709424000)
+    nandu.has_linux = true
+    nandu.tag_ids = [19, 4182]
+    let nights = fixture_app(999041, "Nsfw Drm Nights")
+    nights.review_percent = .Some(91)
+    nights.review_count = .Some(22000)
+    nights.price_cents = .Some(2999)
+    nights.is_nsfw = true
+    nights.has_drm = true
+    nights.drm_name = .Some("Custom DRM")
+    nights.tag_ids = [12095]
+    let quest = fixture_app(999010, "Free Quest")
+    quest.review_percent = .Some(80)
+    quest.review_count = .Some(900)
+    quest.price_cents = .Some(0)
+    quest.tag_ids = [122]
+    [hades, nandu, nights, quest]
+}
+
+pub fn fixture_meta() -> Vec<AppMeta> {
+    [
+        AppMeta {
+            app_id: 1145360,
+            developer: .Some("Supergiant Games"),
+            genres: ["Roguelike", "Action"],
+        },
+        AppMeta {
+            app_id: 999001,
+            developer: .Some("Estudio Ñandú"),
+            genres: ["Action"],
+        },
+    ]
+}
+
+/// Demo/test state over the fixture rows with default settings
+/// (NSFW hidden, DRM shown, Reviews descending, grid).
+pub fn fixture_state(language: str) -> State {
+    let settings = bluestar.storage.default_settings()
+    settings.language = .Some(language.clone())
+    new_state(fixture_apps(), fixture_meta(), settings, false)
+}
+
+priv fn opened(s: State, mut shell: ui.FakeShell) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(256, 1180.0, 760.0)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_entry)
+    w
+}
+
+priv fn draw_entry(s: State, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { h: .Fill }) { mut v =>
+        draw(mut v, s)
+    }
+}
+
+test "explore search filters by name developer genre and app id" {
+    let s = fixture_state("en")
+    // NSFW row hidden by default: 3 of 4 visible.
+    assert visible(s).len() == 3
+    let _ = on(mut s, .SearchChanged { value: "hades" })
+    assert visible(s).len() == 1 && visible(s)[0].app_id == 1145360
+    // Developer from host enrichment.
+    let _ = on(mut s, .SearchChanged { value: "supergiant" })
+    assert visible(s).len() == 1 && visible(s)[0].app_id == 1145360
+    // Genre from enrichment and from the tag-id fallback (RPG).
+    let _ = on(mut s, .SearchChanged { value: "roguelike" })
+    assert visible(s).len() == 1 && visible(s)[0].app_id == 1145360
+    let _ = on(mut s, .SearchChanged { value: "rpg" })
+    assert visible(s).len() == 1 && visible(s)[0].app_id == 999010
+    // Diacritics do not matter.
+    let _ = on(mut s, .SearchChanged { value: "nandu" })
+    assert visible(s).len() == 1 && visible(s)[0].app_id == 999001
+    // AppID query matches that row only, even filtered by NSFW.
+    let _ = on(mut s, .SearchChanged { value: "999041" })
+    assert visible(s).len() == 0
+    let _ = on(mut s, .ToggleNsfw)
+    assert visible(s).len() == 1 && visible(s)[0].app_id == 999041
+    let _ = on(mut s, .SearchChanged { value: "no-such-game" })
+    assert visible(s).len() == 0
+}
+
+test "explore sort orders rows and settings pick the default" {
+    let s = fixture_state("en")
+    // Default settings: Reviews descending (99, 98, 80).
+    assert s.sort == .Reviews && s.descending
+    assert s.store_list == .Some("popularnew")
+    assert s.view_mode == .Grid
+    let rows = visible(s)
+    assert rows[0].app_id == 999001 && rows[1].app_id == 1145360 && rows[2].app_id == 999010
+    let _ = on(mut s, .SetSort { sort: .Name })
+    let _ = on(mut s, .ToggleSortDirection)
+    let by_name = visible(s)
+    assert by_name[0].name == "Free Quest" && by_name[1].name == "Hades"
+    let _ = on(mut s, .SetSort { sort: .Price })
+    let by_price = visible(s)
+    assert by_price[0].app_id == 999010 && by_price[2].app_id == 1145360
+    // Settings spellings parse; unknown tokens fall back.
+    assert Sort.from_token("Reviews") == .Some(.Reviews)
+    assert Sort.from_token("HiddenGems") == .Some(.HiddenGems)
+    assert Sort.from_token("downloads") == .None
+    let settings = bluestar.storage.default_settings()
+    settings.default_explore_sort = .Some("Price")
+    settings.default_explore_sort_descending = false
+    settings.explore_grid_view = false
+    let custom = new_state(fixture_apps(), fixture_meta(), settings, false)
+    assert custom.sort == .Price && !custom.descending && custom.view_mode == .List
+}
+
+test "explore nsfw hidden by default and drm toggle hides drm" {
+    let s = fixture_state("en")
+    assert !s.show_nsfw && s.show_drm
+    assert hidden_count(s) == 1
+    for app in visible(s) {
+        assert !app.is_nsfw
+    }
+    let _ = on(mut s, .ToggleNsfw)
+    assert visible(s).len() == 4 && hidden_count(s) == 0
+    let _ = on(mut s, .ToggleDrm)
+    assert visible(s).len() == 3
+    for app in visible(s) {
+        assert !app.has_drm
+    }
+    // Genre filter over enrichment + tag fallback.
+    let _ = on(mut s, .SelectGenre { genre: "Action" })
+    assert visible(s).len() == 2
+    let _ = on(mut s, .SelectGenre { genre: "Action" })
+    assert s.genre_filter == .None
+    assert genres_of(s).contains("Roguelike")
+}
+
+test "explore add emits a structured effect and honest notice" {
+    let s = fixture_state("es")
+    let _ = on(mut s, .SearchChanged { value: "hades" })
+    let effect = on(mut s, .AddInstance)
+    match effect {
+        .AddInstance { app } => assert app.app_id == 1145360 && app.name == "Hades"
+        _ => assert false
+    }
+    assert s.notice.contains("el host crea la instancia")
+    let by_id = on(mut s, .AddApp { app_id: 999010 })
+    match by_id {
+        .AddInstance { app } => assert app.app_id == 999010
+        _ => assert false
+    }
+    let missing = on(mut s, .AddApp { app_id: 424242 })
+    match missing {
+        .Notice { message } => assert message.len() > 0
+        _ => assert false
+    }
+    // Store list change asks the host for rows, rows untouched.
+    let load = on(mut s, .CycleStoreList)
+    match load {
+        .LoadStoreList { store_list } => assert store_list == .Some("globaltopsellers")
+        _ => assert false
+    }
+    assert s.apps.len() == 4
+}
+
+test "explore detail opens in the panel and renders" {
+    let s = fixture_state("en")
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    assert w.a11y.speak(
+        ui.key("root").child("explore").child("explore-header")
+            .child("explore-titles").child("title"),
+    ).contains("Explore Catalog")
+    assert w.slab.v.decl.len() > 40
+    let effect = on(mut s, .OpenDetail)
+    match effect {
+        .OpenDetail { app } => assert app.app_id == visible(s)[0].app_id
+        _ => assert false
+    }
+    assert s.detail_open
+    assert detail_app(s) is .Some(_)
+    let decl_before = w.slab.v.decl.len()
+    w.invalidate()
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_entry)
+    // The panel adds its facts/actions to the scene.
+    assert w.slab.v.decl.len() > decl_before
+    if detail_app(s) is .Some(app) {
+        assert app.name == "Ñandú Épico"
+        assert developer_for(s, app) == .Some("Estudio Ñandú")
+    } else {
+        assert false
+    }
+    // List mode renders too, and Back closes the panel first.
+    let _ = on(mut s, .ToggleViewMode)
+    assert s.view_mode == .List
+    w.invalidate()
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_entry)
+    assert w.slab.v.decl.len() > 40
+    let back = on(mut s, .Back)
+    match back {
+        .None => {}
+        _ => assert false
+    }
+    assert !s.detail_open
+}
+
+test "explore renders in spanish with empty host rows" {
+    let settings = bluestar.storage.default_settings()
+    settings.language = .Some("es")
+    let s = new_state([], [], settings, false)
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    assert w.a11y.speak(
+        ui.key("root").child("explore").child("explore-header")
+            .child("explore-titles").child("title"),
+    ).contains("Explorar")
+    assert s.language == "es"
+    assert w.slab.v.decl.len() > 20
+    // Host answers with rows; filters survive the reload.
+    let _ = on(mut s, .SetRows { apps: fixture_apps(), meta: fixture_meta() })
+    assert visible(s).len() == 3
+}

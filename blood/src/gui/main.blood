@@ -54,6 +54,7 @@ pub struct HostFacts {
     /// `--detail`: open InstanceDetail on the first Ready
     /// instance (or the first card) once the state is built.
     pub open_detail: bool = false
+    pub open_screen: str = ""
 }
 
 priv fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
@@ -87,6 +88,24 @@ priv fn load_catalog_apps(
     query.sort_by = "name"
     query.descending = false
     query.limit = ids.len().to_i64()
+    match (try bluestar.catalog.query(bluestar.catalog.catalog_path(app_data, separator), query)) {
+        .Ok(result) => result.items
+        .Err(_) => []
+    }
+}
+
+/// Explore rows: top catalog page by reviews from the local
+/// catalog DB (the online store lists are the host's reload on
+/// `LoadStoreList`; without a catalog DB Explore shows its honest
+/// empty state).
+priv fn load_explore_apps(
+    app_data: str,
+    separator: str,
+) -> Vec<bluestar.catalog.CatalogApp> needs { std.sys.Fs } {
+    let query = bluestar.catalog.default_query(0)
+    query.sort_by = "reviews"
+    query.descending = true
+    query.limit = 200
     match (try bluestar.catalog.query(bluestar.catalog.catalog_path(app_data, separator), query)) {
         .Ok(result) => result.items
         .Err(_) => []
@@ -176,11 +195,34 @@ pub fn initial_state_host(
             env: host.env.clone(),
         },
     )
+    if host.app_data is .Some(dir) && !host.use_fixtures {
+        let rows = load_explore_apps(dir, separator)
+        if rows.len() > 0 {
+            let _ = bluestar.gui.explore.on(
+                mut state.explore_state,
+                .SetRows { apps: rows, meta: [] },
+            )
+        }
+    }
+    if host.use_fixtures {
+        let _ = bluestar.gui.explore.on(
+            mut state.explore_state,
+            .SetRows {
+                apps: bluestar.gui.explore.fixture_apps(),
+                meta: bluestar.gui.explore.fixture_meta(),
+            },
+        )
+    }
     // Record which covers already sit in the on-disk cache.
     for entry in state.covers.entries.clone() {
         if entry.disk_path.len() > 0 && fs_exists(entry.disk_path) {
             state.covers.mark_on_disk(entry.key, true)
         }
+    }
+    if host.open_screen == "settings" {
+        state.screen = .Settings
+    } else if host.open_screen == "explore" {
+        state.screen = .Explore
     }
     if host.open_detail {
         let visible_cards = bluestar.gui.home.visible(state)
@@ -218,6 +260,17 @@ pub struct ExecutorBox {
     /// Launch intents already drained by the UI loop (kept here
     /// because the Elm `on` closure cannot mutate captured locals).
     pub drained: u64 = 0
+    pub settings_drained: u64 = 0
+    pub explore_drained: u64 = 0
+    pub settings_queue: Vec<bluestar.storage.SettingsRecord> = []
+    pub add_queue: Vec<bluestar.catalog.CatalogApp> = []
+    pub load_queue: u64 = 0
+    pub screen_notices: Vec<str> = []
+    pub added_apps: Vec<bluestar.catalog.CatalogApp> = []
+    pub explore_rows: Vec<bluestar.catalog.CatalogApp> = []
+    pub explore_rows_ready: bool = false
+    pub app_data: str = ""
+    pub separator: str = "/"
     pub stop: bool = false
 }
 
@@ -440,6 +493,164 @@ pub fn apply_outcomes(
     outcomes.len()
 }
 
+/// Queues Settings/Explore effects the Home model logged into
+/// the mailbox (no IO in the Elm loop): the executor task
+/// persists settings, writes added instances and reloads
+/// Explore rows; `apply_screen_results` folds results back.
+pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
+    if box_id == 0 { return }
+    let settings_from = 0u64
+    let explore_from = 0u64
+    match std.hot.try_with_box_mut<ExecutorBox, (u64, u64)>(box_id, { mut box =>
+        (box.settings_drained, box.explore_drained)
+    }) {
+        .Some(values) => { settings_from = values.0; explore_from = values.1 }
+        .None => {}
+    }
+    let records: Vec<bluestar.storage.SettingsRecord> = []
+    let i = settings_from
+    loop {
+        if i >= state.settings_effects.len() { break }
+        match state.settings_effects[i].clone() {
+            .PersistSettings { settings, changed: _ } => { records.push(settings.clone()) }
+            .LanguageChanged { language: _, settings } => { records.push(settings.clone()) }
+            .ThemeChanged { theme: _, settings } => { records.push(settings.clone()) }
+            _ => {}
+        }
+        i += 1
+    }
+    let adds: Vec<bluestar.catalog.CatalogApp> = []
+    let loads = 0u64
+    let j = explore_from
+    loop {
+        if j >= state.explore_effects.len() { break }
+        match state.explore_effects[j].clone() {
+            .AddInstance { app } => { adds.push(app.clone()) }
+            .LoadStoreList { store_list: _ } => { loads += 1 }
+            _ => {}
+        }
+        j += 1
+    }
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        for record in records { box.settings_queue.push(record.clone()) }
+        for app in adds { box.add_queue.push(app.clone()) }
+        box.load_queue += loads
+        box.settings_drained = state.settings_effects.len()
+        box.explore_drained = state.explore_effects.len()
+        true
+    })
+}
+
+/// Executor-side screen jobs: persist queued settings through
+/// the byte-preserving writer, write added instance.json files,
+/// reload Explore rows. Returns jobs done.
+pub fn screen_pump(box_id: u64) -> u64 needs { std.sys.Fs } {
+    if box_id == 0 { return 0 }
+    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<bluestar.storage.SettingsRecord>, Vec<bluestar.catalog.CatalogApp>, u64, str, str)>(box_id, { mut box =>
+        let records = std.mem.take(mut box.settings_queue)
+        let adds = std.mem.take(mut box.add_queue)
+        let loads = box.load_queue
+        box.load_queue = 0
+        (records, adds, loads, box.app_data.clone(), box.separator.clone())
+    }) {
+        .Some(values) => values
+        .None => return 0
+    }
+    let (records, adds, loads, app_data, separator) = job
+    let done = records.len() + adds.len() + loads
+    if done == 0 { return 0 }
+    let notices: Vec<str> = []
+    let added: Vec<bluestar.catalog.CatalogApp> = []
+    if app_data.len() > 0 {
+        for record in records {
+            match (try bluestar.storage.persist_settings(
+                "${app_data}${separator}settings.json", record, .None)) {
+                .Ok(_) => {}
+                .Err(error) => { notices.push("Settings could not be saved: ${error.message}") }
+            }
+        }
+        for app in adds {
+            let id = "explore-${app.app_id}"
+            let dir = "${app_data}${separator}instances${separator}${id}"
+            let _ = try std.sys.Fs.make_dir_all(dir)
+            let json = "{\"id\":\"${id}\",\"name\":\"${app.name}\",\"appId\":${app.app_id},\"status\":0}"
+            match (try std.sys.write_text("${dir}${separator}instance.json", json)) {
+                .Ok(_) => { added.push(app.clone()) }
+                .Err(error) => { notices.push("Could not add ${app.name}: ${error}") }
+            }
+        }
+    } else {
+        for app in adds { added.push(app.clone()) }
+    }
+    let rows: Vec<bluestar.catalog.CatalogApp> = []
+    let rows_ready = false
+    if loads > 0 && app_data.len() > 0 {
+        rows = load_explore_apps(app_data, separator)
+        rows_ready = true
+    }
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        for notice in notices { box.screen_notices.push(notice.clone()) }
+        for app in added { box.added_apps.push(app.clone()) }
+        if rows_ready {
+            box.explore_rows = rows.clone()
+            box.explore_rows_ready = true
+        }
+        true
+    })
+    done
+}
+
+/// Folds executor screen results into the state: notices, added
+/// instances as record+card, reloaded Explore rows.
+pub fn apply_screen_results(mut state: bluestar.gui.home.State, box_id: u64) {
+    if box_id == 0 { return }
+    let result = match std.hot.try_with_box_mut<ExecutorBox, (Vec<str>, Vec<bluestar.catalog.CatalogApp>, Vec<bluestar.catalog.CatalogApp>, bool)>(box_id, { mut box =>
+        let notices = std.mem.take(mut box.screen_notices)
+        let added = std.mem.take(mut box.added_apps)
+        let rows = std.mem.take(mut box.explore_rows)
+        let ready = box.explore_rows_ready
+        box.explore_rows_ready = false
+        (notices, added, rows, ready)
+    }) {
+        .Some(values) => values
+        .None => return
+    }
+    let (notices, added, rows, rows_ready) = result
+    for notice in notices { state.notice = notice.clone() }
+    for app in added {
+        let exists = false
+        for existing in state.records {
+            if existing.app_id == app.app_id && app.app_id > 0 { exists = true }
+        }
+        if exists {
+            state.notice = "${app.name} is already in your library."
+            continue
+        }
+        let record = bluestar.storage.empty_instance()
+        record.id = "explore-${app.app_id}"
+        record.name = app.name.clone()
+        record.app_id = app.app_id
+        state.records.push(record.clone())
+        state.cards.push(bluestar.gui.library.GameCard {
+            id: record.id.clone(), name: app.name.clone(), app_id: app.app_id,
+            status: .NotInstalled, status_code: 0,
+            genres: bluestar.gui.explore.genres_for(state.explore_state, app),
+            developer: bluestar.gui.explore.developer_for(state.explore_state, app),
+            release_date: app.release_date_text.clone(),
+            cover_url: app.header_image_url.clone(), cover_path: .None,
+            install_path: "", executable_path: .None, launch_arguments: .None,
+            origin_code: 0, emulator_enabled: false, fix_layer_count: 0,
+            compat_override: .None, compat_prefix_path: .None,
+            has_update_available: false, last_played_at: .None,
+            playtime_seconds: 0, review_percent: app.review_percent,
+        })
+        state.notice = "${app.name} added to your library."
+    }
+    if rows_ready {
+        let _ = bluestar.gui.explore.on(mut state.explore_state, .SetRows { apps: rows, meta: [] })
+    }
+}
+
 /// Elm `on` wrapper: apply finished executor outcomes, run Home's
 /// update, then queue any launch intent it recorded. Named (not a
 /// closure body) because the mailbox closures cannot expand inside
@@ -452,6 +663,8 @@ pub fn on_with_executor(
 ) -> ui.Cmds<bluestar.gui.home.Msg> {
     let _ = apply_outcomes(mut state, box_id)
     let next = bluestar.gui.home.on(mut state, move msg, move cmds)
+    queue_screen_effects(mut state, box_id)
+    apply_screen_results(mut state, box_id)
     let already = match std.hot.try_with_box_mut<ExecutorBox, u64>(
         box_id,
         { mut box => box.drained },
@@ -479,6 +692,11 @@ pub fn run(
 } {
     let state = initial_state_host(host)
     let box_id = executor_box_new(state.facts)
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        box.app_data = state.facts.app_data.clone()
+        box.separator = state.separator.clone()
+        true
+    })
     {
         let window = ui.Window.open(1180.0, 760.0, "BlueStar", .Dark, ui.SurfaceMode.Standard {})
         if !window.is_open() {
@@ -532,7 +750,7 @@ pub fn run(
                     if executor_should_stop(box_id) {
                         break
                     }
-                    if executor_pump(box_id) == 0 {
+                    if executor_pump(box_id) == 0 && screen_pump(box_id) == 0 {
                         std.sys.Clock.sleep(std.time.nanos(100000000))
                     }
                 }
@@ -576,12 +794,19 @@ pub fn main() -> u8 needs {
     }
     let use_fixtures = false
     let open_detail = false
+    let open_screen = ""
     for arg in std.os.args() {
         if arg == "--fixture" {
             use_fixtures = true
         }
         if arg == "--detail" {
             open_detail = true
+        }
+        if arg == "--settings" {
+            open_screen = "settings"
+        }
+        if arg == "--explore" {
+            open_screen = "explore"
         }
     }
     let now_unix = std.sys.Clock.wall().ns / 1000000000
@@ -619,6 +844,7 @@ pub fn main() -> u8 needs {
             env: bluestar.launch_child_env(),
             use_fixtures: use_fixtures,
             open_detail: open_detail,
+            open_screen: open_screen,
         })
     }
 }
@@ -766,5 +992,32 @@ test "gui executor queues intents, pumps a real session, applies outcome" {
         assert state.notice.contains("exited")
         assert state.cards[0].status == .Ready
         assert state.cards[0].playtime_seconds >= before
+    }
+}
+
+test "gui screen effects persist settings and add explore instance" {
+    provide { std.sys.MemFs } {
+        let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances")
+        let _ = try std.sys.write_text(
+            "/data/BlueStar/settings.json",
+            bluestar.storage.fixtures.SETTINGS_JSON,
+        )
+        let state = initial_state(.Some("/data/BlueStar"), true)
+        let box_id = executor_box_new(state.facts)
+        assert box_id != 0
+        let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+            box.app_data = "/data/BlueStar"
+            box.separator = "/"
+            true
+        })
+        bluestar.gui.home.apply(mut state, .Settings(.Toggle(.Animations)))
+        bluestar.gui.home.apply(mut state, .Explore(.AddInstance))
+        queue_screen_effects(mut state, box_id)
+        assert screen_pump(box_id) >= 2
+        apply_screen_results(mut state, box_id)
+        let saved = bluestar.storage.load_settings("/data/BlueStar/settings.json").settings
+        assert saved.animations_enabled
+        assert state.records.len() == 6
+        assert state.notice.contains("added to your library")
     }
 }
