@@ -18,8 +18,9 @@
 /// - Toasts propios en vez de `ui.kit.toast_stack`: el stack del kit
 ///   solo trae botón de descarte y la paridad .NET exige acción
 ///   opcional (`MainWindow.xaml` toasts con `ActionCommand`). La cola
-///   espeja la semántica del kit: cap 5 FIFO, TTL en ms que entra
-///   como dato (`Msg.Tick`, sin reloj), `ttl_ms == 0` = sticky.
+///   espeja WPF: cap 3 FIFO, TTL default 20 s en ms que entra como
+///   dato (`Msg.Tick`, sin reloj; el host/Home manda Tick),
+///   `ttl_ms == 0` = sticky, tono `Progress` y ancla abajo-derecha.
 /// - Pila de diálogos (`State.stack`, como la pila de
 ///   `ModalOverlay.cs`): solo se renderiza el de arriba; Esc/clic
 ///   fuera ejecuta el «cancelar» de ese diálogo y revela el de abajo.
@@ -49,9 +50,14 @@
 /// post-juego (23, un paso), eliminar juego dos alcances (24),
 /// desinstalar archivos (25), actualizaciones de depots (27, ítems),
 /// aviso DLC sin registrar (29), aviso Online Fix (31), instalar
-/// one-click reducido (32: ruta/emulador/depots/DLCs + disclaimer de
-/// propiedad; faltan versión/rama/manifiesto, identidad SteamID,
-/// accesos, prerrequisitos, sección avanzada y método Smoke/Cream),
+/// completo (32: header tamaño/descripción, ruta+subcarpeta,
+/// emulador incl. online fix cargado por host, depots/DLCs, método
+/// Smoke/Cream con satélite forzar 33, accesos, prerrequisitos con
+/// fase bloqueante, avanzado versión/rama/BuildID/manifiestos/
+/// identidad/fixes extra; sin backend presets/fixes/ramas/
+/// manifiestos conocidos/prereq executor/.lnk: superficies con
+/// datos host opcionales y estado honesto, plan completo en
+/// `Effect.install_plan` para persistir antes de encolar),
 /// forzar desbloqueador (33), forzar todos los DLCs (34), confirmar
 /// destino de mod (38), eliminar modpack (42), eliminar mod (43),
 /// eliminar mods en lote (44), desinstalar mod loader (45) y prompt
@@ -81,6 +87,7 @@ pub enum Tone {
     Success
     Warning
     Error
+    Progress
 }
 
 /// Familia de diálogo: decide render de cuerpo y semántica de
@@ -112,6 +119,7 @@ pub struct DialogAction {
 
 /// Una fila seleccionable: fuente de importación, emulador (radio,
 /// grupo `"emulator"`), depot/DLC (checkbox), requisito, etc.
+@derive(Eq)
 pub struct DialogItem {
     pub id: str = ""
     pub group: str = ""
@@ -120,6 +128,112 @@ pub struct DialogItem {
     pub detail: str = ""
     pub checked: bool = false
     pub enabled: bool = true
+}
+
+
+/// Entrada de manifiesto por depot (versión Custom): id de
+/// manifiesto tipeado/importado y ruta del `.manifest` si vino de
+/// archivo. Sin backend de manifiestos conocidos: dato del usuario.
+@derive(Eq)
+pub struct ManifestInput {
+    pub depot_id: u64 = 0
+    pub manifest_id: str = ""
+    pub path: str = ""
+}
+
+/// Estado editable del install modal (32) más allá de los ítems:
+/// header, avanzado, identidad, método DLC, accesos y
+/// prerrequisitos. `free_bytes < 0` = desconocido (sin aviso).
+/// `phase`: `editing` | `prereqs`. `pending_dlc_method` guarda el
+/// método Smoke/Cream esperando el satélite forzar (33).
+pub struct InstallState {
+    pub game_name: str = ""
+    pub description: str = ""
+    pub required_bytes: i64 = 0
+    pub free_bytes: i64 = -1
+    pub advanced: bool = false
+    pub version_mode: str = "latest"
+    pub branch: str = "public"
+    pub build_id: str = ""
+    pub manifest_inputs: Vec<ManifestInput> = []
+    pub username: str = ""
+    pub steam_id: str = ""
+    pub default_username: str = ""
+    pub dlc_method: str = ""
+    pub force_unlocker: bool = false
+    pub pending_dlc_method: str = ""
+    pub online_fix_id: str = ""
+    pub extra_fix_ids: Vec<str> = []
+    pub shortcut_desktop: bool = true
+    pub shortcut_start_menu: bool = true
+    pub shortcut_steam: bool = false
+    pub install_prereqs: bool = true
+    pub prereq_status: str = "unknown"
+    pub prereq_missing_count: u64 = 0
+    pub phase: str = "editing"
+    pub disclaimer_required: bool = false
+    pub preset_available: bool = false
+}
+
+/// Plan de instalación completo y persistible que sale en
+/// `Effect.install_plan` al confirmar: el host lo guarda antes de
+/// encolar la descarga (estado sigue NotInstalled hasta descargar).
+/// `pin_build`/`disable_update_checks` derivan de versión
+/// Custom/Recomendada. Sin executor: `code` host/prereqs honesto.
+pub struct InstallPlan {
+    pub target: str = ""
+    pub game_name: str = ""
+    pub install_path: str = ""
+    pub emulator_id: str = "none"
+    pub depot_ids: Vec<u64> = []
+    pub dlc_ids: Vec<u64> = []
+    pub dlc_method: str = ""
+    pub force_unlocker: bool = false
+    pub disclaimer_accepted: bool = false
+    pub version_mode: str = "latest"
+    pub branch: str = "public"
+    pub build_id: str = ""
+    pub manifest_map: Vec<ManifestInput> = []
+    pub username: str = ""
+    pub steam_id: str = ""
+    pub shortcut_desktop: bool = true
+    pub shortcut_start_menu: bool = true
+    pub shortcut_steam: bool = false
+    pub install_prereqs: bool = true
+    pub online_fix_id: str = ""
+    pub extra_fix_ids: Vec<str> = []
+    pub pin_build: bool = false
+    pub disable_update_checks: bool = false
+}
+
+/// Semilla host del install modal: todo lo que el host ya cargó
+/// (ruta default last/default con nombre limpio, depots base
+/// compatibles preseleccionados, DLCs deseleccionados, fixes/
+/// online fix/preset si existen). Defaults honestos sin backend:
+/// `prereq_status="unavailable"`, sin fixes ni preset.
+pub struct InstallSeed {
+    pub target: str = ""
+    pub game_name: str = ""
+    pub description: str = ""
+    pub install_path: str = ""
+    pub required_bytes: i64 = 0
+    pub free_bytes: i64 = -1
+    pub depots: Vec<DialogItem> = []
+    pub dlcs: Vec<DialogItem> = []
+    pub emulator_id: str = "none"
+    pub disclaimer_accepted: bool = false
+    pub branch: str = "public"
+    pub build_id: str = ""
+    pub username: str = ""
+    pub steam_id: str = ""
+    pub default_username: str = ""
+    pub dlc_method: str = ""
+    pub online_fix_id: str = ""
+    pub extra_fixes: Vec<DialogItem> = []
+    pub prereq_status: str = "unavailable"
+    pub prereq_missing_count: u64 = 0
+    pub advanced: bool = false
+    pub version_mode: str = "latest"
 }
 
 /// Un diálogo en la pila. Todos los campos con default para poder
@@ -167,9 +281,10 @@ pub struct Dialog {
     pub picker_kind: str = ""
     pub picker_filter: str = ""
     pub picker_multi: bool = false
-    // Install reducido.
+    // Install (32): emulador elegido + estado completo.
     pub emulator_id: str = ""
     pub disclaimer_accepted: bool = false
+    pub install: InstallState = InstallState {}
 }
 
 /// Un toast en cola, con acción opcional (`action_id` vacío = sin
@@ -182,7 +297,7 @@ pub struct Toast {
     pub action_id: str = ""
     pub action_label_key: str = ""
     pub action_label: str = ""
-    pub ttl_ms: u64 = 4000
+    pub ttl_ms: u64 = 20000
     pub elapsed_ms: u64 = 0
 }
 
@@ -201,6 +316,8 @@ pub struct Effect {
     pub path: str = ""
     pub checked: bool = false
     pub selected: Vec<str> = []
+    /// Solo install confirmado: plan completo persistible.
+    pub install_plan: Option<InstallPlan> = .None
 }
 
 @derive(Eq)
@@ -227,6 +344,23 @@ pub enum Msg {
         eta: i64
         phase: str
     }
+    /// Campo de texto del install: `path`/`branch`/`build_id`/
+    /// `username`/`steam_id`/`manifest:<depot_id>`.
+    InstallText { field: str, value: str }
+    ToggleAdvanced
+    /// SteamID aleatorio determinístico desde semilla del host.
+    GenerateSteamId { seed: u64 }
+    ResetIdentity
+    /// Importar `.manifest`: efecto picker host multi-archivo.
+    ImportManifests
+    ManifestFilesPicked { paths: Vec<str> }
+    PrereqScanDone { status: str, missing: u64 }
+    FixesLoaded { fixes: Vec<DialogItem>, online_fix_id: str }
+    PresetsLoaded { available: bool }
+    /// Resuelve el satélite forzar desbloqueador (33).
+    ForceUnlocker { confirmed: bool }
+    /// `editing` | `prereqs` | `done` (done cierra emitiendo plan).
+    InstallPhase { phase: str }
     ToastDismiss(u64)
     ToastAction(u64)
     /// Avanza TTL de toasts; el tiempo entra como dato, sin reloj.
@@ -322,7 +456,7 @@ pub fn close_all(mut s: State) {
     s.stack = []
 }
 
-/// Encola un toast (cap 5, FIFO) y devuelve su id.
+/// Encola un toast (cap 3 como WPF, FIFO) y devuelve su id.
 pub fn push_toast(
     mut s: State,
     tone: Tone,
@@ -333,7 +467,7 @@ pub fn push_toast(
     ttl_ms: u64,
 ) -> u64 {
     loop {
-        if s.toasts.len() < 5 {
+        if s.toasts.len() < 3 {
             break
         }
         s.toasts = drop_first_toast(s.toasts)
@@ -708,10 +842,9 @@ pub fn dlc_item(id: u64, label: str, checked: bool) -> DialogItem {
     }
 }
 
-/// Install one-click reducido (32): ruta + Examinar (picker host),
-/// emulador (ninguno + opciones ReFix reales), depots y DLCs con
-/// checkbox, y disclaimer de propiedad si hay DLCs elegidos y no
-/// fue aceptado antes. Brechas en el doc del módulo.
+/// Install (32) compat: delega en `install_dialog_full` con seed
+/// default (prerrequisitos unavailable, sin fixes/preset: el host
+/// que tenga datos usa la semilla completa).
 pub fn install_dialog(
     target: str,
     name: str,
@@ -721,13 +854,44 @@ pub fn install_dialog(
     emulator_id: str,
     disclaimer_accepted: bool,
 ) -> Dialog {
+    install_dialog_full(InstallSeed {
+        target: target.clone(),
+        game_name: name.clone(),
+        install_path: path.clone(),
+        depots: depots.clone(),
+        dlcs: dlcs.clone(),
+        emulator_id: emulator_id.clone(),
+        disclaimer_accepted: disclaimer_accepted,
+    })
+}
+
+/// Install completo (32). Ítems por grupo: `emulator` (radio,
+/// ninguno + opciones ReFix + online fix solo si el host lo cargó),
+/// `depot`/`dlc` (checkbox; base preseleccionada por el host, DLC
+/// deseleccionados), `dlc_method` (radio none/smoke/cream),
+/// `shortcut`, `prereq`, y en avanzado `version` (radio;
+/// Recomendada deshabilitada sin preset cargado) y `fix`.
+pub fn install_dialog_full(seed: InstallSeed) -> Dialog {
+    let version_mode = if seed.version_mode == "recommended"
+        || seed.version_mode == "custom"
+    {
+        seed.version_mode.clone()
+    } else {
+        "latest"
+    }
+    let dlc_method = if seed.dlc_method == "smoke" || seed.dlc_method == "cream" {
+        seed.dlc_method.clone()
+    } else {
+        ""
+    }
+    let emulator_id = if seed.emulator_id == "" { "none" } else { seed.emulator_id.clone() }
     let items: Vec<DialogItem> = []
     items.push(DialogItem {
         id: "none",
         group: "emulator",
         label_key: "String_InstallModalEmulatorNone",
         label: "No emulator",
-        checked: emulator_id == "" || emulator_id == "none",
+        checked: emulator_id == "none",
     })
     for option in bluestar.core.emulator.all_options() {
         items.push(DialogItem {
@@ -738,32 +902,344 @@ pub fn install_dialog(
             checked: option.id() == emulator_id,
         })
     }
-    for depot in depots {
+    if seed.online_fix_id.len() > 0 {
+        items.push(DialogItem {
+            id: seed.online_fix_id.clone(),
+            group: "emulator",
+            label_key: "String_InstallModalEmulatorSpecific",
+            label: "Game-specific online fix",
+            checked: emulator_id == seed.online_fix_id,
+        })
+    }
+    for depot in seed.depots {
         items.push(depot.clone())
     }
-    for dlc in dlcs {
+    for dlc in seed.dlcs {
         items.push(dlc.clone())
     }
-    Dialog {
+    items.push(DialogItem {
+        id: "none",
+        group: "dlc_method",
+        label: "None",
+        checked: dlc_method == "",
+    })
+    items.push(DialogItem {
+        id: "smoke",
+        group: "dlc_method",
+        label: "SmokeAPI",
+        checked: dlc_method == "smoke",
+    })
+    items.push(DialogItem {
+        id: "cream",
+        group: "dlc_method",
+        label: "CreamAPI",
+        checked: dlc_method == "cream",
+    })
+    items.push(DialogItem {
+        id: "desktop",
+        group: "shortcut",
+        label_key: "String_InstallModalDesktopShortcut",
+        label: "Desktop shortcut",
+        checked: true,
+    })
+    items.push(DialogItem {
+        id: "start_menu",
+        group: "shortcut",
+        label_key: "String_InstallModalStartMenuShortcut",
+        label: "Start menu shortcut",
+        checked: true,
+    })
+    items.push(DialogItem {
+        id: "steam",
+        group: "shortcut",
+        label_key: "String_SteamShortcut",
+        label: "Steam shortcut",
+        checked: false,
+    })
+    items.push(DialogItem {
+        id: "install_prereqs",
+        group: "prereq",
+        label_key: "String_InstallModalInstallPrereqsCheck",
+        label: "Install prerequisites",
+        checked: true,
+    })
+    items.push(DialogItem {
+        id: "recommended",
+        group: "version",
+        label_key: "String_InstallModalVersionRecommended",
+        label: "Recommended",
+        checked: version_mode == "recommended",
+        enabled: version_mode == "recommended",
+    })
+    items.push(DialogItem {
+        id: "latest",
+        group: "version",
+        label_key: "String_InstallModalVersionLatest",
+        label: "Latest",
+        checked: version_mode == "latest",
+    })
+    items.push(DialogItem {
+        id: "custom",
+        group: "version",
+        label_key: "String_InstallModalVersionCustom",
+        label: "Custom",
+        checked: version_mode == "custom",
+    })
+    let extra_fix_ids: Vec<str> = []
+    for fix in seed.extra_fixes {
+        let item = fix.clone()
+        item.group = "fix"
+        if item.checked {
+            extra_fix_ids.push(item.id.clone())
+        }
+        items.push(item)
+    }
+    let manifest_inputs: Vec<ManifestInput> = []
+    for depot in seed.depots {
+        manifest_inputs.push(ManifestInput {
+            depot_id: parse_prefixed_id(depot.id, "depot:"),
+            manifest_id: "",
+            path: "",
+        })
+    }
+    let any_dlc = {
+        let found = false
+        for dlc in seed.dlcs {
+            if dlc.checked {
+                found = true
+            }
+        }
+        found
+    }
+    let branch = if seed.branch.trim().len() == 0 { "public" } else { seed.branch.trim() }
+    let dialog = Dialog {
         kind: .Install,
         action_kind: "install",
-        target: target.clone(),
+        target: seed.target.clone(),
         title_key: "String_Install",
         title_fallback: "Install",
-        body_text: name.clone(),
+        body_text: seed.game_name.clone(),
         items: items,
         show_input: true,
         input_label_key: "String_InstallModalLocationTitle",
-        input_value: path.clone(),
+        input_value: seed.install_path.clone(),
         show_checkbox: true,
         checkbox_required: false,
-        emulator_id: if emulator_id == "" { "none" } else { emulator_id.clone() },
-        disclaimer_accepted: disclaimer_accepted,
+        emulator_id: emulator_id.clone(),
+        disclaimer_accepted: seed.disclaimer_accepted,
+        install: InstallState {
+            game_name: seed.game_name.clone(),
+            description: seed.description.clone(),
+            required_bytes: seed.required_bytes,
+            free_bytes: seed.free_bytes,
+            advanced: seed.advanced || version_mode == "custom" || branch != "public",
+            version_mode: version_mode.clone(),
+            branch: branch.clone(),
+            build_id: seed.build_id.clone(),
+            manifest_inputs: manifest_inputs,
+            username: seed.username.clone(),
+            steam_id: seed.steam_id.clone(),
+            default_username: if seed.default_username.len() > 0 {
+                seed.default_username.clone()
+            } else {
+                seed.username.clone()
+            },
+            dlc_method: dlc_method.clone(),
+            force_unlocker: dlc_method.len() > 0 && !any_dlc,
+            online_fix_id: seed.online_fix_id.clone(),
+            extra_fix_ids: extra_fix_ids,
+            prereq_status: seed.prereq_status.clone(),
+            prereq_missing_count: seed.prereq_missing_count,
+            preset_available: version_mode == "recommended",
+        },
         actions: [
             action("install", "String_DownloadInstallBtn", "Download and install", false, true),
             cancel_action(),
         ],
     }
+    dialog.install.disclaimer_required = install_disclaimer_required(dialog)
+    move dialog
+}
+
+/// `depot:123`/`dlc:123` → 123; sin prefijo o sin dígitos → 0.
+priv fn parse_prefixed_id(id: str, prefix: str) -> u64 {
+    if !id.starts_with(prefix) {
+        return 0
+    }
+    parse_digits(id[prefix.len()..id.len()])
+}
+
+priv fn parse_digits(text: str) -> u64 {
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let ch = text[i..i + 1]
+        let digit = match ch {
+            "0" => 0
+            "1" => 1
+            "2" => 2
+            "3" => 3
+            "4" => 4
+            "5" => 5
+            "6" => 6
+            "7" => 7
+            "8" => 8
+            "9" => 9
+            _ => return 0
+        }
+        value = value * 10 + digit
+    }
+    value
+}
+
+priv fn is_digit(ch: str) -> bool {
+    ch == "0" || ch == "1" || ch == "2" || ch == "3" || ch == "4"
+        || ch == "5" || ch == "6" || ch == "7" || ch == "8" || ch == "9"
+}
+
+priv fn selected_numeric_ids(d: Dialog, group: str, prefix: str) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for item in d.items {
+        if item.group == group && item.checked {
+            let id = parse_prefixed_id(item.id, prefix)
+            if id > 0 {
+                ids.push(id)
+            }
+        }
+    }
+    move ids
+}
+
+/// Disclaimer primera vez: requerido si hay DLC elegido o método/
+/// forzar Smoke/Cream y aún no fue aceptado antes.
+pub fn install_disclaimer_required(d: Dialog) -> bool {
+    if d.kind != .Install || d.disclaimer_accepted {
+        return false
+    }
+    selected_ids(d, "dlc").len() > 0
+        || d.install.dlc_method.len() > 0
+        || d.install.force_unlocker
+}
+
+pub fn install_required_bytes(d: Dialog) -> i64 {
+    d.install.required_bytes
+}
+
+/// Plan persistible desde el estado actual del diálogo (sin
+/// validar: la confirmación gatea ruta/depots/disclaimer).
+pub fn install_plan_from_dialog(d: Dialog) -> InstallPlan {
+    let version_mode = d.install.version_mode.clone()
+    let branch = if version_mode == "latest" {
+        "public"
+    } else if d.install.branch.trim().len() == 0 {
+        "public"
+    } else {
+        d.install.branch.trim()
+    }
+    let manifest_map: Vec<ManifestInput> = []
+    for input in d.install.manifest_inputs {
+        if input.manifest_id.trim().len() > 0 || input.path.len() > 0 {
+            manifest_map.push(ManifestInput {
+                depot_id: input.depot_id,
+                manifest_id: input.manifest_id.trim(),
+                path: input.path.clone(),
+            })
+        }
+    }
+    let pin_build = version_mode == "recommended"
+        || (version_mode == "custom"
+            && (manifest_map.len() > 0 || branch != "public"))
+    let extra_fix_ids: Vec<str> = []
+    for item in d.items {
+        if item.group == "fix" && item.checked {
+            extra_fix_ids.push(item.id.clone())
+        }
+    }
+    let emulator_id = if d.emulator_id.len() == 0 { "none" } else { d.emulator_id.clone() }
+    InstallPlan {
+        target: d.target.clone(),
+        game_name: d.install.game_name.clone(),
+        install_path: d.input_value.trim(),
+        emulator_id: emulator_id.clone(),
+        depot_ids: selected_numeric_ids(d, "depot", "depot:"),
+        dlc_ids: selected_numeric_ids(d, "dlc", "dlc:"),
+        dlc_method: d.install.dlc_method.clone(),
+        force_unlocker: d.install.force_unlocker,
+        disclaimer_accepted: d.disclaimer_accepted || d.checkbox_checked,
+        version_mode: version_mode.clone(),
+        branch: branch.clone(),
+        build_id: if version_mode == "custom" || version_mode == "recommended" {
+            d.install.build_id.trim()
+        } else {
+            ""
+        },
+        manifest_map: manifest_map,
+        username: d.install.username.trim(),
+        steam_id: d.install.steam_id.trim(),
+        shortcut_desktop: d.install.shortcut_desktop,
+        shortcut_start_menu: d.install.shortcut_start_menu,
+        shortcut_steam: d.install.shortcut_steam,
+        install_prereqs: d.install.install_prereqs,
+        online_fix_id: if d.install.online_fix_id.len() > 0
+            && emulator_id == d.install.online_fix_id
+        {
+            d.install.online_fix_id.clone()
+        } else {
+            ""
+        },
+        extra_fix_ids: extra_fix_ids,
+        pin_build: pin_build,
+        disable_update_checks: pin_build,
+    }
+}
+
+/// Nombre de carpeta limpio para la subcarpeta del juego al
+/// Examinar (sin caracteres inválidos de ruta).
+priv fn clean_folder_name(name: str) -> str {
+    let cleaned = name.trim()
+    cleaned = cleaned.replace("/", " ")
+    cleaned = cleaned.replace("\\", " ")
+    cleaned = cleaned.replace(":", " ")
+    cleaned = cleaned.replace("*", " ")
+    cleaned = cleaned.replace("?", " ")
+    cleaned = cleaned.replace("\"", " ")
+    cleaned = cleaned.replace("<", " ")
+    cleaned = cleaned.replace(">", " ")
+    cleaned = cleaned.replace("|", " ")
+    cleaned.trim()
+}
+
+priv fn path_basename(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    let last = ""
+    for part in parts {
+        if part.len() > 0 {
+            last = part.clone()
+        }
+    }
+    move last
+}
+
+/// Examinar: agrega la subcarpeta del juego si la ruta elegida no
+/// termina ya en ella (paridad WPF).
+priv fn install_path_with_game_folder(picked: str, game_name: str) -> str {
+    let folder = clean_folder_name(game_name)
+    if folder.len() == 0 || picked.trim().len() == 0 {
+        return picked.clone()
+    }
+    let base = picked.trim()
+    loop {
+        if base.len() <= 1 || !(base.ends_with("/") || base.ends_with("\\")) {
+            break
+        }
+        base = base[0..base.len() - 1].clone()
+    }
+    if std.text.ascii_lower_str(path_basename(base))
+        == std.text.ascii_lower_str(folder)
+    {
+        return move base
+    }
+    let separator = if base.contains("\\") { "\\" } else { "/" }
+    "${base}${separator}${folder}"
 }
 
 /// Elección genérica para avisos con 2–3 salidas (Steam necesario
@@ -863,22 +1339,71 @@ pub fn system_requirements_dialog(missing: Vec<str>) -> Dialog {
 // ---------- Foco ----------
 
 /// Orden de foco como ids: `input`, `browse`, `item:<i>`,
-/// `select_all_dlcs`, `checkbox`, `action:<i>`.
+/// `select_all_dlcs`, `checkbox`, `action:<i>`. Install suma
+/// `toggle_advanced`, campos `text:<field>` y botones avanzados,
+/// solo visibles (versión/fixes/campos tras el plegable).
+priv fn item_visible(d: Dialog, item: DialogItem) -> bool {
+    if d.kind != .Install {
+        return true
+    }
+    if item.group == "version" || item.group == "fix" {
+        return d.install.advanced
+    }
+    true
+}
+
 priv fn focus_ids(d: Dialog) -> Vec<str> {
     let ids: Vec<str> = []
+    if d.kind == .Install {
+        ids.push("input")
+        ids.push("browse")
+        for i in 0..d.items.len() {
+            if d.items[i].enabled && item_visible(d, d.items[i].clone())
+                && d.items[i].group != "version" && d.items[i].group != "fix"
+            {
+                ids.push("item:${i}")
+            }
+        }
+        if has_group(d, "dlc") {
+            ids.push("select_all_dlcs")
+        }
+        ids.push("toggle_advanced")
+        if d.install.advanced {
+            for i in 0..d.items.len() {
+                if d.items[i].enabled
+                    && (d.items[i].group == "version" || d.items[i].group == "fix")
+                {
+                    ids.push("item:${i}")
+                }
+            }
+            if d.install.version_mode == "custom" {
+                ids.push("text:branch")
+                ids.push("text:build_id")
+                for input in d.install.manifest_inputs {
+                    ids.push("text:manifest:${input.depot_id}")
+                }
+                ids.push("import_manifests")
+            }
+            ids.push("text:username")
+            ids.push("text:steam_id")
+            ids.push("generate_steam_id")
+            ids.push("reset_identity")
+        }
+        if install_disclaimer_required(d) {
+            ids.push("checkbox")
+        }
+        for i in 0..d.actions.len() {
+            ids.push("action:${i}")
+        }
+        return move ids
+    }
     if d.show_input {
         ids.push("input")
-    }
-    if d.kind == .Install {
-        ids.push("browse")
     }
     for i in 0..d.items.len() {
         if d.items[i].enabled {
             ids.push("item:${i}")
         }
-    }
-    if d.kind == .Install && has_group(d, "dlc") {
-        ids.push("select_all_dlcs")
     }
     if d.show_checkbox {
         ids.push("checkbox")
@@ -1006,6 +1531,184 @@ priv fn selected_ids(d: Dialog, group: str) -> Vec<str> {
     move ids
 }
 
+priv fn sync_install_disclaimer(mut s: State) {
+    if s.stack.len() > 0 {
+        let index = s.stack.len() - 1
+        if s.stack[index].kind == .Install {
+            s.stack[index].install.disclaimer_required =
+                install_disclaimer_required(s.stack[index].clone())
+        }
+    }
+}
+
+priv fn set_radio(mut s: State, group: str, id: str) {
+    if s.stack.len() == 0 {
+        return
+    }
+    let index = s.stack.len() - 1
+    for i in 0..s.stack[index].items.len() {
+        if s.stack[index].items[i].group == group {
+            s.stack[index].items[i].checked = s.stack[index].items[i].id == id
+        }
+    }
+}
+
+priv fn apply_dlc_method(mut s: State, method: str, force: bool) {
+    if s.stack.len() == 0 {
+        return
+    }
+    let index = s.stack.len() - 1
+    s.stack[index].install.dlc_method = method.clone()
+    s.stack[index].install.force_unlocker = force
+    s.stack[index].install.pending_dlc_method = ""
+    set_radio(mut s, "dlc_method", if method == "" { "none" } else { method.clone() })
+    sync_install_disclaimer(mut s)
+}
+
+/// Satélite forzar desbloqueador (33) sobre el install: elegir
+/// Smoke/Cream sin DLC no aplica hasta confirmar acá.
+priv fn open_force_unlocker_satellite(mut s: State, method: str) {
+    if s.stack.len() == 0 {
+        return
+    }
+    let index = s.stack.len() - 1
+    s.stack[index].install.pending_dlc_method = method.clone()
+    let target = s.stack[index].target.clone()
+    let _ = open(mut s, choice_dialog(
+        "force_unlocker",
+        target,
+        "String_InstallModalForceDlcTitle",
+        "String_InstallModalForceDlcDesc",
+        "",
+        [
+            action(
+                "confirm",
+                "String_InstallModalForceDlcConfirm",
+                "Force DLC unlocker",
+                false,
+                true,
+            ),
+            cancel_action(),
+        ],
+    ))
+}
+
+priv fn resolve_force_unlocker(mut s: State, confirmed: bool) {
+    let current = top(s)
+    if current is .Some(d) && d.action_kind == "force_unlocker" {
+        let _ = pop_top(mut s)
+    }
+    let below = top(s)
+    if below is .Some(d) && d.kind == .Install {
+        let method = d.install.pending_dlc_method.clone()
+        if confirmed && method.len() > 0 {
+            apply_dlc_method(mut s, method.clone(), true)
+        } else if s.stack.len() > 0 {
+            s.stack[s.stack.len() - 1].install.pending_dlc_method = ""
+            sync_install_disclaimer(mut s)
+        }
+        s.last_effect = Effect {
+            kind: "force_unlocker",
+            target: d.target.clone(),
+            confirmed: confirmed,
+            ok: true,
+            code: if confirmed { "applied" } else { "cancelled" },
+            message: "",
+            value: method.clone(),
+            path: "",
+            checked: confirmed,
+            selected: [],
+        }
+    }
+}
+
+priv fn install_effect(s: State, d: Dialog, code: str) -> Effect {
+    let plan = install_plan_from_dialog(d)
+    let selected = selected_ids(d, "depot")
+    for dlc in selected_ids(d, "dlc") {
+        selected.push(dlc.clone())
+    }
+    Effect {
+        kind: "install",
+        target: d.target.clone(),
+        confirmed: true,
+        ok: false,
+        code: code.clone(),
+        message: "${t(s, "String_Install")}: ${d.install.game_name}",
+        value: plan.emulator_id.clone(),
+        path: plan.install_path.clone(),
+        checked: plan.disclaimer_accepted,
+        selected: selected,
+        install_plan: .Some(plan),
+    }
+}
+
+/// Confirmar install: valida ruta/depots/disclaimer (espacio y
+/// manifiesto corto solo avisan en render). Con prerrequisitos
+/// pendientes emite el plan con `prereqs_host_required` y queda
+/// abierto bloqueado en fase `prereqs`; el host ejecuta y manda
+/// `InstallPhase { phase: "done" }` (cierra con `host_required`)
+/// o `"editing"` para volver. Sin prerrequisitos cierra directo.
+priv fn confirm_install(mut s: State, from_prereq_done: bool) {
+    let current = top(s)
+    if current is .None {
+        return
+    }
+    let d = Dialog {}
+    if current is .Some(dialog) {
+        d = dialog.clone()
+    }
+    if d.kind != .Install {
+        return
+    }
+    if d.install.phase == "prereqs" && !from_prereq_done {
+        return
+    }
+    if d.input_value.trim().len() == 0
+        || (selected_ids(d, "depot").len() == 0 && has_group(d, "depot"))
+        || (install_disclaimer_required(d) && !d.checkbox_checked)
+    {
+        if from_prereq_done && s.stack.len() > 0 {
+            let index = s.stack.len() - 1
+            s.stack[index].install.phase = "editing"
+            s.stack[index].dismissible = true
+        }
+        if d.input_value.trim().len() == 0 {
+            set_error(mut s, t_or(s, "String_DestinationInstallPath", "Install path"))
+        } else if selected_ids(d, "depot").len() == 0 && has_group(d, "depot") {
+            set_error(
+                mut s,
+                t_or(s, "String_InstallModalNoDepotsTitle", "No depots available"),
+            )
+        } else {
+            set_error(
+                mut s,
+                bluestar.core.dlc.disclaimer(
+                    bluestar.core.dlc.Locale.parse(s.language),
+                ),
+            )
+        }
+        return
+    }
+    if !from_prereq_done && d.install.install_prereqs
+        && d.install.prereq_status != "ok"
+        && d.install.prereq_status != "unavailable"
+    {
+        let index = s.stack.len() - 1
+        s.stack[index].install.phase = "prereqs"
+        s.stack[index].dismissible = false
+        s.stack[index].error_text = t_or(
+            s,
+            "String_InstallModalInstallingPrereqs",
+            "Installing prerequisites…",
+        )
+        s.last_effect = install_effect(s, s.stack[index].clone(), "prereqs_host_required")
+        return
+    }
+    let _ = pop_top(mut s)
+    s.last_effect = install_effect(s, d, "host_required")
+}
+
 /// Resuelve la acción activada del diálogo de arriba: valida gates
 /// (queda abierto con error inline si no cumple) o lo cierra y deja
 /// el `Effect` honesto en `last_effect`.
@@ -1018,7 +1721,14 @@ priv fn activate_action(mut s: State, action_index: u64) {
         return
     }
     let chosen = d.actions[action_index].clone()
+    if d.action_kind == "force_unlocker" {
+        resolve_force_unlocker(mut s, chosen.id == "confirm")
+        return
+    }
     if chosen.id == "cancel" || chosen.id == "close" || chosen.id == "later" {
+        if !d.dismissible {
+            return
+        }
         let _ = pop_top(mut s)
         s.last_effect = cancelled_effect(d)
         if chosen.id == "later" {
@@ -1076,47 +1786,7 @@ priv fn activate_action(mut s: State, action_index: u64) {
                 selected: [],
             }
         }
-        .Install => {
-            let depots = selected_ids(d, "depot")
-            let dlcs = selected_ids(d, "dlc")
-            if d.input_value.trim().len() == 0 {
-                set_error(mut s, t_or(s, "String_DestinationInstallPath", "Install path"))
-                return
-            }
-            if depots.len() == 0 && has_group(d, "depot") {
-                set_error(
-                    mut s,
-                    t_or(s, "String_InstallModalNoDepotsTitle", "No depots available"),
-                )
-                return
-            }
-            if dlcs.len() > 0 && !d.disclaimer_accepted && !d.checkbox_checked {
-                set_error(
-                    mut s,
-                    bluestar.core.dlc.disclaimer(
-                        bluestar.core.dlc.Locale.parse(s.language),
-                    ),
-                )
-                return
-            }
-            let _ = pop_top(mut s)
-            let selected = depots.clone()
-            for dlc in dlcs {
-                selected.push(dlc.clone())
-            }
-            s.last_effect = Effect {
-                kind: "install",
-                target: d.target.clone(),
-                confirmed: true,
-                ok: false,
-                code: "host_required",
-                message: "${t(s, "String_Install")}: ${d.body_text}",
-                value: d.emulator_id.clone(),
-                path: d.input_value.clone(),
-                checked: d.disclaimer_accepted || d.checkbox_checked,
-                selected: selected,
-            }
-        }
+        .Install => confirm_install(mut s, false)
         .DownloadProgress => {
             let _ = pop_top(mut s)
             s.last_effect = Effect {
@@ -1196,12 +1866,14 @@ priv fn activate_item(mut s: State, item_index: u64) {
         return
     }
     let item = s.stack[top_index].items[item_index].clone()
-    if !item.enabled {
+    if !item.enabled || !item_visible(s.stack[top_index].clone(), item.clone()) {
         return
     }
     let kind = s.stack[top_index].kind
+    if kind == .Install && s.stack[top_index].install.phase == "prereqs" {
+        return
+    }
     if kind == .ImportSource {
-        let d = s.stack[top_index].clone()
         let _ = pop_top(mut s)
         s.last_effect = Effect {
             kind: "import_source",
@@ -1215,21 +1887,63 @@ priv fn activate_item(mut s: State, item_index: u64) {
             checked: false,
             selected: [],
         }
-        let _ = d
         return
     }
     if item.group == "emulator" {
-        for i in 0..s.stack[top_index].items.len() {
-            if s.stack[top_index].items[i].group == "emulator" {
-                s.stack[top_index].items[i].checked = i == item_index
-            }
-        }
+        set_radio(mut s, "emulator", item.id)
         s.stack[top_index].emulator_id = item.id.clone()
+        s.stack[top_index].error_text = ""
+        return
+    }
+    if kind == .Install && item.group == "version" {
+        set_radio(mut s, "version", item.id)
+        s.stack[top_index].install.version_mode = item.id.clone()
+        s.stack[top_index].error_text = ""
+        return
+    }
+    if kind == .Install && item.group == "dlc_method" {
+        if item.id == "none" {
+            apply_dlc_method(mut s, "", false)
+        } else if selected_ids(s.stack[top_index].clone(), "dlc").len() > 0 {
+            apply_dlc_method(mut s, item.id.clone(), false)
+        } else {
+            // Sin DLC: satélite forzar; no aplicar todavía.
+            open_force_unlocker_satellite(mut s, item.id.clone())
+            return
+        }
+        s.stack[top_index].error_text = ""
         return
     }
     s.stack[top_index].items[item_index].checked =
         !s.stack[top_index].items[item_index].checked
     s.stack[top_index].error_text = ""
+    if kind == .Install {
+        let checked = s.stack[top_index].items[item_index].checked
+        if item.group == "shortcut" && item.id == "desktop" {
+            s.stack[top_index].install.shortcut_desktop = checked
+        } else if item.group == "shortcut" && item.id == "start_menu" {
+            s.stack[top_index].install.shortcut_start_menu = checked
+        } else if item.group == "shortcut" && item.id == "steam" {
+            s.stack[top_index].install.shortcut_steam = checked
+        } else if item.group == "prereq" {
+            s.stack[top_index].install.install_prereqs = checked
+        } else if item.group == "fix" {
+            let ids: Vec<str> = []
+            for fix in s.stack[top_index].items {
+                if fix.group == "fix" && fix.checked {
+                    ids.push(fix.id.clone())
+                }
+            }
+            s.stack[top_index].install.extra_fix_ids = ids
+        } else if item.group == "dlc" {
+            // Método sin DLC restantes = forzar de hecho.
+            if s.stack[top_index].install.dlc_method.len() > 0 {
+                s.stack[top_index].install.force_unlocker =
+                    selected_ids(s.stack[top_index].clone(), "dlc").len() == 0
+            }
+        }
+        sync_install_disclaimer(mut s)
+    }
 }
 
 priv fn activate_focused(mut s: State) {
@@ -1244,6 +1958,33 @@ priv fn activate_focused(mut s: State) {
     }
     if focused == "select_all_dlcs" {
         select_all_dlcs(mut s)
+        return
+    }
+    if focused == "toggle_advanced" {
+        toggle_advanced(mut s)
+        return
+    }
+    if focused == "generate_steam_id" {
+        let current = top(s)
+        if current is .Some(d) {
+            generate_steam_id(
+                mut s,
+                parse_digits(d.install.steam_id) % 999999937 + d.id * 97 + 13,
+            )
+        }
+        return
+    }
+    if focused == "reset_identity" {
+        reset_identity(mut s)
+        return
+    }
+    if focused == "import_manifests" {
+        import_manifests(mut s)
+        return
+    }
+    if focused.starts_with("text:") {
+        // Enter en campo avanzado no confirma: mueve el foco.
+        move_focus(mut s, true)
         return
     }
     if focused == "input" {
@@ -1280,6 +2021,11 @@ priv fn activate_focused(mut s: State) {
 priv fn toggle_checkbox(mut s: State) {
     if s.stack.len() > 0 {
         let index = s.stack.len() - 1
+        if s.stack[index].kind == .Install
+            && s.stack[index].install.phase == "prereqs"
+        {
+            return
+        }
         s.stack[index].checkbox_checked = !s.stack[index].checkbox_checked
         s.stack[index].error_text = ""
     }
@@ -1290,6 +2036,9 @@ priv fn select_all_dlcs(mut s: State) {
         return
     }
     let index = s.stack.len() - 1
+    if s.stack[index].kind == .Install && s.stack[index].install.phase == "prereqs" {
+        return
+    }
     let all = selected_ids(s.stack[index].clone(), "dlc").len()
         == count_group(s.stack[index].clone(), "dlc")
     for i in 0..s.stack[index].items.len() {
@@ -1297,6 +2046,11 @@ priv fn select_all_dlcs(mut s: State) {
             s.stack[index].items[i].checked = !all
         }
     }
+    if s.stack[index].install.dlc_method.len() > 0 {
+        s.stack[index].install.force_unlocker =
+            selected_ids(s.stack[index].clone(), "dlc").len() == 0
+    }
+    sync_install_disclaimer(mut s)
 }
 
 priv fn count_group(d: Dialog, group: str) -> u64 {
@@ -1393,6 +2147,309 @@ pub fn update_progress(
     true
 }
 
+// ---------- Install: mensajes del host/usuario ----------
+
+priv fn install_top_index(s: State) -> Option<u64> {
+    if s.stack.len() == 0 {
+        return .None
+    }
+    let index = s.stack.len() - 1
+    if s.stack[index].kind != .Install {
+        return .None
+    }
+    .Some(index)
+}
+
+priv fn toggle_advanced(mut s: State) {
+    let found = install_top_index(s)
+    if found is .Some(index) {
+        if s.stack[index].install.phase == "prereqs" {
+            return
+        }
+        s.stack[index].install.advanced = !s.stack[index].install.advanced
+        focus_on(mut s, "toggle_advanced")
+    }
+}
+
+priv fn install_text(mut s: State, field: str, value: str) {
+    let found = install_top_index(s)
+    if found is .None {
+        return
+    }
+    let index = if found is .Some(i) { i } else { 0 }
+    if s.stack[index].install.phase == "prereqs" {
+        return
+    }
+    if field == "path" {
+        s.stack[index].input_value = value.clone()
+    } else if field == "branch" {
+        s.stack[index].install.branch = value.clone()
+    } else if field == "build_id" {
+        s.stack[index].install.build_id = value.clone()
+    } else if field == "username" {
+        s.stack[index].install.username = value.clone()
+    } else if field == "steam_id" {
+        s.stack[index].install.steam_id = value.clone()
+    } else if field.starts_with("manifest:") {
+        let depot_id = parse_digits(field[9..field.len()])
+        let updated = false
+        for i in 0..s.stack[index].install.manifest_inputs.len() {
+            if s.stack[index].install.manifest_inputs[i].depot_id == depot_id {
+                s.stack[index].install.manifest_inputs[i].manifest_id = value.clone()
+                updated = true
+            }
+        }
+        if !updated {
+            s.stack[index].install.manifest_inputs.push(ManifestInput {
+                depot_id: depot_id,
+                manifest_id: value.clone(),
+                path: "",
+            })
+        }
+    } else {
+        return
+    }
+    s.stack[index].error_text = ""
+}
+
+/// SteamID64 determinístico: `76561198` + 9 dígitos de la semilla.
+priv fn generate_steam_id(mut s: State, seed: u64) {
+    let found = install_top_index(s)
+    if found is .Some(index) {
+        let digits = "${seed % 1000000000}"
+        loop {
+            if digits.len() >= 9 {
+                break
+            }
+            digits = "0${digits}"
+        }
+        s.stack[index].install.steam_id = "76561198${digits}"
+        s.stack[index].error_text = ""
+    }
+}
+
+priv fn reset_identity(mut s: State) {
+    let found = install_top_index(s)
+    if found is .Some(index) {
+        s.stack[index].install.username =
+            s.stack[index].install.default_username.clone()
+        s.stack[index].install.steam_id = ""
+        s.stack[index].error_text = ""
+    }
+}
+
+priv fn import_manifests(mut s: State) {
+    let current = top(s)
+    if current is .Some(d) && d.kind == .Install {
+        s.last_effect = Effect {
+            kind: "file_picker",
+            target: d.target.clone(),
+            confirmed: false,
+            ok: false,
+            code: "host_required:open_file",
+            message: t_or(s, "String_ImportFromManifestFilesBtn", "Import .manifest files"),
+            value: "import_manifests",
+            path: d.input_value.clone(),
+            checked: true,
+            selected: [],
+        }
+    }
+}
+
+/// Corridas de dígitos del basename: `123_4567890123456.manifest`
+/// → depot 123 + manifiesto; una corrida larga → solo manifiesto;
+/// sin dígitos → entrada depot 0 con la ruta (honesto).
+priv fn digit_runs(text: str) -> Vec<str> {
+    let runs: Vec<str> = []
+    let current = ""
+    for i in 0..text.len() {
+        let ch = text[i..i + 1]
+        if is_digit(ch) {
+            current = "${current}${ch}"
+        } else if current.len() > 0 {
+            runs.push(current.clone())
+            current = ""
+        }
+    }
+    if current.len() > 0 {
+        runs.push(current.clone())
+    }
+    move runs
+}
+
+priv fn manifest_files_picked(mut s: State, paths: Vec<str>) {
+    let found = install_top_index(s)
+    if found is .None {
+        return
+    }
+    let index = if found is .Some(i) { i } else { 0 }
+    for path in paths {
+        let runs = digit_runs(path_basename(path))
+        let depot_id: u64 = 0
+        let manifest_id = ""
+        if runs.len() >= 2 {
+            depot_id = parse_digits(runs[0])
+            manifest_id = runs[runs.len() - 1].clone()
+            for run in runs {
+                if run.len() > manifest_id.len() {
+                    manifest_id = run.clone()
+                }
+            }
+        } else if runs.len() == 1 && runs[0].len() >= 10 {
+            manifest_id = runs[0].clone()
+        }
+        let updated = false
+        if depot_id > 0 {
+            for i in 0..s.stack[index].install.manifest_inputs.len() {
+                if s.stack[index].install.manifest_inputs[i].depot_id == depot_id {
+                    s.stack[index].install.manifest_inputs[i].manifest_id =
+                        manifest_id.clone()
+                    s.stack[index].install.manifest_inputs[i].path = path.clone()
+                    updated = true
+                }
+            }
+        }
+        if !updated {
+            s.stack[index].install.manifest_inputs.push(ManifestInput {
+                depot_id: depot_id,
+                manifest_id: manifest_id.clone(),
+                path: path.clone(),
+            })
+        }
+    }
+    s.stack[index].error_text = ""
+    s.last_effect = Effect {
+        kind: "dialog",
+        target: s.stack[index].target.clone(),
+        confirmed: true,
+        ok: true,
+        code: "manifests_imported",
+        message: "",
+        value: "import_manifests",
+        path: "",
+        checked: true,
+        selected: paths.clone(),
+    }
+}
+
+priv fn fixes_loaded(mut s: State, fixes: Vec<DialogItem>, online_fix_id: str) {
+    let found = install_top_index(s)
+    if found is .None {
+        return
+    }
+    let index = if found is .Some(i) { i } else { 0 }
+    let old_online = s.stack[index].install.online_fix_id.clone()
+    let items: Vec<DialogItem> = []
+    for item in s.stack[index].items {
+        if item.group == "fix" {
+            continue
+        }
+        if old_online.len() > 0 && item.group == "emulator" && item.id == old_online {
+            continue
+        }
+        items.push(item.clone())
+    }
+    if online_fix_id.len() > 0 {
+        let exists = false
+        for item in items {
+            if item.group == "emulator" && item.id == online_fix_id {
+                exists = true
+            }
+        }
+        if !exists {
+            // Insertar tras el grupo emulador para orden de foco.
+            let insert_at = items.len()
+            for i in 0..items.len() {
+                if items[i].group == "emulator" {
+                    insert_at = i + 1
+                }
+            }
+            let rebuilt: Vec<DialogItem> = []
+            for i in 0..items.len() {
+                if i == insert_at {
+                    rebuilt.push(DialogItem {
+                        id: online_fix_id.clone(),
+                        group: "emulator",
+                        label_key: "String_InstallModalEmulatorSpecific",
+                        label: "Game-specific online fix",
+                        checked: s.stack[index].emulator_id == online_fix_id,
+                    })
+                }
+                rebuilt.push(items[i].clone())
+            }
+            if insert_at >= items.len() {
+                rebuilt.push(DialogItem {
+                    id: online_fix_id.clone(),
+                    group: "emulator",
+                    label_key: "String_InstallModalEmulatorSpecific",
+                    label: "Game-specific online fix",
+                    checked: s.stack[index].emulator_id == online_fix_id,
+                })
+            }
+            items = rebuilt
+        }
+    }
+    let extra_fix_ids: Vec<str> = []
+    for fix in fixes {
+        let item = fix.clone()
+        item.group = "fix"
+        if item.checked {
+            extra_fix_ids.push(item.id.clone())
+        }
+        items.push(item)
+    }
+    s.stack[index].items = items
+    s.stack[index].install.online_fix_id = online_fix_id.clone()
+    s.stack[index].install.extra_fix_ids = extra_fix_ids
+    if old_online.len() > 0 && s.stack[index].emulator_id == old_online
+        && online_fix_id != old_online
+    {
+        s.stack[index].emulator_id = "none"
+        set_radio(mut s, "emulator", "none")
+    }
+}
+
+priv fn presets_loaded(mut s: State, available: bool) {
+    let found = install_top_index(s)
+    if found is .Some(index) {
+        s.stack[index].install.preset_available = available
+        for i in 0..s.stack[index].items.len() {
+            if s.stack[index].items[i].group == "version"
+                && s.stack[index].items[i].id == "recommended"
+            {
+                s.stack[index].items[i].enabled = available
+            }
+        }
+        if !available && s.stack[index].install.version_mode == "recommended" {
+            s.stack[index].install.version_mode = "latest"
+            set_radio(mut s, "version", "latest")
+        }
+    }
+}
+
+priv fn install_phase(mut s: State, phase: str) {
+    let found = install_top_index(s)
+    if found is .None {
+        return
+    }
+    let index = if found is .Some(i) { i } else { 0 }
+    if phase == "prereqs" {
+        s.stack[index].install.phase = "prereqs"
+        s.stack[index].dismissible = false
+        s.stack[index].error_text = t_or(
+            s,
+            "String_InstallModalInstallingPrereqs",
+            "Installing prerequisites…",
+        )
+    } else if phase == "editing" {
+        s.stack[index].install.phase = "editing"
+        s.stack[index].dismissible = true
+        s.stack[index].error_text = ""
+    } else if phase == "done" {
+        confirm_install(mut s, true)
+    }
+}
+
 pub fn on(mut s: State, move msg: Msg) -> Effect {
     s.last_effect = none_effect()
     match msg {
@@ -1411,6 +2468,11 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
         .TextChanged { value } => {
             if s.stack.len() > 0 {
                 let index = s.stack.len() - 1
+                if s.stack[index].kind == .Install
+                    && s.stack[index].install.phase == "prereqs"
+                {
+                    return s.last_effect.clone()
+                }
                 // BLU: máximo 64 como el input de Settings.
                 s.stack[index].input_value = if s.stack[index].kind == .BluActivation
                     && value.len() > 64
@@ -1427,8 +2489,14 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
             let current = top(s)
             if current is .Some(d) {
                 if d.kind == .Install {
+                    let picked = if value.len() > 0 {
+                        install_path_with_game_folder(value, d.install.game_name)
+                    } else {
+                        value.clone()
+                    }
                     if value.len() > 0 {
-                        s.stack[s.stack.len() - 1].input_value = value.clone()
+                        s.stack[s.stack.len() - 1].input_value = picked.clone()
+                        s.stack[s.stack.len() - 1].error_text = ""
                     }
                     s.last_effect = Effect {
                         kind: "file_picker",
@@ -1438,7 +2506,7 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
                         code: if value.len() > 0 { "picked" } else { "cancelled" },
                         message: "",
                         value: "open_folder",
-                        path: value.clone(),
+                        path: picked.clone(),
                         checked: false,
                         selected: [],
                     }
@@ -1463,6 +2531,25 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
         .ProgressUpdated { downloaded, total, speed, eta, phase } => {
             let _ = update_progress(mut s, downloaded, total, speed, eta, phase)
         }
+        .InstallText { field, value } => install_text(mut s, field, value)
+        .ToggleAdvanced => toggle_advanced(mut s)
+        .GenerateSteamId { seed } => generate_steam_id(mut s, seed)
+        .ResetIdentity => reset_identity(mut s)
+        .ImportManifests => import_manifests(mut s)
+        .ManifestFilesPicked { paths } => manifest_files_picked(mut s, paths)
+        .PrereqScanDone { status, missing } => {
+            let found = install_top_index(s)
+            if found is .Some(index) {
+                s.stack[index].install.prereq_status = status.clone()
+                s.stack[index].install.prereq_missing_count = missing
+            }
+        }
+        .FixesLoaded { fixes, online_fix_id } => {
+            fixes_loaded(mut s, fixes, online_fix_id)
+        }
+        .PresetsLoaded { available } => presets_loaded(mut s, available)
+        .ForceUnlocker { confirmed } => resolve_force_unlocker(mut s, confirmed)
+        .InstallPhase { phase } => install_phase(mut s, phase)
         .ToastDismiss(id) => {
             s.toasts = without_toast(s.toasts, id)
         }
@@ -1632,7 +2719,11 @@ priv fn draw_toasts(s: State, mut v: ui.View<Msg>) {
     }
     let accent = bluestar.gui.library.parse_hex_color(s.theme.primary)
     let style = v.style(ui.Style { overlay: true, blocks_input: false })
-    v.col("toasts", ui.Box { w: .Hug, h: .Hug, gap: 8.0, style: style }) { mut v =>
+    // Ancla abajo-derecha aprox. WPF: overlay Fill con justify End.
+    v.col("toasts-anchor", ui.Box { w: .Fill, h: .Fill, justify: .End, style: style }) {
+        mut v =>
+        v.row("toasts-row", ui.Box { w: .Fill, justify: .End }) { mut v =>
+        v.col("toasts", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
         for toast in s.toasts {
             let card = v.style(ui.Style {
                 overlay: true,
@@ -1648,6 +2739,7 @@ priv fn draw_toasts(s: State, mut v: ui.View<Msg>) {
                     .Success => .Ok
                     .Warning => .Warn
                     .Error => .Danger
+                    .Progress => .Accent
                 }, .Dark)
                 if toast.detail.len() > 0 {
                     v.text("toast-detail", toast.detail, v.style(ui.Style {}))
@@ -1665,6 +2757,301 @@ priv fn draw_toasts(s: State, mut v: ui.View<Msg>) {
                 }
             }
         }
+        }
+        }
+    }
+}
+
+priv fn truncate_text(text: str, max_len: u64) -> str {
+    if text.len() <= max_len {
+        return text.clone()
+    }
+    "${text[0..max_len]}…"
+}
+
+priv fn draw_group(
+    s: State,
+    d: Dialog,
+    focused: str,
+    group: str,
+    heading_key: str,
+    heading_fallback: str,
+    mut v: ui.View<Msg>,
+) {
+    if !has_group(d, group) {
+        return
+    }
+    v.text(
+        "items-${group}-title",
+        t_or(s, heading_key, heading_fallback),
+        v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }),
+    )
+    for i in 0..d.items.len() {
+        let item = d.items[i].clone()
+        if item.group != group {
+            continue
+        }
+        let mark = if focused == "item:${i}" { "› " } else { "" }
+        let radio = group == "emulator" || group == "version" || group == "dlc_method"
+        let glyph = if radio {
+            if item.checked { "● " } else { "○ " }
+        } else if item.checked {
+            "☑ "
+        } else {
+            "☐ "
+        }
+        let detail = if item.detail.len() > 0 { " · ${item.detail}" } else { "" }
+        let disabled = if item.enabled { "" } else { " (—)" }
+        v.button(
+            "item-${group}-${item.id}",
+            "${mark}${glyph}${item_label(s, item)}${detail}${disabled}",
+            .SelectItem(i),
+        )
+    }
+}
+
+priv fn draw_install_field(
+    s: State,
+    focused: str,
+    field: str,
+    label_key: str,
+    label_fallback: str,
+    value: str,
+    mut v: ui.View<Msg>,
+) {
+    let mark = if focused == "text:${field}" { "› " } else { "" }
+    let label = if label_key.len() > 0 {
+        t_or(s, label_key, label_fallback)
+    } else {
+        label_fallback.clone()
+    }
+    v.text("install-${field}-label", "${mark}${label}", v.style(ui.Style {}))
+    let field_name = field.clone()
+    v.field(
+        "install-${field}",
+        label_fallback,
+        value,
+        ui.FieldSpec { w: .Fixed { pt: 320.0 } },
+        |move value| .InstallText { field: field_name.clone(), value: move value },
+    )
+}
+
+/// Cuerpo install (32): header, ruta, grupos básicos, accesos,
+/// prerrequisitos, plegable avanzado (versión/manifiestos/
+/// identidad/fixes) y disclaimer solo si requerido.
+priv fn draw_install_body(
+    s: State,
+    d: Dialog,
+    focused: str,
+    accent: ui.Color,
+    mut v: ui.View<Msg>,
+) {
+    if d.install.game_name.len() > 0 {
+        v.text(
+            "install-game-name",
+            d.install.game_name,
+            v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }),
+        )
+    }
+    if d.install.description.len() > 0 {
+        v.text(
+            "install-description",
+            truncate_text(d.install.description, 240),
+            v.style(ui.Style {}),
+        )
+    }
+    if d.install.required_bytes > 0 || d.install.free_bytes >= 0 {
+        let free = if d.install.free_bytes >= 0 {
+            format_bytes(d.install.free_bytes)
+        } else {
+            "—"
+        }
+        let line = t_or(
+            s,
+            "String_InstallModalFreeSpaceFormat",
+            "Free space: {0} · Required: {1}",
+        )
+        let size_line = line.replace("{0}", free)
+        size_line = size_line.replace("{1}", format_bytes(d.install.required_bytes))
+        v.text("install-size", size_line, v.style(ui.Style {}))
+        if d.install.free_bytes >= 0
+            && d.install.required_bytes > d.install.free_bytes
+        {
+            let warning = t_or(
+                s,
+                "String_InstallModalDiskWarning",
+                "⚠️ Warning: free space is less than required ({0}).",
+            )
+            v.text(
+                "install-disk-warning",
+                warning.replace("{0}", format_bytes(d.install.required_bytes)),
+                v.style(ui.Style { color: .Some(accent) }),
+            )
+        }
+    }
+    v.text(
+        "install-location-title",
+        t_or(s, "String_InstallModalLocationTitle", "Install location"),
+        v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }),
+    )
+    v.field(
+        "dialog-input",
+        t_or(s, "String_InstallModalLocationTitle", "Install location"),
+        d.input_value,
+        ui.FieldSpec { w: .Fixed { pt: 320.0 } },
+        |move value| .InstallText { field: "path", value: move value },
+    )
+    let browse_mark = if focused == "browse" { "› " } else { "" }
+    v.button(
+        "browse",
+        "${browse_mark}${t_or(s, "String_BrowseDirBtn", "Browse…")}",
+        .Browse,
+    )
+    draw_group(
+        s, d, focused, "emulator",
+        "String_InstallModalEmulatorTitle", "Emulator", mut v,
+    )
+    draw_group(s, d, focused, "depot", "String_SelectDepotsTitle", "Depots", mut v)
+    draw_group(s, d, focused, "dlc", "String_InstallModalDlcsTitle", "DLCs", mut v)
+    if has_group(d, "dlc") {
+        let mark = if focused == "select_all_dlcs" { "› " } else { "" }
+        v.button(
+            "select-all-dlcs",
+            "${mark}${t_or(s, "String_InstallModalSelectAllDlcs", "Select all DLCs")}",
+            .SelectAllDlcs,
+        )
+    }
+    draw_group(
+        s, d, focused, "dlc_method",
+        "String_InstallModalDlcMethodLabel", "DLC method", mut v,
+    )
+    draw_group(
+        s, d, focused, "shortcut",
+        "String_InstallModalShortcutsTitle", "Shortcuts", mut v,
+    )
+    draw_group(
+        s, d, focused, "prereq",
+        "String_InstallModalPrereqsTitle", "Prerequisites", mut v,
+    )
+    let prereq_line = match d.install.prereq_status {
+        "ok" => t_or(s, "String_InstallModalPrereqsAllGood", "Prerequisites OK")
+        "missing" => {
+            let format = t_or(
+                s,
+                "String_InstallModalPrereqsMissingCountFormat",
+                "{0} prerequisite(s) missing",
+            )
+            format.replace("{0}", "${d.install.prereq_missing_count}")
+        }
+        "scanning" => t_or(s, "String_InstallModalPrereqsTitle", "Scanning prerequisites…")
+        "unavailable" => "Prerequisite check unavailable"
+        _ => "Prerequisite status unknown"
+    }
+    v.text("install-prereq-status", prereq_line, v.style(ui.Style {}))
+    if d.install.phase == "prereqs" {
+        v.text(
+            "install-prereqs-phase",
+            t_or(
+                s,
+                "String_InstallModalInstallingPrereqs",
+                "Installing prerequisites…",
+            ),
+            v.style(ui.Style { color: .Some(accent) }),
+        )
+    }
+    let advanced_mark = if focused == "toggle_advanced" { "› " } else { "" }
+    let advanced_glyph = if d.install.advanced { "▾ " } else { "▸ " }
+    v.button(
+        "toggle-advanced",
+        "${advanced_mark}${advanced_glyph}${t_or(s, "String_InstallModalAdvancedToggle", "Advanced options")}",
+        .ToggleAdvanced,
+    )
+    if d.install.advanced {
+        draw_group(
+            s, d, focused, "version",
+            "String_InstallModalVersionTitle", "Version", mut v,
+        )
+        if d.install.version_mode == "custom" {
+            draw_install_field(
+                s, focused, "branch",
+                "String_InstallModalCustomBranchLabel", "Branch",
+                d.install.branch, mut v,
+            )
+            draw_install_field(
+                s, focused, "build_id",
+                "String_VersionCustomBuildIdLabel", "Build ID",
+                d.install.build_id, mut v,
+            )
+            v.text(
+                "install-manifests-title",
+                t_or(s, "String_DepotManifestIdsLabel", "Depot manifests"),
+                v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }),
+            )
+            for input in d.install.manifest_inputs {
+                draw_install_field(
+                    s, focused, "manifest:${input.depot_id}",
+                    "", "Depot ${input.depot_id} → manifest",
+                    input.manifest_id, mut v,
+                )
+                if input.manifest_id.trim().len() > 0
+                    && input.manifest_id.trim().len() < 10
+                {
+                    v.text(
+                        "install-manifest-warning-${input.depot_id}",
+                        "Manifest ID looks short; it will be kept as entered.",
+                        v.style(ui.Style { color: .Some(accent) }),
+                    )
+                }
+            }
+            let import_mark = if focused == "import_manifests" { "› " } else { "" }
+            v.button(
+                "import-manifests",
+                "${import_mark}${t_or(s, "String_ImportFromManifestFilesBtn", "Import .manifest files")}",
+                .ImportManifests,
+            )
+        }
+        draw_install_field(
+            s, focused, "username",
+            "String_InstallModalUsernameLabel", "Username",
+            d.install.username, mut v,
+        )
+        draw_install_field(
+            s, focused, "steam_id",
+            "String_InstallModalSteamIdLabel", "SteamID64",
+            d.install.steam_id, mut v,
+        )
+        let generate_mark = if focused == "generate_steam_id" { "› " } else { "" }
+        v.button(
+            "generate-steam-id",
+            "${generate_mark}${t_or(s, "String_InstallModalGenerateRandomSteamId", "Generate random SteamID")}",
+            .GenerateSteamId {
+                seed: parse_digits(d.install.steam_id) % 999999937 + d.id * 97 + 13,
+            },
+        )
+        let reset_mark = if focused == "reset_identity" { "› " } else { "" }
+        v.button(
+            "reset-identity",
+            "${reset_mark}${t_or(s, "String_InstallModalResetIdentity", "Reset identity")}",
+            .ResetIdentity,
+        )
+        draw_group(
+            s, d, focused, "fix",
+            "String_InstallModalExtraFixesTitle", "Extra fixes", mut v,
+        )
+    }
+    if install_disclaimer_required(d) {
+        v.text(
+            "dlc-first-time",
+            bluestar.core.dlc.first_time_body(
+                bluestar.core.dlc.Locale.parse(s.language),
+            ),
+            v.style(ui.Style {}),
+        )
+        v.text(
+            "dlc-disclaimer",
+            bluestar.core.dlc.disclaimer(bluestar.core.dlc.Locale.parse(s.language)),
+            v.style(ui.Style {}),
+        )
     }
 }
 
@@ -1682,72 +3069,39 @@ priv fn draw_body(s: State, d: Dialog, mut v: ui.View<Msg>) {
     let accent = bluestar.gui.library.parse_hex_color(s.theme.primary)
     let focused = focused_id(s)
     let body = body_text(s, d)
-    if d.kind == .ErrorDialog {
+    if d.kind == .Install {
+        draw_install_body(s, d, focused, accent, mut v)
+    } else if d.kind == .ErrorDialog {
         ui.kit.callout(mut v, "error-callout", .Danger, title_text(s, d), body, .Dark)
         if d.error_text.len() > 0 {
             v.text("error-code", d.error_text, v.style(ui.Style {}))
         }
-    } else if body.len() > 0 {
-        v.text("dialog-body", body, v.style(ui.Style {}))
-    }
-    if d.kind == .Install {
-        v.text(
-            "install-location-title",
-            t_or(s, "String_InstallModalLocationTitle", "Install location"),
-            v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }),
-        )
-    }
-    if d.show_input {
-        if d.input_label_key.len() > 0 {
-            v.text(
-                "input-label",
-                t_or(s, d.input_label_key, ""),
-                v.style(ui.Style { color: .Some(accent) }),
+    } else {
+        if body.len() > 0 {
+            v.text("dialog-body", body, v.style(ui.Style {}))
+        }
+        if d.show_input {
+            if d.input_label_key.len() > 0 {
+                v.text(
+                    "input-label",
+                    t_or(s, d.input_label_key, ""),
+                    v.style(ui.Style { color: .Some(accent) }),
+                )
+            }
+            let placeholder = if d.input_placeholder_key.len() > 0 {
+                t_or(s, d.input_placeholder_key, "")
+            } else {
+                ""
+            }
+            v.field(
+                "dialog-input",
+                placeholder,
+                d.input_value,
+                ui.FieldSpec { w: .Fixed { pt: 320.0 } },
+                |move value| .TextChanged { value: move value },
             )
         }
-        let placeholder = if d.input_placeholder_key.len() > 0 {
-            t_or(s, d.input_placeholder_key, "")
-        } else {
-            ""
-        }
-        v.field(
-            "dialog-input",
-            placeholder,
-            d.input_value,
-            ui.FieldSpec { w: .Fixed { pt: 320.0 } },
-            |move value| .TextChanged { value: move value },
-        )
-        if d.kind == .Install {
-            let mark = if focused == "browse" { "› " } else { "" }
-            v.button(
-                "browse",
-                "${mark}${t_or(s, "String_BrowseDirBtn", "Browse…")}",
-                .Browse,
-            )
-        }
-    }
-    draw_items(s, d, focused, mut v)
-    if d.kind == .Install && has_group(d, "dlc") {
-        let mark = if focused == "select_all_dlcs" { "› " } else { "" }
-        v.button(
-            "select-all-dlcs",
-            "${mark}${t_or(s, "String_InstallModalSelectAllDlcs", "Select all DLCs")}",
-            .SelectAllDlcs,
-        )
-        if selected_ids(d, "dlc").len() > 0 && !d.disclaimer_accepted {
-            v.text(
-                "dlc-first-time",
-                bluestar.core.dlc.first_time_body(
-                    bluestar.core.dlc.Locale.parse(s.language),
-                ),
-                v.style(ui.Style {}),
-            )
-            v.text(
-                "dlc-disclaimer",
-                bluestar.core.dlc.disclaimer(bluestar.core.dlc.Locale.parse(s.language)),
-                v.style(ui.Style {}),
-            )
-        }
+        draw_items(s, d, focused, mut v)
     }
     if d.kind == .DownloadProgress {
         let pct = d.percentage_x10
@@ -1772,7 +3126,9 @@ priv fn draw_body(s: State, d: Dialog, mut v: ui.View<Msg>) {
             v.text("progress-phase", d.phase, v.style(ui.Style {}))
         }
     }
-    if d.show_checkbox {
+    if d.show_checkbox
+        && (d.kind != .Install || install_disclaimer_required(d))
+    {
         let mark = if focused == "checkbox" { "› " } else { "" }
         ui.kit.checkbox(
             mut v,
@@ -1783,7 +3139,9 @@ priv fn draw_body(s: State, d: Dialog, mut v: ui.View<Msg>) {
             .Dark,
         )
     }
-    if d.error_text.len() > 0 && d.kind != .ErrorDialog {
+    if d.error_text.len() > 0 && d.kind != .ErrorDialog
+        && !(d.kind == .Install && d.install.phase == "prereqs")
+    {
         ui.kit.callout(mut v, "dialog-error", .Danger, "", d.error_text, .Dark)
     }
     v.row("dialog-actions", ui.Box { gap: 10.0, justify: .End }) { mut v =>
@@ -1816,12 +3174,20 @@ priv fn draw_items(s: State, d: Dialog, focused: str, mut v: ui.View<Msg>) {
     let last_group = ""
     for i in 0..d.items.len() {
         let item = d.items[i].clone()
+        if !item_visible(d, item.clone()) {
+            continue
+        }
         if d.kind == .Install && item.group != last_group {
             last_group = item.group.clone()
             let heading = match item.group {
                 "emulator" => t_or(s, "String_InstallModalEmulatorTitle", "Emulator")
                 "depot" => t_or(s, "String_SelectDepotsTitle", "Depots")
                 "dlc" => t_or(s, "String_InstallModalDlcsTitle", "DLCs")
+                "dlc_method" => t_or(s, "String_InstallModalDlcMethodLabel", "DLC method")
+                "shortcut" => t_or(s, "String_InstallModalShortcutsTitle", "Shortcuts")
+                "prereq" => t_or(s, "String_InstallModalPrereqsTitle", "Prerequisites")
+                "version" => t_or(s, "String_InstallModalVersionTitle", "Version")
+                "fix" => t_or(s, "String_InstallModalExtraFixesTitle", "Extra fixes")
                 _ => ""
             }
             if heading.len() > 0 {
@@ -1833,16 +3199,21 @@ priv fn draw_items(s: State, d: Dialog, focused: str, mut v: ui.View<Msg>) {
             }
         }
         let mark = if focused == "item:${i}" { "› " } else { "" }
-        let glyph = if item.group == "emulator" {
+        let glyph = if item.group == "emulator" || item.group == "version"
+            || item.group == "dlc_method"
+        {
             if item.checked { "● " } else { "○ " }
-        } else if item.group == "depot" || item.group == "dlc" {
+        } else if item.group == "depot" || item.group == "dlc"
+            || item.group == "shortcut" || item.group == "fix"
+            || item.group == "prereq"
+        {
             if item.checked { "☑ " } else { "☐ " }
         } else {
             ""
         }
         let detail = if item.detail.len() > 0 { " · ${item.detail}" } else { "" }
         v.button(
-            "item-${item.id}",
+            "item-${item.group}-${item.id}",
             "${mark}${glyph}${item_label(s, item)}${detail}",
             .SelectItem(i),
         )
@@ -2042,14 +3413,16 @@ test "dialogs toasts queue with action, expire by tick and dismiss" {
     assert effect.confirmed && !effect.ok
     assert effect.value == "retry_download"
     assert s.toasts.len() == 0
-    // Cap FIFO de 5.
+    // Cap FIFO de 3 como WPF; TTL default 20 s; tono Progress.
+    assert Toast {}.ttl_ms == 20000
     for i in 0..7 {
-        let _ = push_toast(mut s, .Info, "t${i}", "", "", "", 0)
+        let _ = push_toast(mut s, .Progress, "t${i}", "", "", "", 20000)
     }
-    assert s.toasts.len() == 5
+    assert s.toasts.len() == 3
+    assert s.toasts[0].tone == .Progress
     let dismiss_id = s.toasts[0].id
     let _ = on(mut s, .ToastDismiss(dismiss_id))
-    assert s.toasts.len() == 4
+    assert s.toasts.len() == 2
 }
 
 test "dialogs file picker is a structured host effect" {
@@ -2093,18 +3466,23 @@ test "dialogs install reduced gates DLC disclaimer and reports selection" {
     let browse_effect = on(mut s, .Browse)
     assert browse_effect.code == "host_required:open_folder"
     assert is_open(s)
+    // Examinar agrega la subcarpeta del juego si falta.
     let picked = on(mut s, .PickerPicked { value: "/games/other" })
-    assert picked.ok && picked.path == "/games/other"
+    assert picked.ok && picked.path == "/games/other/Game"
     assert is_open(s)
     // Cambiar emulador por ítem (radio) y aceptar disclaimer.
     let current = top(s)
-    assert current is .Some(d) && d.input_value == "/games/other"
+    assert current is .Some(d) && d.input_value == "/games/other/Game"
     let _ = on(mut s, .SelectItem(1))
     let _ = on(mut s, .ToggleCheckbox)
+    // Sin ejecutor de prerrequisitos (unavailable): el plan sale
+    // completo para el host y el diálogo cierra; la fase bloqueante
+    // solo aplica con scan que reporta faltantes.
     let effect = on(mut s, .SelectAction(0))
+    assert effect.install_plan is .Some(plan) && plan.depot_ids.len() == 1
     assert effect.confirmed && !effect.ok
     assert effect.kind == "install" && effect.code == "host_required"
-    assert effect.path == "/games/other"
+    assert effect.path == "/games/other/Game"
     assert effect.checked
     assert effect.selected.len() == 2
     assert effect.selected[0] == "depot:100"
@@ -2131,4 +3509,236 @@ test "dialogs error dialog retry is a host effect, close cancels" {
     let _ = open(mut s, error_dialog("x", "", "", "boom", "code", false))
     let closed = on(mut s, .Close)
     assert !closed.confirmed && closed.code == "cancelled"
+}
+
+priv fn item_index(s: State, group: str, id: str) -> u64 {
+    let current = top(s)
+    if current is .Some(d) {
+        for i in 0..d.items.len() {
+            if d.items[i].group == group && d.items[i].id == id {
+                return i
+            }
+        }
+    }
+    9999
+}
+
+priv fn full_install_seed() -> InstallSeed {
+    InstallSeed {
+        target: "inst-9",
+        game_name: "Game",
+        description: "A very long description for the install header that should render truncated in the modal body without breaking the layout of the dialog at all, plus extra filler text to pass two hundred and forty characters for sure in this fixture seed.",
+        install_path: "/games/Game",
+        required_bytes: 21474836480,
+        free_bytes: 1073741824,
+        depots: [depot_item(100, "Base", "20 GiB", true), depot_item(101, "HD", "", false)],
+        dlcs: [dlc_item(200, "DLC A", false), dlc_item(201, "DLC B", false)],
+        emulator_id: "none",
+        disclaimer_accepted: false,
+        username: "valen",
+        default_username: "valen",
+        online_fix_id: "online_fix_x",
+        extra_fixes: [
+            DialogItem { id: "fix_a", group: "fix", label: "Fix A", checked: false },
+        ],
+        prereq_status: "ok",
+        prereq_missing_count: 0,
+    }
+}
+
+test "dialogs install full seed renders es/en and space warning does not block" {
+    for language in ["es", "en"] {
+        let s = fixture_state(language)
+        let _ = open(mut s, install_dialog_full(full_install_seed()))
+        let shell = ui.FakeShell {}
+        let w = opened(s, mut shell)
+        assert w.slab.v.decl.len() > 25
+        let current = top(s)
+        assert current is .Some(d) && !install_disclaimer_required(d)
+        assert current is .Some(d) && install_required_bytes(d) == 21474836480
+        // Recomendada sin preset: deshabilitada; online fix cargado sí.
+        let recommended = item_index(s, "version", "recommended")
+        assert current is .Some(d) && !d.items[recommended].enabled
+        assert item_index(s, "emulator", "online_fix_x") < 9999
+        assert current is .Some(d) && d.install.shortcut_desktop
+        assert current is .Some(d) && d.install.shortcut_start_menu
+        assert current is .Some(d) && !d.install.shortcut_steam
+        // Espacio insuficiente avisa pero no bloquea (prereqs ok).
+        let effect = on(mut s, .SelectAction(0))
+        assert effect.confirmed && effect.code == "host_required"
+        assert !is_open(s)
+        let plan = InstallPlan {}
+        if effect.install_plan is .Some(p) {
+            plan = p.clone()
+        }
+        assert plan.branch == "public" && !plan.pin_build
+        assert plan.depot_ids.len() == 1 && plan.depot_ids[0] == 100
+        assert plan.dlc_ids.len() == 0 && !plan.disclaimer_accepted
+        assert plan.online_fix_id == ""
+    }
+}
+
+test "dialogs install method without DLC forces via satellite and disclaimer gates" {
+    let s = fixture_state("es")
+    let _ = open(mut s, install_dialog_full(full_install_seed()))
+    let smoke = item_index(s, "dlc_method", "smoke")
+    let _ = on(mut s, .SelectItem(smoke))
+    // Satélite encima; método todavía no aplicado.
+    assert s.stack.len() == 2
+    let satellite = top(s)
+    assert satellite is .Some(d) && d.action_kind == "force_unlocker"
+    assert s.stack[0].install.dlc_method == ""
+    // Cancelar no cambia el método.
+    let _ = on(mut s, .SelectAction(1))
+    assert s.stack.len() == 1
+    let current = top(s)
+    assert current is .Some(d) && d.install.dlc_method == ""
+    // Confirmar aplica método + forzar y exige disclaimer.
+    let _ = on(mut s, .SelectItem(smoke))
+    let applied = on(mut s, .SelectAction(0))
+    assert applied.confirmed && applied.code == "applied"
+    let current2 = top(s)
+    assert current2 is .Some(d) && d.install.dlc_method == "smoke"
+    assert current2 is .Some(d) && d.install.force_unlocker
+    assert current2 is .Some(d) && install_disclaimer_required(d)
+    let refused = on(mut s, .SelectAction(0))
+    assert !refused.confirmed && refused.code == "validation"
+    assert refused.message == bluestar.core.dlc.disclaimer(.Es)
+    assert is_open(s)
+    let _ = on(mut s, .ToggleCheckbox)
+    let effect = on(mut s, .SelectAction(0))
+    assert effect.code == "host_required"
+    let plan = InstallPlan {}
+    if effect.install_plan is .Some(p) {
+        plan = p.clone()
+    }
+    assert plan.dlc_method == "smoke" && plan.force_unlocker
+    assert plan.disclaimer_accepted
+}
+
+test "dialogs install advanced custom branch build manifest identity shortcuts fixes" {
+    let s = fixture_state("en")
+    let _ = open(mut s, install_dialog_full(full_install_seed()))
+    let _ = on(mut s, .ToggleAdvanced)
+    assert focused_id(s) == "toggle_advanced"
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    assert w.slab.v.decl.len() > 35
+    let custom = item_index(s, "version", "custom")
+    let _ = on(mut s, .SelectItem(custom))
+    let _ = on(mut s, .InstallText { field: "branch", value: "beta" })
+    let _ = on(mut s, .InstallText { field: "build_id", value: "12345" })
+    // Manifiesto corto: avisa en render, no bloquea, queda en plan.
+    let _ = on(mut s, .InstallText { field: "manifest:100", value: "123" })
+    let _ = on(mut s, .GenerateSteamId { seed: 42 })
+    let current = top(s)
+    assert current is .Some(d) && d.install.steam_id == "76561198000000042"
+    let _ = on(mut s, .InstallText { field: "username", value: "otro" })
+    let _ = on(mut s, .ResetIdentity)
+    let current2 = top(s)
+    assert current2 is .Some(d) && d.install.username == "valen"
+    assert current2 is .Some(d) && d.install.steam_id == ""
+    let _ = on(mut s, .GenerateSteamId { seed: 7 })
+    let import_effect = on(mut s, .ImportManifests)
+    assert import_effect.code == "host_required:open_file"
+    assert import_effect.value == "import_manifests" && import_effect.checked
+    let imported = on(mut s, .ManifestFilesPicked {
+        paths: ["C:\\mods\\101_1234567890123.manifest", "/tmp/readme.manifest"],
+    })
+    assert imported.ok && imported.code == "manifests_imported"
+    assert imported.selected.len() == 2
+    // Accesos y fix extra.
+    let steam_shortcut = item_index(s, "shortcut", "steam")
+    let _ = on(mut s, .SelectItem(steam_shortcut))
+    let desktop_shortcut = item_index(s, "shortcut", "desktop")
+    let _ = on(mut s, .SelectItem(desktop_shortcut))
+    let fix = item_index(s, "fix", "fix_a")
+    let _ = on(mut s, .SelectItem(fix))
+    let effect = on(mut s, .SelectAction(0))
+    assert effect.code == "host_required"
+    let plan = InstallPlan {}
+    if effect.install_plan is .Some(p) {
+        plan = p.clone()
+    }
+    assert plan.version_mode == "custom" && plan.branch == "beta"
+    assert plan.build_id == "12345"
+    assert plan.pin_build && plan.disable_update_checks
+    assert plan.manifest_map.len() == 3
+    assert plan.username == "valen"
+    assert plan.steam_id == "76561198000000007"
+    assert !plan.shortcut_desktop && plan.shortcut_start_menu
+    assert plan.shortcut_steam
+    assert plan.extra_fix_ids.len() == 1 && plan.extra_fix_ids[0] == "fix_a"
+}
+
+test "dialogs install prereq phase blocks cancel and done emits plan" {
+    let s = fixture_state("en")
+    let seed = full_install_seed()
+    seed.prereq_status = "missing"
+    seed.prereq_missing_count = 2
+    let _ = open(mut s, install_dialog_full(seed))
+    let pending = on(mut s, .SelectAction(0))
+    assert pending.code == "prereqs_host_required"
+    assert pending.install_plan is .Some(plan) && plan.install_prereqs
+    assert is_open(s)
+    let current = top(s)
+    assert current is .Some(d) && d.install.phase == "prereqs"
+    assert current is .Some(d) && !d.dismissible
+    // Esc y Cancelar bloqueados en fase prerrequisitos.
+    let _ = on(mut s, .Close)
+    assert is_open(s)
+    let _ = on(mut s, .SelectAction(1))
+    assert is_open(s)
+    // Volver a editar y reconfirmar.
+    let _ = on(mut s, .InstallPhase { phase: "editing" })
+    let current2 = top(s)
+    assert current2 is .Some(d) && d.dismissible
+    let pending2 = on(mut s, .SelectAction(0))
+    assert pending2.code == "prereqs_host_required"
+    let _ = on(mut s, .PrereqScanDone { status: "ok", missing: 0 })
+    let effect = on(mut s, .InstallPhase { phase: "done" })
+    assert effect.code == "host_required" && !is_open(s)
+    assert effect.install_plan is .Some(plan) && plan.target == "inst-9"
+}
+
+test "dialogs install picker subfolder and no depots blocks" {
+    let s = fixture_state("en")
+    let _ = open(mut s, install_dialog_full(full_install_seed()))
+    let picked = on(mut s, .PickerPicked { value: "C:\\Games" })
+    assert picked.path == "C:\\Games\\Game"
+    let picked2 = on(mut s, .PickerPicked { value: "C:\\Games\\Game" })
+    assert picked2.path == "C:\\Games\\Game"
+    // Sin depots seleccionados bloquea (corrección deliberada).
+    let base = item_index(s, "depot", "depot:100")
+    let _ = on(mut s, .SelectItem(base))
+    let refused = on(mut s, .SelectAction(0))
+    assert !refused.confirmed && refused.code == "validation"
+    assert is_open(s)
+}
+
+test "dialogs install fixes and presets loaded update surface honestly" {
+    let s = fixture_state("en")
+    let seed = full_install_seed()
+    seed.online_fix_id = ""
+    seed.extra_fixes = []
+    let _ = open(mut s, install_dialog_full(seed))
+    assert item_index(s, "emulator", "online2") == 9999
+    let _ = on(mut s, .FixesLoaded {
+        fixes: [DialogItem { id: "fix_b", group: "fix", label: "Fix B", checked: true }],
+        online_fix_id: "online2",
+    })
+    assert item_index(s, "emulator", "online2") < 9999
+    assert item_index(s, "fix", "fix_b") < 9999
+    let current = top(s)
+    assert current is .Some(d) && d.install.extra_fix_ids.len() == 1
+    // Preset disponible habilita Recomendada; al retirarlo vuelve.
+    let _ = on(mut s, .ToggleAdvanced)
+    let _ = on(mut s, .PresetsLoaded { available: true })
+    let recommended = item_index(s, "version", "recommended")
+    let _ = on(mut s, .SelectItem(recommended))
+    let current2 = top(s)
+    assert current2 is .Some(d) && d.install.version_mode == "recommended"
+    let _ = on(mut s, .PresetsLoaded { available: false })
+    let current3 = top(s)
+    assert current3 is .Some(d) && d.install.version_mode == "latest"
 }

@@ -100,7 +100,6 @@ pub struct Effect {
     pub message: str
 }
 
-@derive(Eq)
 pub enum Msg {
     SwitchTab(Tab)
     NextTab
@@ -145,6 +144,8 @@ pub enum Msg {
     UninstallGameFiles
     DeleteInstance
     Dialog(bluestar.gui.dialogs.Msg)
+    Surfaces(bluestar.gui.detail_surfaces.Msg)
+    CycleModsSort
     Back
 }
 
@@ -174,6 +175,12 @@ pub struct State {
     /// Home from its cover cache (real PNG/JPEG decoded by the
     /// host, vía K). `none` renders the initials placeholder.
     pub cover_image: ui.ImageId = ui.ImageId.none()
+    /// Screenshot gallery uploaded by the host from appdetails +
+    /// the shared image cache; URLs remain for count/fallback text.
+    pub screenshot_images: Vec<ui.ImageId> = []
+    pub screenshot_urls: Vec<str> = []
+    pub screenshots_loading: bool = false
+    pub screenshots_notice: str = ""
     pub tab: Tab = .Overview
     pub version_mode: VersionMode = .Latest
     pub selected_depots: Vec<u64> = []
@@ -187,6 +194,25 @@ pub struct State {
     pub launch_log: Vec<bluestar.gui.library.LaunchIntent> = []
     /// Pila modal (vía M): confirmaciones, install, disclaimer.
     pub dialog: bluestar.gui.dialogs.State = bluestar.gui.dialogs.State {}
+    /// Confirmed dialog/host effects for the GUI host to execute
+    /// (vía O), append-only; Home syncs them into its host log.
+    pub host_effects: Vec<bluestar.gui.dialogs.Effect> = []
+    /// Superficies vía P: modpacks, navegador de mods, exportar y
+    /// shortcuts. Snapshot puro; requests host append-only.
+    pub surfaces: bluestar.gui.detail_surfaces.State =
+        bluestar.gui.detail_surfaces.State {}
+    pub surface_requests: Vec<bluestar.gui.detail_surfaces.Effect> = []
+    pub install_plans: Vec<bluestar.gui.dialogs.InstallPlan> = []
+    pub install_base_dir: str = ""
+    pub separator: str = "/"
+    pub default_username: str = ""
+    pub steam_installed: bool = false
+    pub export_destination: str = ""
+    pub export_ini_vars: Vec<bluestar.gui.detail_surfaces.IniVar> = []
+    pub modpack_snapshot: Vec<bluestar.services.mods_online.Modpack> = []
+    pub active_modpack_snapshot: Option<str> = .None
+    pub mods_sort: str = "name"
+    pub mods_sort_desc: bool = false
     /// WebView panel (store/workshop/Nexus/mod page). This screen
     /// only records requests; the GUI host owns the native surface
     /// and writes status/title/url/loading back from its events.
@@ -238,6 +264,10 @@ pub fn new_state(
         membership: membership.clone(),
         disclaimer_accepted: record.dlc_unlocker_installed,
     }
+    state.surfaces = bluestar.gui.detail_surfaces.new_state(
+        strings, language, theme, membership,
+    )
+    sync_surfaces_snapshot(mut state)
     for depot in record.depots {
         if depot.is_downloaded {
             state.selected_depots.push(depot.depot_id)
@@ -250,6 +280,109 @@ pub fn new_state(
     }
     state.logs.push("InstanceDetail: ${record.name} (${record.id})")
     move state
+}
+
+priv fn clean_game_name(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let ch = name[i..i + 1]
+        if ch == "/" || ch == "\\" || ch == ":" || ch == "*" || ch == "?"
+            || ch == "\"" || ch == "<" || ch == ">" || ch == "|" {
+            out = "${out} "
+        } else {
+            out = "${out}${ch}"
+        }
+    }
+    let trimmed = out.trim()
+    if trimmed.len() == 0 { "Game" } else { trimmed }
+}
+
+priv fn join_host_path(base: str, leaf: str, separator: str) -> str {
+    if base.trim().len() == 0 {
+        return leaf.clone()
+    }
+    if base.ends_with("/") || base.ends_with("\\") {
+        return "${base}${leaf}"
+    }
+    "${base}${separator}${leaf}"
+}
+
+pub fn sync_surfaces_snapshot(mut s: State) {
+    bluestar.gui.detail_surfaces.sync_shell(
+        mut s.surfaces, s.strings, s.language, s.theme, s.membership,
+    )
+    s.surfaces.separator = s.separator.clone()
+    let entries: Vec<bluestar.gui.detail_surfaces.ModEntry> = []
+    for mod in s.mods {
+        let size: i64 = 0
+        for file in mod.files {
+            size += file.size_bytes
+        }
+        entries.push(bluestar.gui.detail_surfaces.ModEntry {
+            id: mod.id.clone(),
+            name: mod.name.clone(),
+            version: mod.source.version.clone() ?? "",
+            enabled: mod.is_enabled,
+            source: mod.source.provider.clone(),
+            size_bytes: size,
+        })
+    }
+    let support: Vec<bluestar.gui.detail_surfaces.ProviderSupport> = []
+    let thunder = bluestar.services.mods_online.thunderstore_known_community(s.record.app_id)
+    support.push(bluestar.gui.detail_surfaces.ProviderSupport {
+        provider: .Thunderstore,
+        supported: thunder is .Some(_),
+        known: thunder is .Some(_),
+        community: thunder.clone() ?? "",
+    })
+    support.push(bluestar.gui.detail_surfaces.ProviderSupport {
+        provider: .Workshop,
+        supported: false,
+        known: false,
+    })
+    let curse = bluestar.services.mods_online.curseforge_known_game_id(s.record.app_id)
+    support.push(bluestar.gui.detail_surfaces.ProviderSupport {
+        provider: .CurseForge,
+        supported: curse is .Some(_),
+        known: curse is .Some(_),
+        game_id: curse.clone() ?? 0,
+    })
+    let nexus = bluestar.services.mods_online.nexus_known_domain(s.record.app_id)
+    support.push(bluestar.gui.detail_surfaces.ProviderSupport {
+        provider: .Nexus,
+        supported: nexus is .Some(_),
+        known: nexus is .Some(_),
+        domain: nexus.clone() ?? "",
+    })
+    let exes: Vec<str> = []
+    if s.record.executable_path is .Some(exe) && exe.trim().len() > 0 {
+        exes.push(exe.clone())
+    }
+    let destination = if s.export_destination.trim().len() > 0 {
+        s.export_destination.clone()
+    } else if s.install_base_dir.trim().len() > 0 {
+        s.install_base_dir.clone()
+    } else {
+        s.record.install_path.clone()
+    }
+    let _ = bluestar.gui.detail_surfaces.on(mut s.surfaces, .SetSnapshot {
+        instance_id: s.record.id.clone(),
+        app_id: s.record.app_id,
+        instance_name: s.record.name.clone(),
+        install_path: s.record.install_path.clone(),
+        mods: entries,
+        modpacks: s.modpack_snapshot.clone(),
+        active_modpack: s.active_modpack_snapshot.clone(),
+        provider_support: support,
+        steam_installed: s.steam_installed,
+        shortcut_executables: exes,
+        export_destination: destination,
+        export_ini_vars: s.export_ini_vars.clone(),
+    })
+}
+
+pub fn surfaces_open(s: State) -> bool {
+    bluestar.gui.detail_surfaces.is_open(s.surfaces)
 }
 
 priv fn t(s: State, key: str) -> str {
@@ -354,6 +487,18 @@ priv fn record_effect(mut s: State, kind: str, ok: bool, code: str, message: str
 }
 
 priv fn host_required(mut s: State, kind: str, what: str) {
+    s.host_effects.push(bluestar.gui.dialogs.Effect {
+        kind: kind.clone(),
+        target: s.record.id.clone(),
+        confirmed: true,
+        ok: false,
+        code: "host_required",
+        message: what.clone(),
+        value: "",
+        path: s.record.install_path.clone(),
+        checked: false,
+        selected: [],
+    })
     record_effect(
         mut s,
         kind,
@@ -511,29 +656,223 @@ priv fn open_dialog(mut s: State, dialog: bluestar.gui.dialogs.Dialog) {
 /// instalados preseleccionados, disclaimer según aceptación previa.
 priv fn open_install_dialog(mut s: State) {
     let depots: Vec<bluestar.gui.dialogs.DialogItem> = []
+    let required: i64 = 0
     for depot in s.record.depots {
+        let is_dlc_depot = false
+        for dlc in s.record.dlcs {
+            for dlc_depot in dlc.depots {
+                if dlc_depot.depot_id == depot.depot_id {
+                    is_dlc_depot = true
+                }
+            }
+        }
+        let compatible = depot.platform.trim().len() == 0
+            || std.text.ascii_lower_str(depot.platform).contains("windows")
+            || std.text.ascii_lower_str(depot.platform).contains("linux")
+            || std.text.ascii_lower_str(depot.platform) == "all"
+        let preselected = compatible && !is_dlc_depot
+        if preselected {
+            required += depot.size_bytes
+        }
         let name = depot.name.clone() ?? "Depot ${depot.depot_id}"
         depots.push(bluestar.gui.dialogs.depot_item(
             depot.depot_id,
             name,
             format_bytes(depot.size_bytes),
-            depot.is_recommended || depot.is_downloaded,
+            preselected,
         ))
     }
     let dlcs: Vec<bluestar.gui.dialogs.DialogItem> = []
     for dlc in s.record.dlcs {
-        dlcs.push(bluestar.gui.dialogs.dlc_item(dlc.app_id, dlc.name, dlc.is_installed))
+        // WPF abre con ningún DLC elegido; la preselección Blood
+        // anterior (instalados) queda corregida acá.
+        dlcs.push(bluestar.gui.dialogs.dlc_item(dlc.app_id, dlc.name, false))
     }
     let emulator = s.record.emulator_id.clone() ?? "refix_goldberg"
-    open_dialog(mut s, bluestar.gui.dialogs.install_dialog(
-        s.record.id,
-        s.record.name,
-        s.record.install_path,
-        depots,
-        dlcs,
-        emulator,
-        s.disclaimer_accepted,
+    let path = if s.record.install_path.trim().len() > 0 {
+        s.record.install_path.clone()
+    } else if s.install_base_dir.trim().len() > 0 {
+        join_host_path(s.install_base_dir, clean_game_name(s.record.name), s.separator)
+    } else {
+        clean_game_name(s.record.name)
+    }
+    let description = ""
+    if s.record.metadata is .Some(metadata) {
+        description = metadata.description.clone() ?? (metadata.about_the_game.clone() ?? "")
+    }
+    let branch = s.record.active_branch.clone() ?? "public"
+    let version_mode = if branch != "public" { "custom" } else { "latest" }
+    open_dialog(mut s, bluestar.gui.dialogs.install_dialog_full(
+        bluestar.gui.dialogs.InstallSeed {
+            target: s.record.id.clone(),
+            game_name: s.record.name.clone(),
+            description: description,
+            install_path: path,
+            required_bytes: required,
+            free_bytes: -1,
+            depots: depots,
+            dlcs: dlcs,
+            emulator_id: emulator,
+            disclaimer_accepted: s.disclaimer_accepted,
+            branch: branch,
+            build_id: s.record.active_build_id.clone() ?? "",
+            username: s.record.custom_emulator_username.clone() ?? s.default_username.clone(),
+            steam_id: s.record.custom_emulator_steam_id.clone() ?? "",
+            default_username: s.default_username.clone(),
+            dlc_method: s.record.dlc_unlocker_method.clone(),
+            prereq_status: "unavailable",
+            advanced: s.record.enable_advanced_build_options,
+            version_mode: version_mode,
+        },
     ))
+}
+
+priv fn contains_u64(ids: Vec<u64>, id: u64) -> bool {
+    for candidate in ids {
+        if candidate == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn apply_install_plan(mut s: State, plan: bluestar.gui.dialogs.InstallPlan) {
+    s.install_plans.push(plan.clone())
+    s.record.install_path = plan.install_path.clone()
+    s.record.emulator_enabled = plan.emulator_id != "none" && plan.emulator_id.len() > 0
+    s.record.emulator_id = if s.record.emulator_enabled {
+        .Some(plan.emulator_id.clone())
+    } else {
+        .None
+    }
+    for i in 0..s.record.depots.len() {
+        s.record.depots[i].is_downloaded =
+            contains_u64(plan.depot_ids, s.record.depots[i].depot_id)
+    }
+    for i in 0..s.record.dlcs.len() {
+        s.record.dlcs[i].is_installed =
+            contains_u64(plan.dlc_ids, s.record.dlcs[i].app_id)
+    }
+    s.selected_depots = plan.depot_ids.clone()
+    s.selected_dlcs = plan.dlc_ids.clone()
+    s.record.unlocked_dlc_ids = plan.dlc_ids.clone()
+    s.record.dlc_unlocker_method = plan.dlc_method.clone()
+    if plan.disclaimer_accepted {
+        s.disclaimer_accepted = true
+        s.disclaimer_checked = true
+    }
+    s.record.active_branch = .Some(plan.branch.clone())
+    s.record.active_build_id = if plan.build_id.trim().len() > 0 {
+        .Some(plan.build_id.clone())
+    } else {
+        .None
+    }
+    let manifest_map: Vec<bluestar.storage.ManifestPair> = []
+    for input in plan.manifest_map {
+        let manifest_id: u64 = 0
+        let valid = input.manifest_id.trim().len() > 0
+        for i in 0..input.manifest_id.trim().len() {
+            let ch = input.manifest_id.trim()[i..i + 1]
+            let digit = match ch {
+                "0" => 0
+                "1" => 1
+                "2" => 2
+                "3" => 3
+                "4" => 4
+                "5" => 5
+                "6" => 6
+                "7" => 7
+                "8" => 8
+                "9" => 9
+                _ => {
+                    valid = false
+                    0
+                }
+            }
+            manifest_id = manifest_id * 10 + digit
+        }
+        if valid && manifest_id > 0 {
+            manifest_map.push(bluestar.storage.ManifestPair {
+                depot_id: input.depot_id,
+                manifest_id: manifest_id,
+            })
+        }
+    }
+    if manifest_map.len() > 0 {
+        s.record.installed_manifest_map = manifest_map
+    }
+    s.record.is_build_pinned = plan.pin_build
+    s.record.disable_update_checks = plan.disable_update_checks
+    s.record.custom_emulator_username = if plan.username.trim().len() > 0 {
+        .Some(plan.username.clone())
+    } else {
+        .None
+    }
+    s.record.custom_emulator_steam_id = if plan.steam_id.trim().len() > 0 {
+        .Some(plan.steam_id.clone())
+    } else {
+        .None
+    }
+    s.record.pending_create_desktop_shortcut = plan.shortcut_desktop
+    s.record.pending_create_start_menu_shortcut = plan.shortcut_start_menu
+    s.record.pending_create_steam_shortcut = plan.shortcut_steam
+    s.record.awaiting_post_update_redeploy = true
+    s.record.pending_redeploy_emulator_id = if s.record.emulator_enabled {
+        .Some(plan.emulator_id.clone())
+    } else {
+        .None
+    }
+    s.record.pending_redeploy_dlc_unlocker =
+        plan.dlc_ids.len() > 0 || plan.dlc_method.len() > 0 || plan.force_unlocker
+    s.record.pending_redeploy_fix_layer_ids = plan.extra_fix_ids.clone()
+    s.record.pending_redeploy_game_fix_id = if plan.online_fix_id.len() > 0 {
+        .Some(plan.online_fix_id.clone())
+    } else {
+        .None
+    }
+    // WPF persiste NotInstalled hasta completar la descarga; la
+    // cola representa el trabajo activo sin pisar ese estado.
+    s.record.status_code = 0
+    sync_surfaces_snapshot(mut s)
+}
+
+priv fn apply_surfaces(mut s: State, move msg: bluestar.gui.detail_surfaces.Msg) {
+    sync_surfaces_snapshot(mut s)
+    let effect = bluestar.gui.detail_surfaces.on(mut s.surfaces, move msg)
+    if effect.code.starts_with("host_required") {
+        s.surface_requests.push(effect.clone())
+    }
+    if effect.message.len() > 0 {
+        s.notice = effect.message.clone()
+    }
+    if s.surfaces.error.len() > 0 {
+        s.notice = s.surfaces.error.clone()
+    }
+    // Picker: abrir diálogo host con target=purpose para rutear la
+    // respuesta de vuelta a detail_surfaces.
+    if effect.code.starts_with("host_required:") && effect.selected.len() > 0 {
+        let picker_kind = effect.code[14..effect.code.len()].clone()
+        if picker_kind == "open_file" || picker_kind == "open_folder"
+            || picker_kind == "save_file" {
+            let purpose = effect.selected[0].clone()
+            let filter = match purpose {
+                "modpack_import" | "modpack_draft_import" => "*.zip;*.json"
+                "modpack_icon" => "*.png;*.jpg;*.jpeg;*.webp"
+                "shortcut_exe" => "*.exe"
+                _ => ""
+            }
+            open_dialog(mut s, bluestar.gui.dialogs.file_picker_dialog(
+                "file_picker", purpose, picker_kind, filter, false,
+            ))
+        }
+    }
+    record_effect(
+        mut s,
+        effect.kind.clone(),
+        effect.ok,
+        effect.code.clone(),
+        if effect.message.len() > 0 { effect.message.clone() } else { effect.kind.clone() },
+    )
 }
 
 /// Interpreta el resultado de un diálogo: lo confirmado que debe
@@ -541,21 +880,56 @@ priv fn open_install_dialog(mut s: State) {
 /// install confirmado encola en la cola real de descargas.
 priv fn apply_dialog(mut s: State, move msg: bluestar.gui.dialogs.Msg) {
     let effect = bluestar.gui.dialogs.on(mut s.dialog, move msg)
+    if effect.confirmed && (effect.code.starts_with("host_required")
+        || effect.code.starts_with("cancel_host_required")
+        || effect.code.starts_with("retry_host_required")) {
+        let host_effect = effect.clone()
+        if host_effect.target.len() == 0 {
+            host_effect.target = s.record.id.clone()
+        }
+        s.host_effects.push(host_effect)
+    }
+    if effect.kind == "file_picker" && effect.code.starts_with("host_required") {
+        s.host_effects.push(effect.clone())
+    }
     match effect.kind {
         "install" => {
             if effect.confirmed {
-                let outcome = s.queue.start(s.record.id, s.record.name)
-                let ok = outcome == .Enqueued || outcome == .Reused
-                if ok && status(s) == .NotInstalled {
-                    s.record.status_code = 1
+                if effect.install_plan is .Some(plan) {
+                    if effect.code == "prereqs_host_required" {
+                        // Plan registrado, diálogo sigue abierto en
+                        // fase prereqs; no encolar hasta done/host.
+                        s.install_plans.push(plan.clone())
+                        record_effect(
+                            mut s,
+                            "install",
+                            false,
+                            effect.code.clone(),
+                            "${t(s, "String_Install")}: ${s.record.name} (${effect.value}) ${effect.path} [${effect.selected.len()}]",
+                        )
+                    } else {
+                        apply_install_plan(mut s, plan.clone())
+                        let outcome = s.queue.start(s.record.id, s.record.name)
+                        let ok = outcome == .Enqueued || outcome == .Reused
+                        record_effect(
+                            mut s,
+                            "install",
+                            ok,
+                            "queue:${outcome}",
+                            "${t(s, "String_Install")}: ${s.record.name} (${effect.value}) ${effect.path} [${effect.selected.len()}]",
+                        )
+                    }
+                } else {
+                    let outcome = s.queue.start(s.record.id, s.record.name)
+                    let ok = outcome == .Enqueued || outcome == .Reused
+                    record_effect(
+                        mut s,
+                        "install",
+                        ok,
+                        "queue:${outcome}",
+                        "${t(s, "String_Install")}: ${s.record.name} (${effect.value}) ${effect.path} [${effect.selected.len()}]",
+                    )
                 }
-                record_effect(
-                    mut s,
-                    "install",
-                    ok,
-                    "queue:${outcome}",
-                    "${t(s, "String_Install")}: ${s.record.name} (${effect.value}) ${effect.path} [${effect.selected.len()}]",
-                )
             } else {
                 record_effect(mut s, "install", true, "cancelled", t(s, "String_Cancel"))
             }
@@ -588,7 +962,25 @@ priv fn apply_dialog(mut s: State, move msg: bluestar.gui.dialogs.Msg) {
         }
         "file_picker" => {
             if effect.code == "picked" {
-                s.notice = effect.path.clone()
+                // effect.target lleva purpose en file_picker_dialog
+                // cuando lo abrió apply_surfaces; si no, notice.
+                let routed = false
+                for known in [
+                    "modpack_import", "modpack_export", "modpack_icon",
+                    "modpack_draft_import", "export_destination", "shortcut_exe",
+                ] {
+                    if effect.target == known {
+                        routed = true
+                    }
+                }
+                if routed {
+                    apply_surfaces(mut s, .PickerPicked {
+                        purpose: effect.target.clone(),
+                        path: effect.path.clone(),
+                    })
+                } else {
+                    s.notice = effect.path.clone()
+                }
             } else if effect.code.starts_with("host_required") {
                 record_effect(
                     mut s,
@@ -795,11 +1187,7 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
             }
         }
         .OpenFolder => host_required(mut s, "open_folder", s.record.install_path.clone())
-        .CreateShortcuts => host_required(
-            mut s,
-            "create_shortcuts",
-            t(s, "String_CreateShortcutsTooltip"),
-        )
+        .CreateShortcuts => apply_surfaces(mut s, .OpenShortcuts)
         .OpenStorePage => {
             if s.record.app_id == 0 {
                 record_effect(
@@ -1002,17 +1390,8 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
             }
         }
         .BrowseMods => {
-            // Nexus when the game has a known domain, Steam
-            // Workshop otherwise; both are BLU-gated mod surfaces.
             if mods_gate(mut s, "mods_browse") {
-                let domain = bluestar.services.mods_online.nexus_known_domain(
-                    s.record.app_id,
-                )
-                if domain is .Some(found) {
-                    open_nexus(mut s, "mods_browse", found)
-                } else {
-                    open_workshop(mut s, "mods_browse")
-                }
+                apply_surfaces(mut s, .OpenBrowser)
             }
         }
         .DeployEmulator(id) => {
@@ -1081,7 +1460,7 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
             record_effect(mut s, "logs_clear", true, "cleared", t(s, "String_ClearLogsBtn"))
         }
         .CopyLogs => host_required(mut s, "logs_copy", t(s, "String_CopyLogsBtn"))
-        .ExportInstance => host_required(mut s, "export", t(s, "String_ExportInstanceBtn"))
+        .ExportInstance => apply_surfaces(mut s, .OpenExport)
         .UninstallGameFiles => {
             open_dialog(
                 mut s,
@@ -1109,6 +1488,22 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
             )
         }
         .Dialog(dialog_msg) => apply_dialog(mut s, move dialog_msg)
+        .Surfaces(surface_msg) => apply_surfaces(mut s, move surface_msg)
+        .CycleModsSort => {
+            s.mods_sort = match s.mods_sort {
+                "name" => "status"
+                "status" => "source"
+                "source" => "size"
+                _ => "name"
+            }
+            record_effect(
+                mut s,
+                "mods_sort",
+                true,
+                s.mods_sort.clone(),
+                "${t(s, "String_SortBy")}: ${s.mods_sort}",
+            )
+        }
         .Back => {
             // Leaving Detail settles the WebView panel first so the
             // native surface never outlives its screen (Escape
@@ -1337,7 +1732,45 @@ priv fn overview_tab(mut v: ui.View<Msg>, s: State) {
             if metadata.release_date is .Some(release) {
                 fact_row(mut v, t(s, "String_ReleaseDate"), release)
             }
-            if metadata.screenshots.len() > 0 {
+            if s.screenshot_images.len() > 0 {
+                v.text(
+                    "screenshots-title",
+                    t_or(s, "String_Screenshots", "Screenshots"),
+                    v.style(ui.Style {
+                        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD),
+                    }),
+                )
+                v.row("screenshots", ui.Box { gap: 8.0 }) { mut v =>
+                    let shown = if s.screenshot_images.len() > 4 {
+                        4
+                    } else {
+                        s.screenshot_images.len()
+                    }
+                    for i in 0..shown {
+                        v.image(
+                            "screenshot-${i}",
+                            ui.Size { w: 160.0, h: 90.0 },
+                            s.screenshot_images[i],
+                        )
+                    }
+                }
+            } else if s.screenshots_loading {
+                fact_row(
+                    mut v,
+                    t_or(s, "String_Screenshots", "Screenshots"),
+                    t_or(
+                        s,
+                        "String_ExploreLoadingCatalog",
+                        "Loading screenshots…",
+                    ),
+                )
+            } else if s.screenshots_notice.len() > 0 {
+                fact_row(
+                    mut v,
+                    t_or(s, "String_Screenshots", "Screenshots"),
+                    s.screenshots_notice,
+                )
+            } else if metadata.screenshots.len() > 0 {
                 fact_row(mut v, "Screenshots", "${metadata.screenshots.len()}")
             }
         } else {
@@ -1463,6 +1896,20 @@ priv fn dlcs_tab(mut v: ui.View<Msg>, s: State) {
 
 priv fn mods_tab(mut v: ui.View<Msg>, s: State) {
     v.col("tab-mods", ui.Box { gap: 10.0 }) { mut v =>
+        v.scope(
+            "modpack-shelf",
+            |move m: bluestar.gui.detail_surfaces.Msg| -> Msg { .Surfaces(move m) },
+            |mut v| {
+                bluestar.gui.detail_surfaces.draw_modpack_shelf(s.surfaces, mut v)
+            },
+        )
+        v.row("mods-toolbar", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.button(
+                "mods-sort",
+                "${t(s, "String_SortBy")}: ${s.mods_sort}",
+                .CycleModsSort,
+            )
+        }
         v.field(
             "mod-search",
             t(s, "String_Search"),
@@ -1478,7 +1925,28 @@ priv fn mods_tab(mut v: ui.View<Msg>, s: State) {
             )
         }
         let needle = std.text.ascii_lower_str(s.mod_query.trim())
-        for mod in s.mods {
+        let ordered_mods = s.mods.clone()
+        for i in 0..ordered_mods.len() {
+            for j in 0..ordered_mods.len() {
+                if j + 1 < ordered_mods.len() {
+                    let a = ordered_mods[j].clone()
+                    let b = ordered_mods[j + 1].clone()
+                    let swap = match s.mods_sort {
+                        "status" => !a.is_enabled && b.is_enabled
+                        "source" => std.text.ascii_lower_str(a.source.provider)
+                            > std.text.ascii_lower_str(b.source.provider)
+                        "size" => a.files.len() < b.files.len()
+                        _ => std.text.ascii_lower_str(a.name)
+                            > std.text.ascii_lower_str(b.name)
+                    }
+                    if swap {
+                        ordered_mods[j] = b.clone()
+                        ordered_mods[j + 1] = a.clone()
+                    }
+                }
+            }
+        }
+        for mod in ordered_mods {
             if needle.len() == 0
                 || std.text.ascii_lower_str(mod.name).contains(needle) {
                 v.row("mod-${mod.id}", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
@@ -1698,6 +2166,13 @@ pub fn draw(mut v: ui.View<Msg>, s: State) {
         |move m: bluestar.gui.dialogs.Msg| -> Msg { .Dialog(move m) },
         |mut v| {
             bluestar.gui.dialogs.draw(s.dialog, mut v)
+        },
+    )
+    v.scope(
+        "detail-surfaces",
+        |move m: bluestar.gui.detail_surfaces.Msg| -> Msg { .Surfaces(move m) },
+        |mut v| {
+            bluestar.gui.detail_surfaces.draw(s.surfaces, mut v)
         },
     )
 }
@@ -1940,7 +2415,7 @@ test "detail emulator and settings actions record structured effects" {
     assert !s.webview_open
 }
 
-test "detail webview mod surfaces are BLU gated and browse picks nexus or workshop" {
+test "detail mod surfaces are BLU gated, browse native, webview workshop nexus" {
     // Without BLU every mod surface refuses and nothing opens.
     let free = fixture_state("en", false)
     for effect in [
@@ -1954,11 +2429,19 @@ test "detail webview mod surfaces are BLU gated and browse picks nexus or worksh
     }
     assert !free.webview_open
     assert free.webview_request_seq == 0
-    // Member, unknown Nexus domain for the fixture AppID: Workshop.
+    // Member: BrowseMods abre el navegador nativo vía P.
     let member = fixture_state("en", true)
     let browse = on(mut member, .BrowseMods)
     assert browse.ok
-    assert browse.code == "webview_open_requested"
+    assert browse.code == "browser_open"
+    assert member.surfaces.browser_open
+    assert !member.webview_open
+    let _ = on(mut member, .Surfaces(.CloseBrowser))
+    assert !member.surfaces.browser_open
+    // Workshop/Nexus WebView siguen en sus botones propios.
+    let workshop = on(mut member, .OpenWorkshopPage)
+    assert workshop.ok
+    assert workshop.code == "webview_open_requested"
     assert member.webview_open
     assert member.webview_surface == "workshop"
     assert member.webview_url.contains("999001")
@@ -1970,9 +2453,9 @@ test "detail webview mod surfaces are BLU gated and browse picks nexus or worksh
     assert reload.ok
     assert member.webview_command == "reload"
     assert member.webview_command_seq == 2
-    // Known Nexus domain: BrowseMods and OpenNexusPage go Nexus.
+    // Known Nexus domain: OpenNexusPage goes Nexus.
     member.record.app_id = 489830
-    let nexus = on(mut member, .BrowseMods)
+    let nexus = on(mut member, .OpenNexusPage)
     assert nexus.ok
     assert member.webview_surface == "nexus"
     assert member.webview_game_domain == "skyrimspecialedition"
@@ -2023,4 +2506,31 @@ test "detail install and delete open modal dialogs instead of host stubs" {
     let _ = on(mut s, .Dialog(.Close))
     assert !bluestar.gui.dialogs.is_open(s.dialog)
     assert s.notice.len() > 0
+}
+
+test "detail surfaces export shortcuts and install plan integrate" {
+    let s = fixture_state("es", true)
+    s.install_base_dir = "/games"
+    s.separator = "/"
+    sync_surfaces_snapshot(mut s)
+    let export_open = on(mut s, .ExportInstance)
+    assert export_open.ok && s.surfaces.export_open
+    let _ = on(mut s, .Surfaces(.CancelExport))
+    let shortcuts_open = on(mut s, .CreateShortcuts)
+    assert shortcuts_open.ok && s.surfaces.shortcut_open
+    let _ = on(mut s, .Surfaces(.CancelShortcuts))
+    // Install completo: plan aplicado al record, cola encolada y
+    // estado persistido NotInstalled hasta completar descarga.
+    s.record.status_code = 0
+    s.record.install_path = ""
+    s.disclaimer_accepted = true
+    let opened_install = on(mut s, .PrimaryAction)
+    assert opened_install.code == "install_dialog_opened"
+    assert bluestar.gui.dialogs.is_open(s.dialog)
+    let confirmed = on(mut s, .Dialog(.SelectAction(0)))
+    assert confirmed.kind == "install"
+    assert s.install_plans.len() == 1
+    assert s.record.install_path.contains("/games/")
+    assert s.record.status_code == 0
+    assert s.queue.get(s.record.id) is .Some(_)
 }

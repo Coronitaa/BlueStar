@@ -287,6 +287,8 @@ pub enum Msg {
     CycleLayout { reverse: bool }
     CycleAccent { reverse: bool }
     CycleSecondary { reverse: bool }
+    SetAccentColour { id: str }
+    SetSecondaryColour { id: str }
     CyclePreset { reverse: bool }
     CycleColumns { reverse: bool }
     CycleDownloadSpeed { reverse: bool }
@@ -1010,6 +1012,38 @@ priv fn apply_secondary(mut s: State, reverse: bool) -> Vec<Effect> {
     appearance_effects(s, "secondary")
 }
 
+priv fn apply_accent_id(mut s: State, id: str) -> Vec<Effect> {
+    for colour in bluestar.core.appearance.appearance_colours() {
+        if colour.id == id {
+            if !s.member && bluestar.core.appearance.accent_requires_blu(colour.id) {
+                return blocked(mut s, "accent", colour.id)
+            }
+            set_style_colours(mut s, .Some(colour.hex.clone()), .None)
+            refresh_theme(mut s)
+            s.notice = ""
+            return appearance_effects(s, "accent")
+        }
+    }
+    s.notice = fb(s, "Unknown colour.", "Color desconocido.")
+    [.Notice { code: "unknown_colour", message: s.notice.clone() }]
+}
+
+priv fn apply_secondary_id(mut s: State, id: str) -> Vec<Effect> {
+    for colour in bluestar.core.appearance.appearance_colours() {
+        if colour.id == id {
+            if !s.member && bluestar.core.appearance.secondary_requires_blu(colour.id) {
+                return blocked(mut s, "secondary", colour.id)
+            }
+            set_style_colours(mut s, .None, .Some(colour.hex.clone()))
+            refresh_theme(mut s)
+            s.notice = ""
+            return appearance_effects(s, "secondary")
+        }
+    }
+    s.notice = fb(s, "Unknown colour.", "Color desconocido.")
+    [.Notice { code: "unknown_colour", message: s.notice.clone() }]
+}
+
 priv fn apply_preset(mut s: State, reverse: bool) -> Vec<Effect> {
     let presets = bluestar.core.appearance.appearance_presets()
     let current = preset_for_theme(s)
@@ -1201,6 +1235,8 @@ priv fn apply_msg(mut s: State, move msg: Msg) -> Vec<Effect> {
         .CycleLayout { reverse } => effects = apply_layout(mut s, reverse)
         .CycleAccent { reverse } => effects = apply_accent(mut s, reverse)
         .CycleSecondary { reverse } => effects = apply_secondary(mut s, reverse)
+        .SetAccentColour { id } => effects = apply_accent_id(mut s, id)
+        .SetSecondaryColour { id } => effects = apply_secondary_id(mut s, id)
         .CyclePreset { reverse } => effects = apply_preset(mut s, reverse)
         .CycleColumns { reverse } => effects = cycle_columns(mut s, reverse)
         .CycleDownloadSpeed { reverse } => effects = cycle_speed(mut s, reverse)
@@ -1712,4 +1748,19 @@ test "settings gui host actions and directory set are honest" {
     let refreshed = refresh(mut locked, saved, true)
     assert has_kind(refreshed, "theme_changed")
     assert locked.theme.style_id == "neon"
+}
+
+test "settings gui set accent and secondary colour by id with BLU gate" {
+    let free = fixture_state("en", false)
+    let blocked = on(mut free, .SetAccentColour { id: "pink" })
+    assert has_kind(blocked, "blocked_blu")
+    let member = fixture_state("es", true)
+    let applied = on(mut member, .SetAccentColour { id: "pink" })
+    assert has_kind(applied, "theme_changed")
+    assert member.theme.primary == "#F472B6"
+    let secondary = on(mut member, .SetSecondaryColour { id: "gold" })
+    assert has_kind(secondary, "theme_changed")
+    assert member.theme.secondary == "#FACC15"
+    let unknown = on(mut member, .SetAccentColour { id: "nope" })
+    assert has_kind(unknown, "notice")
 }

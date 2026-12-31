@@ -1,0 +1,1217 @@
+/// Explore online surfaces (vía Q): Steam store-list fetching and
+/// parsing, merge with the local catalog without losing Steam's
+/// ranking, appdetails screenshots/capsule fetching, and bounded
+/// remote-image caching for covers/screenshots.
+///
+/// The store contract mirrors .NET `SteamSearchQuery.ToUrl()` +
+/// `SteamCatalogSearchService.ParseRows`: curated pools are fetched
+/// with `filter=<token>` and *no* `sort_by` (sending one breaks the
+/// curated ranking), the JSON envelope carries `results_html`, and
+/// each row's app id/tags/descriptors/platforms/price/review are
+/// parsed from that markup. Anything the markup does not state stays
+/// unset; local catalog enrichment fills the rest, and rows absent
+/// from `catalog.db` are synthesized from the online row instead of
+/// being dropped.
+///
+/// Network policy is the caller's reactor, wired strict at the GUI
+/// entry (`allow_http:false, allow_private_ips:false`, TLS AWS-LC):
+/// this module never relaxes it. In the migration VM the fake-IP DNS
+/// can therefore make live fetches fail; callers surface that as an
+/// honest fallback notice, never as fabricated rows.
+namespace bluestar.services.explore_online
+
+pub const STORE_PAGE_COUNT: u64 = 200
+pub const STORE_TIMEOUT_MS: u64 = 12000
+pub const STORE_MAX_BYTES: u64 = 8388608
+pub const DETAILS_MAX_BYTES: u64 = 2097152
+pub const IMAGE_MAX_BYTES: u64 = 8388608
+
+/// One parsed store-search row, in Steam's ranking order.
+pub struct StoreRow {
+    pub app_id: u64 = 0
+    pub name: str = ""
+    pub app_type: str = "game"
+    pub header_image_url: str = ""
+    pub price_text: Option<str> = .None
+    pub original_price_text: Option<str> = .None
+    pub discount_percent: i64 = 0
+    pub release_date_text: Option<str> = .None
+    pub review_percent: Option<i64> = .None
+    pub review_count: Option<i64> = .None
+    pub has_windows: bool = true
+    pub has_mac: bool = false
+    pub has_linux: bool = false
+    pub is_nsfw: bool = false
+    pub tag_ids: Vec<i64> = []
+}
+
+/// Parsed store-search envelope. `error` is empty only for a usable
+/// page; rate-limit shapes (429/403, HTML/empty body, missing
+/// `results_html`) set `rate_limited` so the host can cool down
+/// instead of retrying immediately.
+pub struct StorePage {
+    pub rows: Vec<StoreRow> = []
+    pub total_count: i64 = 0
+    pub rate_limited: bool = false
+    pub error: str = ""
+}
+
+/// Result of loading one Explore list: online rows merged with the
+/// local catalog when the fetch worked, otherwise the local top page
+/// as an explicitly-labelled fallback (`online == false` + `error`).
+pub struct StoreLoad {
+    pub apps: Vec<bluestar.catalog.CatalogApp> = []
+    pub total_count: i64 = 0
+    pub online: bool = false
+    pub rate_limited: bool = false
+    pub error: str = ""
+}
+
+pub fn valid_store_list(token: Option<str>) -> bool {
+    match token {
+        .None => true
+        .Some(value) => value == "popularnew"
+            || value == "globaltopsellers"
+            || value == "comingsoon"
+    }
+}
+
+priv fn find_opt(text: str, needle: str) -> Option<u64> {
+    try { .Some(text.find(needle)?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn find_from(text: str, needle: str, from: u64) -> Option<u64> {
+    if from >= text.len() {
+        return .None
+    }
+    let rest = text[from..text.len()].clone()
+    match find_opt(rest, needle) {
+        .Some(at) => .Some(from + at)
+        .None => .None
+    }
+}
+
+priv fn last_find_before(text: str, needle: str, before: u64) -> Option<u64> {
+    let found: Option<u64> = .None
+    let cursor: u64 = 0
+    loop {
+        match find_from(text, needle, cursor) {
+            .Some(at) => {
+                if at >= before {
+                    break
+                }
+                found = .Some(at)
+                cursor = at + needle.len()
+            }
+            .None => break
+        }
+    }
+    found
+}
+
+priv fn lower(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+priv fn contains_ci(text: str, needle: str) -> bool {
+    lower(text).contains(lower(needle))
+}
+
+/// Store-search request for one curated pool. No `sort_by` is sent:
+/// curated lists keep Steam's intrinsic ranking and any user sort is
+/// applied locally by Explore, exactly like .NET `SearchPipeline`.
+pub fn store_list_request(
+    token: str,
+    start: u64,
+    count: u64,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    bluestar.downloads.manifests.HttpRequestSpec {
+        method: "GET",
+        url: "https://store.steampowered.com/search/results/?query=&category1=998%2C994&filter=${bluestar.downloads.ingest_http.url_encode(token)}&start=${start}&count=${count}&l=english&cc=US&infinite=1&json=1",
+        headers: [
+            ("User-Agent", "BlueStar/1.9.1"),
+            ("Accept", "application/json"),
+        ],
+        body: .None,
+    }
+}
+
+priv fn hex_value(byte: u8) -> Option<u64> {
+    if byte >= 48 && byte <= 57 {
+        return .Some((byte - 48).to_u64())
+    }
+    if byte >= 65 && byte <= 70 {
+        return .Some((byte - 55).to_u64())
+    }
+    if byte >= 97 && byte <= 102 {
+        return .Some((byte - 87).to_u64())
+    }
+    .None
+}
+
+priv fn json_unicode_escape(text: str, at: u64) -> Option<(u64, u64)> {
+    // `at` points just after `\u`; returns (scalar, bytes consumed).
+    if at + 4 > text.len() {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..4 {
+        match hex_value(text.byte(at + i)) {
+            .Some(digit) => value = value * 16 + digit
+            .None => return .None
+        }
+    }
+    if value >= 55296 && value <= 56319 {
+        // High surrogate: only valid with a following low surrogate.
+        if at + 10 <= text.len()
+            && text.byte(at + 4) == 92
+            && text.byte(at + 5) == 117 {
+            let low: u64 = 0
+            for i in 0..4 {
+                match hex_value(text.byte(at + 6 + i)) {
+                    .Some(digit) => low = low * 16 + digit
+                    .None => return .None
+                }
+            }
+            if low >= 56320 && low <= 57343 {
+                return .Some((
+                    65536 + (value - 55296) * 1024 + (low - 56320),
+                    10,
+                ))
+            }
+        }
+        return .None
+    }
+    if value >= 56320 && value <= 57343 {
+        return .None
+    }
+    .Some((value, 4))
+}
+
+/// Extracts one JSON string field from a flat envelope without
+/// building a JSON tree for a multi-megabyte `results_html` value.
+/// Returns `None` when the field is absent or not a string.
+priv fn json_string_field(body: str, key: str) -> Option<str> {
+    let marker = "\"${key}\""
+    let key_at = find_opt(body, marker) ?? return .None
+    let colon = find_from(body, ":", key_at + marker.len()) ?? return .None
+    let cursor = colon + 1
+    loop {
+        if cursor >= body.len() {
+            return .None
+        }
+        let byte = body.byte(cursor)
+        if byte == 32 || byte == 9 || byte == 10 || byte == 13 {
+            cursor += 1
+        } else {
+            break
+        }
+    }
+    if body.byte(cursor) != 34 {
+        return .None
+    }
+    cursor += 1
+    let out = ""
+    loop {
+        if cursor >= body.len() {
+            return .None
+        }
+        let byte = body.byte(cursor)
+        if byte == 34 {
+            return .Some(out.clone())
+        }
+        if byte == 92 {
+            if cursor + 1 >= body.len() {
+                return .None
+            }
+            let escaped = body.byte(cursor + 1)
+            cursor += 2
+            match escaped {
+                34 => out.push("\"")
+                92 => out.push("\\")
+                47 => out.push("/")
+                98 => out.push_byte(8)
+                102 => out.push_byte(12)
+                110 => out.push("\n")
+                114 => out.push("\r")
+                116 => out.push("\t")
+                117 => {
+                    match json_unicode_escape(body, cursor) {
+                        .Some((scalar, used)) => {
+                            out.push_char(std.text.Char(scalar.to_u32()))
+                            cursor += used
+                        }
+                        .None => return .None
+                    }
+                }
+                _ => return .None
+            }
+        } else {
+            // Copy one UTF-8 scalar by bytes: slicing at ASCII
+            // delimiters above keeps boundaries valid, and raw
+            // bytes are appended through a one-byte slice.
+            out.push(body[cursor..cursor + 1])
+            cursor += 1
+        }
+    }
+}
+
+priv fn json_i64_field(body: str, key: str) -> Option<i64> {
+    let marker = "\"${key}\""
+    let key_at = find_opt(body, marker) ?? return .None
+    let colon = find_from(body, ":", key_at + marker.len()) ?? return .None
+    let cursor = colon + 1
+    loop {
+        if cursor >= body.len() {
+            return .None
+        }
+        let byte = body.byte(cursor)
+        if byte == 32 || byte == 9 || byte == 10 || byte == 13 {
+            cursor += 1
+        } else {
+            break
+        }
+    }
+    let start = cursor
+    if cursor < body.len() && body.byte(cursor) == 45 {
+        cursor += 1
+    }
+    let digits = cursor
+    loop {
+        if cursor >= body.len() {
+            break
+        }
+        let byte = body.byte(cursor)
+        if byte < 48 || byte > 57 {
+            break
+        }
+        cursor += 1
+    }
+    if cursor == digits {
+        return .None
+    }
+    bluestar.storage.parse_decimal_i64(body[start..cursor].clone())
+}
+
+priv fn html_decode(text: str) -> str {
+    let out = ""
+    let cursor: u64 = 0
+    loop {
+        if cursor >= text.len() {
+            break
+        }
+        if text.byte(cursor) == 38 {
+            let semi = find_from(text, ";", cursor)
+            if semi is .Some(end) && end > cursor && end - cursor <= 12 {
+                let entity = text[cursor + 1..end].clone()
+                let decoded: Option<str> = match lower(entity) {
+                    "amp" => .Some("&")
+                    "lt" => .Some("<")
+                    "gt" => .Some(">")
+                    "quot" => .Some("\"")
+                    "apos" => .Some("'")
+                    "nbsp" => .Some(" ")
+                    _ => .None
+                }
+                if decoded is .Some(value) {
+                    out.push(value)
+                    cursor = end + 1
+                    continue
+                }
+                if entity.starts_with("#x") || entity.starts_with("#X") {
+                    let value: u64 = 0
+                    let valid = entity.len() > 2
+                    for i in 2..entity.len() {
+                        match hex_value(entity.byte(i)) {
+                            .Some(digit) => value = value * 16 + digit
+                            .None => valid = false
+                        }
+                    }
+                    if valid && value > 0 && value < 1114112 {
+                        out.push_char(std.text.Char(value.to_u32()))
+                        cursor = end + 1
+                        continue
+                    }
+                } else if entity.starts_with("#") {
+                    match bluestar.storage.parse_decimal_u64(
+                        entity[1..entity.len()].clone(),
+                    ) {
+                        .Some(value) => {
+                            if value > 0 && value < 1114112 {
+                                out.push_char(std.text.Char(value.to_u32()))
+                                cursor = end + 1
+                                continue
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        }
+        out.push(text[cursor..cursor + 1])
+        cursor += 1
+    }
+    move out
+}
+
+priv fn strip_tags(text: str) -> str {
+    let out = ""
+    let in_tag = false
+    let cursor: u64 = 0
+    loop {
+        if cursor >= text.len() {
+            break
+        }
+        let byte = text.byte(cursor)
+        if byte == 60 {
+            in_tag = true
+        } else if byte == 62 {
+            in_tag = false
+        } else if !in_tag {
+            out.push(text[cursor..cursor + 1])
+        }
+        cursor += 1
+    }
+    html_decode(out).trim().clone()
+}
+
+/// Text inside the first element whose markup contains `marker`
+/// (a class name), up to its closing tag.
+priv fn class_text(body: str, marker: str) -> Option<str> {
+    let at = find_opt(body, marker) ?? return .None
+    let open_end = find_from(body, ">", at) ?? return .None
+    let close = find_from(body, "<", open_end + 1) ?? return .None
+    let text = strip_tags(body[open_end + 1..close].clone())
+    if text.len() == 0 {
+        return .None
+    }
+    .Some(text)
+}
+
+priv fn attr_value(text: str, name: str) -> Option<str> {
+    for quote in ["\"", "'"] {
+        let marker = "${name}=${quote}"
+        if find_opt(text, marker) is .Some(at) {
+            let start = at + marker.len()
+            let end = find_from(text, quote, start) ?? return .None
+            return .Some(html_decode(text[start..end].clone()))
+        }
+    }
+    .None
+}
+
+priv fn int_list_attr(attrs: str, name: str) -> Vec<i64> {
+    let values: Vec<i64> = []
+    let raw = attr_value(attrs, name) ?? return values
+    let inner = raw.trim()
+    if inner.starts_with("[") && inner.ends_with("]") && inner.len() >= 2 {
+        inner = inner[1..inner.len() - 1].clone()
+    }
+    for part in inner.split(",") {
+        match bluestar.storage.parse_decimal_i64(part.trim()) {
+            .Some(value) => values.push(value)
+            .None => {}
+        }
+    }
+    move values
+}
+
+priv fn digits_only_i64(text: str) -> Option<i64> {
+    let digits = ""
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte >= 48 && byte <= 57 {
+            digits.push_byte(byte)
+        }
+    }
+    if digits.len() == 0 {
+        return .None
+    }
+    bluestar.storage.parse_decimal_i64(digits)
+}
+
+priv fn parse_review(mut row: StoreRow, body: str) {
+    let tip = attr_value(body, "data-tooltip-html") ?? return
+    let parts = tip.split("<br>")
+    if parts.len() < 2 {
+        return
+    }
+    let line = parts[1].clone()
+    let pct_at = find_opt(line, "%") ?? return
+    row.review_percent = bluestar.storage.parse_decimal_i64(
+        line[0..pct_at].trim(),
+    )
+    if pct_at + 1 < line.len() {
+        // `88% of the 1,234 user reviews ...`: first number after %.
+        let rest = line[pct_at + 1..line.len()].clone()
+        let cursor: u64 = 0
+        loop {
+            if cursor >= rest.len() {
+                break
+            }
+            let byte = rest.byte(cursor)
+            if byte >= 48 && byte <= 57 {
+                let end = cursor
+                loop {
+                    if end >= rest.len() {
+                        break
+                    }
+                    let next = rest.byte(end)
+                    let grouped = (next >= 48 && next <= 57)
+                        || next == 44
+                        || next == 46
+                    if !grouped {
+                        break
+                    }
+                    end += 1
+                }
+                row.review_count = digits_only_i64(rest[cursor..end].clone())
+                break
+            }
+            cursor += 1
+        }
+    }
+}
+
+priv fn parse_store_row(
+    app_id: u64,
+    attrs: str,
+    body: str,
+) -> StoreRow {
+    let name = class_text(body, "class=\"title\"")
+        ?? class_text(body, "class='title'")
+        ?? "App ${app_id}"
+    let has_mac = contains_ci(body, "platform_img mac")
+    let has_linux = contains_ci(body, "platform_img linux")
+    let has_win = contains_ci(body, "platform_img win")
+    let capsule: Option<str> = .None
+    if find_opt(body, "search_capsule") is .Some(at) {
+        let tail = body[at..body.len()].clone()
+        capsule = attr_value(tail, "src")
+    }
+    let header = match capsule {
+        .Some(url) => {
+            if url.trim().len() > 0 {
+                url.trim().clone()
+            } else {
+                "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${app_id}/header.jpg"
+            }
+        }
+        .None => "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${app_id}/header.jpg"
+    }
+    let desc_ids = int_list_attr(attrs, "data-ds-descids")
+    let is_nsfw = desc_ids.contains(3) || desc_ids.contains(4)
+    let row = StoreRow {
+        app_id: app_id,
+        name: name,
+        app_type: if contains_ci(body, "for this software") {
+            "software"
+        } else {
+            "game"
+        },
+        header_image_url: header,
+        price_text: class_text(body, "discount_final_price"),
+        original_price_text: class_text(body, "discount_original_price"),
+        release_date_text: class_text(body, "search_released"),
+        has_windows: has_win || (!has_mac && !has_linux),
+        has_mac: has_mac,
+        has_linux: has_linux,
+        is_nsfw: is_nsfw,
+        tag_ids: int_list_attr(attrs, "data-ds-tagids"),
+    }
+    if class_text(body, "discount_pct") is .Some(pct) {
+        row.discount_percent = digits_only_i64(pct) ?? 0
+    }
+    parse_review(mut row, body)
+    move row
+}
+
+/// Parses one store-search response. Status/HTML/missing-envelope
+/// shapes are classified like .NET: 429/403 and HTML/empty payloads
+/// are temporary rate limits, other non-2xx are plain errors, and a
+/// usable envelope with zero rows is an honest empty page.
+pub fn parse_store_search(status: u64, body: str) -> StorePage {
+    if status == 429 || status == 403 {
+        return StorePage {
+            rate_limited: true,
+            error: "Steam store rate limited the request (HTTP ${status}).",
+        }
+    }
+    if status < 200 || status >= 300 {
+        return StorePage {
+            error: "Steam store answered HTTP ${status}.",
+        }
+    }
+    let trimmed = body.trim()
+    if trimmed.len() == 0 || trimmed.starts_with("<") {
+        return StorePage {
+            rate_limited: true,
+            error: "Steam store returned HTML/empty instead of JSON (temporary rate limit).",
+        }
+    }
+    let html = json_string_field(body, "results_html")
+    if html is .None {
+        return StorePage {
+            rate_limited: true,
+            error: "Steam store response had no results_html (temporary rate limit).",
+        }
+    }
+    let markup = html ?? ""
+    let rows: Vec<StoreRow> = []
+    let seen: Vec<u64> = []
+    let cursor: u64 = 0
+    loop {
+        let marker_at = find_from(markup, "data-ds-appid=\"", cursor)
+        if marker_at is .None {
+            break
+        }
+        let at = marker_at ?? markup.len()
+        let id_start = at + "data-ds-appid=\"".len()
+        let id_end = id_start
+        loop {
+            if id_end >= markup.len() {
+                break
+            }
+            let byte = markup.byte(id_end)
+            if byte < 48 || byte > 57 {
+                break
+            }
+            id_end += 1
+        }
+        cursor = id_end
+        if id_end == id_start {
+            continue
+        }
+        let app_id = bluestar.storage.parse_decimal_u64(
+            markup[id_start..id_end].clone(),
+        ) ?? 0
+        if app_id == 0 || seen.contains(app_id) {
+            continue
+        }
+        let open_end = find_from(markup, ">", id_end)
+        if open_end is .None {
+            break
+        }
+        let tag_end = open_end ?? markup.len()
+        let close_at = find_from(markup, "</a>", tag_end)
+        if close_at is .None {
+            break
+        }
+        let body_end = close_at ?? markup.len()
+        let anchor_at = last_find_before(markup, "<a", at) ?? at
+        let attrs = markup[anchor_at..tag_end].clone()
+        let row_body = markup[tag_end + 1..body_end].clone()
+        seen.push(app_id)
+        rows.push(parse_store_row(app_id, attrs, row_body))
+        cursor = body_end + 4
+    }
+    StorePage {
+        rows: rows,
+        total_count: json_i64_field(body, "total_count") ?? 0,
+    }
+}
+
+priv fn synthesized_app(row: StoreRow) -> bluestar.catalog.CatalogApp {
+    bluestar.catalog.CatalogApp {
+        app_id: row.app_id,
+        name: row.name.clone(),
+        normalized_name: bluestar.catalog.normalize_name(row.name),
+        compact_name: bluestar.catalog.compact_key(row.name),
+        app_type: row.app_type.clone(),
+        last_modified: 0,
+        price_change_number: 0,
+        review_percent: row.review_percent,
+        review_count: row.review_count,
+        positive_reviews: .None,
+        negative_reviews: .None,
+        rating_updated_at: .None,
+        header_image_url: .Some(row.header_image_url.clone()),
+        price_text: row.price_text.clone(),
+        price_cents: bluestar.catalog.parse_price_cents(row.price_text),
+        discount_percent: row.discount_percent,
+        release_date_text: row.release_date_text.clone(),
+        release_date_utc: bluestar.catalog.parse_release_utc(
+            row.release_date_text,
+        ),
+        has_windows: row.has_windows,
+        has_mac: row.has_mac,
+        has_linux: row.has_linux,
+        is_nsfw: row.is_nsfw,
+        has_drm: false,
+        drm_name: .None,
+        has_anticheat: false,
+        anticheat_name: .None,
+        has_external_launcher: false,
+        launcher_name: .None,
+        has_account: false,
+        account_name: .None,
+        has_eula: false,
+        eula_name: .None,
+        dlc_count: .None,
+        storage_mb: .None,
+        min_ram_mb: .None,
+        rec_ram_mb: .None,
+        min_vram_mb: .None,
+        rec_vram_mb: .None,
+        min_cpu_score: .None,
+        rec_cpu_score: .None,
+        min_gpu_score: .None,
+        rec_gpu_score: .None,
+        steam_deck_compat: 0,
+        is_enriched: false,
+        tag_ids: row.tag_ids.clone(),
+    }
+}
+
+priv fn overlay_online(
+    mut app: bluestar.catalog.CatalogApp,
+    row: StoreRow,
+) -> bluestar.catalog.CatalogApp {
+    if row.name.trim().len() > 0 {
+        app.name = row.name.clone()
+        app.normalized_name = bluestar.catalog.normalize_name(row.name)
+        app.compact_name = bluestar.catalog.compact_key(row.name)
+    }
+    if row.app_type == "software" {
+        app.app_type = "software"
+    }
+    if row.header_image_url.trim().len() > 0 {
+        app.header_image_url = .Some(row.header_image_url.clone())
+    }
+    if row.price_text is .Some(_) {
+        app.price_text = row.price_text.clone()
+        app.price_cents = bluestar.catalog.parse_price_cents(row.price_text)
+    }
+    if row.discount_percent > 0 {
+        app.discount_percent = row.discount_percent
+    }
+    if row.release_date_text is .Some(_) {
+        app.release_date_text = row.release_date_text.clone()
+        app.release_date_utc = bluestar.catalog.parse_release_utc(
+            row.release_date_text,
+        )
+    }
+    if row.review_percent is .Some(_) {
+        app.review_percent = row.review_percent
+    }
+    if row.review_count is .Some(_) {
+        app.review_count = row.review_count
+    }
+    app.has_windows = row.has_windows
+    app.has_mac = row.has_mac
+    app.has_linux = row.has_linux
+    if row.is_nsfw {
+        app.is_nsfw = true
+    }
+    if row.tag_ids.len() > 0 {
+        app.tag_ids = row.tag_ids.clone()
+    }
+    app.clone()
+}
+
+/// Merges online rows with local catalog rows in Steam's order.
+/// Missing local rows are synthesized; `popularnew` drops releases
+/// older than 365 days when a date parses (upcoming/undated rows are
+/// kept), matching .NET `SearchPipeline`.
+pub fn merge_store_rows(
+    rows: Vec<StoreRow>,
+    local: Vec<bluestar.catalog.CatalogApp>,
+    token: Option<str>,
+    now_unix: i64,
+) -> Vec<bluestar.catalog.CatalogApp> {
+    let apps: Vec<bluestar.catalog.CatalogApp> = []
+    for row in rows {
+        let found: Option<bluestar.catalog.CatalogApp> = .None
+        for candidate in local {
+            if candidate.app_id == row.app_id {
+                found = .Some(candidate.clone())
+                break
+            }
+        }
+        let app = match found {
+            .Some(existing) => overlay_online(mut existing, row)
+            .None => synthesized_app(row)
+        }
+        if token == .Some("popularnew") {
+            let released: Option<i64> = match app.release_date_utc {
+                .Some(utc) => .Some(utc)
+                .None => bluestar.catalog.parse_release_utc(
+                    app.release_date_text,
+                )
+            }
+            if released is .Some(utc) && utc < now_unix - 365 * 86400 {
+                continue
+            }
+        }
+        apps.push(app)
+    }
+    move apps
+}
+
+/// Local top page by reviews (the whole-catalog list and the honest
+/// offline fallback). Empty when there is no catalog DB.
+pub fn local_top_apps(
+    app_data: str,
+    separator: str,
+    limit: u64,
+) -> Vec<bluestar.catalog.CatalogApp> needs { std.sys.Fs } {
+    if app_data.len() == 0 {
+        return []
+    }
+    let query = bluestar.catalog.default_query(0)
+    query.sort_by = "reviews"
+    query.descending = true
+    query.limit = limit.to_i64()
+    match (try bluestar.catalog.query(
+        bluestar.catalog.catalog_path(app_data, separator),
+        query,
+    )) {
+        .Ok(result) => result.items
+        .Err(_) => []
+    }
+}
+
+priv fn local_rows_for_ids(
+    app_data: str,
+    separator: str,
+    ids: Vec<u64>,
+) -> Vec<bluestar.catalog.CatalogApp> needs { std.sys.Fs } {
+    if app_data.len() == 0 || ids.len() == 0 {
+        return []
+    }
+    let query = bluestar.catalog.default_query(0)
+    query.restrict_to_app_ids = ids.clone()
+    // `downloads` + restrict preserves the caller's id order in the
+    // catalog SQL; merge re-orders by the online rows regardless.
+    query.sort_by = "downloads"
+    query.limit = ids.len().to_i64()
+    match (try bluestar.catalog.query(
+        bluestar.catalog.catalog_path(app_data, separator),
+        query,
+    )) {
+        .Ok(result) => result.items
+        .Err(_) => []
+    }
+}
+
+/// Loads one Explore list. `None` is the whole local catalog; a
+/// curated token fetches Steam (12 s, 8 MiB cap), merges with local
+/// enrichment and preserves ranking. Any fetch/parse failure returns
+/// the local top page with `online == false` and the reason, so the
+/// host can label the fallback instead of disguising it as the list.
+pub fn load_store_list(
+    token: Option<str>,
+    app_data: str,
+    separator: str,
+    now_unix: i64,
+) -> StoreLoad needs { std.sys.Fs, http.Client } {
+    if token is .None {
+        let apps = local_top_apps(app_data, separator, STORE_PAGE_COUNT)
+        return StoreLoad {
+            apps: apps.clone(),
+            total_count: apps.len().to_i64(),
+            online: false,
+        }
+    }
+    let list = token ?? ""
+    if !valid_store_list(token) {
+        let apps = local_top_apps(app_data, separator, STORE_PAGE_COUNT)
+        return StoreLoad {
+            apps: apps,
+            online: false,
+            error: "Unknown store list '${list}'; showing the local catalog.",
+        }
+    }
+    let fetched = match (try bluestar.downloads.transport.execute_spec_limited(
+        store_list_request(list, 0, STORE_PAGE_COUNT),
+        STORE_MAX_BYTES,
+        STORE_TIMEOUT_MS,
+    )) {
+        .Ok(result) => result
+        .Err(error) => {
+            let apps = local_top_apps(app_data, separator, STORE_PAGE_COUNT)
+            return StoreLoad {
+                apps: apps,
+                online: false,
+                error: "Store list '${list}' could not be fetched (${error.message}); showing the local catalog.",
+            }
+        }
+    }
+    let text = match (try fetched.text()) {
+        .Ok(value) => value
+        .Err(error) => {
+            let apps = local_top_apps(app_data, separator, STORE_PAGE_COUNT)
+            return StoreLoad {
+                apps: apps,
+                online: false,
+                error: "Store list '${list}' was not valid UTF-8 (${error.message}); showing the local catalog.",
+            }
+        }
+    }
+    let page = parse_store_search(fetched.status, text)
+    if page.error.len() > 0 {
+        let apps = local_top_apps(app_data, separator, STORE_PAGE_COUNT)
+        return StoreLoad {
+            apps: apps,
+            total_count: page.total_count,
+            online: false,
+            rate_limited: page.rate_limited,
+            error: "${page.error} Showing the local catalog.",
+        }
+    }
+    if page.rows.len() == 0 {
+        let apps = local_top_apps(app_data, separator, STORE_PAGE_COUNT)
+        return StoreLoad {
+            apps: apps,
+            total_count: page.total_count,
+            online: false,
+            error: "Store list '${list}' returned no rows; showing the local catalog.",
+        }
+    }
+    let ids: Vec<u64> = []
+    for row in page.rows {
+        ids.push(row.app_id)
+    }
+    let local = local_rows_for_ids(app_data, separator, ids)
+    StoreLoad {
+        apps: merge_store_rows(page.rows, local, token, now_unix),
+        total_count: page.total_count,
+        online: true,
+    }
+}
+
+/// Cover URL for a catalog row: stored header/capsule first, else
+/// the canonical Steam header the builder nulls out of snapshots.
+pub fn cover_url_for(app: bluestar.catalog.CatalogApp) -> str {
+    if app.header_image_url is .Some(url) && url.trim().len() > 0 {
+        return url.trim().clone()
+    }
+    bluestar.catalog.canonical_header_url(app.app_id)
+}
+
+priv fn parent_dir(path: str, separator: str) -> str {
+    let found: Option<u64> = .None
+    let cursor: u64 = 0
+    loop {
+        match find_from(path, separator, cursor) {
+            .Some(at) => {
+                found = .Some(at)
+                cursor = at + separator.len()
+            }
+            .None => break
+        }
+    }
+    match found {
+        .Some(at) => path[0..at].clone()
+        .None => ""
+    }
+}
+
+/// Deterministic cache path for a remote image. Covers reuse the
+/// Home cache layout (`<cache>/covers/<app_id>.jpg`); screenshots
+/// live beside it (`<cache>/screenshots/<app_id>-<index>.jpg`).
+pub fn image_cache_path(
+    cache_dir: str,
+    separator: str,
+    kind: str,
+    app_id: u64,
+    index: u64,
+) -> str {
+    if cache_dir.trim().len() == 0 || app_id == 0 {
+        return ""
+    }
+    let base = if cache_dir.ends_with(separator) {
+        cache_dir.clone()
+    } else {
+        "${cache_dir}${separator}"
+    }
+    if kind == "screenshot" {
+        return "${base}screenshots${separator}${app_id}-${index}.jpg"
+    }
+    "${base}covers${separator}${app_id}.jpg"
+}
+
+priv fn image_magic_ok(bytes: Vec<u8>) -> bool {
+    if bytes.len() >= 3
+        && bytes[0] == 255
+        && bytes[1] == 216
+        && bytes[2] == 255 {
+        return true
+    }
+    bytes.len() >= 8
+        && bytes[0] == 137
+        && bytes[1] == 80
+        && bytes[2] == 78
+        && bytes[3] == 71
+        && bytes[4] == 13
+        && bytes[5] == 10
+        && bytes[6] == 26
+        && bytes[7] == 10
+}
+
+priv fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Fetches one remote image into the cache (or reads the cached
+/// copy), bounded by `max_bytes`. HTTPS only; the reactor's private
+/// -IP policy is never relaxed here. A cached/downloaded payload
+/// that is not JPEG/PNG magic is discarded instead of poisoning the
+/// cache; full decode validation stays with the GUI decoder.
+pub fn fetch_image_to_cache(
+    url: str,
+    path: str,
+    separator: str,
+    max_bytes: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs, http.Client } {
+    if path.len() == 0 || !lower(url.trim()).starts_with("https://") {
+        return .None
+    }
+    match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => {
+            if image_magic_ok(bytes) {
+                return .Some(bytes)
+            }
+            remove_file_quiet(path)
+        }
+        .Err(_) => {}
+    }
+    let parent = parent_dir(path, separator)
+    if parent.len() > 0 {
+        let _ = try std.sys.Fs.make_dir_all(parent)
+    }
+    let spec = bluestar.downloads.manifests.HttpRequestSpec {
+        method: "GET",
+        url: url.trim().clone(),
+        headers: [("User-Agent", "BlueStar/1.9.1"), ("Accept", "image/*")],
+        body: .None,
+    }
+    let downloaded = match (try bluestar.downloads.transport.download_to_file(
+        spec,
+        path,
+        max_bytes,
+    )) {
+        .Ok(result) => result
+        .Err(_) => return .None
+    }
+    if downloaded.status < 200 || downloaded.status >= 300 {
+        return .None
+    }
+    match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => {
+            if image_magic_ok(bytes) {
+                .Some(bytes)
+            } else {
+                remove_file_quiet(path)
+                .None
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+/// Appdetails load outcome for screenshots/capsule/developer/genres.
+pub struct DetailsLoad {
+    pub details: Option<bluestar.downloads.ingest_http.AppDetails> = .None
+    pub rate_limited: bool = false
+    pub error: str = ""
+}
+
+/// Fetches appdetails (12 s, 2 MiB cap). Rate-limit shapes are
+/// reported so the host can apply the .NET five-minute cooldown.
+pub fn fetch_app_details(
+    app_id: u64,
+) -> DetailsLoad needs { http.Client } {
+    if app_id == 0 {
+        return DetailsLoad { error: "No AppID for appdetails." }
+    }
+    let fetched = match (try bluestar.downloads.transport.execute_spec_limited(
+        bluestar.downloads.ingest_http.app_details_request(app_id),
+        DETAILS_MAX_BYTES,
+        STORE_TIMEOUT_MS,
+    )) {
+        .Ok(result) => result
+        .Err(error) => return DetailsLoad {
+            error: "Appdetails could not be fetched (${error.message}).",
+        }
+    }
+    let text = match (try fetched.text()) {
+        .Ok(value) => value
+        .Err(error) => return DetailsLoad {
+            error: "Appdetails was not valid UTF-8 (${error.message}).",
+        }
+    }
+    if bluestar.downloads.ingest_http.store_rate_limited(fetched.status, text) {
+        return DetailsLoad {
+            rate_limited: true,
+            error: "Steam store rate limited appdetails (HTTP ${fetched.status}).",
+        }
+    }
+    if fetched.status < 200 || fetched.status >= 300 {
+        return DetailsLoad {
+            error: "Appdetails answered HTTP ${fetched.status}.",
+        }
+    }
+    match bluestar.downloads.ingest_http.parse_app_details(text, app_id) {
+        .Some(details) => {
+            if details.success {
+                DetailsLoad { details: .Some(details) }
+            } else {
+                DetailsLoad {
+                    error: "Steam has no appdetails for AppID ${app_id}.",
+                }
+            }
+        }
+        .None => DetailsLoad {
+            error: "Appdetails response could not be parsed.",
+        }
+    }
+}
+
+/// Five-minute appdetails/store cooldown gate (`.NET` store gate).
+pub fn cooldown_active(until_unix: i64, now_unix: i64) -> bool {
+    until_unix > now_unix
+}
+
+pub fn cooldown_until(now_unix: i64) -> i64 {
+    now_unix + 300
+}
+
+priv fn fixture_store_body() -> str {
+    let html = "<a href=\"https://store.steampowered.com/app/730/\" data-ds-appid=\"730\" data-ds-tagids=\"[19,12095]\" data-ds-descids=\"[3]\"><div class=\"search_capsule\"><img src=\"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/730/capsule_231x87.jpg\"></div><span class=\"title\">Counter-Strike &amp; Friends</span><span class=\"platform_img win\"></span><span class=\"platform_img linux\"></span><div class=\"search_released\">Sep 27, 2023</div><span class=\"search_review_summary positive\" data-tooltip-html=\"Very Positive&lt;br&gt;88% of the 1,234 user reviews for this game are positive.\"></span><div class=\"discount_pct\">-50%</div><div class=\"discount_original_price\">$19.99</div><div class=\"discount_final_price\">$9.99</div></a>"
+    html.push("<a data-ds-appid=\"570\" data-ds-tagids=\"[19]\"><span class=\"title\">Old Game</span><div class=\"search_released\">Jul 9, 2013</div></a>")
+    html.push("<a data-ds-appid=\"730\"><span class=\"title\">Duplicate</span></a>")
+    "{\"results_html\":${std.json.encode<str>(html)},\"total_count\":42}"
+}
+
+test "store list request keeps curated ranking and parser reads rows" {
+    let request = store_list_request("popularnew", 0, 200)
+    assert request.url.contains("filter=popularnew")
+    assert request.url.contains("category1=998%2C994")
+    assert !request.url.contains("sort_by")
+    assert valid_store_list(.Some("comingsoon"))
+    assert !valid_store_list(.Some("topsellers"))
+
+    let page = parse_store_search(200, fixture_store_body())
+    assert page.error.len() == 0
+    assert page.total_count == 42
+    assert page.rows.len() == 2
+    assert page.rows[0].app_id == 730
+    assert page.rows[0].name == "Counter-Strike & Friends"
+    assert page.rows[0].header_image_url.contains("capsule_231x87")
+    assert page.rows[0].tag_ids == [19, 12095]
+    assert page.rows[0].is_nsfw
+    assert page.rows[0].has_windows && page.rows[0].has_linux
+    assert page.rows[0].review_percent == .Some(88)
+    assert page.rows[0].review_count == .Some(1234)
+    assert page.rows[0].discount_percent == 50
+    assert page.rows[0].price_text == .Some("$9.99")
+    assert page.rows[1].header_image_url.contains("/apps/570/header.jpg")
+    assert page.rows[1].has_windows
+
+    assert parse_store_search(429, "{}").rate_limited
+    assert parse_store_search(200, "<html>blocked</html>").rate_limited
+    assert parse_store_search(200, "{}").rate_limited
+    assert parse_store_search(500, "{}").error.contains("500")
+}
+
+test "store merge preserves order synthesizes and filters popularnew" {
+    let page = parse_store_search(200, fixture_store_body())
+    let now = bluestar.catalog.unix_from_civil(2026, 12, 31)
+    let merged = merge_store_rows(page.rows, [], .Some("globaltopsellers"), now)
+    assert merged.len() == 2
+    assert merged[0].app_id == 730 && merged[1].app_id == 570
+    assert merged[0].price_cents == .Some(999)
+    assert merged[0].release_date_utc
+        == .Some(bluestar.catalog.unix_from_civil(2023, 9, 27))
+    let popular = merge_store_rows(
+        page.rows,
+        [],
+        .Some("popularnew"),
+        bluestar.catalog.unix_from_civil(2024, 1, 1),
+    )
+    assert popular.len() == 1 && popular[0].app_id == 730
+    assert cover_url_for(merged[1]).contains("/apps/570/")
+}
+
+test "store load and details run against stub with honest fallback" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        http.ClientStubCtrl.on_get(
+            "/search/results/",
+            200,
+            fixture_store_body(),
+        )
+        let load = load_store_list(
+            .Some("globaltopsellers"),
+            "",
+            "/",
+            bluestar.catalog.unix_from_civil(2026, 12, 31),
+        )
+        assert load.online
+        assert load.apps.len() == 2
+        assert load.total_count == 42
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/search/results/", 429, "{}")
+        let blocked = load_store_list(
+            .Some("popularnew"),
+            "",
+            "/",
+            bluestar.catalog.unix_from_civil(2026, 12, 31),
+        )
+        assert !blocked.online && blocked.rate_limited
+        assert blocked.error.contains("local catalog")
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get(
+            "/api/appdetails",
+            200,
+            "{\"730\":{\"success\":true,\"data\":{\"name\":\"CS2\",\"developers\":[\"Valve\"],\"genres\":[{\"description\":\"Action\"}],\"header_image\":\"https://example/h.jpg\",\"capsule_image\":\"https://example/c.jpg\",\"screenshots\":[{\"path_full\":\"https://example/full.jpg\"}]}}}",
+        )
+        let details = fetch_app_details(730)
+        assert details.error.len() == 0
+        assert details.details is .Some(value)
+            && value.screenshots.len() == 1
+            && value.capsule_image == "https://example/c.jpg"
+        assert cooldown_active(cooldown_until(100), 200)
+        assert !cooldown_active(cooldown_until(100), 401)
+    }
+}
+
+test "remote image cache downloads validates and reuses" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        let jpeg: Vec<u8> = [255, 216, 255, 224, 0, 16, 74, 70, 73, 70, 0]
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/store_item_assets/steam/apps/730/header.jpg" },
+            200,
+            http.ClientHeaders.new(),
+            jpeg.clone(),
+        ))
+        let path = image_cache_path("/data/cache", "/", "cover", 730, 0)
+        assert path == "/data/cache/covers/730.jpg"
+        let first = fetch_image_to_cache(
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/730/header.jpg",
+            path,
+            "/",
+            IMAGE_MAX_BYTES,
+        )
+        assert first == .Some(jpeg.clone())
+        http.ClientStubCtrl.clear_routes()
+        let cached = fetch_image_to_cache(
+            "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/730/header.jpg",
+            path,
+            "/",
+            IMAGE_MAX_BYTES,
+        )
+        assert cached == .Some(jpeg)
+        assert fetch_image_to_cache(
+            "http://example.invalid/header.jpg",
+            "/data/cache/covers/570.jpg",
+            "/",
+            IMAGE_MAX_BYTES,
+        ) is .None
+        assert image_cache_path("/data/cache", "/", "screenshot", 730, 2)
+            == "/data/cache/screenshots/730-2.jpg"
+    }
+}

@@ -146,6 +146,17 @@ pub struct Discovery {
     pub keys: Vec<DepotKeyEntry>
 }
 
+/// Semantic encoding of `HttpRequestSpec.body`. The transport must
+/// not guess from `Content-Type`: JSON keeps the historical default,
+/// while form/text bodies are handed to `pkg/http` as text so an
+/// explicit form `Content-Type` is preserved on the wire.
+@derive(Copy, Eq, Show)
+pub enum HttpBodyKind {
+    Json
+    Form
+    Text
+}
+
 /// One HTTP request for the injectable transport to execute.
 ///
 /// `headers` may contain API keys: never log a spec's headers. Keys are
@@ -155,6 +166,7 @@ pub struct HttpRequestSpec {
     pub url: str
     pub headers: Vec<(str, str)>
     pub body: Option<str>
+    pub body_kind: HttpBodyKind = .Json
 }
 
 /// One HTTP response as the transport reports it. `status` is 0 when the

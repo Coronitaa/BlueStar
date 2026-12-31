@@ -62,7 +62,14 @@ priv fn build_request(
         }
     }
     if spec.body is .Some(body) {
-        request = request.with_json_body(body.clone())
+        request = match spec.body_kind {
+            .Json => request.with_json_body(body.clone())
+            // `with_text_body` only implies text/plain when no
+            // Content-Type was set above, so a form spec keeps its
+            // explicit application/x-www-form-urlencoded header and
+            // the body is no longer semantically JSON.
+            .Form | .Text => request.with_text_body(body.clone())
+        }
     }
     move request
 }
@@ -74,6 +81,41 @@ pub fn execute_spec(
     spec: bluestar.downloads.manifests.HttpRequestSpec,
 ) -> FetchResult needs { http.Client } fails { TransportError } {
     let request = build_request(spec)?
+    match (try http.Client.execute(request)) {
+        .Ok(response) => FetchResult {
+            status: response.status.to_u64(),
+            body: response.body.clone(),
+        }
+        .Err(error) => fail transport_error(error.describe())
+    }
+}
+
+/// Buffered execution with an explicit response cap and total
+/// deadline. Explore/store payloads use this instead of inheriting
+/// the HTTP package's much larger defaults: a hostile or broken
+/// endpoint cannot force an unbounded allocation or hang the GUI
+/// executor. `timeout_ms == 0` keeps the package timeout.
+pub fn execute_spec_limited(
+    spec: bluestar.downloads.manifests.HttpRequestSpec,
+    max_response_bytes: u64,
+    timeout_ms: u64,
+) -> FetchResult needs { http.Client } fails { TransportError } {
+    let request = build_request(spec)?
+        .with_max_response_bytes(max_response_bytes)
+    if timeout_ms > 0 {
+        let timeout = http.ClientTimeout.default()
+        timeout.total_ms = timeout_ms
+        if timeout.connect_ms > timeout_ms {
+            timeout.connect_ms = timeout_ms
+        }
+        if timeout.headers_ms > timeout_ms {
+            timeout.headers_ms = timeout_ms
+        }
+        if timeout.idle_ms > timeout_ms {
+            timeout.idle_ms = timeout_ms
+        }
+        request = request.with_timeout(timeout)
+    }
     match (try http.Client.execute(request)) {
         .Ok(response) => FetchResult {
             status: response.status.to_u64(),
@@ -216,6 +258,29 @@ test "execute_spec runs against the stub client" {
         let artifacts = bluestar.downloads.manifests.parse_contents_manifests(result.text()?)
         assert artifacts.len() == 1
         assert artifacts[0].depot_id == 731
+    }
+}
+
+test "form body stays text with its explicit content type" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post(
+            "/ISteamRemoteStorage/GetPublishedFileDetails/v1/",
+            200,
+            "{\"response\":{\"publishedfiledetails\":[]}}",
+        )
+        let spec = bluestar.services.mods_online.workshop_details_request([123, 456])
+        assert spec.body_kind == .Form
+        let result = execute_spec_limited(spec, 65536, 12000)?
+        assert result.status == 200
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
+        assert requests[0].headers.get("content-type")
+            == .Some("application/x-www-form-urlencoded")
+        assert requests[0].body == http.ClientBody.Text {
+            data: "itemcount=2&publishedfileids[0]=123&publishedfileids[1]=456",
+        }
+        assert requests[0].max_response_bytes == 65536
+        assert requests[0].timeout.total_ms == 12000
     }
 }
 

@@ -84,8 +84,8 @@ consumidores, no de su código.
 | Import DLCs | `CreamInstallerService` 688 + disclaimer | verificado (slice 10 A; nombre/disclaimer/gate) | Nombre y disclaimer EN/ES exactos y gate; install nativo Smoke/Cream + camino ini con ReFix, configs byte a byte, uninstall restaura y apaga bypass (corrección del histórico); scripts sin shortcuts ni elevación, Win+Linux, operaciones entrelazadas. Brechas: descarga de payloads y XStore/Scream pendientes |
 | Shortcuts/playtime Steam | `ShortcutHelper` ~1.500, `shortcuts.vdf` binario, COM .lnk | verificado (VDF, slice 10 A) | Parser/writer binario byte-idéntico, upsert sin duplicar preservando appid/LastPlayTime/tags, multi-perfil, dry-run; playtime de sesión con checkpoint 60 s (vía B, ver Launcher). Brechas: .lnk COM solo Windows (FFI)/registry/artwork download y persistencia completa de playtime pendientes |
 | Launcher/procesos/Proton | `GameLauncherService` 1.046, `Compat/*` | verificado (A+B, Linux: plan+sesión/supervisor) | Vía A: plan por plataforma/arch (directo/Steam/umu/Proton, anti-loop), sesión real con adopción Linux /proc, handoff 9,1 s, kill. Vía B: `blood/src/launcher/session.blood` máquina pura (handoff delays, adopción solo procesos nuevos bajo raíz, playtime 1x checkpoint 60 s, kill) + `supervisor.blood` Linux (spawn own_group, adopción de sucesor vía /proc cmdline —sin readlink en std—, kill de grupo sin residuales, e2e fixture launcher→sucesor) + `compat.blood` Plan/env/prefix/locator/health puros. CLI `instances launch` real (dry-run paridad, `--wait` supervisado, sin wait detached) y `instances kill` paridad proceso fresco. Brechas de ambas: cableado Compat/Proton y Steam URL en launch, adopción Windows por main module, locator compat real/cableado, persistencia completa de playtime, kill interactivo entre procesos |
-| GUI principal WPF | App 103 .cs / 56.943 + 31 XAML / 32.711 (89.654 total, 527 comandos, 3.034 bindings) | Home+Library+InstanceDetail reales (vías G+J+K) | `ui` de Blood NO es solo render GPU: Elm draw/on, layout col/row/stack/scroll/grid/list virtualizada, `ui.kit` (tabs/diálogo/toast/progress/card/select/slider/menú…), texto/campos/imágenes/canvas, foco Tab/programático, springs, a11y, tests FakeShell. Spike `blood/src/gui_spike/home.blood`: Home (sidebar+grilla 12 instancias fixture+badges de estado+foco flechas) y BigPicture Horizon (hero+shelf) sobre la lógica portada, 4/4 tests headless, suite 282/282, binario Linux x64 1,18 MB sin renderer (`ui.run` exit 2 limpio); render real verificado con el smoke upstream: wgpu-native v29.0.1.1 + lavapipe en VM sin display → PNG 1280×800 determinista, RSS ~146 MB caliente; Vía G: empaquetado wgpu Linux resuelto — el paquete `ui` fetched confina headers a su raíz o árboles de sistema, así que wgpu-native v29.0.1.1 pineado (sha256 verificado) se instala en `/usr/local` sin wrapper (`blood/tools/build-gui-linux.sh`, `docs/GUI_BUILD_LINUX.md`, bundle `$ORIGIN` opcional); nuestro binario GUI compila y renderiza PNG headless real con lavapipe. Home+Library reales en `blood/src/gui/` (1.860 líneas): datos storage+catálogo, portadas `ui.ImageId` con caché y placeholder (sin decoder JPEG/PNG en deps), búsqueda/filtros estado-género/sorts, teclado completo, i18n EN/ES, tema desde apariencia/settings, lanzar registra intención+plan real sin ejecutar, detalle stub navegable; 15 tests nuevos, suite 387/387, IR arm64 275/windows 276 shards del entry GUI. Vía J: InstanceDetail real en `blood/src/gui/detail.blood` (1.487 líneas, namespace `bluestar.gui.detail`) compuesto en `Screen.Detail` vía `View.scope` (`Msg.Detail`), con Home reteniendo records/catálogo/ledgers de mods reales cargados por el entry (fixture y app-data) y sincronizando record/status/mods/launch-log de vuelta a la biblioteca; header fijo (back, portada placeholder, nombre, AppID, playtime, badge, acción primaria Play/Install/Stop, tarjeta de descarga activa con pausa/resume/cancel/retry), rail con los 8 tabs en orden XAML (Overview, Version/Files, DLCs, Mods, Emulator, Prerequisites, Settings, Logs) y reglas de visibilidad del view model (`IsInstalled`/`IsVersionsTabVisible`/`IsModsTabVisible`/`IsPrerequisitesTabVisible`, `SwitchTab` rechaza ocultos), breadcrumb `Name › Tab`, secciones por tab sobre record/catálogo/ledger/cola reales, teclado en Detail (←/→/Tab cicla tabs visibles, Enter acción primaria, Esc vuelve a Library) y flag `--detail` del entry para abrir el primer Ready (renders headless). Acciones con backend puro/host real donde existe (plan de lanzamiento + registro de sesión, cola start/pause/resume/cancel/retry, gate BLU de mods en servicio, gate de disclaimer Import DLCs, catálogo de opciones de emulador); el resto registra `Effect` estructurado honesto (`host_required`/`not_ported`/`no_live_session`/`webview2_host_required`/`install_modal_required`), nunca éxito falso: spawn del juego, escritura de archivos/ledgers, file pickers y páginas store/mods WebView2 (se mantiene, decisión Valen 2026-12-31; puente FFI futuro) quedan del lado host. Divergencias nombradas vs .NET: `CanManageDepots` no persistido → proxy app-id presente para el tab Files; membresía BLU resuelta por el entry GUI desde vía K (gate de mods y tema con la membresía real); mutaciones de record/ledger solo en memoria (sin persistir `instance.json`/`mods.json`); portada de Detail con la imagen real subida por Home cuando la caché la tiene, iniciales si no; sin modales (install one-click, confirmaciones destructivas) ni paridad pixel-perfect/animaciones BLU. 8 tests nuevos (7 detail + 1 cableado Home↔Detail), suite nativa 428/428, check/lint verdes (354 advice preexistentes, ninguno en `src/gui/`), IR entry GUI linux-arm64 269/windows-x64 270 shards, render headless real con lavapipe del detalle fixture (PNG 2360×1520, 338.027 bytes, sha256 `b2ec60cb…`). Estimación funcional 32–47 slices, paridad BLU/variantes/animación +10–16 (InstanceDetail sola 24% del XAML, 8 tabs, 29 modales). Brechas: build+run Windows (Win32/D3D12 experimental) y arm64 (pinear asset wgpu aarch64), gamepad inexistente en `ui` (FFI evdev/XInput, vía I), file pickers/drop sin puente, descarga remota de portadas, kill de sesión supervisada desde la GUI (Stop se rechaza con aviso honesto), resto de páginas (Settings, diálogos/modales de InstanceDetail) y variantes BLU |
-| Diálogos/modales | 47 `ModalOverlay` XAML (InstanceDetail 29, ImportModalsOverlay 5, Settings 5, Library 4, MainWindow/Home/Browse/Downloads 1 c/u) + command palette, flyout de tareas, 7 popups, toasts, banner update, overlay arranque, 6 overlays Big Picture, 3 ventanas, 1 `MessageBox` y 24 call-sites de file/folder picker | vía M: sistema modal genérico en `blood/src/gui/dialogs.blood` (pila como `ModalOverlay`, `ui.kit.dialog` con scrim/bloqueo/Esc/clic fuera, foco Tab/flechas/Enter/Esc + gamepad `NavAction`/`PadButton`, i18n `t`/`t_or`, tema `GuiTheme`; toasts propios con acción y cola cap 5/TTL porque `ui.kit.toast_stack` no trae acción) | Variantes con estado/render/`Effect` honesto (`confirmed` vs `ok`, host = `host_required`): confirmación destructiva reutilizable dos alcances (eliminar instancia/lote, descarga, mod, modpack, loader, archivos, limpiar caché con checkbox manifiestos, borrar datos), import (selector de fuente + duplicado), activación BLU (código solo en `Effect.value`, nunca logueado), disclaimer Import DLCs texto exacto `core/dlc` con checkbox, errores callout/toast con reintento, progreso descarga (barra/%/velocidad/ETA/cancelar), pickers como efecto host estructurado (`host_required:open_file/open_folder/save_file` + `PickerPicked`), install one-click reducido (ruta+Examinar, emulador, depots, DLCs+disclaimer propiedad) y elecciones (requisitos, Steam necesario, reinicio idioma, artwork, feedback 1 paso, actualización depots, aviso DLC/Online Fix, forzar desbloqueador/todos DLCs, destino de mod, prompt UE4SS). Integración mínima: Home (import→fuente→picker, eliminar desde Library/tecla X, gate de teclas de fondo) y Detail (install sustituye `install_modal_required` y encola en la cola real, eliminar/desinstalar/mod con confirmación, disclaimer al importar DLCs). Brechas de los 47: páginas WebView2 tienda/mod (2–5), flujos import 7–11 más allá de fuente/duplicado/picker, crear grupo (12), editores BLU (19/20), accesos (21), custom build (26), asociación (28), exportar (35), config/perfiles ReFix (36/37), navegador de mods (39), crear/gestionar modpack (40/41), ajustes UE4SS (47), install completo (versión/rama/manifiesto, identidad, accesos, prerrequisitos, avanzada, Smoke/Cream) y superficies B1/B3/B5/B6/B8/B12; ejecución host (borrar/instalar/activar/picker nativo) pendiente de cableado |
+| GUI principal WPF | App 103 .cs / 56.943 + 31 XAML / 32.711 (89.654 total, 527 comandos, 3.034 bindings) | Home+Library+InstanceDetail reales (vías G+J+K) + superficies vía P | `ui` de Blood NO es solo render GPU: Elm draw/on, layout col/row/stack/scroll/grid/list virtualizada, `ui.kit` (tabs/diálogo/toast/progress/card/select/slider/menú…), texto/campos/imágenes/canvas, foco Tab/programático, springs, a11y, tests FakeShell. Spike `blood/src/gui_spike/home.blood`: Home (sidebar+grilla 12 instancias fixture+badges de estado+foco flechas) y BigPicture Horizon (hero+shelf) sobre la lógica portada, 4/4 tests headless, suite 282/282, binario Linux x64 1,18 MB sin renderer (`ui.run` exit 2 limpio); render real verificado con el smoke upstream: wgpu-native v29.0.1.1 + lavapipe en VM sin display → PNG 1280×800 determinista, RSS ~146 MB caliente; Vía G: empaquetado wgpu Linux resuelto — el paquete `ui` fetched confina headers a su raíz o árboles de sistema, así que wgpu-native v29.0.1.1 pineado (sha256 verificado) se instala en `/usr/local` sin wrapper (`blood/tools/build-gui-linux.sh`, `docs/GUI_BUILD_LINUX.md`, bundle `$ORIGIN` opcional); nuestro binario GUI compila y renderiza PNG headless real con lavapipe. Home+Library reales en `blood/src/gui/` (1.860 líneas): datos storage+catálogo, portadas `ui.ImageId` con caché y placeholder (sin decoder JPEG/PNG en deps), búsqueda/filtros estado-género/sorts, teclado completo, i18n EN/ES, tema desde apariencia/settings, lanzar registra intención+plan real sin ejecutar, detalle stub navegable; 15 tests nuevos, suite 387/387, IR arm64 275/windows 276 shards del entry GUI. Vía J: InstanceDetail real en `blood/src/gui/detail.blood` (1.487 líneas, namespace `bluestar.gui.detail`) compuesto en `Screen.Detail` vía `View.scope` (`Msg.Detail`), con Home reteniendo records/catálogo/ledgers de mods reales cargados por el entry (fixture y app-data) y sincronizando record/status/mods/launch-log de vuelta a la biblioteca; header fijo (back, portada placeholder, nombre, AppID, playtime, badge, acción primaria Play/Install/Stop, tarjeta de descarga activa con pausa/resume/cancel/retry), rail con los 8 tabs en orden XAML (Overview, Version/Files, DLCs, Mods, Emulator, Prerequisites, Settings, Logs) y reglas de visibilidad del view model (`IsInstalled`/`IsVersionsTabVisible`/`IsModsTabVisible`/`IsPrerequisitesTabVisible`, `SwitchTab` rechaza ocultos), breadcrumb `Name › Tab`, secciones por tab sobre record/catálogo/ledger/cola reales, teclado en Detail (←/→/Tab cicla tabs visibles, Enter acción primaria, Esc vuelve a Library) y flag `--detail` del entry para abrir el primer Ready (renders headless). Acciones con backend puro/host real donde existe (plan de lanzamiento + registro de sesión, cola start/pause/resume/cancel/retry, gate BLU de mods en servicio, gate de disclaimer Import DLCs, catálogo de opciones de emulador); el resto registra `Effect` estructurado honesto (`host_required`/`not_ported`/`no_live_session`/`webview2_host_required`/`install_modal_required`), nunca éxito falso: spawn del juego, escritura de archivos/ledgers, file pickers y páginas store/mods WebView2 (se mantiene, decisión Valen 2026-12-31; puente FFI futuro) quedan del lado host. Divergencias nombradas vs .NET: `CanManageDepots` no persistido → proxy app-id presente para el tab Files; membresía BLU resuelta por el entry GUI desde vía K (gate de mods y tema con la membresía real); mutaciones de record/ledger solo en memoria (sin persistir `instance.json`/`mods.json`); portada de Detail con la imagen real subida por Home cuando la caché la tiene, iniciales si no; sin modales (install one-click, confirmaciones destructivas) ni paridad pixel-perfect/animaciones BLU. 8 tests nuevos (7 detail + 1 cableado Home↔Detail), suite nativa 428/428, check/lint verdes (354 advice preexistentes, ninguno en `src/gui/`), IR entry GUI linux-arm64 269/windows-x64 270 shards, render headless real con lavapipe del detalle fixture (PNG 2360×1520, 338.027 bytes, sha256 `b2ec60cb…`). Estimación funcional 32–47 slices, paridad BLU/variantes/animación +10–16 (InstanceDetail sola 24% del XAML, 8 tabs, 29 modales). Brechas: build+run Windows (Win32/D3D12 experimental) y arm64 (pinear asset wgpu aarch64), gamepad inexistente en `ui` (FFI evdev/XInput, vía I), file pickers/drop sin puente, descarga remota de portadas, kill de sesión supervisada desde la GUI (Stop se rechaza con aviso honesto), resto de páginas (Settings, diálogos/modales de InstanceDetail) y variantes BLU |
+| Diálogos/modales | 47 `ModalOverlay` XAML (InstanceDetail 29, ImportModalsOverlay 5, Settings 5, Library 4, MainWindow/Home/Browse/Downloads 1 c/u) + command palette, flyout de tareas, 7 popups, toasts, banner update, overlay arranque, 6 overlays Big Picture, 3 ventanas, 1 `MessageBox` y 24 call-sites de file/folder picker | vías M+P: sistema modal genérico en `blood/src/gui/dialogs.blood` + superficies en `gui/surfaces.blood`/`gui/detail_surfaces.blood` (pila como `ModalOverlay`, `ui.kit.dialog` con scrim/bloqueo/Esc/clic fuera, foco Tab/flechas/Enter/Esc + gamepad `NavAction`/`PadButton`, i18n `t`/`t_or`, tema `GuiTheme`; toasts propios con acción y cola cap 5/TTL porque `ui.kit.toast_stack` no trae acción) | Variantes con estado/render/`Effect` honesto (`confirmed` vs `ok`, host = `host_required`): confirmación destructiva reutilizable dos alcances (eliminar instancia/lote, descarga, mod, modpack, loader, archivos, limpiar caché con checkbox manifiestos, borrar datos), import (selector de fuente + duplicado), activación BLU (código solo en `Effect.value`, nunca logueado), disclaimer Import DLCs texto exacto `core/dlc` con checkbox, errores callout/toast con reintento, progreso descarga (barra/%/velocidad/ETA/cancelar), pickers como efecto host estructurado (`host_required:open_file/open_folder/save_file` + `PickerPicked`), install one-click reducido (ruta+Examinar, emulador, depots, DLCs+disclaimer propiedad) y elecciones (requisitos, Steam necesario, reinicio idioma, artwork, feedback 1 paso, actualización depots, aviso DLC/Online Fix, forzar desbloqueador/todos DLCs, destino de mod, prompt UE4SS). Integración mínima: Home (import→fuente→picker, eliminar desde Library/tecla X, gate de teclas de fondo) y Detail (install sustituye `install_modal_required` y encola en la cola real, eliminar/desinstalar/mod con confirmación, disclaimer al importar DLCs). Brechas de los 47: páginas WebView2 tienda/mod (2–5), flujos import 7–11 más allá de fuente/duplicado/picker, crear grupo (12), editores BLU (19/20), accesos (21), custom build (26), asociación (28), exportar (35), config/perfiles ReFix (36/37), navegador de mods (39), crear/gestionar modpack (40/41), ajustes UE4SS (47), install completo (versión/rama/manifiesto, identidad, accesos, prerrequisitos, avanzada, Smoke/Cream) y superficies B1/B3/B5/B6/B8/B12; ejecución host (borrar/instalar/activar/picker nativo) pendiente de cableado |
 | BigPicture | ventana 3.451 + VM 3.338, 5 layouts, OSK, power menu | verificado headless (vía I: 5 layouts + gamepad físico, FakeShell/fixtures) | UI completa en `blood/src/gui/bigpicture.blood` sobre la lógica pura de `core/bigpicture.blood`: 5 layouts distinguibles (Horizon hero+drawer, Steam editorial+modal, Inline shelf+modal, Spotlight minimal+bottom sheet, Dock hero+dock), zonas Recent/Installed/PopularNew/Catalog con foco visible, navegación gamepad/teclado/mouse (d-pad/flechas, LB/RB o Tab/Shift+Tab zonas, A/Enter, B/Esc, X drawer, Y OSK, Start power), OSK 4×10 exacto del .NET, power menu con hold 1500 ms/drain 350 ms, i18n `String_BigPicture*` EN/ES y tema classic+BLU con gate; acciones salientes como `Effect` para el host (nada se ejecuta). Gamepad físico en `blood/src/platform/gamepad.blood`: evdev Linux (enumeración sysfs, clasificación/exclusiones, decoder `input_event`, hotplug, merge) y XInput Windows por FFI (`XInputGetState`, delay-load `xinput1_4.dll` en `package.blood`), máquina de estados con números .NET exactos (deadzone 18000/12500, trigger 140, repeat 310/155 ms, activity 120 ms, hold Back/Guide 1000 ms) y adaptador `msg_for_event` evento físico→`Msg`. Brechas: datos fixture (sin store/catálogo real ni artwork), render real wgpu/Windows sin verificar (solo FakeShell), gamepad real sin probar en VM (permisos `/dev/input`, rangos `EVIOCGABS` sin ioctl), link/runtime XInput sin verificar en Windows real, WinMM no portado (DualSense/Pro sin wrapper XInput invisibles en Windows; en Linux entran por evdev), vibración/LED/batería fuera de contrato, host debe alimentar eventos/`StepHold` y ejecutar `Effect` |
 | Head Linux (Avalonia beta) | 631 líneas C# + ~148 AXAML | pendiente | Referencia de superficie Linux actual; en Blood es el mismo binario que Windows |
 | WebView2 (Steam store/sesión, Workshop, Nexus) | App Services + vistas, 6 elementos en 5 vistas | puente FFI implementado (vía N, headless/stub verificado; runtime real sin verificar) | «na, deja el webview2» (Valen, 2026-12-31): descartados híbrido APIs+navegador externo y CEF. Vía N: contrato puro + política en `blood/src/platform/webview.blood` (superficies store/workshop/nexus/mod_page, allowlist Nexus, captura `nxm://` sin token + URL manual, rewrite `nmm=1→0`, mod page fija tras carga, args livianos y trackers .NET, JS bridge `window.BlueStar.postMessage`, slow-download, config/command/event JSON, servicio `WebViewHost` Live/NoWebView, callback a box compartida) y shim C propio en `blood/native/webview/` compilado por Blood vía `c_sources`: WebView2 COM en Windows (loader dinámico, Evergreen o Fixed `WebView2Runtime`, perfil compartido `webview`, settings/trackers 204, descargas, cookies, low-memory) y WebKitGTK 6.0 en Linux (NetworkSession persistente, decide-policy, descargas, bridge), stub honesto si faltan headers/runtime; doc `docs/WEBVIEW2_BRIDGE.md`, scripts `blood/tools/build-webview-native.{sh,ps1}` (NuGet WebView2 1.0.2903.40 pineado, header/loader nunca commiteados). GUI: Detail sustituye el stub `webview2_host_required` por panel store/workshop/nexus/mod page con gate BLU en mods, slot `View.surface`, back/forward/reload/close, tick de poll y tarea webview dedicada que serializa FFI (mailbox Elm↔tarea); fallback `WebView unavailable` honesto sin runtime. Evidencia VM: check ok, suite 456/456, lint exit 0 solo advices, IR linux-arm64/windows-x64 278 shards c/u, shim stub/Linux/Windows TU compila `-Wall -Wextra -Werror` cayendo a stub (sin headers WebKitGTK ni WebView2.h en VM) con los 8 símbolos. Brechas: build+run real Windows (COM) y Linux (WebKitGTK dev) sin verificar; embedding dentro de la ventana Blood bloqueado porque `ui` no expone HWND/superficie nativa (ventana propia del shim; child ya soportado si llega HWND); import de cookies Steam vía DPAPI no portado (sesión persiste en el perfil si se loguea en el panel); ACL AppContainer del Fixed Runtime queda paso de packaging; Home/Explore store y ModBrowser completo fuera de esta vía (Detail sí) |
@@ -448,3 +448,137 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     cada vía (runtime WebView2 sin verificar, embedding sin
     HWND, ejecución host de diálogos, Explore online por
     host, arm64/Windows solo IR).
+
+19. Vía O cableado host + kill (2026-12-31,
+    `feat/blood-track-host` sobre 88cd04a): canal de efectos
+    Home/Detail→host (`host_effects`/`kill_log`/
+    `detail_mutations` en el modelo, mailbox + `host_pump`/
+    `apply_host_results` en `gui/main.blood`). Ejecutados en el
+    host: delete_instance unlink/delete_all con guardas
+    (id seguro, install_path no raíz/appData, no Running),
+    uninstall_files, clear_cache (con manifiestos si checkbox),
+    wipe_data (cache/settings/historial, instancias y juegos
+    quedan), delete_mod y delete_modpack por sus servicios,
+    install preparado y persistido (installPath/status/
+    emulator/unlockedDlcIds, cola en Detail), picker nativo
+    zenity/kdialog con respuesta `PickerPicked`, y mutaciones
+    de Detail persistidas (campos record byte-preserving +
+    `save_mod_ledger`). Kill real: flag compartido en el
+    supervisor (`kill_box`, publica pid/adoptados), botón Kill
+    en Home y Stop en Detail lo solicitan y el grupo entero se
+    asienta sin residuales con playtime persistido.
+    `greeting_hour` poblado desde el reloj del host
+    (`date +%H`, 24 si no disponible) en ambos entries.
+    Honestos sin servicio: activación BLU (sin endpoint/
+    writer blu.lic/machine-id Windows; el código nunca se
+    loguea ni se guarda), uninstall de mod loader, bulk
+    delete (el diálogo no transporta ids), picker Windows.
+    Evidencia: check ok, suite 486/486 (host pump + kill e2e
+    nuevos), lint exit 0 solo advices, IR linux-arm64 y
+    windows-x64 278 shards c/u.
+20. Vía P superficies GUI (2026-12-31, sobre `88cd04a`,
+    `feat/blood-track-surfaces`): command palette Ctrl+K con
+    scoring WPF (exacto/prefijo/contiene/subtítulo/categoría/
+    fuzzy, top 12 + búsqueda Explore), popups import/sort/
+    grupos/filtros motor-estado/colour BLU, flyout de tareas,
+    banner de actualización, toasts cap 3/TTL 20 s/tono
+    Progress con tick del shell, grupos de sesión que filtran
+    la biblioteca, install completo (ruta, emulador, depots
+    base compatibles, DLC ninguno al abrir, Smoke/Cream +
+    satélite forzar, disclaimer primera vez, versión
+    Recomendada/Última/Custom con rama/build/manifiestos,
+    identidad, accesos, prerrequisitos, avanzado, fixes) con
+    `InstallPlan` aplicado al record (NotInstalled hasta
+    completar) y cola real, modpacks crear/gestionar/aplicar/
+    default/importar/exportar/borrar con gate BLU, navegador
+    de mods nativo 4 proveedores con gate BLU y resultados
+    host (`SetBrowserResults`), exportar instancia con INI
+    editable y shortcuts Escritorio/Inicio/Steam como
+    requests host estructurados. Divergencias deliberadas:
+    bloqueo sin depots, DLC ninguno, depots con checkbox,
+    espacio solo avisa, prerrequisitos `unavailable` no
+    bloquean (plan host), grupos solo sesión como WPF.
+    Evidencia VM: check ok, suite 511 tests (510/511 en
+    corrida completa con 1 flaky de timing en launcher ajeno
+    a P que pasa aislado 1/1; el fallo P previo corregido
+    también 1/1), lint exit 0 con 405 advices, IR
+    linux-arm64/windows-x64 277 shards c/u. Brechas:
+    ejecución host de picker nativo, persistencia
+    completa del plan/settings, modpack ZIP, búsqueda/
+    instalación online desde GUI, export ZIP streaming,
+    `.lnk`/artwork/restart Steam, update download/apply,
+    presets/fixes/ramas/manifiestos conocidos y ejecutor de
+    prerrequisitos; paridad pixel/animaciones BLU y
+    build+run arm64/Windows siguen pendientes.
+
+21. Vía Q Explore online (2026-12-31,
+    `feat/blood-track-explore-online` sobre 88cd04a): store lists
+    reales `popularnew`/`globaltopsellers`/`comingsoon` con el
+    contrato .NET (search JSON `results_html`, sin `sort_by` para
+    conservar ranking curado, timeout 12 s, cap 8 MiB, parseo de
+    filas/tags/descriptores/plataformas/precio/reviews/release,
+    merge con catálogo local sin perder orden, síntesis de filas
+    ausentes y filtro `popularnew` de 365 días); `None` sigue
+    siendo catálogo local. Fallo/429/403/HTML de rate limit cae al
+    top local con aviso explícito y cooldown de 5 min para
+    appdetails, nunca disfrazado de lista online. Host GUI:
+    efectos con token/secuencia (solo la última carga/detalle se
+    aplica), carga inicial según settings, polling Elm 250 ms,
+    reactor estricto HTTPS sin IPs privadas en ambos entries GUI
+    (sin relajar el builder ni copiar el reactor permisivo del
+    CLI), portadas Explore/Home y screenshots de detalle
+    descargadas a la caché compartida (`covers/<app_id>.jpg`,
+    `screenshots/<app_id>-<i>.jpg`), validadas por magic +
+    decoder PNG/JPEG acotado y aplicadas a slots `ui.ImageId`
+    preasignados (48 portadas, 6 screenshots; Home reemplaza su
+    slot existente). Appdetails ahora extrae capsule y screenshots
+    (`path_full` > `path_thumbnail`) y alimenta developer/géneros/
+    descripción/metadata de Explore e InstanceDetail. Workshop:
+    `HttpRequestSpec.body_kind` explícito y transporte
+    form/texto, cerrando el riesgo de la vía F —
+    `GetPublishedFileDetails` viaja
+    `application/x-www-form-urlencoded` con body texto, verificado
+    en stub capturando headers/body/caps/timeout. Catálogo vivo:
+    no se relajó seguridad ni se publicó nada; el generador sigue
+    con reactor estricto y su corrida real queda para CI/dispatch
+    de Valen. Lectura pública en vivo desde la VM con curl (no
+    prueba del reactor Blood): las tres listas respondieron 200
+    (`popularnew` total 413, `globaltopsellers` 6909,
+    `comingsoon` 17385 en ese momento), appdetails 730 200 con 19
+    screenshots y Workshop form POST 200 con 1 detalle/result 1.
+    Brechas: egress Blood en VM puede seguir bloqueado por DNS
+    fake-IP contra `allow_private_ips:false` (no verificado en
+    vivo por GUI; stub sí), reemplazo directo `WindowHost.image`
+    salta invalidación de ghosts de `Window.replace_image` hasta
+    que `ui` exponga upload por comandos Elm, portadas más allá
+    de las primeras 48/screenshots más allá de 6 no se suben,
+    sin paginación/virtualización nueva, arm64/Windows solo IR
+    sin build+run, y paridad visual WPF sigue pendiente.
+
+22. Integración O+P+Q (2026-12-31, sobre 88cd04a): merge de
+    cableado host + kill (O 970792d), superficies GUI (P
+    b08a0b1) y Explore online/portadas (Q d5b339f). Solapes en
+    gui/main, gui/home, gui/detail y este mapa resueltos
+    conservando las tres vías: efectos host y mutaciones de
+    Detail (O) coexisten con palette/popups/flyout/toasts/
+    install/modpacks/navegador/exportar/shortcuts (P) y con
+    store lists/portadas/screenshots/appdetails (Q);
+    idioma/tema de Settings llega a diálogos y superficies
+    (shell y Detail). Ajustes semánticos de la integración:
+    la cadena SurfacesTick de toasts arranca también cuando
+    aparece un toast sin flyout abierto ni tick previo (flag
+    `surfaces_tick_armed`, una sola cadena, test nuevo), el
+    import por picker de P encola el efecto host de O, y un
+    kill que llega antes de que la sesión se registre como
+    running queda pendiente y se aplica al arrancar el launch
+    en vez de perderse (test de kill con espera por evento
+    del pid publicado; `sleep_in_test` permitido en
+    `blood/blood-lint.json` para ese test de sesión real). Evidencia del
+    árbol integrado: check ok, suite 521/521 en la corrida
+    completa final (corridas previas 520/521 por flakies de
+    timing de launcher/kill ya conocidos, verdes aislados
+    1/1), lint exit 0 con 417 advices, IR entry GUI
+    linux-arm64/windows-x64 278 shards c/u. Brechas: las de
+    cada vía (ejecución host de superficies/picker Windows,
+    BLU sin endpoint, egress Blood en VM, runtime WebView2,
+    build+run arm64/Windows, paridad pixel/animaciones BLU).

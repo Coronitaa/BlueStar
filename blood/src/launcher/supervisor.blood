@@ -34,6 +34,66 @@ pub struct SupervisorSpec {
     pub helper_candidate: bool
     pub timeout_ms: u64
     pub kill_after_ms: u64
+    /// Shared kill-flag box (`kill_flag_new`): the host requests a
+    /// kill mid-run and reads the live initial/adopted pids the
+    /// supervisor publishes here. 0 = no external kill channel.
+    pub kill_box: u64 = 0
+}
+
+/// Host↔supervisor kill channel (vía O): `requested` is set by
+/// the host (GUI Kill/Stop), `initial_pid`/`adopted_pids` are
+/// published by `run_supervised` as the session evolves.
+pub struct KillFlag {
+    pub requested: bool = false
+    pub initial_pid: u32 = 0
+    pub adopted_pids: Vec<u32> = []
+}
+
+pub fn kill_flag_new() -> u64 {
+    match std.hot.try_box_new_shared<KillFlag>(KillFlag {}) {
+        .Ok(id) => id
+        .Err(_) => 0
+    }
+}
+
+pub fn kill_flag_request(box_id: u64) -> bool {
+    if box_id == 0 {
+        return false
+    }
+    match std.hot.try_with_box_mut<KillFlag, bool>(box_id, { mut flag =>
+        flag.requested = true
+        true
+    }) {
+        .Some(value) => value
+        .None => false
+    }
+}
+
+pub fn kill_flag_snapshot(box_id: u64) -> KillFlag {
+    if box_id == 0 {
+        return KillFlag {}
+    }
+    match std.hot.try_with_box_mut<KillFlag, KillFlag>(box_id, { mut flag =>
+        KillFlag {
+            requested: flag.requested,
+            initial_pid: flag.initial_pid,
+            adopted_pids: flag.adopted_pids.clone(),
+        }
+    }) {
+        .Some(value) => value
+        .None => KillFlag {}
+    }
+}
+
+priv fn kill_flag_publish(box_id: u64, initial_pid: u32, adopted_pids: Vec<u32>) {
+    if box_id == 0 {
+        return
+    }
+    let _ = std.hot.try_with_box_mut<KillFlag, bool>(box_id, { mut flag =>
+        flag.initial_pid = initial_pid
+        flag.adopted_pids = adopted_pids.clone()
+        true
+    })
 }
 
 /// How one supervised session settled.
@@ -320,6 +380,7 @@ pub fn run_supervised(spec: SupervisorSpec) -> SupervisorResult needs {
         }
     }
     let initial_pid = child.pid()
+    kill_flag_publish(spec.kill_box, initial_pid, [])
     let session = bluestar.launcher.session.track_initial(
         bluestar.launcher.session.new_session(
             spec.instance_root,
@@ -424,7 +485,11 @@ pub fn run_supervised(spec: SupervisorSpec) -> SupervisorResult needs {
                 }
             }
         }
-        // Kill / timeout budgets.
+        kill_flag_publish(spec.kill_box, initial_pid, adopted_pids)
+        // Kill / timeout budgets, plus the host kill channel.
+        if spec.kill_box != 0 && kill_flag_snapshot(spec.kill_box).requested {
+            kill_requested = true
+        }
         if spec.kill_after_ms > 0 && now >= started_ms + spec.kill_after_ms {
             kill_requested = true
         }

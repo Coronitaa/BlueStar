@@ -132,6 +132,16 @@ priv fn get_spec(
     spec("GET", url, headers, .None)
 }
 
+priv fn form_spec(
+    url: str,
+    headers: Vec<(str, str)>,
+    body: str,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    let request = spec("POST", url, headers, .Some(body.clone()))
+    request.body_kind = .Form
+    move request
+}
+
 pub const USER_AGENT: str = "BlueStar-ModManager/1.0"
 
 // ── API keys ─────────────────────────────────────────────────────────
@@ -2731,15 +2741,14 @@ pub fn workshop_details_body(ids: Vec<u64>) -> str {
 pub fn workshop_details_request(
     ids: Vec<u64>,
 ) -> bluestar.downloads.manifests.HttpRequestSpec {
-    spec(
-        "POST",
+    form_spec(
         "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/",
         [
             ("User-Agent", USER_AGENT),
             ("Accept", "application/json"),
             ("Content-Type", "application/x-www-form-urlencoded"),
         ],
-        .Some(workshop_details_body(ids)),
+        workshop_details_body(ids),
     )
 }
 

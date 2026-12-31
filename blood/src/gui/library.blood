@@ -1112,6 +1112,20 @@ pub fn execute_launch(
     kill_after_ms: u64,
     timeout_ms: u64,
 ) -> LaunchOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    execute_launch_with_kill(card, facts, kill_after_ms, timeout_ms, 0)
+}
+
+/// `execute_launch` with the host kill channel (vía O): the GUI
+/// Kill/Stop button requests the kill through `kill_box` and the
+/// supervisor settles the whole group, adopted successors
+/// included, with playtime persisted like a budget kill.
+pub fn execute_launch_with_kill(
+    card: GameCard,
+    facts: LaunchFacts,
+    kill_after_ms: u64,
+    timeout_ms: u64,
+    kill_box: u64,
+) -> LaunchOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !(card.status == .Ready) {
         return failed_outcome(
             card,
@@ -1238,6 +1252,7 @@ pub fn execute_launch(
                 && facts.os is .Linux,
             timeout_ms: timeout_ms,
             kill_after_ms: kill_after_ms,
+            kill_box: kill_box,
         },
     )
     if result.error is .Some(message) {

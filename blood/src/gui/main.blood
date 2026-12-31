@@ -15,11 +15,15 @@
 /// the supervisor adopts successors and settles the group), and
 /// finished outcomes are applied back to the state (card, record
 /// and Detail status/playtime, notice) on the next message.
-/// There is no working Kill in the GUI yet, so an in-GUI kill
-/// button is a named gap: Detail's Stop is refused with a notice
-/// instead of faking a kill, the executor's kill budgets and
-/// `kill_launch_group` are the primitives it will call, and the
-/// supervisor does not expose the session pid mid-run.
+/// Kill is wired (vía O): Home's Kill button and Detail's Stop
+/// record a kill request, this host forwards it to the running
+/// session's kill flag, and the supervisor settles the whole
+/// group (adopted successors included) with playtime persisted.
+/// Confirmed dialog effects and Detail mutation snapshots drain
+/// through the same mailbox (`host_pump`): delete/uninstall/
+/// cache/wipe/mod/modpack/install-prep/picker execute here, BLU
+/// activation and loader uninstall answer honestly (no service
+/// yet), and `greeting_hour` comes from the host clock.
 ///
 /// The Detail WebView panel is hosted here too: Detail records
 /// open/command requests in its state, this host drains them
@@ -42,8 +46,13 @@
 /// (or the first card), e.g. for headless renders of the detail
 /// screen. Cover pixels are decoded from the custom banner file
 /// or the on-disk cache when present (vía K PNG/JPEG decoder),
-/// generated placeholders otherwise; remote covers are not
-/// downloaded here yet (named gap).
+/// generated placeholders otherwise. Vía Q downloads remote
+/// Explore/Home covers and Detail screenshots into the shared
+/// cache on the executor task, decodes them there, and replaces
+/// preallocated image slots on the Elm thread. The direct
+/// `WindowHost.image` replacement bypasses `Window.replace_image`
+/// ghost invalidation, so stale fade ghosts remain a named gap
+/// until `ui` exposes image upload through Elm commands.
 namespace bluestar.gui.main
 
 
@@ -65,6 +74,40 @@ pub struct HostFacts {
     /// instance (or the first card) once the state is built.
     pub open_detail: bool = false
     pub open_screen: str = ""
+    /// Local hour 0-23 for the Home greeting (24 = unknown).
+    pub greeting_hour: u64 = 24
+}
+
+/// Local hour from the host clock via `date +%H` (the same answer
+/// the desktop shows); 24 when unavailable, which the greeting
+/// buckets treat as evening like the XAML view model.
+pub fn local_hour() -> u64 needs { std.sys.Process } {
+    let command = std.sys.Command {
+        program: "date",
+        args: ["+%H"],
+        cwd: "/",
+        env: .None,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0,
+    }
+    match (try std.sys.Process.run_status(command)) {
+        .Ok(output) => {
+            let text = output.stdout.trim()
+            if text.len() == 2 {
+                let tens = text.byte(0).to_u64()
+                let ones = text.byte(1).to_u64()
+                if tens >= 48 && tens <= 57 && ones >= 48 && ones <= 57 {
+                    let hour = (tens - 48) * 10 + (ones - 48)
+                    if hour < 24 {
+                        return hour
+                    }
+                }
+            }
+            24
+        }
+        .Err(_) => 24
+    }
 }
 
 priv fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
@@ -104,10 +147,9 @@ priv fn load_catalog_apps(
     }
 }
 
-/// Explore rows: top catalog page by reviews from the local
-/// catalog DB (the online store lists are the host's reload on
-/// `LoadStoreList`; without a catalog DB Explore shows its honest
-/// empty state).
+/// Initial local Explore rows while the online store-list load is
+/// queued; without a catalog DB Explore shows its honest empty
+/// state until that load answers.
 priv fn load_explore_apps(
     app_data: str,
     separator: str,
@@ -229,11 +271,13 @@ pub fn initial_state_host(
             state.covers.mark_on_disk(entry.key, true)
         }
     }
+    state.greeting_hour = host.greeting_hour
     if host.open_screen == "settings" {
         state.screen = .Settings
     } else if host.open_screen == "explore" {
         state.screen = .Explore
     }
+    bluestar.gui.home.sync_tasks(mut state)
     if host.open_detail {
         let visible_cards = bluestar.gui.home.visible(state)
         for i in 0..visible_cards.len() {
@@ -259,6 +303,38 @@ pub fn initial_state(
     })
 }
 
+priv struct LoadJob {
+    seq: u64 = 0
+    store_list: Option<str> = .None
+}
+
+priv struct DetailsJob {
+    seq: u64 = 0
+    app: bluestar.catalog.CatalogApp
+}
+
+priv struct ImageResult {
+    kind: str = ""
+    app_id: u64 = 0
+    index: u64 = 0
+    image: bluestar.gui.image_decode.Image
+}
+
+priv struct ExploreResult {
+    seq: u64 = 0
+    store_list: Option<str> = .None
+    load: bluestar.services.explore_online.StoreLoad
+    meta: Vec<bluestar.gui.explore.AppMeta> = []
+    images: Vec<ImageResult> = []
+}
+
+priv struct DetailsResult {
+    seq: u64 = 0
+    app: bluestar.catalog.CatalogApp
+    load: bluestar.services.explore_online.DetailsLoad
+    images: Vec<ImageResult> = []
+}
+
 /// Shared executor mailbox: forked launch tasks push their outcome
 /// here; the UI loop drains it on the next message.
 pub struct ExecutorBox {
@@ -272,15 +348,32 @@ pub struct ExecutorBox {
     pub drained: u64 = 0
     pub settings_drained: u64 = 0
     pub explore_drained: u64 = 0
+    pub surfaces_drained: u64 = 0
+    pub detail_surfaces_drained: u64 = 0
+    pub install_plans_drained: u64 = 0
     pub settings_queue: Vec<bluestar.storage.SettingsRecord> = []
     pub add_queue: Vec<bluestar.catalog.CatalogApp> = []
-    pub load_queue: u64 = 0
+    pub load_queue: Vec<LoadJob> = []
+    pub load_seq_next: u64 = 0
+    pub load_seq_latest: u64 = 0
+    pub details_queue: Vec<DetailsJob> = []
+    pub details_seq_next: u64 = 0
+    pub details_seq_latest: u64 = 0
+    pub details_cooldown_until: i64 = 0
+    pub last_detail_app_id: u64 = 0
+    pub home_cover_queue: Vec<bluestar.gui.library.GameCard> = []
+    pub home_image_results: Vec<ImageResult> = []
+    pub explore_result: Option<ExploreResult> = .None
+    pub details_result: Option<DetailsResult> = .None
     pub screen_notices: Vec<str> = []
     pub added_apps: Vec<bluestar.catalog.CatalogApp> = []
-    pub explore_rows: Vec<bluestar.catalog.CatalogApp> = []
-    pub explore_rows_ready: bool = false
     pub app_data: str = ""
+    pub cache_dir: str = ""
     pub separator: str = "/"
+    pub use_fixtures: bool = false
+    pub window_host: u64 = 0
+    pub cover_slots: Vec<ui.ImageId> = []
+    pub screenshot_slots: Vec<ui.ImageId> = []
     pub stop: bool = false
     /// WebView panel hosting: native handle + event box (0 = none)
     /// and the Detail request/command sequences already drained,
@@ -296,6 +389,39 @@ pub struct ExecutorBox {
     pub webview_pending_config: Option<bluestar.platform.webview.Config> = .None
     pub webview_pending_command: str = ""
     pub webview_outcomes: Vec<bluestar.platform.webview.Event> = []
+    /// Host dialog-effect jobs/results (vía O) and drain counts.
+    pub host_queue: Vec<HostJob> = []
+    pub host_results: Vec<HostResult> = []
+    pub host_drained: u64 = 0
+    pub kill_drained: u64 = 0
+    pub mutation_queue: Vec<bluestar.gui.home.DetailMutation> = []
+    pub mutation_drained: u64 = 0
+    /// Kill channel for the running supervised session (vía O).
+    pub kill_box: u64 = 0
+    /// Kill requests that arrived before their session registered
+    /// as running (integración O+P+Q): applied by executor_pump
+    /// when the launch starts, never silently dropped.
+    pub pending_kills: Vec<str> = []
+    pub membership: bluestar.core.blu.BluMembership =
+        bluestar.core.blu.BluMembership.none()
+}
+
+/// One confirmed dialog effect plus the record snapshot the host
+/// needs to execute it without touching Elm state.
+pub struct HostJob {
+    pub effect: bluestar.gui.dialogs.Effect = bluestar.gui.dialogs.Effect {}
+    pub record: bluestar.storage.GameInstanceRecord =
+        bluestar.storage.empty_instance()
+}
+
+/// Host execution outcome folded back into the GUI state.
+pub struct HostResult {
+    pub kind: str = ""
+    pub target: str = ""
+    pub ok: bool = false
+    pub notice: str = ""
+    pub picked_path: str = ""
+    pub deleted: bool = false
 }
 
 /// Creates the executor mailbox seeded with the launch facts; 0
@@ -409,7 +535,21 @@ pub fn executor_pump(
         bluestar.gui.library.fixture_cards()[0].clone(),
         bluestar.gui.library.LaunchFacts {},
     )
-    let outcome = bluestar.gui.library.execute_launch(card, facts, 0, 0)
+    let kill_box = bluestar.launcher.supervisor.kill_flag_new()
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        box.kill_box = kill_box
+        if box.pending_kills.contains(card.id) {
+            let _ = bluestar.launcher.supervisor.kill_flag_request(kill_box)
+            let kept: Vec<str> = []
+            for id in box.pending_kills {
+                if id != card.id { kept.push(id.clone()) }
+            }
+            box.pending_kills = kept
+        }
+        true
+    })
+    let outcome = bluestar.gui.library.execute_launch_with_kill(
+        card, facts, 0, 0, kill_box)
     let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
         let still: Vec<str> = []
         for id in box.running {
@@ -517,18 +657,565 @@ pub fn apply_outcomes(
     outcomes.len()
 }
 
-/// Queues Settings/Explore effects the Home model logged into
-/// the mailbox (no IO in the Elm loop): the executor task
-/// persists settings, writes added instances and reloads
-/// Explore rows; `apply_screen_results` folds results back.
+/// Queues confirmed dialog effects, kill requests and Detail
+/// mutation snapshots the Home model logged (vía O). No IO here.
+pub fn queue_host_work(mut state: bluestar.gui.home.State, box_id: u64) {
+    if box_id == 0 { return }
+    let counts = match std.hot.try_with_box_mut<ExecutorBox, (u64, u64, u64)>(box_id, { mut box =>
+        (box.host_drained, box.kill_drained, box.mutation_drained)
+    }) {
+        .Some(values) => values
+        .None => return
+    }
+    let jobs: Vec<HostJob> = []
+    let i = counts.0
+    while i < state.host_effects.len() {
+        let effect = state.host_effects[i].clone()
+        let record = bluestar.storage.empty_instance()
+        for candidate in state.records {
+            if candidate.id == effect.target {
+                record = candidate.clone()
+            }
+        }
+        if state.detail.present && state.detail.record.id == effect.target {
+            record = state.detail.record.clone()
+        }
+        jobs.push(HostJob { effect: effect, record: record })
+        i += 1
+    }
+    let kills: Vec<str> = []
+    let j = counts.1
+    while j < state.kill_log.len() {
+        kills.push(state.kill_log[j].clone())
+        j += 1
+    }
+    let mutations: Vec<bluestar.gui.home.DetailMutation> = []
+    let k = counts.2
+    while k < state.detail_mutations.len() {
+        mutations.push(state.detail_mutations[k].clone())
+        k += 1
+    }
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        for job in jobs { box.host_queue.push(job.clone()) }
+        for mutation in mutations { box.mutation_queue.push(mutation.clone()) }
+        box.host_drained = state.host_effects.len()
+        box.kill_drained = state.kill_log.len()
+        box.mutation_drained = state.detail_mutations.len()
+        // Kill requests target the one supervised session. One
+        // that arrives before the session registers as running
+        // (still queued) is kept pending and applied when the
+        // launch starts; a request for an instance neither
+        // queued nor running is dropped, never faked.
+        for id in kills {
+            if box.running.contains(id) && box.kill_box != 0 {
+                let _ = bluestar.launcher.supervisor.kill_flag_request(box.kill_box)
+            } else {
+                let queued = false
+                for card in box.queue {
+                    if card.id == id { queued = true }
+                }
+                if (queued || box.running.contains(id))
+                    && !box.pending_kills.contains(id) {
+                    box.pending_kills.push(id.clone())
+                }
+            }
+        }
+        true
+    })
+}
+
+priv fn safe_instance_id(id: str) -> bool {
+    if id.len() == 0 || id.len() > 80 { return false }
+    for i in 0..id.len() {
+        let byte = id.byte(i)
+        let ok = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122) || byte == 45 || byte == 95
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn safe_delete_path(path: str, app_data: str) -> bool {
+    let clean = path.trim()
+    clean.len() > 3 && clean != "/" && clean != app_data
+        && !clean.ends_with("/instances") && !clean.contains("/../")
+}
+
+priv fn persist_record_fields(
+    app_data: str,
+    separator: str,
+    record: bluestar.storage.GameInstanceRecord,
+    fields: Vec<(str, str)>,
+) -> bool needs { std.sys.Fs } {
+    if app_data.len() == 0 || !safe_instance_id(record.id) { return false }
+    let path = "${app_data}${separator}instances${separator}${record.id}${separator}instance.json"
+    let read: Option<str> = try { std.sys.Fs.read_text(path)? }
+    let text = match read {
+        .Some(value) => value.clone()
+        .None => return false
+    }
+    for field in fields {
+        match (try bluestar.storage.replace_instance_field(text, field.0, field.1)) {
+            .Ok(patched) => text = patched
+            .Err(_) => return false
+        }
+    }
+    let tmp = "${path}.tmp"
+    match (try std.sys.Fs.write(tmp, std.bytes.of_str(text))) {
+        .Ok(_) => {}
+        .Err(_) => return false
+    }
+    match (try std.sys.Fs.rename(tmp, path)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn json_bool(value: bool) -> str { if value { "true" } else { "false" } }
+
+priv fn run_picker(kind: str, filter: str) -> Option<str>
+    needs { std.sys.Process }
+{
+    let folder = kind == "open_folder"
+    for program in ["zenity", "kdialog"] {
+        let args: Vec<str> = if program == "zenity" {
+            if folder { ["--file-selection", "--directory"] }
+            else { ["--file-selection"] }
+        } else if folder {
+            ["--getexistingdirectory", "."]
+        } else {
+            ["--getopenfilename", ".", filter.clone()]
+        }
+        let command = std.sys.Command {
+            program: program.clone(),
+            args: args,
+            cwd: "/",
+            env: .None,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Null,
+            timeout_ns: 0,
+        }
+        match (try std.sys.Process.run_status(command)) {
+            .Ok(output) => {
+                let picked = output.stdout.trim()
+                if picked.len() > 0 { return .Some(picked) }
+                // Picker ran and user cancelled: do not try next.
+                if output.status is .Code { code: 1 } { return .Some("") }
+            }
+            .Err(_) => {}
+        }
+    }
+    .None
+}
+
+/// Executor-side host jobs (vía O): delete/uninstall/cache/wipe,
+/// mod/modpack removal through their services, install
+/// preparation, BLU format gate, native picker, and Detail
+/// mutation persistence. Every outcome is reported back; what
+/// has no service yet says so instead of faking success.
+pub fn host_pump(box_id: u64) -> u64
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+{
+    if box_id == 0 { return 0 }
+    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostJob>, Vec<bluestar.gui.home.DetailMutation>, str, str, bluestar.core.blu.BluMembership, Vec<str>)>(box_id, { mut box =>
+        let jobs = std.mem.take(mut box.host_queue)
+        let mutations = std.mem.take(mut box.mutation_queue)
+        (jobs, mutations, box.app_data.clone(), box.separator.clone(),
+         box.membership.clone(), box.running.clone())
+    }) {
+        .Some(values) => values
+        .None => return 0
+    }
+    let (jobs, mutations, app_data, separator, membership, running) = job
+    if jobs.len() == 0 && mutations.len() == 0 { return 0 }
+    let results: Vec<HostResult> = []
+    for mutation in mutations {
+        let record = mutation.record
+        let fields: Vec<(str, str)> = [
+            ("status", "${record.status_code}"),
+            ("emulatorEnabled", json_bool(record.emulator_enabled)),
+            ("disableUpdateChecks", json_bool(record.disable_update_checks)),
+            ("disableEmulatorUpdates", json_bool(record.disable_emulator_updates)),
+            ("forceInstallAllDlcs", json_bool(record.force_install_all_dlcs)),
+            ("isBuildPinned", json_bool(record.is_build_pinned)),
+            ("dlcUnlockerInstalled", json_bool(record.dlc_unlocker_installed)),
+        ]
+        let saved = persist_record_fields(app_data, separator, record, fields)
+        let ledger_saved = match (try bluestar.storage.save_mod_ledger(
+            "${app_data}${separator}instances", separator, record.id,
+            bluestar.storage.ModLedgerRecord {
+                schema_version: 1, mods: mutation.mods.clone(),
+            })) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+        if !saved || !ledger_saved {
+            results.push(HostResult {
+                kind: "detail_mutation", target: record.id.clone(),
+                ok: false,
+                notice: "Detail changes could not be persisted for ${record.name}.",
+                picked_path: "", deleted: false,
+            })
+        }
+    }
+    for host_job in jobs {
+        let effect = host_job.effect
+        let record = host_job.record
+        let result = HostResult {
+            kind: effect.kind.clone(), target: effect.target.clone(),
+            ok: false, notice: "", picked_path: "", deleted: false,
+        }
+        match effect.kind {
+            "delete_instance" => {
+                if running.contains(effect.target) {
+                    result.notice = "Close the game before deleting it."
+                } else if app_data.len() == 0 || !safe_instance_id(effect.target) {
+                    result.notice = "Delete refused: unsafe instance id or no app data."
+                } else {
+                    let dir = "${app_data}${separator}instances${separator}${effect.target}"
+                    let removed = match (try std.sys.Fs.remove_tree(dir)) {
+                        .Ok(_) => true
+                        .Err(_) => !fs_exists(dir)
+                    }
+                    if removed && effect.value == "delete_all" {
+                        if safe_delete_path(record.install_path, app_data) {
+                            let _ = try std.sys.Fs.remove_tree(record.install_path)
+                        } else {
+                            result.notice = "Instance removed; install path was not deleted (unsafe path)."
+                        }
+                    }
+                    result.ok = removed
+                    result.deleted = removed
+                    if result.notice.len() == 0 {
+                        result.notice = if removed {
+                            "${record.name} deleted."
+                        } else { "Could not delete ${record.name}." }
+                    }
+                }
+            }
+            "uninstall_files" => {
+                if running.contains(effect.target) {
+                    result.notice = "Close the game before uninstalling its files."
+                } else if safe_delete_path(record.install_path, app_data) {
+                    let removed = match (try std.sys.Fs.remove_tree(record.install_path)) {
+                        .Ok(_) => true
+                        .Err(_) => !fs_exists(record.install_path)
+                    }
+                    let persisted = persist_record_fields(
+                        app_data, separator, record, [("status", "0")])
+                    result.ok = removed && persisted
+                    result.notice = if result.ok {
+                        "Files uninstalled for ${record.name}."
+                    } else { "Uninstall incomplete for ${record.name}." }
+                } else {
+                    result.notice = "Uninstall refused: unsafe install path."
+                }
+            }
+            "clear_cache" => {
+                if app_data.len() > 0 {
+                    let _ = try std.sys.Fs.remove_tree("${app_data}${separator}cache")
+                    if effect.checked {
+                        let root = "${app_data}${separator}instances"
+                        match (try std.sys.Fs.list(root)) {
+                            .Ok(entries) => {
+                                for entry in entries {
+                                    let _ = try std.sys.Fs.remove_tree(
+                                        "${root}${separator}${entry.name}${separator}manifests")
+                                }
+                            }
+                            .Err(_) => {}
+                        }
+                    }
+                    result.ok = true
+                    result.notice = "Cache cleared."
+                } else {
+                    result.notice = "Cache clear unavailable: no app data."
+                }
+            }
+            "wipe_data" => {
+                if app_data.len() > 0 {
+                    for name in ["cache", "settings.json", "download_history.json"] {
+                        let path = "${app_data}${separator}${name}"
+                        let _ = try std.sys.Fs.remove_tree(path)
+                        let _ = try std.sys.Fs.remove(path)
+                    }
+                    result.ok = true
+                    result.notice = "BlueStar data wiped (instances and games kept)."
+                } else {
+                    result.notice = "Wipe unavailable: no app data."
+                }
+            }
+            "delete_mod" => {
+                let context = bluestar.services.mods.ModsContext {
+                    membership: membership.clone(),
+                    instances_root: "${app_data}${separator}instances",
+                    separator: separator.clone(),
+                    instance_id: record.id.clone(),
+                    install_path: record.install_path.clone(),
+                    now_unix: std.sys.Clock.wall().ns / 1000000000,
+                }
+                match (try bluestar.services.mods.uninstall(context, effect.target)) {
+                    .Ok(_) => {
+                        result.ok = true
+                        result.notice = "Mod removed."
+                    }
+                    .Err(error) => {
+                        result.notice = "Mod could not be removed: ${error.message}"
+                    }
+                }
+            }
+            "delete_modpack" => {
+                let root = "${app_data}${separator}instances${separator}${record.id}${separator}modpacks"
+                match (try bluestar.services.mods_online.delete_modpack(
+                    membership, separator, root, effect.target)) {
+                    .Ok(_) => {
+                        result.ok = true
+                        result.notice = "Modpack deleted."
+                    }
+                    .Err(error) => {
+                        result.notice = "Modpack could not be deleted: ${error.message}"
+                    }
+                }
+            }
+            "install" => {
+                let path = effect.path.trim()
+                if path.len() == 0 || !safe_delete_path(path, app_data) {
+                    result.notice = "Install refused: unsafe destination path."
+                } else {
+                    let _ = try std.sys.Fs.make_dir_all(path)
+                    let dlc_ids: Vec<str> = []
+                    for selected in effect.selected {
+                        if selected.starts_with("dlc:") {
+                            dlc_ids.push(selected[4..selected.len()].clone())
+                        }
+                    }
+                    let dlc_text = ""
+                    for id in dlc_ids {
+                        if dlc_text.len() > 0 { dlc_text = "${dlc_text}," }
+                        dlc_text = "${dlc_text}${id}"
+                    }
+                    let saved = persist_record_fields(app_data, separator, record, [
+                        ("installPath", "\"${path}\""),
+                        ("status", "1"),
+                        ("emulatorEnabled", json_bool(effect.value != "none" && effect.value.len() > 0)),
+                        ("unlockedDlcIds", "[${dlc_text}]"),
+                    ])
+                    result.ok = saved
+                    result.notice = if saved {
+                        "Install prepared for ${record.name}; download queued in Detail."
+                    } else { "Install could not be persisted for ${record.name}." }
+                }
+            }
+            "blu_activation" => {
+                // No activation service exists yet (no endpoint,
+                // licence writer or Windows machine-id): validate
+                // the shape and say so; the code is never logged.
+                let code = effect.value.trim()
+                result.notice = if code.starts_with("BLU-") && code.len() >= 12 {
+                    "BLU activation is not wired yet in Blood; code was not stored."
+                } else {
+                    "That is not a BLU code."
+                }
+            }
+            "file_picker" => {
+                match run_picker(effect.value, effect.message) {
+                    .Some(picked) => {
+                        result.ok = picked.len() > 0
+                        result.picked_path = picked.clone()
+                        result.notice = if picked.len() > 0 {
+                            picked
+                        } else { "Picker cancelled." }
+                    }
+                    .None => {
+                        result.notice = "No native file picker found (zenity/kdialog)."
+                    }
+                }
+            }
+            _ => {
+                result.notice = "${effect.kind}: not executed by the GUI host yet."
+            }
+        }
+        results.push(result)
+    }
+    let done = jobs.len() + mutations.len()
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        for result in results { box.host_results.push(result.clone()) }
+        true
+    })
+    done
+}
+
+/// Folds host results into the GUI state: notices, deleted
+/// instance removal, picker answers routed to the open dialog.
+pub fn apply_host_results(mut state: bluestar.gui.home.State, box_id: u64) {
+    if box_id == 0 { return }
+    let results = match std.hot.try_with_box_mut<ExecutorBox, Vec<HostResult>>(box_id, { mut box =>
+        std.mem.take(mut box.host_results)
+    }) {
+        .Some(values) => values
+        .None => return
+    }
+    for result in results {
+        if result.notice.len() > 0 {
+            state.notice = result.notice.clone()
+        }
+        if result.deleted {
+            let cards: Vec<bluestar.gui.library.GameCard> = []
+            for card in state.cards {
+                if card.id != result.target { cards.push(card.clone()) }
+            }
+            state.cards = cards
+            let records: Vec<bluestar.storage.GameInstanceRecord> = []
+            for record in state.records {
+                if record.id != result.target { records.push(record.clone()) }
+            }
+            state.records = records
+            let ledgers: Vec<bluestar.gui.home.InstanceMods> = []
+            for ledger in state.mod_ledgers {
+                if ledger.instance_id != result.target {
+                    ledgers.push(ledger.clone())
+                }
+            }
+            state.mod_ledgers = ledgers
+            if state.detail.present && state.detail.record.id == result.target {
+                state.screen = .Library
+            }
+            if state.focus_index >= state.cards.len() && state.cards.len() > 0 {
+                state.focus_index = state.cards.len() - 1
+            }
+        }
+        if result.kind == "file_picker" && result.picked_path.len() > 0 {
+            if bluestar.gui.dialogs.is_open(state.dialog) {
+                let _ = bluestar.gui.dialogs.on(
+                    mut state.dialog, .PickerPicked { value: result.picked_path.clone() })
+            } else if state.detail.present
+                && bluestar.gui.dialogs.is_open(state.detail.dialog) {
+                let _ = bluestar.gui.detail.on(
+                    mut state.detail,
+                    .Dialog(.PickerPicked { value: result.picked_path.clone() }))
+            }
+        }
+    }
+}
+
+priv fn token_eq(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.None, .None) => true
+        (.Some(x), .Some(y)) => x == y
+        _ => false
+    }
+}
+
+
+priv fn minimal_catalog_app(app_id: u64, name: str) -> bluestar.catalog.CatalogApp {
+    bluestar.catalog.CatalogApp {
+        app_id: app_id,
+        name: name.clone(),
+        normalized_name: bluestar.catalog.normalize_name(name),
+        compact_name: bluestar.catalog.compact_key(name),
+        app_type: "game",
+        last_modified: 0,
+        price_change_number: 0,
+        review_percent: .None,
+        review_count: .None,
+        positive_reviews: .None,
+        negative_reviews: .None,
+        rating_updated_at: .None,
+        header_image_url: .None,
+        price_text: .None,
+        price_cents: .None,
+        discount_percent: 0,
+        release_date_text: .None,
+        release_date_utc: .None,
+        has_windows: true,
+        has_mac: false,
+        has_linux: false,
+        is_nsfw: false,
+        has_drm: false,
+        drm_name: .None,
+        has_anticheat: false,
+        anticheat_name: .None,
+        has_external_launcher: false,
+        launcher_name: .None,
+        has_account: false,
+        account_name: .None,
+        has_eula: false,
+        eula_name: .None,
+        dlc_count: .None,
+        storage_mb: .None,
+        min_ram_mb: .None,
+        rec_ram_mb: .None,
+        min_vram_mb: .None,
+        rec_vram_mb: .None,
+        min_cpu_score: .None,
+        rec_cpu_score: .None,
+        min_gpu_score: .None,
+        rec_gpu_score: .None,
+        steam_deck_compat: 0,
+        is_enriched: false,
+        tag_ids: [],
+    }
+}
+
+priv fn detail_catalog_app(
+    state: bluestar.gui.home.State,
+) -> Option<bluestar.catalog.CatalogApp> {
+    if !state.detail.present || state.detail.record.app_id == 0 {
+        return .None
+    }
+    if state.detail.catalog is .Some(app)
+        && app.app_id == state.detail.record.app_id {
+        return .Some(app.clone())
+    }
+    for app in state.catalog_apps {
+        if app.app_id == state.detail.record.app_id {
+            return .Some(app.clone())
+        }
+    }
+    for app in state.explore_state.apps {
+        if app.app_id == state.detail.record.app_id {
+            return .Some(app.clone())
+        }
+    }
+    let app = minimal_catalog_app(state.detail.record.app_id, state.detail.record.name)
+    if state.detail.record.metadata is .Some(metadata) {
+        app.header_image_url = metadata.header_image_url.clone()
+        if app.header_image_url is .None {
+            app.header_image_url = metadata.capsule_image_url.clone()
+        }
+    }
+    .Some(app)
+}
+
+/// Queues Settings/Explore/surfaces effects the Home model
+/// logged into the mailbox (no IO in the Elm loop): the
+/// executor task persists settings, writes added instances,
+/// reloads Explore rows (store-list tokens and detail rows
+/// keep identity/sequence; fixture mode never fetches) and
+/// drains surfaces requests as honest notices.
 pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
     if box_id == 0 { return }
     let settings_from = 0u64
     let explore_from = 0u64
-    match std.hot.try_with_box_mut<ExecutorBox, (u64, u64)>(box_id, { mut box =>
-        (box.settings_drained, box.explore_drained)
+    let surfaces_from = 0u64
+    let detail_surfaces_from = 0u64
+    let install_plans_from = 0u64
+    let fixtures = false
+    match std.hot.try_with_box_mut<ExecutorBox, (u64, u64, u64, u64, u64, bool)>(box_id, { mut box =>
+        (
+            box.settings_drained, box.explore_drained, box.surfaces_drained,
+            box.detail_surfaces_drained, box.install_plans_drained,
+            box.use_fixtures,
+        )
     }) {
-        .Some(values) => { settings_from = values.0; explore_from = values.1 }
+        .Some(values) => {
+            settings_from = values.0
+            explore_from = values.1
+            surfaces_from = values.2
+            detail_surfaces_from = values.3
+            install_plans_from = values.4
+            fixtures = values.5
+        }
         .None => {}
     }
     let records: Vec<bluestar.storage.SettingsRecord> = []
@@ -544,25 +1231,141 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
         i += 1
     }
     let adds: Vec<bluestar.catalog.CatalogApp> = []
-    let loads = 0u64
+    let loads: Vec<Option<str>> = []
+    let details: Vec<bluestar.catalog.CatalogApp> = []
     let j = explore_from
     loop {
         if j >= state.explore_effects.len() { break }
         match state.explore_effects[j].clone() {
             .AddInstance { app } => { adds.push(app.clone()) }
-            .LoadStoreList { store_list: _ } => { loads += 1 }
+            .LoadStoreList { store_list } => { loads.push(store_list.clone()) }
+            .OpenDetail { app } => { details.push(app.clone()) }
             _ => {}
         }
         j += 1
     }
+    // Superficies vía P: requests host estructurados. La ejecución
+    // real (picker nativo, modpack ZIP, browser online, export
+    // streaming, .lnk, update apply) queda para el host/O; acá se
+    // drenan una sola vez como notices honestos, nunca éxito falso.
+    let surface_notices: Vec<str> = []
+    let k = surfaces_from
+    loop {
+        if k >= state.surfaces_effects.len() { break }
+        let effect = state.surfaces_effects[k].clone()
+        if effect.code.starts_with("host_required") {
+            surface_notices.push("${effect.kind}: host_required ${effect.value}")
+        }
+        k += 1
+    }
+    let m = detail_surfaces_from
+    loop {
+        if m >= state.detail.surface_requests.len() { break }
+        let effect = state.detail.surface_requests[m].clone()
+        surface_notices.push("${effect.kind}: ${effect.code} ${effect.value}")
+        m += 1
+    }
+    let n = install_plans_from
+    loop {
+        if n >= state.detail.install_plans.len() { break }
+        let plan = state.detail.install_plans[n].clone()
+        surface_notices.push(
+            "install_plan: host_required persist ${plan.game_name} -> ${plan.install_path}",
+        )
+        n += 1
+    }
+    if detail_catalog_app(state) is .Some(app) {
+        if fixtures {
+            state.detail.screenshots_loading = false
+            if state.detail.screenshot_images.len() == 0 {
+                state.detail.screenshots_notice =
+                    "Fixture mode: screenshots are not fetched."
+            }
+        } else {
+            let known = match std.hot.try_with_box_mut<ExecutorBox, u64>(box_id, { mut box =>
+                box.last_detail_app_id
+            }) {
+                .Some(value) => value
+                .None => 0
+            }
+            if known != app.app_id {
+                details.push(app.clone())
+            } else {
+                // Reopening the same instance keeps its screenshots;
+                // do not leave Home's optimistic loading flag stuck.
+                state.detail.screenshots_loading = false
+            }
+        }
+    }
+    if fixtures && loads.len() > 0 {
+        state.explore_state.loading = false
+        state.explore_state.notice = "Fixture mode: online store lists are not fetched."
+    }
+    if fixtures && details.len() > 0 {
+        state.detail.screenshots_loading = false
+        for app in details {
+            let _ = bluestar.gui.explore.on(
+                mut state.explore_state,
+                .SetAppMeta { meta: bluestar.gui.explore.AppMeta {
+                    app_id: app.app_id,
+                    screenshots_notice: "Fixture mode: screenshots are not fetched.",
+                } },
+            )
+        }
+    }
     let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
         for record in records { box.settings_queue.push(record.clone()) }
         for app in adds { box.add_queue.push(app.clone()) }
-        box.load_queue += loads
+        for notice in surface_notices { box.screen_notices.push(notice.clone()) }
+        if !box.use_fixtures {
+            for store_list in loads {
+                box.load_seq_next += 1
+                box.load_seq_latest = box.load_seq_next
+                box.load_queue.push(LoadJob {
+                    seq: box.load_seq_next,
+                    store_list: store_list.clone(),
+                })
+            }
+            for app in details {
+                let queued = false
+                for i in 0..box.details_queue.len() {
+                    if box.details_queue[i].app.app_id == app.app_id {
+                        queued = true
+                        // Re-requesting a queued app makes it latest
+                        // again instead of letting its result go stale.
+                        box.details_seq_next += 1
+                        box.details_seq_latest = box.details_seq_next
+                        box.details_queue[i].seq = box.details_seq_next
+                    }
+                }
+                if !queued && app.app_id > 0 {
+                    box.details_seq_next += 1
+                    box.details_seq_latest = box.details_seq_next
+                    box.details_queue.push(DetailsJob {
+                        seq: box.details_seq_next,
+                        app: app.clone(),
+                    })
+                    if state.detail.present
+                        && state.detail.record.app_id == app.app_id {
+                        box.last_detail_app_id = app.app_id
+                    }
+                }
+            }
+        }
         box.settings_drained = state.settings_effects.len()
         box.explore_drained = state.explore_effects.len()
+        box.surfaces_drained = state.surfaces_effects.len()
+        box.detail_surfaces_drained = state.detail.surface_requests.len()
+        box.install_plans_drained = state.detail.install_plans.len()
         true
     })
+    for app in details {
+        for i in 0..state.explore_state.meta.len() {
+            if state.explore_state.meta[i].app_id == app.app_id {
+                state.explore_state.meta[i].screenshots_loading = !fixtures
+            }
+        }
+    }
 }
 
 /// Snapshot of the WebView fields in the executor mailbox.
@@ -603,23 +1406,83 @@ priv fn webview_box_set(box_id: u64, value: WebViewBoxState) {
     })
 }
 
-/// Executor-side screen jobs: persist queued settings through
-/// the byte-preserving writer, write added instance.json files,
-/// reload Explore rows. Returns jobs done.
-pub fn screen_pump(box_id: u64) -> u64 needs { std.sys.Fs } {
+priv fn fetch_decode_image(
+    url: str,
+    path: str,
+    separator: str,
+) -> Option<bluestar.gui.image_decode.Image> needs { std.sys.Fs, http.Client } {
+    let bytes = bluestar.services.explore_online.fetch_image_to_cache(
+        url,
+        path,
+        separator,
+        bluestar.services.explore_online.IMAGE_MAX_BYTES,
+    )
+    if bytes is .Some(data) {
+        let decoded = bluestar.gui.library.cover_pixels(data)
+        if decoded is .Some(image) {
+            return .Some(image)
+        }
+        let _ = try std.sys.Fs.remove(path)
+    }
+    .None
+}
+
+priv fn cover_image_result(
+    app: bluestar.catalog.CatalogApp,
+    cache_dir: str,
+    separator: str,
+) -> Option<ImageResult> needs { std.sys.Fs, http.Client } {
+    let path = bluestar.services.explore_online.image_cache_path(
+        cache_dir, separator, "cover", app.app_id, 0,
+    )
+    let image = fetch_decode_image(
+        bluestar.services.explore_online.cover_url_for(app),
+        path,
+        separator,
+    )
+    match image {
+        .Some(pixels) => .Some(ImageResult {
+            kind: "cover", app_id: app.app_id, index: 0, image: pixels,
+        })
+        .None => .None
+    }
+}
+
+/// Executor-side screen jobs: persist settings/adds first, then the
+/// latest store-list/details jobs and a bounded batch of Home cover
+/// downloads. Network policy belongs to the entry reactor (strict
+/// HTTPS, no private IPs); failures become labelled fallbacks.
+pub fn screen_pump(
+    box_id: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, http.Client } {
     if box_id == 0 { return 0 }
-    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<bluestar.storage.SettingsRecord>, Vec<bluestar.catalog.CatalogApp>, u64, str, str)>(box_id, { mut box =>
+    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<bluestar.storage.SettingsRecord>, Vec<bluestar.catalog.CatalogApp>, Vec<LoadJob>, Vec<DetailsJob>, Vec<bluestar.gui.library.GameCard>, str, str, str, bool, i64)>(box_id, { mut box =>
         let records = std.mem.take(mut box.settings_queue)
         let adds = std.mem.take(mut box.add_queue)
-        let loads = box.load_queue
-        box.load_queue = 0
-        (records, adds, loads, box.app_data.clone(), box.separator.clone())
+        let loads = std.mem.take(mut box.load_queue)
+        let details = std.mem.take(mut box.details_queue)
+        let covers: Vec<bluestar.gui.library.GameCard> = []
+        let rest: Vec<bluestar.gui.library.GameCard> = []
+        for card in box.home_cover_queue {
+            if covers.len() < 12 {
+                covers.push(card.clone())
+            } else {
+                rest.push(card.clone())
+            }
+        }
+        box.home_cover_queue = rest
+        (records, adds, loads, details, covers, box.app_data.clone(),
+            box.cache_dir.clone(), box.separator.clone(), box.use_fixtures,
+            box.details_cooldown_until)
     }) {
         .Some(values) => values
         .None => return 0
     }
-    let (records, adds, loads, app_data, separator) = job
-    let done = records.len() + adds.len() + loads
+    let (records, adds, loads, details, covers, app_data, cache_dir,
+        separator, fixtures, cooldown_until) = job
+    let done = records.len() + adds.len()
+        + (if loads.len() > 0 { 1 } else { 0 })
+        + (if details.len() > 0 { 1 } else { 0 }) + covers.len()
     if done == 0 { return 0 }
     let notices: Vec<str> = []
     let added: Vec<bluestar.catalog.CatalogApp> = []
@@ -635,7 +1498,7 @@ pub fn screen_pump(box_id: u64) -> u64 needs { std.sys.Fs } {
             let id = "explore-${app.app_id}"
             let dir = "${app_data}${separator}instances${separator}${id}"
             let _ = try std.sys.Fs.make_dir_all(dir)
-            let json = "{\"id\":\"${id}\",\"name\":\"${app.name}\",\"appId\":${app.app_id},\"status\":0}"
+            let json = "{\"id\":\"${id}\",\"name\":${std.json.encode<str>(app.name)},\"appId\":${app.app_id},\"status\":0}"
             match (try std.sys.write_text("${dir}${separator}instance.json", json)) {
                 .Ok(_) => { added.push(app.clone()) }
                 .Err(error) => { notices.push("Could not add ${app.name}: ${error}") }
@@ -644,41 +1507,368 @@ pub fn screen_pump(box_id: u64) -> u64 needs { std.sys.Fs } {
     } else {
         for app in adds { added.push(app.clone()) }
     }
-    let rows: Vec<bluestar.catalog.CatalogApp> = []
-    let rows_ready = false
-    if loads > 0 && app_data.len() > 0 {
-        rows = load_explore_apps(app_data, separator)
-        rows_ready = true
+    let now_unix = std.sys.Clock.wall().ns / 1000000000
+    let explore_result: Option<ExploreResult> = .None
+    let details_result: Option<DetailsResult> = .None
+    let home_images: Vec<ImageResult> = []
+    let new_cooldown = cooldown_until
+    if !fixtures && loads.len() > 0 {
+        let latest = loads[loads.len() - 1].clone()
+        let load = bluestar.services.explore_online.load_store_list(
+            latest.store_list, app_data, separator, now_unix,
+        )
+        if load.rate_limited {
+            new_cooldown = bluestar.services.explore_online.cooldown_until(now_unix)
+        }
+        let meta: Vec<bluestar.gui.explore.AppMeta> = []
+        let images: Vec<ImageResult> = []
+        for i in 0..load.apps.len() {
+            meta.push(bluestar.gui.explore.AppMeta {
+                app_id: load.apps[i].app_id,
+                rank: if load.online { i + 1 } else { 0 },
+            })
+            if i < 48 && cache_dir.len() > 0 {
+                if cover_image_result(load.apps[i], cache_dir, separator)
+                    is .Some(image) {
+                    images.push(image)
+                }
+            }
+        }
+        explore_result = .Some(ExploreResult {
+            seq: latest.seq,
+            store_list: latest.store_list.clone(),
+            load: load,
+            meta: meta,
+            images: images,
+        })
+    }
+    if !fixtures && details.len() > 0 {
+        let latest = details[details.len() - 1].clone()
+        let load = if bluestar.services.explore_online.cooldown_active(
+            new_cooldown, now_unix,
+        ) {
+            bluestar.services.explore_online.DetailsLoad {
+                rate_limited: true,
+                error: "Steam store is cooling down after a rate limit; screenshots were not fetched.",
+            }
+        } else {
+            bluestar.services.explore_online.fetch_app_details(latest.app.app_id)
+        }
+        if load.rate_limited
+            && !bluestar.services.explore_online.cooldown_active(new_cooldown, now_unix) {
+            new_cooldown = bluestar.services.explore_online.cooldown_until(now_unix)
+        }
+        let images: Vec<ImageResult> = []
+        if load.details is .Some(found) && cache_dir.len() > 0 {
+            let cover_app = latest.app.clone()
+            if found.header_image.trim().len() > 0 {
+                cover_app.header_image_url = .Some(found.header_image.clone())
+            } else if found.capsule_image.trim().len() > 0 {
+                cover_app.header_image_url = .Some(found.capsule_image.clone())
+            }
+            if cover_image_result(cover_app, cache_dir, separator) is .Some(image) {
+                images.push(image)
+            }
+            let shown = if found.screenshots.len() > 6 {
+                6
+            } else {
+                found.screenshots.len()
+            }
+            for i in 0..shown {
+                let path = bluestar.services.explore_online.image_cache_path(
+                    cache_dir, separator, "screenshot", latest.app.app_id, i,
+                )
+                if fetch_decode_image(found.screenshots[i], path, separator)
+                    is .Some(pixels) {
+                    images.push(ImageResult {
+                        kind: "screenshot",
+                        app_id: latest.app.app_id,
+                        index: i,
+                        image: pixels,
+                    })
+                }
+            }
+        }
+        details_result = .Some(DetailsResult {
+            seq: latest.seq, app: latest.app, load: load, images: images,
+        })
+    }
+    if !fixtures && cache_dir.len() > 0 {
+        for card in covers {
+            if card.app_id == 0 || card.cover_path is .Some(_) {
+                continue
+            }
+            let app = minimal_catalog_app(card.app_id, card.name)
+            app.header_image_url = card.cover_url.clone()
+            if cover_image_result(app, cache_dir, separator) is .Some(image) {
+                home_images.push(image)
+            }
+        }
     }
     let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
         for notice in notices { box.screen_notices.push(notice.clone()) }
         for app in added { box.added_apps.push(app.clone()) }
-        if rows_ready {
-            box.explore_rows = rows.clone()
-            box.explore_rows_ready = true
+        if explore_result is .Some(result) {
+            box.explore_result = .Some(result.clone())
         }
+        if details_result is .Some(result) {
+            box.details_result = .Some(result.clone())
+        }
+        for image in home_images { box.home_image_results.push(image.clone()) }
+        box.details_cooldown_until = new_cooldown
         true
     })
     done
 }
 
-/// Folds executor screen results into the state: notices, added
-/// instances as record+card, reloaded Explore rows.
-pub fn apply_screen_results(mut state: bluestar.gui.home.State, box_id: u64) {
+priv fn upload_slot(
+    window_host: u64,
+    slot: ui.ImageId,
+    image: bluestar.gui.image_decode.Image,
+) needs { ui.WindowHost } {
+    if window_host != 0 && !slot.is_none() {
+        let _ = ui.WindowHost.image(
+            window_host,
+            slot.raw.to_u64(),
+            image.rgba.view_of(),
+            image.width,
+            image.height,
+        )
+    }
+}
+
+priv fn image_for(
+    images: Vec<ImageResult>,
+    kind: str,
+    app_id: u64,
+    index: u64,
+) -> Option<ImageResult> {
+    for image in images {
+        if image.kind == kind && image.app_id == app_id && image.index == index {
+            return .Some(image.clone())
+        }
+    }
+    .None
+}
+
+priv fn apply_home_cover(
+    mut state: bluestar.gui.home.State,
+    window_host: u64,
+    result: ImageResult,
+) needs { ui.WindowHost } {
+    for card in state.cards.clone() {
+        if card.app_id != result.app_id {
+            continue
+        }
+        let key = bluestar.gui.library.cover_key(card)
+        let entry = state.covers.intern(card, state.cache_dir, state.separator)
+        if entry.image.is_none() {
+            for meta in state.explore_state.meta {
+                if meta.app_id == result.app_id && !meta.cover_image.is_none() {
+                    state.covers.mark_uploaded(key, meta.cover_image)
+                    entry = state.covers.get(key) ?? entry
+                }
+            }
+        }
+        if !entry.image.is_none() {
+            upload_slot(window_host, entry.image, result.image)
+            state.covers.mark_uploaded(key.clone(), entry.image)
+            state.covers.mark_on_disk(key, true)
+            if state.detail.present
+                && state.detail.record.app_id == result.app_id {
+                state.detail.cover_image = entry.image
+            }
+        }
+    }
+}
+
+priv fn apply_details_result(
+    mut state: bluestar.gui.home.State,
+    window_host: u64,
+    cover_slots: Vec<ui.ImageId>,
+    screenshot_slots: Vec<ui.ImageId>,
+    result: DetailsResult,
+) needs { ui.WindowHost } {
+    let meta = bluestar.gui.explore.AppMeta { app_id: result.app.app_id }
+    for existing in state.explore_state.meta {
+        if existing.app_id == result.app.app_id {
+            meta = existing.clone()
+        }
+    }
+    meta.screenshots_loading = false
+    let screenshot_images: Vec<ui.ImageId> = []
+    if result.load.details is .Some(found) {
+        if found.developers.len() > 0 {
+            meta.developer = .Some(found.developers[0].clone())
+        }
+        if found.genres.len() > 0 {
+            meta.genres = found.genres.clone()
+        }
+        meta.description = found.short_description.clone()
+        meta.screenshot_urls = found.screenshots.clone()
+        meta.screenshots_notice = if found.screenshots.len() == 0 {
+            "Steam returned no screenshots for this app."
+        } else {
+            ""
+        }
+        for i in 0..6 {
+            if image_for(result.images, "screenshot", result.app.app_id, i)
+                is .Some(image) && i < screenshot_slots.len() {
+                upload_slot(window_host, screenshot_slots[i], image.image)
+                screenshot_images.push(screenshot_slots[i])
+            }
+        }
+        if meta.cover_image.is_none()
+            && image_for(result.images, "cover", result.app.app_id, 0)
+                is .Some(image) && cover_slots.len() > 0 {
+            // Slot 0 is only reused when Explore has no cover there;
+            // the common path already assigned this app a ranked slot.
+            let used = false
+            for existing in state.explore_state.meta {
+                if existing.cover_image == cover_slots[0] { used = true }
+            }
+            if !used {
+                upload_slot(window_host, cover_slots[0], image.image)
+                meta.cover_image = cover_slots[0]
+            }
+        }
+    } else {
+        meta.screenshots_notice = result.load.error.clone()
+    }
+    meta.screenshot_images = screenshot_images.clone()
+    let _ = bluestar.gui.explore.on(
+        mut state.explore_state, .SetAppMeta { meta: meta.clone() },
+    )
+    if image_for(result.images, "cover", result.app.app_id, 0) is .Some(image) {
+        apply_home_cover(mut state, window_host, image)
+    }
+    if state.detail.present && state.detail.record.app_id == result.app.app_id {
+        state.detail.screenshots_loading = false
+        state.detail.screenshot_urls = meta.screenshot_urls.clone()
+        state.detail.screenshot_images = screenshot_images
+        state.detail.screenshots_notice = meta.screenshots_notice.clone()
+        if !meta.cover_image.is_none() {
+            state.detail.cover_image = meta.cover_image
+        }
+        if result.load.details is .Some(found) {
+            let metadata = match state.detail.record.metadata {
+                .Some(existing) => existing.clone()
+                .None => bluestar.storage.MetadataRecord {
+                    app_id: result.app.app_id,
+                    name: result.app.name.clone(),
+                    developer: .None,
+                    publisher: .None,
+                    description: .None,
+                    header_image_url: .None,
+                    capsule_image_url: .None,
+                    release_date: result.app.release_date_text.clone(),
+                    categories: [],
+                    genres: [],
+                    about_the_game: .None,
+                    screenshots: [],
+                    website: .None,
+                    metacritic_score: .None,
+                    platforms: [],
+                    store_tags: [],
+                    minimum_requirements_html: .None,
+                    recommended_requirements_html: .None,
+                    last_updated: "",
+                }
+            }
+            metadata.app_id = result.app.app_id
+            if found.name.trim().len() > 0 { metadata.name = found.name.clone() }
+            if found.developers.len() > 0 {
+                metadata.developer = .Some(found.developers[0].clone())
+            }
+            if found.publishers.len() > 0 {
+                metadata.publisher = .Some(found.publishers[0].clone())
+            }
+            if found.short_description.trim().len() > 0 {
+                metadata.description = .Some(found.short_description.clone())
+            }
+            if found.header_image.trim().len() > 0 {
+                metadata.header_image_url = .Some(found.header_image.clone())
+            }
+            if found.capsule_image.trim().len() > 0 {
+                metadata.capsule_image_url = .Some(found.capsule_image.clone())
+            }
+            if found.genres.len() > 0 { metadata.genres = found.genres.clone() }
+            if found.categories.len() > 0 {
+                metadata.categories = found.categories.clone()
+            }
+            metadata.screenshots = found.screenshots.clone()
+            state.detail.record.metadata = .Some(metadata.clone())
+            for i in 0..state.records.len() {
+                if state.records[i].id == state.detail.record.id {
+                    state.records[i].metadata = .Some(metadata.clone())
+                }
+            }
+        }
+    }
+}
+
+/// Folds executor screen results into the state on the Elm thread:
+/// notices, added instances, ranked Explore rows with cover slots,
+/// appdetails/screenshots and Home cover replacements. Stale load
+/// or details sequences are discarded.
+pub fn apply_screen_results(
+    mut state: bluestar.gui.home.State,
+    box_id: u64,
+) needs { ui.WindowHost } {
     if box_id == 0 { return }
-    let result = match std.hot.try_with_box_mut<ExecutorBox, (Vec<str>, Vec<bluestar.catalog.CatalogApp>, Vec<bluestar.catalog.CatalogApp>, bool)>(box_id, { mut box =>
+    let result = match std.hot.try_with_box_mut<ExecutorBox, (Vec<str>, Vec<bluestar.catalog.CatalogApp>, Option<ExploreResult>, Option<DetailsResult>, Vec<ImageResult>, u64, u64, u64, Vec<ui.ImageId>, Vec<ui.ImageId>, u64, bool)>(box_id, { mut box =>
         let notices = std.mem.take(mut box.screen_notices)
         let added = std.mem.take(mut box.added_apps)
-        let rows = std.mem.take(mut box.explore_rows)
-        let ready = box.explore_rows_ready
-        box.explore_rows_ready = false
-        (notices, added, rows, ready)
+        let explore = std.mem.take(mut box.explore_result)
+        let details = std.mem.take(mut box.details_result)
+        let home_images = std.mem.take(mut box.home_image_results)
+        let pending = box.settings_queue.len() + box.add_queue.len()
+            + box.load_queue.len() + box.details_queue.len()
+            + box.home_cover_queue.len()
+        (notices, added, explore, details, home_images,
+            box.load_seq_latest, box.details_seq_latest, box.window_host,
+            box.cover_slots.clone(), box.screenshot_slots.clone(), pending,
+            box.use_fixtures)
     }) {
         .Some(values) => values
         .None => return
     }
-    let (notices, added, rows, rows_ready) = result
+    let (notices, added, explore_result, details_result, home_images,
+        load_latest, details_latest, window_host, cover_slots,
+        screenshot_slots, pending, fixtures) = result
     for notice in notices { state.notice = notice.clone() }
+    if explore_result is .Some(found)
+        && found.seq == load_latest
+        && token_eq(found.store_list, state.explore_state.store_list) {
+        let meta = found.meta.clone()
+        for i in 0..meta.len() {
+            if i < cover_slots.len()
+                && image_for(found.images, "cover", meta[i].app_id, 0)
+                    is .Some(image) {
+                upload_slot(window_host, cover_slots[i], image.image)
+                meta[i].cover_image = cover_slots[i]
+            }
+        }
+        let _ = bluestar.gui.explore.on(
+            mut state.explore_state,
+            .SetRows { apps: found.load.apps.clone(), meta: meta },
+        )
+        state.explore_state.loading = false
+        if found.load.error.len() > 0 {
+            state.explore_state.notice = found.load.error.clone()
+            state.notice = found.load.error.clone()
+        } else if found.load.online {
+            state.explore_state.notice = ""
+        }
+    }
+    for image in home_images {
+        apply_home_cover(mut state, window_host, image)
+    }
+    if details_result is .Some(found) && found.seq == details_latest {
+        apply_details_result(
+            mut state, window_host, cover_slots, screenshot_slots, found,
+        )
+    }
     for app in added {
         let exists = false
         for existing in state.records {
@@ -693,24 +1883,49 @@ pub fn apply_screen_results(mut state: bluestar.gui.home.State, box_id: u64) {
         record.name = app.name.clone()
         record.app_id = app.app_id
         state.records.push(record.clone())
-        state.cards.push(bluestar.gui.library.GameCard {
+        let card = bluestar.gui.library.GameCard {
             id: record.id.clone(), name: app.name.clone(), app_id: app.app_id,
             status: .NotInstalled, status_code: 0,
             genres: bluestar.gui.explore.genres_for(state.explore_state, app),
             developer: bluestar.gui.explore.developer_for(state.explore_state, app),
             release_date: app.release_date_text.clone(),
-            cover_url: app.header_image_url.clone(), cover_path: .None,
+            cover_url: .Some(
+                bluestar.services.explore_online.cover_url_for(app),
+            ),
+            cover_path: .None,
             install_path: "", executable_path: .None, launch_arguments: .None,
             origin_code: 0, emulator_enabled: false, fix_layer_count: 0,
             compat_override: .None, compat_prefix_path: .None,
             has_update_available: false, last_played_at: .None,
             playtime_seconds: 0, review_percent: app.review_percent,
-        })
+        }
+        state.cards.push(card.clone())
+        let entry = state.covers.intern(card.clone(), state.cache_dir, state.separator)
+        for meta in state.explore_state.meta {
+            if meta.app_id == app.app_id && !meta.cover_image.is_none() {
+                state.covers.mark_uploaded(entry.key, meta.cover_image)
+                state.covers.mark_on_disk(entry.key, true)
+            }
+        }
+        if !fixtures && app.app_id > 0 {
+            let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+                box.home_cover_queue.push(card.clone())
+                true
+            })
+            state.host_polling = true
+        }
         state.notice = "${app.name} added to your library."
     }
-    if rows_ready {
-        let _ = bluestar.gui.explore.on(mut state.explore_state, .SetRows { apps: rows, meta: [] })
+    let still_pending = match std.hot.try_with_box_mut<ExecutorBox, u64>(box_id, { mut box =>
+        box.settings_queue.len() + box.add_queue.len() + box.load_queue.len()
+            + box.details_queue.len() + box.home_cover_queue.len()
+    }) {
+        .Some(value) => value
+        .None => pending
     }
+    state.host_polling = still_pending > 0
+        || state.explore_state.loading
+        || state.detail.screenshots_loading
 }
 
 priv fn webview_surface_of(id: str) -> bluestar.platform.webview.Surface {
@@ -1136,11 +2351,13 @@ pub fn on_with_executor(
     move msg: bluestar.gui.home.Msg,
     move cmds: ui.Cmds<bluestar.gui.home.Msg>,
     box_id: u64,
-) -> ui.Cmds<bluestar.gui.home.Msg> {
+) -> ui.Cmds<bluestar.gui.home.Msg> needs { ui.WindowHost } {
     let _ = apply_outcomes(mut state, box_id)
     let next = bluestar.gui.home.on(mut state, move msg, move cmds)
     queue_screen_effects(mut state, box_id)
     apply_screen_results(mut state, box_id)
+    queue_host_work(mut state, box_id)
+    apply_host_results(mut state, box_id)
     let already = match std.hot.try_with_box_mut<ExecutorBox, u64>(
         box_id,
         { mut box => box.drained },
@@ -1166,15 +2383,54 @@ pub fn run(
     host: HostFacts,
 ) -> u8 needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost,
-    bluestar.platform.webview.WebViewHost,
+    bluestar.platform.webview.WebViewHost, http.Client,
 } {
+    let use_fixtures = host.use_fixtures
     let state = initial_state_host(host)
     let box_id = executor_box_new(state.facts)
     let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
         box.app_data = state.facts.app_data.clone()
+        box.cache_dir = state.cache_dir.clone()
         box.separator = state.separator.clone()
+        box.membership = state.membership.clone()
+        box.use_fixtures = use_fixtures
         true
     })
+    if !use_fixtures {
+        state.explore_state.load_requested = true
+        state.explore_state.loading = true
+        state.host_polling = true
+        state.explore_effects.push(.LoadStoreList {
+            store_list: state.explore_state.store_list.clone(),
+        })
+        if state.detail.present && state.detail.record.app_id > 0 {
+            state.detail.screenshots_loading = true
+        }
+        queue_screen_effects(mut state, box_id)
+        let seen: Vec<u64> = []
+        for card in state.cards.clone() {
+            if card.app_id > 0 && card.cover_path is .None
+                && !seen.contains(card.app_id) {
+                seen.push(card.app_id)
+                let entry = state.covers.get(
+                    bluestar.gui.library.cover_key(card),
+                )
+                let on_disk = match entry {
+                    .Some(found) => found.on_disk
+                    .None => false
+                }
+                if !on_disk {
+                    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(
+                        box_id,
+                        { mut box =>
+                            box.home_cover_queue.push(card.clone())
+                            true
+                        },
+                    )
+                }
+            }
+        }
+    }
     {
         let window = ui.Window.open(1180.0, 760.0, "BlueStar", .Dark, ui.SurfaceMode.Standard {})
         if !window.is_open() {
@@ -1184,8 +2440,8 @@ pub fn run(
         // Upload cover art per cache entry so the first frame
         // already renders `ui.ImageId` leaves: real pixels decoded
         // from the custom banner file or the on-disk cache when
-        // present (vía K decoder), placeholder otherwise. Remote
-        // covers are not downloaded here yet (named gap).
+        // present (vía K decoder), placeholder otherwise; remote
+        // pixels replace that slot when the executor returns them.
         for card in state.cards.clone() {
             let key = bluestar.gui.library.cover_key(card)
             let entry = state.covers.get(key)
@@ -1216,6 +2472,27 @@ pub fn run(
                 state.covers.mark_uploaded(key, image)
             }
         }
+        // Preallocate bounded slots: Elm has no image-upload command,
+        // so decoded pixels replace these ids on the Elm thread.
+        let cover_slots: Vec<ui.ImageId> = []
+        let screenshot_slots: Vec<ui.ImageId> = []
+        let slot_pixels = bluestar.gui.library.placeholder_rgba("BlueStar", 64, 36)
+        for _i in 0..48 {
+            cover_slots.push(window.upload_image(
+                slot_pixels.view_of(), 64, 36,
+            ))
+        }
+        for _i in 0..6 {
+            screenshot_slots.push(window.upload_image(
+                slot_pixels.view_of(), 64, 36,
+            ))
+        }
+        let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+            box.window_host = window.host_handle()
+            box.cover_slots = cover_slots.clone()
+            box.screenshot_slots = screenshot_slots.clone()
+            true
+        })
         let scene = ui.Scene.new<bluestar.gui.home.Msg>(1180.0, 760.0)
         scope {
             // Executor task: supervised sessions run here, off the
@@ -1228,7 +2505,7 @@ pub fn run(
                     if executor_should_stop(box_id) {
                         break
                     }
-                    if executor_pump(box_id) == 0 && screen_pump(box_id) == 0 {
+                    if executor_pump(box_id) == 0 && screen_pump(box_id) == 0 && host_pump(box_id) == 0 {
                         std.sys.Clock.sleep(std.time.nanos(100000000))
                     }
                 }
@@ -1335,8 +2612,14 @@ pub fn main() -> u8 needs {
         }
     }
     provide {
+        std.sys.Host, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live,
         std.tasks.PoolTasks, ui.WindowHost,
         bluestar.platform.webview.Sys, bluestar.platform.webview.Live,
+        http.Client.Reactor(http.ClientReactorConfig {
+            allow_http: false,
+            allow_private_ips: false,
+        }),
+        http.Client.Redirects(http.RedirectConfig {}),
     } {
         run(HostFacts {
             app_data: app_data.clone(),
@@ -1350,6 +2633,7 @@ pub fn main() -> u8 needs {
             use_fixtures: use_fixtures,
             open_detail: open_detail,
             open_screen: open_screen,
+            greeting_hour: local_hour(),
         })
     }
 }
@@ -1501,7 +2785,10 @@ test "gui executor queues intents, pumps a real session, applies outcome" {
 }
 
 test "gui screen effects persist settings and add explore instance" {
-    provide { std.sys.MemFs } {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()),
+        ui.WindowHost,
+    } {
         let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances")
         let _ = try std.sys.write_text(
             "/data/BlueStar/settings.json",
@@ -1512,7 +2799,9 @@ test "gui screen effects persist settings and add explore instance" {
         assert box_id != 0
         let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
             box.app_data = "/data/BlueStar"
+            box.cache_dir = "/data/BlueStar/cache"
             box.separator = "/"
+            box.use_fixtures = true
             true
         })
         bluestar.gui.home.apply(mut state, .Settings(.Toggle(.Animations)))
@@ -1528,7 +2817,9 @@ test "gui screen effects persist settings and add explore instance" {
 }
 
 test "gui webview host without a runtime reports unavailable and close settles" {
-    provide { std.sys.MemFs, bluestar.platform.webview.NoWebView } {
+    provide {
+        std.sys.MemFs, bluestar.platform.webview.NoWebView, ui.WindowHost,
+    } {
         let state = initial_state_host(HostFacts {
             use_fixtures: true,
             open_detail: true,
@@ -1569,5 +2860,256 @@ test "gui webview host without a runtime reports unavailable and close settles" 
         assert !state.detail.webview_open
         assert state.detail.webview_command == "close"
         assert state.detail.webview_status == "closed"
+    }
+}
+
+test "gui host pump deletes instance, persists detail mutation, greeting" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, bluestar.downloads.depot_sidecar.NoProcess } {
+        let id = "11111111-2222-3333-4444-555555555555"
+        let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances/${id}")
+        let _ = try std.sys.write_text(
+            "/data/BlueStar/instances/${id}/instance.json",
+            bluestar.storage.fixtures.READY_INSTANCE_JSON,
+        )
+        let _ = try std.sys.write_text(
+            "/data/BlueStar/settings.json",
+            bluestar.storage.fixtures.SETTINGS_JSON,
+        )
+        let state = initial_state_host(HostFacts {
+            app_data: .Some("/data/BlueStar"),
+            greeting_hour: 9,
+        })
+        assert state.greeting_hour == 9
+        assert state.cards.len() == 1
+        let box_id = executor_box_new(state.facts)
+        assert box_id != 0
+        let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+            box.app_data = "/data/BlueStar"
+            box.separator = "/"
+            true
+        })
+        // Detail mutation persists record fields + mod ledger.
+        let record = state.records[0].clone()
+        record.disable_update_checks = true
+        state.detail_mutations.push(bluestar.gui.home.DetailMutation {
+            record: record, mods: [],
+        })
+        queue_host_work(mut state, box_id)
+        assert host_pump(box_id) == 1
+        let saved = bluestar.storage.load_instances(
+            "/data/BlueStar/instances", "/") catch {
+            bluestar.storage.StorageError { .. } =>
+                bluestar.storage.InstanceLoad { instances: [], warnings: [] }
+        }
+        assert saved.instances.len() == 1
+        assert saved.instances[0].disable_update_checks
+        // Confirmed delete dialog effect executes in the host.
+        state.host_effects.push(bluestar.gui.dialogs.Effect {
+            kind: "delete_instance", target: id.clone(),
+            confirmed: true, ok: false, code: "host_required",
+            message: "", value: "unlink", path: "",
+            checked: false, selected: [],
+        })
+        queue_host_work(mut state, box_id)
+        assert host_pump(box_id) == 1
+        apply_host_results(mut state, box_id)
+        assert state.cards.len() == 0
+        assert state.records.len() == 0
+        assert state.notice.contains("deleted")
+        assert !fs_exists("/data/BlueStar/instances/${id}/instance.json")
+    }
+}
+
+test "gui kill request settles supervised session without residuals" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let state = initial_state(.None, true)
+        let base = "/tmp/bluestar-gui-kill-${std.sys.Process.pid()}"
+        let root = "${base}/instance"
+        std.sys.Fs.make_dir_all(root)?
+        let script_file = std.sys.AtomicFile.create("${root}/game.sh", 493u32)?
+        match (try std.sys.AtomicFile.write_all(
+            script_file,
+            std.bytes.of_str("#!/bin/sh\nsleep 30\n"),
+        )) {
+            .Ok(_) => {}
+            .Err(_) => {
+                std.sys.AtomicFile.abort(move script_file)
+                assert false
+            }
+        }
+        std.sys.AtomicFile.commit(move script_file)?
+        state.cards[0].install_path = root.clone()
+        state.cards[0].executable_path = .Some("game.sh")
+        state.cards[0].origin_code = 2
+        state.facts.os = .Linux
+        state.facts.separator = "/"
+        state.facts.env = ["PATH=/usr/bin:/bin"]
+        state.launch_log.push(bluestar.gui.library.LaunchIntent {
+            instance_id: state.cards[0].id.clone(),
+            instance_name: state.cards[0].name.clone(),
+            plan_kind: .Some("direct"),
+            program: "${root}/game.sh",
+            error: .None,
+        })
+        let box_id = executor_box_new(state.facts)
+        assert box_id != 0
+        let _ = queue_new_launches(mut state, box_id, 0)
+        assert state.cards[0].status == .Running
+        scope {
+            let pump_task = fork { executor_pump(box_id) }
+            // Wait for the supervisor to publish the session pid
+            // (event wait, bounded): the Kill button path below
+            // then forwards through the live kill channel. A kill
+            // queued earlier is also kept pending by the host.
+            let waits = 0u64
+            loop {
+                let kill_box = match std.hot.try_with_box_mut<ExecutorBox, u64>(
+                    box_id, { mut box => box.kill_box }) {
+                    .Some(value) => value
+                    .None => 0
+                }
+                if kill_box != 0
+                    && bluestar.launcher.supervisor.kill_flag_snapshot(kill_box).initial_pid != 0 {
+                    break
+                }
+                waits += 1
+                if waits > 200 { break }
+                std.sys.Clock.sleep(std.time.nanos(25000000))
+            }
+            // Kill button path: Home records, host forwards.
+            let _ = bluestar.gui.home.on(
+                mut state, .SelectId { id: state.cards[0].id.clone() },
+                ui.Cmds.new())
+            let _ = bluestar.gui.home.on(
+                mut state, .KillSelected, ui.Cmds.new())
+            assert state.kill_log.len() == 1
+            queue_host_work(mut state, box_id)
+            let _ = std.tasks.Task.join_ok(move pump_task)
+        }
+        assert apply_outcomes(mut state, box_id) == 1
+        assert state.notice.contains("stopped")
+        assert state.cards[0].status == .Ready
+    }
+}
+
+test "gui explore online mailbox ranks covers details and cooldown" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()),
+        ui.WindowHost,
+    } {
+        let state = initial_state(.Some("/data/BlueStar"), false)
+        state.explore_state.store_list = .Some("globaltopsellers")
+        state.explore_state.loading = true
+        state.host_polling = true
+        let box_id = executor_box_new(state.facts)
+        assert box_id != 0
+        let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+            box.app_data = "/data/BlueStar"
+            box.cache_dir = "/data/BlueStar/cache"
+            box.separator = "/"
+            box.cover_slots = [
+                ui.ImageId { raw: 101u32 },
+                ui.ImageId { raw: 102u32 },
+            ]
+            box.screenshot_slots = [ui.ImageId { raw: 201u32 }]
+            true
+        })
+        let png = match (try std.enc.hex_decode_vec(
+            "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae426082",
+        )) {
+            .Ok(bytes) => bytes
+            .Err(_) => []
+        }
+        let html = "<a data-ds-appid=\"730\"><div class=\"search_capsule\"><img src=\"https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/730/capsule_231x87.jpg\"></div><span class=\"title\">Counter-Strike 2</span><div class=\"search_released\">Sep 27, 2023</div></a><a data-ds-appid=\"570\"><span class=\"title\">Dota 2</span><div class=\"search_released\">Jul 9, 2013</div></a>"
+        http.ClientStubCtrl.on_get(
+            "/search/results/",
+            200,
+            "{\"results_html\":${std.json.encode<str>(html)},\"total_count\":2}",
+        )
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact {
+                path: "/store_item_assets/steam/apps/730/capsule_231x87.jpg",
+            },
+            200,
+            http.ClientHeaders.new(),
+            png.clone(),
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact {
+                path: "/store_item_assets/steam/apps/570/header.jpg",
+            },
+            200,
+            http.ClientHeaders.new(),
+            png.clone(),
+        ))
+        // Only the latest queued list is fetched/applied.
+        state.explore_effects.push(.LoadStoreList {
+            store_list: .Some("popularnew"),
+        })
+        state.explore_effects.push(.LoadStoreList {
+            store_list: .Some("globaltopsellers"),
+        })
+        queue_screen_effects(mut state, box_id)
+        assert screen_pump(box_id) == 1
+        apply_screen_results(mut state, box_id)
+        assert !state.explore_state.loading
+        assert !state.host_polling
+        assert state.explore_state.apps.len() == 2
+        assert state.explore_state.apps[0].app_id == 730
+        assert state.explore_state.meta[0].rank == 1
+        assert state.explore_state.meta[0].cover_image.raw == 101u32
+        assert state.explore_state.meta[1].cover_image.raw == 102u32
+
+        http.ClientStubCtrl.on_get(
+            "/api/appdetails",
+            200,
+            "{\"730\":{\"success\":true,\"data\":{\"name\":\"Counter-Strike 2\",\"developers\":[\"Valve\"],\"genres\":[{\"description\":\"Action\"}],\"short_description\":\"Shooter\",\"header_image\":\"https://example/h.jpg\",\"screenshots\":[{\"path_full\":\"https://example/shot.jpg\"}]}}}",
+        )
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/shot.jpg" },
+            200,
+            http.ClientHeaders.new(),
+            png.clone(),
+        ))
+        state.explore_effects.push(.OpenDetail {
+            app: state.explore_state.apps[0].clone(),
+        })
+        queue_screen_effects(mut state, box_id)
+        assert screen_pump(box_id) == 1
+        apply_screen_results(mut state, box_id)
+        assert state.explore_state.meta[0].developer == .Some("Valve")
+        assert state.explore_state.meta[0].screenshot_urls.len() == 1
+        assert state.explore_state.meta[0].screenshot_images.len() == 1
+        assert state.explore_state.meta[0].screenshot_images[0].raw == 201u32
+        assert !state.host_polling
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/search/results/", 429, "{}")
+        state.explore_state.store_list = .Some("popularnew")
+        state.explore_state.loading = true
+        state.explore_effects.push(.LoadStoreList {
+            store_list: .Some("popularnew"),
+        })
+        queue_screen_effects(mut state, box_id)
+        assert screen_pump(box_id) == 1
+        apply_screen_results(mut state, box_id)
+        assert state.explore_state.notice.contains("local catalog")
+        state.explore_effects.push(.OpenDetail {
+            app: minimal_catalog_app(570, "Dota 2"),
+        })
+        queue_screen_effects(mut state, box_id)
+        assert screen_pump(box_id) == 1
+        apply_screen_results(mut state, box_id)
+        let cooled = false
+        for meta in state.explore_state.meta {
+            if meta.app_id == 570
+                && meta.screenshots_notice.contains("cooling down") {
+                cooled = true
+            }
+        }
+        assert cooled
     }
 }
