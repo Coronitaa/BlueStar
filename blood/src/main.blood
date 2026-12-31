@@ -88,11 +88,11 @@ priv fn launch_child_env() -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = []
     for name in [
         "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL",
-        "LC_CTYPE", "TERM", "TMPDIR", "TEMP", "TMP", "DISPLAY",
+        "LC_CTYPE", "TERM", "TZ", "TMPDIR", "TEMP", "TMP", "DISPLAY",
         "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
         "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "XDG_DATA_HOME",
         "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "DBUS_SESSION_BUS_ADDRESS",
-        "PULSE_SERVER", "PIPEWIRE_REMOTE", "ALSA_CONFIG_PATH",
+        "PULSE_SERVER", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR", "ALSA_CONFIG_PATH",
         "VK_ICD_FILENAMES", "VK_LAYER_PATH", "MANGOHUD", "MANGOHUD_CONFIG",
         "STEAM_COMPAT_CLIENT_INSTALL_PATH", "SteamAppId", "SteamGameId",
         "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",

@@ -77,21 +77,21 @@ consumidores, no de su código.
 | Manifests/proveedores (DepotBox, Hubcap, ManifestHub, local) | `Providers/Manifest/*`, `DepotBox/*` 2.400 | verificado (parsers/requests/transporte) | `blood/src/downloads/manifests.blood`: orden caché→ManifestHub→DepotBox→Hubcap, circuit breaker 3 fallos/1 min, parsers JSON tolerantes + Lua, validación magic/gzip/deflate, layout caché, request builders con auth por header. Transporte real `transport.blood` sobre `pkg/http` (streaming a archivo atómico con progreso, verificado stub + sonda local). TLS: `tls.awslc` (AWS-LC FFI) verificado en linux-x64 (slice 9a: fail-closed, CA propia, SAN, tests upstream 18/18; prebuilt vendorizado verificado por SHA-256, binario solo `libc.so.6`); arm64/Windows con prebuilt pero sin build+run real todavía. Wiring del runner cambiado a `tls.awslc` (slice 9b): fail-closed verificado con binario real contra HTTPS loopback, `blood test` 157/157; arm64/Windows sin build+run |
 | Catálogo SQLite + búsqueda | `Catalog/*` 2.855, `catalog.db` WAL/FTS | verificado (lectura) | Lector Blood read-only sobre `bsqlite` directo (`blood/src/catalog/`): metadata, get-by-id, search 3 etapas, query facetada filtros/11 sorts. Compatibilidad de archivo probada en ambos sentidos contra .NET/SQLite C (incl. WAL sin checkpoint). Sustituciones: `rank`→`bm25(apps_fts)`, UDF `bs_released`→filtro Blood, FTS rebuild→drop+recreate+populate. Gate oráculo .NET 21/21 byte a byte |
 | CatalogBuilder (herramienta interna) | cáscara 390 líneas + pipeline `Infrastructure/Catalog/*` | verificado (offline) | Generador Blood `bluestar.catalog_builder.main`, mismos flags/assets: `--from-existing --no-enrich` completo y `--community-stats-only` sin bases; gate vs generador .NET misma semilla 24/24 lógico, DB Blood legible por `LocalCatalogRepository` .NET. Red en vivo sigue fallando exit 1 honesto en el binario generador; los builders/parsers HTTP puros (GetAppList/GetItems/community-stats) ya están portados y testeados con fixtures en `blood/src/downloads/ingest_http.blood`, falta cablearlos al generador; PICS/SteamKit2 sigue brecha. Workflows actualizados en `docs/ci/catalog-sync.yml` y `docs/ci/community-stats-sync.yml` sin activar (conector 403); corte real con aprobación de Valen |
-| CLI (55 comandos, `--json`, REPL, dry-run/yes) | `Infrastructure/Cli/*` 2.156, `docs/CLI.md` | verificado (esqueleto + lectura + downloads) | `help`/`version`/`doctor` reales + lectura real sobre storage: `instances list/show`, `depots list`, `dlc list`, `settings show` (secretos redactados), con paridad byte a byte 15/15 y JSON semántica 13/13 contra el CLI .NET (gate blood-anything con oráculo .NET). Catálogo local real: `catalog search/show/explore` sobre `catalog.db` (divergencia: el CLI .NET catalog es online Steam; `suggest/metadata/dlc/events/tags` siguen `not_ported`). El resto sigue `not_ported` exit 1, nunca éxito falso |
-| BLU (membresía, activación, licencia) | `BluMembershipService`, `BluActivationService`, `blu.lic` | verificado (gate/estados) | Gate de mods en servicios (hoy vive en VM/CLI: al portar baja a servicios). Código solo por stdin/env, nunca argumento |
-| Mods + Workshop + Thunderstore/CurseForge/Nexus/mod.io | `Mods/*` 9.658, `Workshop/*` 2.288 | verificado (local + gate, slice 10) | Gate BLU en servicio con verificación offline de `blu.lic` (ECDSA P-256 puro, fixture efímero); ledger writer byte a byte; install/toggle/uninstall/update local archivo/carpeta/zip con placement reducido, conflicto y rollback. Online/Workshop/loaders/perfiles pendientes; BLU Active en Windows espera machine-id FFI, en Linux `None` como .NET hoy |
-| Emulador/ReFix + perfiles/saves | `Emulators/*` 4.320 + scripts `tools/` | verificado (archivos, slice 10) | Deploy/switch/uninstall reducido sobre archivos con payload fixture, sanitización sin shortcuts ni elevación, status heurístico; orquestación completa de suite (detect/deploy_helper/firewall/SteamStub/Unity IL/EOS) y perfiles/saves UTF-16/ZIP pendientes |
-| Import DLCs | `CreamInstallerService` 688 + disclaimer | verificado (slice 10) | Nombre/disclaimer/gate exactos; install nativo Smoke/Cream + camino ini con ReFix, configs byte a byte, uninstall restaura y apaga bypass (corrección del histórico); descarga de payloads y XStore/Scream pendientes |
-| Shortcuts/playtime Steam | `ShortcutHelper` ~1.500, `shortcuts.vdf` binario, COM .lnk | verificado (VDF, slice 10) | Parser/writer binario byte-idéntico, upsert sin duplicar preservando appid/LastPlayTime/tags, multi-perfil, dry-run; .lnk COM/registry/artwork download pendientes |
-| Launcher/procesos/Proton | `GameLauncherService` 1.046, `Compat/*` | verificado (plan+sesión, slice 10) | Plan por plataforma/arch (directo/Steam/umu/Proton, anti-loop), sesión real con adopción Linux /proc, handoff 9,1 s, kill; adopción Windows/locator compat/persistencia playtime completa pendientes |
+| CLI (55 comandos, `--json`, REPL, dry-run/yes) | `Infrastructure/Cli/*` 2.156, `docs/CLI.md` | verificado (esqueleto + lectura + downloads + slice 10 A/B) | `help`/`version`/`doctor` reales + lectura real sobre storage: `instances list/show`, `depots list`, `dlc list`, `settings show` (secretos redactados), con paridad byte a byte 15/15 y JSON semántica 13/13 contra el CLI .NET (gate blood-anything con oráculo .NET). Catálogo local real: `catalog search/show/explore` sobre `catalog.db` (divergencia: el CLI .NET catalog es online Steam; `suggest/metadata/dlc/events/tags` siguen `not_ported`). Slice 10 vía A: `emulator`/`dlc`/`mods`/`blu`/`shortcuts`/`launch`/`kill` conectados con `--yes`/`--dry-run` (gate vs oráculo .NET: 12 comandos, exits/códigos/campos núcleo idénticos; Blood agrega campos aditivos y ordena emulator options canónico vs ranking .NET). Vía B: `instances launch` real (dry-run paridad, `--wait` supervisado, sin wait detached), `instances kill` paridad proceso fresco, `engine detect` y `prerequisites check` (Linux) reales. El resto sigue `not_ported` exit 1, nunca éxito falso; verificación del CLI ya integrado A+B pendiente |
+| BLU (membresía, activación, licencia) | `BluMembershipService`, `BluActivationService`, `blu.lic` | verificado (gate/estados + offline slice 10) | Gate de mods en servicios (hoy vive en VM/CLI: al portar baja a servicios) con verificación offline de `blu.lic` (ECDSA P-256 puro, fixture efímero). Código solo por stdin/env, nunca argumento. BLU Active en Windows espera machine-id FFI; en Linux `None` como .NET hoy |
+| Mods + Workshop + Thunderstore/CurseForge/Nexus/mod.io | `Mods/*` 9.658, `Workshop/*` 2.288 | verificado (local + gate, slice 10 A) | Gate BLU en servicio con verificación offline de `blu.lic` (ECDSA P-256 puro, fixture efímero); ledger writer byte a byte; install/toggle/uninstall/update local archivo/carpeta/zip con placement reducido, conflicto y rollback. Brechas: online/Workshop (bloqueado sin motor de depots/steamcmd; WebView2 en GUI actual)/loaders/perfiles pendientes; BLU Active en Windows espera machine-id FFI, en Linux `None` como .NET hoy |
+| Emulador/ReFix + perfiles/saves | `Emulators/*` 4.320 + scripts `tools/` | verificado (archivos, slice 10 A) | Deploy/switch/uninstall reducido sobre archivos con payload fixture, sanitización sin shortcuts ni elevación, status heurístico; los scripts/binarios Windows x86/x64 reales se empaquetan, no se reescriben en Blood. Brechas: orquestación completa de suite (detect/deploy_helper/firewall/SteamStub/Unity IL/EOS) y perfiles/saves UTF-16/ZIP pendientes |
+| Import DLCs | `CreamInstallerService` 688 + disclaimer | verificado (slice 10 A; nombre/disclaimer/gate) | Nombre y disclaimer EN/ES exactos y gate; install nativo Smoke/Cream + camino ini con ReFix, configs byte a byte, uninstall restaura y apaga bypass (corrección del histórico); scripts sin shortcuts ni elevación, Win+Linux, operaciones entrelazadas. Brechas: descarga de payloads y XStore/Scream pendientes |
+| Shortcuts/playtime Steam | `ShortcutHelper` ~1.500, `shortcuts.vdf` binario, COM .lnk | verificado (VDF, slice 10 A) | Parser/writer binario byte-idéntico, upsert sin duplicar preservando appid/LastPlayTime/tags, multi-perfil, dry-run; playtime de sesión con checkpoint 60 s (vía B, ver Launcher). Brechas: .lnk COM solo Windows (FFI)/registry/artwork download y persistencia completa de playtime pendientes |
+| Launcher/procesos/Proton | `GameLauncherService` 1.046, `Compat/*` | verificado (A+B, Linux: plan+sesión/supervisor) | Vía A: plan por plataforma/arch (directo/Steam/umu/Proton, anti-loop), sesión real con adopción Linux /proc, handoff 9,1 s, kill. Vía B: `blood/src/launcher/session.blood` máquina pura (handoff delays, adopción solo procesos nuevos bajo raíz, playtime 1x checkpoint 60 s, kill) + `supervisor.blood` Linux (spawn own_group, adopción de sucesor vía /proc cmdline —sin readlink en std—, kill de grupo sin residuales, e2e fixture launcher→sucesor) + `compat.blood` Plan/env/prefix/locator/health puros. CLI `instances launch` real (dry-run paridad, `--wait` supervisado, sin wait detached) y `instances kill` paridad proceso fresco. Brechas de ambas: cableado Compat/Proton y Steam URL en launch, adopción Windows por main module, locator compat real/cableado, persistencia completa de playtime, kill interactivo entre procesos |
 | GUI principal WPF | App 103 .cs / 56.903 + 31 XAML / 32.711 | bloqueado | Sin toolkit equivalente: Blood `ui` es render GPU propio (draw/on), Linux exige Vulkan+wgpu-native+Wayland/XCB, Windows Win32/D3D12 experimental. InstanceDetail solo: 20.504 líneas vista+VM |
 | BigPicture | ventana 3.451 + VM 3.338, 5 layouts, OSK, power menu | verificado (lógica pura) | Layouts/foco/grilla/gamepad en `blood/src/core/bigpicture.blood`; render bloqueado como la GUI; gamepad XInput/winmm en Windows, evdev/SDL en Linux (FFI) |
 | Head Linux (Avalonia beta) | 631 líneas C# + ~148 AXAML | pendiente | Referencia de superficie Linux actual; en Blood es el mismo binario que Windows |
 | WebView2 (Steam store/sesión, Workshop, Nexus) | App Services + vistas | bloqueado | Blood no trae WebView; alternativa degradada: navegador externo sin sesión integrada |
 | Settings + apariencia BLU + i18n | ~35 campos, 26 estilos, 9 layouts shell, 2.186 claves ×2 | pendiente | Datos directos; aplicación visual bloqueada sin GUI |
 | Secretos (DPAPI, keyring Linux, `bluestar.dat`) | `SecureStorage`, `LinuxSecureStorage`, `BundledSecrets` | bloqueado parcial | DPAPI ilegible fuera de Windows para datos existentes; AES/HMAC y keyring por FFI/proceso |
-| Steam cliente (registry, VDF, sesión, biblioteca) | `Steam/*` 2.637, sin SDK Steamworks enlazado | pendiente | Registry/VDF/sesión por plataforma; token nunca expuesto |
-| Prerequisitos/hardware/engine | `PrerequisiteService` 977, `EngineDetector` 1.179 | pendiente | Detección por SO (FFI) |
+| Steam cliente (registry, VDF, sesión, biblioteca) | `Steam/*` 2.637, sin SDK Steamworks enlazado | verificado (parsers vía B + shortcuts VDF vía A) | Vía B: `blood/src/launcher/steam_local.blood`: parser VDF, registry.vdf (Pid/ActiveUser/AutoLoginUser, claves sensibles descartadas), libraryfolders + appmanifest → biblioteca/is_installed. Vía A: `shortcuts.vdf` binario byte-idéntico con upsert multi-perfil preservando appid/LastPlayTime/tags (ver Shortcuts). Brechas: registry Windows real, sesión/token (nunca expuesto), doctor Steam sin cablear, .lnk COM/artwork download pendientes |
+| Prerequisitos/hardware/engine | `PrerequisiteService` 977, `EngineDetector` 1.179 | verificado (detección pura, vía B) | `blood/src/launcher/engine.blood` detección por marcas en el orden .NET + primary executable; `prerequisites.blood` modelo/detección por hechos + LinuxRequirements puro. CLI `engine detect` y `prerequisites check` (Linux) reales. Brechas: recolección real de hechos de SO/hardware (FFI), hechos de binario (PE arch, Unity FileVersion), glibc/userns reales, redistribuibles Windows e instalación (sin ejecutar instaladores) |
 | Update GitHub, notificaciones, fondo | `GitHubUpdateService` 609 y afines | pendiente | HTTP directo |
 | Empaquetado (portable, Inno, MSIX, tar.gz/AppImage x64/arm64) | `build-release.ps1`, `installer.iss`, `packaging/linux/` | pendiente | Se rehace por plataforma sobre binarios Blood |
 | Tests como oráculo | 1.162 métodos xUnit | en curso | Portar primero Core/Infrastructure sin WPF; cada slice Blood con tests propios |
@@ -249,18 +249,38 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
    Blood↔Rust, camino segmentado, CI arm64/Windows (aws-lc-sys
    del árbol CM sin probar en esos targets), writer general de
    storage/settings.
-10. Mods/ReFix/Import DLCs/shortcuts/launcher sobre archivos
-    ✅ verificado (2026-12-30, vía A): gate BLU offline + mods local
-    con ledger, deploy/switch/uninstall emulador reducido e Import
-    DLCs nativo/ini con secuencias entrelazadas, VDF binario con
-    upsert/playtime, launcher plan+sesión; CLI conectado
+10. Slice 10 integrado A+B (2026-12-30): mods/ReFix/Import
+    DLCs/shortcuts/launcher sobre archivos (vía A,
+    `feat/blood-migration`) + launcher/Proton/Steam/prerequisitos
+    (vía B, `feat/blood-track-launcher`, con OK explícito de Valen
+    para ese árbol). Vía A ✅ verificado: gate BLU offline + mods
+    local con ledger, deploy/switch/uninstall emulador reducido e
+    Import DLCs nativo/ini con secuencias entrelazadas, VDF binario
+    con upsert/playtime, launcher plan+sesión; CLI conectado
     (emulator/dlc/mods/blu/shortcuts/launch/kill) con --yes/--dry-run.
-    `blood test` 243/243 (1 flaky de timing del launcher bajo
+    `blood test` 243/243 en vía A (1 flaky de timing del launcher bajo
     contención, pasa aislado). Gate CLI vs oráculo .NET en fixture:
     12 comandos, exits/códigos/campos núcleo idénticos; Blood agrega
     campos aditivos (slotLost/actions/notes/payloadAvailable) y
-    ordena emulator options canónico vs ranking .NET. Brechas:
-    orquestación suite completa, perfiles/saves, online mods/Workshop,
-    loaders, .lnk/registry Windows, machine-id BLU Windows.
+    ordena emulator options canónico vs ranking .NET. Vía B ✅:
+    sesión+supervisor Linux, Compat puro, parsers Steam local,
+    engine/prerequisitos puros, CLI launch/kill/engine/prerequisites.
+    Brechas restantes de ambas en las filas del mapa: orquestación
+    suite completa, perfiles/saves, online mods/Workshop, loaders,
+    .lnk/registry Windows, machine-id BLU Windows, cableado
+    Compat/Proton y Steam URL en launch, adopción Windows por main
+    module, kill interactivo entre procesos, sesión/token Steam,
+    doctor Steam, hechos reales de prerequisitos/redistribuibles.
+    Integración A+B ✅ verificada (2026-12-30, con OK explícito de
+    Valen): merge de `feat/blood-track-launcher` sobre
+    `feat/blood-migration` conservando plan/anti-loop y CLI de A con
+    supervisor/adopción y engine/prerequisitos de B, CLI único sin
+    duplicados; `blood check` ok, `blood test` 278/278,
+    `blood lint` exit 0 (warnings clone_in_loop de B corregidos en
+    código), IR linux-arm64 257 shards y windows-x64 258 shards.
+    Brecha nueva nombrada: el supervisor no drena stdout/stderr
+    durante la sesión (juego verboso puede bloquearse en el pipe) ni
+    hace stop_wineserver al matar; `services.launcher.run_session`
+    queda como máquina paralela sin uso desde CLI.
 11. GUI/BigPicture render sobre `ui` cuando Windows/Linux lo permitan
     con evidencia; WebView2 sin reemplazo conocido.

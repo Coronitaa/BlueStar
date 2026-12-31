@@ -1,0 +1,613 @@
+/// Pure game-session state machine: the Blood port of the session
+/// rules in .NET `GameLauncherService` (handoff probes, successor
+/// adoption, 1x playtime, kill). Nothing here touches a process,
+/// the clock or the filesystem: callers feed it process snapshots
+/// and millisecond timestamps and get back the next session value,
+/// so every rule is unit-testable without spawning anything. The
+/// process-driving half lives in `bluestar.launcher.supervisor`.
+///
+/// Contract mirrored from .NET:
+/// - helper handoff delays [400, 800, 1400, 2500, 4000] ms and a
+///   1 s successor probe while a launcher is still open;
+/// - adoption only of processes that were not already running
+///   before the launch (baseline pids are never adopted), running
+///   under the instance root or matching a known game exe name,
+///   filtering launcher/helper and auxiliary names;
+/// - the session stays alive while any tracked process lives or a
+///   handoff probe is still possible;
+/// - playtime counts 1x however many processes are tracked, is
+///   checkpointed every 60 s, and probing time after the last live
+///   process exited is not playtime;
+/// - kill marks `KillRequested` and stops adoption/probing.
+namespace bluestar.launcher.session
+
+/// Delay before each helper-handoff probe after the last tracked
+/// process exits (`.NET HelperHandoffDelaysMs`).
+pub fn handoff_delays_ms() -> Vec<u64> {
+    [400, 800, 1400, 2500, 4000]
+}
+
+/// Successor probe interval while a launcher is still open
+/// (`.NET SuccessorProbeInterval`).
+pub fn probe_interval_ms() -> u64 {
+    1000
+}
+
+/// Playtime checkpoint interval (`.NET PlaytimeCheckpointInterval`).
+pub fn playtime_checkpoint_ms() -> u64 {
+    60000
+}
+
+@derive(Copy, Eq, Show)
+pub enum SessionState {
+    Idle
+    Running
+    Handoff
+    KillRequested
+    Ended
+}
+
+pub fn SessionState.name(state: SessionState) -> str {
+    match state {
+        .Idle => "Idle"
+        .Running => "Running"
+        .Handoff => "Handoff"
+        .KillRequested => "KillRequested"
+        .Ended => "Ended"
+    }
+}
+
+/// One process as seen by a platform snapshot: pid, executable path
+/// (empty when the platform could not read it) and process name.
+pub struct ProcessSnapshot {
+    pub pid: u32
+    pub exe_path: str
+    pub name: str
+}
+
+/// The whole session as a value. Transitions return the next
+/// session; the caller owns persistence and process control.
+pub struct Session {
+    pub state: SessionState
+    pub install_root: str
+    /// Pids that matched before the launch: never adopted.
+    pub baseline_pids: Vec<u32>
+    /// Pids that were tracked and already exited: never re-adopted
+    /// (a recycled pid must not resurrect the session).
+    pub exited_pids: Vec<u32>
+    pub tracked: Vec<ProcessSnapshot>
+    pub known_exe_names: Vec<str>
+    pub helper_candidate: bool
+    pub kill_requested: bool
+    pub started_ms: u64
+    pub last_committed_ms: u64
+    pub last_live_exit_ms: Option<u64>
+    /// Index into `handoff_delays_ms()` of the next probe.
+    pub handoff_attempt: u64
+    pub playtime_committed_ms: u64
+}
+
+/// Playtime accounting at one instant: the 1x elapsed playtime,
+/// how many whole 60 s checkpoints it contains, and the delta not
+/// yet committed by a checkpoint/finalize.
+pub struct Playtime {
+    pub elapsed_ms: u64
+    pub checkpoints_due: u64
+    pub uncommitted_ms: u64
+    pub next_checkpoint_ms: u64
+}
+
+/// File stem of a path or bare name: last component, extension
+/// dropped (`/games/Foo/Game.exe` and `Game` both give `Game`).
+pub fn exe_stem(path_or_name: str) -> str {
+    let normalized = path_or_name.replace("\\", "/")
+    let parts = normalized.split("/")
+    let last = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { "" }
+    let dot: Option<u64> = try { .Some(last.find(".")?) } catch {
+        std.NotFound { .. } => .None
+    }
+    if dot is .Some(at) {
+        if at > 0 {
+            return last[0..at].clone()
+        }
+    }
+    move last
+}
+
+/// Launcher/helper names that must never keep a session alive on
+/// their own (`.NET IsLauncherProcessName`).
+pub fn is_launcher_name(name: str) -> bool {
+    let stem = std.text.ascii_lower_str(exe_stem(name))
+    if stem.len() == 0 {
+        return false
+    }
+    stem.contains("gamelaunchhelper") || stem.contains("bootstrapper")
+        || stem.contains("launcher") || stem == "start_protected_game"
+        || stem.contains("easyanticheat")
+}
+
+/// Auxiliary names filtered out of adoption
+/// (`.NET IsIgnoredAuxiliaryProcess`).
+pub fn is_auxiliary_name(name: str) -> bool {
+    let stem = std.text.ascii_lower_str(exe_stem(name))
+    if stem.len() == 0 {
+        return false
+    }
+    stem.starts_with("unitycrashhandler") || stem.contains("crashpad")
+        || stem == "werfault" || stem.starts_with("vc_redist")
+        || stem == "dxsetup" || stem.starts_with("unins")
+}
+
+/// True when `path` is strictly inside `root` (the root itself is
+/// not inside), comparing whole components case-insensitively like
+/// .NET, so `/games/foo2/x` is not inside `/games/foo`.
+pub fn path_inside_root(path: str, root: str) -> bool {
+    if path.trim().len() == 0 || root.trim().len() == 0 {
+        return false
+    }
+    let full = std.text.ascii_lower_str(path.replace("\\", "/"))
+    let base = std.text.ascii_lower_str(root.replace("\\", "/"))
+    let trimmed = if base.ends_with("/") && base.len() > 1 {
+        base[0..base.len() - 1].clone()
+    } else {
+        base
+    }
+    full.starts_with("${trimmed}/")
+}
+
+/// Known game exe names from candidate paths/names, dropping
+/// launcher and auxiliary names (`.NET CollectKnownExeNames`).
+pub fn collect_known_exe_names(candidates: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for candidate in candidates {
+        let stem = exe_stem(candidate)
+        if stem.len() == 0 || is_launcher_name(stem) || is_auxiliary_name(stem) {
+            continue
+        }
+        let known = std.text.ascii_lower_str(stem)
+        if !names.contains(known) {
+            names.push(known)
+        }
+    }
+    move names
+}
+
+/// Pids already matching the instance before launch; these are the
+/// baseline that adoption must never pick up
+/// (`.NET SnapshotBaselinePids`).
+pub fn baseline_pids(
+    snapshot: Vec<ProcessSnapshot>,
+    install_root: str,
+    known_exe_names: Vec<str>,
+) -> Vec<u32> {
+    let baseline: Vec<u32> = []
+    for candidate in snapshot {
+        let stem = std.text.ascii_lower_str(exe_stem(candidate_name(candidate)))
+        if known_exe_names.contains(stem) || path_inside_root(candidate.exe_path, install_root) {
+            if !baseline.contains(candidate.pid) {
+                baseline.push(candidate.pid)
+            }
+        }
+    }
+    move baseline
+}
+
+/// Effective name of a snapshot: exe stem when a path is known,
+/// else the platform process name.
+pub fn candidate_name(candidate: ProcessSnapshot) -> str {
+    if candidate.exe_path.trim().len() > 0 {
+        return exe_stem(candidate.exe_path)
+    }
+    exe_stem(candidate.name)
+}
+
+/// A fresh session at launch time. `baseline` is the pre-launch
+/// snapshot reduced by `baseline_pids`.
+pub fn new_session(
+    install_root: str,
+    baseline: Vec<u32>,
+    known_exe_names: Vec<str>,
+    helper_candidate: bool,
+    started_ms: u64,
+) -> Session {
+    Session {
+        state: .Idle,
+        install_root: install_root.clone(),
+        baseline_pids: baseline.clone(),
+        exited_pids: [],
+        tracked: [],
+        known_exe_names: known_exe_names.clone(),
+        helper_candidate: helper_candidate,
+        kill_requested: false,
+        started_ms: started_ms,
+        last_committed_ms: started_ms,
+        last_live_exit_ms: .None,
+        handoff_attempt: 0,
+        playtime_committed_ms: 0,
+    }
+}
+
+/// Tracks the initially launched process (even a launcher stub:
+/// filtering applies to adoption, not to what we started).
+pub fn track_initial(session: Session, initial: ProcessSnapshot) -> Session {
+    let next = session.clone()
+    if next.kill_requested || next.state is .Ended {
+        return move next
+    }
+    if !is_tracked(next, initial.pid) {
+        next.tracked.push(initial.clone())
+    }
+    next.state = .Running
+    next.last_live_exit_ms = .None
+    move next
+}
+
+pub fn is_tracked(session: Session, pid: u32) -> bool {
+    for entry in session.tracked {
+        if entry.pid == pid {
+            return true
+        }
+    }
+    false
+}
+
+pub fn has_live_process(session: Session) -> bool {
+    session.tracked.len() > 0 && !(session.state is .Ended)
+}
+
+/// A handoff probe is still possible while in `Handoff` with
+/// attempts left and no kill requested.
+pub fn handoff_possible(session: Session) -> bool {
+    session.state is .Handoff && !session.kill_requested
+        && session.handoff_attempt < handoff_delays_ms().len()
+}
+
+/// The session is alive while a tracked process lives or a
+/// handoff probe is still possible (`.NET` session liveness).
+pub fn is_alive(session: Session) -> bool {
+    if session.state is .Ended {
+        return false
+    }
+    has_live_process(session) || handoff_possible(session)
+}
+
+/// Whether one snapshot may be adopted as a successor: new since
+/// launch (not baseline, not tracked, not already exited), not a
+/// launcher/auxiliary, and under the instance root or matching a
+/// known game exe name.
+pub fn is_adoptable(session: Session, candidate: ProcessSnapshot) -> bool {
+    if session.kill_requested || session.state is .Ended || session.state is .KillRequested {
+        return false
+    }
+    if candidate.pid == 0 || session.baseline_pids.contains(candidate.pid)
+        || session.exited_pids.contains(candidate.pid) || is_tracked(session, candidate.pid) {
+        return false
+    }
+    let name = candidate_name(candidate)
+    if name.len() == 0 || is_launcher_name(name) || is_auxiliary_name(name) {
+        return false
+    }
+    if path_inside_root(candidate.exe_path, session.install_root) {
+        return true
+    }
+    session.known_exe_names.contains(std.text.ascii_lower_str(name))
+}
+
+/// Adopts every adoptable process in `snapshot`; returns the next
+/// session and the processes adopted by this probe. Adopting
+/// returns a `Handoff` session to `Running`.
+pub fn adopt(
+    session: Session,
+    snapshot: Vec<ProcessSnapshot>,
+) -> (Session, Vec<ProcessSnapshot>) {
+    let next = session.clone()
+    let adopted: Vec<ProcessSnapshot> = []
+    for candidate in snapshot {
+        if is_adoptable(next, candidate) {
+            next.tracked.push(candidate.clone())
+            adopted.push(candidate.clone())
+        }
+    }
+    if adopted.len() > 0 {
+        next.state = .Running
+        next.last_live_exit_ms = .None
+        next.handoff_attempt = 0
+    }
+    (next, adopted)
+}
+
+/// Delay before the next handoff probe, `None` when no probe is
+/// pending (not in handoff, or attempts exhausted).
+pub fn next_handoff_delay_ms(session: Session) -> Option<u64> {
+    if !handoff_possible(session) {
+        return .None
+    }
+    .Some(handoff_delays_ms()[session.handoff_attempt])
+}
+
+/// One tracked process exited. With others still live the session
+/// keeps running; with none left it enters `Handoff` when a
+/// successor may still appear (helper candidate, or the exited
+/// exe lived under the instance root), ends on kill, and ends
+/// otherwise. Playtime stops at this exit until a successor is
+/// adopted.
+pub fn on_process_exit(session: Session, pid: u32, now_ms: u64) -> Session {
+    let next = session.clone()
+    let remaining: Vec<ProcessSnapshot> = []
+    let exited_exe = ""
+    for entry in next.tracked {
+        if entry.pid == pid {
+            exited_exe = entry.exe_path.clone()
+        } else {
+            remaining.push(entry.clone())
+        }
+    }
+    next.tracked = remaining
+    if !next.exited_pids.contains(pid) {
+        next.exited_pids.push(pid)
+    }
+    if next.state is .Ended {
+        return move next
+    }
+    if next.tracked.len() > 0 {
+        next.state = .Running
+        return move next
+    }
+    next.last_live_exit_ms = .Some(now_ms)
+    if next.kill_requested {
+        next.state = .Ended
+        return move next
+    }
+    if next.helper_candidate || path_inside_root(exited_exe, next.install_root) {
+        next.state = .Handoff
+        next.handoff_attempt = 0
+        return move next
+    }
+    next.state = .Ended
+    move next
+}
+
+/// One handoff probe with a fresh snapshot: adopt what appeared,
+/// else consume one delay; when the delays run out the session
+/// ends with playtime capped at the last live exit.
+pub fn on_handoff_probe(
+    session: Session,
+    snapshot: Vec<ProcessSnapshot>,
+) -> (Session, Vec<ProcessSnapshot>) {
+    let (next, adopted) = adopt(session, snapshot)
+    if adopted.len() > 0 || !(next.state is .Handoff) {
+        return (next, adopted)
+    }
+    next.handoff_attempt += 1
+    if next.handoff_attempt >= handoff_delays_ms().len() {
+        next.state = .Ended
+    }
+    (next, adopted)
+}
+
+/// Marks `KillRequested` (`.NET KillAsync`): adoption and probing
+/// stop, and the caller gets the tracked pids to terminate. The
+/// session ends once their exits are reported (or immediately
+/// when nothing is tracked).
+pub fn request_kill(session: Session) -> (Session, Vec<u32>) {
+    let next = session.clone()
+    let pids: Vec<u32> = []
+    for entry in next.tracked {
+        pids.push(entry.pid)
+    }
+    next.kill_requested = true
+    next.state = if pids.len() > 0 { .KillRequested } else { .Ended }
+    (next, pids)
+}
+
+/// Effective playtime end: while a process lives it is `now`;
+/// after the last live exit (handoff probing or ended) it is that
+/// exit, so probing time never counts.
+pub fn playtime_end_ms(session: Session, now_ms: u64) -> u64 {
+    if has_live_process(session) {
+        return now_ms
+    }
+    if session.last_live_exit_ms is .Some(exit_ms) {
+        if exit_ms < now_ms {
+            return exit_ms
+        }
+    }
+    now_ms
+}
+
+/// 1x playtime accounting at `now_ms`, however many processes are
+/// tracked: elapsed since launch capped at the last live exit,
+/// whole 60 s checkpoints contained in it, and the delta since
+/// the last commit.
+pub fn playtime_at(session: Session, now_ms: u64) -> Playtime {
+    let end = playtime_end_ms(session, now_ms)
+    let elapsed = if end > session.started_ms { end - session.started_ms } else { 0 }
+    let committed_end = if session.last_committed_ms > session.started_ms {
+        session.last_committed_ms - session.started_ms
+    } else {
+        0
+    }
+    let uncommitted = if elapsed > committed_end { elapsed - committed_end } else { 0 }
+    let checkpoints = elapsed / playtime_checkpoint_ms()
+    Playtime {
+        elapsed_ms: elapsed,
+        checkpoints_due: checkpoints,
+        uncommitted_ms: uncommitted,
+        next_checkpoint_ms: (checkpoints + 1) * playtime_checkpoint_ms(),
+    }
+}
+
+/// Commits playtime up to the effective end (a 60 s checkpoint or
+/// the final flush): returns the next session and the delta the
+/// caller should add to the stored total. Committing twice at the
+/// same instant adds nothing the second time.
+pub fn commit_playtime(session: Session, now_ms: u64) -> (Session, u64) {
+    let next = session.clone()
+    let accounting = playtime_at(next, now_ms)
+    next.playtime_committed_ms += accounting.uncommitted_ms
+    next.last_committed_ms = playtime_end_ms(next, now_ms)
+    (next, accounting.uncommitted_ms)
+}
+
+priv fn snap(pid: u32, exe_path: str, name: str) -> ProcessSnapshot {
+    ProcessSnapshot { pid: pid, exe_path: exe_path.clone(), name: name.clone() }
+}
+
+test "contract constants: handoff delays, probe, checkpoint" {
+    assert handoff_delays_ms() == [400, 800, 1400, 2500, 4000]
+    assert probe_interval_ms() == 1000
+    assert playtime_checkpoint_ms() == 60000
+}
+
+test "name filtering mirrors .NET launcher and auxiliary lists" {
+    assert is_launcher_name("gamelaunchhelper")
+    assert is_launcher_name("/games/Foo/GameLauncher.exe")
+    assert is_launcher_name("EABootstrapper")
+    assert is_launcher_name("start_protected_game")
+    assert is_launcher_name("EasyAntiCheat_Setup")
+    assert !is_launcher_name("Game")
+    assert is_auxiliary_name("UnityCrashHandler64")
+    assert is_auxiliary_name("crashpad_handler")
+    assert is_auxiliary_name("WerFault.exe")
+    assert is_auxiliary_name("vc_redist.x64")
+    assert is_auxiliary_name("dxsetup")
+    assert is_auxiliary_name("unins000")
+    assert !is_auxiliary_name("Game")
+    assert exe_stem("C:\\Games\\Foo\\Game.exe") == "Game"
+    assert exe_stem("/games/foo/game") == "game"
+    assert collect_known_exe_names(["/games/foo/Game.exe", "/games/foo/launcher.exe", "Game"])
+        == ["game"]
+}
+
+test "path inside root is component-wise and case-insensitive" {
+    assert path_inside_root("/games/foo/Game.exe", "/games/foo")
+    assert path_inside_root("/games/foo/bin/Game.exe", "/games/foo/")
+    assert path_inside_root("C:\\Games\\Foo\\Game.exe", "c:\\games\\foo")
+    assert !path_inside_root("/games/foo2/Game.exe", "/games/foo")
+    assert !path_inside_root("/games/foo", "/games/foo")
+    assert !path_inside_root("", "/games/foo")
+    assert !path_inside_root("/games/foo/Game.exe", "")
+}
+
+test "adoption: only new processes under root or known name" {
+    let root = "/games/foo"
+    let before: Vec<ProcessSnapshot> = [
+        snap(10, "/games/foo/Game.exe", "Game"),
+        snap(11, "/usr/bin/other", "other"),
+    ]
+    let baseline = baseline_pids(before, root, ["game"])
+    assert baseline == [10]
+    let session = track_initial(
+        new_session(root, baseline, ["game"], true, 1000),
+        snap(20, "/games/foo/launcher.exe", "launcher"),
+    )
+    assert session.state is .Running
+    // Pre-existing, launcher, auxiliary, outside-root unknown: no.
+    assert !is_adoptable(session, snap(10, "/games/foo/Game.exe", "Game"))
+    assert !is_adoptable(session, snap(21, "/games/foo/other-launcher.exe", "other-launcher"))
+    assert !is_adoptable(session, snap(22, "/games/foo/UnityCrashHandler64.exe", "UnityCrashHandler64"))
+    assert !is_adoptable(session, snap(23, "/elsewhere/Tool.exe", "Tool"))
+    assert !is_adoptable(session, snap(20, "/games/foo/Game.exe", "Game"))
+    // New under root, and known name outside root: yes.
+    assert is_adoptable(session, snap(24, "/games/foo/Game.exe", "Game"))
+    assert is_adoptable(session, snap(25, "", "Game"))
+    let (adopted_session, adopted) = adopt(session, [
+        snap(10, "/games/foo/Game.exe", "Game"),
+        snap(24, "/games/foo/Game.exe", "Game"),
+    ])
+    assert adopted.len() == 1
+    assert adopted[0].pid == 24
+    assert is_tracked(adopted_session, 24)
+    assert is_alive(adopted_session)
+}
+
+test "handoff: launcher exit keeps session alive through delays" {
+    let session = track_initial(
+        new_session("/games/foo", [], ["game"], true, 0),
+        snap(20, "/games/foo/launcher.exe", "launcher"),
+    )
+    let waiting = on_process_exit(session, 20, 5000)
+    assert waiting.state is .Handoff
+    assert is_alive(waiting)
+    assert next_handoff_delay_ms(waiting) == .Some(400)
+    let (probe1, adopted1) = on_handoff_probe(waiting, [])
+    assert adopted1.len() == 0
+    assert probe1.state is .Handoff
+    assert next_handoff_delay_ms(probe1) == .Some(800)
+    // Successor appears on a later probe: back to Running.
+    let (running, adopted2) = on_handoff_probe(probe1, [snap(30, "/games/foo/Game.exe", "Game")])
+    assert adopted2.len() == 1
+    assert running.state is .Running
+    assert next_handoff_delay_ms(running) is .None
+    // No successor at all: delays exhaust and the session ends.
+    let exhausted = waiting
+    for _i in [0u64, 1, 2, 3, 4] {
+        let (next, _none) = on_handoff_probe(exhausted, [])
+        exhausted = next
+    }
+    assert exhausted.state is .Ended
+    assert !is_alive(exhausted)
+    // A non-helper process outside the root ends immediately.
+    let direct = track_initial(
+        new_session("/games/foo", [], [], false, 0),
+        snap(40, "/elsewhere/Game.exe", "Game"),
+    )
+    assert on_process_exit(direct, 40, 1000).state is .Ended
+    // One of two tracked exiting keeps the session running, and
+    // the exited pid is never re-adopted.
+    let pair = adopt(
+        track_initial(new_session("/games/foo", [], [], false, 0), snap(50, "/games/foo/Game.exe", "Game")),
+        [snap(51, "/games/foo/helper2.exe", "helper2")],
+    ).0
+    let one_left = on_process_exit(pair, 50, 2000)
+    assert one_left.state is .Running
+    assert !is_adoptable(one_left, snap(50, "/games/foo/Game.exe", "Game"))
+}
+
+test "playtime is 1x, checkpoints at 60s, probing does not count" {
+    let session = adopt(
+        track_initial(new_session("/games/foo", [], [], true, 10000), snap(20, "/games/foo/launcher.exe", "launcher")),
+        [snap(21, "/games/foo/Game.exe", "Game"), snap(22, "/games/foo/Game2.exe", "Game2")],
+    ).0
+    // Three tracked processes, still 1x: 90 s elapsed, 1 checkpoint.
+    let accounting = playtime_at(session, 100000)
+    assert accounting.elapsed_ms == 90000
+    assert accounting.checkpoints_due == 1
+    assert accounting.uncommitted_ms == 90000
+    assert accounting.next_checkpoint_ms == 120000
+    let (committed, delta) = commit_playtime(session, 70000)
+    assert delta == 60000
+    let (committed2, delta2) = commit_playtime(committed, 70000)
+    assert delta2 == 0
+    assert committed2.playtime_committed_ms == 60000
+    // Last live exit at 80 s; probing until 200 s adds nothing.
+    let exited = on_process_exit(
+        on_process_exit(on_process_exit(session, 20, 80000), 21, 80000),
+        22,
+        80000,
+    )
+    assert exited.state is .Handoff
+    assert playtime_at(exited, 200000).elapsed_ms == 70000
+    let (_final, final_delta) = commit_playtime(exited, 200000)
+    assert final_delta == 70000
+}
+
+test "kill marks KillRequested and stops adoption" {
+    let session = adopt(
+        track_initial(new_session("/games/foo", [], [], true, 0), snap(20, "/games/foo/launcher.exe", "launcher")),
+        [snap(21, "/games/foo/Game.exe", "Game")],
+    ).0
+    let (killed, pids) = request_kill(session)
+    assert killed.kill_requested
+    assert killed.state is .KillRequested
+    assert pids == [20, 21]
+    // Alive until the tracked exits are reported, then Ended.
+    assert is_alive(killed)
+    let dead = on_process_exit(on_process_exit(killed, 20, 1000), 21, 1000)
+    assert dead.state is .Ended
+    assert !is_alive(dead)
+    assert !is_adoptable(killed, snap(30, "/games/foo/Game.exe", "Game"))
+    let (again, same_pids) = request_kill(killed)
+    assert again.kill_requested
+    assert same_pids == [20, 21]
+}

@@ -1,0 +1,1032 @@
+/// Game engine detection as pure functions over a file/dir listing
+/// fixture, ported from BlueStar.Infrastructure/Engine
+/// (`EngineDetector`, 1.179 lines) plus `ShortcutHelper.
+/// FindGameExecutables` for the primary-executable heuristics.
+/// Marker order and conditions mirror DetectEngineInternal exactly:
+/// Source, Unity, Godot, Unreal, Klei, Creation, Paradox, RED,
+/// RE, MT, Cry, Frostbite, Decima, id Tech, RPG Maker, Ren'Py,
+/// Isaac, Supergiant, GameMaker, PE metadata, generic.
+///
+/// What a listing cannot know arrives as `EngineFacts`: PE
+/// architecture of the sample binary, Unity FileVersion /
+/// globalgamemanagers snippet, Build.version / .uproject contents,
+/// PE version-resource hints and the embedded-Godot signature. The
+/// .NET side reads those from disk; here they are inputs.
+namespace bluestar.launcher.engine
+
+/// `EngineInfo` with the .NET enum names as strings (`type` is the
+/// EngineType name, `unity_flavor` None/Mono/IL2CPP, `architecture`
+/// Unknown/X86/X64/Arm64, `recommended_loader` the
+/// RecommendedModLoader name, capabilities the flag names).
+pub struct EngineInfo {
+    pub id: str
+    pub name: str
+    pub engine_type: str
+    pub version: Option<str>
+    pub unity_flavor: str
+    pub architecture: str
+    pub recommended_loader: str
+    pub capabilities: Vec<str>
+}
+
+/// Facts a listing cannot carry, gathered by the caller.
+pub struct EngineFacts {
+    /// PE architecture of the sample exe/dll ("X64"/"X86"/"Arm64").
+    pub pe_architecture: Option<str>
+    /// UnityPlayer.dll FileVersion, e.g. "2022.3.10.0".
+    pub unity_file_version: Option<str>
+    /// First bytes of globalgamemanagers as text.
+    pub globalgamemanagers_text: Option<str>
+    /// Engine/Build/Build.version contents.
+    pub unreal_build_version_text: Option<str>
+    /// *.uproject contents.
+    pub uproject_text: Option<str>
+    /// PE version-resource markers: "epic", "unity", "godot".
+    pub metadata_hints: Vec<str>
+    /// GDPC footer / Godot strings found in an exe tail.
+    pub godot_embedded_signature: bool
+}
+
+pub fn empty_facts() -> EngineFacts {
+    EngineFacts {
+        pe_architecture: .None,
+        unity_file_version: .None,
+        globalgamemanagers_text: .None,
+        unreal_build_version_text: .None,
+        uproject_text: .None,
+        metadata_hints: [],
+        godot_embedded_signature: false,
+    }
+}
+
+priv fn lower(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+priv fn base_name(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    if parts.len() == 0 {
+        return path.clone()
+    }
+    parts[parts.len() - 1].clone()
+}
+
+priv fn parent_name(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    if parts.len() < 2 {
+        return ""
+    }
+    parts[parts.len() - 2].clone()
+}
+
+/// Glob-ish match used by the .NET GetFiles patterns: `*` wildcards,
+/// case-insensitive, against one path segment.
+priv fn glob_match(pattern: str, name: str) -> bool {
+    let p = lower(pattern)
+    let n = lower(name)
+    let chunks = p.split("*")
+    if chunks.len() == 1 {
+        return p == n
+    }
+    let pos: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= chunks.len() {
+            break
+        }
+        let chunk = chunks[i].clone()
+        if chunk.len() > 0 {
+            if i == 0 {
+                if !n.starts_with(chunk.clone()) {
+                    return false
+                }
+                pos = chunk.len()
+            } else if i == chunks.len() - 1 {
+                if !n.ends_with(chunk.clone()) || n.len() - chunk.len() < pos {
+                    return false
+                }
+            } else {
+                let rest = n[pos..n.len()]
+                match (try rest.find(chunk.clone())).ok() {
+                    .Some(at) => pos = pos + at + chunk.len()
+                    .None => return false
+                }
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+/// Any file whose basename matches the pattern (depth ≤ 4 like
+/// SafeEnumOptions.MaxRecursionDepth).
+priv fn has_file(files: Vec<str>, pattern: str) -> bool {
+    for file in files {
+        if file.replace("\\", "/").split("/").len() > 5 {
+            continue
+        }
+        if glob_match(pattern, base_name(file)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Any directory (explicit or implied by a file path) with this name.
+priv fn has_dir(files: Vec<str>, dirs: Vec<str>, name: str) -> bool {
+    for dir in dirs.clone() {
+        if lower(base_name(dir)) == lower(name) {
+            return true
+        }
+    }
+    for file in files {
+        let parts = file.replace("\\", "/").split("/")
+        let i: u64 = 0
+        loop {
+            if i + 1 >= parts.len() {
+                break
+            }
+            if lower(parts[i].clone()) == lower(name) {
+                return true
+            }
+            i += 1
+        }
+    }
+    false
+}
+
+/// A root-relative path exists in the listing ("www/data/System.json",
+/// "Content/Scripts/RoomManager.lua", "resources/packed").
+priv fn has_path(files: Vec<str>, dirs: Vec<str>, wanted: str) -> bool {
+    let target = lower(wanted.replace("\\", "/"))
+    for file in files.clone() {
+        if lower(file.replace("\\", "/")) == target {
+            return true
+        }
+    }
+    for dir in dirs {
+        if lower(dir.replace("\\", "/")) == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn base_capabilities() -> Vec<str> {
+    [
+        "Mods", "Emulation", "SteamIntegration", "CustomFiles",
+        "LaunchArguments", "WorkshopSupported",
+    ]
+}
+
+priv fn make_info(
+    id: str,
+    name: str,
+    engine_type: str,
+    version: Option<str>,
+    flavor: str,
+    architecture: str,
+    loader: str,
+    capabilities: Vec<str>,
+) -> EngineInfo {
+    EngineInfo {
+        id: id.clone(),
+        name: name.clone(),
+        engine_type: engine_type.clone(),
+        version: version.clone(),
+        unity_flavor: flavor.clone(),
+        architecture: architecture.clone(),
+        recommended_loader: loader.clone(),
+        capabilities: capabilities.clone(),
+    }
+}
+
+priv fn simple_info(id: str, name: str, engine_type: str) -> EngineInfo {
+    make_info(id, name, engine_type, .None, "None", "Unknown", "None",
+        base_capabilities())
+}
+
+/// `CreateGenericEngine`.
+pub fn generic_engine() -> EngineInfo {
+    simple_info("generic", "PC Game / Generic", "Generic")
+}
+
+/// `EngineInfo.DisplayText`.
+pub fn display_text(info: EngineInfo) -> str {
+    if info.engine_type == "Unity" && info.unity_flavor != "None" {
+        let arch = match info.architecture {
+            "X86" => "x86"
+            "Arm64" => "arm64"
+            _ => "x64"
+        }
+        if info.version is .Some(version) {
+            if version.trim().len() > 0 {
+                return "${info.name} ${version} (${info.unity_flavor} ${arch})"
+            }
+        }
+        return "${info.name} (${info.unity_flavor} ${arch})"
+    }
+    if info.version is .Some(version) {
+        if version.trim().len() > 0 {
+            return "${info.name} ${version}"
+        }
+    }
+    info.name.clone()
+}
+
+/// PE architecture from header bytes (`DetectPeArchitecture`):
+/// MZ, e_lfanew at 0x3C, "PE\0\0", machine 0x8664/0x014c/0xAA64.
+pub fn pe_architecture(bytes: Vec<u64>) -> str {
+    if bytes.len() < 64 {
+        return "Unknown"
+    }
+    if bytes[0] != 77 || bytes[1] != 90 {
+        return "Unknown"
+    }
+    let offset = bytes[60] + bytes[61] * 256 + bytes[62] * 65536
+        + bytes[63] * 16777216
+    if offset + 24 > bytes.len() {
+        return "Unknown"
+    }
+    if bytes[offset] != 80 || bytes[offset + 1] != 69
+        || bytes[offset + 2] != 0 || bytes[offset + 3] != 0 {
+        return "Unknown"
+    }
+    let machine = bytes[offset + 4] + bytes[offset + 5] * 256
+    match machine {
+        34404 => "X64"
+        332 => "X86"
+        43620 => "Arm64"
+        _ => "Unknown"
+    }
+}
+
+/// Unity version from UnityPlayer.dll FileVersion: "2022.3.x" is
+/// "2022.3 LTS" for year ≥ 2017, anything else verbatim.
+pub fn unity_version_from_file_version(file_version: Option<str>) -> Option<str> {
+    if file_version is .None {
+        return .None
+    }
+    let raw = match file_version {
+        .Some(value) => value
+        .None => ""
+    }
+    if raw.trim().len() == 0 {
+        return .None
+    }
+    let parts = raw.split(".")
+    let year = parse_number(parts[0].clone())
+    if year is .Some(value) {
+        if value >= 2017 {
+            if parts.len() > 1 {
+                return .Some("${parts[0]}.${parts[1]} LTS")
+            }
+            return .Some("${parts[0]} LTS")
+        }
+    }
+    .Some(raw.clone())
+}
+
+/// Unity version fallback: first "20xx.y" candidate in the
+/// globalgamemanagers head text.
+pub fn unity_version_from_globalgamemanagers(text: Option<str>) -> Option<str> {
+    if text is .None {
+        return .None
+    }
+    let raw = match text {
+        .Some(value) => value
+        .None => ""
+    }
+    match (try raw.find("20")).ok() {
+        .Some(at) => {
+            if at + 8 <= raw.len() {
+                let candidate = trim_tail(raw[at..at + 8].clone())
+                if candidate.contains(".") {
+                    return .Some(candidate)
+                }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+priv fn trim_tail(text: str) -> str {
+    let end = text.len()
+    loop {
+        if end == 0 {
+            break
+        }
+        let byte = text.byte(end - 1)
+        if byte == 0 || byte == 32 || byte == 13 || byte == 10 {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    text[0..end].clone()
+}
+
+priv fn parse_number(text: str) -> Option<u64> {
+    if text.len() == 0 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte < 48 || byte > 57 {
+            return .None
+        }
+        value = value * 10 + (byte - 48).to_u64()
+    }
+    .Some(value)
+}
+
+/// Unreal version from Build.version / .uproject contents, with the
+/// exact .NET substring probes (including their spacing).
+pub fn unreal_version(
+    build_version_text: Option<str>,
+    uproject_text: Option<str>,
+) -> Option<str> {
+    if build_version_text is .Some(content) {
+        if content.contains("\"MajorVersion\": 5") {
+            for minor in ["4", "3", "2", "1", "0"] {
+                if content.contains("\"MinorVersion\": ${minor}") {
+                    return .Some("5.${minor}")
+                }
+            }
+            return .Some("5.x")
+        }
+        if content.contains("\"MajorVersion\": 4") {
+            for minor in ["27", "26", "25"] {
+                if content.contains("\"MinorVersion\": ${minor}") {
+                    return .Some("4.${minor}")
+                }
+            }
+            return .Some("4.x")
+        }
+    }
+    if uproject_text is .Some(content) {
+        if content.contains("\"EngineAssociation\": \"5.") {
+            return .Some("5.x")
+        }
+        if content.contains("\"EngineAssociation\": \"4.") {
+            return .Some("4.x")
+        }
+    }
+    .None
+}
+
+priv fn arch_or(facts: EngineFacts, fallback: str) -> str {
+    match facts.pe_architecture.clone() {
+        .Some(arch) => if arch == "Unknown" { fallback } else { arch }
+        .None => fallback
+    }
+}
+
+/// `DetectEngineAsync` over a listing. `files`/`dirs` are
+/// install-root-relative paths with `/` separators.
+pub fn detect_engine(
+    files: Vec<str>,
+    dirs: Vec<str>,
+    facts: EngineFacts,
+) -> EngineInfo {
+    // 1. Source / Source 2.
+    let has_materials = has_dir(files.clone(), dirs.clone(), "materials")
+    let source_subdir = has_dir(files.clone(), dirs.clone(), "csgo")
+        || has_dir(files.clone(), dirs.clone(), "cstrike")
+        || has_dir(files.clone(), dirs.clone(), "tf")
+        || has_dir(files.clone(), dirs.clone(), "left4dead2")
+        || has_dir(files.clone(), dirs.clone(), "portal2")
+        || has_dir(files.clone(), dirs.clone(), "garrysmod")
+        || has_dir(files.clone(), dirs.clone(), "hl2")
+    if has_file(files.clone(), "gameinfo.gi")
+        || has_file(files.clone(), "engine2.dll") {
+        return make_info("source2", "Source 2", "Source2", .None, "None",
+            arch_or(facts.clone(), "X64"), "None", base_capabilities())
+    }
+    if has_file(files.clone(), "gameinfo.txt")
+        || has_file(files.clone(), "engine.dll")
+        || (has_file(files.clone(), "tier0.dll") && (has_materials || source_subdir))
+        || (has_file(files.clone(), "*.vpk") && (has_materials || source_subdir)) {
+        return make_info("source", "Source Engine", "Source", .None, "None",
+            arch_or(facts.clone(), "X64"), "None", base_capabilities())
+    }
+
+    // 2. Unity.
+    let has_game_assembly = has_file(files.clone(), "GameAssembly.dll")
+    if has_file(files.clone(), "UnityPlayer.dll")
+        || has_data_dir(files.clone(), dirs.clone())
+        || (has_game_assembly && has_file(files.clone(), "UnityCrashHandler*.exe"))
+        || has_file(files.clone(), "globalgamemanagers")
+        || has_file(files.clone(), "data.unity3d")
+        || (has_file(files.clone(), "boot.config")
+            && has_file(files.clone(), "UnityEngine*.dll")) {
+        let il2cpp = has_game_assembly
+            || has_dir(files.clone(), dirs.clone(), "il2cpp_data")
+        let arch = arch_or(facts.clone(), "X64")
+        let loader = if il2cpp {
+            "BepInEx6_IL2CPP_x64"
+        } else if arch == "X86" {
+            "BepInEx5_x86"
+        } else {
+            "BepInEx5_x64"
+        }
+        let version: Option<str> = match unity_version_from_file_version(
+            facts.unity_file_version.clone()) {
+            .Some(value) => .Some(value)
+            .None => unity_version_from_globalgamemanagers(
+                facts.globalgamemanagers_text.clone())
+        }
+        return make_info("unity", "Unity", "Unity", version,
+            if il2cpp { "IL2CPP" } else { "Mono" }, arch, loader,
+            ["Mods", "BepInExSupported", "SteamIntegration", "CustomFiles",
+             "LaunchArguments", "WorkshopSupported"])
+    }
+
+    // 3. Godot.
+    if has_file(files.clone(), "*.pck")
+        || has_file(files.clone(), "project.godot")
+        || has_dir(files.clone(), dirs.clone(), ".godot")
+        || has_file(files.clone(), "*godot*.dll")
+        || has_file(files.clone(), "GodotSharp.dll")
+        || facts.godot_embedded_signature {
+        return simple_info("godot", "Godot Engine", "Godot")
+    }
+
+    // 4. Unreal. A bare "Engine" folder is not enough.
+    let unreal_layout = has_engine_layout(files.clone(), dirs.clone())
+    let has_binaries_win64 = has_path(files.clone(), dirs.clone(), "Binaries/Win64")
+        || has_binaries_platform(files.clone(), dirs.clone())
+    let has_paks = has_dir(files.clone(), dirs.clone(), "Paks")
+        || has_file(files.clone(), "*.pak")
+        || has_file(files.clone(), "*.ucas")
+    if unreal_layout
+        || has_file(files.clone(), "*.uproject")
+        || has_file(files.clone(), "*-Win64-Shipping.exe")
+        || has_file(files.clone(), "*-WinGDK-Shipping.exe")
+        || has_file(files.clone(), "*-Win32-Shipping.exe")
+        || (has_binaries_win64 && has_paks) {
+        let caps = base_capabilities()
+        caps.push("UE4SSSupported")
+        return make_info("unreal", "Unreal Engine", "UnrealEngine",
+            unreal_version(facts.unreal_build_version_text.clone(),
+                facts.uproject_text.clone()),
+            "None", arch_or(facts.clone(), "X64"), "UE4SS_x64", caps)
+    }
+
+    // 5. Klei.
+    if has_file(files.clone(), "modinfo.lua")
+        || has_file(files.clone(), "modmain.lua")
+        || ((has_file(files.clone(), "main.lua")
+                || has_file(files.clone(), "prefabs.lua"))
+            && has_path(files.clone(), dirs.clone(), "scripts"))
+        || has_dir(files.clone(), dirs.clone(), "databundles") {
+        return simple_info("klei", "Klei Engine", "Klei")
+    }
+
+    // 6. Creation / Gamebryo.
+    if has_file(files.clone(), "*.esm")
+        || has_file(files.clone(), "*.ba2")
+        || has_file(files.clone(), "*.bsa")
+        || (has_file(files.clone(), "*.esp")
+            && has_dir(files.clone(), dirs.clone(), "Data")) {
+        return simple_info("creation_engine", "Creation Engine / Gamebryo",
+            "CreationEngine")
+    }
+
+    // 7. Paradox Clausewitz / Jomini.
+    if has_file(files.clone(), "launcher-settings.json")
+        || has_file(files.clone(), "dowser.exe")
+        || has_file(files.clone(), "pdx_launcher*")
+        || has_file(files.clone(), "*jomini*.dll")
+        || has_file(files.clone(), "*clausewitz*.dll") {
+        return simple_info("paradox", "Clausewitz / Jomini", "ParadoxClausewitz")
+    }
+
+    // 8. REDengine.
+    if has_dir(files.clone(), dirs.clone(), "r6")
+        || has_file(files.clone(), "RED4ext.dll")
+        || has_file(files.clone(), "redscript.dll")
+        || has_file(files.clone(), "*redengine*.dll")
+        || has_file(files.clone(), "*.redscripts") {
+        return simple_info("redengine", "REDengine", "RedEngine")
+    }
+
+    // 9. RE Engine.
+    if has_file(files.clone(), "re_chunk_*.pak")
+        || has_file(files.clone(), "re_action.dll")
+        || has_dir(files.clone(), dirs.clone(), "natives") {
+        return simple_info("re_engine", "RE Engine", "ReEngine")
+    }
+
+    // 10. MT Framework.
+    if has_dir(files.clone(), dirs.clone(), "nativePC")
+        || has_file(files.clone(), "*.arc") {
+        return simple_info("mt_framework", "MT Framework", "MtFramework")
+    }
+
+    // 11. CryEngine / Lumberyard.
+    if has_file(files.clone(), "CrySystem.dll")
+        || has_file(files.clone(), "CryRender*.dll")
+        || has_file(files.clone(), "engine.pak") {
+        return simple_info("cryengine", "CryEngine / Lumberyard", "CryEngine")
+    }
+
+    // 12. Frostbite.
+    if (has_file(files.clone(), "cas_*.cas")
+            || has_file(files.clone(), "*.sb")
+            || has_file(files.clone(), "*.toc"))
+        && has_dir(files.clone(), dirs.clone(), "Data") {
+        return simple_info("frostbite", "Frostbite", "Frostbite")
+    }
+
+    // 13. Decima.
+    if (has_parent_file(files.clone(), "Dx12", "*.bin")
+            || has_parent_file(files.clone(), "Core", "*.bin"))
+        && has_file(files.clone(), "oo2core_*.dll") {
+        return simple_info("decima", "Decima Engine", "Decima")
+    }
+
+    // 14. id Tech.
+    if has_file(files.clone(), "idTech*.dll")
+        || ((has_file(files.clone(), "*.streamed")
+                || has_file(files.clone(), "*.resources")
+                || has_file(files.clone(), "*.pk4"))
+            && has_dir(files.clone(), dirs.clone(), "base")) {
+        return simple_info("idtech", "id Tech", "IdTech")
+    }
+
+    // 15. RPG Maker.
+    if has_file(files.clone(), "*.rgss*a")
+        || has_file(files.clone(), "RGSS*.dll")
+        || has_file(files.clone(), "System.json")
+        || has_file(files.clone(), "rpg_core.js")
+        || has_path(files.clone(), dirs.clone(), "www/data/System.json") {
+        return simple_info("rpgmaker", "RPG Maker", "RpgMaker")
+    }
+
+    // 16. Ren'Py.
+    if has_dir(files.clone(), dirs.clone(), "renpy")
+        || has_file(files.clone(), "*.rpa")
+        || has_file(files.clone(), "*.rpyb") {
+        return simple_info("renpy", "Ren'Py", "RenPy")
+    }
+
+    // 17. Isaac / Nicalis.
+    if has_file(files.clone(), "isaac-ng*.exe")
+        || has_file(files.clone(), "*binding*isaac*.exe")
+        || (has_path(files.clone(), dirs.clone(), "resources/packed")
+            && has_parent_file(files.clone(), "packed", "*.a")) {
+        return simple_info("isaac-custom", "Custom Engine (Isaac)", "Custom")
+    }
+
+    // 18. Supergiant.
+    if has_file(files.clone(), "Hades*.exe")
+        || has_file(files.clone(), "Transistor*.exe")
+        || has_file(files.clone(), "Bastion*.exe")
+        || has_file(files.clone(), "Pyre*.exe")
+        || has_file(files.clone(), "Pyre*.bin")
+        || has_file(files.clone(), "Engine.Win64.dll")
+        || has_file(files.clone(), "Engine.dll")
+        || ((has_path(files.clone(), dirs.clone(), "Content/Packages")
+                || has_path(files.clone(), dirs.clone(), "Packages"))
+            && has_parent_file(files.clone(), "Packages", "*.pkg"))
+        || (has_path(files.clone(), dirs.clone(), "Content/Scripts")
+            && (has_path(files.clone(), dirs.clone(),
+                    "Content/Scripts/RoomManager.lua")
+                || has_path(files.clone(), dirs.clone(),
+                    "Content/Scripts/Combat.lua")
+                || has_path(files.clone(), dirs.clone(),
+                    "Content/Scripts/TraitData.lua")
+                || has_path(files.clone(), dirs.clone(),
+                    "Content/Scripts/GameData.lua"))) {
+        return simple_info("supergiant", "Supergiant Engine", "Supergiant")
+    }
+
+    // 19. GameMaker.
+    if has_file(files.clone(), "data.win")
+        || has_file(files.clone(), "audiogroup*.dat")
+        || has_file(files.clone(), "Steamworks.gml.dll") {
+        return simple_info("gamemaker", "GameMaker", "GameMaker")
+    }
+
+    // 20. PE metadata fallback, in .NET probe order per exe; here the
+    // caller passes hints in exe order, first recognized wins.
+    for hint in facts.metadata_hints.clone() {
+        match lower(hint) {
+            "epic" => return simple_info("unreal", "Unreal Engine", "UnrealEngine")
+            "unity" => return simple_info("unity", "Unity", "Unity")
+            "godot" => return simple_info("godot", "Godot Engine", "Godot")
+            _ => {}
+        }
+    }
+
+    generic_engine()
+}
+
+priv fn has_data_dir(files: Vec<str>, dirs: Vec<str>) -> bool {
+    for dir in dirs.clone() {
+        if glob_match("*_Data", base_name(dir)) {
+            return true
+        }
+    }
+    for file in files {
+        let parts = file.replace("\\", "/").split("/")
+        let i: u64 = 0
+        loop {
+            if i + 1 >= parts.len() {
+                break
+            }
+            if glob_match("*_Data", parts[i].clone()) {
+                return true
+            }
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn has_engine_layout(files: Vec<str>, dirs: Vec<str>) -> bool {
+    // An "Engine" dir containing Binaries/Content/Config/Shaders or
+    // Build/Build.version.
+    for dir in dirs.clone() {
+        let parts = dir.replace("\\", "/").split("/")
+        let i: u64 = 0
+        loop {
+            if i + 1 >= parts.len() {
+                break
+            }
+            if lower(parts[i].clone()) == "engine" {
+                let child = lower(parts[i + 1].clone())
+                if child == "binaries" || child == "content"
+                    || child == "config" || child == "shaders" {
+                    return true
+                }
+            }
+            i += 1
+        }
+    }
+    for file in files {
+        let parts = file.replace("\\", "/").split("/")
+        let i: u64 = 0
+        loop {
+            if i + 1 >= parts.len() {
+                break
+            }
+            if lower(parts[i].clone()) == "engine" {
+                let child = lower(parts[i + 1].clone())
+                if child == "binaries" || child == "content"
+                    || child == "config" || child == "shaders" {
+                    return true
+                }
+                if child == "build" && i + 2 < parts.len()
+                    && lower(parts[i + 2].clone()) == "build.version" {
+                    return true
+                }
+            }
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn has_binaries_platform(files: Vec<str>, dirs: Vec<str>) -> bool {
+    // A Binaries dir containing Win64/WinGDK, or ending in Win64.
+    for dir in dirs.clone() {
+        let parts = dir.replace("\\", "/").split("/")
+        let i: u64 = 0
+        loop {
+            if i >= parts.len() {
+                break
+            }
+            if lower(parts[i].clone()) == "binaries" && i + 1 < parts.len() {
+                let child = lower(parts[i + 1].clone())
+                if child == "win64" || child == "wingdk" {
+                    return true
+                }
+            }
+            if lower(parts[i].clone()).ends_with("win64") && i > 0
+                && lower(parts[i - 1].clone()) == "binaries" {
+                return true
+            }
+            i += 1
+        }
+    }
+    for file in files {
+        let parts = file.replace("\\", "/").split("/")
+        let i: u64 = 0
+        loop {
+            if i + 1 >= parts.len() {
+                break
+            }
+            if lower(parts[i].clone()) == "binaries" {
+                let child = lower(parts[i + 1].clone())
+                if child == "win64" || child == "wingdk" {
+                    return true
+                }
+            }
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn has_parent_file(files: Vec<str>, parent: str, pattern: str) -> bool {
+    for file in files {
+        if lower(parent_name(file.clone())) == lower(parent)
+            && glob_match(pattern, base_name(file)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn excluded_exe_prefixes() -> Vec<str> {
+    [
+        "unitycrashhandler", "crashpad_handler", "dxsetup", "vcredist",
+        "dotnetfx", "unins", "setup", "easyanticheat",
+        "epiconlineservices", "ue4prereqsetup", "ue5prereqsetup",
+        "steam_api", "steamclient", "installer", "cleanup", "touchup",
+        "support", "redist",
+    ]
+}
+
+priv fn clean_name(name: str) -> str {
+    // Letters/digits only, lowercase (ASCII fold; .NET uses \p{L}\p{Nd}).
+    let out = ""
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        if (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122) {
+            out.push_char(std.text.Char(byte.to_u32()))
+        }
+    }
+    lower(out)
+}
+
+priv fn exe_score(path: str, install_path: str, clean_game: str) -> u64 {
+    let score: u64 = 0
+    let normalized = path.replace("\\", "/")
+    let root = trim_slash(install_path.replace("\\", "/"))
+    let parent = parent_path(normalized.clone())
+    if lower(parent) == lower(root) {
+        score += 50
+    }
+    if clean_game.len() > 0 {
+        let name = clean_name(stem(base_name(normalized.clone())))
+        if name == clean_game {
+            score += 100
+        } else if name.contains(clean_game.clone())
+            || clean_game.contains(name) {
+            score += 40
+        }
+    }
+    if lower(normalized).contains("win64")
+        || lower(normalized).contains("shipping") {
+        score += 30
+    }
+    score
+}
+
+priv fn trim_slash(path: str) -> str {
+    let end = path.len()
+    loop {
+        if end <= 1 || path.byte(end - 1) != 47 {
+            break
+        }
+        end -= 1
+    }
+    path[0..end].clone()
+}
+
+priv fn parent_path(path: str) -> str {
+    let i = path.len()
+    loop {
+        if i == 0 {
+            return ""
+        }
+        i -= 1
+        if path.byte(i) == 47 {
+            return path[0..i].clone()
+        }
+    }
+}
+
+priv fn stem(file_name: str) -> str {
+    match (try file_name.find(".")).ok() {
+        .Some(at) => file_name[0..at].clone()
+        .None => file_name
+    }
+}
+
+priv struct ScoredExe {
+    priv path: str
+    priv score: u64
+}
+
+priv fn compare_scored(a: ScoredExe, b: ScoredExe) -> Ordering {
+    if a.score > b.score {
+        return .Less
+    }
+    if a.score < b.score {
+        return .Greater
+    }
+    if a.path.len() < b.path.len() {
+        return .Less
+    }
+    if a.path.len() > b.path.len() {
+        return .Greater
+    }
+    .Equal
+}
+
+/// `ShortcutHelper.FindGameExecutables` over a listing of full
+/// paths: crash handlers/redists/installers filtered by name,
+/// root exe +50, game-name match +100/+40, Win64/Shipping +30,
+/// shorter path wins ties. Depth beyond 3 under the root is skipped
+/// when the path is under `install_path`.
+pub fn find_game_executables(
+    install_path: str,
+    files: Vec<str>,
+    game_name: Option<str>,
+) -> Vec<str> {
+    if install_path.trim().len() == 0 {
+        return []
+    }
+    let clean_game = match game_name {
+        .Some(name) => clean_name(name)
+        .None => ""
+    }
+    let root = trim_slash(install_path.replace("\\", "/"))
+    let scored: Vec<ScoredExe> = []
+    for file in files {
+        let normalized = file.replace("\\", "/")
+        if !lower(normalized.clone()).ends_with(".exe") {
+            continue
+        }
+        if lower(normalized.clone()).starts_with("${lower(root)}/") {
+            let relative = normalized[root.len() + 1..normalized.len()].clone()
+            if relative.split("/").len() > 4 {
+                continue
+            }
+        }
+        let name = lower(stem(base_name(normalized.clone())))
+        let excluded: bool = false
+        for prefix in excluded_exe_prefixes() {
+            if name.starts_with(prefix.clone()) || name.contains(prefix) {
+                excluded = true
+            }
+        }
+        if excluded {
+            continue
+        }
+        scored.push(ScoredExe {
+            path: file.clone(),
+            score: exe_score(normalized.clone(), install_path, clean_game),
+        })
+    }
+    scored.sort_by(compare_scored)
+    let result: Vec<str> = []
+    for entry in scored {
+        result.push(entry.path.clone())
+    }
+    move result
+}
+
+/// `EngineDetector.FindPrimaryExecutable`: first candidate, if any.
+pub fn find_primary_executable(
+    install_path: str,
+    files: Vec<str>,
+    game_name: Option<str>,
+) -> Option<str> {
+    let candidates = find_game_executables(install_path, files, game_name)
+    if candidates.len() > 0 {
+        return .Some(candidates[0].clone())
+    }
+    .None
+}
+
+test "unity mono and il2cpp with loader and version" {
+    let facts = empty_facts()
+    facts.unity_file_version = .Some("2022.3.10.0")
+    let mono = detect_engine(
+        ["Game.exe", "UnityPlayer.dll", "Game_Data/globalgamemanagers"],
+        ["Game_Data"], facts.clone())
+    assert mono.id == "unity"
+    assert mono.unity_flavor == "Mono"
+    assert mono.recommended_loader == "BepInEx5_x64"
+    assert mono.version == .Some("2022.3 LTS")
+    assert display_text(mono) == "Unity 2022.3 LTS (Mono x64)"
+    let il2cpp = detect_engine(
+        ["Game.exe", "GameAssembly.dll", "UnityCrashHandler64.exe"],
+        [], empty_facts())
+    assert il2cpp.unity_flavor == "IL2CPP"
+    assert il2cpp.recommended_loader == "BepInEx6_IL2CPP_x64"
+    let x86_facts = empty_facts()
+    x86_facts.pe_architecture = .Some("X86")
+    let x86 = detect_engine(["UnityPlayer.dll"], [], x86_facts)
+    assert x86.recommended_loader == "BepInEx5_x86"
+}
+
+test "unreal, godot, source and generic markers" {
+    let facts = empty_facts()
+    facts.unreal_build_version_text =
+        .Some("{ \"MajorVersion\": 5, \"MinorVersion\": 4 }")
+    let unreal = detect_engine(
+        ["Game/Binaries/Win64/Game-Win64-Shipping.exe",
+         "Game/Content/Paks/game.pak", "Engine/Build/Build.version"],
+        ["Engine/Binaries"], facts)
+    assert unreal.id == "unreal"
+    assert unreal.version == .Some("5.4")
+    assert unreal.recommended_loader == "UE4SS_x64"
+    let bare_engine = detect_engine(["Engine/readme.txt"], ["Engine"], empty_facts())
+    assert bare_engine.id == "generic"
+    let godot = detect_engine(["game.exe", "game.pck"], [], empty_facts())
+    assert godot.id == "godot"
+    let source2 = detect_engine(["game/bin/engine2.dll", "game/gameinfo.gi"],
+        [], empty_facts())
+    assert source2.id == "source2"
+    let source = detect_engine(["hl2/gameinfo.txt", "materials/x.vmt"],
+        ["materials"], empty_facts())
+    assert source.id == "source"
+    let generic = detect_engine(["game.exe", "readme.txt"], [], empty_facts())
+    assert generic.id == "generic"
+    assert generic.name == "PC Game / Generic"
+}
+
+test "long tail engines in contract order" {
+    assert detect_engine(["modinfo.lua"], [], empty_facts()).id == "klei"
+    assert detect_engine(["Data/Skyrim.esm"], ["Data"], empty_facts()).id
+        == "creation_engine"
+    assert detect_engine(["launcher-settings.json"], [], empty_facts()).id
+        == "paradox"
+    assert detect_engine(["r6/config/x.json"], ["r6"], empty_facts()).id
+        == "redengine"
+    assert detect_engine(["re_chunk_000.pak"], [], empty_facts()).id == "re_engine"
+    assert detect_engine(["nativePC/rom.arc"], ["nativePC"], empty_facts()).id
+        == "mt_framework"
+    assert detect_engine(["Bin64/CrySystem.dll"], [], empty_facts()).id == "cryengine"
+    assert detect_engine(["Data/cas_01.cas"], ["Data"], empty_facts()).id
+        == "frostbite"
+    assert detect_engine(["Dx12/core.bin", "oo2core_9_win64.dll"], [],
+        empty_facts()).id == "decima"
+    assert detect_engine(["base/pak0.pk4"], ["base"], empty_facts()).id == "idtech"
+    assert detect_engine(["www/data/System.json"], [], empty_facts()).id == "rpgmaker"
+    assert detect_engine(["game/archive.rpa"], [], empty_facts()).id == "renpy"
+    assert detect_engine(["isaac-ng.exe"], [], empty_facts()).id == "isaac-custom"
+    assert detect_engine(["Hades.exe", "Content/Packages/a.pkg"], [],
+        empty_facts()).id == "supergiant"
+    assert detect_engine(["data.win"], [], empty_facts()).id == "gamemaker"
+    let hinted = empty_facts()
+    hinted.metadata_hints = ["epic"]
+    assert detect_engine(["game.exe"], [], hinted).id == "unreal"
+}
+
+test "pe architecture from header bytes" {
+    let bytes: Vec<u64> = []
+    let i: u64 = 0
+    loop {
+        if i >= 256 {
+            break
+        }
+        bytes.push(0)
+        i += 1
+    }
+    bytes[0] = 77
+    bytes[1] = 90
+    bytes[60] = 128
+    bytes[128] = 80
+    bytes[129] = 69
+    bytes[132] = 100
+    bytes[133] = 134
+    assert pe_architecture(bytes.clone()) == "X64"
+    bytes[132] = 76
+    bytes[133] = 1
+    assert pe_architecture(bytes) == "X86"
+    assert pe_architecture([77, 90]) == "Unknown"
+}
+
+test "primary executable heuristics mirror ShortcutHelper" {
+    let files: Vec<str> = [
+        "/games/hades/UnityCrashHandler64.exe",
+        "/games/hades/_CommonRedist/vcredist_x64.exe",
+        "/games/hades/Hades.exe",
+        "/games/hades/x64/Hades.exe",
+        "/games/hades/setup.exe",
+    ]
+    assert find_primary_executable("/games/hades", files, .Some("Hades"))
+        == .Some("/games/hades/Hades.exe")
+    let unreal_files: Vec<str> = [
+        "/games/ue/Game.exe",
+        "/games/ue/Game/Binaries/Win64/Game-Win64-Shipping.exe",
+    ]
+    let ranked = find_game_executables("/games/ue", unreal_files, .None)
+    assert ranked[0] == "/games/ue/Game.exe"
+    assert find_primary_executable("/games/ue",
+        ["/games/ue/Game/Binaries/Win64/Game-Win64-Shipping.exe"], .None)
+        == .Some("/games/ue/Game/Binaries/Win64/Game-Win64-Shipping.exe")
+    assert find_primary_executable("", files, .None) == .None
+    assert find_primary_executable("/games/x", ["/games/x/unins000.exe"], .None)
+        == .None
+}
