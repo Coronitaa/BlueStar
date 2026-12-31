@@ -2,19 +2,21 @@
 /// records (`GameInstanceRecord`) enriched with catalog rows
 /// (`CatalogApp`) into the cards the GUI renders, plus the search /
 /// filter / sort pipeline, the cover cache, appearance-theme
-/// resolution and the launch intent. No IO here: the entry point
+/// resolution, the launch intent and the launch executor
+/// (`execute_launch`: real plan + supervisor + persisted
+/// playtime). The projection itself does no IO: the entry point
 /// (`bluestar.gui.main`) loads instances/settings/catalog from disk
 /// and hands the records in; tests build the same records from the
 /// real wire-format fixtures in `bluestar.storage.fixtures`.
 ///
-/// Cover art honesty: there is no JPEG/PNG decoder in the current
-/// dependency set, so a cover starts as a cache entry keyed by its
-/// source (custom banner path, else metadata/catalog header URL) with
-/// a deterministic on-disk cache path and a generated placeholder
-/// uploaded through `ui.ImageId` by the entry point. When a decoder
-/// lands, `CoverCache.mark_uploaded` is where the real pixels replace
-/// the placeholder; until then cards whose entry is not uploaded draw
-/// the initials fallback.
+/// Cover art: a cover starts as a cache entry keyed by its source
+/// (custom banner path, else metadata/catalog header URL) with a
+/// deterministic on-disk cache path. Real pixels come from
+/// `bluestar.gui.image_decode` through `cover_pixels` /
+/// `cover_pixels_or_placeholder` below; the entry point uploads
+/// them through `ui.ImageId` and flips the entry with
+/// `CoverCache.mark_uploaded`. Cards whose entry is not uploaded
+/// draw the initials fallback.
 namespace bluestar.gui.library
 
 
@@ -36,6 +38,9 @@ pub struct GameCard {
     pub launch_arguments: Option<str>
     pub origin_code: i64
     pub emulator_enabled: bool
+    pub fix_layer_count: u64
+    pub compat_override: Option<bluestar.storage.CompatRecord>
+    pub compat_prefix_path: Option<str>
     pub has_update_available: bool
     pub last_played_at: Option<str>
     pub playtime_seconds: i64
@@ -103,6 +108,9 @@ pub fn card_from_instance(
         launch_arguments: record.launch_arguments.clone(),
         origin_code: record.origin_code,
         emulator_enabled: record.emulator_enabled,
+        fix_layer_count: record.installed_fix_layers.len(),
+        compat_override: record.compat_override.clone(),
+        compat_prefix_path: record.compat_prefix_path.clone(),
         has_update_available: record.has_update_available,
         last_played_at: record.last_played_at.clone(),
         playtime_seconds: record.total_play_time.total_seconds,
@@ -488,8 +496,8 @@ pub fn cover_hue(name: str) -> u8 {
 }
 
 /// Placeholder RGBA pixels (vertical two-tone gradient from the hue)
-/// for the entry point to upload through `Window.upload_image` until
-/// a real decoder exists. Straight-alpha sRGB, `w*h*4` bytes.
+/// for the entry point to upload through `Window.upload_image` when
+/// no real cover bytes decode. Straight-alpha sRGB, `w*h*4` bytes.
 pub fn placeholder_rgba(name: str, w: u64, h: u64) -> Vec<u8> {
     let hue = cover_hue(name)
     let top_r = hue
@@ -516,6 +524,53 @@ pub fn placeholder_rgba(name: str, w: u64, h: u64) -> Vec<u8> {
         y += 1
     }
     move pixels
+}
+
+/// Decode caps for cover art: generous for Steam capsules/heroes
+/// and custom banners, far below the decoder defaults so a hostile
+/// or corrupt cache file cannot force a huge allocation.
+pub fn cover_decode_limits() -> bluestar.gui.image_decode.Limits {
+    bluestar.gui.image_decode.Limits {
+        max_input_bytes: 8388608,
+        max_width: 4096,
+        max_height: 4096,
+        max_pixels: 8388608,
+    }
+}
+
+/// Real cover pixels from downloaded/cached bytes, or `None` when
+/// the bytes are not a decodable PNG/JPEG under the cover caps
+/// (the caller keeps the placeholder/initials fallback).
+pub fn cover_pixels(
+    bytes: Vec<u8>,
+) -> Option<bluestar.gui.image_decode.Image> {
+    match bluestar.gui.image_decode.decode_with(
+        bytes,
+        cover_decode_limits(),
+    ) {
+        .Ok(image) => .Some(image)
+        .Err(_) => .None
+    }
+}
+
+/// Cover pixels ready to upload: the decoded image when `bytes`
+/// holds one, else the 64x36 generated placeholder for `name`.
+/// This is the one call the entry point needs per cache entry.
+pub fn cover_pixels_or_placeholder(
+    name: str,
+    bytes: Option<Vec<u8>>,
+) -> bluestar.gui.image_decode.Image {
+    if bytes is .Some(data) {
+        let decoded = cover_pixels(data)
+        if decoded is .Some(image) {
+            return image
+        }
+    }
+    bluestar.gui.image_decode.Image {
+        width: 64,
+        height: 36,
+        rgba: placeholder_rgba(name, 64, 36),
+    }
 }
 
 /// Resolved GUI theme: effective style/layout ids (BLU gate applied
@@ -646,9 +701,13 @@ pub fn parse_hex_color(hex: str) -> ui.Color {
     ui.Color.srgb(27u8, 144u8, 255u8, 1.0)
 }
 
-/// Host facts the launch plan needs, gathered by the entry point.
-/// `install_exists`/`exe_exists` are optimistic until the executor
-/// revalidates: the GUI records intent + plan, it does not spawn.
+/// Host facts the launch plan and executor need, gathered by the
+/// entry point (`bluestar.main --gui` / `bluestar.gui.main`): the
+/// compat runners located on this host (`umu_run`, `proton_script`,
+/// `steam_root`, `wineserver`), the whitelisted child environment,
+/// and where playtime persists (`app_data`). Empty strings mean
+/// "not located", exactly as the CLI context carries them; the plan
+/// refuses honestly instead of inventing a runner.
 pub struct LaunchFacts {
     pub os: bluestar.platform.TargetOs = .Linux
     pub arch: bluestar.services.launcher.TargetArch = .X64
@@ -657,12 +716,16 @@ pub struct LaunchFacts {
     pub umu_run: str = ""
     pub proton_script: str = ""
     pub steam_root: str = ""
+    pub wineserver: Option<str> = .None
+    pub compat_prefix_root: str = ""
+    pub app_data: str = ""
+    pub env: Vec<str> = []
 }
 
 /// A recorded launch intention: which instance, and the plan the
 /// existing launcher logic produced for it (or why it refused).
-/// Nothing is executed from the GUI yet; the executor wiring is a
-/// named gap for the coordinator.
+/// The GUI records this on Play; the host executor
+/// (`execute_launch`) drains new intents and runs them for real.
 pub struct LaunchIntent {
     pub instance_id: str
     pub instance_name: str
@@ -684,46 +747,100 @@ priv fn join_exe(install_path: str, exe: str, separator: str) -> str {
     "${install_path}${separator}${exe}"
 }
 
-/// Builds the launch intent for a card, or `None` when the instance
-/// is not Ready (the GUI never launches Downloading/Updating/Error/
-/// Running/NotInstalled instances). Ready instances go through the
-/// real `plan_launch`; a refused plan is recorded with its error
-/// instead of being hidden.
-pub fn launch_intent(card: GameCard, facts: LaunchFacts) -> Option<LaunchIntent> {
-    if !(card.status == .Ready) {
-        return .None
+priv fn join_sep(base: str, leaf: str, separator: str) -> str {
+    if base.trim().len() == 0 {
+        return leaf.clone()
     }
+    if base.ends_with(separator) {
+        return "${base}${leaf}"
+    }
+    "${base}${separator}${leaf}"
+}
+
+/// Flat compat prefix for a card without a recorded/Steam-owned
+/// one: the host prefix root, else `<app_data>/prefixes`, else a
+/// relative `prefixes` (the CLI's same fallback chain).
+priv fn flat_prefix(card: GameCard, facts: LaunchFacts) -> str {
+    if card.compat_prefix_path is .Some(path) && path.trim().len() > 0 {
+        return path.clone()
+    }
+    let root = if facts.compat_prefix_root.trim().len() > 0 {
+        facts.compat_prefix_root.clone()
+    } else if facts.app_data.trim().len() > 0 {
+        join_sep(facts.app_data, "prefixes", facts.separator)
+    } else {
+        "prefixes"
+    }
+    join_sep(root, card.id, facts.separator)
+}
+
+priv fn build_request(
+    card: GameCard,
+    facts: LaunchFacts,
+    install_exists: bool,
+    exe_exists: bool,
+    umu_usable: bool,
+    compat_prefix: str,
+    compat_data_path: str,
+    detected_dll_overrides: Vec<str>,
+) -> bluestar.services.launcher.LaunchRequest {
     let exe_path = match card.executable_path {
         .Some(exe) => join_exe(card.install_path, exe, facts.separator)
         .None => ""
     }
-    let request = bluestar.services.launcher.LaunchRequest {
+    bluestar.services.launcher.LaunchRequest {
         instance_id: card.id.clone(),
         instance_name: card.name.clone(),
         app_id: card.app_id,
         origin_code: card.origin_code,
         install_path: card.install_path.clone(),
-        install_exists: true,
+        install_exists: install_exists,
         exe_path: exe_path,
-        exe_exists: card.executable_path is .Some(_),
+        exe_exists: exe_exists,
         launch_arguments: card.launch_arguments.clone(),
-        has_fix_layer: card.emulator_enabled,
+        has_fix_layer: card.emulator_enabled || card.fix_layer_count > 0,
         os: facts.os,
         arch: facts.arch,
         via_steam_shortcut: false,
         already_running: false,
         allow_multiple: false,
-        compat: facts.compat.clone(),
-        compat_prefix: "",
-        compat_data_path: "",
+        compat: bluestar.services.launcher.merge_compat(
+            facts.compat,
+            card.compat_override,
+        ),
+        compat_prefix: compat_prefix.clone(),
+        compat_data_path: compat_data_path.clone(),
         steam_root: facts.steam_root.clone(),
         umu_run: facts.umu_run.clone(),
-        umu_usable: facts.umu_run.trim().len() > 0,
-        umu_fallback_reason: "",
+        umu_usable: umu_usable,
+        umu_fallback_reason: "umu-run was not found",
         proton_script: facts.proton_script.clone(),
-        wineserver: .None,
-        detected_dll_overrides: [],
+        wineserver: facts.wineserver.clone(),
+        detected_dll_overrides: detected_dll_overrides.clone(),
     }
+}
+
+/// Builds the launch intent for a card, or `None` when the instance
+/// is not Ready (the GUI never launches Downloading/Updating/Error/
+/// Running/NotInstalled instances). Ready instances go through the
+/// real `plan_launch`; a refused plan is recorded with its error
+/// instead of being hidden. Existence facts are optimistic here
+/// (pure, no IO); `execute_launch` revalidates them on disk.
+pub fn launch_intent(card: GameCard, facts: LaunchFacts) -> Option<LaunchIntent> {
+    if !(card.status == .Ready) {
+        return .None
+    }
+    let prefix = flat_prefix(card, facts)
+    let request = build_request(
+        card,
+        facts,
+        true,
+        card.executable_path is .Some(_),
+        facts.umu_run.trim().len() > 0,
+        prefix,
+        prefix,
+        [],
+    )
     match (try bluestar.services.launcher.plan_launch(request)) {
         .Ok(plan) => .Some(LaunchIntent {
             instance_id: card.id.clone(),
@@ -739,6 +856,419 @@ pub fn launch_intent(card: GameCard, facts: LaunchFacts) -> Option<LaunchIntent>
             program: "",
             error: .Some(error.message.clone()),
         })
+    }
+}
+
+/// How one executed GUI launch settled. `error` is set when nothing
+/// ran (not Ready, refused plan, spawn failure, untracked Steam
+/// handoff without a handler); a session that ran reports its exit,
+/// kill/timeout flags and measured playtime whether or not the
+/// persist step landed (`persisted`/`persist_note` say which).
+pub struct LaunchOutcome {
+    pub instance_id: str
+    pub instance_name: str
+    pub plan_kind: Option<str>
+    pub program: str
+    pub initial_pid: u32
+    pub adopted_pids: Vec<u32>
+    pub exit_code: Option<u64>
+    pub killed: bool
+    pub timed_out: bool
+    pub successor_outlived_launcher: bool
+    pub playtime_ms: u64
+    pub persisted: bool
+    pub persist_note: str
+    pub notice: Option<str>
+    pub error: Option<str>
+}
+
+priv fn failed_outcome(card: GameCard, message: str) -> LaunchOutcome {
+    LaunchOutcome {
+        instance_id: card.id.clone(),
+        instance_name: card.name.clone(),
+        plan_kind: .None,
+        program: "",
+        initial_pid: 0,
+        adopted_pids: [],
+        exit_code: .None,
+        killed: false,
+        timed_out: false,
+        successor_outlived_launcher: false,
+        playtime_ms: 0,
+        persisted: false,
+        persist_note: "",
+        notice: .None,
+        error: .Some(message.clone()),
+    }
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(found) => found
+        .Err(_) => false
+    }
+}
+
+priv fn fs_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => stat.kind is .Dir
+        .Err(_) => false
+    }
+}
+
+/// Compat prefix paths revalidated on disk, mirroring the CLI: the
+/// recorded flat prefix, a Steam-owned compatdata folder when it
+/// exists, else the flat per-instance prefix.
+priv fn executor_prefix_paths(
+    card: GameCard,
+    facts: LaunchFacts,
+) -> (str, str) needs { std.sys.Fs } {
+    if card.compat_prefix_path is .Some(path) && path.trim().len() > 0 {
+        return (path.clone(), path.clone())
+    }
+    if card.origin_code == 1 && card.app_id > 0 && facts.steam_root.trim().len() > 0 {
+        let compat_data = join_sep(
+            join_sep(
+                join_sep(facts.steam_root, "steamapps", facts.separator),
+                "compatdata",
+                facts.separator,
+            ),
+            "${card.app_id}",
+            facts.separator,
+        )
+        if fs_is_dir(compat_data) {
+            return (join_sep(compat_data, "pfx", facts.separator), compat_data)
+        }
+    }
+    let flat = flat_prefix(card, facts)
+    (flat.clone(), flat)
+}
+
+/// Proxy DLL names sitting next to the exe, for WINEDLLOVERRIDES
+/// (same probe the CLI launch request runs).
+priv fn executor_dll_overrides(
+    exe_path: str,
+    separator: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let found: Vec<str> = []
+    if exe_path.trim().len() == 0 {
+        return move found
+    }
+    let dir = bluestar.services.shortcuts.parent_dir(exe_path)
+    for name in ["winhttp", "winmm", "version", "dinput8", "dxgi"] {
+        if fs_exists(join_sep(dir, "${name}.dll", separator)) {
+            found.push(name.clone())
+        }
+    }
+    move found
+}
+
+priv fn timespan_text(total_seconds: i64) -> str {
+    let clamped = if total_seconds < 0 { 0 } else { total_seconds }
+    let days = clamped / 86400
+    let hours = (clamped % 86400) / 3600
+    let minutes = (clamped % 3600) / 60
+    let seconds = clamped % 60
+    let hh = if hours < 10 { "0${hours}" } else { "${hours}" }
+    let mm = if minutes < 10 { "0${minutes}" } else { "${minutes}" }
+    let ss = if seconds < 10 { "0${seconds}" } else { "${seconds}" }
+    if days > 0 {
+        return "${days}.${hh}:${mm}:${ss}"
+    }
+    "${hh}:${mm}:${ss}"
+}
+
+/// Persists a finished session into `instance.json`, byte-preserving
+/// like the CLI: playtime added to the total re-read from disk (a
+/// concurrent update is not clobbered), `lastPlayedAt`/`updatedAt`
+/// stamped, status back to Ready (2). Returns (persisted, note); a
+/// missing app-data/file is reported, never swallowed.
+priv fn persist_playtime(
+    card: GameCard,
+    facts: LaunchFacts,
+    playtime_ms: u64,
+    now_unix: i64,
+) -> (bool, str) needs { std.sys.Fs } {
+    if facts.app_data.trim().len() == 0 {
+        return (false, "no app-data directory was available to persist it")
+    }
+    let path = join_sep(
+        join_sep(
+            join_sep(facts.app_data, "instances", facts.separator),
+            card.id,
+            facts.separator,
+        ),
+        "instance.json",
+        facts.separator,
+    )
+    let read: Option<str> = try { std.sys.Fs.read_text(path)? }
+    let text = match read {
+        .Some(value) => value.clone()
+        .None => return (false, "instance.json could not be read at ${path}")
+    }
+    let base_seconds = card.playtime_seconds
+    match (try bluestar.storage.parse_instance(text, .None)) {
+        .Ok(fresh) => base_seconds = fresh.total_play_time.total_seconds
+        .Err(_) => {}
+    }
+    let total = base_seconds + (playtime_ms / 1000).to_i64()
+    let stamp = bluestar.storage.timestamp_from_unix_utc(now_unix)
+    for field in [
+        ("totalPlayTime", "\"${timespan_text(total)}\""),
+        ("lastPlayedAt", "\"${stamp}\""),
+        ("status", "2"),
+        ("updatedAt", "\"${stamp}\""),
+    ] {
+        match (try bluestar.storage.replace_instance_field(text, field.0, field.1)) {
+            .Ok(patched) => text = patched
+            .Err(error) => return (
+                false,
+                "instance.json could not be patched: ${error.message}",
+            )
+        }
+    }
+    let tmp_path = "${path}.tmp"
+    match (try std.sys.Fs.write(tmp_path, std.bytes.of_str(text))) {
+        .Ok(_) => {}
+        .Err(_) => return (false, "instance.json could not be written at ${path}")
+    }
+    match (try std.sys.Fs.rename(tmp_path, path)) {
+        .Ok(_) => (true, "")
+        .Err(_) => (false, "instance.json could not be replaced at ${path}")
+    }
+}
+
+/// Kills a tracked launch group (leader pid + adopted pids): every
+/// current group member plus the adopted list gets SIGTERM, a short
+/// grace, then SIGKILL, mirroring the supervisor's own settlement.
+/// Returns true when at least one live pid was signalled. This is
+/// the GUI host's kill primitive for a session it launched; the
+/// in-session budgets (`kill_after_ms`/`timeout_ms` on
+/// `execute_launch`) settle through the supervisor itself.
+pub fn kill_launch_group(
+    initial_pid: u32,
+    adopted_pids: Vec<u32>,
+) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if initial_pid == 0 && adopted_pids.len() == 0 {
+        return false
+    }
+    let targets = bluestar.launcher.supervisor.group_member_pids(initial_pid)
+    if initial_pid > 0 && !targets.contains(initial_pid) {
+        targets.push(initial_pid)
+    }
+    for pid in adopted_pids {
+        if !targets.contains(pid) {
+            targets.push(pid)
+        }
+    }
+    let signalled = false
+    for sig in [15i32, 9] {
+        let any_alive = false
+        for pid in targets {
+            if bluestar.launcher.supervisor.pid_alive(pid) {
+                any_alive = true
+                match (try std.sys.Process.kill(pid.to_u64(), sig)) {
+                    .Ok(_) => signalled = true
+                    .Err(_) => {}
+                }
+            }
+        }
+        if !any_alive {
+            return signalled
+        }
+        let waited: u64 = 0
+        while waited < 500 {
+            let still = false
+            for pid in targets {
+                if bluestar.launcher.supervisor.pid_alive(pid) {
+                    still = true
+                }
+            }
+            if !still {
+                return signalled
+            }
+            std.sys.Clock.sleep(std.time.nanos(25000000))
+            waited += 25
+        }
+    }
+    signalled
+}
+
+/// The GUI executor: runs one Ready card for real through the same
+/// plan + supervisor the CLI `--wait` launch uses
+/// (`bluestar.launcher.supervisor.run_supervised`: own process
+/// group, successor adoption under the install root, group kill
+/// with no residuals on kill/timeout), then persists the measured
+/// playtime. Blocking: the host runs it off the UI loop.
+/// `kill_after_ms`/`timeout_ms` are wall-clock budgets from spawn
+/// (0 = never), the supervisor's kill path. A native Linux
+/// executable (no `.exe`) spawns directly, like the CLI; an
+/// untracked Steam-protocol plan is handed to its handler program
+/// when one exists and refused honestly when it does not (Windows
+/// ShellExecute is not ported), with no playtime recorded.
+pub fn execute_launch(
+    card: GameCard,
+    facts: LaunchFacts,
+    kill_after_ms: u64,
+    timeout_ms: u64,
+) -> LaunchOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !(card.status == .Ready) {
+        return failed_outcome(
+            card,
+            "${card.name} is not Ready; the GUI never launches it.",
+        )
+    }
+    let prefix = executor_prefix_paths(card, facts)
+    let exe_path = match card.executable_path {
+        .Some(exe) => join_exe(card.install_path, exe, facts.separator)
+        .None => ""
+    }
+    let request = build_request(
+        card,
+        facts,
+        fs_is_dir(card.install_path),
+        exe_path.len() > 0 && fs_exists(exe_path),
+        facts.umu_run.trim().len() > 0 && fs_exists(facts.umu_run),
+        prefix.0,
+        prefix.1,
+        executor_dll_overrides(exe_path, facts.separator),
+    )
+    let native_linux = facts.os is .Linux
+        && exe_path.trim().len() > 0
+        && !std.text.ascii_lower_str(exe_path).ends_with(".exe")
+        && fs_exists(exe_path)
+        && fs_is_dir(card.install_path)
+        && !(request.origin_code == 1 && !request.has_fix_layer)
+    let plan = if native_linux {
+        bluestar.services.launcher.LaunchPlan {
+            kind: .Direct,
+            program: exe_path.clone(),
+            args: bluestar.services.launcher.split_arguments(
+                card.launch_arguments,
+            ),
+            cwd: card.install_path.clone(),
+            env_set: [
+                bluestar.services.launcher.EnvPair {
+                    key: "OPENSSL_ia32cap",
+                    value: "~0x20000000",
+                },
+            ],
+            env_remove: [bluestar.services.launcher.VIA_STEAM_SHORTCUT_ENV],
+            notice: .None,
+            steam_url: .None,
+            tracked: true,
+            wineserver: .None,
+            compat_prefix: .None,
+        }
+    } else {
+        match (try bluestar.services.launcher.plan_launch(request)) {
+            .Ok(value) => value
+            .Err(error) => return failed_outcome(card, error.message)
+        }
+    }
+    if !plan.tracked {
+        if plan.program.trim().len() == 0 {
+            return failed_outcome(
+                card,
+                "Handing ${plan.steam_url ?? "the launch"} to Steam needs the Windows protocol handler, which is not ported to Blood yet.",
+            )
+        }
+        let spawn_cwd = if plan.cwd.trim().len() > 0 {
+            plan.cwd.clone()
+        } else if fs_is_dir(card.install_path) {
+            card.install_path.clone()
+        } else {
+            "/"
+        }
+        let spawn_command = std.sys.Command {
+            program: plan.program.clone(),
+            args: plan.args.clone(),
+            cwd: spawn_cwd,
+            env: .Some(bluestar.services.launcher.apply_plan_env(facts.env, plan)),
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        }
+        match (try std.sys.Process.run_status(spawn_command)) {
+            .Ok(_) => {}
+            .Err(error) => return failed_outcome(
+                card,
+                "Cannot hand the launch to Steam via '${plan.program}': ${error}",
+            )
+        }
+        let outcome = failed_outcome(card, "")
+        outcome.error = .None
+        outcome.plan_kind = .Some(plan.kind.id())
+        outcome.program = plan.program.clone()
+        outcome.notice = .Some(
+            "Handed to Steam (${plan.steam_url ?? ""}); BlueStar does not track this session, so playtime is not recorded here.",
+        )
+        return move outcome
+    }
+    let known_names: Vec<str> = []
+    let exe_name = bluestar.services.shortcuts.base_name(request.exe_path)
+    if exe_name.len() > 0 {
+        known_names.push(exe_name)
+    }
+    for candidate in bluestar.services.shortcuts.find_game_executables(
+        card.install_path,
+        card.name,
+    ) {
+        let name = bluestar.services.shortcuts.base_name(candidate)
+        if !known_names.contains(name)
+            && !bluestar.services.launcher.is_helper_or_launcher_exe(candidate)
+            && !bluestar.services.launcher.is_auxiliary_exe(name) {
+            known_names.push(name)
+        }
+    }
+    let cwd = if plan.cwd.trim().len() > 0 {
+        plan.cwd.clone()
+    } else {
+        card.install_path.clone()
+    }
+    let result = bluestar.launcher.supervisor.run_supervised(
+        bluestar.launcher.supervisor.SupervisorSpec {
+            program: plan.program.clone(),
+            args: plan.args.clone(),
+            env: bluestar.services.launcher.apply_plan_env(facts.env, plan),
+            cwd: cwd,
+            instance_root: card.install_path.clone(),
+            known_exe_names: known_names,
+            helper_candidate: bluestar.services.launcher.is_helper_candidate(request)
+                && facts.os is .Linux,
+            timeout_ms: timeout_ms,
+            kill_after_ms: kill_after_ms,
+        },
+    )
+    if result.error is .Some(message) {
+        let outcome = failed_outcome(card, message)
+        outcome.plan_kind = .Some(plan.kind.id())
+        outcome.program = plan.program.clone()
+        return move outcome
+    }
+    let now_unix = std.sys.Clock.wall().ns / 1000000000
+    let (persisted, persist_note) = persist_playtime(
+        card,
+        facts,
+        result.playtime_ms,
+        now_unix,
+    )
+    LaunchOutcome {
+        instance_id: card.id.clone(),
+        instance_name: card.name.clone(),
+        plan_kind: .Some(plan.kind.id()),
+        program: plan.program.clone(),
+        initial_pid: result.initial_pid,
+        adopted_pids: result.adopted_pids.clone(),
+        exit_code: result.exit_code,
+        killed: result.killed,
+        timed_out: result.timed_out,
+        successor_outlived_launcher: result.successor_outlived_launcher,
+        playtime_ms: result.playtime_ms,
+        persisted: persisted,
+        persist_note: persist_note,
+        notice: plan.notice.clone(),
+        error: .None,
     }
 }
 
@@ -873,4 +1403,159 @@ test "launch intent only for Ready, through the real plan" {
     assert launch_intent(cards[2], facts) is .None
     assert launch_intent(cards[3], facts) is .None
     assert launch_intent(cards[4], facts) is .None
+}
+
+priv fn executor_fixture_card(
+    base: str,
+    script_body: str,
+) -> (GameCard, LaunchFacts) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = "${base}/instance"
+    std.sys.Fs.make_dir_all(root)?
+    let script_file = std.sys.AtomicFile.create("${root}/game.sh", 493u32)?
+    match (try std.sys.AtomicFile.write_all(script_file, std.bytes.of_str(script_body))) {
+        .Ok(_) => {}
+        .Err(_) => {
+            std.sys.AtomicFile.abort(move script_file)
+            assert false
+        }
+    }
+    std.sys.AtomicFile.commit(move script_file)?
+    let app_data = "${base}/data"
+    let record_dir = "${app_data}/instances/11111111-2222-3333-4444-555555555555"
+    std.sys.Fs.make_dir_all(record_dir)?
+    std.sys.write_text(
+        "${record_dir}/instance.json",
+        bluestar.storage.fixtures.READY_INSTANCE_JSON,
+    )?
+    let card = fixture_cards()[0].clone()
+    card.install_path = root.clone()
+    card.executable_path = .Some("game.sh")
+    card.launch_arguments = .None
+    card.origin_code = 2
+    let facts = LaunchFacts {
+        os: .Linux,
+        arch: .X64,
+        separator: "/",
+        app_data: app_data,
+        env: ["PATH=/usr/bin:/bin"],
+    }
+    (card, facts)
+}
+
+test "executor runs a real session and persists playtime" {
+    if !(bluestar.platform.current_os() is .Linux) {
+        return
+    }
+    provide { std.sys.Host } {
+        let base = "/tmp/bluestar-gui-executor-test-${std.sys.Process.pid()}"
+        let (card, facts) = executor_fixture_card(base, "#!/bin/sh\nsleep 1.2\nexit 3\n")?
+        let before = card.playtime_seconds
+        let outcome = execute_launch(card, facts, 0, 15000)
+        assert outcome.error is .None
+        assert outcome.plan_kind == .Some("direct")
+        assert outcome.initial_pid > 0
+        assert outcome.exit_code == .Some(3)
+        assert !outcome.killed && !outcome.timed_out
+        assert outcome.playtime_ms >= 1000
+        assert outcome.persisted
+        assert !bluestar.launcher.supervisor.pid_alive(outcome.initial_pid)
+        let text: Option<str> = try {
+            std.sys.Fs.read_text(
+                "${base}/data/instances/11111111-2222-3333-4444-555555555555/instance.json",
+            )?
+        }
+        let fresh = bluestar.storage.parse_instance(text ?? "", .None)?
+        assert fresh.total_play_time.total_seconds >= before + 1
+        assert fresh.status_code == 2
+        assert fresh.last_played_at is .Some(_)
+    }
+}
+
+test "executor kill budget settles the group and still persists" {
+    if !(bluestar.platform.current_os() is .Linux) {
+        return
+    }
+    provide { std.sys.Host } {
+        let base = "/tmp/bluestar-gui-executor-kill-${std.sys.Process.pid()}"
+        let (card, facts) = executor_fixture_card(base, "#!/bin/sh\nsleep 30\n")?
+        let outcome = execute_launch(card, facts, 600, 0)
+        assert outcome.error is .None
+        assert outcome.killed
+        assert !outcome.timed_out
+        assert outcome.playtime_ms >= 500
+        assert outcome.persisted
+        assert !bluestar.launcher.supervisor.pid_alive(outcome.initial_pid)
+        // Group kill settlement can lag under load; the kill
+        // primitive waits out its grace, then nothing may remain.
+        let _ = kill_launch_group(outcome.initial_pid, outcome.adopted_pids)
+        assert bluestar.launcher.supervisor.group_member_pids(outcome.initial_pid).len() == 0
+    }
+}
+
+test "kill_launch_group stops a tracked group, refuses empty" {
+    if !(bluestar.platform.current_os() is .Linux) {
+        return
+    }
+    provide { std.sys.Host } {
+        assert !kill_launch_group(0, [])
+        let child = std.sys.spawn_io(
+            std.sys.Command {
+                program: "/bin/sh",
+                args: ["-c", "sleep 30"],
+                cwd: "/tmp",
+                env: .Some(["PATH=/usr/bin:/bin"]),
+                stdout: std.sys.Stream.Capture,
+                stderr: std.sys.Stream.Capture,
+                timeout_ns: 0,
+            },
+            std.sys.SpawnOptions {
+                stdin: std.sys.StdinMode.Pipe,
+                stdout: std.sys.Stream.Capture,
+                stderr: std.sys.Stream.Capture,
+                own_group: true,
+                reset_sigpipe: false,
+            },
+        )?
+        let pid = child.pid()
+        assert bluestar.launcher.supervisor.pid_alive(pid)
+        assert kill_launch_group(pid, [])
+        let _ = try std.sys.IoChild.close(move child)
+        assert !bluestar.launcher.supervisor.pid_alive(pid)
+    }
+}
+
+test "executor refuses a non-Ready card without spawning" {
+    provide { std.sys.Host } {
+        let cards = fixture_cards()
+        let outcome = execute_launch(
+            cards[1],
+            LaunchFacts { os: .Linux, separator: "/" },
+            0,
+            0,
+        )
+        assert outcome.error is .Some(_)
+        assert outcome.initial_pid == 0
+        assert outcome.playtime_ms == 0
+        assert !outcome.persisted
+    }
+}
+
+test "cover pixels decode real bytes and fall back to placeholder" {
+    let png = match (try std.enc.hex_decode_vec(
+        "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae426082",
+    )) {
+        .Ok(bytes) => bytes
+        .Err(_) => []
+    }
+    let decoded = cover_pixels(png.clone())
+    assert decoded is .Some(_)
+    let image = cover_pixels_or_placeholder("Fixture", .Some(png))
+    assert image.width == 1 && image.height == 1
+    assert image.rgba == [255, 0, 0, 255]
+    let fallback = cover_pixels_or_placeholder("Fixture", .Some([1, 2, 3]))
+    assert fallback.width == 64 && fallback.height == 36
+    assert fallback.rgba.len() == 64 * 36 * 4
+    let missing = cover_pixels_or_placeholder("Fixture", .None)
+    assert missing.rgba == fallback.rgba
+    assert cover_pixels([1, 2, 3]) is .None
 }

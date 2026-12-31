@@ -1,0 +1,1847 @@
+/// Cover-art image decoding (vía K): pure-Blood PNG and baseline
+/// JPEG decoders producing straight-alpha sRGB RGBA pixels for
+/// `ui.Window.upload_image`. No FFI, no new dependency: PNG
+/// inflation reuses `std.compress.deflate.inflate_zlib` (the same
+/// std surface the manifest probe uses for raw inflate), everything
+/// else — PNG unfiltering/Adam7, JPEG Huffman/IDCT/upsampling — is
+/// implemented here.
+///
+/// Scope, honestly bounded:
+/// - PNG: colour types 0/2/3/4/6, bit depths 1/2/4/8/16, all five
+///   filters, Adam7 interlace, PLTE/tRNS. CRC-32 is verified on
+///   every chunk. Gamma/colour-profile chunks are ignored (pixels
+///   are treated as sRGB, like the Steam CDN artwork), APNG decodes
+///   its default image.
+/// - JPEG: baseline/extended-sequential Huffman (SOF0/SOF1), 8-bit
+///   precision, 1 component (grey) or 3 (YCbCr/RGB), any sampling
+///   factors up to the baseline 10 blocks per MCU, restart markers,
+///   interleaved or per-component scans, bilinear chroma upsampling.
+///   Progressive, arithmetic-coded, lossless, 12-bit and
+///   4-component (CMYK/YCCK) files fail with `Unsupported`, never
+///   with garbage pixels. EXIF orientation is not applied.
+/// - Anti-bomb: input size, each dimension and the pixel count are
+///   capped by `Limits` before any pixel buffer is allocated; the
+///   PNG inflate output is capped at exactly the size the header
+///   declares. Errors are structured (`DecodeError`), never traps
+///   on hostile bytes.
+namespace bluestar.gui.image_decode
+
+
+/// One decoded image: `rgba` is row-major straight-alpha sRGB,
+/// exactly `width * height * 4` bytes.
+pub struct Image {
+    pub width: u64,
+    pub height: u64,
+    pub rgba: Vec<u8>,
+}
+
+@derive(Eq, Show, Copy)
+pub enum Format {
+    Png,
+    Jpeg,
+}
+
+/// Structured decode failure. `Unsupported` names the feature that
+/// is outside the bounded scope above; `Malformed` is a file that
+/// breaks its own format rules.
+@derive(Eq, Show)
+pub enum DecodeError {
+    UnknownFormat,
+    InputTooLarge { bytes: u64, max_bytes: u64 },
+    DimensionsTooLarge { width: u64, height: u64 },
+    Truncated { at: u64 },
+    Malformed { reason: str },
+    Unsupported { feature: str },
+    ChecksumMismatch { part: str },
+}
+
+/// Decode caps. The defaults admit a 4096x4096 cover from a 16 MiB
+/// file; callers with a smaller surface (library cards) pass
+/// tighter limits instead of trusting the file.
+@derive(Copy)
+pub struct Limits {
+    pub max_input_bytes: u64 = 16777216,
+    pub max_width: u64 = 8192,
+    pub max_height: u64 = 8192,
+    pub max_pixels: u64 = 16777216,
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {}
+}
+
+/// Format from the magic bytes only; `None` for anything else
+/// (including a truncated signature).
+pub fn sniff(bytes: Vec<u8>) -> Option<Format> {
+    if bytes.len() >= 8
+        && bytes[0] == 137 && bytes[1] == 80 && bytes[2] == 78
+        && bytes[3] == 71 && bytes[4] == 13 && bytes[5] == 10
+        && bytes[6] == 26 && bytes[7] == 10 {
+        return .Some(.Png)
+    }
+    if bytes.len() >= 2 && bytes[0] == 255 && bytes[1] == 216 {
+        return .Some(.Jpeg)
+    }
+    .None
+}
+
+/// Decodes PNG or JPEG bytes (sniffed) under the default limits.
+pub fn decode(bytes: Vec<u8>) -> Result<Image, DecodeError> {
+    decode_with(bytes, Limits.default())
+}
+
+/// Decodes PNG or JPEG bytes (sniffed) under explicit limits.
+pub fn decode_with(bytes: Vec<u8>, limits: Limits) -> Result<Image, DecodeError> {
+    let limits_error = check_input(bytes, limits)
+    if limits_error is .Some(error) {
+        return .Err(error)
+    }
+    match sniff(bytes) {
+        .Some(.Png) => decode_png_with(bytes, limits)
+        .Some(.Jpeg) => decode_jpeg_with(bytes, limits)
+        .None => .Err(.UnknownFormat)
+    }
+}
+
+/// Decodes PNG bytes under the default limits.
+pub fn decode_png(bytes: Vec<u8>) -> Result<Image, DecodeError> {
+    decode_png_with(bytes, Limits.default())
+}
+
+/// Decodes JPEG bytes under the default limits.
+pub fn decode_jpeg(bytes: Vec<u8>) -> Result<Image, DecodeError> {
+    decode_jpeg_with(bytes, Limits.default())
+}
+
+/// One-line human text for logs/fallbacks; the enum stays the
+/// machine-readable truth.
+pub fn error_message(error: DecodeError) -> str {
+    match error {
+        .UnknownFormat => "not a PNG or JPEG image"
+        .InputTooLarge { bytes, max_bytes } =>
+            "image file is ${bytes} bytes, over the ${max_bytes} byte cap"
+        .DimensionsTooLarge { width, height } =>
+            "image dimensions ${width}x${height} exceed the decode caps"
+        .Truncated { at } => "image data ends early at byte ${at}"
+        .Malformed { reason } => "malformed image: ${reason}"
+        .Unsupported { feature } => "unsupported image feature: ${feature}"
+        .ChecksumMismatch { part } => "checksum mismatch in ${part}"
+    }
+}
+
+priv fn bad(reason: str) -> DecodeError {
+    .Malformed { reason: reason.clone() }
+}
+
+priv fn unsupported(feature: str) -> DecodeError {
+    .Unsupported { feature: feature.clone() }
+}
+
+priv fn check_limits(limits: Limits) -> Option<DecodeError> {
+    if limits.max_input_bytes == 0 || limits.max_width == 0
+        || limits.max_height == 0 || limits.max_pixels == 0 {
+        return .Some(bad("decode limits must be positive"))
+    }
+    .None
+}
+
+/// Positive limits plus the input-size cap, checked before any
+/// parsing so a huge file is refused from its length alone.
+priv fn check_input(bytes: Vec<u8>, limits: Limits) -> Option<DecodeError> {
+    let bad_limits = check_limits(limits)
+    if bad_limits is .Some(_) {
+        return bad_limits
+    }
+    if bytes.len() > limits.max_input_bytes {
+        return .Some(.InputTooLarge {
+            bytes: bytes.len(),
+            max_bytes: limits.max_input_bytes,
+        })
+    }
+    .None
+}
+
+/// Dimension caps checked before allocation; the pixel product is
+/// compared by division so a hostile header cannot overflow it.
+priv fn check_dimensions(
+    width: u64,
+    height: u64,
+    limits: Limits,
+) -> Option<DecodeError> {
+    if width == 0 || height == 0 {
+        return .Some(bad("image has a zero dimension"))
+    }
+    if width > limits.max_width || height > limits.max_height
+        || width > limits.max_pixels / height {
+        return .Some(.DimensionsTooLarge { width: width, height: height })
+    }
+    .None
+}
+
+priv fn be16(bytes: Vec<u8>, at: u64) -> u64 {
+    bytes[at].to_u64() * 256 + bytes[at + 1].to_u64()
+}
+
+priv fn be32(bytes: Vec<u8>, at: u64) -> u64 {
+    bytes[at].to_u64() * 16777216 + bytes[at + 1].to_u64() * 65536
+        + bytes[at + 2].to_u64() * 256 + bytes[at + 3].to_u64()
+}
+
+priv fn ceil_div(value: u64, divisor: u64) -> u64 {
+    (value + divisor - 1) / divisor
+}
+
+// ---------------------------------------------------------------- PNG
+
+priv fn crc32_table() -> Vec<u64> {
+    let table: Vec<u64> = []
+    for n in 0..256 {
+        let c = n
+        for _ in 0..8 {
+            if c & 1 == 1 {
+                c = 3988292384 ^ (c >> 1)
+            } else {
+                c = c >> 1
+            }
+        }
+        table.push(c)
+    }
+    move table
+}
+
+priv fn crc32(bytes: Vec<u8>, start: u64, len: u64, table: Vec<u64>) -> u64 {
+    let crc: u64 = 4294967295
+    for i in 0..len {
+        let index = (crc ^ bytes[start + i].to_u64()) & 255
+        crc = table[index] ^ (crc >> 8)
+    }
+    crc ^ 4294967295
+}
+
+priv fn chunk_name(bytes: Vec<u8>, at: u64) -> str {
+    let name = ""
+    for i in 0..4 {
+        let byte = bytes[at + i]
+        if byte >= 32 && byte < 127 {
+            name.push_byte(byte)
+        } else {
+            name.push("?")
+        }
+    }
+    move name
+}
+
+priv fn png_channels(color_type: u64) -> u64 {
+    match color_type {
+        0 => 1
+        2 => 3
+        3 => 1
+        4 => 2
+        6 => 4
+        _ => 0
+    }
+}
+
+priv fn png_bit_depth_ok(color_type: u64, bit_depth: u64) -> bool {
+    match color_type {
+        0 => bit_depth == 1 || bit_depth == 2 || bit_depth == 4
+            || bit_depth == 8 || bit_depth == 16
+        2 => bit_depth == 8 || bit_depth == 16
+        3 => bit_depth == 1 || bit_depth == 2 || bit_depth == 4
+            || bit_depth == 8
+        4 => bit_depth == 8 || bit_depth == 16
+        6 => bit_depth == 8 || bit_depth == 16
+        _ => false
+    }
+}
+
+/// One Adam7 pass (or the single non-interlaced pass).
+@derive(Copy)
+priv struct PngPass {
+    pub x0: u64,
+    pub y0: u64,
+    pub dx: u64,
+    pub dy: u64,
+    pub width: u64,
+    pub height: u64,
+}
+
+priv fn png_passes(width: u64, height: u64, interlace: u64) -> Vec<PngPass> {
+    let starts: Vec<(u64, u64, u64, u64)> = if interlace == 1 {
+        [
+            (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
+            (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2),
+        ]
+    } else {
+        [(0, 0, 1, 1)]
+    }
+    let passes: Vec<PngPass> = []
+    for start in starts {
+        let pw = if width > start.0 {
+            ceil_div(width - start.0, start.2)
+        } else {
+            0
+        }
+        let ph = if height > start.1 {
+            ceil_div(height - start.1, start.3)
+        } else {
+            0
+        }
+        if pw > 0 && ph > 0 {
+            passes.push(PngPass {
+                x0: start.0,
+                y0: start.1,
+                dx: start.2,
+                dy: start.3,
+                width: pw,
+                height: ph,
+            })
+        }
+    }
+    move passes
+}
+
+/// Native-depth sample of one channel of one pixel in an
+/// unfiltered row.
+priv fn png_sample(
+    row: Vec<u8>,
+    pixel: u64,
+    channel: u64,
+    channels: u64,
+    bit_depth: u64,
+) -> u64 {
+    let bit_pos = (pixel * channels + channel) * bit_depth
+    if bit_depth == 16 {
+        return row[bit_pos / 8].to_u64() * 256
+            + row[bit_pos / 8 + 1].to_u64()
+    }
+    if bit_depth == 8 {
+        return row[bit_pos / 8].to_u64()
+    }
+    let shift = 8 - bit_depth - (bit_pos % 8)
+    let mask = (1 << bit_depth) - 1
+    (row[bit_pos / 8].to_u64() >> shift) & mask
+}
+
+/// Native-depth sample scaled to 8 bits (16-bit keeps the high
+/// byte; sub-byte grey scales over the full range).
+priv fn png_to8(value: u64, bit_depth: u64) -> u8 {
+    if bit_depth == 16 {
+        return (value >> 8).to_u8()
+    }
+    if bit_depth == 8 {
+        return value.to_u8()
+    }
+    let max = (1 << bit_depth) - 1
+    (value * 255 / max).to_u8()
+}
+
+priv fn paeth(a: u64, b: u64, c: u64) -> u64 {
+    let p = a.to_i64() + b.to_i64() - c.to_i64()
+    let pa = p - a.to_i64()
+    let pb = p - b.to_i64()
+    let pc = p - c.to_i64()
+    let da = if pa < 0 { -pa } else { pa }
+    let db = if pb < 0 { -pb } else { pb }
+    let dc = if pc < 0 { -pc } else { pc }
+    if da <= db && da <= dc {
+        return a
+    }
+    if db <= dc {
+        return b
+    }
+    c
+}
+
+priv fn decode_png_with(
+    bytes: Vec<u8>,
+    limits: Limits,
+) -> Result<Image, DecodeError> {
+    let limits_error = check_input(bytes, limits)
+    if limits_error is .Some(error) {
+        return .Err(error)
+    }
+    if !(sniff(bytes) is .Some(.Png)) {
+        return .Err(.UnknownFormat)
+    }
+    let table = crc32_table()
+    let width: u64 = 0
+    let height: u64 = 0
+    let bit_depth: u64 = 0
+    let color_type: u64 = 0
+    let interlace: u64 = 0
+    let seen_ihdr = false
+    let seen_plte = false
+    let seen_trns = false
+    let seen_idat = false
+    let idat_closed = false
+    let palette: Vec<u8> = []
+    let trns: Vec<u8> = []
+    let idat: Vec<u8> = []
+    let pos: u64 = 8
+    let seen_iend = false
+    loop {
+        if pos >= bytes.len() {
+            break
+        }
+        if pos + 8 > bytes.len() {
+            return .Err(.Truncated { at: pos })
+        }
+        let length = be32(bytes, pos)
+        let name = chunk_name(bytes, pos + 4)
+        if length > bytes.len() || pos + 12 + length > bytes.len() {
+            return .Err(.Truncated { at: pos })
+        }
+        let data_at = pos + 8
+        let stored_crc = be32(bytes, data_at + length)
+        if crc32(bytes, pos + 4, 4 + length, table) != stored_crc {
+            return .Err(.ChecksumMismatch { part: "png chunk ${name}" })
+        }
+        if name == "IHDR" {
+            if seen_ihdr || pos != 8 {
+                return .Err(bad("png IHDR is not the first chunk"))
+            }
+            if length != 13 {
+                return .Err(bad("png IHDR length is not 13"))
+            }
+            width = be32(bytes, data_at)
+            height = be32(bytes, data_at + 4)
+            bit_depth = bytes[data_at + 8].to_u64()
+            color_type = bytes[data_at + 9].to_u64()
+            if bytes[data_at + 10] != 0 || bytes[data_at + 11] != 0 {
+                return .Err(unsupported("png compression/filter method"))
+            }
+            interlace = bytes[data_at + 12].to_u64()
+            if interlace > 1 {
+                return .Err(bad("png interlace method is not 0 or 1"))
+            }
+            if png_channels(color_type) == 0 {
+                return .Err(bad("png colour type ${color_type}"))
+            }
+            if !png_bit_depth_ok(color_type, bit_depth) {
+                return .Err(bad(
+                    "png bit depth ${bit_depth} for colour type ${color_type}",
+                ))
+            }
+            let dims = check_dimensions(width, height, limits)
+            if dims is .Some(error) {
+                return .Err(error)
+            }
+            seen_ihdr = true
+        } else if !seen_ihdr {
+            return .Err(bad("png first chunk is not IHDR"))
+        } else if name == "PLTE" {
+            if seen_plte || seen_idat {
+                return .Err(bad("png PLTE is duplicated or after IDAT"))
+            }
+            if length == 0 || length % 3 != 0 || length > 768 {
+                return .Err(bad("png PLTE length ${length}"))
+            }
+            if color_type == 0 || color_type == 4 {
+                return .Err(bad("png PLTE in a greyscale image"))
+            }
+            for i in 0..length {
+                palette.push(bytes[data_at + i])
+            }
+            seen_plte = true
+        } else if name == "tRNS" {
+            if seen_trns || seen_idat {
+                return .Err(bad("png tRNS is duplicated or after IDAT"))
+            }
+            if color_type == 4 || color_type == 6 {
+                return .Err(bad("png tRNS in an alpha image"))
+            }
+            if color_type == 3 && (!seen_plte || length > palette.len() / 3) {
+                return .Err(bad("png tRNS without a matching PLTE"))
+            }
+            if color_type == 0 && length != 2 {
+                return .Err(bad("png grey tRNS length ${length}"))
+            }
+            if color_type == 2 && length != 6 {
+                return .Err(bad("png RGB tRNS length ${length}"))
+            }
+            for i in 0..length {
+                trns.push(bytes[data_at + i])
+            }
+            seen_trns = true
+        } else if name == "IDAT" {
+            if idat_closed {
+                return .Err(bad("png IDAT chunks are not consecutive"))
+            }
+            if color_type == 3 && !seen_plte {
+                return .Err(bad("png palette image without PLTE"))
+            }
+            for i in 0..length {
+                idat.push(bytes[data_at + i])
+            }
+            seen_idat = true
+        } else if name == "IEND" {
+            if length != 0 {
+                return .Err(bad("png IEND length is not 0"))
+            }
+            seen_iend = true
+            break
+        } else {
+            if seen_idat {
+                idat_closed = true
+            }
+            // Ancillary chunks (lowercase first letter) are safe to
+            // skip; an unknown critical chunk changes the pixels.
+            if bytes[pos + 4] & 32 == 0 {
+                return .Err(unsupported("png critical chunk ${name}"))
+            }
+        }
+        pos += 12 + length
+    }
+    if !seen_ihdr {
+        return .Err(.Truncated { at: bytes.len() })
+    }
+    if !seen_idat || idat.len() == 0 {
+        return .Err(bad("png has no IDAT pixel data"))
+    }
+    let _ = seen_iend
+    let channels = png_channels(color_type)
+    let bits_per_pixel = channels * bit_depth
+    let filter_bpp = ceil_div(bits_per_pixel, 8)
+    let passes = png_passes(width, height, interlace)
+    let expected: u64 = 0
+    for pass in passes {
+        let row_bytes = ceil_div(pass.width * bits_per_pixel, 8)
+        expected += pass.height * (1 + row_bytes)
+    }
+    let raw = match (try std.compress.deflate.inflate_zlib(
+        idat.view_of(),
+        std.compress.deflate.Options {
+            max_out: expected,
+            size_hint: expected,
+        },
+    )) {
+        .Ok(data) => data
+        .Err(error) => {
+            if error is .OutputTooLarge {
+                return .Err(bad(
+                    "png pixel data is larger than the header declares",
+                ))
+            }
+            if error is .ChecksumMismatch {
+                return .Err(.ChecksumMismatch { part: "png zlib stream" })
+            }
+            if error is .Truncated {
+                return .Err(.Truncated { at: bytes.len() })
+            }
+            return .Err(bad("png zlib stream does not inflate"))
+        }
+    }
+    if raw.len() != expected {
+        return .Err(bad(
+            "png pixel data is ${raw.len()} bytes, header declares ${expected}",
+        ))
+    }
+    let rgba = Vec.filled<u8>(width * height * 4, 0u8)
+    let at: u64 = 0
+    for pass in passes {
+        let row_bytes = ceil_div(pass.width * bits_per_pixel, 8)
+        let prev = Vec.filled<u8>(row_bytes, 0u8)
+        for py in 0..pass.height {
+            let filter = raw[at].to_u64()
+            at += 1
+            if filter > 4 {
+                return .Err(bad("png row filter ${filter}"))
+            }
+            let row: Vec<u8> = []
+            for i in 0..row_bytes {
+                row.push(raw[at + i])
+            }
+            at += row_bytes
+            for i in 0..row_bytes {
+                let left = if i >= filter_bpp {
+                    row[i - filter_bpp].to_u64()
+                } else {
+                    0
+                }
+                let up = prev[i].to_u64()
+                let up_left = if i >= filter_bpp {
+                    prev[i - filter_bpp].to_u64()
+                } else {
+                    0
+                }
+                let predictor = match filter {
+                    0 => 0
+                    1 => left
+                    2 => up
+                    3 => (left + up) / 2
+                    _ => paeth(left, up, up_left)
+                }
+                row[i] = ((row[i].to_u64() + predictor) & 255).to_u8()
+            }
+            prev = row.clone()
+            let y = pass.y0 + py * pass.dy
+            for px in 0..pass.width {
+                let x = pass.x0 + px * pass.dx
+                let out_at = (y * width + x) * 4
+                if color_type == 3 {
+                    let index = png_sample(row, px, 0, 1, bit_depth)
+                    if index * 3 + 2 >= palette.len() {
+                        return .Err(bad(
+                            "png palette index ${index} is out of range",
+                        ))
+                    }
+                    rgba[out_at] = palette[index * 3]
+                    rgba[out_at + 1] = palette[index * 3 + 1]
+                    rgba[out_at + 2] = palette[index * 3 + 2]
+                    rgba[out_at + 3] = if index < trns.len() {
+                        trns[index]
+                    } else {
+                        255u8
+                    }
+                } else if color_type == 0 {
+                    let value = png_sample(row, px, 0, 1, bit_depth)
+                    let grey = png_to8(value, bit_depth)
+                    rgba[out_at] = grey
+                    rgba[out_at + 1] = grey
+                    rgba[out_at + 2] = grey
+                    rgba[out_at + 3] = if trns.len() == 2
+                        && value == be16(trns, 0) {
+                        0u8
+                    } else {
+                        255u8
+                    }
+                } else if color_type == 4 {
+                    let grey = png_to8(
+                        png_sample(row, px, 0, 2, bit_depth),
+                        bit_depth,
+                    )
+                    rgba[out_at] = grey
+                    rgba[out_at + 1] = grey
+                    rgba[out_at + 2] = grey
+                    rgba[out_at + 3] = png_to8(
+                        png_sample(row, px, 1, 2, bit_depth),
+                        bit_depth,
+                    )
+                } else {
+                    let r = png_sample(row, px, 0, channels, bit_depth)
+                    let g = png_sample(row, px, 1, channels, bit_depth)
+                    let b = png_sample(row, px, 2, channels, bit_depth)
+                    rgba[out_at] = png_to8(r, bit_depth)
+                    rgba[out_at + 1] = png_to8(g, bit_depth)
+                    rgba[out_at + 2] = png_to8(b, bit_depth)
+                    if color_type == 6 {
+                        rgba[out_at + 3] = png_to8(
+                            png_sample(row, px, 3, 4, bit_depth),
+                            bit_depth,
+                        )
+                    } else if trns.len() == 6 && r == be16(trns, 0)
+                        && g == be16(trns, 2) && b == be16(trns, 4) {
+                        rgba[out_at + 3] = 0u8
+                    } else {
+                        rgba[out_at + 3] = 255u8
+                    }
+                }
+            }
+        }
+    }
+    .Ok(Image { width: width, height: height, rgba: move rgba })
+}
+
+// --------------------------------------------------------------- JPEG
+
+/// Zigzag scan order: index in entropy order -> raster index.
+priv const ZIGZAG: [u64; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+]
+
+/// Separable IDCT kernel `K[x * 8 + u] = (Cu / 2) cos((2x+1) u pi
+/// / 16)`, applied on both axes (the 1/4 factor splits as 1/2 * 1/2).
+priv const IDCT_KERNEL: [f64; 64] = [
+    0.35355339059327373, 0.49039264020161522, 0.46193976625564337, 0.41573480615127262,
+    0.35355339059327379, 0.27778511650980114, 0.19134171618254492, 0.097545161008064166,
+    0.35355339059327373, 0.41573480615127262, 0.19134171618254492, -0.097545161008064096,
+    -0.35355339059327373, -0.49039264020161522, -0.46193976625564342, -0.27778511650980109,
+    0.35355339059327373, 0.27778511650980114, -0.19134171618254486, -0.49039264020161522,
+    -0.35355339059327384, 0.097545161008064152, 0.46193976625564326, 0.41573480615127273,
+    0.35355339059327373, 0.097545161008064166, -0.46193976625564337, -0.27778511650980109,
+    0.35355339059327373, -0.27778511650980114, -0.19134171618254495, -0.49039264020161533,
+    0.35355339059327373, -0.097545161008064096, -0.46193976625564342, 0.27778511650980092,
+    0.35355339059327384, -0.41573480615127256, -0.19134171618254528, 0.49039264020161522,
+    0.35355339059327373, -0.27778511650980098, -0.19134171618254517, 0.49039264020161522,
+    -0.35355339059327334, -0.097545161008064013, 0.46193976625564337, -0.41573480615127251,
+    0.35355339059327373, -0.41573480615127267, 0.191341716182545, 0.097545161008064388,
+    -0.35355339059327356, 0.49039264020161533, -0.4619397662556432, 0.27778511650980076,
+    0.35355339059327373, -0.49039264020161522, 0.46193976625564326, -0.41573480615127256,
+    0.35355339059327329, -0.27778511650980076, 0.19134171618254478, -0.097545161008064291,
+]
+
+priv struct HuffTable {
+    pub present: bool = false,
+    pub counts: Vec<u8> = [],
+    pub symbols: Vec<u8> = [],
+    pub mincode: Vec<i64> = [],
+    pub maxcode: Vec<i64> = [],
+    pub valptr: Vec<u64> = [],
+}
+
+priv struct QuantTable {
+    pub present: bool = false,
+    pub values: Vec<u64> = [],
+}
+
+priv struct JpegComponent {
+    pub id: u64 = 0,
+    pub h: u64 = 1,
+    pub v: u64 = 1,
+    pub tq: u64 = 0,
+    pub dc_table: u64 = 0,
+    pub ac_table: u64 = 0,
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub plane: Vec<u8> = [],
+    pub dc_pred: i64 = 0,
+    pub scanned: bool = false,
+}
+
+priv struct JpegState {
+    pub width: u64 = 0,
+    pub height: u64 = 0,
+    pub components: Vec<JpegComponent> = [],
+    pub quant: Vec<QuantTable> = [],
+    pub dc_tables: Vec<HuffTable> = [],
+    pub ac_tables: Vec<HuffTable> = [],
+    pub restart_interval: u64 = 0,
+    pub adobe_transform: i64 = -1,
+    pub seen_sof: bool = false,
+    pub hmax: u64 = 1,
+    pub vmax: u64 = 1,
+}
+
+/// Entropy bit reader over a clone of the file bytes. It never
+/// prefetches past the current byte, so at a restart/scan boundary
+/// `pos` is exactly the next marker byte.
+priv struct BitReader {
+    pub bytes: Vec<u8> = [],
+    pub pos: u64 = 0,
+    pub acc: u64 = 0,
+    pub cnt: u64 = 0,
+}
+
+priv fn BitReader.fill(mut r: BitReader) -> Result<u64, DecodeError> {
+    loop {
+        if r.pos >= r.bytes.len() {
+            return .Err(.Truncated { at: r.pos })
+        }
+        let byte = r.bytes[r.pos]
+        if byte != 255 {
+            r.pos += 1
+            return .Ok(byte.to_u64())
+        }
+        if r.pos + 1 >= r.bytes.len() {
+            return .Err(.Truncated { at: r.pos })
+        }
+        let next = r.bytes[r.pos + 1]
+        if next == 0 {
+            r.pos += 2
+            return .Ok(255)
+        }
+        if next == 255 {
+            r.pos += 1
+            continue
+        }
+        return .Err(bad("unexpected marker in jpeg entropy data"))
+    }
+}
+
+priv fn BitReader.bit(mut r: BitReader) -> Result<u64, DecodeError> {
+    if r.cnt == 0 {
+        r.acc = r.fill()?
+        r.cnt = 8
+    }
+    r.cnt -= 1
+    .Ok((r.acc >> r.cnt) & 1)
+}
+
+priv fn BitReader.receive(
+    mut r: BitReader,
+    count: u64,
+) -> Result<u64, DecodeError> {
+    let value: u64 = 0
+    for _ in 0..count {
+        value = (value << 1) | r.bit()?
+    }
+    .Ok(value)
+}
+
+priv fn BitReader.align(mut r: BitReader) {
+    r.acc = 0
+    r.cnt = 0
+}
+
+/// Consumes the expected RSTn marker at a restart boundary.
+priv fn BitReader.expect_restart(
+    mut r: BitReader,
+    expected: u64,
+) -> Result<(), DecodeError> {
+    r.align()
+    loop {
+        if r.pos + 1 < r.bytes.len() && r.bytes[r.pos] == 255
+            && r.bytes[r.pos + 1] == 255 {
+            r.pos += 1
+            continue
+        }
+        break
+    }
+    if r.pos + 1 >= r.bytes.len() {
+        return .Err(.Truncated { at: r.pos })
+    }
+    if r.bytes[r.pos] != 255
+        || r.bytes[r.pos + 1].to_u64() != 208 + expected {
+        return .Err(bad("missing jpeg restart marker RST${expected}"))
+    }
+    r.pos += 2
+    .Ok(())
+}
+
+priv fn huff_decode(
+    table: HuffTable,
+    mut reader: BitReader,
+) -> Result<u64, DecodeError> {
+    let code: i64 = 0
+    for len in 0..16 {
+        code = (code << 1) | reader.bit()?.to_i64()
+        if table.maxcode[len] >= 0 && code <= table.maxcode[len] {
+            let index = table.valptr[len]
+                + (code - table.mincode[len]).to_u64()
+            return .Ok(table.symbols[index].to_u64())
+        }
+    }
+    .Err(bad("invalid jpeg huffman code"))
+}
+
+/// JPEG magnitude decoding: values below the half range are the
+/// negative branch.
+priv fn extend(value: u64, count: u64) -> i64 {
+    let half: i64 = 1
+    let threshold = half << (count - 1).to_i64()
+    if value.to_i64() < threshold {
+        let full: i64 = 1
+        return value.to_i64() - ((full << count.to_i64()) - 1)
+    }
+    value.to_i64()
+}
+
+priv fn clamp8(value: f64) -> u8 {
+    let rounded = value + 0.5
+    if rounded <= 0.0 {
+        return 0u8
+    }
+    if rounded >= 255.0 {
+        return 255u8
+    }
+    rounded.to_u8()
+}
+
+/// Decodes one 8x8 block of component `ci` at block coordinates
+/// (`bx`, `by`) into its plane, clipping at the plane edges.
+priv fn jpeg_block(
+    mut state: JpegState,
+    ci: u64,
+    bx: u64,
+    by: u64,
+    mut reader: BitReader,
+) -> Result<(), DecodeError> {
+    let dc_table = state.dc_tables[state.components[ci].dc_table].clone()
+    let ac_table = state.ac_tables[state.components[ci].ac_table].clone()
+    let quant = state.quant[state.components[ci].tq].values.clone()
+    let coef = Vec.filled<i64>(64, 0)
+    let category = huff_decode(dc_table, mut reader)?
+    if category > 11 {
+        return .Err(bad("jpeg DC category ${category}"))
+    }
+    if category > 0 {
+        let diff = extend(reader.receive(category)?, category)
+        state.components[ci].dc_pred += diff
+    }
+    coef[0] = state.components[ci].dc_pred * quant[0].to_i64()
+    let k: u64 = 1
+    loop {
+        if k >= 64 {
+            break
+        }
+        let rs = huff_decode(ac_table, mut reader)?
+        let run = rs >> 4
+        let size = rs & 15
+        if size == 0 {
+            if run == 15 {
+                k += 16
+                continue
+            }
+            break
+        }
+        if size > 10 {
+            return .Err(bad("jpeg AC size ${size}"))
+        }
+        k += run
+        if k >= 64 {
+            return .Err(bad("jpeg AC run overflows the block"))
+        }
+        let value = extend(reader.receive(size)?, size)
+        coef[ZIGZAG[k]] = value * quant[ZIGZAG[k]].to_i64()
+        k += 1
+    }
+    // Separable float IDCT, then level shift and clamp.
+    let tmp = Vec.filled<f64>(64, 0.0)
+    for y in 0..8 {
+        for u in 0..8 {
+            let sum: f64 = 0.0
+            for v in 0..8 {
+                sum += IDCT_KERNEL[y * 8 + v]
+                    * coef[v * 8 + u].to_f64()
+            }
+            tmp[y * 8 + u] = sum
+        }
+    }
+    let plane_w = state.components[ci].width
+    let plane_h = state.components[ci].height
+    for y in 0..8 {
+        let py = by * 8 + y
+        if py >= plane_h {
+            continue
+        }
+        for x in 0..8 {
+            let px = bx * 8 + x
+            if px >= plane_w {
+                continue
+            }
+            let sum: f64 = 0.0
+            for u in 0..8 {
+                sum += IDCT_KERNEL[x * 8 + u] * tmp[y * 8 + u]
+            }
+            state.components[ci].plane[py * plane_w + px] =
+                clamp8(sum + 128.0)
+        }
+    }
+    .Ok(())
+}
+
+/// Decodes one scan (interleaved MCU order, or raster blocks for a
+/// single-component scan) and returns the byte position of the
+/// marker that follows the entropy data.
+priv fn jpeg_scan(
+    mut state: JpegState,
+    scan: Vec<u64>,
+    bytes: Vec<u8>,
+    start: u64,
+) -> Result<u64, DecodeError> {
+    let reader = BitReader { bytes: bytes.clone(), pos: start, acc: 0, cnt: 0 }
+    for ci in scan {
+        state.components[ci].dc_pred = 0
+    }
+    let interleaved = scan.len() > 1
+    let units_x = if interleaved {
+        ceil_div(state.width, 8 * state.hmax)
+    } else {
+        ceil_div(state.components[scan[0]].width, 8)
+    }
+    let units_y = if interleaved {
+        ceil_div(state.height, 8 * state.vmax)
+    } else {
+        ceil_div(state.components[scan[0]].height, 8)
+    }
+    let expected_rst: u64 = 0
+    let unit: u64 = 0
+    for uy in 0..units_y {
+        for ux in 0..units_x {
+            if state.restart_interval > 0 && unit > 0
+                && unit % state.restart_interval == 0 {
+                reader.expect_restart(expected_rst)?
+                expected_rst = (expected_rst + 1) % 8
+                for ci in scan {
+                    state.components[ci].dc_pred = 0
+                }
+            }
+            if interleaved {
+                for ci in scan {
+                    let ch = state.components[ci].h
+                    let cv = state.components[ci].v
+                    for by in 0..cv {
+                        for bx in 0..ch {
+                            jpeg_block(
+                                mut state,
+                                ci,
+                                ux * ch + bx,
+                                uy * cv + by,
+                                mut reader,
+                            )?
+                        }
+                    }
+                }
+            } else {
+                jpeg_block(mut state, scan[0], ux, uy, mut reader)?
+            }
+            unit += 1
+        }
+    }
+    reader.align()
+    for ci in scan {
+        state.components[ci].scanned = true
+    }
+    .Ok(reader.pos)
+}
+
+priv fn build_huff_table(
+    counts: Vec<u8>,
+    symbols: Vec<u8>,
+) -> Result<HuffTable, DecodeError> {
+    let total: u64 = 0
+    let left: i64 = 1
+    for len in 0..16 {
+        total += counts[len].to_u64()
+        left = (left << 1) - counts[len].to_i64()
+        if left < 0 {
+            return .Err(bad("jpeg huffman table is oversubscribed"))
+        }
+    }
+    if total == 0 || total != symbols.len() {
+        return .Err(bad("jpeg huffman table symbol count mismatch"))
+    }
+    let table = HuffTable {
+        present: true,
+        counts: counts.clone(),
+        symbols: symbols.clone(),
+        mincode: Vec.filled<i64>(16, -1),
+        maxcode: Vec.filled<i64>(16, -1),
+        valptr: Vec.filled<u64>(16, 0),
+    }
+    let code: i64 = 0
+    let index: u64 = 0
+    for len in 0..16 {
+        let count = counts[len].to_i64()
+        if count > 0 {
+            table.mincode[len] = code
+            table.maxcode[len] = code + count - 1
+            table.valptr[len] = index
+            index += counts[len].to_u64()
+            code += count
+        }
+        code = code << 1
+    }
+    .Ok(move table)
+}
+
+/// Bilinear sample of a component plane at image coordinates;
+/// identity when the plane is full resolution.
+priv fn sample_plane(
+    component: JpegComponent,
+    x: u64,
+    y: u64,
+    hmax: u64,
+    vmax: u64,
+) -> f64 {
+    if component.h == hmax && component.v == vmax {
+        return component.plane[y * component.width + x].to_f64()
+    }
+    // Scale by the sampling factors, not plane/image dimensions:
+    // on odd sizes the last chroma sample covers a cropped pair,
+    // and stretching it over the image width shifts every sample.
+    let sx = (x.to_f64() + 0.5) * component.h.to_f64()
+        / hmax.to_f64() - 0.5
+    let sy = (y.to_f64() + 0.5) * component.v.to_f64()
+        / vmax.to_f64() - 0.5
+    let max_x = (component.width - 1).to_f64()
+    let max_y = (component.height - 1).to_f64()
+    let cx = if sx < 0.0 { 0.0 } else if sx > max_x { max_x } else { sx }
+    let cy = if sy < 0.0 { 0.0 } else if sy > max_y { max_y } else { sy }
+    let x0 = cx.to_u64()
+    let y0 = cy.to_u64()
+    let x1 = if x0 + 1 < component.width { x0 + 1 } else { x0 }
+    let y1 = if y0 + 1 < component.height { y0 + 1 } else { y0 }
+    let fx = cx - x0.to_f64()
+    let fy = cy - y0.to_f64()
+    let top = component.plane[y0 * component.width + x0].to_f64()
+        * (1.0 - fx)
+        + component.plane[y0 * component.width + x1].to_f64() * fx
+    let bottom = component.plane[y1 * component.width + x0].to_f64()
+        * (1.0 - fx)
+        + component.plane[y1 * component.width + x1].to_f64() * fx
+    top * (1.0 - fy) + bottom * fy
+}
+
+priv fn decode_jpeg_with(
+    bytes: Vec<u8>,
+    limits: Limits,
+) -> Result<Image, DecodeError> {
+    let limits_error = check_input(bytes, limits)
+    if limits_error is .Some(error) {
+        return .Err(error)
+    }
+    if bytes.len() < 2 || bytes[0] != 255 || bytes[1] != 216 {
+        return .Err(.UnknownFormat)
+    }
+    let state = JpegState {
+        quant: [
+            QuantTable {}, QuantTable {}, QuantTable {}, QuantTable {},
+        ],
+        dc_tables: [
+            HuffTable {}, HuffTable {}, HuffTable {}, HuffTable {},
+        ],
+        ac_tables: [
+            HuffTable {}, HuffTable {}, HuffTable {}, HuffTable {},
+        ],
+        ..JpegState {}
+    }
+    let pos: u64 = 2
+    loop {
+        if pos >= bytes.len() {
+            break
+        }
+        if bytes[pos] != 255 {
+            return .Err(bad("jpeg segment does not start with a marker"))
+        }
+        // Skip fill 0xFF bytes before the marker code.
+        let marker_at = pos
+        loop {
+            if marker_at + 1 >= bytes.len() {
+                return .Err(.Truncated { at: marker_at })
+            }
+            if bytes[marker_at + 1] == 255 {
+                marker_at += 1
+                continue
+            }
+            break
+        }
+        let marker = bytes[marker_at + 1].to_u64()
+        pos = marker_at + 2
+        if marker == 217 {
+            break
+        }
+        if marker == 216 {
+            return .Err(bad("jpeg has a second SOI marker"))
+        }
+        if marker == 1 {
+            continue
+        }
+        if marker >= 208 && marker <= 215 {
+            return .Err(bad("jpeg restart marker outside a scan"))
+        }
+        if marker == 0 {
+            return .Err(bad("jpeg stuffed byte outside a scan"))
+        }
+        if pos + 2 > bytes.len() {
+            return .Err(.Truncated { at: pos })
+        }
+        let segment_len = be16(bytes, pos)
+        if segment_len < 2 || pos + segment_len > bytes.len() {
+            return .Err(.Truncated { at: pos })
+        }
+        let data_at = pos + 2
+        let data_len = segment_len - 2
+        if marker == 219 {
+            // DQT: one or more quantisation tables.
+            let at = data_at
+            let end = data_at + data_len
+            loop {
+                if at >= end {
+                    break
+                }
+                let pq = bytes[at].to_u64() >> 4
+                let tq = bytes[at].to_u64() & 15
+                at += 1
+                if tq > 3 || pq > 1 {
+                    return .Err(bad("jpeg quantisation table id ${tq}"))
+                }
+                let need = if pq == 0 { 64 } else { 128 }
+                if at + need > end {
+                    return .Err(.Truncated { at: at })
+                }
+                let values = Vec.filled<u64>(64, 0)
+                for i in 0..64 {
+                    let value = if pq == 0 {
+                        bytes[at + i].to_u64()
+                    } else {
+                        be16(bytes, at + i * 2)
+                    }
+                    if value == 0 {
+                        return .Err(bad("jpeg quantisation value is zero"))
+                    }
+                    values[ZIGZAG[i]] = value
+                }
+                state.quant[tq] = QuantTable {
+                    present: true,
+                    values: move values,
+                }
+                at += need
+            }
+        } else if marker == 196 {
+            // DHT: one or more Huffman tables.
+            let at = data_at
+            let end = data_at + data_len
+            loop {
+                if at >= end {
+                    break
+                }
+                let tc = bytes[at].to_u64() >> 4
+                let th = bytes[at].to_u64() & 15
+                at += 1
+                if tc > 1 || th > 3 || at + 16 > end {
+                    return .Err(bad("jpeg huffman table id ${th}"))
+                }
+                let counts: Vec<u8> = []
+                let total: u64 = 0
+                for i in 0..16 {
+                    counts.push(bytes[at + i])
+                    total += bytes[at + i].to_u64()
+                }
+                at += 16
+                if total > 256 || at + total > end {
+                    return .Err(bad("jpeg huffman table is oversized"))
+                }
+                let symbols: Vec<u8> = []
+                for i in 0..total {
+                    symbols.push(bytes[at + i])
+                }
+                at += total
+                let table = build_huff_table(counts, symbols)?
+                if tc == 0 {
+                    state.dc_tables[th] = table
+                } else {
+                    state.ac_tables[th] = table
+                }
+            }
+        } else if marker == 221 {
+            // DRI: restart interval.
+            if data_len != 2 {
+                return .Err(bad("jpeg DRI length ${data_len}"))
+            }
+            state.restart_interval = be16(bytes, data_at)
+        } else if marker == 192 || marker == 193 {
+            // SOF0/SOF1: baseline / extended sequential Huffman.
+            if state.seen_sof {
+                return .Err(bad("jpeg has two frame headers"))
+            }
+            if data_len < 6 {
+                return .Err(.Truncated { at: data_at })
+            }
+            let precision = bytes[data_at].to_u64()
+            if precision != 8 {
+                return .Err(unsupported(
+                    "jpeg ${precision}-bit precision",
+                ))
+            }
+            state.height = be16(bytes, data_at + 1)
+            state.width = be16(bytes, data_at + 3)
+            if state.height == 0 {
+                return .Err(unsupported("jpeg height defined by DNL"))
+            }
+            let dims = check_dimensions(state.width, state.height, limits)
+            if dims is .Some(error) {
+                return .Err(error)
+            }
+            let count = bytes[data_at + 5].to_u64()
+            if count == 4 {
+                return .Err(unsupported(
+                    "4-component (CMYK/YCCK) jpeg",
+                ))
+            }
+            if count != 1 && count != 3 {
+                return .Err(unsupported("${count}-component jpeg"))
+            }
+            if data_len != 6 + count * 3 {
+                return .Err(bad("jpeg frame header length ${data_len}"))
+            }
+            let blocks_per_mcu: u64 = 0
+            for i in 0..count {
+                let at = data_at + 6 + i * 3
+                let id = bytes[at].to_u64()
+                let h = bytes[at + 1].to_u64() >> 4
+                let v = bytes[at + 1].to_u64() & 15
+                let tq = bytes[at + 2].to_u64()
+                if h == 0 || h > 4 || v == 0 || v > 4 {
+                    return .Err(bad("jpeg sampling factor ${h}x${v}"))
+                }
+                if tq > 3 {
+                    return .Err(bad("jpeg quantisation table id ${tq}"))
+                }
+                for existing in state.components {
+                    if existing.id == id {
+                        return .Err(bad("jpeg duplicate component id ${id}"))
+                    }
+                }
+                blocks_per_mcu += h * v
+                if h > state.hmax {
+                    state.hmax = h
+                }
+                if v > state.vmax {
+                    state.vmax = v
+                }
+                state.components.push(JpegComponent {
+                    id: id,
+                    h: h,
+                    v: v,
+                    tq: tq,
+                    ..JpegComponent {}
+                })
+            }
+            if blocks_per_mcu > 10 {
+                return .Err(unsupported(
+                    "jpeg with ${blocks_per_mcu} blocks per MCU",
+                ))
+            }
+            for i in 0..state.components.len() {
+                let cw = ceil_div(
+                    state.width * state.components[i].h,
+                    state.hmax,
+                )
+                let ch = ceil_div(
+                    state.height * state.components[i].v,
+                    state.vmax,
+                )
+                state.components[i].width = cw
+                state.components[i].height = ch
+                state.components[i].plane = Vec.filled<u8>(cw * ch, 0u8)
+            }
+            state.seen_sof = true
+        } else if marker >= 192 && marker <= 207 && marker != 196
+            && marker != 200 && marker != 204 {
+            // Other SOFn frame types.
+            if marker == 194 {
+                return .Err(unsupported("progressive jpeg"))
+            }
+            if marker == 195 {
+                return .Err(unsupported("lossless jpeg"))
+            }
+            return .Err(unsupported("jpeg frame type SOF${marker - 192}"))
+        } else if marker == 204 {
+            return .Err(unsupported("arithmetic-coded jpeg"))
+        } else if marker == 238 {
+            // APP14 Adobe: colour transform byte.
+            if data_len >= 12
+                && bytes[data_at] == 65 && bytes[data_at + 1] == 100
+                && bytes[data_at + 2] == 111 && bytes[data_at + 3] == 98
+                && bytes[data_at + 4] == 101 {
+                state.adobe_transform = bytes[data_at + 11].to_i64()
+            }
+        } else if marker == 218 {
+            // SOS: scan header, then entropy data.
+            if !state.seen_sof {
+                return .Err(bad("jpeg scan before any frame header"))
+            }
+            if data_len < 1 {
+                return .Err(.Truncated { at: data_at })
+            }
+            let count = bytes[data_at].to_u64()
+            if count == 0 || count > state.components.len()
+                || data_len != 1 + count * 2 + 3 {
+                return .Err(bad("jpeg scan header length ${data_len}"))
+            }
+            let scan: Vec<u64> = []
+            for i in 0..count {
+                let at = data_at + 1 + i * 2
+                let id = bytes[at].to_u64()
+                let td = bytes[at + 1].to_u64() >> 4
+                let ta = bytes[at + 1].to_u64() & 15
+                if td > 3 || ta > 3 {
+                    return .Err(bad("jpeg huffman table id in scan"))
+                }
+                let found: i64 = -1
+                for ci in 0..state.components.len() {
+                    if state.components[ci].id == id {
+                        found = ci.to_i64()
+                    }
+                }
+                if found < 0 {
+                    return .Err(bad("jpeg scan component ${id} not in frame"))
+                }
+                let ci = found.to_u64()
+                if state.components[ci].scanned {
+                    return .Err(bad("jpeg component ${id} scanned twice"))
+                }
+                for other in scan {
+                    if other == ci {
+                        return .Err(bad("jpeg scan repeats component ${id}"))
+                    }
+                }
+                if !state.dc_tables[td].present
+                    || !state.ac_tables[ta].present {
+                    return .Err(bad("jpeg scan uses an undefined huffman table"))
+                }
+                if !state.quant[state.components[ci].tq].present {
+                    return .Err(bad(
+                        "jpeg component uses an undefined quantisation table",
+                    ))
+                }
+                state.components[ci].dc_table = td
+                state.components[ci].ac_table = ta
+                scan.push(ci)
+            }
+            let params_at = data_at + 1 + count * 2
+            if bytes[params_at] != 0 || bytes[params_at + 1] != 63
+                || bytes[params_at + 2] != 0 {
+                return .Err(unsupported("spectral-selection jpeg scan"))
+            }
+            pos = jpeg_scan(mut state, scan, bytes, pos + segment_len)?
+            continue
+        } else if marker == 220 {
+            return .Err(unsupported("jpeg height defined by DNL"))
+        }
+        // APPn/COM and anything else with a length is skipped.
+        pos += segment_len
+    }
+    if !state.seen_sof {
+        return .Err(bad("jpeg has no frame header"))
+    }
+    for component in state.components {
+        if !component.scanned {
+            return .Err(.Truncated { at: bytes.len() })
+        }
+    }
+    let rgba = Vec.filled<u8>(state.width * state.height * 4, 255u8)
+    let rgb_direct = state.components.len() == 3
+        && (state.adobe_transform == 0
+            || (state.components[0].id == 82
+                && state.components[1].id == 71
+                && state.components[2].id == 66))
+    if state.components.len() == 3 && state.adobe_transform == 2 {
+        return .Err(unsupported("Adobe YCCK jpeg"))
+    }
+    for y in 0..state.height {
+        for x in 0..state.width {
+            let out_at = (y * state.width + x) * 4
+            if state.components.len() == 1 {
+                let grey = clamp8(sample_plane(
+                    state.components[0],
+                    x,
+                    y,
+                    state.hmax,
+                    state.vmax,
+                ))
+                rgba[out_at] = grey
+                rgba[out_at + 1] = grey
+                rgba[out_at + 2] = grey
+            } else if rgb_direct {
+                for c in 0..3 {
+                    rgba[out_at + c] = clamp8(sample_plane(
+                        state.components[c],
+                        x,
+                        y,
+                        state.hmax,
+                        state.vmax,
+                    ))
+                }
+            } else {
+                let lum = sample_plane(
+                    state.components[0], x, y,
+                    state.hmax, state.vmax,
+                )
+                let cb = sample_plane(
+                    state.components[1], x, y,
+                    state.hmax, state.vmax,
+                ) - 128.0
+                let cr = sample_plane(
+                    state.components[2], x, y,
+                    state.hmax, state.vmax,
+                ) - 128.0
+                rgba[out_at] = clamp8(lum + 1.402 * cr)
+                rgba[out_at + 1] =
+                    clamp8(lum - 0.344136 * cb - 0.714136 * cr)
+                rgba[out_at + 2] = clamp8(lum + 1.772 * cb)
+            }
+        }
+    }
+    .Ok(Image {
+        width: state.width,
+        height: state.height,
+        rgba: move rgba,
+    })
+}
+
+
+
+
+
+// Fixtures: small PNGs crafted byte-exact (filters, palette/tRNS,
+// sub-byte and 16-bit depths, Adam7) and JPEGs encoded by Pillow
+// (4:2:0/4:2:2/4:4:4/grey/odd size/progressive/CMYK) plus a
+// hand-encoded restart-marker JPEG; expected RGBA is Pillow's
+// decode of the same bytes. PNG must match exactly; JPEG compares
+// with a per-channel tolerance (float IDCT + bilinear chroma vs
+// libjpeg's integer IDCT + fancy upsampling).
+priv fn fixture_hex(text: str) -> Vec<u8> {
+    match (try std.enc.hex_decode_vec(text)) {
+        .Ok(bytes) => bytes
+        .Err(_) => []
+    }
+}
+
+priv fn fixture_max_diff(
+    data_hex: str,
+    expected_hex: str,
+    width: u64,
+    height: u64,
+) -> u64 {
+    let decoded = decode(fixture_hex(data_hex))
+    if decoded is .Err(_) {
+        return 999
+    }
+    let image = match decoded {
+        .Ok(value) => value
+        .Err(_) => Image { width: 0, height: 0, rgba: [] }
+    }
+    if image.width != width || image.height != height {
+        return 998
+    }
+    let expected = fixture_hex(expected_hex)
+    if image.rgba.len() != expected.len() {
+        return 997
+    }
+    let worst: u64 = 0
+    for i in 0..expected.len() {
+        let a = image.rgba[i].to_i64()
+        let b = expected[i].to_i64()
+        let diff = if a > b { a - b } else { b - a }
+        if diff.to_u64() > worst {
+            worst = diff.to_u64()
+        }
+    }
+    worst
+}
+
+/// Worst per-channel difference at a 4x4 sample grid plus the
+/// channel means, against libjpeg's decode; 999 on decode error.
+priv fn fixture_jpeg_close(
+    data_hex: str,
+    samples_hex: str,
+    width: u64,
+    height: u64,
+    mean_r: u64,
+    mean_g: u64,
+    mean_b: u64,
+) -> u64 {
+    let decoded = decode(fixture_hex(data_hex))
+    let image = match decoded {
+        .Ok(value) => value
+        .Err(_) => return 999
+    }
+    if image.width != width || image.height != height {
+        return 998
+    }
+    let samples = fixture_hex(samples_hex)
+    let worst: u64 = 0
+    let index: u64 = 0
+    for gy in 0..4 {
+        for gx in 0..4 {
+            let x = gx * (width - 1) / 3
+            let y = gy * (height - 1) / 3
+            for c in 0..4 {
+                let a = image.rgba[(y * width + x) * 4 + c].to_i64()
+                let b = samples[index * 4 + c].to_i64()
+                let diff = if a > b { a - b } else { b - a }
+                if diff.to_u64() > worst {
+                    worst = diff.to_u64()
+                }
+            }
+            index += 1
+        }
+    }
+    let sums: Vec<u64> = [0, 0, 0]
+    for i in 0..width * height {
+        for c in 0..3 {
+            sums[c] += image.rgba[i * 4 + c].to_u64()
+        }
+        if image.rgba[i * 4 + 3] != 255 {
+            return 997
+        }
+    }
+    let means: Vec<u64> = [mean_r, mean_g, mean_b]
+    for c in 0..3 {
+        let mean = sums[c] / (width * height)
+        let diff = if mean > means[c] {
+            mean - means[c]
+        } else {
+            means[c] - mean
+        }
+        if diff > worst {
+            worst = diff
+        }
+    }
+    worst
+}
+
+test "png fixtures decode to exact rgba" {
+    assert fixture_max_diff(
+        "89504e470d0a1a0a0000000d49484452000000030000000208060000009d74661a0000001e49444154789c63f8cfc0f01f081b40140397889cc6896929468c4ccc2c006c7006dfec3dab080000000049454e44ae426082",
+        "ff0000ff00ff00800000ff000a141e28c896643201020304",
+        3,
+        2,
+    ) == 0
+    assert fixture_max_diff(
+        "89504e470d0a1a0a0000000d494844520000000400000002080300000048768d510000000c504c5445ff000000ff000000ff090807a2d262c00000000374524e53ff80007f6d68780000001249444154789c6360606462666066626400000046000d5e728b870000000049454e44ae426082",
+        "ff0000ff00ff00800000ff00090807ff090807ff0000ff0000ff0080ff0000ff",
+        4,
+        2,
+    ) == 0
+    assert fixture_max_diff(
+        "89504e470d0a1a0a0000000d49484452000000080000000201000000004defa0400000000c49444154789c63d8c4e00b000267010047f915b20000000049454e44ae426082",
+        "ffffffff000000ffffffffffffffffff000000ff000000ffffffffff000000ff000000ffffffffff000000ff000000ffffffffffffffffff000000ffffffffff",
+        8,
+        2,
+    ) == 0
+    assert fixture_max_diff(
+        "89504e470d0a1a0a0000000d494844520000000400000001040000000019a7bd100000000b49444154789c63605d0f0000bc00b58241829c0000000049454e44ae426082",
+        "000000ff555555ffaaaaaaffffffffff",
+        4,
+        1,
+    ) == 0
+    assert fixture_max_diff(
+        "89504e470d0a1a0a0000000d49484452000000020000000110040000000ebb6b420000001149444154789c631032597df63f034303000e84033e55d508140000000049454e44ae426082",
+        "121212abffffff00",
+        2,
+        1,
+    ) == 0
+    assert fixture_max_diff(
+        "89504e470d0a1a0a0000000d49484452000000020000000110020000002bd0349e0000001549444154789c63103209ab98b5e7ff7f0686860600211e05697f73f00f0000000049454e44ae426082",
+        "12569affff0080ff",
+        2,
+        1,
+    ) == 0
+    assert fixture_max_diff(
+        "89504e470d0a1a0a0000000d4948445200000003000000010802000000948283e30000000674524e53000a0014001ec53629ff0000001249444154789c63e01291e31291676060000002f2007a517c4ef80000000049454e44ae426082",
+        "0a141e000a141fff000000ff",
+        3,
+        1,
+    ) == 0
+    assert fixture_max_diff(
+        "89504e470d0a1a0a0000000d49484452000000030000000108000000003e8b4b680000000274524e53004d7efef0150000000c49444154789c63f0f56300000187009cbf7bf7260000000049454e44ae426082",
+        "4d4d4d004e4e4eff000000ff",
+        3,
+        1,
+    ) == 0
+    assert fixture_max_diff(
+        "89504e470d0a1a0a0000000d49484452000000040000000102030000008452e75e0000000c504c54450102030405060708090a0b0cdc6337ac0000000a49444154789c63900600001d001c8ef4f5210000000049454e44ae426082",
+        "010203ff040506ff070809ff0a0b0cff",
+        4,
+        1,
+    ) == 0
+    assert fixture_max_diff(
+        "89504e470d0a1a0a0000000d494844520000000100000002080200000016e321700000000c74455874436f6d6d656e7400686f6c61e0beac6d0000000849444154789c63e0129163d0d1e3d6a2000000084944415430b20100027400d3f11808bf0000000049454e44ae426082",
+        "0a141eff28323cff",
+        1,
+        2,
+    ) == 0
+}
+
+test "png filters and adam7 reconstruct every pixel" {
+    let filtered = decode(fixture_hex(
+        "89504e470d0a1a0a0000000d4948445200000005000000050802000000020db1b20000003149444154789c63606060d0e08d0a90da52a1ceb7c0248391dd481ec8872326201f1931f3a5d84928d8c2110b4898178100152a0b955debc47d0000000049454e44ae426082",
+    ))
+    assert filtered is .Ok(_)
+    let image = match filtered {
+        .Ok(value) => value
+        .Err(_) => Image { width: 0, height: 0, rgba: [] }
+    }
+    assert image.width == 5 && image.height == 5
+    for y in 0..5 {
+        for x in 0..5 {
+            let at = (y * 5 + x) * 4
+            assert image.rgba[at].to_u64() == (x * 40 + y * 7) % 256
+            assert image.rgba[at + 1].to_u64() == (x * 13 + y * 50) % 256
+            assert image.rgba[at + 2].to_u64() == (x * 90 + y * 31) % 256
+            assert image.rgba[at + 3] == 255
+        }
+    }
+    let interlaced = decode(fixture_hex(
+        "89504e470d0a1a0a0000000d494844520000000d0000000b08020000015cd7a0a00000016449444154789c0dca21afb5200006e0b7dfe876c8a7981cd551dd68da0d6c043b41125d0bc5ea6c0413c5c8e6463c95d14f74dc7e7fc1f73df901801d2310c63d5ce8d13c58d087e5095f4034bd1877b13ce2428dd78c2e42a116dd2c541407eaa0e670c4f001e8aba64d4fbb998e3b55912e0f3d00dbd576ecad9aedb2db23daebb1ff6f517559fa72cce5dacb2796ef53fe50e187e12dd1ae183ca60c838abe196d251d563a796a32dd50899689418a6915c68b2d8b13951d989da435abddbc3db3bd5185890523c3b686d3873b878caa18563659ceb5dcbee45c7e01f25391574dde8c343d6925e96632ac64dcc9e4898ac464b23c6403f8bbe24dcd5bc6bb9e0f928f339f56ae766e3c5f22df323f1e7e02baad7457eb81e9b1d793d46ad666d5cbae37af8fa8cfacaf47df801b2a37d66e624ef5ce48b7cc6e5bddb1bbd3bb2bba3bbbcfe33290a62aa93a1996963e6d321d733ad774ede9f6e91353cee9fba4df7fb104c38332bf3dd30000000049454e44ae426082",
+    ))
+    let image2 = match interlaced {
+        .Ok(value) => value
+        .Err(_) => Image { width: 0, height: 0, rgba: [] }
+    }
+    assert image2.width == 13 && image2.height == 11
+    for y in 0..11 {
+        for x in 0..13 {
+            let at = (y * 13 + x) * 4
+            assert image2.rgba[at].to_u64() == (x * 19) % 256
+            assert image2.rgba[at + 1].to_u64() == (y * 23) % 256
+            assert image2.rgba[at + 2].to_u64() == ((x + y) * 11) % 256
+            assert image2.rgba[at + 3] == 255
+        }
+    }
+}
+
+test "jpeg fixtures decode close to libjpeg rgba" {
+    assert fixture_jpeg_close(
+        "ffd8ffe000104a46494600010100000100010000ffdb004300030202020202030202020303030304060404040404080606050609080a0a090809090a0c0f0c0a0b0e0b09090d110d0e0f101011100a0c12131210130f101010ffdb00430103030304030408040408100b090b1010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010ffc00011080018002003012200021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00f81f44f87ff77f71fa57a0689f0ffeefee3f4af55d13e1ff00ddfdc7e95e81a27c3ffbbfb8fd2b0c1e61e678bc25c7bf0fbc795689f0ff00eefee3f4af40d13e1ffddfdc7e95eaba27c3ff00bbfb8fd2bd0344f87ff77f71fa57d560f30f33fa7f8478f7e1f78e5744f87e7e5fdc7e95e81a27c3e3f2fee3f4a28afc9b075a7dcff2af84b39c5fbbef1e81a27c3e3f2fee3f4af40d13e1f1f97f71fa51457d560eb4cfe9fe11ce317eefbc7fffd9",
+        "000002ff4c0330ffa0035efff70490ff034b23ff504e51ffa44e7dfffb50b0ff03a349ff52a675ffa5a5a3fffda7d6ff08fb6fff57fc9effaafccefffffeffff",
+        32,
+        24,
+        126,
+        127,
+        126,
+    ) <= 3
+    assert fixture_jpeg_close(
+        "ffd8ffe000104a46494600010100000100010000ffdb0043000201010101010201010102020202020403020202020504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affdb004301020202020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affc00011080010001003011100021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00fcedf825fb1b7fa9ff008957a7f052c1637cc3c38f11fe0f7cfb07e07fec738f241d2b8e3f82beb7058ddb53fbebc38f11fe0f7cfa77e07fec739f241d2bd3f82bf26c16376d4ff02fc38f11fe0f7cfb0be097ec6dfea7fe255e9fc15f5982c6f99fdf5e1c788ff07be7ffd9",
+        "000000ff53002cffaa0058fffe0180ff02542cff555557ffab5481ffff55adff00aa52ff54ab7effaaaaa8fffdabd3ff01fe7dff55ffa7ffacffd3fffffffdff",
+        16,
+        16,
+        127,
+        127,
+        127,
+    ) <= 2
+    assert fixture_jpeg_close(
+        "ffd8ffe000104a46494600010100000100010000ffdb004300030202020202030202020303030304060404040404080606050609080a0a090809090a0c0f0c0a0b0e0b09090d110d0e0f101011100a0c12131210130f101010ffdb00430103030304030408040408100b090b1010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010ffc00011080010001803012100021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00f8d3c35f077ee7fa2ffe3b5eade1af83bf77fd17ff001dae8cb71db6a7b9c05c5ff07bc7abf86be0efdcff0044fd28afb6c3e3bdc47f5be47c5ffec91f78ee3c35f077eeff00a2ff00e3b5eafe1af83bf77fd17ff1dafc632dc76da9fe52f01717fc1ef1eafe1af83bf73fd17f4a2bedf0f8efddad4feb7c8f8bff00d923ef1fffd9",
+        "030002ff4d002fffa50063fffa0296ff045324ff4e5452ffa65485fffa56b7ff03a943ff4ca970ffa5aaa6fffaacdcff04fe66ff4efe92ffa6ffc9fffafffcff",
+        24,
+        16,
+        127,
+        127,
+        126,
+    ) <= 3
+    assert fixture_jpeg_close(
+        "ffd8ffe000104a46494600010100000100010000ffdb004300030202020202030202020303030304060404040404080606050609080a0a090809090a0c0f0c0a0b0e0b09090d110d0e0f101011100a0c12131210130f101010ffdb00430103030304030408040408100b090b1010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010ffc0001108000b000d03012200021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00f08f873fb35ffaaff40f4fe1afa57c2bfb35ff00c4b87fc4bfd3f86bddbe1cf87f45fdd7fc4ba2edd8d7d29e15f0f68bfd9c3fe25d176ec6b2c9f38abca799e0b78d19a7d596fb773fffd9",
+        "000000ff4d052affa3035bfff00784ff064727ff534d51ffa94c81fff750acff099348ff579a71ffac98a3fff99ccbff10f67aff5cfca4ffb2fad4fffffdfeff",
+        13,
+        11,
+        127,
+        127,
+        126,
+    ) <= 6
+    assert fixture_jpeg_close(
+        "ffd8ffe000104a46494600010100000100010000ffdb0043000201010101010201010102020202020403020202020504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affc0000b080010001001011100ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffda0008010100003f00fcedff00826de9bff1e1f2ff0076bfa00ff826de9bff001e1f2ff76bf07ffe09b7a6ff00c787cbfddafe803fe09b7a6ffc787cbfddafffd9",
+        "000000ff505050ffa0a0a0fff0f0f0ff050505ff555555ffa5a5a5fff5f5f5ff0a0a0aff5a5a5affaaaaaafffafafaff0f0f0fff5f5f5fffafafafffffffffff",
+        16,
+        16,
+        127,
+        127,
+        127,
+    ) <= 2
+    assert fixture_jpeg_close(
+        "ffd8ffe000104a46494600010100000100010000ffdb0043000201010101010201010102020202020403020202020504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affdb004301020202020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affc00011080010001003011100021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00f97eb43fd400a002800a00ffd9",
+        "c81f5affc81f5affc81f5affc81f5affc81f5affc81f5affc81f5affc81f5affc81f5affc81f5affc81f5affc81f5affc81f5affc81f5affc81f5affc81f5aff",
+        16,
+        16,
+        200,
+        31,
+        90,
+    ) <= 2
+    assert fixture_jpeg_close(
+        "ffd8ffdb00430008080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808ffc0000b080010001001011100ffc4001f000000000c000000000000000000000000000102030405060708090a0bffc4002b10000000000000001800000000000000000001020304050611121314151621222541424461626492f0ffdd00040001ffda0008010100003f0052033e0ab0b78401c84e09c0e1004b084258b60f078462607038420f0d7fffd06d00e023018054829816a040140b804705501c0182bc040501f058016048160581e0560180480280e82381b04a03608e08e0940601280a04803e050081200c82b00a0360740902c0b04f034048080c01b04a03806c0a04702fffd16b019f05585bc200e42704e070802584212c5b0783c23130381c210786bfffd26701740d286481670f405105105689685404c0a80a3153030100401205308823114210dfffd9",
+        "020202ff6f6f6fff8e8e8efff9f9f9ff555555ff727272ffddddddffffffffff5a5a5affc9c9c9ffe4e4e4ff545454ffaeaeaeffccccccff3c3c3cff585858ff",
+        16,
+        16,
+        136,
+        136,
+        136,
+    ) <= 3
+    assert fixture_jpeg_close(
+        "ffd8ffdb00430008080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808ffc00011080010001003521100471100421100ffc4001f000000000c000000000000000000000000000102030405060708090a0bffc4002b10000000000000001800000000000000000001020304050611121314151622323334415154637274f0ffda0008015200003f0077c0a60578701a89001ec029815e1c06a240067c14c0af0e03512003c803605822829815a0940b504d0184008a08208e0582401d0700c0d8120581c080041a0180321380e01a0360502402401c018100601180d8140700809a07c0e01b0340202804050160200fffda0008014700003f005b83360a80f61a8904400c783580b70c801720402bc100124270290156100100642401c08c11413013c210282a4138090701a0361302584c018210238160302c1200c84b03207012410c0e8080d02701c08db006b016e18f82980805782002484905d82d0200200c84803810025021820044050548270120e0340702584c0960304204702c060582381e0980780e02482181d0181d0410381031e0cd82a03d86a2411007ffda0008014200003f003e0d78270160ad040046066810c0908412816e08e1381380f0120501f03607011c15a0203c020200803606c0604008080360702e20700c82402381f0100c0f016020241140c82401903c08c050120980680e810900cd02b00c02082281c04d04a0184a04504304703a0940920742002c0b09606011c0d8140780f01c0800d8120581c02c20036040140504206c080280b0281c0e024090280a01808040365c14a0880940b905902402d41343704a04e0480281200e838060700a0200d846030d00c01909c0700e81c02411c11c0d8080803008c06c0a0380584a03006c0d81a01014030240801002e01b105907a06441045001e05e80c0a04716604c05782201903c070062a0260248140680d09a01a02012443411c03fffd9",
+        "003d77ff368be1ff6fdb4dffa52fb6ff226fb8ff59be1fff910e8affc85cf7ff46a2feff7df060ffb740ceffee8f34ff69cf3aff9f23a4ffd9730cff0ec175ff",
+        16,
+        16,
+        131,
+        127,
+        126,
+    ) <= 3
+}
+
+test "sniff and dispatch recognise both formats" {
+    assert sniff(fixture_hex("89504e470d0a1a0a0000000d49484452000000030000000208060000009d74661a0000001e49444154789c63f8cfc0f01f081b40140397889cc6896929468c4ccc2c006c7006dfec3dab080000000049454e44ae426082")) == .Some(.Png)
+    assert sniff(fixture_hex("ffd8ffe000104a46494600010100000100010000ffdb0043000201010101010201010102020202020403020202020504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affdb004301020202020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affc00011080010001003011100021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00fcedf825fb1b7fa9ff008957a7f052c1637cc3c38f11fe0f7cfb07e07fec738f241d2b8e3f82beb7058ddb53fbebc38f11fe0f7cfa77e07fec739f241d2bd3f82bf26c16376d4ff02fc38f11fe0f7cfb0be097ec6dfea7fe255e9fc15f5982c6f99fdf5e1c788ff07be7ffd9")) == .Some(.Jpeg)
+    assert sniff([1, 2, 3]) == .None
+    assert sniff([]) == .None
+    assert decode([1, 2, 3]) is .Err(.UnknownFormat)
+    assert decode([]) is .Err(.UnknownFormat)
+}
+
+test "limits reject bombs before allocating pixels" {
+    assert decode(fixture_hex(
+        "89504e470d0a1a0a0000000d49484452000186a0000186a0080200000027309c9f0000000049454e44ae426082",
+    )) is .Err(.DimensionsTooLarge { width: 100000, height: 100000 })
+    assert decode(fixture_hex(
+        "ffd8ffc0000b08ea60ea6001011100ffd9",
+    )) is .Err(.DimensionsTooLarge { width: 60000, height: 60000 })
+    let tight = Limits {
+        max_input_bytes: 10,
+        ..Limits.default()
+    }
+    assert decode_with(fixture_hex(
+        "89504e470d0a1a0a0000000d49484452000000030000000208060000009d74661a0000001e49444154789c63f8cfc0f01f081b40140397889cc6896929468c4ccc2c006c7006dfec3dab080000000049454e44ae426082",
+    ), tight) is .Err(.InputTooLarge { bytes: 87, max_bytes: 10 })
+    let small_pixels = Limits {
+        max_pixels: 4,
+        ..Limits.default()
+    }
+    assert decode_with(fixture_hex(
+        "89504e470d0a1a0a0000000d4948445200000005000000050802000000020db1b20000003149444154789c63606060d0e08d0a90da52a1ceb7c0248391dd481ec8872326201f1931f3a5d84928d8c2110b4898178100152a0b955debc47d0000000049454e44ae426082",
+    ), small_pixels) is .Err(.DimensionsTooLarge { width: 5, height: 5 })
+    let zero = Limits { max_pixels: 0, ..Limits.default() }
+    assert decode_with([137, 80, 78, 71, 13, 10, 26, 10], zero)
+        is .Err(.Malformed { reason: "decode limits must be positive" })
+}
+
+test "malformed png inputs fail with structured errors" {
+    // zlib stream inflates past what the 1x1 header declares.
+    assert decode(fixture_hex(
+        "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000e49444154789c636064621e10040038e100f1bf33e4fe0000000049454e44ae426082",
+    )) is .Err(.Malformed {
+        reason: "png pixel data is larger than the header declares",
+    })
+    assert decode(fixture_hex(
+        "89504e470d0a1a0a0000000d4948445200000002000000010803000000c3fc8fb800000003504c5445ff000019e209370000000b49444154789c6360600500000800067a51d1920000000049454e44ae426082",
+    )) is .Err(.Malformed {
+        reason: "png palette index 5 is out of range",
+    })
+    assert decode(fixture_hex(
+        "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789ce3646462060000320010c22425460000000049454e44ae426082",
+    )) is .Err(.Malformed { reason: "png row filter 9" })
+    let good = fixture_hex("89504e470d0a1a0a0000000d49484452000000030000000208060000009d74661a0000001e49444154789c63f8cfc0f01f081b40140397889cc6896929468c4ccc2c006c7006dfec3dab080000000049454e44ae426082")
+    let truncated = good.slice(0, 40)
+    assert decode(truncated) is .Err(.Truncated { at: 33 })
+    let corrupted = good.clone()
+    corrupted[corrupted.len() - 1] = corrupted[corrupted.len() - 1] ^ 255u8
+    assert decode(corrupted)
+        is .Err(.ChecksumMismatch { part: "png chunk IEND" })
+}
+
+test "unsupported and truncated jpeg inputs fail cleanly" {
+    assert decode(fixture_hex(
+        "ffd8ffe000104a46494600010100000100010000ffdb0043000302020302020303030304030304050805050404050a070706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f171816141812141514ffdb00430103040405040509050509140d0b0d1414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414ffc20011080010001003012200021101031101ffc4001500010100000000000000000000000000000706ffc40014010100000000000000000000000000000000ffda000c030100021003100000012341b4413fffc400161000030000000000000000000000000000000405ffda00080101000105024a308c7118e2518fffc40017110100030000000000000000000000000006002131ffda0008010301013f01388f2e7fffc4001511010100000000000000000000000000000300ffda0008010201013f0116bfffc400161000030000000000000000000000000000000121ffda0008010100063f0250505050ffc40014100100000000000000000000000000000020ffda0008010100013f2112ab3fffda000c03010002000300000010a3ffc40014110100000000000000000000000000000000ffda0008010301013f107fffc400161100030000000000000000000000000000002131ffda0008010201013f109b3fffc40017100101010100000000000000000000000000f111d1ffda0008010100013f1092c78a2a4bffd9",
+    )) is .Err(.Unsupported { feature: "progressive jpeg" })
+    assert decode(fixture_hex(
+        "ffd8ffee000e41646f626500640000000000ffdb0043000302020302020303030304030304050805050404050a070706080c0a0c0c0b0a0b0b0d0e12100d0e110e0b0b1016101113141515150c0f171816141812141514ffc000140800100010044311004d11005911004b1100ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffda000e0443004d0059004b00003f00fd53af48af8f2becda28a28a28a28a28a28affd9",
+    )) is .Err(.Unsupported {
+        feature: "4-component (CMYK/YCCK) jpeg",
+    })
+    let good = fixture_hex("ffd8ffe000104a46494600010100000100010000ffdb0043000201010101010201010102020202020403020202020504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affdb004301020202020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affc00011080010001003011100021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00fcedf825fb1b7fa9ff008957a7f052c1637cc3c38f11fe0f7cfb07e07fec738f241d2b8e3f82beb7058ddb53fbebc38f11fe0f7cfa77e07fec739f241d2bd3f82bf26c16376d4ff02fc38f11fe0f7cfb0be097ec6dfea7fe255e9fc15f5982c6f99fdf5e1c788ff07be7ffd9")
+    let truncated = good.slice(0, good.len() / 2)
+    let result = decode(truncated)
+    assert result is .Err(_)
+    assert error_message(.Unsupported { feature: "progressive jpeg" })
+        == "unsupported image feature: progressive jpeg"
+}
+
+
+test "every truncation and byte flip returns instead of trapping" {
+    let png = fixture_hex("89504e470d0a1a0a0000000d49484452000000030000000208060000009d74661a0000001e49444154789c63f8cfc0f01f081b40140397889cc6896929468c4ccc2c006c7006dfec3dab080000000049454e44ae426082")
+    for cut in 0..png.len() {
+        let _ = decode(png.slice(0, cut))
+    }
+    for i in 0..png.len() {
+        let mutated = png.clone()
+        mutated[i] = mutated[i] ^ 255u8
+        let _ = decode(mutated)
+    }
+    let jpg = fixture_hex("ffd8ffe000104a46494600010100000100010000ffdb0043000201010101010201010102020202020403020202020504040304060506060605060606070908060709070606080b08090a0a0a0a0a06080b0c0b0a0c090a0a0affdb004301020202020202050303050a0706070a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0affc00011080010001003011100021101031101ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00fcedf825fb1b7fa9ff008957a7f052c1637cc3c38f11fe0f7cfb07e07fec738f241d2b8e3f82beb7058ddb53fbebc38f11fe0f7cfa77e07fec739f241d2bd3f82bf26c16376d4ff02fc38f11fe0f7cfb0be097ec6dfea7fe255e9fc15f5982c6f99fdf5e1c788ff07be7ffd9")
+    for cut in 0..jpg.len() {
+        let _ = decode(jpg.slice(0, cut))
+    }
+    for i in 0..jpg.len() {
+        let mutated = jpg.clone()
+        mutated[i] = mutated[i] ^ 255u8
+        let _ = decode(mutated)
+    }
+    let interlaced = fixture_hex("89504e470d0a1a0a0000000d494844520000000d0000000b08020000015cd7a0a00000016449444154789c0dca21afb5200006e0b7dfe876c8a7981cd551dd68da0d6c043b41125d0bc5ea6c0413c5c8e6463c95d14f74dc7e7fc1f73df901801d2310c63d5ce8d13c58d087e5095f4034bd1877b13ce2428dd78c2e42a116dd2c541407eaa0e670c4f001e8aba64d4fbb998e3b55912e0f3d00dbd576ecad9aedb2db23daebb1ff6f517559fa72cce5dacb2796ef53fe50e187e12dd1ae183ca60c838abe196d251d563a796a32dd50899689418a6915c68b2d8b13951d989da435abddbc3db3bd5185890523c3b686d3873b878caa18563659ceb5dcbee45c7e01f25391574dde8c343d6925e96632ac64dcc9e4898ac464b23c6403f8bbe24dcd5bc6bb9e0f928f339f56ae766e3c5f22df323f1e7e02baad7457eb81e9b1d793d46ad666d5cbae37af8fa8cfacaf47df801b2a37d66e624ef5ce48b7cc6e5bddb1bbd3bb2bba3bbbcfe33290a62aa93a1996963e6d321d733ad774ede9f6e91353cee9fba4df7fb104c38332bf3dd30000000049454e44ae426082")
+    for cut in 0..interlaced.len() {
+        let _ = decode(interlaced.slice(0, cut))
+    }
+}
+

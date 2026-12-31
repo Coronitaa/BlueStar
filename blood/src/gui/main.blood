@@ -1,21 +1,48 @@
-/// GUI entry point (vía G): loads the real app-data snapshot
-/// (instances, settings, catalog rows for the installed app ids),
-/// builds the Home/Library state, uploads placeholder cover art
-/// through `Window.upload_image` so cards render real `ui.ImageId`
-/// leaves, and runs the Elm loop on a live window.
+/// GUI entry point (vía G, executor/BLU vía K): loads the real
+/// app-data snapshot (instances, settings, catalog rows for the
+/// installed app ids), builds the Home/Library state with the host
+/// facts the entry point resolved (BLU membership, compat runners
+/// umu/Proton, Steam root, child environment), uploads placeholder
+/// cover art through `Window.upload_image` so cards render real
+/// `ui.ImageId` leaves, and runs the Elm loop on a live window.
 ///
-/// Not wired into the package entry yet (`bluestar.main` stays CLI):
-/// the coordinator decides the `--gui` switch. `--fixture` runs over
-/// the wire-format fixture cards instead of disk data, for demos.
+/// Play is real: Home records a `LaunchIntent`, this host drains
+/// new intents into `bluestar.gui.library.execute_launch` on a
+/// forked task (the window stays responsive while the game runs;
+/// the supervisor adopts successors and settles the group), and
+/// finished outcomes are applied back to the state (playtime,
+/// status, notice) on the next message. There is no Kill message
+/// in Home yet, so an in-GUI kill button is a named gap: the
+/// executor's kill budgets and `kill_launch_group` are the
+/// primitives it will call, and the supervisor does not expose the
+/// session pid mid-run.
 ///
-/// Named gaps: BLU membership is not resolved here, so the theme is
-/// the free one whatever is saved; compat runners (umu/Proton) are
-/// not located, so a Linux launch plan may refuse and the GUI
-/// records that refusal; cover pixels are generated placeholders
+/// Wired into the package entry as `bluestar --gui [--fixture]`
+/// (`bluestar.main`); every other invocation stays CLI. Running
+/// this namespace's own `main` gathers the same host facts itself,
+/// reusing `bluestar.resolve_blu` and the runner locators.
+/// `--fixture` runs over the wire-format fixture cards instead of
+/// disk data, for demos. Cover pixels are generated placeholders
 /// until an image decoder + download-to-disk-cache lands (the cache
 /// entry already tracks the on-disk path and whether it exists).
 namespace bluestar.gui.main
 
+
+/// Host facts resolved by the entry point, handed to the GUI so
+/// BLU gating and launch plans use the same answers as the CLI.
+/// `None`/empty means "not located on this host", never invented.
+pub struct HostFacts {
+    pub app_data: Option<str> = .None
+    pub blu: bluestar.core.blu.BluMembership =
+        bluestar.core.blu.BluMembership.none()
+    pub steam_root: Option<str> = .None
+    pub umu_run: Option<str> = .None
+    pub proton_script: Option<str> = .None
+    pub wineserver: Option<str> = .None
+    pub compat_prefix_root: Option<str> = .None
+    pub env: Vec<str> = []
+    pub use_fixtures: bool = false
+}
 
 priv fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
     let value: Option<str> = try { std.os.env(name)? }
@@ -54,24 +81,24 @@ priv fn load_catalog_apps(
     }
 }
 
-/// Builds the initial state from disk (or fixtures with
-/// `use_fixtures`), exactly as the live entry runs it. Split out so
-/// tests can drive it against a `MemFs` app-data tree.
-pub fn initial_state(
-    app_data: Option<str>,
-    use_fixtures: bool,
+/// Builds the initial state from disk (or fixtures) plus the host
+/// facts: BLU membership drives the member theme/pill, and the
+/// launch facts carry umu/Proton/Steam/wineserver/prefix root/
+/// app-data/env so Play plans and executes like the CLI launch.
+pub fn initial_state_host(
+    host: HostFacts,
 ) -> bluestar.gui.home.State needs { std.sys.Fs } {
     let os = bluestar.platform.current_os()
     let separator = os.separator()
     let settings = bluestar.storage.default_settings()
     let cards: Vec<bluestar.gui.library.GameCard> = []
     let cache_dir = ""
-    if app_data is .Some(dir) {
+    if host.app_data is .Some(dir) {
         settings = bluestar.storage.load_settings(
             bluestar.platform.join_path(os, dir, "settings.json"),
         ).settings
         cache_dir = bluestar.platform.join_path(os, dir, "cache")
-        if !use_fixtures {
+        if !host.use_fixtures {
             let instances_root = bluestar.platform.join_path(os, dir, "instances")
             let instances: Vec<bluestar.storage.GameInstanceRecord> = []
             match (try bluestar.storage.load_instances(instances_root, separator)) {
@@ -82,7 +109,7 @@ pub fn initial_state(
             cards = bluestar.gui.library.cards_from_instances(instances, catalog)
         }
     }
-    if use_fixtures {
+    if host.use_fixtures {
         cards = bluestar.gui.library.fixture_cards()
     }
     let arch = if bluestar.platform.current_arch() == "Arm64" {
@@ -94,7 +121,7 @@ pub fn initial_state(
     let state = bluestar.gui.home.new_state(
         cards,
         settings,
-        false,
+        host.blu.is_active(),
         cache_dir,
         separator,
         bluestar.gui.library.LaunchFacts {
@@ -102,6 +129,13 @@ pub fn initial_state(
             arch: arch,
             separator: separator.clone(),
             compat: compat,
+            umu_run: host.umu_run.clone() ?? "",
+            proton_script: host.proton_script.clone() ?? "",
+            steam_root: host.steam_root.clone() ?? "",
+            wineserver: host.wineserver.clone(),
+            compat_prefix_root: host.compat_prefix_root.clone() ?? "",
+            app_data: host.app_data.clone() ?? "",
+            env: host.env.clone(),
         },
     )
     // Record which covers already sit in the on-disk cache.
@@ -113,15 +147,332 @@ pub fn initial_state(
     move state
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
+/// Initial state without host facts (free tier, no runners):
+/// the shape tests and demos used before vía K.
+pub fn initial_state(
+    app_data: Option<str>,
+    use_fixtures: bool,
+) -> bluestar.gui.home.State needs { std.sys.Fs } {
+    initial_state_host(HostFacts {
+        app_data: app_data.clone(),
+        use_fixtures: use_fixtures,
+    })
+}
+
+/// Shared executor mailbox: forked launch tasks push their outcome
+/// here; the UI loop drains it on the next message.
+pub struct ExecutorBox {
+    pub facts: bluestar.gui.library.LaunchFacts =
+        bluestar.gui.library.LaunchFacts {}
+    pub queue: Vec<bluestar.gui.library.GameCard> = []
+    pub outcomes: Vec<bluestar.gui.library.LaunchOutcome> = []
+    pub running: Vec<str> = []
+    /// Launch intents already drained by the UI loop (kept here
+    /// because the Elm `on` closure cannot mutate captured locals).
+    pub drained: u64 = 0
+    pub stop: bool = false
+}
+
+/// Creates the executor mailbox seeded with the launch facts; 0
+/// when the shared box could not be created (launches then refuse
+/// instead of running untracked).
+pub fn executor_box_new(facts: bluestar.gui.library.LaunchFacts) -> u64 {
+    match std.hot.try_box_new_shared<ExecutorBox>(ExecutorBox { facts: facts.clone() }) {
+        .Ok(id) => id
+        .Err(_) => 0
+    }
+}
+
+/// Queues every launch intent recorded since `drained` for the
+/// executor task, and returns the new drained count. Pure mailbox
+/// work (no IO), so the Elm `on` closure can call it: the actual
+/// supervised session runs on the host's executor task
+/// (`executor_pump`). Refused plans (no `plan_kind`) already
+/// surfaced their error as the Home notice and are not queued. A
+/// missing mailbox (0) says so in the notice instead of spawning
+/// untracked.
+pub fn queue_new_launches(
+    mut state: bluestar.gui.home.State,
+    box_id: u64,
+    drained: u64,
+) -> u64 {
+    let total = state.launch_log.len()
+    let index = drained
+    while index < total {
+        let intent = state.launch_log[index].clone()
+        index += 1
+        if intent.plan_kind is .None {
+            continue
+        }
+        let card: Option<bluestar.gui.library.GameCard> = .None
+        for candidate in state.cards {
+            if candidate.id == intent.instance_id {
+                card = .Some(candidate.clone())
+            }
+        }
+        if card is .None {
+            continue
+        }
+        if box_id == 0 {
+            state.notice = "Launch executor unavailable: shared mailbox could not be created."
+            continue
+        }
+        let launch_card = card ?? bluestar.gui.library.fixture_cards()[0].clone()
+        let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+            box.queue.push(launch_card.clone())
+            true
+        })
+        state.notice = "Launching ${intent.instance_name}..."
+    }
+    total
+}
+
+/// Runs one queued launch through the real executor and posts its
+/// outcome to the mailbox. Returns 1 when a launch ran, 0 when the
+/// queue was empty. The host task loops this; tests call it
+/// directly. One session at a time: further Play presses queue.
+pub fn executor_pump(
+    box_id: u64,
+) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if box_id == 0 {
+        return 0
+    }
+    let next: Option<(bluestar.gui.library.GameCard, bluestar.gui.library.LaunchFacts)> =
+        match std.hot.try_with_box_mut<ExecutorBox, Option<(bluestar.gui.library.GameCard, bluestar.gui.library.LaunchFacts)>>(
+            box_id,
+            { mut box =>
+                if box.queue.len() == 0 {
+                    .None
+                } else {
+                    let card = box.queue[0].clone()
+                    let rest: Vec<bluestar.gui.library.GameCard> = []
+                    for i in 1..box.queue.len() {
+                        rest.push(box.queue[i].clone())
+                    }
+                    box.queue = rest
+                    box.running.push(card.id.clone())
+                    .Some((card, box.facts.clone()))
+                }
+            },
+        ) {
+            .Some(value) => value
+            .None => .None
+        }
+    if next is .None {
+        return 0
+    }
+    let (card, facts) = next ?? (
+        bluestar.gui.library.fixture_cards()[0].clone(),
+        bluestar.gui.library.LaunchFacts {},
+    )
+    let outcome = bluestar.gui.library.execute_launch(card, facts, 0, 0)
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        let still: Vec<str> = []
+        for id in box.running {
+            if id != outcome.instance_id {
+                still.push(id.clone())
+            }
+        }
+        box.running = still
+        box.outcomes.push(outcome.clone())
+        true
+    })
+    1
+}
+
+/// True when the host asked the executor task to stop and nothing
+/// is queued or running.
+priv fn executor_should_stop(box_id: u64) -> bool {
+    match std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        box.stop && box.queue.len() == 0
+    }) {
+        .Some(value) => value
+        .None => true
+    }
+}
+
+priv fn executor_request_stop(box_id: u64) {
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        box.stop = true
+        true
+    })
+}
+
+/// Applies finished executor outcomes to the state: card playtime
+/// and status, plus the notice (error, Steam handoff, kill, or
+/// exit with measured playtime and persist honesty). Returns how
+/// many outcomes were applied.
+pub fn apply_outcomes(
+    mut state: bluestar.gui.home.State,
+    box_id: u64,
+) -> u64 {
+    if box_id == 0 {
+        return 0
+    }
+    let outcomes: Vec<bluestar.gui.library.LaunchOutcome> =
+        match std.hot.try_with_box_mut<ExecutorBox, Vec<bluestar.gui.library.LaunchOutcome>>(
+            box_id,
+            { mut box => std.mem.take(mut box.outcomes) },
+        ) {
+            .Some(values) => values
+            .None => []
+        }
+    for outcome in outcomes {
+        for i in 0..state.cards.len() {
+            if state.cards[i].id == outcome.instance_id {
+                state.cards[i].playtime_seconds += (outcome.playtime_ms / 1000).to_i64()
+                if outcome.error is .None {
+                    state.cards[i].status = .Ready
+                    state.cards[i].status_code = 2
+                }
+            }
+        }
+        state.notice = if outcome.error is .Some(message) {
+            message.clone()
+        } else if outcome.notice is .Some(text) {
+            text.clone()
+        } else if outcome.killed {
+            "${outcome.instance_name} stopped (${outcome.playtime_ms / 1000}s played)."
+        } else {
+            "${outcome.instance_name} exited (${outcome.playtime_ms / 1000}s played)."
+        }
+        if outcome.error is .None && outcome.playtime_ms > 0 && !outcome.persisted {
+            state.notice = "${state.notice} Playtime could not be persisted: ${outcome.persist_note}."
+        }
+    }
+    outcomes.len()
+}
+
+/// Elm `on` wrapper: apply finished executor outcomes, run Home's
+/// update, then queue any launch intent it recorded. Named (not a
+/// closure body) because the mailbox closures cannot expand inside
+/// `Window.run_with`'s callback ceiling.
+pub fn on_with_executor(
+    mut state: bluestar.gui.home.State,
+    move msg: bluestar.gui.home.Msg,
+    move cmds: ui.Cmds<bluestar.gui.home.Msg>,
+    box_id: u64,
+) -> ui.Cmds<bluestar.gui.home.Msg> {
+    let _ = apply_outcomes(mut state, box_id)
+    let next = bluestar.gui.home.on(mut state, move msg, move cmds)
+    let already = match std.hot.try_with_box_mut<ExecutorBox, u64>(
+        box_id,
+        { mut box => box.drained },
+    ) {
+        .Some(value) => value
+        .None => 0
+    }
+    let drained_now = queue_new_launches(mut state, box_id, already)
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(
+        box_id,
+        { mut box =>
+            box.drained = drained_now
+            true
+        },
+    )
+    move next
+}
+
+/// Runs the GUI over already-resolved host facts. Exit 2 when the
+/// window cannot open, 0 after a clean close.
+pub fn run(
+    host: HostFacts,
+) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost,
+} {
+    let state = initial_state_host(host)
+    let box_id = executor_box_new(state.facts)
+    {
+        let window = ui.Window.open(1180.0, 760.0, "BlueStar", .Dark, ui.SurfaceMode.Standard {})
+        if !window.is_open() {
+            return 2u8
+        }
+        defer window.close()
+        // Upload cover art per cache entry so the first frame
+        // already renders `ui.ImageId` leaves: real pixels decoded
+        // from the custom banner file or the on-disk cache when
+        // present (vía K decoder), placeholder otherwise. Remote
+        // covers are not downloaded here yet (named gap).
+        for card in state.cards.clone() {
+            let key = bluestar.gui.library.cover_key(card)
+            let entry = state.covers.get(key)
+            let already = false
+            let disk_path = ""
+            if entry is .Some(found) {
+                already = found.uploaded
+                disk_path = found.disk_path.clone()
+            }
+            if !already {
+                let bytes: Option<Vec<u8>> = .None
+                let source = card.cover_path.clone() ?? disk_path
+                if source.len() > 0 {
+                    match (try std.sys.Fs.read(source)) {
+                        .Ok(data) => bytes = .Some(data)
+                        .Err(_) => {}
+                    }
+                }
+                let decoded = bluestar.gui.library.cover_pixels_or_placeholder(
+                    card.name,
+                    bytes,
+                )
+                let image = window.upload_image(
+                    decoded.rgba.view_of(),
+                    decoded.width,
+                    decoded.height,
+                )
+                state.covers.mark_uploaded(key, image)
+            }
+        }
+        let scene = ui.Scene.new<bluestar.gui.home.Msg>(1180.0, 760.0)
+        scope {
+            // Executor task: supervised sessions run here, off the
+            // UI loop, one at a time. Closing the window asks it to
+            // stop after the queue drains; a game still running
+            // keeps this process alive until it exits so its
+            // playtime is persisted, like the CLI --wait session.
+            let executor_task = fork {
+                loop {
+                    if executor_should_stop(box_id) {
+                        break
+                    }
+                    if executor_pump(box_id) == 0 {
+                        std.sys.Clock.sleep(std.time.nanos(100000000))
+                    }
+                }
+                true
+            }
+            window.run_with(
+                mut scene,
+                mut state,
+                16,
+                bluestar.gui.home.draw,
+                |mut s: bluestar.gui.home.State, move msg: bluestar.gui.home.Msg, move cmds: ui.Cmds<bluestar.gui.home.Msg>| {
+                    on_with_executor(mut s, move msg, move cmds, box_id)
+                },
+            )
+            executor_request_stop(box_id)
+            let _ = std.tasks.Task.join_ok(move executor_task)
+        }
+        0u8
+    }
+}
+
+/// Standalone GUI entry: gathers the same host facts `bluestar.main
+/// --gui` resolves (BLU via `bluestar.resolve_blu`, Steam root and
+/// compat runners via the shared locators, whitelisted child env).
+pub fn main() -> u8 needs {
+    std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process,
+} {
     let os = bluestar.platform.current_os()
+    let separator = os.separator()
+    let home = env_value("HOME")
     let override_dir = env_value("BLUESTAR_DATA_DIR")
     let app_data: Option<str> = if override_dir is .Some(dir) && dir.trim().len() > 0 {
         .Some(dir.clone())
     } else {
         bluestar.platform.app_data_dir(
             os,
-            env_value("HOME"),
+            home,
             env_value("APPDATA"),
             env_value("XDG_CONFIG_HOME"),
         )
@@ -132,38 +483,41 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs } {
             use_fixtures = true
         }
     }
-    let state = initial_state(app_data, use_fixtures)
-    provide { ui.WindowHost } {
-        let window = ui.Window.open(1180.0, 760.0, "BlueStar", .Dark, ui.SurfaceMode.Standard {})
-        if !window.is_open() {
-            return 2u8
+    let now_unix = std.sys.Clock.wall().ns / 1000000000
+    let steam_root = bluestar.discover_steam_root(os, home)
+    let proton_script = bluestar.locate_proton_script(steam_root, separator)
+    let wineserver: Option<str> = .None
+    if proton_script is .Some(script) {
+        let proton_dir = bluestar.services.shortcuts.parent_dir(script)
+        let candidate = "${proton_dir}${separator}files${separator}bin${separator}wineserver"
+        if fs_exists(candidate) {
+            wineserver = .Some(candidate)
         }
-        defer window.close()
-        // Upload placeholder art per cover-cache entry so the first
-        // frame already renders `ui.ImageId` leaves; real decoded
-        // covers replace these through the same mark.
-        for card in state.cards.clone() {
-            let key = bluestar.gui.library.cover_key(card)
-            let entry = state.covers.get(key)
-            let already = false
-            if entry is .Some(found) {
-                already = found.uploaded
-            }
-            if !already {
-                let rgba = bluestar.gui.library.placeholder_rgba(card.name, 64, 36)
-                let image = window.upload_image(rgba.view_of(), 64, 36)
-                state.covers.mark_uploaded(key, image)
+    }
+    let compat_prefix_root: Option<str> = .None
+    if os is .Linux {
+        compat_prefix_root = match env_value("XDG_DATA_HOME") {
+            .Some(value) => .Some("${value}${separator}BlueStar${separator}prefixes")
+            .None => match home {
+                .Some(value) => .Some(
+                    "${value}${separator}.local${separator}share${separator}BlueStar${separator}prefixes",
+                )
+                .None => .None
             }
         }
-        let scene = ui.Scene.new<bluestar.gui.home.Msg>(1180.0, 760.0)
-        window.run_with(
-            mut scene,
-            mut state,
-            16,
-            bluestar.gui.home.draw,
-            bluestar.gui.home.on,
-        )
-        0u8
+    }
+    provide { std.tasks.PoolTasks, ui.WindowHost } {
+        run(HostFacts {
+            app_data: app_data.clone(),
+            blu: bluestar.resolve_blu(os, app_data, now_unix),
+            steam_root: steam_root,
+            umu_run: bluestar.locate_umu_run(home, separator),
+            proton_script: proton_script,
+            wineserver: wineserver,
+            compat_prefix_root: compat_prefix_root,
+            env: bluestar.launch_child_env(),
+            use_fixtures: use_fixtures,
+        })
     }
 }
 
@@ -188,6 +542,7 @@ test "gui entry state loads instances and settings from app data" {
         assert state.covers.entries.len() == 1
         assert state.covers.entries[0].disk_path == "/data/BlueStar/cache/covers/999001.jpg"
         assert !state.covers.entries[0].on_disk
+        assert !state.member
     }
 }
 
@@ -196,5 +551,93 @@ test "gui entry fixture mode needs no disk data" {
         let state = initial_state(.None, true)
         assert state.cards.len() == 5
         assert bluestar.gui.home.visible(state).len() == 5
+    }
+}
+
+test "gui host facts carry BLU membership and launch runners" {
+    provide { std.sys.MemFs } {
+        let state = initial_state_host(HostFacts {
+            app_data: .Some("/data/BlueStar"),
+            blu: bluestar.core.blu.BluMembership {
+                state: .Active,
+                member_until: .Some("2027-12-30T00:00:00.0000000+00:00"),
+                slot_lost: false,
+            },
+            steam_root: .Some("/home/valen/.steam/steam"),
+            umu_run: .Some("/usr/bin/umu-run"),
+            proton_script: .Some("/home/valen/.steam/steam/compatibilitytools.d/GE-Proton/proton"),
+            wineserver: .Some("/home/valen/.steam/steam/compatibilitytools.d/GE-Proton/files/bin/wineserver"),
+            compat_prefix_root: .Some("/home/valen/.local/share/BlueStar/prefixes"),
+            env: ["PATH=/usr/bin:/bin"],
+            use_fixtures: true,
+        })
+        assert state.member
+        assert state.facts.steam_root == "/home/valen/.steam/steam"
+        assert state.facts.umu_run == "/usr/bin/umu-run"
+        assert state.facts.proton_script.contains("GE-Proton")
+        assert state.facts.wineserver is .Some(_)
+        assert state.facts.compat_prefix_root.contains("prefixes")
+        assert state.facts.app_data == "/data/BlueStar"
+        assert state.facts.env.len() == 1
+        // Expired membership is not a member, whatever else is set.
+        let expired = initial_state_host(HostFacts {
+            blu: bluestar.core.blu.BluMembership {
+                state: .Expired,
+                member_until: .None,
+                slot_lost: false,
+            },
+            use_fixtures: true,
+        })
+        assert !expired.member
+    }
+}
+
+test "gui executor queues intents, pumps a real session, applies outcome" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let state = initial_state(.None, true)
+        // Point the Ready fixture at a real script so the forked
+        // executor runs a genuine supervised session.
+        let base = "/tmp/bluestar-gui-main-executor-${std.sys.Process.pid()}"
+        let root = "${base}/instance"
+        std.sys.Fs.make_dir_all(root)?
+        let script_file = std.sys.AtomicFile.create("${root}/game.sh", 493u32)?
+        match (try std.sys.AtomicFile.write_all(
+            script_file,
+            std.bytes.of_str("#!/bin/sh\nsleep 0.3\nexit 0\n"),
+        )) {
+            .Ok(_) => {}
+            .Err(_) => {
+                std.sys.AtomicFile.abort(move script_file)
+                assert false
+            }
+        }
+        std.sys.AtomicFile.commit(move script_file)?
+        state.cards[0].install_path = root.clone()
+        state.cards[0].executable_path = .Some("game.sh")
+        state.cards[0].origin_code = 2
+        state.facts.os = .Linux
+        state.facts.separator = "/"
+        state.facts.env = ["PATH=/usr/bin:/bin"]
+        let before = state.cards[0].playtime_seconds
+        state.launch_log.push(bluestar.gui.library.LaunchIntent {
+            instance_id: state.cards[0].id.clone(),
+            instance_name: state.cards[0].name.clone(),
+            plan_kind: .Some("direct"),
+            program: "${root}/game.sh",
+            error: .None,
+        })
+        let box_id = executor_box_new(state.facts)
+        assert box_id != 0
+        let drained = queue_new_launches(mut state, box_id, 0)
+        assert drained == 1
+        assert state.notice.contains("Launching")
+        // A second drain with nothing new queues nothing.
+        assert queue_new_launches(mut state, box_id, drained) == 1
+        assert executor_pump(box_id) == 1
+        assert executor_pump(box_id) == 0
+        assert apply_outcomes(mut state, box_id) == 1
+        assert state.notice.contains("exited")
+        assert state.cards[0].status == .Ready
+        assert state.cards[0].playtime_seconds >= before
     }
 }

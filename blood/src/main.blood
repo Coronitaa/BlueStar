@@ -3,8 +3,10 @@
 /// (instances + settings) from the app-data directory, runs pure CLI
 /// dispatch, and prints the outcome: stdout carries only command output,
 /// errors go to stderr, and the process exit code is the dispatch
-/// outcome's code. The GUI heads are not ported yet, so every invocation
-/// is a CLI invocation for now.
+/// outcome's code. `--gui [--fixture]` opens the GUI head
+/// (`bluestar.gui.main`) with the same resolved host facts (BLU,
+/// Steam root, compat runners, child env); every other invocation
+/// is a CLI invocation, unchanged.
 ///
 /// App-data resolution matches the .NET heads (`%APPDATA%\BlueStar`,
 /// `$XDG_CONFIG_HOME/BlueStar` or `~/.config/BlueStar`). The
@@ -101,7 +103,7 @@ priv fn fs_is_dir(path: str) -> bool needs { std.sys.Fs } {
 /// usual desktop, session, GPU, audio and Windows system variables.
 /// The anti-loop marker is never included: the launch plan removes
 /// it, and it must not reach the child.
-priv fn launch_child_env() -> Vec<str> needs { std.sys.Env } {
+pub fn launch_child_env() -> Vec<str> needs { std.sys.Env } {
     let env: Vec<str> = []
     for name in [
         "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL",
@@ -135,7 +137,7 @@ priv fn launch_child_env() -> Vec<str> needs { std.sys.Env } {
 /// `Active`. On Linux the honest state is `None`, like .NET. The
 /// code and token are read only to verify; they never leave this
 /// function.
-priv fn resolve_blu(
+pub fn resolve_blu(
     os: bluestar.platform.TargetOs,
     app_data: Option<str>,
     now_unix: i64,
@@ -162,7 +164,7 @@ priv fn resolve_blu(
 
 /// Steam root discovery without a registry: the service layer's
 /// candidate lists, validated on disk.
-priv fn discover_steam_root(
+pub fn discover_steam_root(
     os: bluestar.platform.TargetOs,
     home: Option<str>,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
@@ -188,7 +190,7 @@ priv fn first_existing_dir(candidates: Vec<str>) -> Option<str> needs { std.sys.
 
 /// `umu-run` on PATH, else the copy BlueStar keeps under the data
 /// home (`runtimes/umu`), mirroring `CompatRunnerLocator`.
-priv fn locate_umu_run(
+pub fn locate_umu_run(
     home: Option<str>,
     separator: str,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
@@ -220,7 +222,7 @@ priv fn locate_umu_run(
 /// builds and `steamapps/common/Proton*`, lexicographically last
 /// name wins (newest GE-Proton spelling). No health checks here;
 /// the plan reports what it used.
-priv fn locate_proton_script(
+pub fn locate_proton_script(
     steam_root: Option<str>,
     separator: str,
 ) -> Option<str> needs { std.sys.Fs } {
@@ -360,6 +362,31 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
     let user_name: Option<str> = match env_value("USERNAME") {
         .Some(value) => .Some(value.clone())
         .None => env_value("USER")
+    }
+    // GUI head (`--gui [--fixture]`): same host facts the CLI
+    // context below carries, handed to the GUI entry. Anything
+    // else falls through to CLI dispatch untouched.
+    let gui_args = std.os.args()
+    if gui_args.len() > 0 && gui_args[0] == "--gui" {
+        let use_fixtures = false
+        for arg in gui_args {
+            if arg == "--fixture" {
+                use_fixtures = true
+            }
+        }
+        return provide { std.tasks.PoolTasks, ui.WindowHost } {
+            bluestar.gui.main.run(bluestar.gui.main.HostFacts {
+                app_data: app_data.clone(),
+                blu: resolve_blu(os, app_data, now_unix),
+                steam_root: steam_root.clone(),
+                umu_run: locate_umu_run(home, separator),
+                proton_script: proton_script.clone(),
+                wineserver: wineserver.clone(),
+                compat_prefix_root: compat_prefix_root.clone(),
+                env: launch_child_env(),
+                use_fixtures: use_fixtures,
+            })
+        }
     }
     // Headless launch (`--launch <guid> [--via-steam-shortcut]`, what
     // Steam shortcuts point at): validate the id here for the

@@ -354,3 +354,25 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     Brechas: las de cada vía (GUI sin paridad visual ni executor,
     FFI opt-in con sidecar default y native/*.a por target,
     gamepad/render sin hardware ni build+run Windows/arm64).
+
+14. Vía K paridad Home/portadas/executor (2026-12-31,
+    `feat/blood-track-home-parity` sobre 5b88fc8): decoder PNG
+    completo + JPEG baseline acotado en Blood puro
+    (`gui/image_decode.blood`, límites anti-bomba, errores
+    estructurados; progresivo/CMYK/12-bit = Unsupported honesto)
+    y portadas reales desde banner custom/caché en disco en el
+    entry GUI (descarga remota de portadas sigue brecha). Home/
+    Library/Explore con shell tipo MainWindow (titlebar, rail/
+    sidebar/barra según layout, pill BLU, saludo por hora, stats,
+    banner de descarga, tarjetas con badge de origen/update,
+    tema BLU gateado); divergencias: Explore con tarjetas
+    locales, import/settings sin flujo, sin iconos vectoriales/
+    hover/modales, banner sin % progreso. Executor GUI real:
+    supervisor con adopción, playtime persistido byte-preserving,
+    kill por presupuesto y primitiva de grupo, BLU resuelto en
+    entry GUI, switch `--gui [--fixture]` en el entry del
+    paquete. Evidencia: `blood check` ok, suite 436/437 (flaky
+    launcher conocido, aislado 1/1), lint exit 0 solo advices.
+    Brechas: sin botón Kill en Home, outcome al próximo mensaje,
+    una sesión por vez, greeting_hour sin poblar desde host,
+    arm64/Windows solo IR sin build+run.
