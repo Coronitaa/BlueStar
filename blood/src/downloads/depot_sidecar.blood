@@ -58,6 +58,68 @@
 /// configuration, never from a record that could be logged.
 namespace bluestar.downloads.depot_sidecar
 
+/// Sidecar file name the packaging stage places next to the main
+/// executable (`DepotDownloaderMod` / `DepotDownloaderMod.exe`).
+pub fn engine_file_name(windows: bool) -> str {
+    if windows { "DepotDownloaderMod.exe" } else { "DepotDownloaderMod" }
+}
+
+/// Candidate sidecar path beside the running executable, or `None`
+/// when the executable path carries no directory (a bare name would
+/// resolve against the current directory, which is never trusted
+/// for a program we spawn).
+pub fn beside_exe_candidate(
+    self_path: Option<str>,
+    separator: str,
+    windows: bool,
+) -> Option<str> {
+    let path = match self_path {
+        .Some(value) => value.trim()
+        .None => return .None
+    }
+    if path.len() == 0 {
+        return .None
+    }
+    let cut = 0
+    let found = false
+    for i in 0..path.len() {
+        if path.byte(i) == 47 || path.byte(i) == 92 {
+            cut = i
+            found = true
+        }
+    }
+    if !found {
+        return .None
+    }
+    let dir = path[0..cut]
+    if dir.len() == 0 {
+        // Root directory: "/bluestar" -> "/DepotDownloaderMod".
+        return .Some("${separator}${engine_file_name(windows)}")
+    }
+    .Some("${dir}${separator}${engine_file_name(windows)}")
+}
+
+/// Engine program resolution (integración R+S+T, brecha de la vía
+/// T): an explicit `BLUESTAR_DEPOT_ENGINE` always wins; without it,
+/// the sidecar staged beside the executable is used when it exists
+/// (`beside_exists`, checked by the caller on disk), so a Setup or
+/// portable install finds its engine with no environment setup.
+/// Neither configured nor staged means `None` and depot downloads
+/// keep answering `not_ported`, never a guessed program.
+pub fn resolve_engine_program(
+    configured: Option<str>,
+    beside_candidate: Option<str>,
+    beside_exists: bool,
+) -> Option<str> {
+    if configured is .Some(value) && value.trim().len() > 0 {
+        return .Some(value.clone())
+    }
+    if !beside_exists {
+        return .None
+    }
+    beside_candidate.clone()
+}
+
 /// What the progress callback asks the supervisor to do next.
 @derive(Copy, Eq, Show)
 pub enum SidecarControl {
@@ -878,6 +940,31 @@ pub layer NoProcess: std.sys.Process {
         let _ = code
         ()
     }
+}
+
+test "engine resolution: env wins, beside-exe fallback, no cwd guess" {
+    let linux_candidate = beside_exe_candidate(
+        .Some("/opt/bluestar/bluestar"), "/", false)
+    assert linux_candidate == .Some("/opt/bluestar/DepotDownloaderMod")
+    assert beside_exe_candidate(
+        .Some("C:\\Program Files\\BlueStar\\BlueStar.exe"), "\\", true,
+    ) == .Some("C:\\Program Files\\BlueStar\\DepotDownloaderMod.exe")
+    // Explicit configuration always wins, even over a staged sidecar.
+    assert resolve_engine_program(
+        .Some("/opt/engine/custom"), linux_candidate, true,
+    ) == .Some("/opt/engine/custom")
+    // No env (or blank env): the staged sidecar is the fallback.
+    assert resolve_engine_program(.None, linux_candidate, true)
+        == linux_candidate
+    assert resolve_engine_program(.Some("  "), linux_candidate, true)
+        == linux_candidate
+    // Not staged on disk: no program, depot stays not_ported.
+    assert resolve_engine_program(.None, linux_candidate, false) is .None
+    // Bare executable name: never resolve against the cwd.
+    assert beside_exe_candidate(.Some("bluestar"), "/", false) is .None
+    assert beside_exe_candidate(.None, "/", false) is .None
+    assert beside_exe_candidate(.Some("/bluestar"), "/", false)
+        == .Some("/DepotDownloaderMod")
 }
 
 test "progress lines parse, stray lines are ignored" {

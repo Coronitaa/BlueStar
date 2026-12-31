@@ -147,6 +147,7 @@ pub enum Control {
     ApiKeys
     ModApiKeys
     CacheCleanup
+    BluActivation
 }
 
 pub fn Control.id(control: Control) -> str {
@@ -184,6 +185,7 @@ pub fn Control.id(control: Control) -> str {
         .ApiKeys => "api_keys"
         .ModApiKeys => "mod_api_keys"
         .CacheCleanup => "cache_cleanup"
+        .BluActivation => "blu_activation"
     }
 }
 
@@ -199,6 +201,7 @@ pub fn controls(section: Section) -> Vec<Control> {
             .CheckRequirementsOnStartup,
         ]
         .Appearance => [
+            .BluActivation,
             .Layout,
             .Style,
             .Accent,
@@ -316,6 +319,11 @@ pub enum Msg {
 pub struct State {
     pub settings: bluestar.storage.SettingsRecord = bluestar.storage.default_settings()
     pub member: bool = false
+    /// Full BLU membership for the activation row status; `member`
+    /// stays the appearance gate. Synced by Home on activation,
+    /// renewal and verify results.
+    pub membership: bluestar.core.blu.BluMembership =
+        bluestar.core.blu.BluMembership.none()
     pub language: str = "en"
     pub strings: bluestar.i18n.localization.StringTable =
         bluestar.i18n.localization.StringTable { keys: [], en: [], es: [] }
@@ -533,6 +541,7 @@ pub fn control_msg(control: Control, reverse: bool) -> Msg {
         .ApiKeys => .HostAction { action: "edit_api_keys" }
         .ModApiKeys => .HostAction { action: "edit_mod_api_keys" }
         .CacheCleanup => .HostAction { action: "clear_cache" }
+        .BluActivation => .HostAction { action: "blu_activation" }
         _ => .Back
     }
 }
@@ -591,6 +600,23 @@ pub fn control_label(s: State, control: Control) -> str {
         .ApiKeys => t(s, "String_ApiConfigHeader")
         .ModApiKeys => t(s, "String_ModApiKeysHeader")
         .CacheCleanup => t(s, "String_CacheCleanupTitle")
+        .BluActivation => t_or(s, "String_BluTitle", "BLU")
+    }
+}
+
+/// BLU row status, `BluCardViewModel.Refresh` in .NET: slot-lost
+/// wins over the token state.
+pub fn blu_status_label(s: State) -> str {
+    if s.membership.slot_lost {
+        return t_or(s, "String_BluErrorSlotLost", "BLU slot lost")
+    }
+    match s.membership.state {
+        .Active => t_or(s, "String_BluStatusActive", "BLU active")
+        .Expired => t_or(s, "String_BluStatusExpired", "BLU expired")
+        .WrongDevice => t_or(s, "String_BluStatusWrongDevice", "Wrong device")
+        .Invalid => t_or(s, "String_BluStatusInvalid", "Invalid licence")
+        .ClockWrong => t_or(s, "String_BluStatusClockWrong", "Clock is wrong")
+        .None => t_or(s, "String_BluStatusNone", "No BLU membership")
     }
 }
 
@@ -841,6 +867,7 @@ pub fn control_value(s: State, control: Control) -> str {
             "${count}/5"
         }
         .CacheCleanup => fb(s, "Host action", "Acción del anfitrión")
+        .BluActivation => blu_status_label(s)
         _ => ""
     }
 }
@@ -1531,7 +1558,11 @@ test "settings gui renders sections and locked BLU appearance" {
             .child("title"),
     ) == "Application Settings, text"
     assert w.slab.v.decl.len() > 30
-    assert controls(.Appearance).len() == 7
+    assert controls(.Appearance).len() == 8
+    assert controls(.Appearance)[0] == .BluActivation
+    assert control_msg(.BluActivation, false)
+        == .HostAction { action: "blu_activation" }
+    assert control_value(s, .BluActivation).len() > 0
     assert control_locked(s, .Style)
     assert !control_locked(s, .Animations)
     let _ = dispatch(mut w, mut s, .SelectSection(.Appearance), mut shell)

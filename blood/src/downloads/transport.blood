@@ -29,6 +29,10 @@ priv fn transport_error(message: str) -> TransportError {
 pub struct FetchResult {
     pub status: u64
     pub body: Vec<u8>
+    /// Raw `Retry-After` response header, when sent. The one header
+    /// buffered callers need (BLU refresh backoff); other headers stay
+    /// inside the transport.
+    pub retry_after: Option<str> = .None
 }
 
 /// Body as UTF-8 text; invalid UTF-8 is an error, never lossy.
@@ -85,6 +89,7 @@ pub fn execute_spec(
         .Ok(response) => FetchResult {
             status: response.status.to_u64(),
             body: response.body.clone(),
+            retry_after: response.headers.get("retry-after"),
         }
         .Err(error) => fail transport_error(error.describe())
     }
@@ -120,6 +125,7 @@ pub fn execute_spec_limited(
         .Ok(response) => FetchResult {
             status: response.status.to_u64(),
             body: response.body.clone(),
+            retry_after: response.headers.get("retry-after"),
         }
         .Err(error) => fail transport_error(error.describe())
     }

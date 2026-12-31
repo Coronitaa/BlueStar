@@ -78,8 +78,8 @@ consumidores, no de su código.
 | Catálogo SQLite + búsqueda | `Catalog/*` 2.855, `catalog.db` WAL/FTS | verificado (lectura) | Lector Blood read-only sobre `bsqlite` directo (`blood/src/catalog/`): metadata, get-by-id, search 3 etapas, query facetada filtros/11 sorts. Compatibilidad de archivo probada en ambos sentidos contra .NET/SQLite C (incl. WAL sin checkpoint). Sustituciones: `rank`→`bm25(apps_fts)`, UDF `bs_released`→filtro Blood, FTS rebuild→drop+recreate+populate. Gate oráculo .NET 21/21 byte a byte |
 | CatalogBuilder (herramienta interna) | cáscara 390 líneas + pipeline `Infrastructure/Catalog/*` | verificado (offline + cableado en vivo, vía F) | Generador Blood `bluestar.catalog_builder.main`, mismos flags/assets: `--from-existing --no-enrich` completo y `--community-stats-only` sin bases; gate vs generador .NET misma semilla 24/24 lógico, DB Blood legible por `LocalCatalogRepository` .NET. Cableado en vivo (vía F): ingesta GetAppList paginada con guardas anti-truncado, enriquecimiento GetItems lotes 100 con retry y `--enrich-limit`, community-stats fetch con anti-vacío/deltas; corrida temporal sobre semilla fixture (52 apps) empaquetó baseline y el enriquecimiento real quedó bloqueado por la política de red de la VM sin empaquetar parcial. PICS/SteamKit2 sigue brecha: sin semilla + enriquecer = exit 1 honesto; con semilla las specs sobreviven por COALESCE. Workflows actualizados en `docs/ci/catalog-sync.yml` y `docs/ci/community-stats-sync.yml` sin activar (conector 403); corte real con aprobación de Valen |
 | CLI (55 comandos, `--json`, REPL, dry-run/yes) | `Infrastructure/Cli/*` 2.156, `docs/CLI.md` | verificado (esqueleto + lectura + downloads + slice 10 A/B) | `help`/`version`/`doctor` reales + lectura real sobre storage: `instances list/show`, `depots list`, `dlc list`, `settings show` (secretos redactados), con paridad byte a byte 15/15 y JSON semántica 13/13 contra el CLI .NET (gate blood-anything con oráculo .NET). Catálogo local real: `catalog search/show/explore` sobre `catalog.db` (divergencia: el CLI .NET catalog es online Steam; `suggest/metadata/dlc/events/tags` siguen `not_ported`). Slice 10 vía A: `emulator`/`dlc`/`mods`/`blu`/`shortcuts`/`launch`/`kill` conectados con `--yes`/`--dry-run` (gate vs oráculo .NET: 12 comandos, exits/códigos/campos núcleo idénticos; Blood agrega campos aditivos y ordena emulator options canónico vs ranking .NET). Vía B: `instances launch` real (dry-run paridad, `--wait` supervisado, sin wait detached), `instances kill` paridad proceso fresco, `engine detect` y `prerequisites check` (Linux) reales. El resto sigue `not_ported` exit 1, nunca éxito falso; verificación del CLI ya integrado A+B pendiente |
-| BLU (membresía, activación, licencia) | `BluMembershipService`, `BluActivationService`, `blu.lic` | verificado (gate/estados + offline slice 10) | Gate de mods en servicios (hoy vive en VM/CLI: al portar baja a servicios) con verificación offline de `blu.lic` (ECDSA P-256 puro, fixture efímero). Código solo por stdin/env, nunca argumento. BLU Active en Windows espera machine-id FFI; en Linux `None` como .NET hoy |
-| Mods + Workshop + Thunderstore/CurseForge/Nexus/mod.io | `Mods/*` 9.658, `Workshop/*` 2.288 | verificado (local + online, vía F) | Gate BLU en servicio con verificación offline de `blu.lic` (ECDSA P-256 puro, fixture efímero); ledger writer byte a byte; install/toggle/uninstall/update local archivo/carpeta/zip con placement reducido, conflicto y rollback. Online (vía F, `services/mods_online.blood`): Thunderstore completo público, CurseForge con clave, Nexus nxm/metadata, Workshop metadata + descarga CDN con marcador, loaders BepInEx/UE4SS parsers GitHub, validación de claves, GameModPathResolver reducido, modpacks como servicio, download+install tras gate con ledger source real; CLI `mods search|communities` y `workshop info|support` reales. Brechas: Workshop depot/SteamCMD (motor), dependencias Thunderstore registradas no instaladas, mod.io no existe en .NET (feature nueva), WebView Nexus/Workshop del head; BLU Active en Windows espera machine-id FFI, en Linux `None` como .NET hoy |
+| BLU (membresía, activación, licencia) | `BluMembershipService`, `BluActivationService`, `blu.lic` | verificado (gate/estados + offline slice 10 + activación vía S, stub) | Gate de mods en servicios con verificación offline de `blu.lic` (ECDSA P-256 puro, fixture efímero). Vía S: servicio completo en `blood/src/services/blu_activation.blood` — POST JSON `{code,device}` (+`refresh:true`), endpoint env `BLUESTAR_BLU_ACTIVATE_URL` (inválida = sin fallback → Offline) o bundled `bluActivateUrl`, UA `BlueStar`, timeout 15 s, cap 4096, sin redirects, body manda sobre status, errores unknown/slot_lost/expired/revoked, token verificado offline antes de guardar, backoff transitorio 429/5xx en refresh (Retry-After clamp [5 min, 24 h], cuota 1 h, resto 15 min) con single-flight; writer atómico `blu.lic` 5 líneas ASCII (temp+rename durable, 10 reintentos, no pisa si cambió código+token, revoked borra, slot_lost preserva); machine-id Windows por shim C propio `blood/native/machineid/` (MachineGuid registry 64-bit + SMBIOS RSMB, Wine `linux|`), Linux `None` como .NET; cableado CLI `blu activate` (stdin/env, nunca argv) y `blu verify` con reactor estricto (HTTPS, sin IPs privadas), diálogo GUI + fila Settings (estado, verify con cooldown 30 min) y renovación al arranque si Expired o edad ≥48 h. Divergencias: endpoint solo HTTPS (en .NET cualquier URI absoluta), licencia 0600, clave bundled vía `BLUESTAR_SECRETS_KEY` hasta que packaging la embeba como AssemblyMetadata. Brechas: build+run Windows real (shim/IR sí, runtime no), activación contra endpoint real sin probar (solo stub con clave efímera), en Linux activación responde ServerError como .NET |
+| Mods + Workshop + Thunderstore/CurseForge/Nexus/mod.io | `Mods/*` 9.658, `Workshop/*` 2.288 | verificado (local + online, vía F) | Gate BLU en servicio con verificación offline de `blu.lic` (ECDSA P-256 puro, fixture efímero); ledger writer byte a byte; install/toggle/uninstall/update local archivo/carpeta/zip con placement reducido, conflicto y rollback. Online (vía F, `services/mods_online.blood`): Thunderstore completo público, CurseForge con clave, Nexus nxm/metadata, Workshop metadata + descarga CDN con marcador, loaders BepInEx/UE4SS parsers GitHub, validación de claves, GameModPathResolver reducido, modpacks como servicio, download+install tras gate con ledger source real; CLI `mods search|communities` y `workshop info|support` reales. Brechas: Workshop depot/SteamCMD (motor), dependencias Thunderstore registradas no instaladas, mod.io no existe en .NET (feature nueva), WebView Nexus/Workshop del head; BLU Active en Windows vía machine-id FFI (vía S, runtime sin verificar), en Linux `None` como .NET hoy |
 | Emulador/ReFix + perfiles/saves | `Emulators/*` 4.320 + scripts `tools/` | verificado (archivos + plan de suite, vía F) | Deploy/switch/uninstall reducido sobre archivos con payload fixture, sanitización sin shortcuts ni elevación, status heurístico; los scripts/binarios Windows x86/x64 reales se empaquetan, no se reescriben en Blood. `services/refix_suite.blood` (vía F): snapshot+detect puro, SuitePlan tipado deploy/uninstall/switch con pasos externos Windows declarativos (SteamStub/IL/firewall, nunca ejecutados acá), manifiesto de payload con SHA-256 y cache content-addressed, perfiles/saves UTF-16 con swap transaccional y ZIP con manifiesto validado anti-traversal. Brechas: ejecución de pasos externos en Windows, deploy completo por engine sobre el plan, update de suite transaccional |
 | Import DLCs | `CreamInstallerService` 688 + disclaimer | verificado (slice 10 A; nombre/disclaimer/gate) | Nombre y disclaimer EN/ES exactos y gate; install nativo Smoke/Cream + camino ini con ReFix, configs byte a byte, uninstall restaura y apaga bypass (corrección del histórico); scripts sin shortcuts ni elevación, Win+Linux, operaciones entrelazadas. Brechas: descarga de payloads y XStore/Scream pendientes |
 | Shortcuts/playtime Steam | `ShortcutHelper` ~1.500, `shortcuts.vdf` binario, COM .lnk | verificado (VDF, slice 10 A) | Parser/writer binario byte-idéntico, upsert sin duplicar preservando appid/LastPlayTime/tags, multi-perfil, dry-run; playtime de sesión con checkpoint 60 s (vía B, ver Launcher). Brechas: .lnk COM solo Windows (FFI)/registry/artwork download y persistencia completa de playtime pendientes |
@@ -582,3 +582,157 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     cada vía (ejecución host de superficies/picker Windows,
     BLU sin endpoint, egress Blood en VM, runtime WebView2,
     build+run arm64/Windows, paridad pixel/animaciones BLU).
+
+23. Vía R ejecución host de superficies (2026-12-31, sobre
+    af434cd): los requests de Detail que la vía P dejaba como
+    notices `host_required` ahora se ejecutan en el executor
+    (`surface_queue`/`SurfaceResult` en gui/main, resultados
+    aplicados como `HostResult`/`SetBrowserResults` con snapshot
+    de modpacks refrescado). Servicios nuevos:
+    `services/host_archive` (ZIP modpack import/export con gate
+    BLU, límites y anti zip-slip; export de instancia streaming
+    con writer ZIP stored propio por chunks + ZIP64, exclusiones
+    cache/logs, symlinks salteados, progreso/cancelación,
+    atómico), `services/host_desktop` (.desktop Linux con
+    quoting freedesktop, .lnk Windows MS-SHLLINK mínimo puro,
+    picker Linux zenity/kdialog + Windows PowerShell WinForms
+    incl. SaveFileDialog con literales anti-inyección, update
+    check real para el banner) y `services/host_mods`
+    (búsqueda/instalación online despachando a los servicios
+    existentes: Thunderstore y CurseForge reales, Workshop por
+    id/URL, Nexus manual nxm con clave; pause-all/cancel sobre
+    la Queue real). Cableado: modpack
+    save/apply/default/delete/import/export/draft-import,
+    browser search/load-more/install/manual, export instancia
+    con INI extra, shortcuts desktop/start-menu/Steam (VDF),
+    restart Steam `-shutdown`, ejecutable persistido
+    (`executablePath`), picker por OS en el host de diálogos,
+    banner de update poblado por check real al arrancar (sin
+    fixtures), pause-all y cancel de tarea del flyout sobre la
+    Queue. Brechas: update download/apply sigue sin existir
+    (banner ofrece, apply es brecha nombrada); .lnk mínimo sin
+    IDList nunca abierto por un shell Windows real; bit
+    ejecutable .desktop sin chmod en la API Fs (declarado en el
+    resultado); API keys solo desde entorno
+    (`BLUESTAR_CURSEFORGE_API_KEY`/`BLUESTAR_NEXUSMODS_API_KEY`,
+    settings guarda solo flags; claves personales en secure
+    storage pendientes); Nexus sin búsqueda (manual honesto),
+    Workshop sin búsqueda de texto (id/URL), nxm crudo nunca
+    viaja por la GUI; export instancia sin compresión y doble
+    lectura por archivo (CRC + copia); arm64/Windows solo IR.
+
+24. Vía S BLU (2026-12-31, sobre integración O+P+Q fe01409):
+    activación completa según `BluActivationService`/
+    `BluMembershipService` .NET. Servicio nuevo
+    `blood/src/services/blu_activation.blood`: POST JSON
+    `{code,device}` (+`refresh:true`), endpoint env
+    `BLUESTAR_BLU_ACTIVATE_URL` sin fallback si es inválida o
+    bundled `bluActivateUrl`, UA `BlueStar`, timeout 15 s, cap
+    4096, redirects a cero para este request, body manda sobre
+    status, errores unknown/slot_lost/expired/revoked, token
+    verificado offline (ECDSA P-256) antes de guardar,
+    ClockWrong si el token fresco ya venció o viene del futuro;
+    refresh solo Active/Expired debido (Expired o edad ≥48 h) o
+    forzado, revoked borra, slot_lost preserva token/lastSeen/
+    slots y marca flag, no pisa si ReFix cambió código+token
+    durante el request; backoff transitorio 429/5xx solo en
+    refresh (Retry-After delta/fecha HTTP clamp [5 min, 24 h],
+    cuota 1 h, resto 15 min) + single-flight (anidado = Offline,
+    el executor Blood es sincrónico). Writer `blu.lic` atómico
+    5 líneas ASCII `\n` (temp hermano + rename durable, 0600,
+    10 reintentos × 50 ms). Machine-id Windows por shim C propio
+    `blood/native/machineid/` (MachineGuid registry vista 64-bit
+    + SMBIOS RSMB hex, Wine `linux|` desde `Z:\etc\machine-id`;
+    stub honesto fuera de Windows, símbolos en `package.blood`),
+    ensamblado/parseo UUID en Blood; Linux `None` como .NET.
+    Cableado: `resolve_blu` con machine-id real, CLI
+    `blu activate` (stdin/env, nunca argv, scrub en estado GUI)
+    y `blu verify` con reactor estricto (HTTPS, sin IPs
+    privadas; downloads conserva el suyo), diálogo GUI Effect
+    `blu_activation` ejecutado en host con membresía fresca
+    aplicada a pill/tema/Settings/Detail, fila BLU en Settings
+    Apariencia (estado + verify forzado con cooldown 30 min al
+    abrir, como expandir la tarjeta .NET) y renovación al
+    arranque en el executor. Transporte expone `Retry-After`.
+    Divergencias nombradas: endpoint solo HTTPS sin userinfo
+    (en .NET cualquier URI absoluta), clave bundled por env
+    `BLUESTAR_SECRETS_KEY` hasta que packaging la embeba,
+    licencia 0600. Evidencia: check ok, suite 529/529 (una
+    corrida previa 528/529 por un flaky de timing de launcher
+    ya conocido, verde aislado y en la corrida final; 8 tests
+    nuevos BLU con clave efímera y
+    transporte stub: activación ok/errores/offline, writer byte
+    a byte, refresh slot_lost/revoked, backoff), lint exit 0
+    con 417 advices (los preexistentes), IR `bluestar.main`
+    linux-arm64 y windows-x64 278 shards c/u (TU Windows del
+    shim seleccionada en el IR Windows, stub en arm64; TU
+    Windows además compila con headers falsos en VM, sin
+    mingw). Brechas: build+run Windows real y activación
+    contra endpoint real sin verificar; en Linux `blu activate`
+    responde ServerError como .NET.
+
+25. Vía T packaging/CI readiness (2026-12-31, sobre af434cd):
+    CI sin activar endurecida en `docs/ci/` (actions pineadas
+    por SHA verificado, motor Rust pineado a 75969cf,
+    checksums fail-closed de instaladores Blood/appimagetool,
+    concurrency+timeout-minutes, fix del bug `set -e` de
+    community-stats-sync que volvía código muerto el skip por
+    snapshot vacío, headers coherentes y `docs/ci/README.md`
+    con activación paso a paso de menor a mayor riesgo; ojo:
+    el hash actual de install.sh difiere del auditado el
+    2026-12-30, upstream lo rotó y falta re-auditar el script
+    nuevo antes de activar). Packaging: orden fijo motor →
+    `blood/native/<target>/` → `blood build` → stage en
+    package-linux/windows, guarda de árbol limpio con mensaje
+    claro, licencias siempre (GPL-3 del motor también con
+    `--engine-bin`; wgpu/WebView2Loader como aviso honesto
+    `notice-only` + `--strict-licenses` hasta vendorizar
+    textos completos), WebView2Loader.dll junto al exe,
+    reproducibilidad SOURCE_DATE_EPOCH (tar.gz idéntico en
+    dos corridas) y SHA256SUMS solo de la corrida. Diseño
+    Windows en `docs/PACKAGING_WINDOWS.md`: Inno primario
+    con mismo AppId, stage compartido portable+Setup,
+    Evergreen/Fixed, MSIX solo Store, firma y assets
+    compatibles con el updater existente; brecha de código
+    detectada: el sidecar solo se resuelve por
+    `BLUESTAR_DEPOT_ENGINE`, sin resolución junto al exe.
+    Evidencia: check ok, suite 520/521 con el flaky de
+    launcher conocido verde aislado 1/1 (sin cambios de
+    código Blood en esta vía), lint exit 0 solo advices, IR
+    linux-arm64/windows-x64 278 shards c/u, YAML parsean,
+    dry-runs y reproducibilidad verificados. Brechas:
+    ningún workflow corrió en GitHub (sin activar), textos
+    completos de licencias wgpu/WebView2Loader sin
+    vendorizar, copia plana en `blood/native/` hasta que
+    package.blood declare lib_dirs por target, .ps1 sin
+    ejecutar (sin pwsh/Windows), dumpbin/ACL/firma y
+    verificación Windows real pendientes.
+
+26. Integración R+S+T (2026-12-31, sobre af434cd): merge de
+    ejecución host de superficies (R 46e34ec), activación BLU
+    (S 5efa9f6) y packaging/CI readiness (T b4a2483). Solapes
+    en gui/main (campos `surface_queue`/`env_snapshot`/update
+    de R y `blu_config`/`blu_state`/renovación de S conviven en
+    `ExecutorBox`; structs `SurfaceJob`/`SurfaceResult` tras el
+    cierre), gui/home (pause-all/cancel de R y
+    `apply_membership`/scrub del código BLU de S) y esta
+    cronología (R=23, S=24, T=25, sin perder filas); el resto
+    auto-mergeó. Ajuste semántico de la integración, cerrando
+    la brecha que detectó T: el sidecar Rust se resuelve junto
+    al ejecutable (`DepotDownloaderMod[.exe]` staged por
+    packaging/Setup, chequeado en disco, nunca contra el cwd)
+    cuando `BLUESTAR_DEPOT_ENGINE` no está seteada, y la env
+    var sigue ganando (`depot_sidecar.resolve_engine_program`
+    + `beside_exe_candidate`, cableado en `main.blood`, test
+    nuevo; mensajes de CLI/runner y docs de packaging
+    actualizados). Evidencia del árbol integrado: check ok,
+    suite 560/560 en la corrida completa (521 base + 30 R +
+    8 S + 1 sidecar), lint exit 0 solo advices, IR
+    `bluestar.main` linux-arm64 y windows-x64 278 shards c/u.
+    Brechas: las de cada vía (update download/apply, .lnk sin
+    shell Windows real, claves personales en secure storage,
+    activación BLU contra endpoint real y build+run Windows/
+    arm64 sin verificar, workflows `docs/ci/` sin activar y
+    hash de install.sh por re-auditar, licencias
+    wgpu/WebView2Loader sin texto completo, paridad
+    pixel/animaciones BLU).

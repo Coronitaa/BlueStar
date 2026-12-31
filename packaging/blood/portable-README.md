@@ -12,8 +12,14 @@ usuario salvo que vos lo pidas.
   proceso sidecar para descargas. Debe quedar junto al binario principal.
 - `lib/` + `include/` (si están) — librería FFI del motor y su header C,
   para integración en proceso; el uso normal no los necesita.
-- `LICENSE` — GPL-3.0 (BlueStar). `LICENSE-DepotDownloaderMod` — licencia
-  del motor.
+- `WebView2Loader.dll` (solo Windows, si está) — loader del runtime
+  Microsoft Edge WebView2; debe quedar junto al binario principal.
+- `LICENSE` — GPL-3.0 (BlueStar). `LICENSE-DepotDownloaderMod` — GPL-3.0
+  del motor (viaja siempre que el motor está incluido).
+  `LICENSE-wgpu-native.md` — aviso de licencia de wgpu-native
+  (MIT OR Apache-2.0) y, en Windows, `LICENSE-WebView2Loader.md` —
+  aviso BSD-3-Clause del loader; los textos completos de terceros, si
+  están, van en `licenses/`.
 - `SHA256SUMS` — checksums SHA-256 de los archivos del paquete.
 - `VERSION` — versión, plataforma y procedencia de esta build.
 

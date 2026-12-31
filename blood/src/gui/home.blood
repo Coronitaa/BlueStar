@@ -249,6 +249,7 @@ pub fn new_state_with_data(
         state.strings, state.language, state.theme,
     )
     state.settings_state = bluestar.gui.settings.new_state(settings, member, state.strings)
+    state.settings_state.membership = membership.clone()
     state.explore_state = bluestar.gui.explore.with_shell(
         catalog_apps, [], state.strings, state.language, state.theme, settings)
     for card in state.cards {
@@ -558,6 +559,28 @@ priv fn open_dialog(mut s: State, dialog: bluestar.gui.dialogs.Dialog) {
     let _ = bluestar.gui.dialogs.open(mut s.dialog, dialog)
 }
 
+/// Aplica una membresía BLU recién resuelta (activación, renovación
+/// o verify del host): pill, tema efectivo, Settings y Detail quedan
+/// en sincronía, como `AppearanceService.NotifyMembership` en .NET.
+pub fn apply_membership(
+    mut s: State,
+    membership: bluestar.core.blu.BluMembership,
+) {
+    s.membership = membership.clone()
+    s.member = membership.is_active()
+    s.theme = bluestar.gui.library.resolve_theme(
+        s.settings_state.settings, s.member)
+    s.settings_state.membership = membership.clone()
+    let settings_now = s.settings_state.settings.clone()
+    let member_now = s.member
+    let _ = bluestar.gui.settings.refresh(
+        mut s.settings_state, settings_now, member_now)
+    s.detail.membership = membership.clone()
+    s.dialog.theme = s.theme.clone()
+    s.detail.dialog.theme = s.theme.clone()
+    s.explore_state.theme = s.theme.clone()
+}
+
 /// Interpreta el resultado modal del shell: fuente de importación
 /// (ZIP/carpeta encadenan el picker host en la pila), eliminar
 /// confirmado como efecto host honesto + toast, picker resuelto.
@@ -565,6 +588,16 @@ priv fn apply_dialog(mut s: State, move msg: bluestar.gui.dialogs.Msg) {
     let effect = bluestar.gui.dialogs.on(mut s.dialog, move msg)
     if effect.confirmed && effect.code.starts_with("host_required") {
         s.host_effects.push(effect.clone())
+    }
+    if effect.kind == "blu_activation" {
+        // The code now lives only in the queued host effect; scrub
+        // every other copy from dialog state.
+        s.dialog.last_effect.value = ""
+        for i in 0..s.dialog.stack.len() {
+            if s.dialog.stack[i].kind == .BluActivation {
+                s.dialog.stack[i].input_value = ""
+            }
+        }
     }
     if effect.kind == "file_picker" && effect.code.starts_with("host_required") {
         s.host_effects.push(effect.clone())
@@ -924,19 +957,46 @@ priv fn apply_surfaces(mut s: State, move msg: bluestar.gui.surfaces.Msg) {
                         s.notice = "${t_or(s, "String_PaletteBigPictureTitle", "Big Picture")}: host_required"
                     }
                     .PauseDownloads => {
-                        if s.detail.present {
-                            let ok = s.detail.queue.pause(s.detail.record.id)
-                            s.notice = if ok {
-                                t(s, "String_Pause")
-                            } else {
-                                "${t_or(s, "String_PauseAllDownloads", "Pause all downloads")}: host_required"
-                            }
+                        // Vía R: pause every pausable job in the
+                        // real Queue, not just the open Detail one.
+                        let paused = if s.detail.present {
+                            bluestar.services.host_mods.pause_all(
+                                mut s.detail.queue,
+                            )
                         } else {
-                            s.notice = "${t_or(s, "String_PauseAllDownloads", "Pause all downloads")}: host_required"
+                            0
                         }
+                        s.notice = if paused > 0 {
+                            "${t_or(s, "String_PauseAllDownloads", "Pause all downloads")}: ${paused}"
+                        } else {
+                            t_or(s, "String_NoActiveTasks", "No active tasks")
+                        }
+                        sync_tasks(mut s)
                     }
                 }
             }
+        }
+        "cancel_task" => {
+            // Vía R: cancel on the real Queue; a synthesized card
+            // task without a job says so instead of faking it.
+            if s.detail.present {
+                let outcome = bluestar.services.host_mods.cancel_task(
+                    mut s.detail.queue, effect.value,
+                    s.detail.record.updated_at.clone(),
+                )
+                s.notice = if outcome.ok {
+                    "${t(s, "String_Cancel")}: ${effect.message}"
+                } else {
+                    "${effect.message}: ${outcome.code}"
+                }
+                if outcome.ok && s.detail.record.id == effect.value
+                    && s.detail.record.status_code == 1 {
+                    s.detail.record.status_code = 0
+                }
+            } else {
+                s.notice = "${effect.message}: not_found"
+            }
+            sync_tasks(mut s)
         }
         "menu_pick" => {
             match effect.menu_kind {
@@ -1038,9 +1098,6 @@ priv fn apply_surfaces(mut s: State, move msg: bluestar.gui.surfaces.Msg) {
             if effect.group_name.len() > 0 {
                 s.notice = effect.group_name.clone()
             }
-        }
-        "cancel_task" => {
-            s.notice = "${effect.message}: host_required"
         }
         "update_install_now" | "update_after_downloads" => {
             s.notice = "${effect.value}: host_required"
@@ -2205,7 +2262,33 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                     .BlockedBlu { control: _, attempted: _ } => {
                         s.notice = s.settings_state.notice.clone()
                     }
-                    .HostRequired { action } => { s.notice = action.clone() }
+                    .HostRequired { action } => {
+                        if action == "blu_activation" {
+                            // Settings BLU row: open the activation
+                            // dialog and ask the host to verify the
+                            // saved licence (30 min cooldown there),
+                            // like expanding the BLU card in .NET.
+                            s.settings_state.notice = ""
+                            open_dialog(
+                                mut s,
+                                bluestar.gui.dialogs.blu_activation_dialog(),
+                            )
+                            s.host_effects.push(bluestar.gui.dialogs.Effect {
+                                kind: "blu_verify",
+                                target: "",
+                                confirmed: true,
+                                ok: false,
+                                code: "host_required",
+                                message: "",
+                                value: "",
+                                path: "",
+                                checked: false,
+                                selected: [],
+                            })
+                        } else {
+                            s.notice = action.clone()
+                        }
+                    }
                     .Back => { s.screen = .Home }
                 }
             }

@@ -179,7 +179,8 @@ them.
   changes the reported shape; `--progress` prints the .NET progress
   lines to stderr). Steam depot instances run through the bounded
   Rust sidecar (`depot_sidecar`) when `BLUESTAR_DEPOT_ENGINE` is
-  configured: public depots resolve over the engine's anonymous
+  configured or the `DepotDownloaderMod[.exe]` sidecar staged
+  beside the executable exists (the env var wins): public depots resolve over the engine's anonymous
   Steam CM session (PICS, depot key, manifest request code, CDN
   discovery), while `BLUESTAR_DEPOT_MANIFEST_FILE`, `DDM_CDN_BASE`
   and `DDM_DEPOT_KEY` (into a 0600 keys file, never argv) remain

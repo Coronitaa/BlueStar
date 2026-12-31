@@ -1,0 +1,117 @@
+# CI de la migración a Blood — workflows sin activar
+
+Los cuatro workflows de esta carpeta **no están activos**: viven en
+`docs/ci/` a propósito y GitHub no los ejecuta desde acá. Activarlos es
+copiarlos a `.github/workflows/`, y eso es decisión explícita de Valen
+(el conector de GitHub tampoco puede crear archivos de workflow: 403
+«Resource not accessible by integration», ver `docs/BLOOD_MIGRATION.md`).
+
+## Qué hace cada uno
+
+| Archivo | Qué corre | ¿Publica algo? |
+|---|---|---|
+| `blood-migration.yml` | `blood check/test/lint/build` + smoke en Linux x64 y arm64; Windows x64 experimental (`continue-on-error`) | No. `contents: read` |
+| `package-blood.yml` | Empaqueta portables linux-x64, linux-arm64 (tar.gz + AppImage) y win-x64 experimental (zip), con el motor Rust pineado | No crea releases; sube artefactos del run. `contents: read`. **Ojo: al activarlo, cualquier push de tag `v*` dispara el empaquetado** |
+| `catalog-sync.yml` | Genera el snapshot del catálogo Steam con el generador Blood y lo sube a la release `catalog-latest` de `Coronitaa/BlueStar-Catalog` | **Sí, automático**: cron domingo 04:00 UTC, `contents: write` |
+| `community-stats-sync.yml` | Genera `community-stats.json` y lo sube a la misma release `catalog-latest` | **Sí, automático**: cron diario 06:00 UTC, `contents: write` |
+
+## Riesgos antes de activar
+
+- **Catalog/community encienden publicación automática.** En cuanto el
+  archivo está en `.github/workflows/` en la **rama default**, el cron
+  empieza a publicar sin que nadie apriete nada. Si el workflow .NET
+  equivalente sigue activo, los dos van a pisarse la misma release
+  `catalog-latest`: desactivar/borrar el .NET en el mismo cambio.
+- **El cron solo corre desde la rama default del repo.** Copiar estos
+  archivos a una rama feature no programa nada; y `workflow_dispatch`
+  solo aparece en la UI si el archivo existe en la rama default (después
+  sí se puede elegir otra rama para correrlo).
+- **Brecha PICS (catálogo):** según `docs/BLOOD_MIGRATION.md`, el
+  cableado en vivo (GetAppList/GetItems/community-stats, vía F) está
+  verificado offline/temporal sin publicar, pero PICS/SteamKit2 no está
+  portado: sin semilla + enriquecer, el generador sale con exit 1
+  honesto en vez de publicar incompleto. La primera corrida real en un
+  runner (DNS público) todavía no está probada.
+- **Snapshot vacío (community):** si el fetch devuelve vacío, el paso de
+  publicación lo saltea sin pisar el snapshot bueno (validador exit 2 =
+  skip). No «arreglar» eso sin entenderlo.
+- **Pins que fallan cerrado:** actions pineadas por SHA, motor Rust
+  pineado a un commit, instaladores Blood y appimagetool verificados
+  por SHA-256. Si upstream rota algo, el job falla en vez de ejecutar
+  código nuevo sin auditar. Actualizar un pin es un cambio deliberado:
+  auditar lo nuevo, verificar el hash/SHA contra la fuente oficial y
+  recién ahí editar (ver «Cómo actualizar los pins»).
+
+## Activación paso a paso (para Valen)
+
+Hacerlo de a uno, en este orden (de menor a mayor riesgo):
+
+1. **`blood-migration.yml`** (no publica nada):
+   - Copiar a `.github/workflows/blood-migration.yml` y pushear.
+   - Disparar a mano con *Run workflow* (`workflow_dispatch`) o pushear
+     un cambio en `blood/**` a `feat/blood-migration`.
+   - Esperado: Linux x64/arm64 en verde; Windows puede fallar sin
+     tapar el resto (experimental).
+2. **`package-blood.yml`** (artefactos, sin release):
+   - Copiar a `.github/workflows/package-blood.yml`.
+   - Probar primero con *Run workflow*, **no** con un tag: revisar los
+     artefactos `bluestar-blood-linux-*` / `bluestar-blood-win-x64`.
+   - Recién cuando el portable convenza, dejar que los tags `v*` lo
+     disparen solos.
+3. **`community-stats-sync.yml`** y **`catalog-sync.yml`** (publican):
+   - Antes: confirmar que los secrets existen en el repo:
+     `STEAM_API_KEY` (solo catálogo; o pasarlo como input del dispatch),
+     `BLUESTAR_COMMUNITY_STATS_URL`, `BLUESTAR_RATINGS_URL` y
+     `CATALOG_PUBLISH_TOKEN` (token con permiso de release en
+     `Coronitaa/BlueStar-Catalog`).
+   - En el **mismo cambio**: desactivar o borrar el workflow .NET
+     equivalente en `.github/workflows/`, para que no publiquen los dos.
+   - Copiar el archivo Blood, pushear a la rama default y disparar una
+     corrida manual de prueba **antes** de que llegue el primer cron.
+   - Verificar la release `catalog-latest` en `BlueStar-Catalog`:
+     assets nuevos, fecha/título correctos y que la app lee el snapshot.
+   - Si algo sale mal: *Actions → workflow → ⋯ → Disable workflow*
+     frena el cron al instante; borrar el archivo de
+     `.github/workflows/` lo desactiva del todo. El snapshot anterior
+     se recupera re-subiendo el asset previo a la release.
+
+## Cómo actualizar los pins
+
+- **Actions** (`actions/checkout`, `actions/upload-artifact`,
+  `dtolnay/rust-toolchain`): pineadas por SHA completo con la versión en
+  comentario. Para subir: `git ls-remote https://github.com/<owner>/<repo>.git refs/tags/<tag>`
+  y reemplazar SHA + comentario en los cuatro archivos. Nota: en
+  `dtolnay/rust-toolchain` el pin es el head de la rama `stable` al
+  2026-12-31 y el toolchain se pide con `with: toolchain: stable`; el
+  Rust stable en sí sigue siendo flotante por diseño.
+- **Motor Rust** (`Coronitaa/DepotDownloaderMod`): `ref:` pineado al
+  head de `feat/rust-rewrite` verificado el 2026-12-31
+  (`75969cfcc150aa506b60bc11ad7fbfb704d70ed2`). Para subirlo:
+  `git ls-remote https://github.com/Coronitaa/DepotDownloaderMod.git refs/heads/feat/rust-rewrite`
+  y actualizar ambos jobs de `package-blood.yml`.
+- **Instalador Blood Linux** (`BLOOD_INSTALL_SHA256` en cada workflow):
+  hash de `https://blood-lang.org/install.sh` verificado el 2026-12-31.
+  Si el job empieza a fallar en la verificación, bajar el script nuevo,
+  auditarlo, y solo entonces actualizar el hash en los cuatro archivos.
+  El instalador además verifica el tarball del release contra su
+  `SHA256SUMS.txt` (fail-closed). Ojo: este hash no coincide con el
+  truncado auditado el 2026-12-30 en `docs/BLOOD_MIGRATION.md`
+  (`29e42b57…b526251`): upstream rotó el script entre medio.
+- **Instalador Blood Windows** (`install.ps1`): pineado al commit del
+  tag `v0.0.28` de `anomalyco/blood` con hash verificado el 2026-12-31
+  en el propio paso. Al subir `BLOOD_VERSION`, actualizar URL + hash
+  juntos.
+- **appimagetool**: hashes por arquitectura en la matriz de
+  `package-blood.yml`, del release oficial 1.9.0, verificados el
+  2026-12-31. Al subir la versión, bajar ambos AppImage del release
+  oficial y recalcular `sha256sum`.
+
+## Concurrencia y timeouts
+
+- `blood-migration`: un push nuevo cancela la corrida anterior de la
+  misma rama (solo chequea, no publica). Timeout 30 min Linux / 45
+  Windows.
+- `package-blood`: se encola por ref, no cancela empaquetados. Timeout
+  60 min por job.
+- `catalog-sync` / `community-stats-sync`: se encolan y nunca se
+  cancelan a mitad de una subida. Timeout 60 / 30 min.

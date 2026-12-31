@@ -3,7 +3,8 @@ name: Package Blood portable
 # SIN ACTIVAR: este workflow vive en docs/ci/ a propósito. Para activarlo,
 # copiarlo a .github/workflows/package-blood.yml (decisión de Valen).
 # No toca los workflows existentes ni publica releases: sube los portables
-# como artefactos del run.
+# como artefactos del run. Activación paso a paso en docs/ci/README.md.
+# Ojo: al activarlo, cualquier push de tag v* dispara el empaquetado.
 #
 # Matriz: linux-x64, linux-arm64 (runner arm nativo, sin cross fingido) y
 # windows-x64. Windows arm64 no es target de entrega en Blood 0.x.
@@ -18,8 +19,19 @@ on:
 permissions:
   contents: read
 
+# Una corrida por ref; no cancelar empaquetados a mitad de camino.
+concurrency:
+  group: package-blood-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   BLOOD_VERSION: "0.0.28"
+  # SHA-256 de https://blood-lang.org/install.sh obtenido y verificado
+  # el 2026-12-31. Si upstream rota el instalador, el job falla cerrado:
+  # auditar el script nuevo y actualizar este hash a propósito (ver
+  # docs/ci/README.md). El instalador a su vez verifica el tarball del
+  # release contra su SHA256SUMS.txt (fail-closed).
+  BLOOD_INSTALL_SHA256: "aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e"
 
 jobs:
   linux:
@@ -31,24 +43,37 @@ jobs:
           - arch: x64
             runner: ubuntu-24.04
             appimagetool_arch: x86_64
+            # SHA-256 de appimagetool-x86_64.AppImage 1.9.0, obtenido
+            # del release oficial y verificado el 2026-12-31.
+            appimagetool_sha256: "46fdd785094c7f6e545b61afcfb0f3d98d8eab243f644b4b17698c01d06083d1"
           - arch: arm64
             runner: ubuntu-24.04-arm
             appimagetool_arch: aarch64
+            # SHA-256 de appimagetool-aarch64.AppImage 1.9.0, obtenido
+            # del release oficial y verificado el 2026-12-31.
+            appimagetool_sha256: "04f45ea45b5aa07bb2b071aed9dbf7a5185d3953b11b47358c1311f11ea94a96"
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Checkout depot engine (Rust)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Coronitaa/DepotDownloaderMod
+          # Pin al head de feat/rust-rewrite verificado por ls-remote
+          # el 2026-12-31; subirlo es un cambio deliberado, no flotante.
+          ref: 75969cfcc150aa506b60bc11ad7fbfb704d70ed2
           path: engine
       - name: Install pinned Blood toolchain
         run: |
           curl -fsSL https://blood-lang.org/install.sh -o /tmp/blood-install.sh
+          echo "$BLOOD_INSTALL_SHA256  /tmp/blood-install.sh" | sha256sum -c -
           sh /tmp/blood-install.sh --version "$BLOOD_VERSION" --root "$HOME/.blood-toolchain"
           echo "$HOME/.blood-toolchain/bin" >> "$GITHUB_PATH"
       - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch head, verificado 2026-12-31
+        with:
+          toolchain: stable
       - name: Install AppImage packaging deps
         # appimagetool 1.9 aborta si falta desktop-file-validate.
         run: sudo apt-get update && sudo apt-get install -y desktop-file-utils squashfs-tools
@@ -58,6 +83,7 @@ jobs:
         run: |
           curl -fsSL -o /tmp/appimagetool \
             "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-${{ matrix.appimagetool_arch }}.AppImage"
+          echo "${{ matrix.appimagetool_sha256 }}  /tmp/appimagetool" | sha256sum -c -
           chmod +x /tmp/appimagetool
           echo "APPIMAGETOOL=/tmp/appimagetool" >> "$GITHUB_ENV"
       - name: Package portable (tar.gz + AppImage)
@@ -76,7 +102,7 @@ jobs:
           ./bluestar version --json
           ./bluestar doctor --json
           sha256sum -c SHA256SUMS
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bluestar-blood-linux-${{ matrix.arch }}
           path: |
@@ -89,26 +115,36 @@ jobs:
   windows-x64:
     name: Portable win-x64 (experimental Blood)
     runs-on: windows-latest
+    timeout-minutes: 60
     # Windows es experimental en Blood 0.x (ver docs/ci/blood-migration.yml):
     # que no tape el resultado de Linux hasta que madure.
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 1
       - name: Checkout depot engine (Rust)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: Coronitaa/DepotDownloaderMod
+          # Pin al head de feat/rust-rewrite verificado por ls-remote
+          # el 2026-12-31; subirlo es un cambio deliberado, no flotante.
+          ref: 75969cfcc150aa506b60bc11ad7fbfb704d70ed2
           path: engine
       - name: Install pinned Blood toolchain
         shell: pwsh
         run: |
-          Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile install.ps1
+          # install.ps1 pineado al commit del tag v0.0.28 (no HEAD flotante),
+          # hash verificado el 2026-12-31; falla cerrado si cambia.
+          Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/c3b7430d145ebedb7248e0b92a86780d14c8c211/tools/install/install.ps1 -OutFile install.ps1
+          $actual = (Get-FileHash install.ps1 -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne "f61a2ef0cac6a53b01fede3aec66e14a67085d99371b6b1c7f7e8d3a12a784af") { throw "install.ps1 SHA-256 mismatch: $actual" }
           pwsh -File install.ps1 -Version $env:BLOOD_VERSION -NoPathUpdate
           "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
       - name: Install Rust (stable)
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch head, verificado 2026-12-31
+        with:
+          toolchain: stable
       - name: Package portable (zip)
         shell: pwsh
         env:
@@ -122,7 +158,7 @@ jobs:
           Expand-Archive $zip.FullName -DestinationPath $env:TEMP\smoke
           $dir = Get-ChildItem $env:TEMP\smoke -Directory | Select-Object -First 1
           & (Join-Path $dir.FullName "bluestar.exe") version --json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bluestar-blood-win-x64
           path: |

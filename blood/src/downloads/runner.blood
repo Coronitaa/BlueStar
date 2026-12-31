@@ -708,7 +708,7 @@ needs {
         return settle_fail(
             mut queue, mut store, instance, config, history_before,
             0, 0, 0, false, installed, lines,
-            "Depot engine is not configured (BLUESTAR_DEPOT_ENGINE is required).",
+            "Depot engine is not configured (no DepotDownloaderMod beside the executable and BLUESTAR_DEPOT_ENGINE is not set).",
         )
     }
     let (control, snapshot, printed) = report_progress(

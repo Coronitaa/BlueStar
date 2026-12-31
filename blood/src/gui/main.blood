@@ -22,8 +22,11 @@
 /// Confirmed dialog effects and Detail mutation snapshots drain
 /// through the same mailbox (`host_pump`): delete/uninstall/
 /// cache/wipe/mod/modpack/install-prep/picker execute here, BLU
-/// activation and loader uninstall answer honestly (no service
-/// yet), and `greeting_hour` comes from the host clock.
+/// activation/verify run the real activation service (vía S) and
+/// fold the fresh membership back into the state, loader uninstall
+/// answers honestly, and `greeting_hour` comes from the host clock.
+/// Startup BLU renewal (expired or token age >= 48 h) is queued
+/// once on the executor, like `App.xaml.cs` in .NET.
 ///
 /// The Detail WebView panel is hosted here too: Detail records
 /// open/command requests in its state, this host drains them
@@ -63,6 +66,10 @@ pub struct HostFacts {
     pub app_data: Option<str> = .None
     pub blu: bluestar.core.blu.BluMembership =
         bluestar.core.blu.BluMembership.none()
+    /// BLU activation facts (licence path, machine id, endpoint)
+    /// for the host executor; default is the no-licence shape.
+    pub blu_config: bluestar.services.blu_activation.BluConfig =
+        bluestar.services.blu_activation.BluConfig {}
     pub steam_root: Option<str> = .None
     pub umu_run: Option<str> = .None
     pub proton_script: Option<str> = .None
@@ -404,6 +411,57 @@ pub struct ExecutorBox {
     pub pending_kills: Vec<str> = []
     pub membership: bluestar.core.blu.BluMembership =
         bluestar.core.blu.BluMembership.none()
+    /// Detail surface host jobs/results (vía R): modpack ZIP,
+    /// browser online, export streaming, shortcuts, picker
+    /// confirmations executed on the executor task.
+    pub surface_queue: Vec<SurfaceJob> = []
+    /// Environment snapshot resolved on the main thread before
+    /// the executor fork (Env is not shareable into workers):
+    /// API keys and home/profile dirs for surface jobs.
+    pub env_snapshot: Vec<(str, str)> = []
+    pub surface_results: Vec<SurfaceResult> = []
+    /// One-shot update check (vía R): queued by the Elm loop,
+    /// executed by screen_pump, applied as the surfaces banner.
+    pub update_check_queued: bool = false
+    pub update_check_done: bool = false
+    pub update_banner: Option<bluestar.services.host_desktop.UpdateBannerInfo> = .None
+    /// BLU activation config + refresh backoff/single-flight state,
+    /// the startup-renewal queue flag, and the Settings verify
+    /// cooldown stamp (30 min, like `BluCardViewModel`).
+    pub blu_config: bluestar.services.blu_activation.BluConfig =
+        bluestar.services.blu_activation.BluConfig {}
+    pub blu_state: bluestar.services.blu_activation.RefreshState =
+        bluestar.services.blu_activation.RefreshState {}
+    pub blu_renew_pending: bool = false
+    pub blu_last_verify: i64 = 0
+}
+
+/// One Detail surface request plus the record snapshot the host
+/// needs to execute it without touching Elm state (vía R).
+pub struct SurfaceJob {
+    pub effect: bluestar.gui.detail_surfaces.Effect =
+        bluestar.gui.detail_surfaces.Effect {}
+    pub record: bluestar.storage.GameInstanceRecord =
+        bluestar.storage.empty_instance()
+}
+
+/// Surface execution outcome folded back into Detail (vía R).
+/// `has_browser` carries search results for `SetBrowserResults`;
+/// `has_modpacks` refreshes the Detail modpack snapshot so the
+/// next snapshot sync does not resurrect stale packs.
+pub struct SurfaceResult {
+    pub kind: str = ""
+    pub ok: bool = false
+    pub code: str = ""
+    pub message: str = ""
+    pub value: str = ""
+    pub path: str = ""
+    pub has_browser: bool = false
+    pub browser_items: Vec<bluestar.gui.detail_surfaces.BrowserItem> = []
+    pub browser_total: i64 = 0
+    pub has_modpacks: bool = false
+    pub modpacks: Vec<bluestar.services.mods_online.Modpack> = []
+    pub active_modpack: Option<str> = .None
 }
 
 /// One confirmed dialog effect plus the record snapshot the host
@@ -422,6 +480,12 @@ pub struct HostResult {
     pub notice: str = ""
     pub picked_path: str = ""
     pub deleted: bool = false
+    /// BLU outcomes: fresh membership to fold into the state, and
+    /// the activation/refresh result name for the localized notice.
+    pub membership: bluestar.core.blu.BluMembership =
+        bluestar.core.blu.BluMembership.none()
+    pub has_membership: bool = false
+    pub blu_result: str = ""
 }
 
 /// Creates the executor mailbox seeded with the launch facts; 0
@@ -681,6 +745,10 @@ pub fn queue_host_work(mut state: bluestar.gui.home.State, box_id: u64) {
             record = state.detail.record.clone()
         }
         jobs.push(HostJob { effect: effect, record: record })
+        if state.host_effects[i].kind == "blu_activation" {
+            // The code lives only in the queued job now.
+            state.host_effects[i].value = ""
+        }
         i += 1
     }
     let kills: Vec<str> = []
@@ -776,36 +844,15 @@ priv fn json_bool(value: bool) -> str { if value { "true" } else { "false" } }
 priv fn run_picker(kind: str, filter: str) -> Option<str>
     needs { std.sys.Process }
 {
-    let folder = kind == "open_folder"
-    for program in ["zenity", "kdialog"] {
-        let args: Vec<str> = if program == "zenity" {
-            if folder { ["--file-selection", "--directory"] }
-            else { ["--file-selection"] }
-        } else if folder {
-            ["--getexistingdirectory", "."]
-        } else {
-            ["--getopenfilename", ".", filter.clone()]
-        }
-        let command = std.sys.Command {
-            program: program.clone(),
-            args: args,
-            cwd: "/",
-            env: .None,
-            stdout: std.sys.Stream.Capture,
-            stderr: std.sys.Stream.Null,
-            timeout_ns: 0,
-        }
-        match (try std.sys.Process.run_status(command)) {
-            .Ok(output) => {
-                let picked = output.stdout.trim()
-                if picked.len() > 0 { return .Some(picked) }
-                // Picker ran and user cancelled: do not try next.
-                if output.status is .Code { code: 1 } { return .Some("") }
-            }
-            .Err(_) => {}
-        }
-    }
-    .None
+    // Vía R: one picker spec per OS (Linux zenity/kdialog,
+    // Windows PowerShell WinForms incl. SaveFileDialog), shared
+    // exit contract: Some(path) / Some("") cancel / None no picker.
+    bluestar.services.host_desktop.run_picker(
+        bluestar.platform.current_os(),
+        bluestar.services.host_desktop.picker_kind_from_id(kind),
+        filter,
+        "",
+    )
 }
 
 /// Executor-side host jobs (vía O): delete/uninstall/cache/wipe,
@@ -814,21 +861,44 @@ priv fn run_picker(kind: str, filter: str) -> Option<str>
 /// mutation persistence. Every outcome is reported back; what
 /// has no service yet says so instead of faking success.
 pub fn host_pump(box_id: u64) -> u64
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client }
 {
     if box_id == 0 { return 0 }
-    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostJob>, Vec<bluestar.gui.home.DetailMutation>, str, str, bluestar.core.blu.BluMembership, Vec<str>)>(box_id, { mut box =>
+    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostJob>, Vec<bluestar.gui.home.DetailMutation>, str, str, bluestar.core.blu.BluMembership, Vec<str>, bluestar.services.blu_activation.BluConfig, bluestar.services.blu_activation.RefreshState, bool, i64)>(box_id, { mut box =>
         let jobs = std.mem.take(mut box.host_queue)
         let mutations = std.mem.take(mut box.mutation_queue)
+        let renew = box.blu_renew_pending
+        box.blu_renew_pending = false
         (jobs, mutations, box.app_data.clone(), box.separator.clone(),
-         box.membership.clone(), box.running.clone())
+         box.membership.clone(), box.running.clone(),
+         box.blu_config.clone(), box.blu_state, renew,
+         box.blu_last_verify)
     }) {
         .Some(values) => values
         .None => return 0
     }
-    let (jobs, mutations, app_data, separator, membership, running) = job
-    if jobs.len() == 0 && mutations.len() == 0 { return 0 }
+    let (jobs, mutations, app_data, separator, membership, running,
+        blu_config, blu_state, blu_renew, blu_last_verify) = job
+    if jobs.len() == 0 && mutations.len() == 0 && !blu_renew { return 0 }
+    let blu_now = std.sys.Clock.wall().ns / 1000000000
+    let blu_membership = membership.clone()
     let results: Vec<HostResult> = []
+    if blu_renew {
+        let renewed = bluestar.services.blu_activation.renew_if_due(
+            blu_config, mut blu_state, blu_now)
+        if renewed is .Some(outcome) {
+            blu_membership = bluestar.services.blu_activation.current_membership(
+                blu_config, blu_now)
+            results.push(HostResult {
+                kind: "blu_renewal", target: "",
+                ok: outcome == .Success,
+                notice: "", picked_path: "", deleted: false,
+                membership: blu_membership.clone(),
+                has_membership: true,
+                blu_result: outcome.name(),
+            })
+        }
+    }
     for mutation in mutations {
         let record = mutation.record
         let fields: Vec<(str, str)> = [
@@ -1007,14 +1077,37 @@ pub fn host_pump(box_id: u64) -> u64
                 }
             }
             "blu_activation" => {
-                // No activation service exists yet (no endpoint,
-                // licence writer or Windows machine-id): validate
-                // the shape and say so; the code is never logged.
-                let code = effect.value.trim()
-                result.notice = if code.starts_with("BLU-") && code.len() >= 12 {
-                    "BLU activation is not wired yet in Blood; code was not stored."
-                } else {
-                    "That is not a BLU code."
+                // Real activation service (vía S). The code comes
+                // from the dialog effect only and is never logged;
+                // the notice is localized by the Elm side from
+                // `blu_result`.
+                let outcome = bluestar.services.blu_activation.activate(
+                    blu_config, effect.value, blu_now)
+                blu_membership =
+                    bluestar.services.blu_activation.current_membership(
+                        blu_config, blu_now)
+                result.ok = outcome == .Success
+                result.membership = blu_membership.clone()
+                result.has_membership = true
+                result.blu_result = outcome.name()
+            }
+            "blu_verify" => {
+                // Settings BLU row opened: forced server verify
+                // with the .NET 30-minute cooldown.
+                if blu_last_verify == 0 || blu_now - blu_last_verify >= 1800 {
+                    blu_last_verify = blu_now
+                    let outcome =
+                        bluestar.services.blu_activation.verify_with_server(
+                            blu_config, mut blu_state, blu_now)
+                    if outcome is .Some(found) {
+                        blu_membership =
+                            bluestar.services.blu_activation.current_membership(
+                                blu_config, blu_now)
+                        result.ok = found == .Success
+                        result.membership = blu_membership.clone()
+                        result.has_membership = true
+                        result.blu_result = found.name()
+                    }
                 }
             }
             "file_picker" => {
@@ -1037,9 +1130,12 @@ pub fn host_pump(box_id: u64) -> u64
         }
         results.push(result)
     }
-    let done = jobs.len() + mutations.len()
+    let done = jobs.len() + mutations.len() + if blu_renew { 1 } else { 0 }
     let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
         for result in results { box.host_results.push(result.clone()) }
+        box.blu_state = blu_state
+        box.blu_last_verify = blu_last_verify
+        box.membership = blu_membership.clone()
         true
     })
     done
@@ -1056,6 +1152,28 @@ pub fn apply_host_results(mut state: bluestar.gui.home.State, box_id: u64) {
         .None => return
     }
     for result in results {
+        if result.has_membership {
+            bluestar.gui.home.apply_membership(mut state, result.membership)
+        }
+        if result.blu_result.len() > 0
+            && (result.kind == "blu_activation"
+                || result.blu_result == "Revoked"
+                || result.blu_result == "SlotLost") {
+            let key = match result.blu_result {
+                "Success" => "String_BluActivated"
+                "BadCode" => "String_BluErrorBadCode"
+                "UnknownCode" => "String_BluErrorUnknown"
+                "SlotLost" => "String_BluErrorSlotLost"
+                "Expired" => "String_BluErrorExpired"
+                "Revoked" => "String_BluErrorRevoked"
+                "Offline" => "String_BluErrorOffline"
+                "SaveFailed" => "String_BluErrorSave"
+                "ClockWrong" => "String_BluErrorClock"
+                _ => "String_BluErrorServer"
+            }
+            state.notice = state.strings.text_or(
+                state.language, key, result.blu_result)
+        }
         if result.notice.len() > 0 {
             state.notice = result.notice.clone()
         }
@@ -1244,25 +1362,33 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
         }
         j += 1
     }
-    // Superficies vía P: requests host estructurados. La ejecución
-    // real (picker nativo, modpack ZIP, browser online, export
-    // streaming, .lnk, update apply) queda para el host/O; acá se
-    // drenan una sola vez como notices honestos, nunca éxito falso.
+    // Superficies vía P ejecutadas por el host (vía R): los
+    // requests de Detail van como jobs al executor; de las
+    // superficies del shell solo quedan como notice honesto los
+    // kinds sin ejecución (update apply, toast_action), porque
+    // cancel_task/pause ya corren en Home sobre la Queue real.
     let surface_notices: Vec<str> = []
     let k = surfaces_from
     loop {
         if k >= state.surfaces_effects.len() { break }
         let effect = state.surfaces_effects[k].clone()
-        if effect.code.starts_with("host_required") {
+        if effect.code.starts_with("host_required")
+            && effect.kind != "cancel_task" {
             surface_notices.push("${effect.kind}: host_required ${effect.value}")
         }
         k += 1
     }
+    let surface_jobs: Vec<SurfaceJob> = []
     let m = detail_surfaces_from
     loop {
         if m >= state.detail.surface_requests.len() { break }
         let effect = state.detail.surface_requests[m].clone()
-        surface_notices.push("${effect.kind}: ${effect.code} ${effect.value}")
+        if effect.code.starts_with("host_required") {
+            surface_jobs.push(SurfaceJob {
+                effect: effect.clone(),
+                record: state.detail.record.clone(),
+            })
+        }
         m += 1
     }
     let n = install_plans_from
@@ -1317,6 +1443,10 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
         for record in records { box.settings_queue.push(record.clone()) }
         for app in adds { box.add_queue.push(app.clone()) }
         for notice in surface_notices { box.screen_notices.push(notice.clone()) }
+        for job in surface_jobs { box.surface_queue.push(job.clone()) }
+        if !box.use_fixtures && !box.update_check_done {
+            box.update_check_queued = true
+        }
         if !box.use_fixtures {
             for store_list in loads {
                 box.load_seq_next += 1
@@ -1452,11 +1582,593 @@ priv fn cover_image_result(
 /// latest store-list/details jobs and a bounded batch of Home cover
 /// downloads. Network policy belongs to the entry reactor (strict
 /// HTTPS, no private IPs); failures become labelled fallbacks.
+/// Modpack snapshot refresh for a SurfaceResult: list + load +
+/// active from disk; empty when BLU is off or nothing is stored.
+priv fn modpack_snapshot(
+    membership: bluestar.core.blu.BluMembership,
+    separator: str,
+    root: str,
+) -> (Vec<bluestar.services.mods_online.Modpack>, Option<str>)
+    needs { std.sys.Fs }
+{
+    let packs: Vec<bluestar.services.mods_online.Modpack> = []
+    match (try bluestar.services.mods_online.list_modpacks(membership, root)) {
+        .Ok(names) => {
+            for name in names {
+                match (try bluestar.services.mods_online.load_modpack(
+                    membership, separator, root, name,
+                )) {
+                    .Ok(pack) => packs.push(pack.clone())
+                    .Err(_) => {}
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    let active = match (try bluestar.services.mods_online.active_modpack(
+        membership, separator, root,
+    )) {
+        .Ok(found) => found.clone()
+        .Err(_) => Option<str>.None
+    }
+    (packs, active)
+}
+
+priv fn surface_result(kind: str, ok: bool, code: str, message: str) -> SurfaceResult {
+    SurfaceResult {
+        kind: kind.clone(), ok: ok, code: code.clone(),
+        message: message.clone(),
+    }
+}
+
+/// Executes one Detail surface request on the executor task
+/// (vía R): modpack save/apply/default/delete/import/export ZIP,
+/// browser search/install/manual over the existing online
+/// services, instance export streaming, desktop/start-menu/Steam
+/// shortcuts, Steam restart, and picker confirmations. Every
+/// outcome is reported back; nothing fakes success.
+priv fn surface_with_packs(
+    membership: bluestar.core.blu.BluMembership,
+    separator: str,
+    modpacks_root: str,
+    move result: SurfaceResult,
+) -> SurfaceResult needs { std.sys.Fs } {
+    let snapshot = modpack_snapshot(membership, separator, modpacks_root)
+    result.has_modpacks = true
+    result.modpacks = snapshot.0.clone()
+    result.active_modpack = snapshot.1.clone()
+    move result
+}
+
+priv fn execute_surface_job(
+    job: SurfaceJob,
+    app_data: str,
+    cache_dir: str,
+    separator: str,
+    membership: bluestar.core.blu.BluMembership,
+    steam_root: str,
+    env_snapshot: Vec<(str, str)>,
+) -> SurfaceResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
+    let effect = job.effect
+    let record = job.record
+    let kind = effect.kind.clone()
+    let instances_root = "${app_data}${separator}instances"
+    let modpacks_root =
+        "${instances_root}${separator}${record.id}${separator}modpacks"
+    let context = bluestar.services.mods.ModsContext {
+        membership: membership.clone(),
+        instances_root: instances_root.clone(),
+        separator: separator.clone(),
+        instance_id: record.id.clone(),
+        install_path: record.install_path.clone(),
+        now_unix: std.sys.Clock.wall().ns / 1000000000,
+    }
+    match kind {
+        "modpack_save" => {
+            if effect.pack is .Some(pack) {
+                let to_save = pack.clone()
+                if to_save.created_at.trim().len() == 0 {
+                    to_save.created_at = "${context.now_unix}"
+                }
+                match (try bluestar.services.mods_online.save_modpack(
+                    membership, separator, modpacks_root, to_save,
+                )) {
+                    .Ok(_) => surface_with_packs(membership, separator, modpacks_root, surface_result(
+                        kind, true, "ok", "Modpack ${to_save.name} saved.",
+                    ))
+                    .Err(error) => surface_result(
+                        kind, false, error.code.clone(), error.message.clone(),
+                    )
+                }
+            } else {
+                surface_result(kind, false, "invalid_argument", "No modpack to save.")
+            }
+        }
+        "modpack_apply" => {
+            match (try bluestar.services.mods_online.apply_modpack(
+                context, modpacks_root, effect.value,
+            )) {
+                .Ok(outcome) => {
+                    let result = surface_with_packs(membership, separator, modpacks_root, surface_result(
+                        kind, true, "ok",
+                        "Modpack ${effect.value} applied (${outcome.enabled} enabled, ${outcome.disabled} disabled).",
+                    ))
+                    result.value = effect.value.clone()
+                    move result
+                }
+                .Err(error) => surface_result(
+                    kind, false, error.code.clone(), error.message.clone(),
+                )
+            }
+        }
+        "modpack_default" => {
+            match (try bluestar.services.mods_online.set_active_modpack(
+                membership, separator, modpacks_root, .None,
+            )) {
+                .Ok(_) => surface_with_packs(membership, separator, modpacks_root, surface_result(
+                    kind, true, "ok", "Default mod selection restored.",
+                ))
+                .Err(error) => surface_result(
+                    kind, false, error.code.clone(), error.message.clone(),
+                )
+            }
+        }
+        "modpack_delete" => {
+            match (try bluestar.services.mods_online.delete_modpack(
+                membership, separator, modpacks_root, effect.value,
+            )) {
+                .Ok(_) => {
+                    let result = surface_with_packs(membership, separator, modpacks_root, surface_result(
+                        kind, true, "ok", "Modpack ${effect.value} deleted.",
+                    ))
+                    result.value = effect.value.clone()
+                    move result
+                }
+                .Err(error) => surface_result(
+                    kind, false, error.code.clone(), error.message.clone(),
+                )
+            }
+        }
+        "modpack_import" => {
+            match (try bluestar.services.host_archive.import_modpack_zip(
+                membership, separator, modpacks_root, effect.path,
+            )) {
+                .Ok(pack) => surface_with_packs(membership, separator, modpacks_root, surface_result(
+                    kind, true, "ok", "Modpack ${pack.name} imported.",
+                ))
+                .Err(error) => surface_result(
+                    kind, false, error.code.clone(), error.message.clone(),
+                )
+            }
+        }
+        "modpack_export" => {
+            let dest = if effect.path.lower().ends_with(".zip") {
+                effect.path.clone()
+            } else {
+                "${effect.path}${separator}${effect.value}.zip"
+            }
+            match (try bluestar.services.host_archive.export_modpack_zip(
+                membership, separator, modpacks_root, effect.value, dest, true,
+            )) {
+                .Ok(outcome) => {
+                    let result = surface_result(
+                        kind, true, "ok",
+                        "Modpack ${outcome.pack_name} exported to ${outcome.path}.",
+                    )
+                    result.path = outcome.path.clone()
+                    move result
+                }
+                .Err(error) => surface_result(
+                    kind, false, error.code.clone(), error.message.clone(),
+                )
+            }
+        }
+        "modpack_icon" => {
+            // Picker confirmation only: the draft already holds the
+            // path; nothing to persist until the pack is saved.
+            surface_result(kind, true, "ok", "Icon selected.")
+        }
+        "modpack_draft_import" => {
+            match (try bluestar.services.host_archive.import_modpack_zip(
+                membership, separator, modpacks_root, effect.path,
+            )) {
+                .Ok(pack) => {
+                    let ids: Vec<str> = []
+                    for entry in pack.mods { ids.push(entry.id.clone()) }
+                    let result = surface_with_packs(membership, separator, modpacks_root, surface_result(
+                        kind, true, "ok",
+                        "Modpack ${pack.name} imported into the draft.",
+                    ))
+                    result.value = std.text.join(ids, ",")
+                    move result
+                }
+                .Err(error) => surface_result(
+                    kind, false, error.code.clone(), error.message.clone(),
+                )
+            }
+        }
+        "browser_search" | "browser_load_more" => {
+            let provider = effect.value.clone()
+            let query = ""
+            for i in 0..effect.value.len() {
+                if effect.value.byte(i) == 58 {
+                    provider = effect.value[0..i].clone()
+                    query = effect.value[i + 1..effect.value.len()].clone()
+                    break
+                }
+            }
+            let config = host_mods_config(cache_dir, app_data, separator, effect.selected, env_snapshot)
+            let page = selected_u64(effect.selected, "page:")
+            let outcome = bluestar.services.host_mods.browser_search(
+                membership, provider, query, page, record.app_id,
+                record.name, config,
+            )
+            let items: Vec<bluestar.gui.detail_surfaces.BrowserItem> = []
+            for found in outcome.results {
+                items.push(bluestar.gui.detail_surfaces.BrowserItem {
+                    id: found.id.clone(),
+                    title: found.name.clone(),
+                    subtitle: found.description.clone(),
+                    version: found.version.clone(),
+                    author: found.author.clone(),
+                    downloads: found.downloads,
+                    installed: false,
+                    can_install: bluestar.services.host_mods.result_can_install(found),
+                    page_url: found.page_url.clone(),
+                    file_id: bluestar.services.host_mods.result_file_id(found),
+                })
+            }
+            let result = surface_result(
+                kind, outcome.ok, outcome.code.clone(), outcome.message.clone(),
+            )
+            result.has_browser = outcome.ok
+            result.browser_items = items
+            result.browser_total = outcome.total
+            move result
+        }
+        "browser_install" => {
+            let provider = effect.value.clone()
+            let install_ref = ""
+            for i in 0..effect.value.len() {
+                if effect.value.byte(i) == 58 {
+                    provider = effect.value[0..i].clone()
+                    install_ref = effect.value[i + 1..effect.value.len()].clone()
+                    break
+                }
+            }
+            let config = host_mods_config(cache_dir, app_data, separator, [], env_snapshot)
+            let outcome = bluestar.services.host_mods.browser_install(
+                context, config,
+                bluestar.services.host_mods.BrowserInstallRequest {
+                    provider: provider.clone(),
+                    install_ref: install_ref.clone(),
+                    file_id: if effect.selected.len() > 0 {
+                        effect.selected[0].clone()
+                    } else { "" },
+                    name: effect.message.clone(),
+                    version: if effect.selected.len() > 1 {
+                        effect.selected[1].clone()
+                    } else { "" },
+                    app_id: record.app_id,
+                    game_name: record.name.clone(),
+                },
+            )
+            surface_result(
+                kind, outcome.ok, outcome.code.clone(), outcome.message.clone(),
+            )
+        }
+        "manual_download" => {
+            if effect.value == "nexus_manual" {
+                // The raw nxm link never travels through the GUI
+                // (token safety); the protocol handler / WebView
+                // capture owns it. Say so instead of faking a wait.
+                surface_result(
+                    kind, false, "nexus_manual_required",
+                    "Open the Nexus download link from the mod page; the nxm handler captures it outside this panel.",
+                )
+            } else {
+                let provider = effect.value.clone()
+                let input = ""
+                for i in 0..effect.value.len() {
+                    if effect.value.byte(i) == 58 {
+                        provider = effect.value[0..i].clone()
+                        input = effect.value[i + 1..effect.value.len()].clone()
+                        break
+                    }
+                }
+                let config = host_mods_config(cache_dir, app_data, separator, [], env_snapshot)
+                let outcome = bluestar.services.host_mods.manual_download(
+                    context, config, provider, input, record.app_id,
+                )
+                surface_result(
+                    kind, outcome.ok, outcome.code.clone(), outcome.message.clone(),
+                )
+            }
+        }
+        "browser_open_page" => {
+            surface_result(
+                kind, false, "host_required",
+                "Opening the mod page is not wired yet; use the Nexus/Workshop panel.",
+            )
+        }
+        "export_instance" => {
+            let install_root = if effect.selected.len() > 0 {
+                effect.selected[0].clone()
+            } else {
+                record.install_path.clone()
+            }
+            let extras: Vec<bluestar.services.host_archive.ArchiveExtraEntry> = []
+            if effect.ini_vars.len() > 0 {
+                let ini = ""
+                for var in effect.ini_vars {
+                    ini = "${ini}${var.key}=${var.value}\n"
+                }
+                extras.push(bluestar.services.host_archive.ArchiveExtraEntry {
+                    name: "bluestar-export.ini",
+                    bytes: std.bytes.of_str(ini),
+                })
+            }
+            let request = bluestar.services.host_archive.InstanceExportRequest {
+                separator: separator.clone(),
+                install_root: install_root.clone(),
+                instance_json_path: .Some(
+                    "${instances_root}${separator}${record.id}${separator}instance.json",
+                ),
+                dest_zip_path: effect.path.clone(),
+                overwrite: true,
+                extra_entries: extras,
+            }
+            match (try bluestar.services.host_archive.export_instance_streaming(
+                request,
+                |progress: bluestar.services.host_archive.ExportProgress| {
+                    let _ = progress
+                    bluestar.services.host_archive.ExportControl.Continue
+                },
+            )) {
+                .Ok(outcome) => {
+                    let result = surface_result(
+                        kind, true, "ok",
+                        "Exported ${outcome.files} files (${outcome.zip_bytes} bytes) to ${outcome.path}.",
+                    )
+                    result.path = outcome.path.clone()
+                    move result
+                }
+                .Err(error) => surface_result(
+                    kind, false, error.code.clone(), error.message.clone(),
+                )
+            }
+        }
+        "create_shortcuts" => {
+            create_shortcuts_host(effect, record, separator, steam_root, env_snapshot)
+        }
+        "restart_steam" => {
+            let program = if steam_root.trim().len() > 0 {
+                "${steam_root}${separator}steam${if separator == "\\" { ".exe" } else { "" }}"
+            } else if separator == "\\" {
+                "steam.exe"
+            } else {
+                "steam"
+            }
+            let command = std.sys.Command {
+                program: program.clone(),
+                args: ["-shutdown"],
+                cwd: "/",
+                env: .None,
+                stdout: std.sys.Stream.Null,
+                stderr: std.sys.Stream.Null,
+                timeout_ns: 0,
+            }
+            match (try std.sys.Process.run_status(command)) {
+                .Ok(_) => surface_result(
+                    kind, true, "ok",
+                    "Steam shutdown requested; reopen Steam to see new shortcuts.",
+                )
+                .Err(_) => surface_result(
+                    kind, false, "steam_not_found",
+                    "Steam could not be restarted from here; restart it manually.",
+                )
+            }
+        }
+        "shortcut_exe_picked" => {
+            let saved = persist_record_fields(
+                app_data, separator, record,
+                [("executablePath", std.json.encode<str>(effect.path))],
+            )
+            if saved {
+                surface_result(kind, true, "ok", "Executable saved.")
+            } else {
+                surface_result(
+                    kind, false, "io_error",
+                    "Executable selected but could not be saved.",
+                )
+            }
+        }
+        _ => surface_result(
+            kind, false, "host_required",
+            "${kind}: not executed by the GUI host yet.",
+        )
+    }
+}
+
+priv fn selected_u64(selected: Vec<str>, prefix: str) -> u64 {
+    for entry in selected {
+        if entry.starts_with(prefix) {
+            let digits = entry[prefix.len()..entry.len()].clone()
+            let value: u64 = 0
+            for i in 0..digits.len() {
+                let byte = digits.byte(i)
+                if byte >= 48 && byte <= 57 {
+                    value = value * 10 + (byte - 48).to_u64()
+                } else {
+                    return 0
+                }
+            }
+            return value
+        }
+    }
+    0
+}
+
+/// Host mods config: cache under app data, API keys from the
+/// environment only (settings stores configured flags, never the
+/// values; personal keys in secure storage are a named gap).
+priv fn env_from(snapshot: Vec<(str, str)>, name: str) -> Option<str> {
+    for pair in snapshot {
+        if pair.0 == name && pair.1.len() > 0 {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+priv fn host_mods_config(
+    cache_dir: str,
+    app_data: str,
+    separator: str,
+    selected: Vec<str>,
+    env_snapshot: Vec<(str, str)>,
+) -> bluestar.services.host_mods.HostModsConfig {
+    let config = bluestar.services.host_mods.host_mods_config(
+        if cache_dir.len() > 0 {
+            cache_dir.clone()
+        } else {
+            "${app_data}${separator}cache"
+        },
+    )
+    config.curseforge_api_key = env_from(env_snapshot, "BLUESTAR_CURSEFORGE_API_KEY")
+    config.nexus_api_key = env_from(env_snapshot, "BLUESTAR_NEXUSMODS_API_KEY")
+    for entry in selected {
+        if entry.starts_with("sort:") {
+            config.sort_by = entry[5..entry.len()].clone()
+        } else if entry.starts_with("tag:") && entry.len() > 4 {
+            config.tag = .Some(entry[4..entry.len()].clone())
+        } else if entry.starts_with("category:") && entry.len() > 9 {
+            config.category = .Some(entry[9..entry.len()].clone())
+        }
+    }
+    move config
+}
+
+/// Desktop/start-menu shortcuts per OS plus the Steam VDF entry
+/// (vía R). Partial success is reported per destination, never
+/// rounded up to a clean ok.
+priv fn create_shortcuts_host(
+    effect: bluestar.gui.detail_surfaces.Effect,
+    record: bluestar.storage.GameInstanceRecord,
+    separator: str,
+    steam_root: str,
+    env_snapshot: Vec<(str, str)>,
+) -> SurfaceResult needs { std.sys.Fs } {
+    let exe = effect.value.clone()
+    let name = if effect.path.trim().len() > 0 {
+        effect.path.clone()
+    } else {
+        record.name.clone()
+    }
+    let os = bluestar.platform.current_os()
+    let home = env_from(env_snapshot, "HOME") ?? ""
+    let created: Vec<str> = []
+    let failures: Vec<str> = []
+    for destination in effect.destinations {
+        match destination {
+            "desktop" | "start_menu" => {
+                let dir = match os {
+                    .Windows => {
+                        if destination == "desktop" {
+                            let profile = env_from(env_snapshot, "USERPROFILE") ?? ""
+                            if profile.len() > 0 {
+                                "${profile}\\Desktop"
+                            } else { "" }
+                        } else {
+                            let roaming = env_from(env_snapshot, "APPDATA") ?? ""
+                            if roaming.len() > 0 {
+                                "${roaming}\\Microsoft\\Windows\\Start Menu\\Programs"
+                            } else { "" }
+                        }
+                    }
+                    .Linux => {
+                        if home.len() == 0 {
+                            ""
+                        } else if destination == "desktop" {
+                            "${home}/Desktop"
+                        } else {
+                            "${home}/.local/share/applications"
+                        }
+                    }
+                    _ => ""
+                }
+                if dir.len() == 0 {
+                    failures.push("${destination}: home directory not found")
+                } else {
+                    let outcome = if os is .Windows {
+                        bluestar.services.host_desktop.create_windows_shortcut(
+                            dir, name, exe, [], record.install_path, "", name,
+                        )
+                    } else {
+                        bluestar.services.host_desktop.create_linux_shortcut(
+                            dir, name, exe, record.install_path, "",
+                        )
+                    }
+                    if outcome.created {
+                        created.push(destination.clone())
+                    } else {
+                        failures.push("${destination}: ${outcome.message}")
+                    }
+                }
+            }
+            "steam" => {
+                let steam_name =
+                    bluestar.services.shortcuts.clean_steam_name(record.name)
+                let target = bluestar.services.shortcuts.resolve_target(
+                    exe, steam_name, record.launch_arguments,
+                    .Some(record.id.clone()), .None, false,
+                )
+                let icon = bluestar.services.shortcuts.ensure_ico_path(
+                    record.custom_icon_path,
+                )
+                let spec = bluestar.services.shortcuts.spec_from_target(
+                    record.name, target, icon, exe,
+                )
+                let result = bluestar.services.shortcuts.add_steam_shortcuts(
+                    if steam_root.trim().len() > 0 {
+                        .Some(steam_root.clone())
+                    } else {
+                        .None
+                    },
+                    spec, false,
+                )
+                if result.success {
+                    created.push("steam")
+                } else {
+                    failures.push("steam: ${result.message}")
+                }
+            }
+            _ => failures.push("${destination}: unknown destination")
+        }
+    }
+    if created.len() > 0 && failures.len() == 0 {
+        surface_result(
+            "create_shortcuts", true, "ok",
+            "Shortcuts created: ${std.text.join(created, ", ")}.",
+        )
+    } else if created.len() > 0 {
+        surface_result(
+            "create_shortcuts", false, "partial",
+            "Created ${std.text.join(created, ", ")}; failed: ${std.text.join(failures, "; ")}.",
+        )
+    } else {
+        surface_result(
+            "create_shortcuts", false, "shortcut_failed",
+            "No shortcuts created: ${std.text.join(failures, "; ")}.",
+        )
+    }
+}
+
 pub fn screen_pump(
     box_id: u64,
-) -> u64 needs { std.sys.Fs, std.sys.Clock, http.Client } {
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client } {
     if box_id == 0 { return 0 }
-    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<bluestar.storage.SettingsRecord>, Vec<bluestar.catalog.CatalogApp>, Vec<LoadJob>, Vec<DetailsJob>, Vec<bluestar.gui.library.GameCard>, str, str, str, bool, i64)>(box_id, { mut box =>
+    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<bluestar.storage.SettingsRecord>, Vec<bluestar.catalog.CatalogApp>, Vec<LoadJob>, Vec<DetailsJob>, Vec<bluestar.gui.library.GameCard>, str, str, str, bool, i64, Vec<SurfaceJob>, bool, bluestar.core.blu.BluMembership, str, Vec<(str, str)>)>(box_id, { mut box =>
         let records = std.mem.take(mut box.settings_queue)
         let adds = std.mem.take(mut box.add_queue)
         let loads = std.mem.take(mut box.load_queue)
@@ -1471,18 +2183,24 @@ pub fn screen_pump(
             }
         }
         box.home_cover_queue = rest
+        let surface_jobs = std.mem.take(mut box.surface_queue)
+        let update_queued = box.update_check_queued && !box.use_fixtures
+        box.update_check_queued = false
         (records, adds, loads, details, covers, box.app_data.clone(),
             box.cache_dir.clone(), box.separator.clone(), box.use_fixtures,
-            box.details_cooldown_until)
+            box.details_cooldown_until, surface_jobs, update_queued,
+            box.membership.clone(), box.facts.steam_root.clone(), box.env_snapshot.clone())
     }) {
         .Some(values) => values
         .None => return 0
     }
     let (records, adds, loads, details, covers, app_data, cache_dir,
-        separator, fixtures, cooldown_until) = job
+        separator, fixtures, cooldown_until, surface_jobs, update_queued,
+        membership, steam_root, env_snapshot) = job
     let done = records.len() + adds.len()
         + (if loads.len() > 0 { 1 } else { 0 })
         + (if details.len() > 0 { 1 } else { 0 }) + covers.len()
+        + surface_jobs.len() + (if update_queued { 1 } else { 0 })
     if done == 0 { return 0 }
     let notices: Vec<str> = []
     let added: Vec<bluestar.catalog.CatalogApp> = []
@@ -1605,8 +2323,31 @@ pub fn screen_pump(
             }
         }
     }
+    let surface_results: Vec<SurfaceResult> = []
+    for surface_job in surface_jobs {
+        surface_results.push(execute_surface_job(
+            surface_job, app_data, cache_dir, separator, membership,
+            steam_root, env_snapshot,
+        ))
+    }
+    let update_banner: Option<bluestar.services.host_desktop.UpdateBannerInfo> =
+        if update_queued {
+            .Some(bluestar.services.host_desktop.check_update_banner(
+                bluestar.cli.VERSION,
+                bluestar.platform.current_os(),
+                bluestar.platform.current_arch(),
+                false, false,
+            ))
+        } else {
+            .None
+        }
     let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
         for notice in notices { box.screen_notices.push(notice.clone()) }
+        for result in surface_results { box.surface_results.push(result.clone()) }
+        if update_banner is .Some(info) {
+            box.update_banner = .Some(info.clone())
+            box.update_check_done = true
+        }
         for app in added { box.added_apps.push(app.clone()) }
         if explore_result is .Some(result) {
             box.explore_result = .Some(result.clone())
@@ -1816,7 +2557,7 @@ pub fn apply_screen_results(
     box_id: u64,
 ) needs { ui.WindowHost } {
     if box_id == 0 { return }
-    let result = match std.hot.try_with_box_mut<ExecutorBox, (Vec<str>, Vec<bluestar.catalog.CatalogApp>, Option<ExploreResult>, Option<DetailsResult>, Vec<ImageResult>, u64, u64, u64, Vec<ui.ImageId>, Vec<ui.ImageId>, u64, bool)>(box_id, { mut box =>
+    let result = match std.hot.try_with_box_mut<ExecutorBox, (Vec<str>, Vec<bluestar.catalog.CatalogApp>, Option<ExploreResult>, Option<DetailsResult>, Vec<ImageResult>, u64, u64, u64, Vec<ui.ImageId>, Vec<ui.ImageId>, u64, bool, Vec<SurfaceResult>, Option<bluestar.services.host_desktop.UpdateBannerInfo>)>(box_id, { mut box =>
         let notices = std.mem.take(mut box.screen_notices)
         let added = std.mem.take(mut box.added_apps)
         let explore = std.mem.take(mut box.explore_result)
@@ -1824,19 +2565,82 @@ pub fn apply_screen_results(
         let home_images = std.mem.take(mut box.home_image_results)
         let pending = box.settings_queue.len() + box.add_queue.len()
             + box.load_queue.len() + box.details_queue.len()
-            + box.home_cover_queue.len()
+            + box.home_cover_queue.len() + box.surface_queue.len()
+        let surface_results = std.mem.take(mut box.surface_results)
+        let update_banner = std.mem.take(mut box.update_banner)
         (notices, added, explore, details, home_images,
             box.load_seq_latest, box.details_seq_latest, box.window_host,
             box.cover_slots.clone(), box.screenshot_slots.clone(), pending,
-            box.use_fixtures)
+            box.use_fixtures, surface_results, update_banner)
     }) {
         .Some(values) => values
         .None => return
     }
     let (notices, added, explore_result, details_result, home_images,
         load_latest, details_latest, window_host, cover_slots,
-        screenshot_slots, pending, fixtures) = result
+        screenshot_slots, pending, fixtures, surface_results,
+        update_banner) = result
     for notice in notices { state.notice = notice.clone() }
+    // Vía R: update banner from the real check; only an available
+    // update shows, a failed check never poses as up-to-date.
+    if update_banner is .Some(info) && info.available {
+        let has_downloads = false
+        for card in state.cards {
+            if card.status == .Downloading || card.status == .Updating {
+                has_downloads = true
+            }
+        }
+        let _ = bluestar.gui.surfaces.on(
+            mut state.surfaces,
+            .SetUpdate { banner: .Some(bluestar.gui.surfaces.UpdateBanner {
+                version: info.version.clone(),
+                tooltip: info.message.clone(),
+                has_downloads: has_downloads,
+            }) },
+        )
+    }
+    // Vía R: surface outcomes into Detail (snapshot first, then
+    // the HostResult/SetBrowserResults messages).
+    for result in surface_results {
+        if result.message.len() > 0 {
+            state.notice = result.message.clone()
+        }
+        if state.detail.present {
+            if result.has_modpacks {
+                state.detail.modpack_snapshot = result.modpacks.clone()
+                state.detail.active_modpack_snapshot =
+                    result.active_modpack.clone()
+            }
+            if result.has_browser {
+                let _ = bluestar.gui.detail.on(
+                    mut state.detail,
+                    .Surfaces(.SetBrowserResults {
+                        items: result.browser_items.clone(),
+                        total: result.browser_total,
+                    }),
+                )
+            }
+            let _ = bluestar.gui.detail.on(
+                mut state.detail,
+                .Surfaces(.HostResult {
+                    kind: result.kind.clone(),
+                    ok: result.ok,
+                    code: result.code.clone(),
+                    message: result.message.clone(),
+                    value: result.value.clone(),
+                    path: result.path.clone(),
+                }),
+            )
+            if result.kind == "modpack_draft_import" && result.ok {
+                let ids: Vec<str> = []
+                for id in result.value.split(",") {
+                    if id.len() > 0 { ids.push(id.clone()) }
+                }
+                state.detail.surfaces.modpack_draft_selected = ids
+            }
+            state.detail.notice = result.message.clone()
+        }
+    }
     if explore_result is .Some(found)
         && found.seq == load_latest
         && token_eq(found.store_list, state.explore_state.store_list) {
@@ -1919,6 +2723,7 @@ pub fn apply_screen_results(
     let still_pending = match std.hot.try_with_box_mut<ExecutorBox, u64>(box_id, { mut box =>
         box.settings_queue.len() + box.add_queue.len() + box.load_queue.len()
             + box.details_queue.len() + box.home_cover_queue.len()
+            + box.surface_queue.len()
     }) {
         .Some(value) => value
         .None => pending
@@ -2382,10 +3187,11 @@ pub fn on_with_executor(
 pub fn run(
     host: HostFacts,
 ) -> u8 needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost,
-    bluestar.platform.webview.WebViewHost, http.Client,
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks,
+    ui.WindowHost, bluestar.platform.webview.WebViewHost, http.Client,
 } {
     let use_fixtures = host.use_fixtures
+    let blu_config = host.blu_config.clone()
     let state = initial_state_host(host)
     let box_id = executor_box_new(state.facts)
     let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
@@ -2393,7 +3199,17 @@ pub fn run(
         box.cache_dir = state.cache_dir.clone()
         box.separator = state.separator.clone()
         box.membership = state.membership.clone()
+        box.blu_config = blu_config.clone()
+        box.blu_renew_pending = !use_fixtures
         box.use_fixtures = use_fixtures
+        for name in [
+            "BLUESTAR_CURSEFORGE_API_KEY", "BLUESTAR_NEXUSMODS_API_KEY",
+            "HOME", "USERPROFILE", "APPDATA",
+        ] {
+            if env_value(name) is .Some(value) {
+                box.env_snapshot.push((name.clone(), value.clone()))
+            }
+        }
         true
     })
     if !use_fixtures {
@@ -2589,6 +3405,13 @@ pub fn main() -> u8 needs {
         }
     }
     let now_unix = std.sys.Clock.wall().ns / 1000000000
+    let self_path: Option<str> = try { std.sys.Process.self_path()? }
+    let blu_config = provide {
+        bluestar.services.secrets.MachineIdSys,
+        bluestar.services.secrets.Live,
+    } {
+        bluestar.resolve_blu_config(os, app_data, self_path)
+    }
     let steam_root = bluestar.discover_steam_root(os, home)
     let proton_script = bluestar.locate_proton_script(steam_root, separator)
     let wineserver: Option<str> = .None
@@ -2623,7 +3446,8 @@ pub fn main() -> u8 needs {
     } {
         run(HostFacts {
             app_data: app_data.clone(),
-            blu: bluestar.resolve_blu(os, app_data, now_unix),
+            blu: bluestar.resolve_blu(blu_config, now_unix),
+            blu_config: blu_config.clone(),
             steam_root: steam_root,
             umu_run: bluestar.locate_umu_run(home, separator),
             proton_script: proton_script,
@@ -2787,7 +3611,7 @@ test "gui executor queues intents, pumps a real session, applies outcome" {
 test "gui screen effects persist settings and add explore instance" {
     provide {
         std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()),
-        ui.WindowHost,
+        ui.WindowHost, bluestar.downloads.depot_sidecar.NoProcess,
     } {
         let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances")
         let _ = try std.sys.write_text(
@@ -2864,7 +3688,7 @@ test "gui webview host without a runtime reports unavailable and close settles" 
 }
 
 test "gui host pump deletes instance, persists detail mutation, greeting" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, bluestar.downloads.depot_sidecar.NoProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()), bluestar.downloads.depot_sidecar.NoProcess } {
         let id = "11111111-2222-3333-4444-555555555555"
         let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances/${id}")
         let _ = try std.sys.write_text(
@@ -2995,7 +3819,7 @@ test "gui kill request settles supervised session without residuals" {
 test "gui explore online mailbox ranks covers details and cooldown" {
     provide {
         std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()),
-        ui.WindowHost,
+        ui.WindowHost, bluestar.downloads.depot_sidecar.NoProcess,
     } {
         let state = initial_state(.Some("/data/BlueStar"), false)
         state.explore_state.store_list = .Some("globaltopsellers")
@@ -3007,6 +3831,7 @@ test "gui explore online mailbox ranks covers details and cooldown" {
             box.app_data = "/data/BlueStar"
             box.cache_dir = "/data/BlueStar/cache"
             box.separator = "/"
+            box.update_check_done = true
             box.cover_slots = [
                 ui.ImageId { raw: 101u32 },
                 ui.ImageId { raw: 102u32 },
@@ -3111,5 +3936,98 @@ test "gui explore online mailbox ranks covers details and cooldown" {
             }
         }
         assert cooled
+    }
+}
+
+test "gui surface host executes modpack export shortcuts and browser refusal" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()),
+        ui.WindowHost, bluestar.downloads.depot_sidecar.NoProcess,
+    } {
+        let id = "11111111-2222-3333-4444-555555555555"
+        let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances/${id}")
+        let _ = try std.sys.Fs.make_dir_all("/games/Fixture")
+        let _ = try std.sys.write_text(
+            "/data/BlueStar/instances/${id}/instance.json",
+            bluestar.storage.fixtures.READY_INSTANCE_JSON,
+        )
+        let _ = try std.sys.write_text("/games/Fixture/game.exe", "MZ")
+        let _ = try std.sys.write_text("/games/Fixture/data.bin", "payload")
+        let membership = bluestar.core.blu.BluMembership {
+            state: .Active,
+            member_until: .Some("2027-01-01T00:00:00Z"),
+            slot_lost: false,
+        }
+        let state = initial_state_host(HostFacts {
+            app_data: .Some("/data/BlueStar"),
+            blu: membership.clone(),
+            open_detail: true,
+        })
+        assert state.detail.present
+        state.detail.record.install_path = "/games/Fixture"
+        let box_id = executor_box_new(state.facts)
+        assert box_id != 0
+        let record = state.detail.record.clone()
+        let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+            box.app_data = "/data/BlueStar"
+            box.cache_dir = "/data/BlueStar/cache"
+            box.separator = "/"
+            box.membership = membership.clone()
+            box.env_snapshot = [("HOME", "/home/tester")]
+            box.surface_queue.push(SurfaceJob {
+                effect: bluestar.gui.detail_surfaces.Effect {
+                    kind: "modpack_save", target: id.clone(),
+                    confirmed: true, ok: false, code: "host_required",
+                    value: "Pack A",
+                    pack: .Some(bluestar.services.mods_online.Modpack {
+                        name: "Pack A", created_at: "", mods: [], icon_path: .None,
+                    }),
+                },
+                record: record.clone(),
+            })
+            box.surface_queue.push(SurfaceJob {
+                effect: bluestar.gui.detail_surfaces.Effect {
+                    kind: "export_instance", target: id.clone(),
+                    confirmed: true, ok: false, code: "host_required",
+                    value: "fixture.zip", path: "/exports/fixture.zip",
+                    selected: ["/games/Fixture", "/exports"],
+                },
+                record: record.clone(),
+            })
+            box.surface_queue.push(SurfaceJob {
+                effect: bluestar.gui.detail_surfaces.Effect {
+                    kind: "create_shortcuts", target: id.clone(),
+                    confirmed: true, ok: false, code: "host_required",
+                    value: "/games/Fixture/game.exe", path: "Fixture",
+                    destinations: ["desktop", "start_menu"],
+                },
+                record: record.clone(),
+            })
+            box.surface_queue.push(SurfaceJob {
+                effect: bluestar.gui.detail_surfaces.Effect {
+                    kind: "browser_search", target: id.clone(),
+                    confirmed: true, ok: false, code: "host_required",
+                    value: "nexus:cool mod",
+                    selected: ["page:0"],
+                },
+                record: record.clone(),
+            })
+            true
+        })
+        assert screen_pump(box_id) == 4
+        apply_screen_results(mut state, box_id)
+        // Modpack persisted + snapshot refreshed into Detail.
+        assert state.detail.modpack_snapshot.len() == 1
+        assert state.detail.modpack_snapshot[0].name == "Pack A"
+        // Export streaming wrote a real ZIP; shortcuts landed.
+        assert fs_exists("/exports/fixture.zip")
+        assert fs_exists("/home/tester/Desktop/Fixture.desktop")
+        assert fs_exists(
+            "/home/tester/.local/share/applications/Fixture.desktop",
+        )
+        // Nexus search is honestly unsupported, busy flag settled.
+        assert !state.detail.surfaces.browser_busy
+        assert state.notice.contains("Nexus")
+            || state.detail.surfaces.browser_status.contains("Nexus")
     }
 }

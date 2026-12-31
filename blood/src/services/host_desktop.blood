@@ -1,0 +1,1738 @@
+/// Host desktop integration the GUI coordinator wires in `gui/main`:
+/// Linux `.desktop` shortcuts, Windows `.lnk` shortcuts, the native
+/// file/folder picker spec for both OSes, and the update-check banner
+/// decision. Steam shortcuts stay in `bluestar.services.shortcuts`
+/// (this module reuses its name sanitization and path helpers); the
+/// update transport stays in `bluestar.services.updates`.
+///
+/// Windows code here is pure data: `build_lnk_bytes` is a minimal
+/// MS-SHLLINK writer and the Windows picker is a PowerShell command
+/// spec, so both compile to windows-x64 IR and are unit-testable on
+/// Linux byte for byte / arg for arg. Nothing in this module executes
+/// a Windows binary; `run_picker` only spawns the spec for the OS it
+/// is handed, and the coordinator passes the host OS.
+///
+/// Honest gaps, by design:
+/// - `std.sys.Fs` has no chmod, so a created `.desktop` file does not
+///   get its executable bit (`executable_bit_set` reports `false`).
+///   That bit only matters on the Desktop folder (GNOME "Allow
+///   launching" also wants the `metadata::trusted` xattr, which Blood
+///   cannot set either); launchers in `~/.local/share/applications`
+///   work without it. The coordinator can run `chmod +x` through
+///   `std.sys.Process` if it wants the Desktop-folder behaviour.
+/// - The `.lnk` writer is minimal (see `build_lnk_bytes`): no
+///   LinkTargetIDList, zero timestamps/FileSize, no tracker/extra
+///   blocks. Explorer resolves it through LinkInfo's LocalBasePath,
+///   but it has not been opened by a real Windows shell yet.
+/// - Update download/apply is not here: the banner check is real and
+///   wireable, installing still needs the apply half (see
+///   `bluestar.services.updates` module docs).
+/// - Pause-all/cancel of download tasks is not duplicated here: it
+///   lives in `bluestar.services.host_mods` (`pause_all`,
+///   `cancel_task`, `cancel_all_active`, `queue_task_counts`) over
+///   the same `bluestar.downloads.queue.Queue` this module reads for
+///   the banner. Exact queue semantics: only a `Downloading` job can
+///   pause (a `Queued` job cannot, so after pause-all the host must
+///   not let `take_next` start queued jobs), `Queued`/`Downloading`/
+///   `Paused` can cancel, and stopping the real runner/process is
+///   always the host's job — the queue is a pure state machine.
+/// - `shortcut_dirs` is lexical: it does not query Windows known
+///   folders (OneDrive-redirected Desktop/Start Menu) or XDG
+///   user-dirs (localized Desktop folder name). The coordinator
+///   passes home/appdata it resolved; a redirected folder is a gap
+///   until the platform layer can ask the OS.
+namespace bluestar.services.host_desktop
+
+/// Outcome of creating one desktop/start-menu shortcut. `code` is
+/// empty on success and stable for CLI/GUI mapping otherwise
+/// (`invalid_dir`, `invalid_target`, `write_failed`); `message` is
+/// human-readable and safe to show. `executable_bit_set` is only
+/// meaningful for `.desktop` files and is currently always `false`
+/// (no chmod in `std.sys.Fs`, see module docs).
+pub struct HostShortcutResult {
+    pub path: str
+    pub created: bool
+    pub executable_bit_set: bool
+    pub code: str
+    pub message: str
+}
+
+priv fn shortcut_failure(path: str, code: str, message: str) -> HostShortcutResult {
+    HostShortcutResult {
+        path: path.clone(),
+        created: false,
+        executable_bit_set: false,
+        code: code.clone(),
+        message: message.clone(),
+    }
+}
+
+/// Drops NUL/CR/LF (none can appear in a path, an Exec line, or a
+/// shortcut string field) and trims. Interior spaces survive.
+priv fn clean_single_line(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let scalar: u32 = c
+        if scalar != 0 && scalar != 10 && scalar != 13 {
+            out.push_char(c)
+        }
+    }
+    out.trim().clone()
+}
+
+/// File stem for a shortcut: the .NET sanitization from
+/// `bluestar.services.shortcuts` (Win32-forbidden characters become
+/// homoglyphs), plus leading dots/spaces stripped so the file is not
+/// hidden, capped at 180 characters, `Game` when nothing survives.
+pub fn shortcut_file_stem(name: str) -> str {
+    let sanitized = bluestar.services.shortcuts.sanitize_shortcut_file_name(name)
+    let out = ""
+    let count: u64 = 0
+    for c in sanitized.chars() {
+        if count >= 180 {
+            break
+        }
+        let scalar: u32 = c
+        if count == 0 && (scalar == 46 || scalar == 32) {
+            continue
+        }
+        out.push_char(c)
+        count += 1
+    }
+    let trimmed = out.trim()
+    // Win32 strips trailing dots/spaces from file names, so a stem
+    // ending in dots would not round-trip; drop them here.
+    let stem = trimmed.clone()
+    loop {
+        if stem.len() == 0 || !stem.ends_with(".") {
+            break
+        }
+        stem = stem[0..stem.len() - 1].trim().clone()
+    }
+    if stem.len() == 0 {
+        return "Game"
+    }
+    stem.clone()
+}
+
+/// Atomic write shared by both shortcut kinds: temp file in the same
+/// directory, then rename over the target (same pattern as the VDF
+/// writer in `bluestar.services.shortcuts`). Creates `dir` first.
+priv fn write_shortcut_atomically(
+    dir: str,
+    path: str,
+    bytes: Vec<u8>,
+) -> HostShortcutResult needs { std.sys.Fs } {
+    match (try std.sys.Fs.make_dir_all(dir)) {
+        .Ok(_) => {}
+        .Err(error) => return shortcut_failure(
+            path,
+            "write_failed",
+            "Cannot create '${dir}': ${error}",
+        )
+    }
+    let tmp_path = "${path}.bluestar-tmp"
+    match (try std.sys.Fs.write(tmp_path, bytes)) {
+        .Ok(_) => {}
+        .Err(error) => return shortcut_failure(
+            path,
+            "write_failed",
+            "Cannot write '${tmp_path}': ${error}",
+        )
+    }
+    match (try std.sys.Fs.rename(tmp_path, path)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            match (try std.sys.Fs.remove(tmp_path)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            return shortcut_failure(
+                path,
+                "write_failed",
+                "Cannot replace '${path}': ${error}",
+            )
+        }
+    }
+    HostShortcutResult {
+        path: path.clone(),
+        created: true,
+        executable_bit_set: false,
+        code: "",
+        message: "Created '${path}'.",
+    }
+}
+
+// ── Linux .desktop shortcuts ────────────────────────────────────────
+
+/// One `Exec=` argument with freedesktop Desktop Entry quoting:
+/// `%` is always doubled (field codes), and an argument containing a
+/// reserved character (space, tab, quotes, backslash, `> < ~ | & ; $
+/// * ? # ( )` or backtick) is wrapped in double quotes with `\`, `"`,
+/// backtick and `$` backslash-escaped inside, per the spec. CR/LF
+/// cannot appear in an Exec line and become spaces.
+pub fn quote_desktop_exec_arg(arg: str) -> str {
+    let needs_quote = arg.len() == 0
+    for c in arg.chars() {
+        let scalar: u32 = c
+        if scalar == 32 || scalar == 9 || scalar == 10 || scalar == 13
+            || scalar == 34 || scalar == 39 || scalar == 92 || scalar == 62
+            || scalar == 60 || scalar == 126 || scalar == 124 || scalar == 38
+            || scalar == 59 || scalar == 36 || scalar == 42 || scalar == 63
+            || scalar == 35 || scalar == 40 || scalar == 41 || scalar == 96 {
+            needs_quote = true
+        }
+    }
+    let out = ""
+    if needs_quote {
+        out.push("\"")
+    }
+    for c in arg.chars() {
+        let scalar: u32 = c
+        if scalar == 37 {
+            out.push("%%")
+        } else if scalar == 10 || scalar == 13 {
+            out.push(" ")
+        } else if needs_quote
+            && (scalar == 92 || scalar == 34 || scalar == 96 || scalar == 36) {
+            out.push("\\")
+            out.push_char(c)
+        } else {
+            out.push_char(c)
+        }
+    }
+    if needs_quote {
+        out.push("\"")
+    }
+    out.clone()
+}
+
+/// Escapes a plain string value (`Name=`, `Path=`, `Icon=`) per the
+/// Desktop Entry spec: backslash, newline, tab and CR become the
+/// two-character escapes; everything else is literal.
+priv fn escape_desktop_value(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let scalar: u32 = c
+        if scalar == 92 {
+            out.push("\\\\")
+        } else if scalar == 10 {
+            out.push("\\n")
+        } else if scalar == 9 {
+            out.push("\\t")
+        } else if scalar == 13 {
+            out.push("\\r")
+        } else if scalar != 0 {
+            out.push_char(c)
+        }
+    }
+    out.clone()
+}
+
+/// Full `.desktop` file content for one game shortcut. `workdir`
+/// defaults to the exe's parent directory; `Path=`/`Icon=` lines are
+/// omitted when empty. The name goes through the Steam name cleaning
+/// (trim, NULs dropped, `Game` fallback) so both shortcut kinds show
+/// the same title.
+pub fn desktop_entry_content(
+    name: str,
+    exe: str,
+    args: Vec<str>,
+    workdir: str,
+    icon: str,
+) -> str {
+    let clean_exe = clean_single_line(exe)
+    let clean_workdir = clean_single_line(workdir)
+    let effective_workdir = if clean_workdir.len() > 0 {
+        clean_workdir.clone()
+    } else {
+        bluestar.services.shortcuts.parent_dir(clean_exe)
+    }
+    let clean_icon = clean_single_line(icon)
+    let exec_line = quote_desktop_exec_arg(clean_exe)
+    for arg in args {
+        exec_line.push(" ")
+        exec_line.push(quote_desktop_exec_arg(clean_single_line(arg)))
+    }
+    let out = "[Desktop Entry]\n"
+    out.push("Type=Application\n")
+    out.push("Name=${escape_desktop_value(bluestar.services.shortcuts.clean_steam_name(name))}\n")
+    out.push("Exec=${exec_line}\n")
+    if effective_workdir.len() > 0 {
+        out.push("Path=${escape_desktop_value(effective_workdir)}\n")
+    }
+    if clean_icon.len() > 0 {
+        out.push("Icon=${escape_desktop_value(clean_icon)}\n")
+    }
+    out.push("Terminal=false\n")
+    out.push("Categories=Game;\n")
+    out.clone()
+}
+
+/// Creates `<dir>/<sanitized name>.desktop` atomically. `dir` is the
+/// Desktop folder or `~/.local/share/applications`, resolved by the
+/// coordinator; this service never guesses it. The executable bit is
+/// not set (no chmod in `std.sys.Fs`); see module docs.
+pub fn create_linux_shortcut_with_args(
+    dir: str,
+    name: str,
+    exe: str,
+    args: Vec<str>,
+    workdir: str,
+    icon: str,
+) -> HostShortcutResult needs { std.sys.Fs } {
+    let clean_dir = clean_single_line(dir)
+    if clean_dir.len() == 0 {
+        return shortcut_failure("", "invalid_dir", "Shortcut directory is empty.")
+    }
+    if clean_single_line(exe).len() == 0 {
+        return shortcut_failure("", "invalid_target", "Shortcut target is empty.")
+    }
+    let path = bluestar.services.shortcuts.join_path(
+        clean_dir,
+        "${shortcut_file_stem(name)}.desktop",
+    )
+    let content = desktop_entry_content(name, exe, args, workdir, icon)
+    let result = write_shortcut_atomically(clean_dir, path, std.bytes.of_str(content))
+    if result.created {
+        result.message =
+            "Created '${result.path}'. Executable bit not set (no chmod in std.sys.Fs); only needed on the Desktop folder."
+    }
+    result
+}
+
+/// `create_linux_shortcut_with_args` without launch arguments (the
+/// direct-exe desktop shortcut).
+pub fn create_linux_shortcut(
+    dir: str,
+    name: str,
+    exe: str,
+    workdir: str,
+    icon: str,
+) -> HostShortcutResult needs { std.sys.Fs } {
+    create_linux_shortcut_with_args(dir, name, exe, [], workdir, icon)
+}
+
+// ── Windows .lnk shortcuts (MS-SHLLINK, pure writer) ────────────────
+
+priv fn push_u16le(mut out: Vec<u8>, value: u64) {
+    out.push((value & 255).to_u8())
+    out.push(((value >> 8) & 255).to_u8())
+}
+
+priv fn push_u32le(mut out: Vec<u8>, value: u64) {
+    let shift: u64 = 0
+    loop {
+        if shift >= 32 {
+            break
+        }
+        out.push(((value >> shift) & 255).to_u8())
+        shift += 8
+    }
+}
+
+/// UTF-16 code units of `text`, surrogate pairs included. NULs are
+/// dropped: they cannot appear in a shortcut string.
+priv fn utf16_units(text: str) -> Vec<u64> {
+    let units: Vec<u64> = []
+    for c in text.chars() {
+        let scalar32: u32 = c
+        let scalar: u64 = scalar32.to_u64()
+        if scalar == 0 {
+            continue
+        }
+        if scalar < 65536 {
+            units.push(scalar)
+        } else {
+            let rest = scalar - 65536
+            units.push(55296 + (rest >> 10))
+            units.push(56320 + (rest & 1023))
+        }
+    }
+    move units
+}
+
+priv fn push_utf16le(mut out: Vec<u8>, text: str) {
+    for unit in utf16_units(text) {
+        push_u16le(mut out, unit)
+    }
+}
+
+/// ANSI (system codepage) approximation for LinkInfo's LocalBasePath:
+/// ASCII passes through, anything else becomes `?`. The real path
+/// rides in LocalBasePathOffsetUnicode and the StringData fields, so
+/// a non-ASCII install path still resolves; this copy only has to be
+/// present and null-terminated.
+priv fn push_ansi_cstring(mut out: Vec<u8>, text: str) {
+    for c in text.chars() {
+        let scalar: u32 = c
+        if scalar == 0 {
+            continue
+        }
+        if scalar < 128 {
+            out.push(scalar.to_u8())
+        } else {
+            out.push(63u8)
+        }
+    }
+    out.push(0u8)
+}
+
+/// One StringData field: CountCharacters (UTF-16 code units, no null
+/// terminator) followed by the UTF-16LE characters. Only called when
+/// the matching LinkFlags bit is set, in MS-SHLLINK order.
+priv fn push_string_data(mut out: Vec<u8>, text: str) {
+    let units = utf16_units(text)
+    // CountCharacters is a u16: cap instead of wrapping the count
+    // (a wrapped count would desync every following field).
+    let count = if units.len() > 65535 { 65535 } else { units.len() }
+    push_u16le(mut out, count)
+    let i: u64 = 0
+    loop {
+        if i >= count {
+            break
+        }
+        push_u16le(mut out, units[i])
+        i += 1
+    }
+}
+
+/// Joins arguments into one Windows command-line tail with
+/// `CommandLineToArgvW` quoting: an argument with a space, tab or
+/// quote is wrapped in quotes, backslashes before a quote (or at the
+/// end of a quoted argument) are doubled, quotes are `\"`-escaped.
+pub fn join_windows_args(args: Vec<str>) -> str {
+    let out = ""
+    let first = true
+    for arg in args {
+        if !first {
+            out.push(" ")
+        }
+        first = false
+        let clean = clean_single_line(arg)
+        let needs_quote = clean.len() == 0
+            || clean.contains(" ") || clean.contains("\t") || clean.contains("\"")
+        if !needs_quote {
+            out.push(clean)
+            continue
+        }
+        out.push("\"")
+        let backslashes: u64 = 0
+        for c in clean.chars() {
+            let scalar: u32 = c
+            if scalar == 92 {
+                backslashes += 1
+                continue
+            }
+            if scalar == 34 {
+                let i: u64 = 0
+                loop {
+                    if i >= backslashes * 2 + 1 {
+                        break
+                    }
+                    out.push("\\")
+                    i += 1
+                }
+                out.push("\"")
+            } else {
+                let i: u64 = 0
+                loop {
+                    if i >= backslashes {
+                        break
+                    }
+                    out.push("\\")
+                    i += 1
+                }
+                out.push_char(c)
+            }
+            backslashes = 0
+        }
+        let i: u64 = 0
+        loop {
+            if i >= backslashes * 2 {
+                break
+            }
+            out.push("\\")
+            i += 1
+        }
+        out.push("\"")
+    }
+    out.clone()
+}
+
+/// `.\<rest>` when `target` lives under `workdir` (case-insensitive,
+/// either separator), empty otherwise. This is the RELATIVE_PATH
+/// StringData: it lets the shortcut keep working if the install
+/// folder moves as a unit.
+priv fn relative_path_under(workdir: str, target: str) -> str {
+    let dir = bluestar.services.shortcuts.format_start_dir(workdir)
+    if dir.len() == 0 || target.len() <= dir.len() {
+        return ""
+    }
+    // Byte-index slicing below is only sound when the prefix is
+    // ASCII (case folding and slicing cannot split a code point);
+    // a non-ASCII workdir simply gets no RELATIVE_PATH.
+    for c in dir.chars() {
+        let scalar: u32 = c
+        if scalar >= 128 {
+            return ""
+        }
+    }
+    let i: u64 = 0
+    loop {
+        if i >= dir.len() {
+            break
+        }
+        if target.byte(i) >= 128u8 {
+            return ""
+        }
+        i += 1
+    }
+    let prefix = target[0..dir.len()].clone()
+    if std.text.ascii_lower_str(prefix.replace("/", "\\"))
+        != std.text.ascii_lower_str(dir.replace("/", "\\")) {
+        return ""
+    }
+    let rest = target[dir.len()..target.len()].clone()
+    ".\\${rest.replace("/", "\\")}"
+}
+
+/// Minimal valid `.lnk` bytes for `target` (MS-SHLLINK):
+///
+/// - ShellLinkHeader, 76 bytes: HeaderSize, the shell-link CLSID,
+///   LinkFlags, FileAttributes = ARCHIVE, Creation/Access/Write
+///   FILETIMEs zero, FileSize zero, IconIndex 0, ShowCommand 1
+///   (SW_SHOWNORMAL), HotKey 0, reserved fields zero.
+/// - No LinkTargetIDList (HasLinkTargetIDList clear): resolution goes
+///   through LinkInfo instead of a shell PIDL.
+/// - LinkInfo with a 36-byte header: VolumeIDAndLocalBasePath set, a
+///   minimal VolumeID (DRIVE_FIXED, serial 0, empty label),
+///   LocalBasePath as ANSI plus its Unicode twin, empty
+///   CommonPathSuffix (ANSI and Unicode), no network link.
+/// - StringData in spec order, each present only when its flag is
+///   set: NAME (`description`), RELATIVE_PATH (only when the target
+///   is under `workdir`), WORKING_DIR (`workdir`, defaulting to the
+///   target's parent), COMMAND_LINE_ARGUMENTS (`args` joined with
+///   `join_windows_args`), ICON_LOCATION (`icon`). IsUnicode is
+///   always set, so all StringData is UTF-16LE with a
+///   CountCharacters prefix and no terminator.
+/// - ExtraData: only the terminal block (a zero u32). No tracker,
+///   Darwin, shim or environment blocks.
+///
+/// Deliberately minimal fields a real shell would fill in: the three
+/// timestamps, FileSize, the volume serial/label, and the IDList.
+/// Pure: same inputs, same bytes, on any OS.
+pub fn build_lnk_bytes(
+    target: str,
+    args: Vec<str>,
+    workdir: str,
+    icon: str,
+    description: str,
+) -> Vec<u8> {
+    let clean_target = clean_single_line(target)
+    let clean_workdir = clean_single_line(workdir)
+    let effective_workdir = if clean_workdir.len() > 0 {
+        clean_workdir.clone()
+    } else {
+        bluestar.services.shortcuts.parent_dir(clean_target)
+    }
+    let clean_icon = clean_single_line(icon)
+    let clean_description = clean_single_line(description)
+    let arguments = join_windows_args(args)
+    let relative = relative_path_under(effective_workdir, clean_target)
+
+    // LinkFlags: HasLinkInfo (2) and IsUnicode (128) always; the
+    // StringData bits follow the fields actually present.
+    let flags: u64 = 2 + 128
+    if clean_description.len() > 0 {
+        flags += 4
+    }
+    if relative.len() > 0 {
+        flags += 8
+    }
+    if effective_workdir.len() > 0 {
+        flags += 16
+    }
+    if arguments.len() > 0 {
+        flags += 32
+    }
+    if clean_icon.len() > 0 {
+        flags += 64
+    }
+
+    let out: Vec<u8> = []
+    // ShellLinkHeader (76 bytes).
+    push_u32le(mut out, 76)
+    // LinkCLSID 00021401-0000-0000-C000-000000000046, stored LE.
+    for byte in [1u8, 20u8, 2u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        192u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 70u8] {
+        out.push(byte)
+    }
+    push_u32le(mut out, flags)
+    push_u32le(mut out, 32)
+    // CreationTime, AccessTime, WriteTime: zero FILETIMEs.
+    let zero_bytes: u64 = 0
+    loop {
+        if zero_bytes >= 24 {
+            break
+        }
+        out.push(0u8)
+        zero_bytes += 1
+    }
+    push_u32le(mut out, 0)
+    push_u32le(mut out, 0)
+    push_u32le(mut out, 1)
+    push_u16le(mut out, 0)
+    push_u16le(mut out, 0)
+    push_u32le(mut out, 0)
+    push_u32le(mut out, 0)
+
+    // LinkInfo. Offsets are from the start of the LinkInfo structure:
+    // 36-byte header, then VolumeID (17 bytes), LocalBasePath (ANSI),
+    // CommonPathSuffix (ANSI, empty), LocalBasePath (Unicode),
+    // CommonPathSuffix (Unicode, empty).
+    // ANSI copy is one byte per character; the Unicode copy is two
+    // bytes per UTF-16 code unit. They differ for astral characters.
+    let ansi_target_len: u64 = 0
+    for c in clean_target.chars() {
+        let scalar: u32 = c
+        if scalar != 0 {
+            ansi_target_len += 1
+        }
+    }
+    let unicode_target_units = utf16_units(clean_target).len()
+    let local_base_path_offset: u64 = 36 + 17
+    let common_suffix_offset = local_base_path_offset + ansi_target_len + 1
+    let local_base_path_unicode_offset = common_suffix_offset + 1
+    let common_suffix_unicode_offset =
+        local_base_path_unicode_offset + unicode_target_units * 2 + 2
+    let link_info_size = common_suffix_unicode_offset + 2
+    push_u32le(mut out, link_info_size)
+    push_u32le(mut out, 36)
+    push_u32le(mut out, 1)
+    push_u32le(mut out, 36)
+    push_u32le(mut out, local_base_path_offset)
+    push_u32le(mut out, 0)
+    push_u32le(mut out, common_suffix_offset)
+    push_u32le(mut out, local_base_path_unicode_offset)
+    push_u32le(mut out, common_suffix_unicode_offset)
+    // VolumeID: size 17, DRIVE_FIXED (3), serial 0, label at offset
+    // 16, empty ANSI label.
+    push_u32le(mut out, 17)
+    push_u32le(mut out, 3)
+    push_u32le(mut out, 0)
+    push_u32le(mut out, 16)
+    out.push(0u8)
+    push_ansi_cstring(mut out, clean_target)
+    out.push(0u8)
+    push_utf16le(mut out, clean_target)
+    push_u16le(mut out, 0)
+    push_u16le(mut out, 0)
+
+    // StringData, spec order.
+    if clean_description.len() > 0 {
+        push_string_data(mut out, clean_description)
+    }
+    if relative.len() > 0 {
+        push_string_data(mut out, relative)
+    }
+    if effective_workdir.len() > 0 {
+        push_string_data(mut out, effective_workdir)
+    }
+    if arguments.len() > 0 {
+        push_string_data(mut out, arguments)
+    }
+    if clean_icon.len() > 0 {
+        push_string_data(mut out, clean_icon)
+    }
+
+    // ExtraData terminal block.
+    push_u32le(mut out, 0)
+    move out
+}
+
+/// Creates `<dir>/<sanitized name>.lnk` atomically from
+/// `build_lnk_bytes`. Writes the file on any OS (on Linux it is just
+/// bytes on disk, which is what makes the writer testable here); the
+/// coordinator passes the Desktop or Start Menu folder it resolved.
+pub fn create_windows_shortcut(
+    dir: str,
+    name: str,
+    target: str,
+    args: Vec<str>,
+    workdir: str,
+    icon: str,
+    description: str,
+) -> HostShortcutResult needs { std.sys.Fs } {
+    let clean_dir = clean_single_line(dir)
+    if clean_dir.len() == 0 {
+        return shortcut_failure("", "invalid_dir", "Shortcut directory is empty.")
+    }
+    if clean_single_line(target).len() == 0 {
+        return shortcut_failure("", "invalid_target", "Shortcut target is empty.")
+    }
+    let path = bluestar.services.shortcuts.join_path(
+        clean_dir,
+        "${shortcut_file_stem(name)}.lnk",
+    )
+    write_shortcut_atomically(
+        clean_dir,
+        path,
+        build_lnk_bytes(target, args, workdir, icon, description),
+    )
+}
+
+// ── Native file/folder picker ───────────────────────────────────────
+
+/// What the picker asks for. `id()` matches the `file_picker` effect
+/// kinds the GUI already emits (`open_file` / `open_folder`).
+@derive(Copy, Eq, Show)
+pub enum PickerKind {
+    OpenFile
+    OpenFolder
+    SaveFile
+}
+
+pub fn PickerKind.id(kind: PickerKind) -> str {
+    match kind {
+        .OpenFile => "open_file"
+        .OpenFolder => "open_folder"
+        .SaveFile => "save_file"
+    }
+}
+
+/// Effect-kind spelling back to the enum; anything that is not
+/// `open_folder` is a file pick, matching `gui/main`'s current rule.
+pub fn picker_kind_from_id(id: str) -> PickerKind {
+    if id == "open_folder" {
+        return .OpenFolder
+    }
+    if id == "save_file" {
+        return .SaveFile
+    }
+    .OpenFile
+}
+
+/// One picker invocation as data: program plus argv, never a shell
+/// string. The coordinator spawns it with `std.sys.Process` (or calls
+/// `run_picker`) and feeds stdout/status to `parse_picker_output`.
+pub struct PickerCommand {
+    pub program: str
+    pub args: Vec<str>
+}
+
+priv fn zenity_command(kind: PickerKind, filter: str, initial_dir: str) -> PickerCommand {
+    let args: Vec<str> = ["--file-selection"]
+    if kind is .OpenFolder {
+        args.push("--directory")
+    } else if kind is .SaveFile {
+        args.push("--save")
+        args.push("--confirm-overwrite")
+        if filter.len() > 0 {
+            args.push("--file-filter=${filter}")
+        }
+    } else if filter.len() > 0 {
+        args.push("--file-filter=${filter}")
+    }
+    if initial_dir.len() > 0 {
+        args.push("--filename=${initial_dir}/")
+    }
+    PickerCommand { program: "zenity", args: args }
+}
+
+priv fn kdialog_command(kind: PickerKind, filter: str, initial_dir: str) -> PickerCommand {
+    let start = if initial_dir.len() > 0 { initial_dir.clone() } else { "." }
+    let args: Vec<str> = []
+    if kind is .OpenFolder {
+        args.push("--getexistingdirectory")
+        args.push(start)
+    } else if kind is .SaveFile {
+        args.push("--getsavefilename")
+        args.push(start)
+        if filter.len() > 0 {
+            args.push(filter.clone())
+        }
+    } else {
+        args.push("--getopenfilename")
+        args.push(start)
+        if filter.len() > 0 {
+            args.push(filter.clone())
+        }
+    }
+    PickerCommand { program: "kdialog", args: args }
+}
+
+/// PowerShell single-quoted literal: inside `'...'` nothing is
+/// interpolated and the only escape is `'` doubled to `''`, so a
+/// filter or directory containing quotes, `$()`, backticks or
+/// semicolons stays inert data. This is why user input rides in the
+/// script as literals instead of environment variables:
+/// `std.sys.Command.env` replaces the child's whole environment and
+/// Blood cannot enumerate the inherited one to merge into, so an
+/// env-carrying spec would strip SystemRoot/PATH from PowerShell.
+priv fn powershell_literal(text: str) -> str {
+    "'${text.replace("'", "''")}'"
+}
+
+/// Converts the GUI's glob filter (`*.zip`, `*.zip *.7z`,
+/// `*.zip;*.7z`) to the WinForms `Filter` grammar
+/// (`label|patterns|label|patterns`). A filter already containing
+/// `|` is assumed to be WinForms grammar and passes through. Empty
+/// or match-all becomes the single All-files entry.
+pub fn winforms_filter(filter: str) -> str {
+    let clean = clean_single_line(filter)
+    if clean.len() == 0 || clean == "*" || clean == "*.*" {
+        return "All files (*.*)|*.*"
+    }
+    if clean.contains("|") {
+        return clean.clone()
+    }
+    let patterns = clean.replace(" ", ";").replace(",", ";")
+    let label = patterns.replace(";", " ")
+    "Files (${label})|${patterns}|All files (*.*)|*.*"
+}
+
+/// Windows picker: Windows PowerShell in STA mode driving WinForms
+/// `OpenFileDialog` / `FolderBrowserDialog`, the script as one
+/// `-Command` argument. Exit contract shared with
+/// `parse_picker_output`: 0 and the chosen path on stdout, 1 on
+/// cancel (no stdout), 2 on any failure. Filter and initial
+/// directory enter only as `powershell_literal` data.
+priv fn windows_picker_command(
+    kind: PickerKind,
+    filter: str,
+    initial_dir: str,
+) -> PickerCommand {
+    let script = "try { Add-Type -AssemblyName System.Windows.Forms; "
+    if kind is .OpenFolder {
+        script.push("$$d = New-Object System.Windows.Forms.FolderBrowserDialog; ")
+        script.push("$$d.ShowNewFolderButton = $$true; ")
+        if initial_dir.len() > 0 {
+            script.push("$$d.SelectedPath = ${powershell_literal(initial_dir)}; ")
+        }
+        script.push("if ($$d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) ")
+        script.push("{ [Console]::Out.WriteLine($$d.SelectedPath); exit 0 } else { exit 1 }")
+    } else {
+        if kind is .SaveFile {
+            script.push("$$d = New-Object System.Windows.Forms.SaveFileDialog; ")
+            script.push("$$d.OverwritePrompt = $$true; ")
+        } else {
+            script.push("$$d = New-Object System.Windows.Forms.OpenFileDialog; ")
+            script.push("$$d.Multiselect = $$false; ")
+        }
+        script.push("$$d.Filter = ${powershell_literal(winforms_filter(filter))}; ")
+        if initial_dir.len() > 0 {
+            script.push("$$d.InitialDirectory = ${powershell_literal(initial_dir)}; ")
+        }
+        script.push("if ($$d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) ")
+        script.push("{ [Console]::Out.WriteLine($$d.FileName); exit 0 } else { exit 1 }")
+    }
+    script.push(" } catch { exit 2 }")
+    PickerCommand {
+        program: "powershell.exe",
+        args: [
+            "-NoProfile",
+            "-NonInteractive",
+            "-STA",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script.clone(),
+        ],
+    }
+}
+
+/// Every picker candidate for `os`, in fallback order: Linux tries
+/// zenity then kdialog (the pair `gui/main` already uses), Windows
+/// has the single PowerShell spec, anything else has none. `filter`
+/// is the GUI glob spelling (`*.zip`); it is ignored for folders.
+/// `initial_dir` may be empty. All user input travels as argv or as
+/// escaped PowerShell literals, never through a shell.
+pub fn picker_commands(
+    os: bluestar.platform.TargetOs,
+    kind: PickerKind,
+    filter: str,
+    initial_dir: str,
+) -> Vec<PickerCommand> {
+    let clean_filter = clean_single_line(filter)
+    let clean_initial = clean_single_line(initial_dir)
+    match os {
+        .Linux => [
+            zenity_command(kind, clean_filter, clean_initial),
+            kdialog_command(kind, clean_filter, clean_initial),
+        ]
+        .Windows => [windows_picker_command(kind, clean_filter, clean_initial)]
+        _ => []
+    }
+}
+
+/// The first picker candidate for `os`, or `None` when this OS has
+/// no picker spec. Coordinators that want the Linux fallback loop
+/// use `picker_commands` (or `run_picker`).
+pub fn picker_command(
+    os: bluestar.platform.TargetOs,
+    kind: PickerKind,
+    filter: str,
+    initial_dir: str,
+) -> Option<PickerCommand> {
+    match os {
+        .Linux => .Some(zenity_command(
+            kind,
+            clean_single_line(filter),
+            clean_single_line(initial_dir),
+        ))
+        .Windows => .Some(windows_picker_command(
+            kind,
+            clean_single_line(filter),
+            clean_single_line(initial_dir),
+        ))
+        _ => .None
+    }
+}
+
+/// Interprets one picker run. `Some(path)` is the choice,
+/// `Some("")` is a user cancel, `None` is "no picker / it failed"
+/// (spawn failure is reported by the caller as status -1, and the
+/// coordinator may try the next candidate). The rules are the same
+/// on both OSes by construction: zenity/kdialog exit 0 with the path
+/// and 1 on cancel, and the PowerShell script mirrors that contract
+/// (2 = failure). A zero exit with empty stdout counts as cancel:
+/// the picker ran and nothing was chosen. Only the first non-empty
+/// stdout line is the path.
+pub fn parse_picker_output(
+    os: bluestar.platform.TargetOs,
+    stdout: str,
+    status_code: i64,
+) -> Option<str> {
+    let _ = os
+    if status_code == 1 {
+        return .Some("")
+    }
+    if status_code != 0 {
+        return .None
+    }
+    for line in stdout.split("\n") {
+        // Only the line terminator is stripped: a path may legally
+        // start or end with spaces, and trimming would corrupt it.
+        let picked = if line.ends_with("\r") {
+            line[0..line.len() - 1].clone()
+        } else {
+            line.clone()
+        }
+        if picked.len() > 0 {
+            return .Some(picked)
+        }
+    }
+    .Some("")
+}
+
+/// Runs the picker candidates for `os` until one answers (choice or
+/// cancel), mirroring `gui/main`'s current zenity/kdialog loop and
+/// extending it to the Windows spec. `None` means no candidate could
+/// run. Blocking: call it on the host/executor task, not the Elm
+/// thread, exactly like the current `run_picker`.
+pub fn run_picker(
+    os: bluestar.platform.TargetOs,
+    kind: PickerKind,
+    filter: str,
+    initial_dir: str,
+) -> Option<str> needs { std.sys.Process } {
+    // Fixed cwd: spawning with a cwd that does not exist fails
+    // before the dialog opens, and `initial_dir` already travels
+    // inside the spec. `C:\` assumes a system drive C:, the same
+    // assumption the rest of the Windows wiring makes.
+    let cwd = if os is .Windows { "C:\\" } else { "/" }
+    for candidate in picker_commands(os, kind, filter, initial_dir) {
+        let command = std.sys.Command {
+            program: candidate.program.clone(),
+            args: candidate.args.clone(),
+            cwd: cwd.clone(),
+            env: .None,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Null,
+            timeout_ns: 0,
+        }
+        match (try std.sys.Process.run_status(command)) {
+            .Ok(output) => {
+                let status_code: i64 = match output.status {
+                    .Code { code } => code.to_i64()
+                    _ => -1
+                }
+                let parsed = parse_picker_output(os, output.stdout, status_code)
+                if parsed is .Some(_) {
+                    return parsed
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    .None
+}
+
+// ── Update-check banner ─────────────────────────────────────────────
+
+/// What the update banner needs to render, distilled from
+/// `bluestar.services.updates.UpdateCheck`. `code` is `available`,
+/// `up_to_date` or `unavailable` (a failed check is never dressed up
+/// as up-to-date). `notes_url` is the GitHub release page for
+/// `version` (`decide` does not carry the release `html_url`, so it
+/// is rebuilt from the normalized version and the `v<version>` tag
+/// spelling every BlueStar release uses). `asset_name` /
+/// `download_url` name the asset `select_asset` chose; both empty
+/// when no asset matched the flavor/arch.
+pub struct UpdateBannerInfo {
+    pub available: bool
+    pub version: str
+    pub notes_url: str
+    pub asset_name: str
+    pub download_url: str
+    pub code: str
+    pub message: str
+}
+
+/// Pure projection of an `UpdateCheck` onto banner data, so the GUI
+/// and tests can drive it without the network.
+pub fn banner_info_from_check(
+    check: bluestar.services.updates.UpdateCheck,
+) -> UpdateBannerInfo {
+    let version = check.latest_version ?? ""
+    let notes_url = if version.len() > 0 {
+        "https://github.com/Coronitaa/BlueStar/releases/tag/v${version}"
+    } else {
+        ""
+    }
+    let download_url = if check.update is .Some(info) {
+        info.download_url.clone()
+    } else {
+        ""
+    }
+    let asset_name = if download_url.len() > 0 {
+        bluestar.services.shortcuts.base_name(download_url)
+    } else {
+        ""
+    }
+    let code = match check.status {
+        .Available => "available"
+        .UpToDate => "up_to_date"
+        .Unavailable => "unavailable"
+    }
+    UpdateBannerInfo {
+        available: check.status is .Available,
+        version: version.clone(),
+        notes_url: notes_url.clone(),
+        asset_name: asset_name.clone(),
+        download_url: download_url.clone(),
+        code: code.clone(),
+        message: check.message.clone(),
+    }
+}
+
+/// Real update check for the banner, over the same transport and
+/// flavor rules as the CLI `updates check` handler: the caller
+/// provides `http.Client` (the entry point wires `tls.awslc`, as in
+/// `downloads.transport`) and runs this off the Elm thread.
+/// `installed` picks Setup vs Portable on Windows; `is_packaged`
+/// (MSIX/Store) is data the caller supplies. Download/apply is not
+/// part of this: the banner can offer it, the apply half is still a
+/// gap.
+pub fn check_update_banner(
+    current_version: str,
+    os: bluestar.platform.TargetOs,
+    arch: str,
+    installed: bool,
+    is_packaged: bool,
+) -> UpdateBannerInfo needs { http.Client } {
+    let flavor = bluestar.services.updates.flavor_for(os, installed)
+    let check = bluestar.services.updates.check_for_updates(
+        current_version,
+        flavor,
+        arch,
+        is_packaged,
+    )
+    banner_info_from_check(check)
+}
+
+/// What the banner should do right now. `id()` spellings:
+/// `show` / `install_now` / `defer_until_done` / `none`.
+@derive(Copy, Eq, Show)
+pub enum BannerAction {
+    Show
+    InstallNow
+    DeferUntilDone
+    None
+}
+
+pub fn BannerAction.id(action: BannerAction) -> str {
+    match action {
+        .Show => "show"
+        .InstallNow => "install_now"
+        .DeferUntilDone => "defer_until_done"
+        .None => "none"
+    }
+}
+
+/// Banner decision matrix. `install_when_done` is the user's
+/// "After downloads" choice (`String_UpdateBannerAfterDownloads`):
+///
+/// - no update (up-to-date or check unavailable): `None`, whatever
+///   the other inputs say;
+/// - update + downloads running + install-when-done chosen:
+///   `DeferUntilDone` (install as soon as the queue drains);
+/// - update + downloads running, not chosen yet: `Show` (the banner
+///   offers Install now / After downloads / Later);
+/// - update + nothing downloading + install-when-done chosen:
+///   `InstallNow` (the deferral condition already holds);
+/// - update + nothing downloading, not chosen: `Show`.
+pub fn banner_decision(
+    info: UpdateBannerInfo,
+    downloads_active: bool,
+    install_when_done: bool,
+) -> BannerAction {
+    if !info.available {
+        return .None
+    }
+    if downloads_active {
+        if install_when_done {
+            return .DeferUntilDone
+        }
+        return .Show
+    }
+    if install_when_done {
+        return .InstallNow
+    }
+    .Show
+}
+
+// ── Shortcut destinations (desktop / start menu) ────────────────────
+
+/// The two host folders a shortcut can land in. Empty when the
+/// coordinator could not resolve the inputs (no home/appdata);
+/// `create_shortcut` then fails with `invalid_dir` instead of
+/// inventing a path.
+pub struct ShortcutDirs {
+    pub desktop: str
+    pub start_menu: str
+}
+
+/// Lexical destination folders from environment values passed as
+/// data (the `bluestar.platform.app_data_dir` pattern): Windows
+/// Desktop is `<home>\Desktop`, Start Menu is
+/// `<appdata>\Microsoft\Windows\Start Menu\Programs` (falling back
+/// to `<home>\AppData\Roaming\...` when appdata is missing); Linux
+/// Desktop is `<home>/Desktop` and the start-menu equivalent is
+/// `<home>/.local/share/applications`. Known-folder redirection
+/// (OneDrive) and XDG user-dirs are not queried — see module docs.
+pub fn shortcut_dirs(
+    os: bluestar.platform.TargetOs,
+    home: Option<str>,
+    appdata: Option<str>,
+) -> ShortcutDirs {
+    let home_dir = clean_single_line(home ?? "")
+    let appdata_dir = clean_single_line(appdata ?? "")
+    match os {
+        .Windows => {
+            let roaming = if appdata_dir.len() > 0 {
+                appdata_dir.clone()
+            } else if home_dir.len() > 0 {
+                bluestar.platform.join_path(
+                    os,
+                    bluestar.platform.join_path(os, home_dir, "AppData"),
+                    "Roaming",
+                )
+            } else {
+                ""
+            }
+            ShortcutDirs {
+                desktop: if home_dir.len() > 0 {
+                    bluestar.platform.join_path(os, home_dir, "Desktop")
+                } else {
+                    ""
+                },
+                start_menu: if roaming.len() > 0 {
+                    bluestar.platform.join_path(
+                        os,
+                        bluestar.platform.join_path(
+                            os,
+                            bluestar.platform.join_path(
+                                os,
+                                bluestar.platform.join_path(os, roaming, "Microsoft"),
+                                "Windows",
+                            ),
+                            "Start Menu",
+                        ),
+                        "Programs",
+                    )
+                } else {
+                    ""
+                },
+            }
+        }
+        .Linux => ShortcutDirs {
+            desktop: if home_dir.len() > 0 {
+                bluestar.platform.join_path(os, home_dir, "Desktop")
+            } else {
+                ""
+            },
+            start_menu: if home_dir.len() > 0 {
+                bluestar.platform.join_path(
+                    os,
+                    bluestar.platform.join_path(
+                        os,
+                        bluestar.platform.join_path(os, home_dir, ".local"),
+                        "share",
+                    ),
+                    "applications",
+                )
+            } else {
+                ""
+            },
+        }
+        _ => ShortcutDirs { desktop: "", start_menu: "" }
+    }
+}
+
+/// One destination of the GUI's `create_shortcuts` effect
+/// (`selected`/`destinations` carry `desktop` / `start_menu` /
+/// `steam`; the CLI spelling `start-menu` is accepted too).
+/// Desktop/start-menu create a `.desktop` file on Linux and a
+/// `.lnk` on Windows. `steam` is refused with `steam_elsewhere`:
+/// Steam shortcuts belong to `bluestar.services.shortcuts`
+/// (`add_steam_shortcuts`), and this module never fakes one.
+/// Unknown destinations and unsupported OSes fail with
+/// `unknown_destination` / `unsupported_os`. `description` is the
+/// `.lnk` NAME field (the shortcut name); it is ignored on Linux,
+/// where `Name=` already carries it.
+pub fn create_shortcut(
+    os: bluestar.platform.TargetOs,
+    destination: str,
+    dirs: ShortcutDirs,
+    name: str,
+    exe: str,
+    args: Vec<str>,
+    workdir: str,
+    icon: str,
+) -> HostShortcutResult needs { std.sys.Fs } {
+    let dir = match destination {
+        "desktop" => dirs.desktop.clone()
+        "start_menu" | "start-menu" => dirs.start_menu.clone()
+        "steam" => return shortcut_failure(
+            "",
+            "steam_elsewhere",
+            "Steam shortcuts are created by bluestar.services.shortcuts, not host_desktop.",
+        )
+        _ => return shortcut_failure(
+            "",
+            "unknown_destination",
+            "Unknown shortcut destination '${destination}'.",
+        )
+    }
+    match os {
+        .Linux => create_linux_shortcut_with_args(dir, name, exe, args, workdir, icon)
+        .Windows => create_windows_shortcut(
+            dir,
+            name,
+            exe,
+            args,
+            workdir,
+            icon,
+            clean_single_line(name),
+        )
+        _ => shortcut_failure(
+            "",
+            "unsupported_os",
+            "Desktop/start-menu shortcuts are not supported on this OS.",
+        )
+    }
+}
+
+/// `chmod +x` as data (same spec shape as the picker), for the
+/// coordinator to run after creating a `.desktop` file on the
+/// Desktop folder. `--` keeps a path starting with `-` inert.
+pub fn chmod_command(path: str) -> PickerCommand {
+    PickerCommand { program: "chmod", args: ["+x", "--", clean_single_line(path)] }
+}
+
+/// Runs `chmod_command`; true only on a zero exit. This is the
+/// executable-bit half `std.sys.Fs` cannot do (see module docs);
+/// the GNOME `metadata::trusted` xattr remains unsettable.
+pub fn set_executable_bit(path: str) -> bool needs { std.sys.Process } {
+    let spec = chmod_command(path)
+    if spec.args[2].len() == 0 {
+        return false
+    }
+    let command = std.sys.Command {
+        program: spec.program.clone(),
+        args: spec.args.clone(),
+        cwd: "/",
+        env: .None,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0,
+    }
+    match (try std.sys.Process.run_status(command)) {
+        .Ok(output) => output.status is .Code { code: 0 }
+        .Err(_) => false
+    }
+}
+
+// ── Banner × download queue ─────────────────────────────────────────
+
+/// True while any job holds or waits for the download slot
+/// (`Queued`/`Downloading`, the queue's `is_active`). A `Paused`
+/// job does not block an update install. This is the
+/// `has_downloads` the coordinator feeds the surfaces banner and
+/// `banner_decision`. Pause-all/cancel themselves live in
+/// `bluestar.services.host_mods` (see module docs).
+pub fn downloads_active(queue: bluestar.downloads.queue.Queue) -> bool {
+    for job in queue.jobs {
+        if job.status.is_active() {
+            return true
+        }
+    }
+    false
+}
+
+/// `banner_decision` with the downloads input read from the queue
+/// the coordinator owns (`home.detail.queue` today).
+pub fn banner_decision_for_queue(
+    info: UpdateBannerInfo,
+    queue: bluestar.downloads.queue.Queue,
+    install_when_done: bool,
+) -> BannerAction {
+    banner_decision(info, downloads_active(queue), install_when_done)
+}
+
+// ── Tests ───────────────────────────────────────────────────────────
+
+priv fn read_u16le(bytes: Vec<u8>, offset: u64) -> u64 {
+    bytes[offset].to_u64() + bytes[offset + 1].to_u64() * 256
+}
+
+priv fn read_u32le(bytes: Vec<u8>, offset: u64) -> u64 {
+    read_u16le(bytes, offset) + read_u16le(bytes, offset + 2) * 65536
+}
+
+priv fn contains_bytes(haystack: Vec<u8>, needle: Vec<u8>) -> bool {
+    if needle.len() == 0 || needle.len() > haystack.len() {
+        return needle.len() == 0
+    }
+    let start: u64 = 0
+    loop {
+        if start + needle.len() > haystack.len() {
+            return false
+        }
+        let matched = true
+        let i: u64 = 0
+        loop {
+            if i >= needle.len() {
+                break
+            }
+            if haystack[start + i] != needle[i] {
+                matched = false
+                break
+            }
+            i += 1
+        }
+        if matched {
+            return true
+        }
+        start += 1
+    }
+}
+
+priv fn utf16le_bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_utf16le(mut out, text)
+    move out
+}
+
+test "host_desktop desktop entry quoting and shape" {
+    assert quote_desktop_exec_arg("plain") == "plain"
+    assert quote_desktop_exec_arg("100%") == "100%%"
+    assert quote_desktop_exec_arg("") == "\"\""
+    assert quote_desktop_exec_arg("a'b") == "\"a'b\""
+    assert quote_desktop_exec_arg("a\\b") == "\"a\\\\b\""
+    assert quote_desktop_exec_arg("/games/run.sh") == "/games/run.sh"
+
+    let content = desktop_entry_content(
+        "My Game",
+        "/home/valen/My Games/run.sh",
+        ["--name=a b", "x\"y$$z%"],
+        "",
+        "/home/valen/icon.png",
+    )
+    assert content.starts_with("[Desktop Entry]\nType=Application\nName=My Game\n")
+    assert content.contains(
+        "Exec=\"/home/valen/My Games/run.sh\" \"--name=a b\" \"x\\\"y\\")
+    assert content.contains("$$z%%\"\n")
+    // Workdir defaults to the exe's parent.
+    assert content.contains("Path=/home/valen/My Games\n")
+    assert content.contains("Icon=/home/valen/icon.png\n")
+    assert content.contains("Terminal=false\n")
+    assert content.contains("Categories=Game;\n")
+
+    let bare = desktop_entry_content("  Weird\nName  ", "/opt/game", [], "/opt", "")
+    assert bare.contains("Name=Weird\\nName\n")
+    assert bare.contains("Exec=/opt/game\n")
+    assert bare.contains("Path=/opt\n")
+    assert !bare.contains("Icon=")
+}
+
+test "host_desktop lnk bytes are a minimal valid MS-SHLLINK" {
+    let bytes = build_lnk_bytes(
+        "C:\\Games\\My Game\\game.exe",
+        ["--launch", "a b"],
+        "C:\\Games\\My Game",
+        "C:\\Games\\My Game\\icon.ico",
+        "My Game",
+    )
+    // ShellLinkHeader: size, CLSID, flags, attributes, show command.
+    assert read_u32le(bytes, 0) == 76
+    assert bytes[4] == 1u8 && bytes[5] == 20u8 && bytes[6] == 2u8 && bytes[7] == 0u8
+    assert bytes[12] == 192u8 && bytes[19] == 70u8
+    // HasLinkInfo|HasName|HasRelativePath|HasWorkingDir|HasArguments|
+    // HasIconLocation|IsUnicode = 2+4+8+16+32+64+128.
+    assert read_u32le(bytes, 20) == 254
+    assert read_u32le(bytes, 24) == 32
+    assert read_u32le(bytes, 52) == 0
+    assert read_u32le(bytes, 60) == 1
+    assert read_u16le(bytes, 64) == 0
+    // LinkInfo at 76: 36-byte header, VolumeID, ANSI + Unicode paths.
+    // Target is 25 chars: suffix at 53+25+1, Unicode at +1, total
+    // 80 + 25*2 + 2 + 2 = 134.
+    assert read_u32le(bytes, 76) == 134
+    assert read_u32le(bytes, 80) == 36
+    assert read_u32le(bytes, 84) == 1
+    assert read_u32le(bytes, 88) == 36
+    assert read_u32le(bytes, 92) == 53
+    assert read_u32le(bytes, 96) == 0
+    assert read_u32le(bytes, 100) == 79
+    assert read_u32le(bytes, 104) == 80
+    assert read_u32le(bytes, 108) == 132
+    // VolumeID: size 17, DRIVE_FIXED.
+    assert read_u32le(bytes, 112) == 17
+    assert read_u32le(bytes, 116) == 3
+    // StringData starts after LinkInfo; NAME count first.
+    assert read_u16le(bytes, 210) == 7
+    assert contains_bytes(bytes, utf16le_bytes("My Game"))
+    assert contains_bytes(bytes, utf16le_bytes(".\\game.exe"))
+    assert contains_bytes(bytes, utf16le_bytes("C:\\Games\\My Game"))
+    assert contains_bytes(bytes, utf16le_bytes("--launch \"a b\""))
+    assert contains_bytes(bytes, utf16le_bytes("icon.ico"))
+    assert contains_bytes(bytes, std.bytes.of_str("C:\\Games\\My Game\\game.exe"))
+    // ExtraData terminal block.
+    let tail = bytes.len() - 4
+    assert read_u32le(bytes, tail) == 0
+    // 210 header+LinkInfo, then StringData 16+22+34+30+52, then 4.
+    assert bytes.len() == 368
+
+    // Minimal call: workdir/relative derived, optional fields absent.
+    let minimal = build_lnk_bytes("D:\\game.exe", [], "", "", "")
+    assert read_u32le(minimal, 20) == 2 + 8 + 16 + 128
+    assert contains_bytes(minimal, utf16le_bytes(".\\game.exe"))
+    assert contains_bytes(minimal, utf16le_bytes("D:\\"))
+    assert read_u32le(minimal, minimal.len() - 4) == 0
+
+    assert join_windows_args([]) == ""
+    assert join_windows_args(["--launch", "a b"]) == "--launch \"a b\""
+    assert join_windows_args(["x\"y"]) == "\"x\\\"y\""
+    assert join_windows_args(["C:\\My Games\\"]) == "\"C:\\My Games\\\\\""
+    assert join_windows_args(["plain", ""]) == "plain \"\""
+}
+
+test "host_desktop creates shortcuts atomically in MemFs" {
+    provide { std.sys.MemFs } {
+        let linux = create_linux_shortcut(
+            "/home/valen/Desktop",
+            "My Game: GOTY",
+            "/games/my/run.sh",
+            "",
+            "/games/my/icon.png",
+        )
+        assert linux.created
+        assert linux.code == ""
+        assert !linux.executable_bit_set
+        assert linux.path == "/home/valen/Desktop/My Game∶ GOTY.desktop"
+        let written = std.sys.Fs.read_text(linux.path)?
+        assert written.contains("Name=My Game: GOTY\n")
+        assert written.contains("Exec=/games/my/run.sh\n")
+        assert !(std.sys.Fs.exists("${linux.path}.bluestar-tmp")?)
+
+        let windows = create_windows_shortcut(
+            "/desktop",
+            "My Game",
+            "C:\\Games\\My Game\\game.exe",
+            ["--launch", "a b"],
+            "C:\\Games\\My Game",
+            "C:\\Games\\My Game\\icon.ico",
+            "My Game",
+        )
+        assert windows.created
+        assert windows.path == "/desktop/My Game.lnk"
+        assert std.sys.Fs.read(windows.path)? == build_lnk_bytes(
+            "C:\\Games\\My Game\\game.exe",
+            ["--launch", "a b"],
+            "C:\\Games\\My Game",
+            "C:\\Games\\My Game\\icon.ico",
+            "My Game",
+        )
+        assert !(std.sys.Fs.exists("${windows.path}.bluestar-tmp")?)
+
+        assert create_linux_shortcut("", "x", "/a", "", "").code == "invalid_dir"
+        assert create_linux_shortcut("/d", "x", "  ", "", "").code == "invalid_target"
+        assert create_windows_shortcut("/d", "x", "", [], "", "", "").code ==
+            "invalid_target"
+        assert shortcut_file_stem("...hidden") == "hidden"
+        assert shortcut_file_stem("   ") == "Game"
+    }
+}
+
+test "host_desktop picker specs per OS without injection" {
+    assert PickerKind.OpenFile.id() == "open_file"
+    assert picker_kind_from_id("open_folder") is .OpenFolder
+    assert picker_kind_from_id("open_file") is .OpenFile
+    assert picker_kind_from_id("whatever") is .OpenFile
+
+    let linux = picker_commands(.Linux, .OpenFile, "*.zip", "/home/valen/Downloads")
+    assert linux.len() == 2
+    assert linux[0].program == "zenity"
+    assert linux[0].args[0] == "--file-selection"
+    assert linux[0].args[1] == "--file-filter=*.zip"
+    assert linux[0].args[2] == "--filename=/home/valen/Downloads/"
+    assert linux[1].program == "kdialog"
+    assert linux[1].args[0] == "--getopenfilename"
+    assert linux[1].args[1] == "/home/valen/Downloads"
+    assert linux[1].args[2] == "*.zip"
+
+    let linux_folder = picker_commands(.Linux, .OpenFolder, "*.zip", "")
+    assert linux_folder[0].args[1] == "--directory"
+    assert linux_folder[0].args.len() == 2
+    assert linux_folder[1].args[0] == "--getexistingdirectory"
+    assert linux_folder[1].args[1] == "."
+
+    let windows = picker_command(.Windows, .OpenFile, "*.zip", "C:\\Users\\valen")
+    assert windows is .Some(command) && command.program == "powershell.exe"
+    let script = if windows is .Some(command) {
+        command.args[command.args.len() - 1].clone()
+    } else {
+        ""
+    }
+    assert windows is .Some(command) && command.args[2] == "-STA"
+    assert script.contains("System.Windows.Forms.OpenFileDialog")
+    assert script.contains(
+        "$$d.Filter = 'Files (*.zip)|*.zip|All files (*.*)|*.*';")
+    assert script.contains("$$d.InitialDirectory = 'C:\\Users\\valen';")
+    assert script.contains("exit 0")
+    assert script.contains("exit 1")
+
+    // Hostile filter/initial_dir stay inside single-quoted literals:
+    // quotes are doubled, so the payload cannot break out.
+    let hostile = picker_command(
+        .Windows,
+        .OpenFile,
+        "*.zip'; Remove-Item C:\\ -Recurse; '",
+        "C:\\o'brien",
+    )
+    let hostile_script = if hostile is .Some(command) {
+        command.args[command.args.len() - 1].clone()
+    } else {
+        ""
+    }
+    assert hostile_script.contains("*.zip'';;Remove-Item")
+    assert !hostile_script.contains("'; Remove-Item")
+    assert hostile_script.contains("'C:\\o''brien'")
+    assert !hostile_script.contains("'C:\\o'brien'")
+
+    let windows_folder = picker_command(.Windows, .OpenFolder, "", "D:\\Games")
+    let folder_script = if windows_folder is .Some(command) {
+        command.args[command.args.len() - 1].clone()
+    } else {
+        ""
+    }
+    assert folder_script.contains("System.Windows.Forms.FolderBrowserDialog")
+    assert folder_script.contains("$$d.SelectedPath = 'D:\\Games';")
+
+    assert picker_command(.MacOs, .OpenFile, "*.zip", "") is .None
+    assert picker_commands(.Other, .OpenFolder, "", "").len() == 0
+    assert winforms_filter("") == "All files (*.*)|*.*"
+    assert winforms_filter("*.zip *.7z") ==
+        "Files (*.zip *.7z)|*.zip;*.7z|All files (*.*)|*.*"
+    assert winforms_filter("Zip (*.zip)|*.zip") == "Zip (*.zip)|*.zip"
+}
+
+test "host_desktop parse picker output: chosen, cancelled, failed" {
+    assert parse_picker_output(.Linux, "/home/valen/game.zip\n", 0) ==
+        .Some("/home/valen/game.zip")
+    assert parse_picker_output(.Windows, "C:\\Games\\game.zip\r\n", 0) ==
+        .Some("C:\\Games\\game.zip")
+    assert parse_picker_output(.Linux, "\n/home/valen/a.zip\n/home/valen/b.zip\n", 0) ==
+        .Some("/home/valen/a.zip")
+    assert parse_picker_output(.Linux, "", 1) == .Some("")
+    assert parse_picker_output(.Windows, "", 1) == .Some("")
+    assert parse_picker_output(.Linux, "/ignored/on/cancel.zip\n", 1) == .Some("")
+    assert parse_picker_output(.Linux, "", 0) == .Some("")
+    // Leading/trailing spaces in a path survive; only CR is stripped.
+    assert parse_picker_output(.Linux, " /home/valen/my game.zip \n", 0) ==
+        .Some(" /home/valen/my game.zip ")
+    assert parse_picker_output(.Linux, "", 255) is .None
+    assert parse_picker_output(.Windows, "", 2) is .None
+    assert parse_picker_output(.Linux, "", -1) is .None
+}
+
+priv fn banner_fixture(available: bool) -> UpdateBannerInfo {
+    UpdateBannerInfo {
+        available: available,
+        version: if available { "1.9.2" } else { "1.9.1" },
+        notes_url: "",
+        asset_name: "",
+        download_url: "",
+        code: if available { "available" } else { "up_to_date" },
+        message: "",
+    }
+}
+
+test "host_desktop banner decision matrix and info projection" {
+    let available = banner_fixture(true)
+    let none = banner_fixture(false)
+    assert banner_decision(none, false, false) == .None
+    assert banner_decision(none, false, true) == .None
+    assert banner_decision(none, true, false) == .None
+    assert banner_decision(none, true, true) == .None
+    assert banner_decision(available, true, true) == .DeferUntilDone
+    assert banner_decision(available, true, false) == .Show
+    assert banner_decision(available, false, true) == .InstallNow
+    assert banner_decision(available, false, false) == .Show
+    assert BannerAction.Show.id() == "show"
+    assert BannerAction.InstallNow.id() == "install_now"
+    assert BannerAction.DeferUntilDone.id() == "defer_until_done"
+    assert BannerAction.None.id() == "none"
+
+    let check = bluestar.services.updates.UpdateCheck {
+        status: .Available,
+        current_version: "1.9.1",
+        latest_version: .Some("1.9.2"),
+        update: .Some(bluestar.services.updates.UpdateInfo {
+            version: "1.9.2",
+            release_notes: "Notes.",
+            download_url:
+                "https://github.com/Coronitaa/BlueStar/releases/download/v1.9.2/BlueStar-v1.9.2-Setup-win-x64.exe",
+            file_size: 123,
+            sha256: .None,
+            published_at: "2027-01-01T00:00:00Z",
+        }),
+        is_packaged: false,
+        message: "BlueStar update available: 1.9.2.",
+    }
+    let info = banner_info_from_check(check)
+    assert info.available
+    assert info.version == "1.9.2"
+    assert info.code == "available"
+    assert info.asset_name == "BlueStar-v1.9.2-Setup-win-x64.exe"
+    assert info.notes_url ==
+        "https://github.com/Coronitaa/BlueStar/releases/tag/v1.9.2"
+
+    let offline = banner_info_from_check(bluestar.services.updates.UpdateCheck {
+        status: .Unavailable,
+        current_version: "1.9.1",
+        latest_version: .None,
+        update: .None,
+        is_packaged: false,
+        message: "Could not check for updates.",
+    })
+    assert !offline.available
+    assert offline.code == "unavailable"
+    assert offline.version == ""
+    assert offline.notes_url == ""
+    assert banner_decision(offline, false, true) == .None
+}
+
+test "host_desktop update banner check runs against the stub client" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/repos/Coronitaa/BlueStar/releases/latest",
+            200,
+            r#"{"tag_name":"v1.9.2","draft":false,"prerelease":false,"published_at":"2027-01-01T00:00:00Z","html_url":"https://github.com/Coronitaa/BlueStar/releases/tag/v1.9.2","body":"Notes.","assets":[{"name":"BlueStar-v1.9.2-Setup-win-x64.exe","size":123,"browser_download_url":"https://github.com/Coronitaa/BlueStar/releases/download/v1.9.2/BlueStar-v1.9.2-Setup-win-x64.exe"}]}"#,
+        )
+        let info = check_update_banner("1.9.1", .Windows, "X64", true, false)
+        assert info.available
+        assert info.version == "1.9.2"
+        assert info.code == "available"
+        assert info.asset_name == "BlueStar-v1.9.2-Setup-win-x64.exe"
+        assert banner_decision(info, true, true) == .DeferUntilDone
+    }
+}
+
+test "host_desktop shortcut dirs and destination dispatch" {
+    let linux = shortcut_dirs(.Linux, .Some("/home/valen"), .None)
+    assert linux.desktop == "/home/valen/Desktop"
+    assert linux.start_menu == "/home/valen/.local/share/applications"
+
+    let windows = shortcut_dirs(
+        .Windows,
+        .Some("C:\\Users\\valen"),
+        .Some("C:\\Users\\valen\\AppData\\Roaming"),
+    )
+    assert windows.desktop == "C:\\Users\\valen\\Desktop"
+    assert windows.start_menu ==
+        "C:\\Users\\valen\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs"
+    // Appdata missing: derived from home; home missing: empty, not invented.
+    let derived = shortcut_dirs(.Windows, .Some("C:\\Users\\valen"), .None)
+    assert derived.start_menu == windows.start_menu
+    let unknown = shortcut_dirs(.Windows, .None, .None)
+    assert unknown.desktop == "" && unknown.start_menu == ""
+    assert shortcut_dirs(.MacOs, .Some("/Users/valen"), .None).desktop == ""
+
+    provide { std.sys.MemFs } {
+        let created = create_shortcut(
+            .Linux, "start_menu", linux, "My Game", "/games/my/run.sh", [], "", "",
+        )
+        assert created.created
+        assert created.path ==
+            "/home/valen/.local/share/applications/My Game.desktop"
+        let lnk = create_shortcut(
+            .Windows, "start-menu", windows, "My Game",
+            "C:\\Games\\My Game\\game.exe", [], "", "",
+        )
+        assert lnk.created
+        assert lnk.path ==
+            "C:\\Users\\valen\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\My Game.lnk"
+        assert create_shortcut(
+            .Linux, "steam", linux, "My Game", "/games/my/run.sh", [], "", "",
+        ).code == "steam_elsewhere"
+        assert create_shortcut(
+            .Linux, "taskbar", linux, "My Game", "/games/my/run.sh", [], "", "",
+        ).code == "unknown_destination"
+        assert create_shortcut(
+            .MacOs, "desktop", linux, "My Game", "/games/my/run.sh", [], "", "",
+        ).code == "unsupported_os"
+        assert create_shortcut(
+            .Linux, "desktop", unknown, "My Game", "/games/my/run.sh", [], "", "",
+        ).code == "invalid_dir"
+    }
+
+    let chmod = chmod_command("/home/valen/Desktop/My Game.desktop")
+    assert chmod.program == "chmod"
+    assert chmod.args == ["+x", "--", "/home/valen/Desktop/My Game.desktop"]
+    assert shortcut_file_stem("My Game...") == "My Game"
+    assert shortcut_file_stem("...") == "Game"
+}
+
+test "host_desktop banner decision reads the download queue" {
+    let queue = bluestar.downloads.queue.Queue.new()
+    let available = banner_fixture(true)
+    assert !downloads_active(queue)
+    assert banner_decision_for_queue(available, queue, true) == .InstallNow
+
+    let _ = queue.start("a", "Game A")
+    // Queued already counts as active (it holds a slot claim).
+    assert downloads_active(queue)
+    assert banner_decision_for_queue(available, queue, true) == .DeferUntilDone
+    assert banner_decision_for_queue(available, queue, false) == .Show
+
+    assert queue.take_next() == .Some("a")
+    assert queue.pause("a")
+    // Paused does not block the install.
+    assert !downloads_active(queue)
+    assert banner_decision_for_queue(available, queue, true) == .InstallNow
+}
+

@@ -129,11 +129,24 @@ if [ -n "$BUNDLE" ]; then
     mkdir -p "$BUNDLE"
     cp "$OUT" "$BUNDLE/"
     cp "$PREFIX/lib/libwgpu_native.so" "$BUNDLE/"
+    # wgpu-native is MIT OR Apache-2.0: ship its license notice with the
+    # bundle, plus full texts if the release zip ever carries them (the
+    # pinned v29.0.1.1 zip does not; see the notice for the gap) or if
+    # they get vendored under tools/licenses/wgpu-native/.
+    cp "$SCRIPT_DIR/licenses/wgpu-native-NOTICE.md" "$BUNDLE/LICENSE-wgpu-native.md"
+    for lic in LICENSE-MIT LICENSE-APACHE LICENSE.txt LICENSE; do
+        for lic_dir in "$STAGE" "$SCRIPT_DIR/licenses/wgpu-native"; do
+            if [ -f "$lic_dir/$lic" ]; then
+                mkdir -p "$BUNDLE/licenses"
+                cp "$lic_dir/$lic" "$BUNDLE/licenses/wgpu-native-$lic"
+            fi
+        done
+    done
     if command -v patchelf >/dev/null 2>&1; then
         patchelf --set-rpath '$ORIGIN' "$BUNDLE/$(basename "$OUT")"
-        echo "bundled in $BUNDLE (rpath \$ORIGIN; wgpu-native is MIT/Apache-2.0, ship its license notices)"
+        echo "bundled in $BUNDLE (rpath \$ORIGIN; wgpu-native license notice included)"
     else
-        echo "bundled in $BUNDLE (no patchelf: run with LD_LIBRARY_PATH=$BUNDLE, or install wgpu in $PREFIX/lib)"
+        echo "bundled in $BUNDLE (no patchelf: run with LD_LIBRARY_PATH=$BUNDLE, or install wgpu in $PREFIX/lib; wgpu-native license notice included)"
     fi
 fi
 

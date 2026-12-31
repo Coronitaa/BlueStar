@@ -1,5 +1,9 @@
 name: Blood migration
 
+# SIN ACTIVAR: vive en docs/ci/ a propósito; activación paso a paso y
+# riesgos en docs/ci/README.md. No copiar a .github/workflows/ sin
+# decisión explícita de Valen.
+#
 # Builds and tests the Blood tree (blood/) on the migration targets.
 # Linux x64/arm64 are the supported targets; Windows x64 is experimental
 # in Blood 0.x, so that job is allowed to fail without masking the rest.
@@ -17,8 +21,20 @@ on:
 permissions:
   contents: read
 
+# Una corrida por rama; un push nuevo cancela la anterior (es solo
+# check/test/build, no publica nada).
+concurrency:
+  group: blood-migration-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   BLOOD_VERSION: "0.0.28"
+  # SHA-256 de https://blood-lang.org/install.sh obtenido y verificado
+  # el 2026-12-31. Si upstream rota el instalador, el job falla cerrado:
+  # auditar el script nuevo y actualizar este hash a propósito (ver
+  # docs/ci/README.md). El instalador a su vez verifica el tarball del
+  # release contra su SHA256SUMS.txt (fail-closed).
+  BLOOD_INSTALL_SHA256: "aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e"
 
 jobs:
   linux:
@@ -32,11 +48,13 @@ jobs:
           - arch: arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install pinned Blood toolchain
         run: |
           curl -fsSL https://blood-lang.org/install.sh -o /tmp/blood-install.sh
+          echo "$BLOOD_INSTALL_SHA256  /tmp/blood-install.sh" | sha256sum -c -
           sh /tmp/blood-install.sh --version "$BLOOD_VERSION" --root "$HOME/.blood-toolchain"
           echo "$HOME/.blood-toolchain/bin" >> "$GITHUB_PATH"
       - name: Check, test, lint, build (blood/)
@@ -55,9 +73,10 @@ jobs:
   windows-x64:
     name: Windows x64 (experimental)
     runs-on: windows-latest
+    timeout-minutes: 45
     continue-on-error: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # Blood checkouts on Windows need LF endings and no symlinks.
           # (core.autocrlf is set via git config before checkout in the
@@ -66,7 +85,11 @@ jobs:
       - name: Install pinned Blood toolchain
         shell: pwsh
         run: |
-          Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile install.ps1
+          # install.ps1 pineado al commit del tag v0.0.28 (no HEAD flotante),
+          # hash verificado el 2026-12-31; falla cerrado si cambia.
+          Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/c3b7430d145ebedb7248e0b92a86780d14c8c211/tools/install/install.ps1 -OutFile install.ps1
+          $actual = (Get-FileHash install.ps1 -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne "f61a2ef0cac6a53b01fede3aec66e14a67085d99371b6b1c7f7e8d3a12a784af") { throw "install.ps1 SHA-256 mismatch: $actual" }
           pwsh -File install.ps1 -Version $env:BLOOD_VERSION -NoPathUpdate
           "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
       - name: Check, test, build (blood/)
