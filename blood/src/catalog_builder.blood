@@ -2,23 +2,24 @@
 /// `catalog-sync` and daily `community-stats-sync` workflows run).
 /// Same flags, same output assets (`catalog.sqlite`,
 /// `catalog.sqlite.zst`, `catalog-manifest.json`,
-/// `community-stats.json`), same exit codes for the modes that are
-/// implemented.
+/// `community-stats.json`), same exit codes.
 ///
-/// Implemented and fixture-verified against the .NET builder:
-/// `--from-existing <seed> --no-enrich` packaging (clone, schema
-/// migration, metadata, header nulling, FTS rebuild, zstd,
-/// manifest) and `--community-stats-only` with no stats bases
-/// configured (empty snapshot, like .NET).
+/// Live phases, wired over `bluestar.downloads.ingest_http` +
+/// `bluestar.downloads.transport` (HTTPS only, no private IPs):
+/// GetAppList ingestion (Steam Web API key from `STEAM_API_KEY` or
+/// `--api-key`, flag wins like .NET; the key is never logged and
+/// errors report status/phase only, never the URL), Store Browse
+/// GetItems enrichment in sequential batches of 100 with 3-attempt
+/// backoff, and community-stats fetching from the env-configured
+/// bases with the .NET anti-empty/weekly-delta degradation rules.
 ///
-/// Declared, not faked: Steam GetAppList ingestion (needs
-/// `STEAM_API_KEY` + HTTP), Store Browse enrichment, PICS/SteamKit2
-/// specs, and community-stats fetching from the configured bases.
-/// Those modes fail with an explicit not-ported message and exit 1
-/// until the HTTP/Steam slice lands; they never emit a partial or
-/// empty asset pretending to be a fresh catalog. The API key is
-/// read from the environment (the `--api-key` flag is accepted for
-/// workflow compatibility but never logged or retained).
+/// Declared gap, not faked: PICS/SteamKit2 specs (`storage_mb`,
+/// `dlc_count`, `eula_name`, deck reinforcement) are Steam3
+/// protocol, not HTTP. With a seed (`--from-existing`) those
+/// columns survive enrichment via COALESCE; without a seed,
+/// asking to enrich fails honestly (exit 1) instead of publishing
+/// a spec-less catalog as if it were complete — re-run with
+/// `--no-enrich` to package the fresh ingestion as-is.
 namespace bluestar.catalog_builder
 
 pub struct BuilderOptions {
@@ -29,15 +30,20 @@ pub struct BuilderOptions {
     pub version: Option<i64>
     pub no_enrich: bool
     pub community_stats_only: bool
-    pub api_key_present: bool
+    /// Retained for the GetAppList phase; never logged.
+    pub api_key: Option<str>
+    pub enrich_limit: Option<i64>
 }
 
 priv const DEFAULT_DOWNLOAD_URL: str = "https://github.com/Coronitaa/BlueStar-Catalog/releases/latest/download/catalog.sqlite.zst"
 
 /// Flag parsing mirrors `Program.Main`: unknown arguments are
 /// ignored, value flags consume the next argument, `--limit` is
-/// parsed and discarded (dead in the .NET builder too).
-pub fn parse_options(args: Vec<str>, env_api_key: bool) -> BuilderOptions {
+/// parsed and discarded (dead in the .NET builder too),
+/// `--enrich-limit` is retained, and `--api-key` overrides the
+/// environment value (Program.cs:26,39). An empty/blank key counts
+/// as absent, like `string.IsNullOrWhiteSpace` in .NET.
+pub fn parse_options(args: Vec<str>, env_api_key: Option<str>) -> BuilderOptions {
     let options = BuilderOptions {
         out_dir: "catalog-dist",
         from_existing: .None,
@@ -46,7 +52,8 @@ pub fn parse_options(args: Vec<str>, env_api_key: bool) -> BuilderOptions {
         version: .None,
         no_enrich: false,
         community_stats_only: false,
-        api_key_present: env_api_key,
+        api_key: present_key(env_api_key),
+        enrich_limit: .None,
     }
     let i: u64 = 0
     while i < args.len() {
@@ -55,7 +62,7 @@ pub fn parse_options(args: Vec<str>, env_api_key: bool) -> BuilderOptions {
             options.out_dir = args[i + 1].clone()
             i += 2
         } else if arg == "--api-key" && i + 1 < args.len() {
-            options.api_key_present = args[i + 1].trim().len() > 0
+            options.api_key = present_key(.Some(args[i + 1].clone()))
             i += 2
         } else if arg == "--from-existing" && i + 1 < args.len() {
             options.from_existing = .Some(args[i + 1].clone())
@@ -69,7 +76,10 @@ pub fn parse_options(args: Vec<str>, env_api_key: bool) -> BuilderOptions {
         } else if arg == "--version" && i + 1 < args.len() {
             options.version = parse_i64(args[i + 1])
             i += 2
-        } else if (arg == "--limit" || arg == "--enrich-limit") && i + 1 < args.len() {
+        } else if arg == "--enrich-limit" && i + 1 < args.len() {
+            options.enrich_limit = parse_i64(args[i + 1])
+            i += 2
+        } else if arg == "--limit" && i + 1 < args.len() {
             i += 2
         } else if arg == "--no-enrich" {
             options.no_enrich = true
@@ -82,6 +92,13 @@ pub fn parse_options(args: Vec<str>, env_api_key: bool) -> BuilderOptions {
         }
     }
     move options
+}
+
+priv fn present_key(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(text) => if text.trim().len() > 0 { .Some(text.clone()) } else { .None }
+        .None => .None
+    }
 }
 
 priv fn parse_i64(text: str) -> Option<i64> {
@@ -130,12 +147,9 @@ pub fn version_for(now_unix: i64) -> i64 {
     year * 10000 + month * 100 + day
 }
 
-priv fn env_present(name: str) -> bool needs { std.sys.Env } {
+priv fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
     let value: Option<str> = try { std.os.env(name)? }
-    match value {
-        .Some(text) => text.trim().len() > 0
-        .None => false
-    }
+    present_key(value)
 }
 
 priv fn print_line(text: str) needs { std.sys.Stdio } {
@@ -171,23 +185,593 @@ priv fn write_text_file(path: str, text: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-/// Community-stats snapshot write. Fetching from configured bases
-/// is the network slice: when bases are configured this refuses
-/// (returns false) instead of publishing an empty snapshot over a
-/// good one. With no bases, .NET writes an empty snapshot and so
-/// does this.
+// ---------------------------------------------------------------------
+// Entry mappings (pure; .NET defaults from SteamCatalogSnapshotService)
+// ---------------------------------------------------------------------
+
+/// GetAppList entry -> catalog row: name defaults to `App {id}`,
+/// type defaults to `game` before taxonomy, canonical cloudflare
+/// header (nulled again at packaging), name keys left empty for
+/// `upsert_apps` to derive, `CatalogAppItem` defaults otherwise
+/// (Windows on, everything else off/absent).
+pub fn map_app_list_entry(
+    entry: bluestar.downloads.ingest_http.AppListEntry,
+) -> bluestar.catalog.CatalogApp {
+    bluestar.catalog.CatalogApp {
+        app_id: entry.app_id,
+        name: if entry.name.len() > 0 { entry.name.clone() } else { "App ${entry.app_id}" },
+        normalized_name: "",
+        compact_name: "",
+        app_type: bluestar.catalog.taxonomy_string(
+            if entry.app_type.trim().len() > 0 { entry.app_type.clone() } else { "game" },
+        ),
+        last_modified: entry.last_modified,
+        price_change_number: if entry.price_change_number > 0 {
+            entry.price_change_number.to_u64()
+        } else {
+            0
+        },
+        review_percent: .None,
+        review_count: .None,
+        positive_reviews: .None,
+        negative_reviews: .None,
+        rating_updated_at: .None,
+        header_image_url: .Some(
+            "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${entry.app_id}/header.jpg",
+        ),
+        price_text: .None,
+        price_cents: .None,
+        discount_percent: 0,
+        release_date_text: .None,
+        release_date_utc: .None,
+        has_windows: true,
+        has_mac: false,
+        has_linux: false,
+        is_nsfw: false,
+        has_drm: false,
+        drm_name: .None,
+        has_anticheat: false,
+        anticheat_name: .None,
+        has_external_launcher: false,
+        launcher_name: .None,
+        has_account: false,
+        account_name: .None,
+        has_eula: false,
+        eula_name: .None,
+        dlc_count: .None,
+        storage_mb: .None,
+        min_ram_mb: .None,
+        rec_ram_mb: .None,
+        min_vram_mb: .None,
+        rec_vram_mb: .None,
+        min_cpu_score: .None,
+        rec_cpu_score: .None,
+        min_gpu_score: .None,
+        rec_gpu_score: .None,
+        steam_deck_compat: 0,
+        is_enriched: false,
+        tag_ids: [],
+    }
+}
+
+/// `MMM d, yyyy` (invariant) for a positive Unix timestamp.
+pub fn release_date_text(unix_seconds: i64) -> Option<str> {
+    if unix_seconds <= 0 {
+        return .None
+    }
+    let (year, month, day) = bluestar.catalog.civil_from_unix(unix_seconds)
+    let months: Vec<str> = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .Some("${months[(month - 1).to_u64()]} ${day}, ${year}")
+}
+
+/// Store Browse item -> metadata update; `None` for `!success`
+/// (skipped, like .NET). Price is recorded only for free games
+/// (0 / "Free"; paid prices are regional and left null), release
+/// text is derived from the Unix date, and deck category 0 means
+/// "no data" (`None`, so COALESCE keeps a seeded value).
+pub fn map_store_item(
+    item: bluestar.downloads.ingest_http.StoreItem,
+) -> Option<bluestar.catalog.MetadataEnrichment> {
+    if !item.success {
+        return .None
+    }
+    let tag_ids: Vec<i64> = []
+    for tag_id in item.tag_ids {
+        tag_ids.push(tag_id.to_i64())
+    }
+    let release_utc: Option<i64> = match item.release_date_unix {
+        .Some(unix) => if unix > 0 { .Some(unix) } else { .None }
+        .None => .None
+    }
+    .Some(bluestar.catalog.MetadataEnrichment {
+        app_id: item.app_id,
+        tag_ids: tag_ids,
+        release_date_utc: release_utc,
+        price_cents: if item.is_free { .Some(0) } else { .None },
+        review_percent: item.review_percent,
+        review_count: item.review_count,
+        has_windows: item.windows,
+        has_mac: item.mac,
+        has_linux: item.linux,
+        is_nsfw: item.nsfw,
+        drm_name: .None,
+        launcher_name: .None,
+        dlc_count: .None,
+        release_date_text: match release_utc {
+            .Some(unix) => release_date_text(unix)
+            .None => .None
+        },
+        price_text: if item.is_free { .Some("Free") } else { .None },
+        anticheat_name: .None,
+        account_name: .None,
+        eula_name: .None,
+        is_enriched: false,
+        storage_mb: .None,
+        min_ram_mb: .None,
+        rec_ram_mb: .None,
+        min_vram_mb: .None,
+        rec_vram_mb: .None,
+        min_cpu_score: .None,
+        rec_cpu_score: .None,
+        min_gpu_score: .None,
+        rec_gpu_score: .None,
+        steam_deck_compat: if item.deck_category > 0 {
+            .Some(item.deck_category)
+        } else {
+            .None
+        },
+    })
+}
+
+// ---------------------------------------------------------------------
+// Live phases
+// ---------------------------------------------------------------------
+
+priv fn fetch_spec(
+    spec: bluestar.downloads.manifests.HttpRequestSpec,
+) -> Option<bluestar.downloads.transport.FetchResult> needs { http.Client } {
+    match (try bluestar.downloads.transport.execute_spec(spec)) {
+        .Ok(result) => .Some(result)
+        .Err(_) => .None
+    }
+}
+
+pub struct IngestOutcome {
+    pub ok: bool
+    pub ingested: i64
+    pub pages: i64
+}
+
+/// Phase [2/6]: paginated GetAppList ingestion into an initialized
+/// catalog. Anti-truncation guards (deliberately stricter than
+/// .NET, whose tolerant parse could end early): any non-200
+/// status, transport failure, empty page, page that does not
+/// advance past the previous maximum app id, or a final total of
+/// zero fails the phase; the caller then exits 1 without
+/// packaging. Errors name the phase/status only — the request URL
+/// carries the API key and is never printed.
+pub fn ingest_app_list(
+    sqlite_path: str,
+    api_key: str,
+) -> IngestOutcome needs { std.sys.Stdio, std.sys.Fs, http.Client } {
+    let outcome = IngestOutcome { ok: false, ingested: 0, pages: 0 }
+    let last_app_id: u64 = 0
+    loop {
+        let spec = bluestar.downloads.ingest_http.get_app_list_request(api_key, last_app_id)
+        let fetched = fetch_spec(spec)
+        if fetched is .None {
+            std.sys.Stdio.eprintln(
+                "Error: GetAppList ingestion failed (transport error after app_id ${last_app_id}); not packaging a truncated catalog.",
+            )
+            return move outcome
+        }
+        let result = fetched ?? bluestar.downloads.transport.FetchResult { status: 0, body: [] }
+        if result.status != 200 {
+            std.sys.Stdio.eprintln(
+                "Error: GetAppList ingestion failed (HTTP ${result.status} after app_id ${last_app_id}); not packaging a truncated catalog.",
+            )
+            return move outcome
+        }
+        let text = match (try result.text()) {
+            .Ok(body) => body
+            .Err(_) => {
+                std.sys.Stdio.eprintln(
+                    "Error: GetAppList ingestion failed (non-UTF-8 page after app_id ${last_app_id}); not packaging a truncated catalog.",
+                )
+                return move outcome
+            }
+        }
+        let page = bluestar.downloads.ingest_http.parse_app_list(text)
+        if page.apps.len() == 0 {
+            std.sys.Stdio.eprintln(
+                "Error: GetAppList ingestion failed (empty page after app_id ${last_app_id}, have_more_results=${page.have_more_results}); not packaging a truncated catalog.",
+            )
+            return move outcome
+        }
+        if page.last_app_id <= last_app_id {
+            std.sys.Stdio.eprintln(
+                "Error: GetAppList ingestion failed (page did not advance past app_id ${last_app_id}); not packaging a truncated catalog.",
+            )
+            return move outcome
+        }
+        let apps: Vec<bluestar.catalog.CatalogApp> = []
+        for entry in page.apps {
+            apps.push(map_app_list_entry(entry))
+        }
+        match (try bluestar.catalog.upsert_apps(sqlite_path, apps)) {
+            .Ok(_) => {}
+            .Err(error) => {
+                std.sys.Stdio.eprintln("Error: GetAppList upsert failed: ${error.message}")
+                return move outcome
+            }
+        }
+        outcome.ingested += page.apps.len().to_i64()
+        outcome.pages += 1
+        last_app_id = page.last_app_id
+        print_line(
+            "  -> GetAppList: ${outcome.ingested} apps ingestadas (página ${outcome.pages}, hasta app_id ${last_app_id})",
+        )
+        if !page.have_more_results {
+            break
+        }
+    }
+    if outcome.ingested == 0 {
+        std.sys.Stdio.eprintln(
+            "Error: GetAppList ingestion produced 0 apps; not packaging an empty catalog.",
+        )
+        return move outcome
+    }
+    outcome.ok = true
+    move outcome
+}
+
+pub struct EnrichOutcome {
+    pub ok: bool
+    pub enriched: i64
+    pub batches: i64
+    pub failed_batches: i64
+}
+
+/// One GetItems batch with the .NET retry policy: 3 attempts,
+/// backoff doubling from `backoff_ms`, retrying on 429, status
+/// >= 500 and transport errors. `None` when the batch ultimately
+/// failed (including a 200 page with no successful items, which
+/// must not count as enrichment); the caller skips and counts it.
+priv fn fetch_store_batch(
+    app_ids: Vec<u64>,
+    backoff_ms: i64,
+) -> Option<Vec<bluestar.catalog.MetadataEnrichment>> needs {
+    std.sys.Stdio,
+    std.sys.Clock,
+    http.Client,
+} {
+    let delay_ms = backoff_ms
+    for attempt in 1..4 {
+        let spec = bluestar.downloads.ingest_http.get_items_request(app_ids)
+        let fetched = fetch_spec(spec)
+        let retryable = false
+        if fetched is .Some(result) {
+            if result.status == 200 {
+                let text = match (try result.text()) {
+                    .Ok(body) => body
+                    .Err(_) => ""
+                }
+                let batch: Vec<bluestar.catalog.MetadataEnrichment> = []
+                for item in bluestar.downloads.ingest_http.parse_store_items(text) {
+                    if map_store_item(item) is .Some(mapped) {
+                        batch.push(mapped)
+                    }
+                }
+                if batch.len() > 0 {
+                    return .Some(batch)
+                }
+                std.sys.Stdio.eprintln(
+                    "  ! GetItems: lote sin items exitosos (intento ${attempt}/3).",
+                )
+                return .None
+            }
+            if result.status == 429 || result.status >= 500 {
+                retryable = true
+                std.sys.Stdio.eprintln(
+                    "  ! GetItems: HTTP ${result.status} (intento ${attempt}/3).",
+                )
+            } else {
+                std.sys.Stdio.eprintln(
+                    "  ! GetItems: HTTP ${result.status}, lote salteado.",
+                )
+                return .None
+            }
+        } else {
+            retryable = true
+            std.sys.Stdio.eprintln(
+                "  ! GetItems: error de transporte (intento ${attempt}/3).",
+            )
+        }
+        if retryable && attempt < 3 && delay_ms > 0 {
+            std.sys.Clock.sleep(std.time.nanos(delay_ms.to_u64() * 1000000))
+            delay_ms *= 2
+        }
+    }
+    .None
+}
+
+/// Phase [3/6]: sequential GetItems enrichment (batches of 100,
+/// `enrich_limit` keeps the first ids, like .NET `Take`). A batch
+/// that exhausts retries is skipped and counted (.NET parity);
+/// if every batch failed the phase fails so the caller exits 1
+/// instead of publishing an unenriched catalog as enriched
+/// (deliberate, logged divergence from .NET).
+pub fn enrich_metadata(
+    sqlite_path: str,
+    enrich_limit: Option<i64>,
+    backoff_ms: i64,
+) -> EnrichOutcome needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, http.Client } {
+    let outcome = EnrichOutcome { ok: false, enriched: 0, batches: 0, failed_batches: 0 }
+    let all_ids = match (try bluestar.catalog.all_app_ids(sqlite_path)) {
+        .Ok(ids) => ids
+        .Err(error) => {
+            std.sys.Stdio.eprintln("Error: ${error.message}")
+            return move outcome
+        }
+    }
+    let ids: Vec<u64> = []
+    for id in all_ids {
+        if enrich_limit is .Some(limit) && ids.len().to_i64() >= limit {
+            break
+        }
+        ids.push(id)
+    }
+    print_line("  -> Procesando ${ids.len()} apps en lotes de 100 (secuencial)...")
+    let done: u64 = 0
+    let last_reported_percent: i64 = -1
+    let start: u64 = 0
+    while start < ids.len() {
+        let batch_ids: Vec<u64> = []
+        let end = if start + 100 < ids.len() { start + 100 } else { ids.len() }
+        for i in start..end {
+            batch_ids.push(ids[i])
+        }
+        outcome.batches += 1
+        let fetched = fetch_store_batch(batch_ids, backoff_ms)
+        if fetched is .Some(batch) {
+            let batch_len = batch.len().to_i64()
+            match (try bluestar.catalog.update_app_metadata_batch(sqlite_path, batch)) {
+                .Ok(_) => outcome.enriched += batch_len
+                .Err(error) => {
+                    std.sys.Stdio.eprintln("Error: ${error.message}")
+                    return move outcome
+                }
+            }
+        } else {
+            outcome.failed_batches += 1
+        }
+        done = end
+        if ids.len() > 0 {
+            let percent = (done.to_i64() * 100) / ids.len().to_i64()
+            if percent != last_reported_percent && percent % 10 == 0 {
+                last_reported_percent = percent
+                print_line("  -> Progreso: ${done} / ${ids.len()} apps (${percent}%)")
+            }
+        }
+        start = end
+    }
+    if outcome.batches > 0 && outcome.failed_batches == outcome.batches {
+        std.sys.Stdio.eprintln(
+            "Error: Store Browse enrichment failed for every batch (${outcome.batches}); not packaging an unenriched catalog as enriched.",
+        )
+        return move outcome
+    }
+    if outcome.failed_batches > 0 {
+        print_line(
+            "  ! ${outcome.failed_batches} de ${outcome.batches} lotes de GetItems fallaron y fueron salteados.",
+        )
+    }
+    outcome.ok = true
+    move outcome
+}
+
+// ---------------------------------------------------------------------
+// Community-stats
+// ---------------------------------------------------------------------
+
+pub struct CommunityInputs {
+    pub previous: Option<bluestar.downloads.ingest_http.CommunitySnapshot>
+    pub most_played: Vec<bluestar.catalog.CommunityStatItem>
+    pub trending: Vec<bluestar.catalog.CommunityStatItem>
+    pub ratings: Vec<bluestar.downloads.ingest_http.RatingEntry>
+}
+
+/// Fetches previous snapshot + configured bases. Every failure
+/// degrades to absent/empty (the .NET catch-all behavior); the
+/// anti-empty assembly decides what survives. Base URLs are never
+/// printed (they are the configured secret).
+pub fn fetch_community_inputs(
+    stats_base: Option<str>,
+    ratings_base: Option<str>,
+    download_url: str,
+) -> CommunityInputs needs { http.Client } {
+    let inputs = CommunityInputs {
+        previous: .None,
+        most_played: [],
+        trending: [],
+        ratings: [],
+    }
+    let previous_fetch = fetch_spec(
+        bluestar.downloads.ingest_http.previous_community_stats_request(download_url),
+    )
+    if previous_fetch is .Some(result) && result.status == 200 {
+        match (try result.text()) {
+            .Ok(text) => {
+                inputs.previous =
+                    bluestar.downloads.ingest_http.parse_community_snapshot(text)
+            }
+            .Err(_) => {}
+        }
+    }
+    if stats_base is .Some(base) {
+        let most_fetch = fetch_spec(bluestar.downloads.ingest_http.most_played_request(base))
+        if most_fetch is .Some(result) && result.status == 200 {
+            match (try result.text()) {
+                .Ok(text) => {
+                    inputs.most_played =
+                        bluestar.downloads.ingest_http.parse_stats_list(text)
+                }
+                .Err(_) => {}
+            }
+        }
+        let trending_fetch = fetch_spec(bluestar.downloads.ingest_http.trending_request(base))
+        if trending_fetch is .Some(result) && result.status == 200 {
+            match (try result.text()) {
+                .Ok(text) => {
+                    inputs.trending =
+                        bluestar.downloads.ingest_http.parse_stats_list(text)
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    if ratings_base is .Some(base) {
+        let ratings_fetch = fetch_spec(bluestar.downloads.ingest_http.ratings_request(base))
+        if ratings_fetch is .Some(result) && result.status == 200 {
+            match (try result.text()) {
+                .Ok(text) => {
+                    inputs.ratings = bluestar.downloads.ingest_http.parse_ratings(text)
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    move inputs
+}
+
+pub struct CommunityAssembly {
+    pub most_played: Vec<bluestar.catalog.CommunityStatItem>
+    pub trending: Vec<bluestar.catalog.CommunityStatItem>
+    pub ratings: Vec<bluestar.catalog.EmulatorRating>
+    pub kept_previous_most_played: bool
+    pub kept_previous_trending: bool
+    pub kept_previous_ratings: bool
+}
+
+/// Anti-empty + weekly-delta assembly (Program.cs:323-375): an
+/// empty remote list keeps the previous one; rating deltas are
+/// `max(0, current - previous)` per side, matched by key
+/// case-insensitively like the .NET dictionary.
+pub fn assemble_community_stats(
+    inputs: CommunityInputs,
+) -> CommunityAssembly {
+    let assembly = CommunityAssembly {
+        most_played: inputs.most_played.clone(),
+        trending: inputs.trending.clone(),
+        ratings: [],
+        kept_previous_most_played: false,
+        kept_previous_trending: false,
+        kept_previous_ratings: false,
+    }
+    if inputs.previous is .Some(previous) {
+        if assembly.most_played.len() == 0 && previous.most_played.len() > 0 {
+            assembly.most_played = previous.most_played.clone()
+            assembly.kept_previous_most_played = true
+        }
+        if assembly.trending.len() == 0 && previous.trending.len() > 0 {
+            assembly.trending = previous.trending.clone()
+            assembly.kept_previous_trending = true
+        }
+    }
+    for entry in inputs.ratings {
+        let previous_positive: i64 = 0
+        let previous_negative: i64 = 0
+        if inputs.previous is .Some(previous) {
+            for prior in previous.ratings {
+                if std.text.ascii_lower_str(prior.key) == std.text.ascii_lower_str(entry.key) {
+                    previous_positive = prior.positive
+                    previous_negative = prior.negative
+                }
+            }
+        }
+        assembly.ratings.push(bluestar.catalog.EmulatorRating {
+            key: entry.key.clone(),
+            positive: entry.positive,
+            negative: entry.negative,
+            last_week_positive: bluestar.catalog.weekly_delta(
+                entry.positive,
+                previous_positive,
+            ),
+            last_week_negative: bluestar.catalog.weekly_delta(
+                entry.negative,
+                previous_negative,
+            ),
+        })
+    }
+    if assembly.ratings.len() == 0 && inputs.previous is .Some(previous)
+        && previous.ratings.len() > 0 {
+        assembly.ratings = previous.ratings.clone()
+        assembly.kept_previous_ratings = true
+    }
+    move assembly
+}
+
+priv fn parent_dir(path: str, separator: str) -> Option<str> {
+    let index: i64 = -1
+    for i in 0..path.len() {
+        if path[i..i + 1] == separator {
+            index = i.to_i64()
+        }
+    }
+    if index > 0 {
+        return .Some(path[0..index.to_u64()].clone())
+    }
+    .None
+}
+
+/// Community-stats snapshot build: fetch (degrading), assemble
+/// with anti-empty rules, write `.tmp` + rename. Network failure
+/// never fails the builder (.NET parity); only a write failure
+/// returns false. With no bases configured and no reachable
+/// previous snapshot this writes the empty snapshot, like .NET.
 priv fn build_community_stats(
     out_path: str,
+    download_url: str,
+    separator: str,
     now_unix: i64,
-) -> bool needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+) -> bool needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, http.Client } {
     print_line("[+] Generando snapshot semanal de estadísticas comunitarias...")
-    if env_present("BLUESTAR_COMMUNITY_STATS_URL") || env_present("BLUESTAR_RATINGS_URL") {
-        std.sys.Stdio.eprintln(
-            "Error: community-stats fetching is not ported yet (HTTP slice); refusing to overwrite ${out_path} with an empty snapshot.",
+    let inputs = fetch_community_inputs(
+        env_value("BLUESTAR_COMMUNITY_STATS_URL"),
+        env_value("BLUESTAR_RATINGS_URL"),
+        download_url,
+    )
+    let assembly = assemble_community_stats(inputs)
+    if assembly.kept_previous_most_played {
+        print_line(
+            "  ! Conservando mostPlayed previo (${assembly.most_played.len()} items) porque la respuesta remota vino vacía.",
         )
-        return false
     }
-    let json = bluestar.catalog.community_stats_json(iso_utc(now_unix), [], [], [])
+    if assembly.kept_previous_trending {
+        print_line(
+            "  ! Conservando trending previo (${assembly.trending.len()} items) porque la respuesta remota vino vacía.",
+        )
+    }
+    if assembly.kept_previous_ratings {
+        print_line(
+            "  ! Conservando emulatorRatings previo (${assembly.ratings.len()} entradas) porque la respuesta remota vino vacía.",
+        )
+    }
+    if parent_dir(out_path, separator) is .Some(dir) {
+        match (try std.sys.Fs.make_dir_all(dir)) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    let json = bluestar.catalog.community_stats_json(
+        iso_utc(now_unix),
+        assembly.most_played,
+        assembly.trending,
+        assembly.ratings,
+    )
     let tmp_path = "${out_path}.tmp"
     if !write_text_file(tmp_path, json) {
         std.sys.Stdio.eprintln("Error: could not write ${tmp_path}.")
@@ -195,7 +779,9 @@ priv fn build_community_stats(
     }
     match (try std.sys.Fs.rename(tmp_path, out_path)) {
         .Ok(_) => {
-            print_line("✓ community-stats.json generado (0 most-played, 0 trending, 0 ratings)")
+            print_line(
+                "✓ community-stats.json generado (${assembly.most_played.len()} most-played, ${assembly.trending.len()} trending, ${assembly.ratings.len()} ratings)",
+            )
             true
         }
         .Err(_) => {
@@ -205,12 +791,44 @@ priv fn build_community_stats(
     }
 }
 
+// ---------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    // HTTP wiring copied from the client entry point
+    // (main.blood:427-440) with the builder's stricter policy:
+    // HTTPS only, no private addresses (Steam/GitHub/configured
+    // bases are public endpoints; the API key rides in the
+    // GetAppList query string over tls.awslc).
+    provide {
+        std.sys.Host,
+        http.DnsLookup,
+        tls.awslc.Sys,
+        tls.awslc.Live,
+        std.tasks.PoolTasks,
+        http.Client.Reactor(http.ClientReactorConfig {
+            allow_http: false,
+            allow_private_ips: false,
+        }),
+        http.Client.Redirects(http.RedirectConfig {}),
+    } {
+        run_builder()
+    }
+}
+
+priv fn run_builder() -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    http.Client,
+} {
     print_line("==================================================")
     print_line("   BlueStar Steam Catalog Builder & Snapshotter   ")
     print_line("==================================================")
     let now_unix = std.sys.Clock.wall().ns / 1000000000
-    let options = parse_options(std.os.args(), env_present("STEAM_API_KEY"))
+    let options = parse_options(std.os.args(), env_value("STEAM_API_KEY"))
     let separator = bluestar.platform.current_os().separator()
     match (try std.sys.Fs.make_dir_all(options.out_dir)) {
         .Ok(_) => {}
@@ -225,7 +843,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             .Some(path) => path.clone()
             .None => join(options.out_dir, "community-stats.json", separator)
         }
-        if !build_community_stats(out_path, now_unix) {
+        if !build_community_stats(out_path, options.download_url, separator, now_unix) {
             return 1
         }
         print_line("==================================================")
@@ -238,39 +856,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
     let zstd_path = join(options.out_dir, "catalog.sqlite.zst", separator)
     let manifest_path = join(options.out_dir, "catalog-manifest.json", separator)
 
-    let seed = match options.from_existing {
-        .Some(path) => path.clone()
-        .None => {
-            if !options.api_key_present {
-                print_line("Aviso: No se proporcionó una Steam Web API Key.")
-                print_line("Valve retiró el endpoint público sin autenticación (ISteamApps/GetAppList/v2).")
-                print_line("Para descargar el catálogo completo de 150.000+ juegos directamente de Valve en segundos,")
-                print_line("se requiere una clave gratuita de Steam (https://steamcommunity.com/dev/apikey).")
-                print_line("")
-                print_line("Uso:")
-                print_line("  STEAM_API_KEY=<TU_STEAM_KEY> catalog-builder")
-                print_line("  O empaquetar una base existente:")
-                print_line("  catalog-builder --from-existing <PATH_TO_SQLITE> --no-enrich")
-                return 1
-            }
-            std.sys.Stdio.eprintln(
-                "Error: Steam GetAppList ingestion is not ported yet (HTTP slice); use --from-existing with a seed catalog.",
-            )
-            return 1
-        }
-    }
-    if !options.no_enrich {
+    // PICS gate: enriching a fresh ingestion would publish a
+    // catalog whose spec columns (storage_mb, dlc_count,
+    // eula_name) are all empty, because PICS/SteamKit2 is not
+    // ported. Fail before touching the network or the output
+    // directory; with a seed the specs survive via COALESCE.
+    if options.from_existing is .None && !options.no_enrich {
         std.sys.Stdio.eprintln(
-            "Error: Store Browse/PICS enrichment is not ported yet (HTTP/Steam slice); re-run with --no-enrich to package the seed as-is.",
+            "Error: PICS/SteamKit2 specs enrichment is not ported yet (Steam3 protocol, not HTTP); enriching a fresh catalog without a seed would publish empty storage_mb/dlc_count/eula_name. Re-run with --no-enrich, or --from-existing <seed> to keep the seed's specs.",
         )
-        return 1
-    }
-    let seed_exists = match (try std.sys.Fs.exists(seed)) {
-        .Ok(found) => found
-        .Err(_) => false
-    }
-    if !seed_exists {
-        print_line("Error: Archivo de base de datos no encontrado: ${seed}")
         return 1
     }
 
@@ -280,30 +874,98 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
     remove_quiet(zstd_path)
     remove_quiet(manifest_path)
 
-    print_line("[1/6] Clonando base de datos existente desde: ${seed}")
-    match (try std.sys.Fs.copy_file_with(seed, sqlite_path, std.sys.CopyOptions {})) {
-        .Ok(_) => {}
-        .Err(_) => {
-            std.sys.Stdio.eprintln("Error: could not copy ${seed} to ${sqlite_path}.")
+    let total_apps: i64 = 0
+    if options.from_existing is .Some(seed) {
+        let seed_exists = match (try std.sys.Fs.exists(seed)) {
+            .Ok(found) => found
+            .Err(_) => false
+        }
+        if !seed_exists {
+            print_line("Error: Archivo de base de datos no encontrado: ${seed}")
             return 1
         }
-    }
-    match (try bluestar.catalog.initialize_catalog(sqlite_path)) {
-        .Ok(_) => {}
-        .Err(error) => {
-            std.sys.Stdio.eprintln("Error: ${error.message}")
+        print_line("[1/6] Clonando base de datos existente desde: ${seed}")
+        match (try std.sys.Fs.copy_file_with(seed, sqlite_path, std.sys.CopyOptions {})) {
+            .Ok(_) => {}
+            .Err(_) => {
+                std.sys.Stdio.eprintln("Error: could not copy ${seed} to ${sqlite_path}.")
+                return 1
+            }
+        }
+        match (try bluestar.catalog.initialize_catalog(sqlite_path)) {
+            .Ok(_) => {}
+            .Err(error) => {
+                std.sys.Stdio.eprintln("Error: ${error.message}")
+                return 1
+            }
+        }
+        total_apps = match (try bluestar.catalog.count(sqlite_path)) {
+            .Ok(n) => n
+            .Err(error) => {
+                std.sys.Stdio.eprintln("Error: ${error.message}")
+                return 1
+            }
+        }
+        print_line("✓ Base clonada con ${total_apps} apps existentes.")
+    } else {
+        if options.api_key is .None {
+            print_line("Aviso: No se proporcionó una Steam Web API Key.")
+            print_line("Valve retiró el endpoint público sin autenticación (ISteamApps/GetAppList/v2).")
+            print_line("Para descargar el catálogo completo de 150.000+ juegos directamente de Valve en segundos,")
+            print_line("se requiere una clave gratuita de Steam (https://steamcommunity.com/dev/apikey).")
+            print_line("")
+            print_line("Uso:")
+            print_line("  STEAM_API_KEY=<TU_STEAM_KEY> catalog-builder --no-enrich")
+            print_line("  O empaquetar una base existente:")
+            print_line("  catalog-builder --from-existing <PATH_TO_SQLITE> --no-enrich")
             return 1
         }
-    }
-    let total_apps = match (try bluestar.catalog.count(sqlite_path)) {
-        .Ok(n) => n
-        .Err(error) => {
-            std.sys.Stdio.eprintln("Error: ${error.message}")
+        let api_key = options.api_key.clone() ?? ""
+        print_line("[1/6] Inicializando nueva base de catálogo en: ${sqlite_path}")
+        match (try bluestar.catalog.initialize_catalog(sqlite_path)) {
+            .Ok(_) => {}
+            .Err(error) => {
+                std.sys.Stdio.eprintln("Error: ${error.message}")
+                return 1
+            }
+        }
+        print_line("[2/6] Sincronizando catálogo desde Steam IStoreService/GetAppList/v1...")
+        let ingested = ingest_app_list(sqlite_path, api_key)
+        if !ingested.ok {
             return 1
         }
+        total_apps = match (try bluestar.catalog.count(sqlite_path)) {
+            .Ok(n) => n
+            .Err(error) => {
+                std.sys.Stdio.eprintln("Error: ${error.message}")
+                return 1
+            }
+        }
+        if total_apps == 0 {
+            std.sys.Stdio.eprintln(
+                "Error: GetAppList ingestion left an empty catalog; not packaging.",
+            )
+            return 1
+        }
+        print_line(
+            "✓ Ingestadas ${ingested.ingested} apps en ${ingested.pages} páginas (${total_apps} en la base).",
+        )
     }
-    print_line("✓ Base clonada con ${total_apps} apps existentes.")
-    print_line("[3/6] Omitiendo fase de enriquecimiento (--no-enrich).")
+
+    if options.no_enrich {
+        print_line("[3/6] Omitiendo fase de enriquecimiento (--no-enrich).")
+    } else {
+        print_line("[3/6] Enriqueciendo metadatos (tags, fechas, precios y reseñas) vía Store Browse API...")
+        let enriched = enrich_metadata(sqlite_path, options.enrich_limit, 1000)
+        if !enriched.ok {
+            return 1
+        }
+        print_line("✓ Enriquecimiento completado: ${enriched.enriched} juegos procesados.")
+        print_line(
+            "[3b/6] PICS/SteamKit2 no portado: las specs de la semilla (storage_mb, dlc_count, eula_name) se conservan vía COALESCE.",
+        )
+    }
+
     print_line("[4/6] Estableciendo metadatos, optimizando SQLite e índices FTS5...")
     let version = options.version ?? version_for(now_unix)
     let packaged = match (try bluestar.catalog.package_snapshot(
@@ -327,7 +989,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
     print_line("[6/6] Calculando SHA-256 y generando catalog-manifest.json...")
 
     if options.community_stats_out is .Some(stats_path) {
-        if !build_community_stats(stats_path, now_unix) {
+        if !build_community_stats(stats_path, options.download_url, separator, now_unix) {
             return 1
         }
     }
@@ -349,8 +1011,9 @@ test "builder options parse like the .NET flags" {
             "--out", "dist", "--from-existing", "seed.sqlite", "--no-enrich",
             "--version", "20261230", "--download-url", "https://example.invalid/x.zst",
             "--community-stats-out", "dist/community-stats.json", "--unknown", "ignored",
+            "--enrich-limit", "200", "--limit", "50",
         ],
-        false,
+        .Some("env-key"),
     )
     assert options.out_dir == "dist"
     assert options.from_existing == .Some("seed.sqlite")
@@ -358,10 +1021,16 @@ test "builder options parse like the .NET flags" {
     assert options.version == .Some(20261230)
     assert options.download_url == "https://example.invalid/x.zst"
     assert !options.community_stats_only
-    assert !options.api_key_present
-    let stats_only = parse_options(["--community-stats-only"], true)
+    assert options.api_key == .Some("env-key")
+    assert options.enrich_limit == .Some(200)
+    // Flag overrides env, like .NET; blank counts as absent.
+    let flagged = parse_options(["--api-key", "flag-key"], .Some("env-key"))
+    assert flagged.api_key == .Some("flag-key")
+    let blank = parse_options(["--api-key", "  "], .Some("env-key"))
+    assert blank.api_key == .None
+    let stats_only = parse_options(["--community-stats-only"], .None)
     assert stats_only.community_stats_only
-    assert stats_only.api_key_present
+    assert stats_only.api_key == .None
     assert stats_only.out_dir == "catalog-dist"
 }
 
@@ -371,4 +1040,293 @@ test "builder timestamps and version" {
     assert iso_utc(now) == "2026-12-30T00:00:00.0000000+00:00"
     assert version_for(now) == 20261230
     assert iso_utc(now + 3661) == "2026-12-30T01:01:01.0000000+00:00"
+}
+
+test "entry mappings apply dotnet defaults" {
+    let app = map_app_list_entry(bluestar.downloads.ingest_http.AppListEntry {
+        app_id: 730,
+        name: "",
+        last_modified: 1700000000,
+        price_change_number: -1,
+        app_type: "",
+    })
+    assert app.name == "App 730"
+    assert app.app_type == "game"
+    assert app.price_change_number == 0
+    assert app.header_image_url == .Some(
+        "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/730/header.jpg",
+    )
+    let software = map_app_list_entry(bluestar.downloads.ingest_http.AppListEntry {
+        app_id: 10,
+        name: "Tool",
+        last_modified: 0,
+        price_change_number: 1,
+        app_type: "994",
+    })
+    assert software.app_type == "software"
+
+    let free = map_store_item(bluestar.downloads.ingest_http.StoreItem {
+        app_id: 730,
+        success: true,
+        tag_ids: [19, 3859],
+        release_date_unix: .Some(bluestar.catalog.unix_from_civil(2023, 9, 27)),
+        is_free: true,
+        review_percent: .Some(88),
+        review_count: .Some(1000),
+        windows: true,
+        mac: false,
+        linux: true,
+        deck_category: 3,
+        nsfw: false,
+    })
+    assert free is .Some(mapped)
+        && mapped.tag_ids == [19, 3859]
+        && mapped.price_cents == .Some(0)
+        && mapped.price_text == .Some("Free")
+        && mapped.release_date_text == .Some("Sep 27, 2023")
+        && mapped.steam_deck_compat == .Some(3)
+    let paid = map_store_item(bluestar.downloads.ingest_http.StoreItem {
+        app_id: 570,
+        success: true,
+        tag_ids: [],
+        release_date_unix: .Some(0),
+        is_free: false,
+        review_percent: .None,
+        review_count: .None,
+        windows: true,
+        mac: false,
+        linux: false,
+        deck_category: 0,
+        nsfw: true,
+    })
+    assert paid is .Some(mapped)
+        && mapped.price_cents == .None
+        && mapped.price_text == .None
+        && mapped.release_date_utc == .None
+        && mapped.release_date_text == .None
+        && mapped.steam_deck_compat == .None
+        && mapped.is_nsfw
+    let failed = map_store_item(bluestar.downloads.ingest_http.StoreItem {
+        app_id: 10,
+        success: false,
+        tag_ids: [],
+        release_date_unix: .None,
+        is_free: false,
+        review_percent: .None,
+        review_count: .None,
+        windows: true,
+        mac: false,
+        linux: false,
+        deck_category: 0,
+        nsfw: false,
+    })
+    assert failed is .None
+}
+
+test "ingestion paginates by maximum app id through the stub" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/data")?
+        bluestar.catalog.initialize_catalog("/data/catalog.sqlite")?
+        let page_one = bluestar.downloads.ingest_http.get_app_list_request("test-key", 0)
+        let page_two = bluestar.downloads.ingest_http.get_app_list_request("test-key", 900)
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Url { url: page_one.url },
+            200,
+            r#"{"response":{"apps":[{"appid":900,"name":"Bravo","type":"game"},{"appid":100,"name":"Alpha"}],"have_more_results":true}}"#,
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Url { url: page_two.url },
+            200,
+            r#"{"response":{"apps":[{"appid":1000,"name":"Charlie","type":"software"}],"have_more_results":false}}"#,
+        ))
+        let outcome = ingest_app_list("/data/catalog.sqlite", "test-key")
+        assert outcome.ok && outcome.ingested == 3 && outcome.pages == 2
+        assert bluestar.catalog.count("/data/catalog.sqlite")? == 3
+        let alpha = bluestar.catalog.get_by_app_id("/data/catalog.sqlite", 100)?
+        assert alpha is .Some(row) && row.name == "Alpha" && row.app_type == "game"
+        let charlie = bluestar.catalog.get_by_app_id("/data/catalog.sqlite", 1000)?
+        assert charlie is .Some(row) && row.app_type == "software"
+    }
+}
+
+test "ingestion refuses truncated catalogs" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/data")?
+        bluestar.catalog.initialize_catalog("/data/catalog.sqlite")?
+        http.ClientStubCtrl.on_get("/IStoreService/GetAppList/v1/", 500, "boom")
+        let failed = ingest_app_list("/data/catalog.sqlite", "test-key")
+        assert !failed.ok && failed.ingested == 0
+        http.ClientStubCtrl.clear_routes()
+        // Empty page claiming more results: malformed/truncated.
+        http.ClientStubCtrl.on_get(
+            "/IStoreService/GetAppList/v1/",
+            200,
+            r#"{"response":{"apps":[],"have_more_results":true}}"#,
+        )
+        let empty = ingest_app_list("/data/catalog.sqlite", "test-key")
+        assert !empty.ok
+        assert bluestar.catalog.count("/data/catalog.sqlite")? == 0
+    }
+}
+
+test "enrichment retries then fails the phase when every batch fails" {
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+    } {
+        std.sys.Fs.make_dir_all("/data")?
+        bluestar.catalog.initialize_catalog("/data/catalog.sqlite")?
+        bluestar.catalog.upsert_apps("/data/catalog.sqlite", [
+            map_app_list_entry(bluestar.downloads.ingest_http.AppListEntry {
+                app_id: 730,
+                name: "Counter-Strike 2",
+                last_modified: 0,
+                price_change_number: 0,
+                app_type: "game",
+            }),
+        ])?
+        http.ClientStubCtrl.on_get("/IStoreBrowseService/GetItems/v1/", 429, "slow down")
+        let outcome = enrich_metadata("/data/catalog.sqlite", .None, 0)
+        assert !outcome.ok
+        assert outcome.batches == 1 && outcome.failed_batches == 1
+        // 3 attempts on the single batch.
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}
+
+test "enrichment applies store metadata over a seed" {
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+    } {
+        std.sys.Fs.make_dir_all("/data")?
+        bluestar.catalog.initialize_catalog("/data/catalog.sqlite")?
+        bluestar.catalog.upsert_apps("/data/catalog.sqlite", [
+            map_app_list_entry(bluestar.downloads.ingest_http.AppListEntry {
+                app_id: 730,
+                name: "Counter-Strike 2",
+                last_modified: 0,
+                price_change_number: 0,
+                app_type: "game",
+            }),
+            map_app_list_entry(bluestar.downloads.ingest_http.AppListEntry {
+                app_id: 570,
+                name: "Dota 2",
+                last_modified: 0,
+                price_change_number: 0,
+                app_type: "game",
+            }),
+        ])?
+        http.ClientStubCtrl.on_get(
+            "/IStoreBrowseService/GetItems/v1/",
+            200,
+            r#"{"response":{"store_items":[{"id":730,"success":1,"tagids":[19],"is_free":true,"reviews":{"summary_filtered":{"percent_positive":88,"review_count":1000}},"platforms":{"windows":true,"steamos_linux":true,"steam_deck_compat_category":3}},{"id":570,"success":0}]}}"#,
+        )
+        // enrich_limit keeps only the first id (570 sorts first, so
+        // limit 2 covers both; the failed item is skipped).
+        let outcome = enrich_metadata("/data/catalog.sqlite", .Some(2), 0)
+        assert outcome.ok && outcome.enriched == 1 && outcome.failed_batches == 0
+        let stored = bluestar.catalog.get_by_app_id("/data/catalog.sqlite", 730)?
+        assert stored is .Some(row)
+            && row.tag_ids == [19]
+            && row.price_cents == .Some(0)
+            && row.review_percent == .Some(88)
+            && row.steam_deck_compat == 3
+            && row.has_linux
+    }
+}
+
+test "community assembly keeps previous on empty and floors deltas" {
+    let previous = bluestar.downloads.ingest_http.CommunitySnapshot {
+        most_played: [bluestar.catalog.CommunityStatItem {
+            app_id: 730,
+            name: .Some("CS2"),
+            download_count: .Some(40),
+            playtime_seconds: .Some(3000),
+        }],
+        trending: [],
+        ratings: [bluestar.catalog.EmulatorRating {
+            key: "Goldberg",
+            positive: 8,
+            negative: 5,
+            last_week_positive: 2,
+            last_week_negative: 1,
+        }],
+    }
+    let assembly = assemble_community_stats(CommunityInputs {
+        previous: .Some(previous.clone()),
+        most_played: [],
+        trending: [bluestar.catalog.CommunityStatItem {
+            app_id: 570,
+            name: .None,
+            download_count: .Some(3),
+            playtime_seconds: .None,
+        }],
+        ratings: [bluestar.downloads.ingest_http.RatingEntry {
+            key: "goldberg",
+            positive: 11,
+            negative: 4,
+        }],
+    })
+    assert assembly.kept_previous_most_played
+    assert assembly.most_played.len() == 1 && assembly.most_played[0].app_id == 730
+    assert !assembly.kept_previous_trending
+    assert assembly.ratings.len() == 1
+    assert assembly.ratings[0].last_week_positive == 3
+    assert assembly.ratings[0].last_week_negative == 0
+
+    // Everything empty remotely: previous ratings survive whole.
+    let kept = assemble_community_stats(CommunityInputs {
+        previous: .Some(previous.clone()),
+        most_played: [],
+        trending: [],
+        ratings: [],
+    })
+    assert kept.kept_previous_ratings
+    assert kept.ratings.len() == 1 && kept.ratings[0].positive == 8
+}
+
+test "community inputs fetch bases and previous through the stub" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/releases/latest/download/community-stats.json",
+            200,
+            r#"{"generatedAtUtc":"2026-12-30T00:00:00+00:00","mostPlayed":[{"appId":730,"downloadCount":40}],"trending":[],"emulatorRatings":{}}"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/api/stats/most-played",
+            200,
+            r#"{"results":[{"appId":570,"name":"Dota 2","instances":9}]}"#,
+        )
+        http.ClientStubCtrl.on_get("/api/stats/trending", 503, "down")
+        http.ClientStubCtrl.on_get(
+            "/ratings/all",
+            200,
+            r#"{"goldberg":{"positive":11,"negative":4}}"#,
+        )
+        let inputs = fetch_community_inputs(
+            .Some("https://stats.example"),
+            .Some("https://ratings.example"),
+            "https://github.example/releases/latest/download/catalog.sqlite.zst",
+        )
+        assert inputs.previous is .Some(snapshot) && snapshot.most_played.len() == 1
+        assert inputs.most_played.len() == 1
+            && inputs.most_played[0].download_count == .Some(9)
+        assert inputs.trending.len() == 0
+        assert inputs.ratings.len() == 1 && inputs.ratings[0].positive == 11
+        // No bases configured: only the previous snapshot is read.
+        let bare = fetch_community_inputs(
+            .None,
+            .None,
+            "https://github.example/releases/latest/download/catalog.sqlite.zst",
+        )
+        assert bare.most_played.len() == 0 && bare.ratings.len() == 0
+        assert bare.previous is .Some(_)
+    }
 }

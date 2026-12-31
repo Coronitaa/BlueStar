@@ -11,10 +11,11 @@
 /// mod refuse before writing, and a failure mid-operation rolls the
 /// install tree back to its pre-images. Placement is the reduced rule
 /// set (BepInEx package, game-root mirror, Bethesda `Data`, Unreal paks,
-/// low-confidence `mods/<ModName>` fallback); the per-game address book
-/// (`GameModPathResolver`), descriptor games, loaders, profiles and the
-/// online providers are not ported — online operations still pass the
-/// gate first and then answer `not_ported`, never a fake success.
+/// low-confidence `mods/<ModName>` fallback, plus the explicit
+/// `SteamWorkshop` emulator layout); `install_package` is the shared
+/// pipeline every provider (local or online, see
+/// `bluestar.services.mods_online`) installs through, recording the real
+/// source and dependencies in the ledger.
 namespace bluestar.services.mods
 
 /// Operations the mods service exposes. Each one is gated the same way.
@@ -107,6 +108,24 @@ priv fn mods_error(code: str, message: str) -> ModsError {
 
 /// The gate as a service error: identical code and message to the CLI's
 /// `RequireBlu`, so heads can forward it unchanged.
+/// Structured provider failure for the online module: same envelope
+/// shape as every other `ModsError` (`provider_unavailable`,
+/// `invalid_api_key`, `rate_limited`, `not_found`,
+/// `requires_owned_account`, `download_failed`, `missing_api_key`, ...).
+/// Messages must never carry API keys or download tokens.
+pub fn structured_error(code: str, message: str) -> ModsError {
+    mods_error(code, message)
+}
+
+/// The BLU gate as a `ModsError`, for heads and the online module:
+/// `blu_required` before any network or disk work.
+pub fn authorize_operation(
+    membership: bluestar.core.blu.BluMembership,
+    operation: ModOperation,
+) -> () fails { ModsError } {
+    gate(membership, operation)?
+}
+
 priv fn gate(membership: bluestar.core.blu.BluMembership, operation: ModOperation) -> () fails { ModsError } {
     match (try authorize(membership, operation)) {
         .Ok(_) => {}
@@ -123,11 +142,10 @@ priv fn gate(membership: bluestar.core.blu.BluMembership, operation: ModOperatio
     }
 }
 
-/// Online operations (search, communities, workshop, provider installs)
-/// are not ported yet, but the gate still runs first: without BLU the
-/// answer is `blu_required`, exactly like the .NET CLI, and only an
-/// active member hears `not_ported`. The CLI wires its online commands
-/// to this until the providers land.
+/// Gate-then-`not_ported` for operations with no Blood implementation
+/// yet (e.g. Workshop depot pubfile downloads): without BLU the answer
+/// is `blu_required`, exactly like the .NET CLI, and only an active
+/// member hears `not_ported`.
 pub fn authorize_not_ported(
     membership: bluestar.core.blu.BluMembership,
     operation: ModOperation,
@@ -174,6 +192,44 @@ pub struct ModListEntry {
 pub struct InstallRequest {
     pub source_path: str
     pub mod_name: Option<str>
+    pub allow_low_confidence: bool
+}
+
+/// Package layout a provider declares (`ModPackageLayout` in .NET).
+/// `Unknown` keeps the reduced placement rules; the explicit layouts
+/// pin the destination family (Thunderstore is always
+/// `BepInExPackage`, Workshop content is `SteamWorkshop`).
+@derive(Copy, Eq, Show)
+pub enum ModPackageLayout {
+    Unknown
+    BepInExPackage
+    GameRoot
+    SteamWorkshop
+}
+
+pub fn ModPackageLayout.name(layout: ModPackageLayout) -> str {
+    match layout {
+        .Unknown => "Unknown"
+        .BepInExPackage => "BepInExPackage"
+        .GameRoot => "GameRoot"
+        .SteamWorkshop => "SteamWorkshop"
+    }
+}
+
+/// One provider package ready to install: the staged source on disk
+/// (downloaded zip, extracted folder or single file), its display name,
+/// the real source recorded in the ledger, the declared layout and the
+/// dependencies the provider reported (recorded, not auto-installed —
+/// same observable behavior as .NET, but no longer dropped). The ledger
+/// id is `lower(provider:remote_id)`, so reinstalling the same source
+/// is an update.
+pub struct InstallPackageRequest {
+    pub source_path: str
+    pub mod_name: str
+    pub source: bluestar.storage.ModSourceRecord
+    pub layout: ModPackageLayout
+    pub dependencies: Vec<str>
+    pub workshop_item_id: Option<str>
     pub allow_low_confidence: bool
 }
 
@@ -976,9 +1032,34 @@ priv fn place(
     context: ModsContext,
     mod_name: str,
     files: Vec<StagedFile>,
+    layout: ModPackageLayout,
+    workshop_item_id: Option<str>,
 ) -> Placement needs { std.sys.Fs } {
     let folders = top_folders(files)
     let destinations: Vec<str> = []
+    if layout is .SteamWorkshop && dir_exists(context, "steam_settings") {
+        let item = workshop_item_id ?? mod_name.clone()
+        for file in files {
+            destinations.push("steam_settings/mods/${item}/${file.relative}")
+        }
+        return Placement {
+            strategy: "SteamWorkshopEmulator",
+            confidence: "High",
+            reason: "Workshop content for the emulator settings folder.",
+            destinations: destinations,
+        }
+    }
+    if layout is .GameRoot {
+        for file in files {
+            destinations.push(file.relative.clone())
+        }
+        return Placement {
+            strategy: "GameRoot",
+            confidence: "High",
+            reason: "The package mirrors the game folder.",
+            destinations: destinations,
+        }
+    }
     let has_bepinex_folder = false
     for folder in folders {
         if eq_ci(folder, "BepInEx") {
@@ -997,6 +1078,35 @@ priv fn place(
         }
     }
     let bepinex_subfolders = ["plugins", "patchers", "monomod", "config", "core"]
+    if layout is .BepInExPackage {
+        for file in files {
+            let parts = file.relative.split("/")
+            let folder = if parts.len() > 1 { lower(parts[0]) } else { "" }
+            let known = folder == "plugins" || folder == "patchers"
+                || folder == "monomod" || folder == "config" || folder == "core"
+            if known {
+                let rest: Vec<str> = []
+                for i in 1..parts.len() {
+                    rest.push(parts[i].clone())
+                }
+                if folder == "config" || folder == "core" {
+                    destinations.push("BepInEx/${folder}/${std.text.join(rest, "/")}")
+                } else {
+                    destinations.push(
+                        "BepInEx/${folder}/${mod_name}/${std.text.join(rest, "/")}",
+                    )
+                }
+            } else {
+                destinations.push("BepInEx/plugins/${mod_name}/${file.relative}")
+            }
+        }
+        return Placement {
+            strategy: "BepInExPackage",
+            confidence: "High",
+            reason: "BepInEx package layout.",
+            destinations: destinations,
+        }
+    }
     if folders.len() > 0 {
         let all_bepinex = true
         for folder in folders {
@@ -1215,6 +1325,8 @@ priv fn apply_install(
     planned: Vec<PlannedFile>,
     ledger: bluestar.storage.ModLedgerRecord,
     existing: Option<bluestar.storage.ModRecord>,
+    source: bluestar.storage.ModSourceRecord,
+    dependencies: Vec<str>,
 ) -> InstallOutcome needs { std.sys.Fs } fails { ModsError } {
     let file_records: Vec<bluestar.storage.ModFileRecord> = []
     for item in planned {
@@ -1306,14 +1418,7 @@ priv fn apply_install(
     let record = bluestar.storage.ModRecord {
         id: mod_id.clone(),
         name: mod_name.clone(),
-        source: bluestar.storage.ModSourceRecord {
-            provider: "local",
-            remote_id: mod_name.clone(),
-            version: .None,
-            file_id: .None,
-            page_url: .None,
-            icon_url: .None,
-        },
+        source: source.clone(),
         strategy: placement.strategy.clone(),
         is_enabled: true,
         installed_at: if existing is .Some(old) {
@@ -1324,7 +1429,7 @@ priv fn apply_install(
         updated_at: now,
         files: file_records,
         created_directories: created_directories,
-        dependencies: [],
+        dependencies: dependencies.clone(),
     }
     let updated_ledger = ledger.clone()
     let replaced_in_ledger = false
@@ -1345,25 +1450,30 @@ priv fn apply_install(
     }
 }
 
-/// Installs a local file, folder or `.zip` behind the BLU gate, or
-/// updates the same source in place when it is already installed
-/// (keeping `installedAt`, dropping files the new version no longer
-/// carries, refusing while the mod is disabled). Nothing is written
-/// when the gate, placement confirmation or a conflict refuses, and a
-/// failure mid-write rolls the install tree and backups back.
-pub fn install_local(
+/// Installs one provider package (local or downloaded) behind the BLU
+/// gate, or updates the same source in place when it is already
+/// installed (keeping `installedAt`, dropping files the new version no
+/// longer carries, refusing while the mod is disabled). Nothing is
+/// written when the gate, placement confirmation or a conflict
+/// refuses, and a failure mid-write rolls the install tree and backups
+/// back. The ledger records the real `source` and `dependencies`.
+pub fn install_package(
     context: ModsContext,
-    request: InstallRequest,
+    request: InstallPackageRequest,
 ) -> InstallOutcome needs { std.sys.Fs } fails { ModsError } {
     gate(context.membership, .Install)?
     validate_context(context)?
-    let mod_name = match request.mod_name {
-        .Some(name) => name.trim().clone()
-        .None => stem_of(base_name(request.source_path))
-    }
+    let mod_name = request.mod_name.trim().clone()
     if mod_name.len() == 0 || mod_name.contains("/") || mod_name.contains("\\")
         || mod_name.contains(":") || mod_name == "." || mod_name == ".." {
         fail mods_error("invalid_source", "Invalid mod name: '${mod_name}'.")
+    }
+    if request.source.provider.trim().len() == 0
+        || request.source.remote_id.trim().len() == 0 {
+        fail mods_error(
+            "invalid_source",
+            "A mod package needs a provider and a remote id.",
+        )
     }
     let staged = unwrap_and_clean(context, stage_source(context, request.source_path)?)
     if staged.len() == 0 {
@@ -1372,7 +1482,13 @@ pub fn install_local(
             "The mod package contains no installable files.",
         )
     }
-    let placement = place(context, mod_name, staged)
+    let placement = place(
+        context,
+        mod_name,
+        staged,
+        request.layout,
+        request.workshop_item_id,
+    )
     if placement.confidence == "Low" && !request.allow_low_confidence {
         fail ModsError {
             code: "needs_confirmation",
@@ -1399,7 +1515,7 @@ pub fn install_local(
     }
     sort_planned(mut planned)
     let ledger = load_ledger(context)?
-    let mod_id = "local:${lower(mod_name)}"
+    let mod_id = lower("${request.source.provider}:${request.source.remote_id}")
     let existing = find_mod(ledger, mod_id)
     if existing is .Some(record) && !record.is_enabled {
         fail mods_error(
@@ -1432,6 +1548,8 @@ pub fn install_local(
         planned,
         ledger,
         existing,
+        request.source,
+        request.dependencies,
     )) {
         .Ok(outcome) => outcome
         .Err(error) => {
@@ -1439,6 +1557,36 @@ pub fn install_local(
             fail error
         }
     }
+}
+
+/// Installs a local file, folder or `.zip`: the `local` provider case
+/// of `install_package`, with the same ledger id and placement as
+/// before (`local:<name in lowercase>`, layout `Unknown`).
+pub fn install_local(
+    context: ModsContext,
+    request: InstallRequest,
+) -> InstallOutcome needs { std.sys.Fs } fails { ModsError } {
+    gate(context.membership, .Install)?
+    let mod_name = match request.mod_name {
+        .Some(name) => name.trim().clone()
+        .None => stem_of(base_name(request.source_path))
+    }
+    install_package(context, InstallPackageRequest {
+        source_path: request.source_path.clone(),
+        mod_name: mod_name.clone(),
+        source: bluestar.storage.ModSourceRecord {
+            provider: "local",
+            remote_id: mod_name.clone(),
+            version: .None,
+            file_id: .None,
+            page_url: .None,
+            icon_url: .None,
+        },
+        layout: .Unknown,
+        dependencies: [],
+        workshop_item_id: .None,
+        allow_low_confidence: request.allow_low_confidence,
+    })?
 }
 
 /// Updates an already-installed local mod from a new copy of its source.
@@ -1902,7 +2050,7 @@ test "gate refuses every operation without touching files, online included" {
         assert !(std.sys.Fs.exists("/games/fixture/BepInEx")?)
         assert std.sys.Fs.read_text("/games/fixture/game.exe")? == "game"
         assert std.sys.Fs.read_text("/src/Cool.dll")? == "dll"
-        // With BLU, online answers not_ported instead of fake success.
+        // With BLU, unported operations answer not_ported, never fake success.
         let online = try authorize_not_ported(active_membership(), .Search)
         assert online.is_err()
         if online is .Err(error) {
@@ -2176,5 +2324,119 @@ test "unreal paks flatten into Paks tilde-mods" {
             == "pak"
         assert std.sys.Fs.read_text("/games/fixture/Game/Content/Paks/~mods/cool.ucas")?
             == "ucas"
+    }
+}
+
+test "install_package records real source, dependencies and ledger id" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/games/fixture/BepInEx/plugins")?
+        write_fixture("/src/CoolMod/plugins/Cool.dll", "cool")?
+        write_fixture("/src/CoolMod/config/cool.cfg", "cfg")?
+        let context = test_context(active_membership())
+        let outcome = install_package(context, InstallPackageRequest {
+            source_path: "/src/CoolMod",
+            mod_name: "CoolMod",
+            source: bluestar.storage.ModSourceRecord {
+                provider: "Thunderstore",
+                remote_id: "lethal-company:Owner:CoolMod",
+                version: .Some("1.2.0"),
+                file_id: .None,
+                page_url: .Some("https://thunderstore.io/c/lethal-company/p/Owner/CoolMod/"),
+                icon_url: .None,
+            },
+            layout: .BepInExPackage,
+            dependencies: ["Owner-Dep-1.0.0"],
+            workshop_item_id: .None,
+            allow_low_confidence: false,
+        })?
+        assert outcome.record.id == "thunderstore:lethal-company:owner:coolmod"
+        assert outcome.record.source.provider == "Thunderstore"
+        assert outcome.record.source.version == .Some("1.2.0")
+        assert outcome.record.dependencies == ["Owner-Dep-1.0.0"]
+        assert outcome.record.strategy == "BepInExPackage"
+        assert std.sys.Fs.read_text("/games/fixture/BepInEx/plugins/CoolMod/Cool.dll")?
+            == "cool"
+        // Same source again is an update, not a second ledger entry.
+        let again = install_package(context, InstallPackageRequest {
+            source_path: "/src/CoolMod",
+            mod_name: "CoolMod",
+            source: outcome.record.source.clone(),
+            layout: .BepInExPackage,
+            dependencies: [],
+            workshop_item_id: .None,
+            allow_low_confidence: false,
+        })?
+        assert again.updated
+        assert list_mods(context)?.len() == 1
+        // Gate still beats everything.
+        let free = test_context(bluestar.core.blu.BluMembership.none())
+        let refused = try install_package(free, InstallPackageRequest {
+            source_path: "/src/CoolMod",
+            mod_name: "CoolMod",
+            source: outcome.record.source.clone(),
+            layout: .BepInExPackage,
+            dependencies: [],
+            workshop_item_id: .None,
+            allow_low_confidence: false,
+        })
+        assert refused.is_err()
+        if refused is .Err(error) {
+            assert error.code == "blu_required"
+        }
+    }
+}
+
+test "steam workshop layout uses steam_settings when present, else low rules" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/games/fixture/steam_settings")?
+        write_fixture("/src/ws/content.bin", "ws-bytes")?
+        let context = test_context(active_membership())
+        let outcome = install_package(context, InstallPackageRequest {
+            source_path: "/src/ws",
+            mod_name: "WsItem",
+            source: bluestar.storage.ModSourceRecord {
+                provider: "workshop",
+                remote_id: "123456789",
+                version: .Some("2026-01-01"),
+                file_id: .Some("1767225600"),
+                page_url: .None,
+                icon_url: .None,
+            },
+            layout: .SteamWorkshop,
+            dependencies: [],
+            workshop_item_id: .Some("123456789"),
+            allow_low_confidence: false,
+        })?
+        assert outcome.record.id == "workshop:123456789"
+        assert outcome.record.strategy == "SteamWorkshopEmulator"
+        assert outcome.confidence == "High"
+        assert std.sys.Fs.read_text(
+            "/games/fixture/steam_settings/mods/123456789/content.bin",
+        )? == "ws-bytes"
+    }
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/games/fixture")?
+        write_fixture("/src/ws/content.bin", "ws-bytes")?
+        let context = test_context(active_membership())
+        let refused = try install_package(context, InstallPackageRequest {
+            source_path: "/src/ws",
+            mod_name: "WsItem",
+            source: bluestar.storage.ModSourceRecord {
+                provider: "workshop",
+                remote_id: "123456789",
+                version: .None,
+                file_id: .None,
+                page_url: .None,
+                icon_url: .None,
+            },
+            layout: .SteamWorkshop,
+            dependencies: [],
+            workshop_item_id: .Some("123456789"),
+            allow_low_confidence: false,
+        })
+        assert refused.is_err()
+        if refused is .Err(error) {
+            assert error.code == "needs_confirmation"
+        }
     }
 }

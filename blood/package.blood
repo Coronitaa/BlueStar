@@ -12,6 +12,7 @@ Package {
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
         Dep { name: "zip", source: .Blood, caps: [] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
     ]
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }

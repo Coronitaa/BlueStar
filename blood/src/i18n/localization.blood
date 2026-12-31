@@ -1,0 +1,690 @@
+/// Runtime string localization: the Blood counterpart of
+/// `LocalizationService` / `ILocalizationService` over the generated
+/// tables in `bluestar.i18n.tables` (from `Themes/Strings.en.xaml` and
+/// `Strings.es.xaml`, 2186 keys each, identical key sets).
+///
+/// Language handling mirrors `LocalizationService.SetLanguage`: any
+/// code whose lowercase form starts with `es` is Spanish, everything
+/// else is English, so `es-419`, `ES` and `es` all resolve to the
+/// Spanish table and unknown codes fall back to English instead of
+/// failing. Lookup fallback is requested language, then English, then
+/// the caller's fallback or the key itself, matching
+/// `GetString(key, fallback ?? key)`. An empty string is a real value
+/// (`x:Static sys:String.Empty` entries), never a miss.
+///
+/// `format` is the `string.Format` subset the dictionaries actually
+/// use, audited over all 4372 values: positional `{0}`..`{3}` (484
+/// uses), `{0:N0}` and `{1:F0}` style numeric specs (6 uses), no
+/// named placeholders, no plurals, no `{{`/`}}` escapes in the data.
+/// Alignment (`{0,6}`) is supported for .NET compatibility even
+/// though no current string uses it. Two deliberate divergences from
+/// .NET, both because a GUI must not crash on a bad template: a
+/// non-numeric brace group such as the literal `{id}` path segment in
+/// `String_VersionRollbackHint` (shown raw via `DynamicResource`,
+/// never passed to `string.Format`) stays literal instead of throwing
+/// `FormatException`, and a placeholder without a matching argument
+/// stays literal too. Extra arguments are ignored, as in .NET.
+///
+/// Arguments are strings; numeric specs apply when the argument is a
+/// plain decimal (`-12`, `42.7`). `F<n>` rounds half-to-even like
+/// .NET; `N<n>` groups thousands with `,` and uses `.` decimals,
+/// which is what .NET's `es-419` and `en-US` cultures both produce,
+/// so no per-language separator table is needed. An unsupported spec
+/// leaves the argument unformatted.
+namespace bluestar.i18n.localization
+
+/// One supported language: code plus its display name, as in
+/// `ILocalizationService.SupportedLanguages`.
+pub struct LanguageOption {
+    pub code: str
+    pub display_name: str
+}
+
+/// The loaded string tables: sorted keys with the English and Spanish
+/// values parallel to them (same index = same key in all three).
+/// Build once with `load` and reuse; lookups binary-search the keys.
+pub struct StringTable {
+    pub keys: Vec<str>
+    pub en: Vec<str>
+    pub es: Vec<str>
+}
+
+/// `SupportedLanguages` from the .NET service, in declaration order.
+pub fn supported_languages() -> Vec<LanguageOption> {
+    let options: Vec<LanguageOption> = []
+    options.push(LanguageOption { code: "en", display_name: "English" })
+    options.push(LanguageOption { code: "es", display_name: "Español (Latinoamérica)" })
+    move options
+}
+
+/// Normalizes a language code the way `SetLanguage` does: lowercase
+/// prefix `es` means Spanish, anything else (including empty and
+/// unknown codes) means English.
+pub fn normalize_language(code: str) -> str {
+    if std.text.ascii_lower_str(code).starts_with("es") {
+        return "es"
+    }
+    "en"
+}
+
+/// Display name for a language code (`CurrentLanguageDisplayName`);
+/// unknown codes normalize to English first, so this never fails.
+pub fn display_name(code: str) -> str {
+    if normalize_language(code) == "es" {
+        return "Español (Latinoamérica)"
+    }
+    "English"
+}
+
+/// Loads and unescapes the generated tables. Splitting three blobs of
+/// 2186 entries is the only setup cost; there is no file or network IO.
+pub fn load() -> StringTable {
+    let en: Vec<str> = []
+    for entry in bluestar.i18n.tables.en_blob().split(bluestar.i18n.tables.ENTRY_SEPARATOR) {
+        en.push(unescape_entry(entry))
+    }
+    let es: Vec<str> = []
+    for entry in bluestar.i18n.tables.es_blob().split(bluestar.i18n.tables.ENTRY_SEPARATOR) {
+        es.push(unescape_entry(entry))
+    }
+    StringTable {
+        keys: bluestar.i18n.tables.keys_blob().split(bluestar.i18n.tables.ENTRY_SEPARATOR),
+        en: en,
+        es: es,
+    }
+}
+
+/// Reverses the generator's entry escaping (`\\`, `\n`, `\r`, `\t`).
+/// A backslash before anything else is kept verbatim, so a future
+/// escape the generator does not emit yet cannot corrupt a value.
+priv fn unescape_entry(entry: str) -> str {
+    if !entry.contains("\\") {
+        return entry.clone()
+    }
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= entry.len() {
+            break
+        }
+        let byte = entry.byte(i)
+        if byte == 92 && i + 1 < entry.len() {
+            let next = entry.byte(i + 1)
+            if next == 110 {
+                out.push("\n")
+                i += 2
+                continue
+            }
+            if next == 114 {
+                out.push("\r")
+                i += 2
+                continue
+            }
+            if next == 116 {
+                out.push("\t")
+                i += 2
+                continue
+            }
+            if next == 92 {
+                out.push("\\")
+                i += 2
+                continue
+            }
+        }
+        // Copy one UTF-8 scalar: advance to the next char boundary.
+        let end: u64 = i + 1
+        loop {
+            if end >= entry.len() || entry.is_char_boundary(end) {
+                break
+            }
+            end += 1
+        }
+        out.push(entry[i..end])
+        i = end
+    }
+    move out
+}
+
+/// `str.find` as an Option (`.None` instead of the NotFound failure).
+priv fn find_opt(text: str, needle: str) -> Option<u64> {
+    try { .Some(text.find(needle)?) } catch { std.NotFound { .. } => .None }
+}
+
+/// Byte-lexicographic compare: negative when `a < b`, zero when equal,
+/// positive when `a > b`. Keys are ASCII, so byte order is the order
+/// the generator sorted them in.
+priv fn compare_bytes(a: str, b: str) -> i64 {
+    let shared: u64 = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..shared {
+        if a.byte(i) != b.byte(i) {
+            if a.byte(i) < b.byte(i) {
+                return -1
+            }
+            return 1
+        }
+    }
+    if a.len() == b.len() {
+        return 0
+    }
+    if a.len() < b.len() {
+        return -1
+    }
+    1
+}
+
+/// Index of `key` in the sorted key list, by binary search.
+priv fn StringTable.index_of(table: StringTable, key: str) -> Option<u64> {
+    let low: u64 = 0
+    let high: u64 = table.keys.len()
+    loop {
+        if low >= high {
+            break
+        }
+        let mid = low + (high - low) / 2
+        let order = compare_bytes(table.keys[mid].clone(), key)
+        if order == 0 {
+            return .Some(mid)
+        }
+        if order < 0 {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    .None
+}
+
+/// Value for `key` in `language` (normalized first), falling back to
+/// English when the requested table has no such key. `.None` only
+/// when neither table has it; an empty string is a real hit.
+pub fn StringTable.get(table: StringTable, language: str, key: str) -> Option<str> {
+    if table.index_of(key) is .Some(at) {
+        if normalize_language(language) == "es" {
+            return .Some(table.es[at].clone())
+        }
+        return .Some(table.en[at].clone())
+    }
+    .None
+}
+
+/// `GetString(key)`: the localized value, or the key itself when no
+/// table has it, so a missing string is visible instead of blank.
+pub fn StringTable.text(table: StringTable, language: str, key: str) -> str {
+    table.get(language, key) ?? key.clone()
+}
+
+/// `GetString(key, fallback)`: the localized value, or `fallback`
+/// when no table has the key. The fallback is only for missing keys;
+/// an intentionally empty translation still wins.
+pub fn StringTable.text_or(table: StringTable, language: str, key: str, fallback: str) -> str {
+    table.get(language, key) ?? fallback.clone()
+}
+
+/// Localized template for `key` run through `format`, the shape of
+/// `string.Format(GetString(key, fallback), args...)` at .NET call
+/// sites. A missing key formats the key itself, like `text`.
+pub fn StringTable.format_text(table: StringTable, language: str, key: str, args: Vec<str>) -> str {
+    format(table.text(language, key), args)
+}
+
+/// Placeholder tokens of a template in order of appearance, escapes
+/// included (`{{`, `}}`, `{0}`, `{1:F0}`, `{id}`). The parity test
+/// compares these between EN and ES for every key.
+priv fn placeholders(template: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let i: u64 = 0
+    loop {
+        if i >= template.len() {
+            break
+        }
+        let byte = template.byte(i)
+        if (byte == 123 || byte == 125) && i + 1 < template.len()
+            && template.byte(i + 1) == byte {
+            found.push(template[i..i + 2].clone())
+            i += 2
+            continue
+        }
+        if byte == 123 {
+            let close: Option<u64> = try { .Some(template.find_from("}", i)?) }
+                catch { std.NotFound { .. } => .None }
+            if close is .Some(at) {
+                found.push(template[i..at + 1].clone())
+                i = at + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    move found
+}
+
+/// Sorted copy for multiset comparison (placeholder order may differ
+/// between languages; the set of arguments may not).
+priv fn sorted_tokens(tokens: Vec<str>) -> Vec<str> {
+    let sorted: Vec<str> = []
+    for token in tokens {
+        sorted.push(token.clone())
+    }
+    for i in 0..sorted.len() {
+        for j in 0..sorted.len() {
+            if j + 1 < sorted.len() && compare_bytes(sorted[j].clone(), sorted[j + 1].clone()) > 0 {
+                let swap = sorted[j].clone()
+                sorted[j] = sorted[j + 1].clone()
+                sorted[j + 1] = swap
+            }
+        }
+    }
+    move sorted
+}
+
+/// `string.Format` subset documented at the top of this module.
+pub fn format(template: str, args: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= template.len() {
+            break
+        }
+        let byte = template.byte(i)
+        if byte == 123 && i + 1 < template.len() && template.byte(i + 1) == 123 {
+            out.push("{")
+            i += 2
+            continue
+        }
+        if byte == 125 && i + 1 < template.len() && template.byte(i + 1) == 125 {
+            out.push("}")
+            i += 2
+            continue
+        }
+        if byte == 123 {
+            let close: Option<u64> = try { .Some(template.find_from("}", i)?) }
+                catch { std.NotFound { .. } => .None }
+            if close is .Some(at) {
+                let inner = template[i + 1..at]
+                if format_item(inner, args) is .Some(rendered) {
+                    out.push(rendered)
+                    i = at + 1
+                    continue
+                }
+            }
+        }
+        let end: u64 = i + 1
+        loop {
+            if end >= template.len() || template.is_char_boundary(end) {
+                break
+            }
+            end += 1
+        }
+        out.push(template[i..end])
+        i = end
+    }
+    move out
+}
+
+/// One `{...}` item: `index[,alignment][:spec]`. `.None` when the
+/// item is not a positional placeholder with a matching argument, so
+/// the caller keeps it literal.
+priv fn format_item(inner: str, args: Vec<str>) -> Option<str> {
+    let spec = ""
+    let head = inner.clone()
+    if find_opt(inner, ":") is .Some(colon) {
+        spec = inner[colon + 1..inner.len()].clone()
+        head = inner[0..colon].clone()
+    }
+    let alignment: i64 = 0
+    let index_text = head.clone()
+    if find_opt(head, ",") is .Some(comma) {
+        index_text = head[0..comma].clone()
+        alignment = parse_signed(head[comma + 1..head.len()]) ?? 0
+    }
+    let index = parse_unsigned(index_text) ?? 0
+    if parse_unsigned(index_text) is .None || index >= args.len() {
+        return .None
+    }
+    let value = apply_spec(args[index].clone(), spec)
+    .Some(align(value, alignment))
+}
+
+/// Applies an `F<n>`/`N<n>` numeric spec to a decimal argument.
+/// Anything else (no spec, unknown spec, non-decimal argument)
+/// returns the argument unchanged.
+priv fn apply_spec(value: str, spec: str) -> str {
+    if spec.len() < 2 {
+        return value.clone()
+    }
+    let kind = spec.byte(0)
+    if kind != 70 && kind != 78 {
+        return value.clone()
+    }
+    let digits = parse_unsigned(spec[1..spec.len()])
+    if digits is .None {
+        return value.clone()
+    }
+    let places: u64 = digits ?? 0
+    if places > 9 {
+        return value.clone()
+    }
+    let rounded = round_decimal(value, places)
+    if rounded is .None {
+        return value.clone()
+    }
+    let text: str = rounded ?? value.clone()
+    if kind == 70 {
+        return text
+    }
+    group_thousands(text)
+}
+
+/// Rounds a plain decimal string to `places` fraction digits,
+/// half-to-even like .NET numeric formatting. `.None` when the text
+/// is not a plain decimal (`-`?, digits, optional `.` + digits).
+priv fn round_decimal(value: str, places: u64) -> Option<str> {
+    let negative = value.starts_with("-")
+    let body = if negative { value[1..value.len()].clone() } else { value.clone() }
+    if body.len() == 0 {
+        return .None
+    }
+    let int_part = body.clone()
+    let frac_part = ""
+    if find_opt(body, ".") is .Some(dot) {
+        int_part = body[0..dot].clone()
+        frac_part = body[dot + 1..body.len()].clone()
+    }
+    if parse_unsigned(int_part) is .None {
+        return .None
+    }
+    if frac_part.len() > 0 && parse_unsigned(frac_part) is .None {
+        return .None
+    }
+    // Digit string of int+frac, then round at the cut position.
+    let digits = int_part.clone()
+    digits.push(frac_part)
+    let cut = int_part.len() + places
+    let kept = digits.clone()
+    if digits.len() > cut {
+        kept = digits[0..cut].clone()
+        let first_dropped = digits.byte(cut)
+        let rest_nonzero = false
+        for i in cut + 1..digits.len() {
+            if digits.byte(i) != 48 {
+                rest_nonzero = true
+            }
+        }
+        let last_kept_odd = kept.len() > 0 && (kept.byte(kept.len() - 1) - 48) % 2 == 1
+        if first_dropped > 53 || (first_dropped == 53 && (rest_nonzero || last_kept_odd)) {
+            kept = increment_digits(kept)
+        }
+    }
+    loop {
+        if kept.len() >= cut {
+            break
+        }
+        kept.push("0")
+    }
+    let out = ""
+    if negative && !is_all_zero(kept) {
+        out.push("-")
+    }
+    let int_len = kept.len() - places
+    out.push(kept[0..int_len])
+    if places > 0 {
+        out.push(".")
+        out.push(kept[int_len..kept.len()])
+    }
+    .Some(move out)
+}
+
+priv fn is_all_zero(digits: str) -> bool {
+    for i in 0..digits.len() {
+        if digits.byte(i) != 48 {
+            return false
+        }
+    }
+    true
+}
+
+/// Adds one to a digit string, growing it on overflow (`999` -> `1000`).
+priv fn increment_digits(digits: str) -> str {
+    let out = digits.clone()
+    let i = digits.len()
+    loop {
+        if i == 0 {
+            let grown = "1"
+            grown.push(out)
+            return move grown
+        }
+        i -= 1
+        if out.byte(i) == 57 {
+            out = replace_byte(out, i, "0")
+        } else {
+            let bumped = ""
+            bumped.push_byte((out.byte(i) + 1) & 127)
+            return replace_byte(out, i, bumped)
+        }
+    }
+}
+
+priv fn replace_byte(text: str, at: u64, replacement: str) -> str {
+    let out = text[0..at].clone()
+    out.push(replacement)
+    out.push(text[at + 1..text.len()])
+    move out
+}
+
+/// Inserts `,` every three digits in the integer part of a decimal
+/// string (the `N` spec); sign and fraction pass through.
+priv fn group_thousands(value: str) -> str {
+    let negative = value.starts_with("-")
+    let body = if negative { value[1..value.len()].clone() } else { value.clone() }
+    let int_part = body.clone()
+    let frac_part = ""
+    if find_opt(body, ".") is .Some(dot) {
+        int_part = body[0..dot].clone()
+        frac_part = body[dot..body.len()].clone()
+    }
+    let out = ""
+    if negative {
+        out.push("-")
+    }
+    for i in 0..int_part.len() {
+        if i > 0 && (int_part.len() - i) % 3 == 0 {
+            out.push(",")
+        }
+        out.push(int_part[i..i + 1])
+    }
+    out.push(frac_part)
+    move out
+}
+
+/// .NET alignment: positive right-aligns, negative left-aligns,
+/// padding with spaces to the given width (in characters; arguments
+/// here are short labels and numbers).
+priv fn align(value: str, alignment: i64) -> str {
+    let width: u64 = if alignment < 0 { (0 - alignment).to_u64() } else { alignment.to_u64() }
+    if value.len() >= width {
+        return value.clone()
+    }
+    let padding = ""
+    for _i in value.len()..width {
+        padding.push(" ")
+    }
+    if alignment < 0 {
+        let out = value.clone()
+        out.push(padding)
+        return move out
+    }
+    let out = padding.clone()
+    out.push(value)
+    move out
+}
+
+/// Strict unsigned decimal parse (digits only, no sign or spaces).
+priv fn parse_unsigned(text: str) -> Option<u64> {
+    if text.len() == 0 || text.len() > 18 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte < 48 || byte > 57 {
+            return .None
+        }
+        value = value * 10 + (byte - 48).to_u64()
+    }
+    .Some(value)
+}
+
+/// Strict signed decimal parse for the alignment component.
+priv fn parse_signed(text: str) -> Option<i64> {
+    if text.starts_with("-") {
+        let magnitude = parse_unsigned(text[1..text.len()])
+        if magnitude is .Some(value) {
+            return .Some(0 - value.to_i64())
+        }
+        return .None
+    }
+    if parse_unsigned(text) is .Some(value) {
+        return .Some(value.to_i64())
+    }
+    .None
+}
+
+test "i18n tables hold 2186 sorted unique keys per language" {
+    let table = load()
+    assert table.keys.len() == 2186
+    assert table.en.len() == 2186
+    assert table.es.len() == 2186
+    assert bluestar.i18n.tables.KEY_COUNT == 2186
+    for i in 0..table.keys.len() {
+        assert table.keys[i].starts_with("String_")
+        if i > 0 {
+            // Strictly increasing: sorted, and no duplicate keys.
+            assert compare_bytes(table.keys[i - 1].clone(), table.keys[i].clone()) < 0
+        }
+    }
+}
+
+test "i18n placeholder parity between english and spanish" {
+    // Allowlist of keys whose placeholder multiset legitimately
+    // differs between the XAML dictionaries. Empty today: audited
+    // 2026-12-31, all 2186 keys match exactly, including the literal
+    // {id} in String_VersionRollbackHint on both sides. A future
+    // divergence must be added here explicitly, not silently pass.
+    let allowlist: Vec<str> = []
+    let table = load()
+    for i in 0..table.keys.len() {
+        let en_tokens = sorted_tokens(placeholders(table.en[i].clone()))
+        let es_tokens = sorted_tokens(placeholders(table.es[i].clone()))
+        let same = en_tokens.len() == es_tokens.len()
+        if same {
+            for j in 0..en_tokens.len() {
+                if en_tokens[j] != es_tokens[j] {
+                    same = false
+                }
+            }
+        }
+        let allowed = false
+        for key in allowlist {
+            if key == table.keys[i] {
+                allowed = true
+            }
+        }
+        assert same || allowed
+    }
+}
+
+test "i18n lookup, language normalization and fallback" {
+    let table = load()
+    assert table.text("en", "String_Cancel") == "Cancel"
+    assert table.text("es", "String_Cancel") == "Cancelar"
+    assert table.text("es-419", "String_Cancel") == "Cancelar"
+    assert table.text("ES", "String_Cancel") == "Cancelar"
+    assert table.text("en-US", "String_Cancel") == "Cancel"
+    // Unknown codes normalize to English, like SetLanguage.
+    assert table.text("fr", "String_Cancel") == "Cancel"
+    assert table.text("", "String_Cancel") == "Cancel"
+    assert normalize_language("español") == "es"
+    assert display_name("es") == "Español (Latinoamérica)"
+    assert display_name("de") == "English"
+    let languages = supported_languages()
+    assert languages.len() == 2
+    assert languages[0].code == "en" && languages[1].code == "es"
+    // Missing key: None / key itself / caller fallback.
+    assert table.get("es", "String_NoSuchKey") == .None
+    assert table.text("es", "String_NoSuchKey") == "String_NoSuchKey"
+    assert table.text_or("es", "String_NoSuchKey", "respaldo") == "respaldo"
+    // Dynamic keys (prefix concatenation at .NET call sites) work.
+    let dynamic_key = "String_"
+    dynamic_key.push("Cancel")
+    assert table.text("en", dynamic_key) == "Cancel"
+    // Empty translation is a hit, not a miss: fallback must not win.
+    assert table.get("en", "String_HiddenByPreferencesPrefix") == .Some("")
+    assert table.text_or("en", "String_HiddenByPreferencesPrefix", "x") == ""
+    assert table.text("es", "String_HiddenByPreferencesPrefix") == "Se ocultaron "
+    assert table.get("es", "String_HiddenByPreferencesSuffix") == .Some("")
+    // First and last keys in sorted order (binary-search edges).
+    assert table.get("en", table.keys[0].clone()) == .Some(table.en[0].clone())
+    let last = table.keys.len() - 1
+    assert table.get("es", table.keys[last].clone()) == .Some(table.es[last].clone())
+}
+
+test "i18n values preserve entities, spaces, quotes and newlines" {
+    let table = load()
+    // &amp; in XAML is a real ampersand in the value.
+    assert table.text("en", "String_NavAbout") == "About & Open-Source Credits"
+    // xml:space="preserve": trailing space survives.
+    assert table.text("en", "String_UiEngineLabel") == "Engine: "
+    assert table.text("es", "String_UiEngineLabel") == "Motor: "
+    // &#x0a; becomes a real newline, and formatting keeps it.
+    let diagnostic = table.text("en", "String_DiagnosticGeneratedFormat")
+    assert diagnostic.contains("\n")
+    assert table.format_text("en", "String_DiagnosticGeneratedFormat", ["C:\\diag.txt"])
+        == "Diagnostic file ready for GitHub:\nC:\\diag.txt\n(Path copied to the clipboard)"
+    // Quotes and backslash paths round-trip; literal {id} stays literal.
+    let hint = table.text("en", "String_VersionRollbackHint")
+    assert hint.contains("%APPDATA%\\BlueStar\\instances\\{id}\\manifests")
+    assert format(hint, ["ignored"]) == hint
+    assert table.text("en", "String_WorkshopBrowserHint").contains("\"Download & install\"")
+}
+
+test "i18n format positional, escapes and literal braces" {
+    assert format("{0} of {1}", ["3", "10"]) == "3 of 10"
+    assert format("{1} {0} {1}", ["a", "b"]) == "b a b"
+    assert format("{{0}}", ["a"]) == "{0}"
+    assert format("{{", []) == "{"
+    assert format("}}", []) == "}"
+    assert format("no placeholders", ["extra"]) == "no placeholders"
+    // Missing argument and named groups stay literal (documented
+    // divergence from .NET, which throws).
+    assert format("{0} {2}", ["a"]) == "a {2}"
+    assert format("path\\{id}\\x", ["a"]) == "path\\{id}\\x"
+    assert format("lone { brace", []) == "lone { brace"
+    assert format("lone } brace", []) == "lone } brace"
+    assert format("{0}", ["{1}"]) == "{1}"
+    // Alignment, .NET style.
+    assert format("[{0,6}]", ["ab"]) == "[    ab]"
+    assert format("[{0,-6}]", ["ab"]) == "[ab    ]"
+    assert format("[{0,2}]", ["abcd"]) == "[abcd]"
+}
+
+test "i18n format numeric specs F and N" {
+    let table = load()
+    assert table.format_text("en", "String_ModBrowserTotalMods", ["1234567"])
+        == "1,234,567 mods available"
+    assert table.format_text("es", "String_ModBrowserTotalMods", ["1234567"])
+        == "1,234,567 mods disponibles"
+    assert table.format_text("es", "String_DlStageProgressFmt", ["Instalando", "42.7"])
+        == "Instalando 43%"
+    assert format("{0:F0}", ["42.4"]) == "42"
+    assert format("{0:F0}", ["42.5"]) == "42"
+    assert format("{0:F0}", ["43.5"]) == "44"
+    assert format("{0:F2}", ["1.005"]) == "1.00"
+    assert format("{0:F2}", ["1.015"]) == "1.02"
+    assert format("{0:F2}", ["9.999"]) == "10.00"
+    assert format("{0:N0}", ["-12345"]) == "-12,345"
+    assert format("{0:N2}", ["1234.5"]) == "1,234.50"
+    assert format("{0:F0}", ["-0.4"]) == "0"
+    // Non-decimal argument or unknown spec: argument passes through.
+    assert format("{0:F0}", ["soon"]) == "soon"
+    assert format("{0:X4}", ["255"]) == "255"
+}

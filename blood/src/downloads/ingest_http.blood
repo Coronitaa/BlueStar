@@ -2,9 +2,10 @@
 /// response parsers over the injectable transport
 /// (`bluestar.downloads.transport`): Steam `GetAppList` and
 /// `IStoreBrowseService/GetItems` for the CatalogBuilder, Store
-/// `appdetails`, the community-stats snapshot fetch, and the GitHub
-/// release check. PICS/SteamKit2 enrichment is not HTTP and stays a
-/// documented gap.
+/// `appdetails`, the community-stats builder fetch (most-played /
+/// trending / ratings bases plus the previous snapshot), and the
+/// GitHub release check. PICS/SteamKit2 enrichment is not HTTP and
+/// stays a documented gap.
 ///
 /// `GetAppList` is builder/CI only: its API key travels in the query
 /// string (that is the Steam API shape), so the built URL must never
@@ -100,7 +101,11 @@ pub fn parse_app_list(json: str) -> AppListPage {
             price_change_number: child_i64(item, "price_change_number") ?? 0,
             app_type: child_str(item, "type") ?? "",
         })
-        page.last_app_id = app_id
+        // Advance by the page maximum, like .NET: a page that came
+        // back out of order must not rewind pagination.
+        if app_id > page.last_app_id {
+            page.last_app_id = app_id
+        }
     }
     move page
 }
@@ -193,16 +198,18 @@ pub fn parse_store_items(json: str) -> Vec<StoreItem> {
         }
         items.push(StoreItem {
             app_id: app_id,
-            success: (child_i64(item, "success") ?? 0) == 1,
+            // .NET defaults: absent `success` counts as success,
+            // absent platforms/windows counts as Windows.
+            success: (child_i64(item, "success") ?? 1) == 1,
             tag_ids: tag_ids,
             release_date_unix: release_date,
             is_free: child_bool(item, "is_free") ?? false,
             review_percent: review_percent,
             review_count: review_count,
             windows: if platforms is .Some(value) {
-                child_bool(value, "windows") ?? false
+                child_bool(value, "windows") ?? true
             } else {
-                false
+                true
             },
             mac: if platforms is .Some(value) {
                 child_bool(value, "mac") ?? false
@@ -345,6 +352,183 @@ pub fn parse_community_stats(json: str) -> Option<CommunityStats> {
         most_played_count: most,
         trending_count: trending,
         emulator_rating_count: rating_count,
+    })
+}
+
+// ---------------------------------------------------------------------
+// Community-stats builder fetch (bases configured by env in CI;
+// the base URLs themselves are the secret, never logged by callers)
+// ---------------------------------------------------------------------
+
+priv const BUILDER_USER_AGENT: str = "BlueStar-CatalogBuilder/1.0 (+https://github.com/Coronitaa/BlueStar)"
+
+priv fn trim_trailing_slashes(base: str) -> str {
+    let trimmed = base.trim()
+    while trimmed.ends_with("/") && trimmed.len() > 0 {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    move trimmed
+}
+
+/// `GET {statsBase}/api/stats/most-played`.
+pub fn most_played_request(
+    stats_base: str,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    get_spec("${trim_trailing_slashes(stats_base)}/api/stats/most-played", BUILDER_USER_AGENT)
+}
+
+/// `GET {statsBase}/api/stats/trending`.
+pub fn trending_request(
+    stats_base: str,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    get_spec("${trim_trailing_slashes(stats_base)}/api/stats/trending", BUILDER_USER_AGENT)
+}
+
+/// `GET {ratingsBase}/ratings/all`.
+pub fn ratings_request(
+    ratings_base: str,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    get_spec("${trim_trailing_slashes(ratings_base)}/ratings/all", BUILDER_USER_AGENT)
+}
+
+/// Previous snapshot URL: the catalog `download_url` with
+/// `catalog.sqlite.zst` swapped for `community-stats.json`
+/// (Program.cs:274). Unchanged when the marker is absent.
+pub fn previous_community_stats_url(download_url: str) -> str {
+    let marker = "catalog.sqlite.zst"
+    let index = download_url.find(marker) ?? download_url.len()
+    if index >= download_url.len() {
+        return download_url.clone()
+    }
+    "${download_url[0..index]}community-stats.json${download_url[index + marker.len()..download_url.len()]}"
+}
+
+pub fn previous_community_stats_request(
+    download_url: str,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    get_spec(previous_community_stats_url(download_url), BUILDER_USER_AGENT)
+}
+
+/// Strict numeric child (JSON number only): the .NET stats readers
+/// use `TryGetInt64`/`TryGetInt32`, so a string count does not
+/// satisfy an alias and the next alias is tried.
+priv fn child_num_i64(value: JsonValue, key: str) -> Option<i64> {
+    let found = child(value, key)
+    if found is .Some(.Num(n)) {
+        return .Some(n)
+    }
+    .None
+}
+
+priv fn stats_item(item: JsonValue) -> Option<bluestar.catalog.CommunityStatItem> {
+    let app_id = child_num_i64(item, "appId") ?? 0
+    if app_id <= 0 {
+        return .None
+    }
+    // Download-count aliases in .NET order (Program.cs:306-318).
+    let download_count: Option<i64> = .None
+    for alias in ["downloadCount", "downloads", "instances", "count", "total"] {
+        if download_count is .None {
+            download_count = child_num_i64(item, alias)
+        }
+    }
+    .Some(bluestar.catalog.CommunityStatItem {
+        app_id: app_id.to_u64(),
+        name: child_str(item, "name"),
+        download_count: download_count,
+        playtime_seconds: child_num_i64(item, "playtimeSeconds"),
+    })
+}
+
+/// Parses one stats endpoint payload (`{results: [...]}`); entries
+/// without a usable app id are dropped, malformed JSON is empty
+/// (the caller applies the anti-empty fallback to the previous
+/// snapshot, like .NET).
+pub fn parse_stats_list(json: str) -> Vec<bluestar.catalog.CommunityStatItem> {
+    let items: Vec<bluestar.catalog.CommunityStatItem> = []
+    for item in child_array(parse_json(json), "results") {
+        if stats_item(item) is .Some(entry) {
+            items.push(entry)
+        }
+    }
+    move items
+}
+
+/// One raw rating from `GET {ratingsBase}/ratings/all`, before the
+/// weekly-delta computation against the previous snapshot.
+pub struct RatingEntry {
+    pub key: str
+    pub positive: i64
+    pub negative: i64
+}
+
+/// Parses the ratings object (`{key: {positive, negative}}`),
+/// preserving payload order; non-object values are skipped.
+pub fn parse_ratings(json: str) -> Vec<RatingEntry> {
+    let entries: Vec<RatingEntry> = []
+    let root = parse_json(json)
+    if root is .Obj(fields) {
+        for field in fields {
+            if field.value is .Obj(_) {
+                entries.push(RatingEntry {
+                    key: field.key.clone(),
+                    positive: child_num_i64(field.value, "positive") ?? 0,
+                    negative: child_num_i64(field.value, "negative") ?? 0,
+                })
+            }
+        }
+    }
+    move entries
+}
+
+/// A complete previous `community-stats.json`, items and ratings
+/// included (what the anti-empty and weekly-delta rules consume).
+pub struct CommunitySnapshot {
+    pub most_played: Vec<bluestar.catalog.CommunityStatItem>
+    pub trending: Vec<bluestar.catalog.CommunityStatItem>
+    pub ratings: Vec<bluestar.catalog.EmulatorRating>
+}
+
+priv fn snapshot_items(
+    root: JsonValue,
+    key: str,
+) -> Vec<bluestar.catalog.CommunityStatItem> {
+    let items: Vec<bluestar.catalog.CommunityStatItem> = []
+    for item in child_array(root, key) {
+        if stats_item(item) is .Some(entry) {
+            items.push(entry)
+        }
+    }
+    move items
+}
+
+/// Parses a previous snapshot in full. `None` when the payload is
+/// not a JSON object (the .NET deserialize failure path: no
+/// previous snapshot, degrade to whatever the bases return).
+pub fn parse_community_snapshot(json: str) -> Option<CommunitySnapshot> {
+    let root = parse_json(json)
+    if !(root is .Obj(_)) {
+        return .None
+    }
+    let ratings: Vec<bluestar.catalog.EmulatorRating> = []
+    let ratings_object = child_object(root, "emulatorRatings")
+    if ratings_object is .Some(value) && value is .Obj(fields) {
+        for field in fields {
+            if field.value is .Obj(_) {
+                ratings.push(bluestar.catalog.EmulatorRating {
+                    key: field.key.clone(),
+                    positive: child_num_i64(field.value, "positive") ?? 0,
+                    negative: child_num_i64(field.value, "negative") ?? 0,
+                    last_week_positive: child_num_i64(field.value, "lastWeekPositive") ?? 0,
+                    last_week_negative: child_num_i64(field.value, "lastWeekNegative") ?? 0,
+                })
+            }
+        }
+    }
+    .Some(CommunitySnapshot {
+        most_played: snapshot_items(root, "mostPlayed"),
+        trending: snapshot_items(root, "trending"),
+        ratings: ratings,
     })
 }
 
@@ -766,4 +950,62 @@ test "github release parse version and asset selection" {
         r#"[{"tag_name":"v2.1.0","prerelease":true,"draft":false,"assets":[]},{"tag_name":"v2.0.0","prerelease":false,"draft":false,"assets":[]}]"#,
     )
     assert listed is .Some(value) && value.version == "2.0.0"
+}
+
+test "app list advances by maximum and store defaults match dotnet" {
+    let page = parse_app_list(
+        r#"{"response":{"apps":[{"appid":900,"name":"B"},{"appid":100,"name":"A"}],"have_more_results":true}}"#,
+    )
+    assert page.last_app_id == 900
+    let items = parse_store_items(
+        r#"{"response":{"store_items":[{"id":730},{"id":570,"success":1,"platforms":{"mac":true}}]}}"#,
+    )
+    assert items.len() == 2
+    assert items[0].success && items[0].windows && !items[0].mac && !items[0].linux
+    assert items[1].windows && items[1].mac
+}
+
+test "community stats builder parsers and requests" {
+    let most = parse_stats_list(
+        r#"{"results":[{"appId":730,"name":"CS2","downloads":42,"playtimeSeconds":3600},{"appId":570,"count":"9","total":7},{"appId":0,"downloadCount":1},{"name":"no id"}]}"#,
+    )
+    assert most.len() == 2
+    assert most[0].download_count == .Some(42)
+    assert most[0].playtime_seconds == .Some(3600)
+    // String `count` does not satisfy the alias; `total` wins.
+    assert most[1].download_count == .Some(7)
+    assert most[1].name == .None
+    assert parse_stats_list("not json").len() == 0
+    assert parse_stats_list(r#"{"results":{}}"#).len() == 0
+
+    let ratings = parse_ratings(
+        r#"{"goldberg":{"positive":10,"negative":2},"broken":5,"steamless":{"positive":3}}"#,
+    )
+    assert ratings.len() == 2
+    assert ratings[0].key == "goldberg" && ratings[0].positive == 10
+    assert ratings[1].negative == 0
+    assert parse_ratings("[1,2]").len() == 0
+
+    let previous = parse_community_snapshot(
+        r#"{"generatedAtUtc":"2026-12-30T00:00:00+00:00","mostPlayed":[{"appId":730,"name":"CS2","downloadCount":40,"playtimeSeconds":3000}],"trending":[{"appId":570,"downloadCount":5}],"emulatorRatings":{"goldberg":{"positive":8,"negative":1,"lastWeekPositive":2,"lastWeekNegative":0}}}"#,
+    )
+    assert previous is .Some(snapshot)
+        && snapshot.most_played.len() == 1
+        && snapshot.most_played[0].download_count == .Some(40)
+        && snapshot.trending.len() == 1
+        && snapshot.ratings.len() == 1
+        && snapshot.ratings[0].last_week_positive == 2
+    assert parse_community_snapshot("not json") is .None
+
+    assert most_played_request("https://stats.example/").url
+        == "https://stats.example/api/stats/most-played"
+    assert trending_request("https://stats.example").url
+        == "https://stats.example/api/stats/trending"
+    assert ratings_request("https://ratings.example//").url
+        == "https://ratings.example/ratings/all"
+    assert previous_community_stats_url(
+        "https://github.com/Coronitaa/BlueStar-Catalog/releases/latest/download/catalog.sqlite.zst",
+    ).ends_with("/community-stats.json")
+    assert previous_community_stats_url("https://example.invalid/other")
+        == "https://example.invalid/other"
 }

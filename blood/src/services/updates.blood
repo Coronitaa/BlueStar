@@ -1,0 +1,729 @@
+/// GitHub-Releases update check, ported from `GitHubUpdateService`
+/// (`src/BlueStar.Infrastructure/Update/GitHubUpdateService.cs`) and the
+/// CLI `updates check` handler (`BlueStarCli.Actions.cs`
+/// `UpdatesCheckAsync`).
+///
+/// Contract mirrored from .NET:
+/// - Primary endpoint `GET https://api.github.com/repos/Coronitaa/BlueStar/releases/latest`
+///   with `User-Agent: BlueStar-Updater/1.9.1` (GitHubUpdateService.cs:31,267-271).
+/// - If that yields no release/tag, fall back to `GET .../releases` and take
+///   the first entry that is neither draft nor prerelease (lines 280-296).
+/// - Versions compare as .NET `System.Version` normalized to three
+///   components (major.minor.build, revision dropped, missing build = -1
+///   clamped to 0): `IsNewerVersion` (lines 192-209) and the check itself
+///   (lines 308-322). A tag that does not parse as a `Version` is never an
+///   update.
+/// - Asset choice on Windows: installed builds (`unins000.exe` present) get
+///   `-Setup-win-<arch>.exe`, portable builds `-Portable-win-<arch>.zip`;
+///   arm64 falls back to the x64 asset, x64 never falls back to arm64
+///   (lines 324-351). The asset `digest` (`sha256:<hex>`) is carried through
+///   for download verification (`ParseSha256Digest`, lines 588-592).
+/// - CLI messages are byte-identical: `BlueStar is up to date.` /
+///   `BlueStar update available: {version}.` (BlueStarCli.Actions.cs:547).
+///
+/// Deliberate divergences, all additive or honesty fixes:
+/// - Linux asset flavors (`-linux-x64.AppImage`, `-linux-x64.tar.gz`) exist
+///   in real releases but the .NET updater never selects them; they are
+///   selectable here by flavor so the Linux CLI can offer them.
+/// - `published_at` is the release's own timestamp. .NET stamps
+///   `DateTimeOffset.UtcNow` into `UpdateInfo.PublishedAt` (line 362), so
+///   its CLI `publishedAt` is the check time, not the release time.
+/// - A failed check (offline, rate-limited, malformed) is `.Unavailable`,
+///   not silently "up to date" as in .NET (lines 298-306 return null,
+///   which the CLI then reports as up to date).
+/// - Download/apply (`DownloadUpdateAsync`/`ApplyUpdateAsync`, MSIX/Store
+///   handling, pending-update marker, cache TTLs) are not ported here;
+///   this module is the check only. `is_packaged` is reported as data the
+///   caller supplies, since MSIX detection is Windows FFI.
+namespace bluestar.services.updates
+
+/// Primary endpoint: latest stable release (GitHubUpdateService.cs:31).
+pub const LATEST_RELEASE_URL: str =
+    "https://api.github.com/repos/Coronitaa/BlueStar/releases/latest"
+
+/// Fallback endpoint: release list (GitHubUpdateService.cs:284).
+pub const RELEASES_URL: str = "https://api.github.com/repos/Coronitaa/BlueStar/releases"
+
+/// User-Agent sent on both requests (GitHubUpdateService.cs:267). GitHub
+/// rejects API requests without one.
+pub const USER_AGENT: str = "BlueStar-Updater/1.9.1"
+
+/// One downloadable asset of a release (`GitHubAsset`, lines 594-608).
+pub struct ReleaseAsset {
+    pub name: str
+    pub download_url: str
+    pub size: u64
+    /// Lowercase hex SHA-256 from the `sha256:<hex>` digest, `None` when
+    /// GitHub sent no digest or another algorithm.
+    pub sha256: Option<str>
+}
+
+/// One GitHub release as the updater reads it (`GitHubRelease`,
+/// lines 570-586), plus `published_at`/`html_url` for CLI display.
+pub struct Release {
+    pub tag_name: str
+    pub body: str
+    pub prerelease: bool
+    pub draft: bool
+    pub published_at: str
+    pub html_url: str
+    pub assets: Vec<ReleaseAsset>
+}
+
+/// The update on offer (`UpdateInfo`): normalized three-component version,
+/// release notes, and the chosen asset (empty URL / size 0 / no digest
+/// when no asset matched, exactly like .NET lines 355-363).
+pub struct UpdateInfo {
+    pub version: str
+    pub release_notes: str
+    pub download_url: str
+    pub file_size: u64
+    pub sha256: Option<str>
+    pub published_at: str
+}
+
+/// Which asset family to pick. `Setup`/`Portable` are the .NET Windows
+/// flavors; the Linux flavors are the additive extension noted above.
+@derive(Copy, Eq, Show)
+pub enum AssetFlavor {
+    Setup
+    Portable
+    LinuxAppImage
+    LinuxTarGz
+}
+
+/// Outcome of a check. `.Unavailable` replaces .NET's silent null.
+@derive(Copy, Eq, Show)
+pub enum UpdateStatus {
+    UpToDate
+    Available
+    Unavailable
+}
+
+/// Everything `updates check` needs to render, JSON or human: the CLI
+/// fields `updateAvailable` / `isPackaged` / `latest{version,publishedAt,
+/// fileSize,releaseNotes}` and the exact human message.
+pub struct UpdateCheck {
+    pub status: UpdateStatus
+    pub current_version: str
+    pub latest_version: Option<str>
+    pub update: Option<UpdateInfo>
+    pub is_packaged: bool
+    pub message: str
+}
+
+// ---------------------------------------------------------------------
+// Request builders (pure; transport executes them)
+// ---------------------------------------------------------------------
+
+priv fn github_get(url: str) -> bluestar.downloads.manifests.HttpRequestSpec {
+    bluestar.downloads.manifests.HttpRequestSpec {
+        method: "GET",
+        url: url.clone(),
+        headers: [("User-Agent", USER_AGENT), ("Accept", "application/vnd.github+json")],
+        body: .None,
+    }
+}
+
+/// `GET /releases/latest` request spec.
+pub fn latest_release_request() -> bluestar.downloads.manifests.HttpRequestSpec {
+    github_get(LATEST_RELEASE_URL)
+}
+
+/// `GET /releases` fallback request spec.
+pub fn releases_request() -> bluestar.downloads.manifests.HttpRequestSpec {
+    github_get(RELEASES_URL)
+}
+
+// ---------------------------------------------------------------------
+// Version parsing/comparison (.NET System.Version semantics)
+// ---------------------------------------------------------------------
+
+/// A parsed version normalized to three components.
+@derive(Copy, Eq, Show)
+pub struct Version3 {
+    pub major: u64
+    pub minor: u64
+    pub build: u64
+}
+
+/// `Version3` as `major.minor.build` (the string .NET puts in
+/// `UpdateInfo.Version` and the CLI message).
+pub fn Version3.text(version: Version3) -> str {
+    "${version.major}.${version.minor}.${version.build}"
+}
+
+priv fn parse_component(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 || trimmed.len() > 10 {
+        return .None
+    }
+    for i in 0..trimmed.len() {
+        let byte = trimmed.byte(i)
+        if byte < 48 || byte > 57 {
+            return .None
+        }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(trimmed)
+    if parsed is .Some(value) && value > 2147483647 {
+        return .None
+    }
+    parsed
+}
+
+/// Parses a candidate/tag version the way `IsNewerVersion` does: trim,
+/// strip every leading `v`/`V`, then `System.Version.TryParse` — two to
+/// four dot-separated non-negative Int32 components, revision dropped,
+/// missing build clamped to 0. `None` for anything else (`"v2"`,
+/// `"1.9.x"`, `"1.9.1-beta"` all fail in .NET too).
+pub fn parse_version(candidate: str) -> Option<Version3> {
+    let trimmed = candidate.trim()
+    let start: u64 = 0
+    loop {
+        if start >= trimmed.len() {
+            break
+        }
+        let byte = trimmed.byte(start)
+        if byte != 118 && byte != 86 {
+            break
+        }
+        start += 1
+    }
+    let clean = trimmed[start..trimmed.len()].trim()
+    let parts = clean.split(".")
+    if parts.len() < 2 || parts.len() > 4 {
+        return .None
+    }
+    let major = parse_component(parts[0].clone())
+    let minor = parse_component(parts[1].clone())
+    if major is .None || minor is .None {
+        return .None
+    }
+    let build: u64 = 0
+    if parts.len() >= 3 {
+        let parsed = parse_component(parts[2].clone())
+        if parsed is .None {
+            return .None
+        }
+        build = parsed ?? 0
+    }
+    if parts.len() == 4 && parse_component(parts[3].clone()) is .None {
+        return .None
+    }
+    .Some(Version3 { major: major ?? 0, minor: minor ?? 0, build: build })
+}
+
+/// True when `candidate` parses and is strictly greater than `current`
+/// (`IsNewerVersion`, GitHubUpdateService.cs:192-209). An unparseable
+/// current version is treated as 0.0.0 only by `decide`; here it makes
+/// every candidate not newer, so a broken local version never triggers
+/// a spurious update offer from this predicate alone.
+pub fn is_newer_version(candidate: str, current: str) -> bool {
+    let next = parse_version(candidate)
+    let base = parse_version(current)
+    if next is .None || base is .None {
+        return false
+    }
+    compare_versions(next ?? Version3 { major: 0, minor: 0, build: 0 },
+        base ?? Version3 { major: 0, minor: 0, build: 0 }) > 0
+}
+
+/// -1 / 0 / 1 ordering on normalized components.
+pub fn compare_versions(a: Version3, b: Version3) -> i64 {
+    if a.major != b.major {
+        return if a.major > b.major { 1 } else { -1 }
+    }
+    if a.minor != b.minor {
+        return if a.minor > b.minor { 1 } else { -1 }
+    }
+    if a.build != b.build {
+        return if a.build > b.build { 1 } else { -1 }
+    }
+    0
+}
+
+/// `"sha256:ABC…"` → `"abc…"`; `None` for a missing or other-algorithm
+/// digest (`ParseSha256Digest`, lines 588-592). The hex body must be
+/// exactly 64 hex characters.
+pub fn parse_sha256_digest(digest: Option<str>) -> Option<str> {
+    if digest is .None {
+        return .None
+    }
+    let text = digest ?? ""
+    if text.len() != 71 {
+        return .None
+    }
+    if !std.text.eq_ignore_ascii_case(text[0..7], "sha256:") {
+        return .None
+    }
+    let hex = std.text.ascii_lower_str(text[7..71].clone())
+    for i in 0..hex.len() {
+        let byte = hex.byte(i)
+        let ok = (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102)
+        if !ok {
+            return .None
+        }
+    }
+    .Some(hex)
+}
+
+// ---------------------------------------------------------------------
+// Asset selection
+// ---------------------------------------------------------------------
+
+priv fn asset_suffix(flavor: AssetFlavor, arch: str) -> str {
+    match flavor {
+        .Setup => "-setup-win-${arch}.exe"
+        .Portable => "-portable-win-${arch}.zip"
+        .LinuxAppImage => "-linux-${arch}.appimage"
+        .LinuxTarGz => "-linux-${arch}.tar.gz"
+    }
+}
+
+priv fn find_asset(release: Release, suffix: str) -> Option<ReleaseAsset> {
+    for asset in release.assets {
+        if std.text.ascii_lower_str(asset.name).ends_with(suffix) {
+            return .Some(asset.clone())
+        }
+    }
+    .None
+}
+
+/// Picks the asset for `flavor` + `arch` (`"X64"`/`"Arm64"` as
+/// `platform.current_arch` reports, or lowercase spellings). Mirrors
+/// .NET: arm64 falls back to x64, x64 never falls back to arm64
+/// (lines 328-351). Linux flavors only ship x64 today, so arm64 Linux
+/// falls back to the x64 asset the same way.
+pub fn select_asset(release: Release, flavor: AssetFlavor, arch: str) -> Option<ReleaseAsset> {
+    let normalized = std.text.ascii_lower_str(arch.trim())
+    let wanted = if normalized == "arm64" || normalized == "aarch64" {
+        "arm64"
+    } else {
+        "x64"
+    }
+    let found = find_asset(release, asset_suffix(flavor, wanted))
+    if found is .Some(_) || wanted == "x64" {
+        return found
+    }
+    find_asset(release, asset_suffix(flavor, "x64"))
+}
+
+/// Flavor for a target OS + install kind, so CLI wiring stays one call:
+/// Windows installed → `Setup`, Windows portable → `Portable`, Linux →
+/// `LinuxAppImage` (tar.gz stays selectable explicitly).
+pub fn flavor_for(os: bluestar.platform.TargetOs, installed: bool) -> AssetFlavor {
+    match os {
+        .Windows => if installed { .Setup } else { .Portable }
+        _ => .LinuxAppImage
+    }
+}
+
+// ---------------------------------------------------------------------
+// Response parsing (tolerant JSON tree; malformed reads absent)
+// ---------------------------------------------------------------------
+
+priv struct JsonPair {
+    pub key: str
+    pub value: JsonValue
+}
+
+priv enum JsonValue {
+    Null
+    Bool(bool)
+    Num(i64)
+    Str(str)
+    Arr(Vec<JsonValue>)
+    Obj(Vec<JsonPair>)
+}
+
+priv fn parse_json(text: str) -> JsonValue {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    parse_value(mut cursor)
+}
+
+priv fn parse_value(mut cursor: std.json.Cursor) -> JsonValue {
+    let kind = match (try cursor.kind()) {
+        .Ok(value) => value
+        .Err(_) => return .Null
+    }
+    match kind {
+        .Null => .Null
+        .Bool => match (try cursor.as_bool()) {
+            .Ok(flag) => .Bool(flag)
+            .Err(_) => .Null
+        }
+        .Number => match (try cursor.as_i64()) {
+            .Ok(n) => .Num(n)
+            .Err(_) => .Null
+        }
+        .Str => match (try cursor.as_str()) {
+            .Ok(text) => .Str(text)
+            .Err(_) => .Null
+        }
+        .Array => {
+            let items: Vec<JsonValue> = []
+            loop {
+                let elem = match (try cursor.next_elem()) {
+                    .Ok(value) => value
+                    .Err(_) => break
+                }
+                if elem is .None {
+                    break
+                }
+                if elem is .Some(found) {
+                    let item = found
+                    items.push(parse_value(mut item))
+                }
+            }
+            .Arr(items)
+        }
+        .Object => {
+            let fields: Vec<JsonPair> = []
+            loop {
+                let entry = match (try cursor.next_field()) {
+                    .Ok(value) => value
+                    .Err(_) => break
+                }
+                if entry is .None {
+                    break
+                }
+                if entry is .Some(pair) {
+                    let key = match (try pair.key_str()) {
+                        .Ok(value) => value
+                        .Err(_) => ""
+                    }
+                    let inner = pair.value
+                    fields.push(JsonPair { key: key, value: parse_value(mut inner) })
+                }
+            }
+            .Obj(fields)
+        }
+    }
+}
+
+priv fn child(value: JsonValue, key: str) -> Option<JsonValue> {
+    if value is .Obj(fields) {
+        for field in fields {
+            if field.key == key {
+                return .Some(field.value.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn child_str(value: JsonValue, key: str) -> Option<str> {
+    let found = child(value, key)
+    if found is .Some(.Str(text)) {
+        return .Some(text.clone())
+    }
+    .None
+}
+
+priv fn child_bool(value: JsonValue, key: str) -> bool {
+    let found = child(value, key)
+    if found is .Some(.Bool(flag)) {
+        return flag
+    }
+    false
+}
+
+priv fn parse_asset(value: JsonValue) -> Option<ReleaseAsset> {
+    let name = child_str(value, "name")
+    if name is .None {
+        return .None
+    }
+    let size: u64 = 0
+    let raw_size = child(value, "size")
+    if raw_size is .Some(.Num(n)) && n > 0 {
+        size = n.to_u64()
+    }
+    .Some(ReleaseAsset {
+        name: name ?? "",
+        download_url: child_str(value, "browser_download_url") ?? "",
+        size: size,
+        sha256: parse_sha256_digest(child_str(value, "digest")),
+    })
+}
+
+priv fn parse_release(value: JsonValue) -> Option<Release> {
+    let tag = child_str(value, "tag_name")
+    if tag is .None || (tag ?? "").trim().len() == 0 {
+        return .None
+    }
+    let assets: Vec<ReleaseAsset> = []
+    let raw_assets = child(value, "assets")
+    if raw_assets is .Some(.Arr(items)) {
+        for item in items {
+            let asset = parse_asset(item.clone())
+            if asset is .Some(found) {
+                assets.push(found)
+            }
+        }
+    }
+    .Some(Release {
+        tag_name: tag ?? "",
+        body: child_str(value, "body") ?? "",
+        prerelease: child_bool(value, "prerelease"),
+        draft: child_bool(value, "draft"),
+        published_at: child_str(value, "published_at") ?? "",
+        html_url: child_str(value, "html_url") ?? "",
+        assets: assets,
+    })
+}
+
+/// Parses a `/releases/latest` response. `None` on non-2xx, malformed
+/// JSON, or a missing/blank tag — the exact condition under which .NET
+/// falls back to the list endpoint (lines 273-296).
+pub fn parse_latest_response(status: u64, body: str) -> Option<Release> {
+    if status < 200 || status >= 300 {
+        return .None
+    }
+    parse_release(parse_json(body))
+}
+
+/// Parses a `/releases` list response and returns the first release that
+/// is neither draft nor prerelease and has a tag (line 292).
+pub fn parse_releases_response(status: u64, body: str) -> Option<Release> {
+    if status < 200 || status >= 300 {
+        return .None
+    }
+    let root = parse_json(body)
+    if root is .Arr(items) {
+        for item in items {
+            let release = parse_release(item.clone())
+            if release is .Some(found) && !found.prerelease && !found.draft {
+                return release
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------
+// Decision + live check
+// ---------------------------------------------------------------------
+
+/// Decides the check outcome from a parsed release (`None` = the check
+/// could not retrieve one). Pure: the CLI and tests drive it directly.
+pub fn decide(
+    current_version: str,
+    release: Option<Release>,
+    flavor: AssetFlavor,
+    arch: str,
+    is_packaged: bool,
+) -> UpdateCheck {
+    let current = parse_version(current_version)
+    let current_text = if current is .Some(version) {
+        version.text()
+    } else {
+        current_version.trim().clone()
+    }
+    if release is .None {
+        return UpdateCheck {
+            status: .Unavailable,
+            current_version: current_text,
+            latest_version: .None,
+            update: .None,
+            is_packaged: is_packaged,
+            message: "Could not check for updates.",
+        }
+    }
+    let found = release ?? Release {
+        tag_name: "",
+        body: "",
+        prerelease: false,
+        draft: false,
+        published_at: "",
+        html_url: "",
+        assets: [],
+    }
+    let latest = parse_version(found.tag_name)
+    if latest is .None {
+        return UpdateCheck {
+            status: .Unavailable,
+            current_version: current_text,
+            latest_version: .None,
+            update: .None,
+            is_packaged: is_packaged,
+            message: "Could not check for updates.",
+        }
+    }
+    let latest_version = latest ?? Version3 { major: 0, minor: 0, build: 0 }
+    let base = current ?? Version3 { major: 0, minor: 0, build: 0 }
+    if compare_versions(latest_version, base) <= 0 {
+        return UpdateCheck {
+            status: .UpToDate,
+            current_version: current_text,
+            latest_version: .Some(latest_version.text()),
+            update: .None,
+            is_packaged: is_packaged,
+            message: "BlueStar is up to date.",
+        }
+    }
+    let asset = select_asset(found, flavor, arch)
+    let info = UpdateInfo {
+        version: latest_version.text(),
+        release_notes: found.body.clone(),
+        download_url: if asset is .Some(picked) { picked.download_url.clone() } else { "" },
+        file_size: if asset is .Some(picked) { picked.size } else { 0 },
+        sha256: if asset is .Some(picked) { picked.sha256.clone() } else { .None },
+        published_at: found.published_at.clone(),
+    }
+    UpdateCheck {
+        status: .Available,
+        current_version: current_text,
+        latest_version: .Some(latest_version.text()),
+        update: .Some(info),
+        is_packaged: is_packaged,
+        message: "BlueStar update available: ${latest_version.text()}.",
+    }
+}
+
+/// Live check over the shared transport (`tls.awslc` wired by the entry
+/// point, as in `downloads.transport`): latest, then list fallback,
+/// then `decide`. Transport failures become `.Unavailable`, never a
+/// fake up-to-date.
+pub fn check_for_updates(
+    current_version: str,
+    flavor: AssetFlavor,
+    arch: str,
+    is_packaged: bool,
+) -> UpdateCheck needs { http.Client } {
+    let release: Option<Release> = .None
+    let first = try bluestar.downloads.transport.execute_spec(latest_release_request())
+    if first is .Ok(result) {
+        let text = try result.text()
+        if text is .Ok(body) {
+            release = parse_latest_response(result.status, body)
+        }
+    }
+    if release is .None {
+        let second = try bluestar.downloads.transport.execute_spec(releases_request())
+        if second is .Ok(result) {
+            let text = try result.text()
+            if text is .Ok(body) {
+                release = parse_releases_response(result.status, body)
+            }
+        }
+    }
+    decide(current_version, release, flavor, arch, is_packaged)
+}
+
+// ---------------------------------------------------------------------
+// Tests (offline fixtures; the v1.9.1 asset list is the real release's,
+// read from the public API on 2026-12-31, body shortened)
+// ---------------------------------------------------------------------
+
+priv fn fixture_latest_v191() -> str {
+    r#"{"tag_name":"v1.9.1","name":"BlueStar v1.9.1","draft":false,"prerelease":false,"published_at":"2026-12-19T02:36:19Z","html_url":"https://github.com/Coronitaa/BlueStar/releases/tag/v1.9.1","body":"Fixture notes.","assets":[
+{"name":"BlueStar-v1.9.1-linux-x64.AppImage","size":74500600,"digest":"sha256:22515cd7247ad5e5777d473744f787185377900a455c1605a4f8737d1c92b292","browser_download_url":"https://github.com/Coronitaa/BlueStar/releases/download/v1.9.1/BlueStar-v1.9.1-linux-x64.AppImage"},
+{"name":"BlueStar-v1.9.1-linux-x64.tar.gz","size":80636225,"digest":"sha256:0bdd2a72165c0e290e30790fa76fe4620741da35663a645581fc7a47391b1202","browser_download_url":"https://github.com/Coronitaa/BlueStar/releases/download/v1.9.1/BlueStar-v1.9.1-linux-x64.tar.gz"},
+{"name":"BlueStar-v1.9.1-Portable-win-arm64.zip","size":154445580,"digest":"sha256:551dce692057f0f0ee79e23ca51de7a7df9fa205a3b2d79d73fabb470f291028","browser_download_url":"https://github.com/Coronitaa/BlueStar/releases/download/v1.9.1/BlueStar-v1.9.1-Portable-win-arm64.zip"},
+{"name":"BlueStar-v1.9.1-Portable-win-x64.zip","size":458716764,"digest":"sha256:f430bdf0591a498c0276aff30f6c3793b59b207c47244d1105a405c4539effd2","browser_download_url":"https://github.com/Coronitaa/BlueStar/releases/download/v1.9.1/BlueStar-v1.9.1-Portable-win-x64.zip"},
+{"name":"BlueStar-v1.9.1-Setup-win-arm64.exe","size":103772952,"digest":"sha256:b87c39af006b0ca21c2fd0e51e1c3352cac23a844b642bdc4644992c1aee1531","browser_download_url":"https://github.com/Coronitaa/BlueStar/releases/download/v1.9.1/BlueStar-v1.9.1-Setup-win-arm64.exe"},
+{"name":"BlueStar-v1.9.1-Setup-win-x64.exe","size":103006880,"digest":"sha256:0d7c70564ddf815ecba6376b0269662590e4de5d37760356b1ac3addd1dd9267","browser_download_url":"https://github.com/Coronitaa/BlueStar/releases/download/v1.9.1/BlueStar-v1.9.1-Setup-win-x64.exe"},
+{"name":"BlueStar-v1.9.1-win-x64.msix","size":109144862,"digest":"sha256:8b1f617768ea0587b28b99ca9559e2af33097d4d7c1eae3143fb6c8a4c116661","browser_download_url":"https://github.com/Coronitaa/BlueStar/releases/download/v1.9.1/BlueStar-v1.9.1-win-x64.msix"}
+]}"#
+}
+
+test "updates version parsing mirrors System.Version" {
+    assert parse_version("v1.9.1") == .Some(Version3 { major: 1, minor: 9, build: 1 })
+    assert parse_version("1.9") == .Some(Version3 { major: 1, minor: 9, build: 0 })
+    assert parse_version("V1.9.1.7") == .Some(Version3 { major: 1, minor: 9, build: 1 })
+    assert parse_version(" vv1.10.0 ") == .Some(Version3 { major: 1, minor: 10, build: 0 })
+    assert parse_version("v2") is .None
+    assert parse_version("1.9.x") is .None
+    assert parse_version("1.9.1-beta") is .None
+    assert parse_version("") is .None
+    assert parse_version("1.-1.0") is .None
+    assert is_newer_version("v1.10.0", "1.9.1")
+    assert is_newer_version("v2.0", "1.9.9")
+    assert !is_newer_version("v1.9.1", "1.9.1")
+    assert !is_newer_version("v1.9.0", "1.9.1")
+    assert !is_newer_version("garbage", "1.9.1")
+    assert parse_sha256_digest(.Some(
+        "sha256:22515CD7247AD5E5777D473744F787185377900A455C1605A4F8737D1C92B292")) ==
+        .Some("22515cd7247ad5e5777d473744f787185377900a455c1605a4f8737d1c92b292")
+    assert parse_sha256_digest(.Some("md5:abc")) is .None
+    assert parse_sha256_digest(.None) is .None
+}
+
+test "updates request builders match the .NET endpoints" {
+    let latest = latest_release_request()
+    assert latest.method == "GET"
+    assert latest.url == "https://api.github.com/repos/Coronitaa/BlueStar/releases/latest"
+    assert latest.headers[0].0 == "User-Agent"
+    assert latest.headers[0].1 == "BlueStar-Updater/1.9.1"
+    assert releases_request().url == "https://api.github.com/repos/Coronitaa/BlueStar/releases"
+}
+
+test "updates parses the real v1.9.1 release fixture and selects assets" {
+    let release = parse_latest_response(200, fixture_latest_v191())
+    assert release is .Some(_)
+    let found = release ?? Release {
+        tag_name: "", body: "", prerelease: true, draft: true,
+        published_at: "", html_url: "", assets: [],
+    }
+    assert found.tag_name == "v1.9.1"
+    assert !found.prerelease && !found.draft
+    assert found.assets.len() == 7
+    let setup = select_asset(found, .Setup, "X64")
+    assert setup is .Some(asset) && asset.name == "BlueStar-v1.9.1-Setup-win-x64.exe"
+    assert setup is .Some(asset) && asset.size == 103006880
+    let portable_arm = select_asset(found, .Portable, "Arm64")
+    assert portable_arm is .Some(asset) && asset.name == "BlueStar-v1.9.1-Portable-win-arm64.zip"
+    let appimage = select_asset(found, .LinuxAppImage, "X64")
+    assert appimage is .Some(asset) && asset.name == "BlueStar-v1.9.1-linux-x64.AppImage"
+    assert appimage is .Some(asset) && asset.sha256 ==
+        .Some("22515cd7247ad5e5777d473744f787185377900a455c1605a4f8737d1c92b292")
+    // arm64 Linux has no native asset: falls back to x64 like .NET arm64.
+    let appimage_arm = select_asset(found, .LinuxAppImage, "Arm64")
+    assert appimage_arm is .Some(asset) && asset.name == "BlueStar-v1.9.1-linux-x64.AppImage"
+    assert parse_latest_response(403, fixture_latest_v191()) is .None
+    assert parse_latest_response(200, "not json") is .None
+    assert parse_latest_response(200, r#"{"tag_name":""}"#) is .None
+}
+
+test "updates decide: up to date, available, unavailable, list fallback" {
+    let release = parse_latest_response(200, fixture_latest_v191())
+    let same = decide("1.9.1", release, .LinuxAppImage, "X64", false)
+    assert same.status == .UpToDate
+    assert same.message == "BlueStar is up to date."
+    assert same.latest_version == .Some("1.9.1")
+    assert same.update is .None
+
+    let older = decide("1.8.0", release, .Setup, "X64", false)
+    assert older.status == .Available
+    assert older.message == "BlueStar update available: 1.9.1."
+    assert older.update is .Some(info) && info.version == "1.9.1"
+    assert older.update is .Some(info) &&
+        info.download_url.ends_with("BlueStar-v1.9.1-Setup-win-x64.exe")
+    assert older.update is .Some(info) && info.published_at == "2026-12-19T02:36:19Z"
+
+    let offline = decide("1.9.1", .None, .Setup, "X64", true)
+    assert offline.status == .Unavailable
+    assert offline.is_packaged
+
+    let list = parse_releases_response(200,
+        r#"[{"tag_name":"v2.0.0-beta.1","prerelease":true,"draft":false,"assets":[]},
+            {"tag_name":"v1.9.2","prerelease":false,"draft":true,"assets":[]},
+            {"tag_name":"v1.9.1","prerelease":false,"draft":false,"assets":[]}]"#)
+    assert list is .Some(found) && found.tag_name == "v1.9.1"
+    assert flavor_for(.Windows, true) == .Setup
+    assert flavor_for(.Windows, false) == .Portable
+    assert flavor_for(.Linux, false) == .LinuxAppImage
+}
+
+test "updates live check runs against the stub client" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/repos/Coronitaa/BlueStar/releases/latest",
+            200,
+            fixture_latest_v191(),
+        )
+        let check = check_for_updates("1.9.1", .LinuxAppImage, "X64", false)
+        assert check.status == .UpToDate
+        assert check.message == "BlueStar is up to date."
+    }
+}
