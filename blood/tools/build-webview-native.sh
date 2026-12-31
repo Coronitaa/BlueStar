@@ -1,7 +1,8 @@
 #!/bin/sh
 # Verify-build the Linux webview shim (via N): compiles
 # blood/native/webview/bs_webview_linux.c to an object under
-# blood/native/ (gitignored) and reports whether the real WebKitGTK
+# blood/native/linux-<arch>/ (gitignored, per-target layout) and
+# reports whether the real WebKitGTK
 # 6.0 backend or the honest stub was compiled. This is a verification
 # step only; the Blood build links the .c source directly (see
 # docs/WEBVIEW2_BRIDGE.md for the package.blood declaration).
@@ -13,7 +14,12 @@ set -eu
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 BLOOD_DIR=$(dirname "$SCRIPT_DIR")
 SRC="$BLOOD_DIR/native/webview/bs_webview_linux.c"
-OUT="$BLOOD_DIR/native/bs_webview_linux.o"
+case "$(uname -m)" in
+    x86_64|amd64) HOST_ARCH=x64 ;;
+    aarch64|arm64) HOST_ARCH=arm64 ;;
+    *) HOST_ARCH=$(uname -m) ;;
+esac
+OUT="$BLOOD_DIR/native/linux-$HOST_ARCH/bs_webview_linux.o"
 CC_BIN="${CC:-cc}"
 PKG_CONFIG="${PKG_CONFIG:-pkg-config}"
 
@@ -21,7 +27,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --out) OUT="$2"; shift 2 ;;
         --cc) CC_BIN="$2"; shift 2 ;;
-        -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done

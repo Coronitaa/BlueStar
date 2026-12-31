@@ -1,16 +1,27 @@
 name: Build and Publish Steam Catalog Snapshot
 
-# Blood version of .github/workflows/catalog-sync.yml (slice 7).
-# Same cron, dispatch input, secrets, assets and release target;
-# only the generator changes: the pinned Blood toolchain builds
-# blood/src/catalog_builder.blood instead of the .NET
-# CatalogBuilder. Do not copy this over .github/workflows/ until
-# the HTTP/Steam slice lands: ingestion (GetAppList), Store Browse
-# enrichment, PICS and community-stats fetching are not ported yet
-# and the Blood generator fails honestly (exit 1) instead of
-# publishing an incomplete snapshot. Packaging from an existing
-# seed (--from-existing --no-enrich) is verified equivalent.
-
+# SIN ACTIVAR: vive en docs/ci/ a propósito. Al copiarlo a
+# .github/workflows/ enciende publicación AUTOMÁTICA (cron semanal +
+# contents: write + subida a la release catalog-latest de
+# Coronitaa/BlueStar-Catalog). Activación paso a paso y riesgos en
+# docs/ci/README.md; no activar sin decisión explícita de Valen.
+#
+# Blood version of .github/workflows/catalog-sync.yml. Same cron,
+# dispatch input, secrets, assets and release target; only the
+# generator changes: the pinned Blood toolchain builds
+# bluestar.catalog_builder.main instead of the .NET CatalogBuilder.
+# Estado según docs/BLOOD_MIGRATION.md (vía F, 2026-12-31): el
+# cableado en vivo ya está portado (ingesta GetAppList paginada con
+# guardas anti-truncado, enriquecimiento GetItems en lotes con retry,
+# community-stats fetch con anti-vacío) y verificado offline/temporal
+# sin publicar; en la VM el enriquecimiento real quedó bloqueado por
+# la política de red (DNS fake-IP), en CI con DNS público debería
+# andar, pero eso todavía no está probado en un runner real.
+# Brecha vigente: PICS/SteamKit2 no está portado; sin semilla +
+# enriquecer el generador sale con exit 1 honesto en vez de publicar
+# un snapshot incompleto, y con semilla las specs sobreviven por
+# COALESCE. Packaging desde semilla (--from-existing --no-enrich)
+# verificado equivalente contra el generador .NET.
 on:
   schedule:
     - cron: '0 4 * * 0' # Every Sunday at 04:00 UTC
@@ -24,22 +35,36 @@ on:
 permissions:
   contents: write
 
+# Nunca cancelar una publicación a mitad de subida: las corridas se
+# encolan. Ojo: el cron solo corre desde la rama default del repo.
+concurrency:
+  group: catalog-sync
+  cancel-in-progress: false
+
 env:
   BLOOD_VERSION: "0.0.28"
+  # SHA-256 de https://blood-lang.org/install.sh obtenido y verificado
+  # el 2026-12-31. Si upstream rota el instalador, el job falla cerrado:
+  # auditar el script nuevo y actualizar este hash a propósito (ver
+  # docs/ci/README.md). El instalador a su vez verifica el tarball del
+  # release contra su SHA256SUMS.txt (fail-closed).
+  BLOOD_INSTALL_SHA256: "aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e"
 
 jobs:
   build-and-publish:
     name: Build & Publish Catalog Snapshot
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
 
       - name: Install pinned Blood toolchain
         run: |
           curl -fsSL https://blood-lang.org/install.sh -o /tmp/blood-install.sh
+          echo "$BLOOD_INSTALL_SHA256  /tmp/blood-install.sh" | sha256sum -c -
           sh /tmp/blood-install.sh --version "$BLOOD_VERSION" --root "$HOME/.blood-toolchain"
           echo "$HOME/.blood-toolchain/bin" >> "$GITHUB_PATH"
 

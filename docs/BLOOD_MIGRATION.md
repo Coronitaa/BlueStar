@@ -582,3 +582,40 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     cada vía (ejecución host de superficies/picker Windows,
     BLU sin endpoint, egress Blood en VM, runtime WebView2,
     build+run arm64/Windows, paridad pixel/animaciones BLU).
+
+23. Vía T packaging/CI readiness (2026-12-31, sobre af434cd):
+    CI sin activar endurecida en `docs/ci/` (actions pineadas
+    por SHA verificado, motor Rust pineado a 75969cf,
+    checksums fail-closed de instaladores Blood/appimagetool,
+    concurrency+timeout-minutes, fix del bug `set -e` de
+    community-stats-sync que volvía código muerto el skip por
+    snapshot vacío, headers coherentes y `docs/ci/README.md`
+    con activación paso a paso de menor a mayor riesgo; ojo:
+    el hash actual de install.sh difiere del auditado el
+    2026-12-30, upstream lo rotó y falta re-auditar el script
+    nuevo antes de activar). Packaging: orden fijo motor →
+    `blood/native/<target>/` → `blood build` → stage en
+    package-linux/windows, guarda de árbol limpio con mensaje
+    claro, licencias siempre (GPL-3 del motor también con
+    `--engine-bin`; wgpu/WebView2Loader como aviso honesto
+    `notice-only` + `--strict-licenses` hasta vendorizar
+    textos completos), WebView2Loader.dll junto al exe,
+    reproducibilidad SOURCE_DATE_EPOCH (tar.gz idéntico en
+    dos corridas) y SHA256SUMS solo de la corrida. Diseño
+    Windows en `docs/PACKAGING_WINDOWS.md`: Inno primario
+    con mismo AppId, stage compartido portable+Setup,
+    Evergreen/Fixed, MSIX solo Store, firma y assets
+    compatibles con el updater existente; brecha de código
+    detectada: el sidecar solo se resuelve por
+    `BLUESTAR_DEPOT_ENGINE`, sin resolución junto al exe.
+    Evidencia: check ok, suite 520/521 con el flaky de
+    launcher conocido verde aislado 1/1 (sin cambios de
+    código Blood en esta vía), lint exit 0 solo advices, IR
+    linux-arm64/windows-x64 278 shards c/u, YAML parsean,
+    dry-runs y reproducibilidad verificados. Brechas:
+    ningún workflow corrió en GitHub (sin activar), textos
+    completos de licencias wgpu/WebView2Loader sin
+    vendorizar, copia plana en `blood/native/` hasta que
+    package.blood declare lib_dirs por target, .ps1 sin
+    ejecutar (sin pwsh/Windows), dumpbin/ACL/firma y
+    verificación Windows real pendientes.

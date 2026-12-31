@@ -1,13 +1,19 @@
 name: Sync Daily Community Stats Snapshot
 
-# Blood version of .github/workflows/community-stats-sync.yml
-# (slice 7). Same cron, secrets, validation and release target;
-# only the generator changes. Do not copy this over
-# .github/workflows/ until the HTTP slice lands: community-stats
-# fetching from the configured bases is not ported yet and the
-# Blood generator refuses (exit 1) rather than overwriting a good
-# snapshot with an empty one.
-
+# SIN ACTIVAR: vive en docs/ci/ a propósito. Al copiarlo a
+# .github/workflows/ enciende publicación AUTOMÁTICA (cron diario +
+# contents: write + subida a la release catalog-latest de
+# Coronitaa/BlueStar-Catalog). Activación paso a paso y riesgos en
+# docs/ci/README.md; no activar sin decisión explícita de Valen.
+#
+# Blood version of .github/workflows/community-stats-sync.yml. Same
+# cron, secrets, validation and release target; only the generator
+# changes. Estado según docs/BLOOD_MIGRATION.md (vía F, 2026-12-31):
+# el fetch de community-stats desde las bases configuradas ya está
+# cableado (con anti-vacío/deltas) y verificado offline/temporal sin
+# publicar; todavía no probado en un runner real con DNS público.
+# Si el snapshot sale vacío, el paso de publicación lo saltea sin
+# pisar el bueno (exit 2 del validador = skip, ver abajo).
 on:
   schedule:
     - cron: '0 6 * * *' # Daily at 06:00 UTC
@@ -16,22 +22,36 @@ on:
 permissions:
   contents: write
 
+# Nunca cancelar una publicación a mitad de subida: las corridas se
+# encolan. Ojo: el cron solo corre desde la rama default del repo.
+concurrency:
+  group: community-stats-sync
+  cancel-in-progress: false
+
 env:
   BLOOD_VERSION: "0.0.28"
+  # SHA-256 de https://blood-lang.org/install.sh obtenido y verificado
+  # el 2026-12-31. Si upstream rota el instalador, el job falla cerrado:
+  # auditar el script nuevo y actualizar este hash a propósito (ver
+  # docs/ci/README.md). El instalador a su vez verifica el tarball del
+  # release contra su SHA256SUMS.txt (fail-closed).
+  BLOOD_INSTALL_SHA256: "aa370ee4ec5204e7c76273840e27af55ca55a72f8171f29de323aae0ad6a2a6e"
 
 jobs:
   sync-community-stats:
     name: Build & Publish Community Stats Snapshot
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           submodules: recursive
 
       - name: Install pinned Blood toolchain
         run: |
           curl -fsSL https://blood-lang.org/install.sh -o /tmp/blood-install.sh
+          echo "$BLOOD_INSTALL_SHA256  /tmp/blood-install.sh" | sha256sum -c -
           sh /tmp/blood-install.sh --version "$BLOOD_VERSION" --root "$HOME/.blood-toolchain"
           echo "$HOME/.blood-toolchain/bin" >> "$GITHUB_PATH"
 
@@ -63,6 +83,10 @@ jobs:
             echo "ERROR: $FILE is missing or empty."
             exit 1
           fi
+          # set +e: Actions corre bash con -e; sin esto, el exit 2 del
+          # validador (snapshot vacío = saltear subida) abortaría el
+          # paso antes de leer STATUS y el skip sería código muerto.
+          set +e
           python3 - <<'PY'
           import json, sys
           with open("catalog-dist/community-stats.json", "r", encoding="utf-8") as f:
@@ -76,6 +100,7 @@ jobs:
               sys.exit(2)
           PY
           STATUS=$?
+          set -e
           if [ "$STATUS" -eq 2 ]; then
             echo "Skipping upload of empty snapshot."
             exit 0

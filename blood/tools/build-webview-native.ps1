@@ -8,9 +8,14 @@
   blood/native/webview/vendor/ (gitignored: the header and
   WebView2Loader.dll are never committed) and, when cl.exe is on PATH,
   compiles blood/native/webview/bs_webview_windows.c to
-  blood/native/bs_webview_windows.obj as verification. The Blood build
-  compiles the .c source itself; packaging copies WebView2Loader.dll
-  next to the exe. See docs/WEBVIEW2_BRIDGE.md.
+  blood/native/windows-<arch>/bs_webview_windows.obj (per-target
+  layout) as verification. The Blood build compiles the .c source
+  itself; packaging copies WebView2Loader.dll next to the exe. If the
+  package ships a LICENSE* file at its root, it is vendored to
+  vendor/LICENSE-WebView2Loader.txt so packaging can ship the full
+  BSD-3-Clause text (otherwise only the notice in
+  blood/tools/licenses/WebView2Loader-NOTICE.md travels). See
+  docs/WEBVIEW2_BRIDGE.md.
 
   The .nupkg comes from -WebView2NupkgPath / $env:WEBVIEW2_NUPKG, or
   is downloaded from nuget.org only when -Download is passed. No hash
@@ -39,7 +44,8 @@ $BloodDir = Split-Path -Parent $PSScriptRoot
 $WebviewDir = Join-Path $BloodDir 'native\webview'
 $VendorDir = Join-Path $WebviewDir 'vendor'
 $Source = Join-Path $WebviewDir 'bs_webview_windows.c'
-$Object = Join-Path $BloodDir 'native\bs_webview_windows.obj'
+$ObjectDir = Join-Path $BloodDir "native\windows-$Arch"
+$Object = Join-Path $ObjectDir 'bs_webview_windows.obj'
 
 New-Item -ItemType Directory -Force -Path $VendorDir | Out-Null
 
@@ -94,11 +100,24 @@ Copy-Item -Force $loader (Join-Path $archDir 'WebView2Loader.dll')
 Write-Host "vendored header -> $includeDir\WebView2.h"
 Write-Host "vendored loader -> $archDir\WebView2Loader.dll (packaging copies it next to the exe; never commit it)"
 
+# Full BSD-3-Clause text for packaging, if the package ships one. Never
+# fabricate it: without a LICENSE* in the package, only the reference
+# notice in blood/tools/licenses/ travels (documented gap).
+$licenseFile = Get-ChildItem -Path $extractDir -File |
+    Where-Object { $_.Name -like 'LICENSE*' } | Select-Object -First 1
+if ($licenseFile) {
+    Copy-Item -Force $licenseFile.FullName (Join-Path $VendorDir 'LICENSE-WebView2Loader.txt')
+    Write-Host "vendored license -> $VendorDir\LICENSE-WebView2Loader.txt (from $($licenseFile.Name) in package)"
+} else {
+    Write-Warning 'No LICENSE* file at package root; packaging will ship only the BSD-3-Clause reference notice (blood/tools/licenses/WebView2Loader-NOTICE.md).'
+}
+
 $cl = Get-Command cl.exe -ErrorAction SilentlyContinue
 if (-not $cl) {
     Write-Warning 'cl.exe not on PATH (run from a VS Developer prompt); skipping verification compile. Vendor step is done.'
     return
 }
+New-Item -ItemType Directory -Force -Path $ObjectDir | Out-Null
 Write-Host "compiling $Source with cl /std:c11 ..."
 & cl.exe /nologo /std:c11 /W4 /c "/I$includeDir" $Source "/Fo:$Object"
 if ($LASTEXITCODE -ne 0) { throw "cl.exe failed with exit code $LASTEXITCODE" }
