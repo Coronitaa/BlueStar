@@ -582,3 +582,41 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     cada vía (ejecución host de superficies/picker Windows,
     BLU sin endpoint, egress Blood en VM, runtime WebView2,
     build+run arm64/Windows, paridad pixel/animaciones BLU).
+
+23. Vía R ejecución host de superficies (2026-12-31, sobre
+    af434cd): los requests de Detail que la vía P dejaba como
+    notices `host_required` ahora se ejecutan en el executor
+    (`surface_queue`/`SurfaceResult` en gui/main, resultados
+    aplicados como `HostResult`/`SetBrowserResults` con snapshot
+    de modpacks refrescado). Servicios nuevos:
+    `services/host_archive` (ZIP modpack import/export con gate
+    BLU, límites y anti zip-slip; export de instancia streaming
+    con writer ZIP stored propio por chunks + ZIP64, exclusiones
+    cache/logs, symlinks salteados, progreso/cancelación,
+    atómico), `services/host_desktop` (.desktop Linux con
+    quoting freedesktop, .lnk Windows MS-SHLLINK mínimo puro,
+    picker Linux zenity/kdialog + Windows PowerShell WinForms
+    incl. SaveFileDialog con literales anti-inyección, update
+    check real para el banner) y `services/host_mods`
+    (búsqueda/instalación online despachando a los servicios
+    existentes: Thunderstore y CurseForge reales, Workshop por
+    id/URL, Nexus manual nxm con clave; pause-all/cancel sobre
+    la Queue real). Cableado: modpack
+    save/apply/default/delete/import/export/draft-import,
+    browser search/load-more/install/manual, export instancia
+    con INI extra, shortcuts desktop/start-menu/Steam (VDF),
+    restart Steam `-shutdown`, ejecutable persistido
+    (`executablePath`), picker por OS en el host de diálogos,
+    banner de update poblado por check real al arrancar (sin
+    fixtures), pause-all y cancel de tarea del flyout sobre la
+    Queue. Brechas: update download/apply sigue sin existir
+    (banner ofrece, apply es brecha nombrada); .lnk mínimo sin
+    IDList nunca abierto por un shell Windows real; bit
+    ejecutable .desktop sin chmod en la API Fs (declarado en el
+    resultado); API keys solo desde entorno
+    (`BLUESTAR_CURSEFORGE_API_KEY`/`BLUESTAR_NEXUSMODS_API_KEY`,
+    settings guarda solo flags; claves personales en secure
+    storage pendientes); Nexus sin búsqueda (manual honesto),
+    Workshop sin búsqueda de texto (id/URL), nxm crudo nunca
+    viaja por la GUI; export instancia sin compresión y doble
+    lectura por archivo (CRC + copia); arm64/Windows solo IR.

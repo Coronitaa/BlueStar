@@ -924,19 +924,46 @@ priv fn apply_surfaces(mut s: State, move msg: bluestar.gui.surfaces.Msg) {
                         s.notice = "${t_or(s, "String_PaletteBigPictureTitle", "Big Picture")}: host_required"
                     }
                     .PauseDownloads => {
-                        if s.detail.present {
-                            let ok = s.detail.queue.pause(s.detail.record.id)
-                            s.notice = if ok {
-                                t(s, "String_Pause")
-                            } else {
-                                "${t_or(s, "String_PauseAllDownloads", "Pause all downloads")}: host_required"
-                            }
+                        // Vía R: pause every pausable job in the
+                        // real Queue, not just the open Detail one.
+                        let paused = if s.detail.present {
+                            bluestar.services.host_mods.pause_all(
+                                mut s.detail.queue,
+                            )
                         } else {
-                            s.notice = "${t_or(s, "String_PauseAllDownloads", "Pause all downloads")}: host_required"
+                            0
                         }
+                        s.notice = if paused > 0 {
+                            "${t_or(s, "String_PauseAllDownloads", "Pause all downloads")}: ${paused}"
+                        } else {
+                            t_or(s, "String_NoActiveTasks", "No active tasks")
+                        }
+                        sync_tasks(mut s)
                     }
                 }
             }
+        }
+        "cancel_task" => {
+            // Vía R: cancel on the real Queue; a synthesized card
+            // task without a job says so instead of faking it.
+            if s.detail.present {
+                let outcome = bluestar.services.host_mods.cancel_task(
+                    mut s.detail.queue, effect.value,
+                    s.detail.record.updated_at.clone(),
+                )
+                s.notice = if outcome.ok {
+                    "${t(s, "String_Cancel")}: ${effect.message}"
+                } else {
+                    "${effect.message}: ${outcome.code}"
+                }
+                if outcome.ok && s.detail.record.id == effect.value
+                    && s.detail.record.status_code == 1 {
+                    s.detail.record.status_code = 0
+                }
+            } else {
+                s.notice = "${effect.message}: not_found"
+            }
+            sync_tasks(mut s)
         }
         "menu_pick" => {
             match effect.menu_kind {
@@ -1038,9 +1065,6 @@ priv fn apply_surfaces(mut s: State, move msg: bluestar.gui.surfaces.Msg) {
             if effect.group_name.len() > 0 {
                 s.notice = effect.group_name.clone()
             }
-        }
-        "cancel_task" => {
-            s.notice = "${effect.message}: host_required"
         }
         "update_install_now" | "update_after_downloads" => {
             s.notice = "${effect.value}: host_required"

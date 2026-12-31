@@ -1,0 +1,1998 @@
+/// Ejecución host del navegador de mods y de las tareas de descarga
+/// (vía R): la capa que el coordinador cablea en `gui/main` para
+/// atender los efectos `browser_search` / `browser_load_more`,
+/// `browser_install` y `manual_download` de
+/// `bluestar.gui.detail_surfaces`, más pause-all/cancel del flyout
+/// de tareas (`bluestar.gui.home` / `bluestar.gui.surfaces`).
+///
+/// Contrato:
+/// - Todo pasa primero el gate BLU del servicio
+///   (`authorize_operation`): sin membresía activa el outcome es
+///   `blu_required` antes de cualquier red, disco o dispatch, igual
+///   que en `mods_online`. La GUI ya gatea; esto es la segunda
+///   barrera para que ningún head lo saltee.
+/// - Nunca se inventan resultados. Providers reales hoy:
+///   Thunderstore (búsqueda e instalación), CurseForge (búsqueda e
+///   instalación, exige API key) y Workshop por id/URL (el servicio
+///   no tiene búsqueda de texto de Workshop: `workshop_item` /
+///   `workshop_summaries` / `workshop_support` son metadata por id).
+///   Nexus no tiene API de búsqueda en el servicio (solo metadata
+///   por id y descarga vía enlace `nxm`), así que buscar en Nexus
+///   devuelve `unsupported_provider` y su instalación desde el
+///   navegador devuelve `nexus_manual_required`: el camino real es
+///   `manual_download` con el enlace `nxm` capturado fuera de la
+///   GUI. mod.io y cualquier provider desconocido devuelven
+///   `unsupported_provider` (en .NET mod.io solo tenía gestión de
+///   clave, sin búsqueda/descarga).
+/// - Códigos de outcome: `ok` / `installed` / `cancelled` en éxito;
+///   `blu_required`, `unsupported_provider`, `api_key_required`
+///   (mapea el `missing_api_key` del servicio), `nexus_manual_required`,
+///   `invalid_argument`, `invalid_nxm`, `not_found`,
+///   `not_cancelable` y el resto de códigos de `ModsError` del
+///   servicio tal cual (`invalid_api_key`, `rate_limited`,
+///   `provider_unavailable`, `download_failed`,
+///   `requires_owned_account`, `not_ported`, ...).
+/// - Secretos: las API keys llegan ya resueltas por el coordinador
+///   en `HostModsConfig` (precedencia personal > entorno > bundled
+///   > settings vía `mods_online.resolve_api_key`; settings solo
+///   guarda flags `*_configured`, nunca valores). El token `nxm`
+///   nunca aparece en mensajes de outcome: los errores no ecoan el
+///   input. Las base URL vacías significan el default del servicio;
+///   un override fuera de la allowlist del provider cae al default
+///   dentro de `mods_online`, así la clave nunca va a un tercero.
+/// - Mapeo con la GUI: `BrowserResult.id` es opaco y coincide con
+///   `install_ref`, para que el efecto `browser_install`
+///   (`value = "provider:item_id"`, `selected = [file_id, version]`)
+///   conserve todo lo necesario. El coordinador arma
+///   `BrowserItem { id, title: name, subtitle: description,
+///   version, author, downloads, page_url,
+///   file_id: result_file_id(result), can_install:
+///   result_can_install(result) }` y, al instalar,
+///   `BrowserInstallRequest { provider, install_ref: item.id,
+///   file_id: selected[0], name: item.title, version: selected[1],
+///   page_url: item.page_url, author: item.author, app_id,
+///   game_name }` (o `install_request_from_result` si conserva el
+///   resultado). `BrowserSearchOutcome.total` alimenta
+///   `SetBrowserResults.total`; `has_more` decide si hay load-more.
+///   `SetBrowserResults` REEMPLAZA la lista en la GUI: en
+///   `browser_load_more` el coordinador acumula con
+///   `merge_browser_results(previos, outcome.results)` y manda la
+///   lista completa; en `browser_search` manda solo la página.
+/// - Tareas: la GUI sí usa `bluestar.downloads.queue.Queue`
+///   (`detail.queue`; `home.sync_tasks` proyecta el job activo del
+///   detalle al flyout y `PauseDownloads` hoy solo pausa ese job).
+///   `pause_all` / `cancel_task` / `cancel_all_active` operan sobre
+///   esa Queue: el coordinador los llama sobre `home.detail.queue`
+///   (y sobre cualquier otra Queue que posea) y además detiene el
+///   runner real, porque la Queue es una máquina de estados pura:
+///   pausar/cancelar el job no mata el proceso de descarga, y un
+///   job `Queued` no puede pausarse (semántica de la Queue), así
+///   que tras `pause_all` el host no debe dejar que `take_next`
+///   arranque los que quedaron en cola. Las cards
+///   Downloading/Updating sin job en la Queue (tareas que
+///   `sync_tasks` sintetiza desde la card) no están en la Queue:
+///   `cancel_task` responde `not_found` y cancelar ese runner es
+///   responsabilidad del host.
+namespace bluestar.services.host_mods
+
+/// Configuración del host: caché, claves ya resueltas y opciones de
+/// búsqueda. `cache_root` es la raíz bajo la que `mods_online`
+/// cuelga `thunderstore_cache/` / `curseforge_cache/` /
+/// `nexus_cache/` / `workshop_cache/`. `page_size` 0 usa el
+/// default (50) y se acota a 100. `sort_by` vacío usa el default de
+/// cada provider (Thunderstore Downloads, CurseForge Popularity).
+/// `category` / `tag` son los `category:` / `tag:` del efecto GUI:
+/// en Thunderstore ambos filtran por categoría del paquete (AND);
+/// en CurseForge `category` (id numérico, nombre o slug) resuelve
+/// a `categoryId` vía el endpoint de categorías y `tag` es el
+/// fallback si no hay categoría. Workshop/Nexus los ignoran (sin
+/// búsqueda de texto que filtrar).
+pub struct HostModsConfig {
+    pub cache_root: str = ""
+    pub curseforge_api_key: Option<str> = .None
+    pub curseforge_base_url: str = ""
+    pub nexus_api_key: Option<str> = .None
+    pub nexus_base_url: str = ""
+    pub page_size: u64 = 50
+    pub sort_by: str = ""
+    pub category: Option<str> = .None
+    pub tag: Option<str> = .None
+    pub allow_low_confidence: bool = false
+}
+
+pub fn host_mods_config(cache_root: str) -> HostModsConfig {
+    HostModsConfig { cache_root: cache_root.clone() }
+}
+
+/// Un resultado normalizado del navegador. `id` == `install_ref`
+/// (opaco, ver cabecera): Thunderstore
+/// `community:owner:name`, CurseForge `game_id:mod_id:file_id`,
+/// Workshop el published file id. `downloads` 0 = desconocido
+/// (Workshop no lo expone en la metadata por id).
+pub struct BrowserResult {
+    pub provider: str = ""
+    pub id: str = ""
+    pub name: str = ""
+    pub author: str = ""
+    pub version: str = ""
+    pub downloads: i64 = 0
+    pub description: str = ""
+    pub page_url: str = ""
+    pub install_ref: str = ""
+}
+
+/// Resultado de una búsqueda: `results` es solo la página pedida,
+/// `total` el total conocido del provider y `has_more` si queda
+/// otra página. En error `ok=false`, `results` vacío y `code` /
+/// `message` explican por qué, sin resultados fabricados.
+pub struct BrowserSearchOutcome {
+    pub ok: bool = false
+    pub code: str = ""
+    pub message: str = ""
+    pub results: Vec<BrowserResult> = []
+    pub has_more: bool = false
+    pub total: i64 = 0
+}
+
+/// Pedido de instalación desde el navegador (ver mapeo GUI en la
+/// cabecera). `file_id` / `version` / `name` / `page_url` /
+/// `author` vienen del resultado elegido; `app_id` / `game_name`
+/// solo hacen falta para resolver comunidad/juego cuando el
+/// `install_ref` no los trae o para validar el item de Workshop.
+pub struct BrowserInstallRequest {
+    pub provider: str = ""
+    pub install_ref: str = ""
+    pub file_id: str = ""
+    pub name: str = ""
+    pub version: str = ""
+    pub page_url: str = ""
+    pub author: str = ""
+    pub app_id: u64 = 0
+    pub game_name: str = ""
+}
+
+/// Resultado de instalar (browser o manual). En éxito `mod_id` /
+/// `mod_name` son los del ledger (`InstallOutcome.record`),
+/// `confidence` la del pipeline de instalación y `updated` si
+/// reemplazó una instalación previa. `install_ref` nunca contiene
+/// un enlace `nxm` ni tokens: en el camino manual es
+/// `nexus:domain:mod_id:file_id` o el id de Workshop.
+pub struct BrowserInstallOutcome {
+    pub ok: bool = false
+    pub code: str = ""
+    pub message: str = ""
+    pub provider: str = ""
+    pub install_ref: str = ""
+    pub mod_id: str = ""
+    pub mod_name: str = ""
+    pub confidence: str = ""
+    pub updated: bool = false
+}
+
+/// Resultado de cancelar una tarea de la Queue: `cancelled`,
+/// `not_found` (sin job para esa instancia) o `not_cancelable`
+/// (job terminal).
+pub struct TaskCancelOutcome {
+    pub ok: bool = false
+    pub code: str = ""
+    pub instance_id: str = ""
+}
+
+/// Conteos para el aviso del flyout tras pause-all/cancel-all.
+pub struct QueueTaskCounts {
+    pub downloading: u64 = 0
+    pub queued: u64 = 0
+    pub paused: u64 = 0
+    pub cancelable: u64 = 0
+}
+
+// ── Helpers puros ────────────────────────────────────────────────────
+
+priv fn lower(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+priv fn eq_ci(left: str, right: str) -> bool {
+    lower(left.trim()) == lower(right.trim())
+}
+
+/// Provider canónico: minúsculas, sin espacios y con alias
+/// (`nexusmods` -> `nexus`, `steam`/`steam_workshop` -> `workshop`,
+/// `curse_forge` -> `curseforge`). Lo desconocido vuelve tal cual
+/// (normalizado) para que el dispatch responda
+/// `unsupported_provider`.
+pub fn normalize_provider(provider: str) -> str {
+    match lower(provider.trim()) {
+        "thunderstore" => "thunderstore"
+        "curseforge" | "curse_forge" => "curseforge"
+        "nexus" | "nexusmods" | "nexus_mods" => "nexus"
+        "workshop" | "steam_workshop" | "steam" => "workshop"
+        _ => lower(provider.trim())
+    }
+}
+
+priv fn effective_page_size(config: HostModsConfig) -> u64 {
+    if config.page_size == 0 {
+        return 50
+    }
+    if config.page_size > 100 {
+        return 100
+    }
+    config.page_size
+}
+
+/// Ventana [start, end) de una página sobre `total_len` items y si
+/// queda otra página. Páginas absurdas devuelven ventana vacía.
+priv fn page_window(total_len: u64, page: u64, page_size: u64) -> (u64, u64, bool) {
+    let size = if page_size == 0 { 50 } else { page_size }
+    let start = if page > 100000 { total_len } else { page * size }
+    if start >= total_len {
+        return (total_len, total_len, false)
+    }
+    let end = if start + size > total_len { total_len } else { start + size }
+    (start, end, end < total_len)
+}
+
+priv fn usable_key(key: Option<str>) -> Option<str> {
+    bluestar.services.mods_online.resolve_api_key(key, .None, .None, .None)
+}
+
+priv fn map_error_code(code: str) -> str {
+    if code == "missing_api_key" {
+        return "api_key_required"
+    }
+    code.clone()
+}
+
+/// Redacción defensiva para mensajes/page_url que salen del host:
+/// cualquier valor de query `key=` / `api_key=` / `token=` /
+/// `access_token=` / `expires=` / `user_id=` se reemplaza por
+/// `<redacted>` (el token `nxm` viaja en `key=`). El servicio ya
+/// no ecoa secretos; esto es la segunda barrera antes de GUI/log.
+/// El coordinador la usa también si loguea un outcome.
+pub fn redact_sensitive(text: str) -> str {
+    let out = text.clone()
+    for marker in [
+        "api_key=",
+        "access_token=",
+        "key=",
+        "token=",
+        "expires=",
+        "user_id=",
+    ] {
+        let scanned: u64 = 0
+        for _round in 0..64 {
+            let tail = out[scanned..out.len()].clone()
+            let at: Option<u64> = try { .Some(lower(tail).find(marker)?) } catch { std.NotFound { .. } => .None }
+            if at is .None {
+                break
+            }
+            let value_start = scanned + (at ?? 0) + marker.len()
+            let rest = out[value_start..out.len()].clone()
+            let cut = rest.len()
+            for stop in ["&", " ", "\"", "'"] {
+                let found: Option<u64> = try { .Some(rest.find(stop)?) } catch { std.NotFound { .. } => .None }
+                if found is .Some(pos) && pos < cut {
+                    cut = pos
+                }
+            }
+            out = "${out[0..value_start]}<redacted>${rest[cut..rest.len()]}"
+            scanned = value_start + 10
+            if scanned >= out.len() {
+                break
+            }
+        }
+    }
+    move out
+}
+
+/// Acumula una página de load-more sobre los resultados ya
+/// mostrados, sin duplicar por (provider, id): si el provider
+/// reordena entre páginas, la primera aparición gana. Ver
+/// cabecera: `SetBrowserResults` reemplaza, no concatena.
+pub fn merge_browser_results(
+    existing: Vec<BrowserResult>,
+    page_results: Vec<BrowserResult>,
+) -> Vec<BrowserResult> {
+    let merged: Vec<BrowserResult> = []
+    for result in existing {
+        merged.push(result.clone())
+    }
+    for result in page_results {
+        let seen = false
+        for kept in merged {
+            if kept.provider == result.provider && kept.id == result.id {
+                seen = true
+                break
+            }
+        }
+        if !seen {
+            merged.push(result.clone())
+        }
+    }
+    move merged
+}
+
+priv fn search_error(error: bluestar.services.mods.ModsError) -> BrowserSearchOutcome {
+    BrowserSearchOutcome {
+        ok: false,
+        code: map_error_code(error.code),
+        message: redact_sensitive(error.message),
+    }
+}
+
+priv fn search_refusal(code: str, message: str) -> BrowserSearchOutcome {
+    BrowserSearchOutcome {
+        ok: false,
+        code: code.clone(),
+        message: message.clone(),
+    }
+}
+
+priv fn install_error(
+    provider: str,
+    install_ref: str,
+    error: bluestar.services.mods.ModsError,
+) -> BrowserInstallOutcome {
+    BrowserInstallOutcome {
+        ok: false,
+        code: map_error_code(error.code),
+        message: redact_sensitive(error.message),
+        provider: provider.clone(),
+        install_ref: install_ref.clone(),
+    }
+}
+
+priv fn install_refusal(
+    provider: str,
+    install_ref: str,
+    code: str,
+    message: str,
+) -> BrowserInstallOutcome {
+    BrowserInstallOutcome {
+        ok: false,
+        code: code.clone(),
+        message: message.clone(),
+        provider: provider.clone(),
+        install_ref: install_ref.clone(),
+    }
+}
+
+priv fn install_success(
+    provider: str,
+    install_ref: str,
+    outcome: bluestar.services.mods.InstallOutcome,
+) -> BrowserInstallOutcome {
+    BrowserInstallOutcome {
+        ok: true,
+        code: "installed",
+        message: "${outcome.record.name} installed.",
+        provider: provider.clone(),
+        install_ref: install_ref.clone(),
+        mod_id: outcome.record.id.clone(),
+        mod_name: outcome.record.name.clone(),
+        confidence: outcome.confidence.clone(),
+        updated: outcome.updated,
+    }
+}
+
+/// Gate BLU como outcome: `None` si la operación puede seguir.
+priv fn gate_search(
+    membership: bluestar.core.blu.BluMembership,
+) -> Option<BrowserSearchOutcome> {
+    match (try bluestar.services.mods.authorize_operation(membership, .Search)) {
+        .Ok(_) => .None
+        .Err(error) => .Some(search_error(error))
+    }
+}
+
+priv fn gate_install(
+    membership: bluestar.core.blu.BluMembership,
+    provider: str,
+    install_ref: str,
+    operation: bluestar.services.mods.ModOperation,
+) -> Option<BrowserInstallOutcome> {
+    match (try bluestar.services.mods.authorize_operation(membership, operation)) {
+        .Ok(_) => .None
+        .Err(error) => .Some(install_error(provider, install_ref, error))
+    }
+}
+
+priv fn non_negative(value: i64) -> i64 {
+    if value < 0 { 0 } else { value }
+}
+
+// ── Normalización (pura) ─────────────────────────────────────────────
+
+pub fn browser_result_from_thunderstore(
+    community: str,
+    package: bluestar.services.mods_online.ThunderstorePackage,
+) -> BrowserResult {
+    let version = match package.latest() {
+        .Some(found) => found.version_number.clone()
+        .None => ""
+    }
+    let install_ref = "${lower(community.trim())}:${package.owner}:${package.name}"
+    BrowserResult {
+        provider: "thunderstore",
+        id: install_ref.clone(),
+        name: package.name.clone(),
+        author: package.owner.clone(),
+        version: version,
+        downloads: non_negative(package.total_downloads),
+        description: package.description(),
+        page_url: redact_sensitive(package.package_url),
+        install_ref: install_ref,
+    }
+}
+
+pub fn browser_result_from_curseforge(
+    mod_item: bluestar.services.mods_online.CurseForgeMod,
+) -> BrowserResult {
+    let file = mod_item.latest_file()
+    let file_id: i64 = match file {
+        .Some(found) => found.id
+        .None => 0
+    }
+    let version = match file {
+        .Some(found) => found.display_name.clone()
+        .None => ""
+    }
+    let install_ref = "${mod_item.game_id}:${mod_item.id}:${file_id}"
+    BrowserResult {
+        provider: "curseforge",
+        id: install_ref.clone(),
+        name: mod_item.name.clone(),
+        author: mod_item.primary_author.clone() ?? "",
+        version: version,
+        downloads: non_negative(mod_item.download_count),
+        description: mod_item.summary.clone(),
+        page_url: redact_sensitive(mod_item.website_url.clone() ?? ""),
+        install_ref: install_ref,
+    }
+}
+
+pub fn browser_result_from_workshop_item(
+    item: bluestar.services.mods_online.WorkshopItem,
+) -> BrowserResult {
+    let version = if item.updated_at_unix > 0 {
+        let stamp = bluestar.storage.timestamp_from_unix_utc(item.updated_at_unix)
+        if stamp.len() >= 10 { stamp[0..10].clone() } else { stamp }
+    } else {
+        ""
+    }
+    BrowserResult {
+        provider: "workshop",
+        id: "${item.published_file_id}",
+        name: item.title.clone(),
+        author: item.author.clone(),
+        version: version,
+        downloads: 0,
+        description: item.description.clone(),
+        page_url: "https://steamcommunity.com/sharedfiles/filedetails/?id=${item.published_file_id}",
+        install_ref: "${item.published_file_id}",
+    }
+}
+
+/// `file_id` para `BrowserItem.file_id`: solo CurseForge lo trae en
+/// el ref; el resto devuelve vacío.
+pub fn result_file_id(result: BrowserResult) -> str {
+    if normalize_provider(result.provider) == "curseforge" {
+        let parts = result.install_ref.split(":")
+        if parts.len() == 3 && parts[2] != "0" {
+            return parts[2].clone()
+        }
+    }
+    ""
+}
+
+/// Si el resultado se puede instalar desde el navegador. Nexus
+/// nunca llega como resultado (sin búsqueda), pero un resultado
+/// armado a mano responde false: su camino es el `nxm` manual.
+pub fn result_can_install(result: BrowserResult) -> bool {
+    match normalize_provider(result.provider) {
+        "thunderstore" | "curseforge" | "workshop" => true
+        _ => false
+    }
+}
+
+pub fn install_request_from_result(
+    result: BrowserResult,
+    app_id: u64,
+    game_name: str,
+) -> BrowserInstallRequest {
+    BrowserInstallRequest {
+        provider: normalize_provider(result.provider),
+        install_ref: result.install_ref.clone(),
+        file_id: result_file_id(result),
+        name: result.name.clone(),
+        version: result.version.clone(),
+        page_url: result.page_url.clone(),
+        author: result.author.clone(),
+        app_id: app_id,
+        game_name: game_name.clone(),
+    }
+}
+
+/// Id de Workshop solo cuando la query es inequívocamente un id o
+/// una URL de Steam: texto libre con dígitos no se interpreta como
+/// id (la búsqueda de texto no existe en el servicio).
+priv fn workshop_query_id(query: str) -> Option<u64> {
+    let text = query.trim().clone()
+    if text.len() == 0 {
+        return .None
+    }
+    let bare = bluestar.storage.parse_decimal_u64(text)
+    if bare is .Some(value) && value > 0 {
+        return bare
+    }
+    let lowered = lower(text)
+    if lowered.contains("steamcommunity.com")
+        || lowered.contains("sharedfiles/filedetails") {
+        return bluestar.services.mods_online.parse_workshop_id(text)
+    }
+    .None
+}
+
+priv fn is_nxm_scheme(input: str) -> bool {
+    let lowered = lower(input.trim())
+    lowered.starts_with("nxm://")
+        || lowered.starts_with("vortex://")
+        || lowered.starts_with("nxm-protocol://")
+}
+
+// ── Búsqueda ─────────────────────────────────────────────────────────
+
+priv fn search_thunderstore(
+    membership: bluestar.core.blu.BluMembership,
+    config: HostModsConfig,
+    query: str,
+    page: u64,
+    app_id: u64,
+    game_name: str,
+) -> BrowserSearchOutcome needs { http.Client } {
+    let community = match (try bluestar.services.mods_online.thunderstore_resolve_community(
+        membership,
+        app_id,
+        game_name,
+    )) {
+        .Ok(value) => value
+        .Err(error) => return search_error(error)
+    }
+    if community is .None {
+        return search_refusal(
+            "unsupported_provider",
+            "Thunderstore has no community for this game.",
+        )
+    }
+    let resolved = community ?? ""
+    let search = bluestar.services.mods_online.thunderstore_search_defaults()
+    if query.trim().len() > 0 {
+        search.query = .Some(query.trim().clone())
+    }
+    if config.sort_by.trim().len() > 0 {
+        search.sort_by = config.sort_by.trim().clone()
+    }
+    // category + tag de la GUI: ambos filtran por categoría del
+    // paquete (AND). Con included_categories el servicio ignora
+    // `category`, así que van los dos ahí; "All" lo descarta él.
+    let wanted_categories: Vec<str> = []
+    for wanted in [config.category.clone(), config.tag.clone()] {
+        if wanted is .Some(text) && text.trim().len() > 0 {
+            wanted_categories.push(text.trim().clone())
+        }
+    }
+    if wanted_categories.len() > 0 {
+        search.included_categories = wanted_categories
+    }
+    let packages = match (try bluestar.services.mods_online.thunderstore_search(
+        membership,
+        resolved,
+        search,
+    )) {
+        .Ok(value) => value
+        .Err(error) => return search_error(error)
+    }
+    let window = page_window(packages.len(), page, effective_page_size(config))
+    let results: Vec<BrowserResult> = []
+    for i in window.0..window.1 {
+        results.push(browser_result_from_thunderstore(resolved, packages[i]))
+    }
+    BrowserSearchOutcome {
+        ok: true,
+        code: "ok",
+        message: "",
+        results: results,
+        has_more: window.2,
+        total: packages.len().to_i64(),
+    }
+}
+
+priv fn search_curseforge(
+    membership: bluestar.core.blu.BluMembership,
+    config: HostModsConfig,
+    query: str,
+    page: u64,
+    app_id: u64,
+    game_name: str,
+) -> BrowserSearchOutcome needs { http.Client } {
+    let key = usable_key(config.curseforge_api_key)
+    if key is .None {
+        return search_refusal(
+            "api_key_required",
+            "CurseForge needs an API key. Add one in Settings (or set BLUESTAR_CURSEFORGE_API_KEY).",
+        )
+    }
+    let game_id = match (try bluestar.services.mods_online.curseforge_resolve_game_id(
+        membership,
+        config.curseforge_base_url,
+        key,
+        app_id,
+        game_name,
+    )) {
+        .Ok(value) => value
+        .Err(error) => return search_error(error)
+    }
+    if game_id is .None {
+        return search_refusal(
+            "unsupported_provider",
+            "CurseForge has no game entry for this title.",
+        )
+    }
+    // category/tag de la GUI -> categoryId: id numérico directo,
+    // o nombre/slug resuelto contra el endpoint de categorías.
+    // Sin match no se busca sin filtro a escondidas: honesto.
+    let wanted_category: Option<str> = if config.category is .Some(_) {
+        config.category.clone()
+    } else {
+        config.tag.clone()
+    }
+    let category_id: Option<i64> = .None
+    if wanted_category is .Some(text) && text.trim().len() > 0
+        && !eq_ci(text.trim(), "All") {
+        let numeric = bluestar.storage.parse_decimal_i64(text.trim()) ?? 0
+        if numeric > 0 {
+            category_id = .Some(numeric)
+        } else {
+            let categories = match (try bluestar.services.mods_online.curseforge_categories(
+                membership,
+                config.curseforge_base_url,
+                key,
+                game_id ?? 0,
+            )) {
+                .Ok(value) => value
+                .Err(error) => return search_error(error)
+            }
+            for category in categories {
+                if eq_ci(category.name, text.trim())
+                    || eq_ci(category.slug, text.trim()) {
+                    category_id = .Some(category.id)
+                    break
+                }
+            }
+            if category_id is .None {
+                return search_refusal(
+                    "invalid_argument",
+                    "That CurseForge category does not exist for this game; clear the category filter and retry.",
+                )
+            }
+        }
+    }
+    let page_size = effective_page_size(config)
+    let index = if page > 100000 { 100000 * page_size } else { page * page_size }
+    let search = bluestar.services.mods_online.CurseForgeSearch {
+        game_id: game_id ?? 0,
+        query: if query.trim().len() > 0 {
+            .Some(query.trim().clone())
+        } else {
+            .None
+        },
+        category_id: category_id,
+        sort_by: if config.sort_by.trim().len() > 0 {
+            config.sort_by.trim().clone()
+        } else {
+            "Popularity"
+        },
+        ascending: false,
+        index: index,
+        page_size: page_size,
+    }
+    let found = match (try bluestar.services.mods_online.curseforge_search(
+        membership,
+        config.curseforge_base_url,
+        key,
+        search,
+    )) {
+        .Ok(value) => value
+        .Err(error) => return search_error(error)
+    }
+    let results: Vec<BrowserResult> = []
+    for mod_item in found.mods {
+        results.push(browser_result_from_curseforge(mod_item))
+    }
+    let seen = index.to_i64() + results.len().to_i64()
+    BrowserSearchOutcome {
+        ok: true,
+        code: "ok",
+        message: "",
+        results: results,
+        has_more: seen < found.total_count,
+        total: found.total_count,
+    }
+}
+
+priv fn search_workshop(
+    config: HostModsConfig,
+    query: str,
+    page: u64,
+    app_id: u64,
+) -> BrowserSearchOutcome needs { http.Client } {
+    let _ = config
+    if app_id > 0
+        && bluestar.services.mods_online.workshop_known_support(app_id) == .Some(false) {
+        return search_refusal(
+            "unsupported_provider",
+            "Steam Workshop is not supported for this game.",
+        )
+    }
+    let item_id = workshop_query_id(query)
+    if item_id is .None {
+        return search_refusal(
+            "unsupported_provider",
+            "Workshop text search is not available; paste a workshop item id or its Steam URL.",
+        )
+    }
+    let item = match (try bluestar.services.mods_online.workshop_item(item_id ?? 0)) {
+        .Ok(value) => value
+        .Err(error) => return search_error(error)
+    }
+    if app_id > 0 && item.app_id > 0 && item.app_id != app_id {
+        return search_refusal(
+            "not_found",
+            "That workshop item belongs to a different game (app ${item.app_id}).",
+        )
+    }
+    let all = [browser_result_from_workshop_item(item)]
+    let window = page_window(all.len(), page, 50)
+    let results: Vec<BrowserResult> = []
+    for i in window.0..window.1 {
+        results.push(all[i].clone())
+    }
+    BrowserSearchOutcome {
+        ok: true,
+        code: "ok",
+        message: "",
+        results: results,
+        has_more: window.2,
+        total: 1,
+    }
+}
+
+/// Busca mods en un provider para la instancia (`app_id` /
+/// `game_name` resuelven comunidad Thunderstore / juego
+/// CurseForge). `page` es 0-based, como `browser_page` de la GUI.
+/// Ver la cabecera para qué providers son reales y cuáles
+/// responden honesto sin red.
+pub fn browser_search(
+    membership: bluestar.core.blu.BluMembership,
+    provider: str,
+    query: str,
+    page: u64,
+    app_id: u64,
+    game_name: str,
+    config: HostModsConfig,
+) -> BrowserSearchOutcome needs { http.Client } {
+    if gate_search(membership) is .Some(refused) {
+        return refused
+    }
+    match normalize_provider(provider) {
+        "thunderstore" => search_thunderstore(
+            membership,
+            config,
+            query,
+            page,
+            app_id,
+            game_name,
+        )
+        "curseforge" => search_curseforge(
+            membership,
+            config,
+            query,
+            page,
+            app_id,
+            game_name,
+        )
+        "workshop" => search_workshop(config, query, page, app_id)
+        "nexus" => search_refusal(
+            "unsupported_provider",
+            "Nexus Mods search is not available; use Mod Manager Download on the Nexus page and paste the nxm link as a manual download.",
+        )
+        _ => search_refusal(
+            "unsupported_provider",
+            "That mod provider is not supported.",
+        )
+    }
+}
+
+// ── Instalación desde el navegador ───────────────────────────────────
+
+priv fn install_thunderstore(
+    context: bluestar.services.mods.ModsContext,
+    config: HostModsConfig,
+    request: BrowserInstallRequest,
+) -> BrowserInstallOutcome needs { http.Client, std.sys.Fs } {
+    let parts = request.install_ref.trim().split(":")
+    let community = ""
+    let owner = ""
+    let name = ""
+    if parts.len() == 3 {
+        community = parts[0].trim().clone()
+        owner = parts[1].trim().clone()
+        name = parts[2].trim().clone()
+    } else if parts.len() == 1 && parts[0].trim().len() > 0 {
+        // Ref pelado (full_name): la comunidad se resuelve del juego.
+        let resolved = match (try bluestar.services.mods_online.thunderstore_resolve_community(
+            context.membership,
+            request.app_id,
+            request.game_name,
+        )) {
+            .Ok(value) => value
+            .Err(error) => return install_error(
+                "thunderstore",
+                request.install_ref,
+                error,
+            )
+        }
+        if resolved is .None {
+            return install_refusal(
+                "thunderstore",
+                request.install_ref,
+                "unsupported_provider",
+                "Thunderstore has no community for this game.",
+            )
+        }
+        community = resolved ?? ""
+    } else {
+        return install_refusal(
+            "thunderstore",
+            request.install_ref,
+            "invalid_argument",
+            "That Thunderstore reference is not valid; search again and retry.",
+        )
+    }
+    let packages = match (try bluestar.services.mods_online.thunderstore_packages(
+        context.membership,
+        community,
+    )) {
+        .Ok(value) => value
+        .Err(error) => return install_error("thunderstore", request.install_ref, error)
+    }
+    let found: Option<bluestar.services.mods_online.ThunderstorePackage> = .None
+    for package in packages {
+        let matches = if parts.len() == 3 {
+            eq_ci(package.owner, owner) && eq_ci(package.name, name)
+        } else {
+            eq_ci(package.full_name, request.install_ref.trim())
+        }
+        if matches {
+            found = .Some(package.clone())
+            break
+        }
+    }
+    if found is .None {
+        return install_refusal(
+            "thunderstore",
+            request.install_ref,
+            "not_found",
+            "That Thunderstore package is no longer listed in the community.",
+        )
+    }
+    let package = found ?? packages[0].clone()
+    let version: Option<bluestar.services.mods_online.ThunderstoreVersion> = .None
+    if request.version.trim().len() > 0 {
+        for candidate in package.versions {
+            if candidate.version_number == request.version.trim() {
+                version = .Some(candidate.clone())
+                break
+            }
+        }
+        if version is .None {
+            return install_refusal(
+                "thunderstore",
+                request.install_ref,
+                "not_found",
+                "Version ${request.version.trim()} is no longer available; search again to install the current one.",
+            )
+        }
+    }
+    match (try bluestar.services.mods_online.thunderstore_download_and_install(
+        context,
+        config.cache_root,
+        community,
+        package,
+        version,
+        config.allow_low_confidence,
+    )) {
+        .Ok(outcome) => install_success("thunderstore", request.install_ref, outcome)
+        .Err(error) => install_error("thunderstore", request.install_ref, error)
+    }
+}
+
+priv fn install_curseforge(
+    context: bluestar.services.mods.ModsContext,
+    config: HostModsConfig,
+    request: BrowserInstallRequest,
+) -> BrowserInstallOutcome needs { http.Client, std.sys.Fs } {
+    let key = usable_key(config.curseforge_api_key)
+    if key is .None {
+        return install_refusal(
+            "curseforge",
+            request.install_ref,
+            "api_key_required",
+            "CurseForge needs an API key. Add one in Settings (or set BLUESTAR_CURSEFORGE_API_KEY).",
+        )
+    }
+    let parts = request.install_ref.trim().split(":")
+    let game_id: i64 = 0
+    let mod_id: i64 = 0
+    let file_id: i64 = 0
+    if parts.len() == 3 {
+        game_id = bluestar.storage.parse_decimal_i64(parts[0].trim()) ?? 0
+        mod_id = bluestar.storage.parse_decimal_i64(parts[1].trim()) ?? 0
+        file_id = bluestar.storage.parse_decimal_i64(parts[2].trim()) ?? 0
+    } else if parts.len() == 2 {
+        game_id = bluestar.storage.parse_decimal_i64(parts[0].trim()) ?? 0
+        mod_id = bluestar.storage.parse_decimal_i64(parts[1].trim()) ?? 0
+    } else if parts.len() == 1 {
+        mod_id = bluestar.storage.parse_decimal_i64(parts[0].trim()) ?? 0
+    }
+    if request.file_id.trim().len() > 0 {
+        let from_request = bluestar.storage.parse_decimal_i64(request.file_id.trim()) ?? 0
+        if from_request > 0 {
+            file_id = from_request
+        }
+    }
+    if mod_id <= 0 {
+        return install_refusal(
+            "curseforge",
+            request.install_ref,
+            "invalid_argument",
+            "That CurseForge reference is not valid; search again and retry.",
+        )
+    }
+    if game_id <= 0 {
+        let resolved = match (try bluestar.services.mods_online.curseforge_resolve_game_id(
+            context.membership,
+            config.curseforge_base_url,
+            key,
+            request.app_id,
+            request.game_name,
+        )) {
+            .Ok(value) => value
+            .Err(error) => return install_error(
+                "curseforge",
+                request.install_ref,
+                error,
+            )
+        }
+        if resolved is .None {
+            return install_refusal(
+                "curseforge",
+                request.install_ref,
+                "unsupported_provider",
+                "CurseForge has no game entry for this title.",
+            )
+        }
+        game_id = resolved ?? 0
+    }
+    // Con file_id alcanza el mod mínimo: la descarga resuelve la
+    // URL por el endpoint download-url. Sin file_id hay que
+    // re-buscar por nombre para conocer el archivo actual; si la
+    // búsqueda no lo devuelve, no se inventa un archivo.
+    let mod_item = bluestar.services.mods_online.CurseForgeMod {
+        id: mod_id,
+        game_id: game_id,
+        name: if request.name.trim().len() > 0 {
+            request.name.trim().clone()
+        } else {
+            "CurseForge mod ${mod_id}"
+        },
+        slug: "",
+        summary: "",
+        website_url: if request.page_url.trim().len() > 0 {
+            .Some(request.page_url.trim().clone())
+        } else {
+            .None
+        },
+        thumbnail_url: .None,
+        primary_author: if request.author.trim().len() > 0 {
+            .Some(request.author.trim().clone())
+        } else {
+            .None
+        },
+        download_count: 0,
+        date_modified: "",
+        categories: [],
+        files: [],
+    }
+    let file: Option<bluestar.services.mods_online.CurseForgeFile> = .None
+    if file_id > 0 {
+        file = .Some(bluestar.services.mods_online.CurseForgeFile {
+            id: file_id,
+            game_id: game_id,
+            mod_id: mod_id,
+            display_name: if request.version.trim().len() > 0 {
+                request.version.trim().clone()
+            } else {
+                mod_item.name.clone()
+            },
+            file_name: "",
+            file_length: 0,
+            download_count: 0,
+            file_date: "",
+            download_url: .None,
+        })
+    } else {
+        if request.name.trim().len() == 0 {
+            return install_refusal(
+                "curseforge",
+                request.install_ref,
+                "invalid_argument",
+                "That CurseForge result carries no file; search again and retry.",
+            )
+        }
+        let search = bluestar.services.mods_online.CurseForgeSearch {
+            game_id: game_id,
+            query: .Some(request.name.trim().clone()),
+            category_id: .None,
+            sort_by: "Popularity",
+            ascending: false,
+            index: 0,
+            page_size: 50,
+        }
+        let found = match (try bluestar.services.mods_online.curseforge_search(
+            context.membership,
+            config.curseforge_base_url,
+            key,
+            search,
+        )) {
+            .Ok(value) => value
+            .Err(error) => return install_error(
+                "curseforge",
+                request.install_ref,
+                error,
+            )
+        }
+        let matched = false
+        for candidate in found.mods {
+            if candidate.id == mod_id {
+                mod_item = candidate.clone()
+                file = candidate.latest_file()
+                matched = true
+                break
+            }
+        }
+        if !matched || file is .None {
+            return install_refusal(
+                "curseforge",
+                request.install_ref,
+                "not_found",
+                "That CurseForge mod has no downloadable file right now; search again and retry.",
+            )
+        }
+    }
+    match (try bluestar.services.mods_online.curseforge_download_and_install(
+        context,
+        config.cache_root,
+        config.curseforge_base_url,
+        key,
+        game_id,
+        mod_item,
+        file,
+        config.allow_low_confidence,
+    )) {
+        .Ok(outcome) => install_success("curseforge", request.install_ref, outcome)
+        .Err(error) => install_error("curseforge", request.install_ref, error)
+    }
+}
+
+priv fn install_workshop(
+    context: bluestar.services.mods.ModsContext,
+    config: HostModsConfig,
+    install_ref: str,
+    app_id: u64,
+) -> BrowserInstallOutcome needs { http.Client, std.sys.Fs } {
+    let item_id = bluestar.services.mods_online.parse_workshop_id(install_ref)
+    if item_id is .None || (item_id ?? 0) == 0 {
+        return install_refusal(
+            "workshop",
+            install_ref,
+            "invalid_argument",
+            "That is not a valid workshop item id or URL.",
+        )
+    }
+    match (try bluestar.services.mods_online.workshop_download_and_install(
+        context,
+        config.cache_root,
+        app_id,
+        item_id ?? 0,
+        config.allow_low_confidence,
+    )) {
+        .Ok(outcome) => install_success("workshop", "${item_id ?? 0}", outcome)
+        .Err(error) => install_error("workshop", "${item_id ?? 0}", error)
+    }
+}
+
+/// Instala el resultado elegido en la instancia del `context`
+/// (instances_root / separator / instance_id / install_path /
+/// membership viajan en `ModsContext`). Thunderstore re-resuelve
+/// el paquete en su comunidad y respeta la versión elegida;
+/// CurseForge usa el file_id del resultado; Workshop valida que
+/// el item sea de `app_id`. Nexus sin enlace `nxm` responde
+/// `nexus_manual_required` (con un `nxm` como ref delega a
+/// `manual_download`).
+pub fn browser_install(
+    context: bluestar.services.mods.ModsContext,
+    config: HostModsConfig,
+    request: BrowserInstallRequest,
+) -> BrowserInstallOutcome needs { http.Client, std.sys.Fs } {
+    let provider = normalize_provider(request.provider)
+    let operation = if provider == "workshop" {
+        bluestar.services.mods.ModOperation.Workshop
+    } else {
+        bluestar.services.mods.ModOperation.Install
+    }
+    // El ref de un nxm lleva token: nunca se copia al outcome.
+    let safe_ref = if is_nxm_scheme(request.install_ref) {
+        ""
+    } else {
+        request.install_ref.clone()
+    }
+    if gate_install(context.membership, provider, safe_ref, operation) is .Some(refused) {
+        return refused
+    }
+    if request.install_ref.trim().len() == 0 {
+        return install_refusal(
+            provider,
+            "",
+            "invalid_argument",
+            "No mod was selected; search again and retry.",
+        )
+    }
+    match provider {
+        "thunderstore" => install_thunderstore(context, config, request)
+        "curseforge" => install_curseforge(context, config, request)
+        "workshop" => install_workshop(
+            context,
+            config,
+            request.install_ref,
+            request.app_id,
+        )
+        "nexus" => {
+            if is_nxm_scheme(request.install_ref) {
+                return manual_download(
+                    context,
+                    config,
+                    "nexus",
+                    request.install_ref,
+                    request.app_id,
+                )
+            }
+            install_refusal(
+                "nexus",
+                safe_ref,
+                "nexus_manual_required",
+                "Nexus downloads need the Mod Manager Download link: click it on the Nexus page and paste the nxm link as a manual download.",
+            )
+        }
+        _ => install_refusal(
+            provider,
+            safe_ref,
+            "unsupported_provider",
+            "That mod provider is not supported.",
+        )
+    }
+}
+
+// ── Descarga manual ──────────────────────────────────────────────────
+
+/// Descarga manual pegada por el usuario (el host captura el `nxm`
+/// real fuera de la GUI; acá llega el enlace crudo solo en este
+/// parámetro y nunca sale en el outcome). Un enlace
+/// `nxm://`/`vortex://`/`nxm-protocol://` manda, sea cual sea el
+/// provider declarado: se parsea con `parse_nxm_link` y, con
+/// clave Nexus, instala vía `nexus_download_and_install`; sin
+/// clave responde `api_key_required` y un enlace inválido
+/// `invalid_nxm`, sin ecoar el token. Workshop acepta id pelado
+/// (con provider `workshop`) o URL de Steam. El resto (páginas de
+/// Nexus sin nxm, Thunderstore/CurseForge/mod.io a mano) responde
+/// honesto: no hay servicio que lo resuelva.
+pub fn manual_download(
+    context: bluestar.services.mods.ModsContext,
+    config: HostModsConfig,
+    provider: str,
+    input: str,
+    app_id: u64,
+) -> BrowserInstallOutcome needs { http.Client, std.sys.Fs } {
+    let declared = normalize_provider(provider)
+    let text = input.trim().clone()
+    if is_nxm_scheme(text) || declared == "nexus" || declared == "nexus_manual" {
+        if gate_install(context.membership, "nexus", "", .Install) is .Some(refused) {
+            return refused
+        }
+        let link = bluestar.services.mods_online.parse_nxm_link(text)
+        if link is .None {
+            return install_refusal(
+                "nexus",
+                "",
+                "invalid_nxm",
+                "That is not a valid Nexus Mod Manager download link. Click Mod Manager Download on the Nexus page and paste the fresh link.",
+            )
+        }
+        let parsed = link ?? bluestar.services.mods_online.NexusNxmLink {
+            game_domain: "",
+            mod_id: 0,
+            file_id: 0,
+            key: "",
+            expires: 0,
+            user_id: .None,
+        }
+        let safe_ref = "nexus:${parsed.game_domain}:${parsed.mod_id}:${parsed.file_id}"
+        let key = usable_key(config.nexus_api_key)
+        if key is .None {
+            return install_refusal(
+                "nexus",
+                safe_ref,
+                "api_key_required",
+                "Nexus Mods needs an API key to resolve downloads. Add one in Settings (or set BLUESTAR_NEXUSMODS_API_KEY).",
+            )
+        }
+        return match (try bluestar.services.mods_online.nexus_download_and_install(
+            context,
+            config.cache_root,
+            config.nexus_base_url,
+            key,
+            text,
+            config.allow_low_confidence,
+        )) {
+            .Ok(outcome) => install_success("nexus", safe_ref, outcome)
+            .Err(error) => install_error("nexus", safe_ref, error)
+        }
+    }
+    if declared == "workshop" || workshop_query_id(text) is .Some(_) {
+        if gate_install(context.membership, "workshop", "", .Workshop) is .Some(refused) {
+            return refused
+        }
+        if text.len() == 0 {
+            return install_refusal(
+                "workshop",
+                "",
+                "invalid_argument",
+                "Paste a workshop item id or its Steam URL first.",
+            )
+        }
+        return install_workshop(context, config, text, app_id)
+    }
+    if gate_install(context.membership, declared, "", .Install) is .Some(refused) {
+        return refused
+    }
+    if text.len() == 0 {
+        return install_refusal(
+            declared,
+            "",
+            "invalid_argument",
+            "Paste a mod link or ID first.",
+        )
+    }
+    install_refusal(
+        declared,
+        "",
+        "unsupported_provider",
+        "Manual download supports Nexus nxm links and Steam Workshop item ids or URLs.",
+    )
+}
+
+// ── Pause-all / cancel sobre la Queue ────────────────────────────────
+
+/// Pausa todo lo pausable de la Queue y devuelve cuántos jobs
+/// pasaron a `Paused`. Solo `Downloading` sin cancel en curso puede
+/// pausar (semántica de la Queue): los `Queued` quedan en cola y
+/// el host debe impedir que el runner los arranque (ver cabecera).
+pub fn pause_all(mut queue: bluestar.downloads.queue.Queue) -> u64 {
+    let ids: Vec<str> = []
+    for job in queue.jobs {
+        if job.can_pause() {
+            ids.push(job.instance_id.clone())
+        }
+    }
+    let paused: u64 = 0
+    for id in ids {
+        if queue.pause(id) {
+            paused += 1
+        }
+    }
+    paused
+}
+
+/// Cancela la tarea de una instancia (el `value` del efecto
+/// `cancel_task` del flyout). `timestamp` es el string ya
+/// formateado que la Queue guarda en el historial; lo aporta el
+/// coordinador porque la Queue no lee reloj. Cancelar el job no
+/// detiene el runner ni limpia directorios: eso es del host.
+pub fn cancel_task(
+    mut queue: bluestar.downloads.queue.Queue,
+    instance_id: str,
+    timestamp: str,
+) -> TaskCancelOutcome {
+    let found = queue.get(instance_id)
+    if found is .None {
+        return TaskCancelOutcome {
+            ok: false,
+            code: "not_found",
+            instance_id: instance_id.clone(),
+        }
+    }
+    let job = found ?? bluestar.downloads.queue.Job {
+        instance_id: instance_id.clone(),
+        name: "",
+        status: .Canceled,
+        phase: "",
+        percentage_x10: 0,
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        speed_bytes_per_sec: 0,
+        eta_seconds: .None,
+        status_message: "",
+        error: .None,
+        is_canceling: false,
+    }
+    if !job.status.can_cancel() {
+        return TaskCancelOutcome {
+            ok: false,
+            code: "not_cancelable",
+            instance_id: instance_id.clone(),
+        }
+    }
+    if queue.cancel(instance_id, timestamp) {
+        return TaskCancelOutcome {
+            ok: true,
+            code: "cancelled",
+            instance_id: instance_id.clone(),
+        }
+    }
+    TaskCancelOutcome {
+        ok: false,
+        code: "not_cancelable",
+        instance_id: instance_id.clone(),
+    }
+}
+
+/// Cancela las tareas activas del flyout (`Queued` + `Downloading`,
+/// el `is_active` de la Queue) y devuelve cuántas canceló. Los
+/// `Paused` quedan: se reanudan o se cancelan de a uno con
+/// `cancel_task`. Cada cancelación deja su entrada de historial.
+pub fn cancel_all_active(
+    mut queue: bluestar.downloads.queue.Queue,
+    timestamp: str,
+) -> u64 {
+    let ids: Vec<str> = []
+    for job in queue.jobs {
+        if job.status.is_active() {
+            ids.push(job.instance_id.clone())
+        }
+    }
+    let cancelled: u64 = 0
+    for id in ids {
+        if queue.cancel(id, timestamp) {
+            cancelled += 1
+        }
+    }
+    cancelled
+}
+
+pub fn queue_task_counts(queue: bluestar.downloads.queue.Queue) -> QueueTaskCounts {
+    let counts = QueueTaskCounts {}
+    for job in queue.jobs {
+        match job.status {
+            .Downloading => counts.downloading += 1
+            .Queued => counts.queued += 1
+            .Paused => counts.paused += 1
+            _ => {}
+        }
+        if job.status.can_cancel() {
+            counts.cancelable += 1
+        }
+    }
+    move counts
+}
+
+// ── Tests (sin red: stub vacío, todo corta antes del transporte) ────
+
+priv fn active_member() -> bluestar.core.blu.BluMembership {
+    bluestar.core.blu.BluMembership {
+        state: .Active,
+        member_until: .None,
+        slot_lost: false,
+    }
+}
+
+priv fn free_member() -> bluestar.core.blu.BluMembership {
+    bluestar.core.blu.BluMembership.none()
+}
+
+priv fn fixture_context(
+    membership: bluestar.core.blu.BluMembership,
+) -> bluestar.services.mods.ModsContext {
+    bluestar.services.mods.ModsContext {
+        membership: membership.clone(),
+        instances_root: "/instances",
+        separator: "/",
+        instance_id: "inst-1",
+        install_path: "/games/fixture",
+        now_unix: 0,
+    }
+}
+
+priv fn fixture_job(
+    instance_id: str,
+    status: bluestar.downloads.queue.JobStatus,
+) -> bluestar.downloads.queue.Job {
+    bluestar.downloads.queue.Job {
+        instance_id: instance_id.clone(),
+        name: "Game ${instance_id}",
+        status: status,
+        phase: "",
+        percentage_x10: 250,
+        downloaded_bytes: 25,
+        total_bytes: 100,
+        speed_bytes_per_sec: 10,
+        eta_seconds: .Some(5),
+        status_message: "",
+        error: .None,
+        is_canceling: false,
+    }
+}
+
+test "host mods dispatch: unknown, modio, nexus and workshop text search are honest" {
+    provide { http.Client.Stub(.empty()) } {
+        let config = host_mods_config("/cache")
+        for provider in ["modio", "whatever", ""] {
+            let outcome = browser_search(
+                active_member(),
+                provider,
+                "cool",
+                0,
+                413150,
+                "Stardew Valley",
+                config,
+            )
+            assert !outcome.ok && outcome.code == "unsupported_provider"
+            assert outcome.results.len() == 0 && !outcome.has_more
+        }
+        // Nexus no tiene búsqueda en el servicio: honesto, sin red.
+        let nexus = browser_search(
+            active_member(),
+            "nexusmods",
+            "cool",
+            0,
+            489830,
+            "Skyrim Special Edition",
+            config,
+        )
+        assert !nexus.ok && nexus.code == "unsupported_provider"
+        assert nexus.message.contains("nxm")
+        // Workshop texto libre tampoco: solo id/URL.
+        let workshop = browser_search(
+            active_member(),
+            "workshop",
+            "cool mod 1234567",
+            0,
+            294100,
+            "RimWorld",
+            config,
+        )
+        assert !workshop.ok && workshop.code == "unsupported_provider"
+        assert workshop.message.contains("id")
+        // AppId conocido sin Workshop: corta antes de la red.
+        let unsupported_game = browser_search(
+            active_member(),
+            "workshop",
+            "123456789",
+            0,
+            4465480,
+            "Legacy",
+            config,
+        )
+        assert unsupported_game.code == "unsupported_provider"
+    }
+}
+
+test "host mods gate: without BLU nothing dispatches" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        let config = host_mods_config("/cache")
+        config.curseforge_api_key = .Some("fixture-key")
+        config.nexus_api_key = .Some("fixture-key")
+        for provider in ["thunderstore", "curseforge", "workshop", "nexus", "modio"] {
+            let outcome = browser_search(
+                free_member(),
+                provider,
+                "cool",
+                0,
+                413150,
+                "Stardew Valley",
+                config,
+            )
+            assert !outcome.ok && outcome.code == "blu_required"
+            assert outcome.results.len() == 0
+        }
+        let install = browser_install(
+            fixture_context(free_member()),
+            config,
+            BrowserInstallRequest {
+                provider: "workshop",
+                install_ref: "123456789",
+                app_id: 294100,
+            },
+        )
+        assert !install.ok && install.code == "blu_required"
+        let manual = manual_download(
+            fixture_context(free_member()),
+            config,
+            "nexus",
+            "nxm://skyrim/mods/1/files/2?key=fixture-token&expires=1893456000",
+            489830,
+        )
+        assert !manual.ok && manual.code == "blu_required"
+        assert !manual.message.contains("fixture-token")
+        assert manual.install_ref == ""
+    }
+}
+
+test "host mods api keys: curseforge and nexus without key need one, no network" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        let config = host_mods_config("/cache")
+        let search = browser_search(
+            active_member(),
+            "curseforge",
+            "cool",
+            0,
+            413150,
+            "Stardew Valley",
+            config,
+        )
+        assert !search.ok && search.code == "api_key_required"
+        // El placeholder cuenta como ausente.
+        config.curseforge_api_key = .Some("YOUR-API-KEY")
+        let placeholder = browser_search(
+            active_member(),
+            "curseforge",
+            "cool",
+            0,
+            413150,
+            "Stardew Valley",
+            config,
+        )
+        assert placeholder.code == "api_key_required"
+        config.curseforge_api_key = .None
+        let install = browser_install(
+            fixture_context(active_member()),
+            config,
+            BrowserInstallRequest {
+                provider: "curseforge",
+                install_ref: "669:10:20",
+                file_id: "20",
+                name: "Cool",
+                app_id: 413150,
+                game_name: "Stardew Valley",
+            },
+        )
+        assert !install.ok && install.code == "api_key_required"
+        // Nexus manual válido pero sin clave: código honesto y el
+        // token no aparece ni en el mensaje ni en el ref.
+        let manual = manual_download(
+            fixture_context(active_member()),
+            config,
+            "nexus",
+            "nxm://skyrimspecialedition/mods/123/files/456?key=fixture-token&expires=1893456000&user_id=789",
+            489830,
+        )
+        assert !manual.ok && manual.code == "api_key_required"
+        assert manual.install_ref == "nexus:skyrimspecialedition:123:456"
+        assert !manual.message.contains("fixture-token")
+        assert !manual.install_ref.contains("fixture-token")
+        // Instalar Nexus desde el navegador sin nxm: manual.
+        let browser = browser_install(
+            fixture_context(active_member()),
+            config,
+            BrowserInstallRequest {
+                provider: "nexus",
+                install_ref: "skyrim:123:456",
+                app_id: 489830,
+            },
+        )
+        assert !browser.ok && browser.code == "nexus_manual_required"
+    }
+}
+
+test "host mods manual: invalid nxm and invalid refs are honest" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        let config = host_mods_config("/cache")
+        config.nexus_api_key = .Some("fixture-key")
+        for input in [
+            "nxm://skyrim/mods/1/files/2",
+            "nxm://skyrim/mods/x/files/2?key=fixture-token&expires=1",
+            "https://www.nexusmods.com/skyrim/mods/123",
+            "not a link",
+        ] {
+            let outcome = manual_download(
+                fixture_context(active_member()),
+                config,
+                "nexus",
+                input,
+                489830,
+            )
+            assert !outcome.ok && outcome.code == "invalid_nxm"
+            assert !outcome.message.contains("fixture-token")
+            assert outcome.install_ref == ""
+        }
+        let empty = manual_download(
+            fixture_context(active_member()),
+            config,
+            "thunderstore",
+            "   ",
+            1966720,
+        )
+        assert empty.code == "invalid_argument"
+        let unsupported = manual_download(
+            fixture_context(active_member()),
+            config,
+            "thunderstore",
+            "https://thunderstore.io/c/lethal-company/p/Owner/CoolMod/",
+            1966720,
+        )
+        assert unsupported.code == "unsupported_provider"
+        let bad_workshop = manual_download(
+            fixture_context(active_member()),
+            config,
+            "workshop",
+            "nope",
+            294100,
+        )
+        assert bad_workshop.code == "invalid_argument"
+        let bad_ref = browser_install(
+            fixture_context(active_member()),
+            config,
+            BrowserInstallRequest { provider: "thunderstore", install_ref: "a:b" },
+        )
+        assert bad_ref.code == "invalid_argument"
+        let no_selection = browser_install(
+            fixture_context(active_member()),
+            config,
+            BrowserInstallRequest { provider: "workshop", install_ref: "" },
+        )
+        assert no_selection.code == "invalid_argument"
+    }
+}
+
+test "host mods normalization: thunderstore curseforge workshop fixtures" {
+    let package = bluestar.services.mods_online.ThunderstorePackage {
+        name: "CoolMod",
+        full_name: "Owner-CoolMod",
+        owner: "Owner",
+        package_url: "https://thunderstore.io/c/lethal-company/p/Owner/CoolMod/",
+        donation_link: .None,
+        date_created: "2026-01-01",
+        date_updated: "2026-01-02",
+        rating_score: 42,
+        is_pinned: false,
+        is_deprecated: false,
+        total_downloads: 1234,
+        has_nsfw_content: false,
+        categories: ["Mods"],
+        versions: [
+            bluestar.services.mods_online.ThunderstoreVersion {
+                name: "CoolMod",
+                full_name: "Owner-CoolMod-1.2.0",
+                version_number: "1.2.0",
+                description: "Does cool things",
+                icon_url: "",
+                download_url: "https://example.com/cool.zip",
+                downloads: 100,
+                date_created: "2026-01-02",
+                website_url: "",
+                is_active: true,
+                file_size: 2048,
+                dependencies: [],
+            },
+            bluestar.services.mods_online.ThunderstoreVersion {
+                name: "CoolMod",
+                full_name: "Owner-CoolMod-1.0.0",
+                version_number: "1.0.0",
+                description: "Old",
+                icon_url: "",
+                download_url: "https://example.com/old.zip",
+                downloads: 10,
+                date_created: "2026-01-01",
+                website_url: "",
+                is_active: true,
+                file_size: 1024,
+                dependencies: [],
+            },
+        ],
+    }
+    let ts = browser_result_from_thunderstore("Lethal-Company", package)
+    assert ts.provider == "thunderstore"
+    assert ts.id == "lethal-company:Owner:CoolMod" && ts.id == ts.install_ref
+    assert ts.version == "1.2.0" && ts.downloads == 1234
+    assert ts.author == "Owner" && ts.description == "Does cool things"
+    assert result_can_install(ts) && result_file_id(ts) == ""
+
+    let cf = browser_result_from_curseforge(
+        bluestar.services.mods_online.CurseForgeMod {
+            id: 10,
+            game_id: 669,
+            name: "Cool",
+            slug: "cool",
+            summary: "A cool mod",
+            website_url: .Some("https://example.com/cool"),
+            thumbnail_url: .None,
+            primary_author: .Some("Ann"),
+            download_count: 777,
+            date_modified: "2026-01-02",
+            categories: ["Mods"],
+            files: [bluestar.services.mods_online.CurseForgeFile {
+                id: 20,
+                game_id: 669,
+                mod_id: 10,
+                display_name: "Cool 2.0",
+                file_name: "cool.zip",
+                file_length: 100,
+                download_count: 50,
+                file_date: "2026-01-02",
+                download_url: .None,
+            }],
+        },
+    )
+    assert cf.id == "669:10:20" && cf.version == "Cool 2.0"
+    assert cf.author == "Ann" && cf.downloads == 777
+    assert result_file_id(cf) == "20" && result_can_install(cf)
+    let request = install_request_from_result(cf, 413150, "Stardew Valley")
+    assert request.provider == "curseforge" && request.file_id == "20"
+    assert request.install_ref == cf.install_ref && request.app_id == 413150
+
+    let ws = browser_result_from_workshop_item(
+        bluestar.services.mods_online.WorkshopItem {
+            published_file_id: 111222333,
+            app_id: 294100,
+            title: "Cool Workshop Mod",
+            description: "Workshop desc",
+            preview_url: .Some("https://example.com/p.jpg"),
+            file_size_bytes: 2048,
+            author: "76561198000000000",
+            updated_at_unix: 1767225600,
+            file_url: .None,
+            file_name: .Some("cool.zip"),
+            hcontent_file: .Some("12345"),
+        },
+    )
+    assert ws.id == "111222333" && ws.install_ref == "111222333"
+    assert ws.name == "Cool Workshop Mod" && ws.downloads == 0
+    assert ws.page_url.contains("id=111222333")
+    assert ws.version.len() == 10 && result_can_install(ws)
+
+    assert normalize_provider(" NexusMods ") == "nexus"
+    assert normalize_provider("steam_workshop") == "workshop"
+    assert normalize_provider("Curse_Forge") == "curseforge"
+    assert workshop_query_id("123456789") == .Some(123456789)
+    assert workshop_query_id(
+        "https://steamcommunity.com/sharedfiles/filedetails/?id=987654321",
+    ) == .Some(987654321)
+    assert workshop_query_id("cool mod 1234567") == .None
+    assert workshop_query_id("") == .None
+}
+
+test "host mods pagination window and page size clamp" {
+    let first = page_window(120, 0, 50)
+    assert first.0 == 0 && first.1 == 50 && first.2
+    let last = page_window(120, 2, 50)
+    assert last.0 == 100 && last.1 == 120 && !last.2
+    let beyond = page_window(120, 9, 50)
+    assert beyond.0 == 120 && beyond.1 == 120 && !beyond.2
+    let empty = page_window(0, 0, 50)
+    assert empty.0 == 0 && empty.1 == 0 && !empty.2
+    let config = host_mods_config("/cache")
+    assert effective_page_size(config) == 50
+    config.page_size = 0
+    assert effective_page_size(config) == 50
+    config.page_size = 500
+    assert effective_page_size(config) == 100
+}
+
+test "host mods queue: pause_all only pauses downloading, cancel paths" {
+    let canceling = fixture_job("canceling", .Downloading)
+    canceling.is_canceling = true
+    let queue = bluestar.downloads.queue.Queue {
+        jobs: [
+            fixture_job("downloading", .Downloading),
+            fixture_job("queued", .Queued),
+            fixture_job("paused", .Paused),
+            fixture_job("failed", .Failed),
+            canceling,
+        ],
+        history: [],
+    }
+    let counts = queue_task_counts(queue)
+    assert counts.downloading == 2 && counts.queued == 1 && counts.paused == 1
+    assert counts.cancelable == 4
+    // Solo el Downloading sin cancel en curso pausa; Queued no puede.
+    assert pause_all(mut queue) == 1
+    assert (queue.get("downloading") ?? fixture_job("x", .Queued)).status == .Paused
+    assert (queue.get("queued") ?? fixture_job("x", .Paused)).status == .Queued
+    assert (queue.get("canceling") ?? fixture_job("x", .Paused)).status == .Downloading
+    // Pausar de nuevo no pausa nada más.
+    assert pause_all(mut queue) == 0
+
+    let unknown = cancel_task(mut queue, "missing", "2026-12-31T00:00:00Z")
+    assert !unknown.ok && unknown.code == "not_found"
+    let terminal = cancel_task(mut queue, "failed", "2026-12-31T00:00:00Z")
+    assert !terminal.ok && terminal.code == "not_cancelable"
+    let cancelled = cancel_task(mut queue, "queued", "2026-12-31T00:00:00Z")
+    assert cancelled.ok && cancelled.code == "cancelled"
+    assert (queue.get("queued") ?? fixture_job("x", .Queued)).status == .Canceled
+    assert queue.history.len() == 1
+    assert queue.history[0].instance_id == "queued"
+    assert queue.history[0].timestamp == "2026-12-31T00:00:00Z"
+    // Un Paused se cancela de a uno.
+    let paused = cancel_task(mut queue, "paused", "2026-12-31T00:01:00Z")
+    assert paused.ok && queue.history.len() == 2
+}
+
+test "host mods queue: cancel_all_active leaves paused and terminal" {
+    let queue = bluestar.downloads.queue.Queue {
+        jobs: [
+            fixture_job("downloading", .Downloading),
+            fixture_job("queued", .Queued),
+            fixture_job("paused", .Paused),
+            fixture_job("completed", .Completed),
+            fixture_job("canceled", .Canceled),
+        ],
+        history: [],
+    }
+    assert cancel_all_active(mut queue, "2026-12-31T00:00:00Z") == 2
+    assert (queue.get("downloading") ?? fixture_job("x", .Queued)).status == .Canceled
+    assert (queue.get("queued") ?? fixture_job("x", .Queued)).status == .Canceled
+    assert (queue.get("paused") ?? fixture_job("x", .Queued)).status == .Paused
+    assert (queue.get("completed") ?? fixture_job("x", .Queued)).status == .Completed
+    assert queue.history.len() == 2
+    assert cancel_all_active(mut queue, "2026-12-31T00:02:00Z") == 0
+}
+
+test "host mods stub: thunderstore search paginates, tag filters, merge dedups" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get(
+            "/c/lethal-company/api/v1/package/",
+            200,
+            r#"[{"name":"Alpha","full_name":"Ann-Alpha","owner":"Ann","package_url":"https://thunderstore.io/c/lethal-company/p/Ann/Alpha/","total_downloads":300,"categories":["Mods"],"versions":[{"name":"Alpha","full_name":"Ann-Alpha-1.0.0","version_number":"1.0.0","description":"A","download_url":"https://example.com/a.zip"}]},{"name":"Beta","full_name":"Bob-Beta","owner":"Bob","package_url":"https://thunderstore.io/c/lethal-company/p/Bob/Beta/","total_downloads":200,"categories":["Mods","Audio"],"versions":[{"name":"Beta","full_name":"Bob-Beta-2.0.0","version_number":"2.0.0","description":"B","download_url":"https://example.com/b.zip"}]},{"name":"Gamma","full_name":"Cat-Gamma","owner":"Cat","package_url":"https://thunderstore.io/c/lethal-company/p/Cat/Gamma/","total_downloads":100,"categories":["Mods"],"versions":[{"name":"Gamma","full_name":"Cat-Gamma-3.0.0","version_number":"3.0.0","description":"G","download_url":"https://example.com/g.zip"}]}]"#,
+        )
+        let config = host_mods_config("/cache")
+        config.page_size = 2
+        let page0 = browser_search(
+            active_member(),
+            "thunderstore",
+            "",
+            0,
+            1966720,
+            "Lethal Company",
+            config,
+        )
+        assert page0.ok && page0.code == "ok" && page0.total == 3
+        assert page0.results.len() == 2 && page0.has_more
+        assert page0.results[0].id == "lethal-company:Ann:Alpha"
+        let page1 = browser_search(
+            active_member(),
+            "thunderstore",
+            "",
+            1,
+            1966720,
+            "Lethal Company",
+            config,
+        )
+        assert page1.ok && page1.results.len() == 1 && !page1.has_more
+        // Load-more: SetBrowserResults reemplaza, el merge acumula
+        // sin duplicar si una página se repite.
+        let merged = merge_browser_results(page0.results, page1.results)
+        assert merged.len() == 3 && merged[2].name == "Gamma"
+        assert merge_browser_results(merged, page0.results).len() == 3
+        // Tag de la GUI filtra por categoría del paquete.
+        config.tag = .Some("Audio")
+        let tagged = browser_search(
+            active_member(),
+            "thunderstore",
+            "",
+            0,
+            1966720,
+            "Lethal Company",
+            config,
+        )
+        assert tagged.ok && tagged.total == 1
+        assert tagged.results[0].name == "Beta"
+    }
+}
+
+test "host mods stub: curseforge search total, has_more and category resolution" {
+    provide { http.Client.Stub(.empty()) } {
+        let categories_spec = bluestar.services.mods_online.curseforge_categories_request(
+            "",
+            "fixture-key",
+            669,
+        )
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Url { url: categories_spec.url },
+            200,
+            r#"{"data":[{"id":7,"gameId":669,"name":"Audio","slug":"audio"}]}"#,
+        ))
+        let search_spec = bluestar.services.mods_online.curseforge_search_request(
+            "",
+            "fixture-key",
+            bluestar.services.mods_online.CurseForgeSearch {
+                game_id: 669,
+                query: .Some("cool"),
+                category_id: .Some(7),
+                sort_by: "Popularity",
+                ascending: false,
+                index: 0,
+                page_size: 1,
+            },
+        )
+        http.ClientStubCtrl.add_route(http.StubRoute.text(
+            http.Method.Get,
+            http.StubMatch.Url { url: search_spec.url },
+            200,
+            r#"{"data":[{"id":10,"gameId":669,"name":"Cool","slug":"cool","summary":"S","downloadCount":50,"links":{"websiteUrl":"https://example.com/cool?key=fixture-token"},"authors":[{"name":"Ann"}],"categories":[{"name":"Audio"}],"latestFiles":[{"id":20,"gameId":669,"modId":10,"displayName":"Cool 1.0","fileName":"cool.zip"}]}],"pagination":{"totalCount":5}}"#,
+        ))
+        let config = host_mods_config("/cache")
+        config.curseforge_api_key = .Some("fixture-key")
+        config.page_size = 1
+        config.category = .Some("audio")
+        let page0 = browser_search(
+            active_member(),
+            "curseforge",
+            "cool",
+            0,
+            413150,
+            "Stardew Valley",
+            config,
+        )
+        assert page0.code == "ok"
+        assert page0.ok && page0.total == 5 && page0.has_more
+        assert page0.results.len() == 1 && page0.results[0].id == "669:10:20"
+        // La page_url sale redactada aunque el provider traiga key=.
+        assert !page0.results[0].page_url.contains("fixture-token")
+        assert page0.results[0].page_url.contains("<redacted>")
+        // Categoría inexistente: honesto, sin buscar sin filtro.
+        config.category = .Some("NoExiste")
+        let missing = browser_search(
+            active_member(),
+            "curseforge",
+            "cool",
+            0,
+            413150,
+            "Stardew Valley",
+            config,
+        )
+        assert !missing.ok && missing.code == "invalid_argument"
+        assert missing.results.len() == 0
+    }
+}
+
+test "host mods redact: nxm and api keys never survive" {
+    let redacted = redact_sensitive(
+        "failed nxm://skyrim/mods/1/files/2?key=fixture-token&expires=1893456000&user_id=789 then api_key=fixture-key&x=1 token=fixture-token2",
+    )
+    assert !redacted.contains("fixture-token")
+    assert !redacted.contains("fixture-key")
+    assert !redacted.contains("1893456000")
+    assert redacted.contains("nxm://skyrim/mods/1/files/2")
+    assert redact_sensitive("sin secretos") == "sin secretos"
+}

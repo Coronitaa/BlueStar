@@ -1,0 +1,2280 @@
+/// Host archive execution (vía R): ZIP export/import of modpacks and
+/// streaming ZIP export of a whole instance install tree. This is the
+/// service layer the GUI host (`gui/main`) wires to the
+/// `modpack_export` / `modpack_import` / `export_instance` effects;
+/// the surfaces only collect names and paths, every byte is written
+/// here, and failures are structured `ArchiveError` codes instead of
+/// a fake success.
+///
+/// Modpacks are a BLU membership feature, so `export_modpack_zip`
+/// and `import_modpack_zip` pass the same service gate as
+/// `bluestar.services.mods_online` (`authorize_operation(.Toggle)`,
+/// `blu_required`) before touching disk. Instance export is not
+/// gated, matching the GUI surface ("Exportar instancia (sin BLU)").
+///
+/// Modpack ZIP layout: `modpack.json` at the root (the
+/// `modpack_to_json` manifest) plus the pack's icon when
+/// `icon_path` references a regular image file. An icon confined
+/// under the modpacks root keeps its relative path; a picked icon
+/// elsewhere (the GUI icon picker stores the absolute path the
+/// user chose) is embedded as `icon/<basename>`. Mods themselves
+/// are references by id in the manifest, never embedded. A local
+/// absolute icon path is never leaked into the shared ZIP: the
+/// exported manifest carries the in-archive relative path, or
+/// `null` when the icon is missing or not an image (reported in
+/// `missing_files`). Import is the strict side: only the icon
+/// the manifest references is extracted, confined under the
+/// modpacks root; every other entry is name-validated but never
+/// inflated or written. `preview_modpack_zip` is the no-write
+/// parse the draft-import surface needs.
+///
+/// Instance export streams: the `zip` dependency is in-memory only
+/// (`Archive.from_bytes_with` / `to_bytes`), so this module writes
+/// its own stored (uncompressed) ZIP incrementally with
+/// `std.sys.Fs.open` + `write_all`, reading each source file in
+/// 256 KiB chunks via `read_some`. RAM stays bounded by the chunk
+/// buffer plus one central-directory record per entry, whatever the
+/// tree size. Honest limits of that design:
+///
+/// - No compression: the ZIP is roughly the size of the tree.
+/// - Each file is read twice (CRC32 pass, then copy pass) so local
+///   headers are complete without data descriptors; a file that
+///   changes size or content between passes aborts the export
+///   (`source_changed`) and the partial ZIP is deleted.
+/// - Timestamps are not preserved (fixed 1980-01-01 DOS date) and
+///   permissions are normalized (0644 files / 0755 dirs).
+/// - ZIP64 is emitted when a file, an offset or the entry count
+///   needs it, so >4 GiB files and >65535 entries work.
+/// - Symlinks and special files are never followed: they are
+///   skipped and named in `skipped_links`. (A path swapped for a
+///   link between the walk and the open is a residual TOCTOU race;
+///   the walk itself never descends into a link.)
+namespace bluestar.services.host_archive
+
+/// Manifest entry inside a modpack ZIP (the name the .NET strings
+/// promise: "missing modpack.json").
+pub const MODPACK_MANIFEST_ENTRY: str = "modpack.json"
+
+/// Manifest entry inside an instance ZIP.
+pub const INSTANCE_MANIFEST_ENTRY: str = "instance.json"
+
+/// Import refuses a modpack ZIP larger than this on disk.
+pub const MAX_MODPACK_ZIP_BYTES: u64 = 134217728
+
+/// Import refuses a modpack ZIP with more entries than this.
+pub const MAX_MODPACK_ENTRIES: u64 = 1024
+
+/// Import refuses one inflated modpack entry larger than this.
+pub const MAX_MODPACK_ENTRY_BYTES: u64 = 67108864
+
+/// Import refuses a modpack ZIP inflating past this in total.
+pub const MAX_MODPACK_INFLATED_BYTES: u64 = 268435456
+
+/// A modpack icon larger than this is refused on export/import.
+pub const MAX_ICON_BYTES: u64 = 33554432
+
+/// One in-memory extra entry (e.g. an edited INI) in an instance
+/// export may not exceed this; extras are held in RAM by design.
+pub const MAX_EXTRA_ENTRY_BYTES: u64 = 16777216
+
+/// Instance export refuses a tree with more entries than this
+/// (central-directory records are kept in RAM).
+pub const MAX_INSTANCE_ENTRIES: u64 = 1000000
+
+priv const CHUNK_BYTES: u64 = 262144
+priv const MAX_DEPTH: u64 = 64
+priv const ZIP64_THRESHOLD: u64 = 4294967295
+
+/// Structured host-archive failure: stable `code` for the head to
+/// branch on (`blu_required`, `invalid_argument`, `not_found`,
+/// `dest_exists`, `io_error`, `invalid_archive`, `invalid_modpack`,
+/// `unsafe_path`, `duplicate_entry`, `too_large`,
+/// `too_many_entries`, `empty_export`, `missing_instance_json`,
+/// `source_changed`, `cancelled`), human `message` for the toast.
+pub struct ArchiveError {
+    pub code: str
+    pub message: str
+}
+
+priv fn err(code: str, message: str) -> ArchiveError {
+    ArchiveError { code: code.clone(), message: message.clone() }
+}
+
+priv fn lower(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+priv fn eq_ci(left: str, right: str) -> bool {
+    lower(left) == lower(right)
+}
+
+priv fn join_path(separator: str, root: str, leaf: str) -> str {
+    if root.len() == 0 {
+        return leaf.clone()
+    }
+    if root.ends_with(separator) {
+        return "${root}${leaf}"
+    }
+    "${root}${separator}${leaf}"
+}
+
+/// Joins a `/`-separated normalized relative path under `root`.
+priv fn join_relative(separator: str, root: str, relative: str) -> str {
+    let path = root.clone()
+    for segment in relative.split("/") {
+        path = join_path(separator, path, segment)
+    }
+    move path
+}
+
+priv fn parent_of(path: str) -> str {
+    let trimmed = path.clone()
+    loop {
+        if trimmed.len() > 1
+            && (trimmed.ends_with("/") || trimmed.ends_with("\\")) {
+            trimmed = trimmed[0..trimmed.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    let cut: i64 = -1
+    for i in 0..trimmed.len() {
+        let byte = trimmed.byte(i)
+        if byte == 47 || byte == 92 {
+            cut = i.to_i64()
+        }
+    }
+    if cut < 0 {
+        return ""
+    }
+    if cut == 0 {
+        return trimmed[0..1].clone()
+    }
+    trimmed[0..cut.to_u64()].clone()
+}
+
+priv fn base_name(path: str) -> str {
+    let name = path.clone()
+    for separator in ["/", "\\"] {
+        let parts = name.split(separator)
+        if parts.len() > 1 {
+            name = parts[parts.len() - 1].clone()
+        }
+    }
+    move name
+}
+
+priv fn extension_of(name: str) -> str {
+    let dot: i64 = -1
+    for i in 0..name.len() {
+        if name.byte(i) == 46 {
+            dot = i.to_i64()
+        }
+    }
+    if dot >= 0 {
+        return lower(name[dot.to_u64()..name.len()].clone())
+    }
+    ""
+}
+
+/// Comparison key for paths: forward slashes, ASCII-lowercased.
+/// Used for confinement and self-exclusion checks; on a
+/// case-sensitive filesystem this can only over-exclude a sibling
+/// whose name differs by case from the destination, never escape.
+priv fn path_key(path: str) -> str {
+    let key = lower(path.replace("\\", "/"))
+    loop {
+        if key.len() > 1 && key.ends_with("/") {
+            key = key[0..key.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    move key
+}
+
+/// The BLU gate, identical to the modpack service's: same operation,
+/// same `blu_required` code and message, before any disk work.
+priv fn gate(
+    membership: bluestar.core.blu.BluMembership,
+) -> () fails { ArchiveError } {
+    match (try bluestar.services.mods.authorize_operation(
+        membership,
+        .Toggle,
+    )) {
+        .Ok(_) => {}
+        .Err(error) => fail err(error.code, error.message)
+    }
+}
+
+priv fn make_dirs(path: str) -> () needs { std.sys.Fs } fails { ArchiveError } {
+    if path.len() == 0 {
+        return
+    }
+    match (try std.sys.Fs.make_dir_all(path)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            fail err("io_error", "Cannot create '${path}': ${error}")
+        }
+    }
+}
+
+/// (exists, is_dir, len) without naming the stat record type.
+priv fn stat_of(path: str) -> (bool, bool, u64) needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => (true, stat.kind is .Dir, stat.len)
+        .Err(_) => (false, false, 0)
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(value) => value
+        .Err(_) => false
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove_tree(path)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ArchiveError } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => bytes
+        .Err(error) => fail err("io_error", "Cannot read '${path}': ${error}")
+    }
+}
+
+/// Renames `tmp` onto `dest`. Without `overwrite` an existing
+/// destination is refused before anything moves; with it, a plain
+/// rename is tried first (atomic replace where the OS allows) and
+/// only a refused rename falls back to remove-then-rename.
+priv fn rename_final(
+    tmp: str,
+    dest: str,
+    overwrite: bool,
+) -> () needs { std.sys.Fs } fails { ArchiveError } {
+    if !overwrite && path_exists(dest) {
+        remove_quiet(tmp)
+        fail err("dest_exists", "Destination already exists: '${dest}'.")
+    }
+    match (try std.sys.Fs.rename(tmp, dest)) {
+        .Ok(_) => return
+        .Err(error) => {
+            if !overwrite {
+                remove_quiet(tmp)
+                fail err(
+                    "io_error",
+                    "Cannot move '${tmp}' to '${dest}': ${error}",
+                )
+            }
+        }
+    }
+    remove_quiet(dest)
+    match (try std.sys.Fs.rename(tmp, dest)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            remove_quiet(tmp)
+            fail err("io_error", "Cannot move '${tmp}' to '${dest}': ${error}")
+        }
+    }
+}
+
+/// Writes `bytes` to `dest` atomically: sibling `<dest>.tmp`, then
+/// rename, then a size check so success is never claimed for a
+/// short write. The `.tmp` sibling is ours by convention and is
+/// truncated if a crashed run left one behind.
+priv fn write_atomic_bytes(
+    dest: str,
+    bytes: Vec<u8>,
+    overwrite: bool,
+) -> () needs { std.sys.Fs } fails { ArchiveError } {
+    if dest.trim().len() == 0 {
+        fail err("invalid_argument", "A destination path is required.")
+    }
+    let (exists, is_dir, _len) = stat_of(dest)
+    if is_dir {
+        fail err("invalid_argument", "Destination is a folder: '${dest}'.")
+    }
+    if exists && !overwrite {
+        fail err("dest_exists", "Destination already exists: '${dest}'.")
+    }
+    make_dirs(parent_of(dest))?
+    let tmp = "${dest}.tmp"
+    // The `.tmp` sibling is ours by convention: remove whatever a
+    // crashed run (or a planted symlink) left there instead of
+    // writing through it.
+    remove_quiet(tmp)
+    match (try std.sys.Fs.write(tmp, bytes.clone())) {
+        .Ok(_) => {}
+        .Err(error) => {
+            remove_quiet(tmp)
+            fail err("io_error", "Cannot write '${tmp}': ${error}")
+        }
+    }
+    rename_final(tmp, dest, overwrite)?
+    let (landed, _dir, landed_len) = stat_of(dest)
+    if !landed || landed_len != bytes.len() {
+        fail err("io_error", "Written file '${dest}' has the wrong size.")
+    }
+}
+
+/// Resolves `path` to a normalized relative path confined under
+/// `root`, or `.None` when it escapes. A relative `path` is taken
+/// relative to `root`; an absolute one must sit under `root`
+/// (separator-aware, ASCII case-insensitive on Windows).
+priv fn confined_relative(
+    separator: str,
+    root: str,
+    path: str,
+) -> Option<str> {
+    let trimmed = path.trim()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let normalized = trimmed.replace("\\", "/")
+    let is_absolute = normalized.starts_with("/")
+        || (normalized.len() >= 2 && normalized.byte(1) == 58)
+    if !is_absolute {
+        return bluestar.services.emulator_dlc.normalize_relative(normalized)
+    }
+    let root_key = path_key(root)
+    let path_keyed = path_key(normalized)
+    let prefix = "${root_key}/"
+    if !path_keyed.starts_with(prefix) {
+        return .None
+    }
+    // ascii_lower_str preserves byte length, so slicing the
+    // original by the key's prefix length keeps the real casing.
+    let relative = normalized[prefix.len()..normalized.len()].clone()
+    bluestar.services.emulator_dlc.normalize_relative(relative)
+}
+
+// ── CRC32 (table-driven, incremental) ────────────────────────────────
+
+priv fn crc32_table() -> Vec<u64> {
+    let table: Vec<u64> = []
+    for i in 0..256 {
+        let crc = i
+        for _bit in 0..8 {
+            if crc & 1 == 1 {
+                crc = (crc >> 1) ^ 3988292384
+            } else {
+                crc = crc >> 1
+            }
+        }
+        table.push(crc)
+    }
+    move table
+}
+
+/// Feeds one chunk into a running CRC state (pre-final-xor).
+priv fn crc32_update(table: Vec<u64>, state: u64, data: [u8]) -> u64 {
+    let crc = state
+    for i in 0..data.len() {
+        crc = table[(crc ^ data[i].to_u64()) & 255] ^ (crc >> 8)
+    }
+    crc
+}
+
+priv fn crc32_of(table: Vec<u64>, data: Vec<u8>) -> u64 {
+    crc32_update(table, 4294967295, data.view_of()) ^ 4294967295
+}
+
+// ── Modpack export ───────────────────────────────────────────────────
+
+pub struct ModpackExportOutcome {
+    pub path: str
+    pub pack_name: str
+    /// Entries written into the ZIP (manifest + icon when present).
+    pub files: u64
+    pub zip_bytes: u64
+    /// In-archive names of referenced files that were included.
+    pub included_files: Vec<str>
+    /// Referenced files (the icon) that were missing or not an
+    /// image and therefore not included.
+    pub missing_files: Vec<str>
+}
+
+/// Exports the modpack `pack_name` from `modpacks_root` to the ZIP
+/// at `dest_zip_path` (the save-picker path; its name/extension is
+/// the caller's). BLU-gated before any disk work. The manifest is
+/// `modpack.json`; the icon is embedded when `icon_path` resolves
+/// to a regular image file (relative path kept when confined
+/// under `modpacks_root`, `icon/<basename>` otherwise), and the
+/// exported manifest then points at the in-archive path instead of
+/// leaking the local one. Atomic tmp+rename; an existing
+/// destination is refused unless `overwrite`.
+pub fn export_modpack_zip(
+    membership: bluestar.core.blu.BluMembership,
+    separator: str,
+    modpacks_root: str,
+    pack_name: str,
+    dest_zip_path: str,
+    overwrite: bool,
+) -> ModpackExportOutcome needs { std.sys.Fs } fails { ArchiveError } {
+    gate(membership)?
+    if dest_zip_path.trim().len() == 0 {
+        fail err("invalid_argument", "A destination path is required.")
+    }
+    let pack = match (try bluestar.services.mods_online.load_modpack(
+        membership,
+        separator,
+        modpacks_root,
+        pack_name,
+    )) {
+        .Ok(value) => value
+        .Err(error) => fail err(error.code, error.message)
+    }
+    let included: Vec<str> = []
+    let missing: Vec<str> = []
+    let icon_entry: Option<str> = .None
+    let icon_bytes: Vec<u8> = []
+    if pack.icon_path is .Some(icon_path) {
+        if icon_path.trim().len() > 0 {
+            // Confined under the root: keep the relative path.
+            // A picked icon elsewhere: embed as `icon/<basename>`
+            // so the local path never leaks into the shared ZIP.
+            // Either way only a regular image file is embedded;
+            // the stored pack is the user's own, but a crafted
+            // `icon_path` must not smuggle arbitrary files out.
+            let confined = confined_relative(
+                separator,
+                modpacks_root,
+                icon_path,
+            )
+            let source = match confined {
+                .Some(relative) => join_relative(
+                    separator,
+                    modpacks_root,
+                    relative,
+                )
+                .None => icon_path.clone()
+            }
+            let (exists, is_dir, len) = stat_of(source)
+            if exists && !is_dir && is_icon_extension(base_name(source)) {
+                if len > MAX_ICON_BYTES {
+                    fail err(
+                        "too_large",
+                        "Modpack icon '${icon_path}' is larger than ${MAX_ICON_BYTES} bytes.",
+                    )
+                }
+                icon_bytes = read_bytes(source)?
+                icon_entry = .Some(match confined {
+                    .Some(relative) => if eq_ci(
+                        relative,
+                        MODPACK_MANIFEST_ENTRY,
+                    ) {
+                        "icon/${base_name(relative)}"
+                    } else {
+                        relative.clone()
+                    }
+                    .None => "icon/${base_name(source)}"
+                })
+            } else {
+                missing.push(icon_path.clone())
+            }
+        }
+    }
+    let exported = bluestar.services.mods_online.Modpack {
+        name: pack.name.clone(),
+        created_at: pack.created_at.clone(),
+        icon_path: icon_entry.clone(),
+        mods: pack.mods.clone(),
+    }
+    let archive = zip.Archive.new()
+    match (try archive.put(
+        MODPACK_MANIFEST_ENTRY,
+        std.bytes.of_str(
+            bluestar.services.mods_online.modpack_to_json(exported),
+        ),
+        .Deflated,
+    )) {
+        .Ok(_) => {}
+        .Err(error) => {
+            fail err("invalid_archive", "Cannot build the modpack ZIP: ${error}")
+        }
+    }
+    if icon_entry is .Some(entry_name) {
+        match (try archive.put(entry_name, icon_bytes, .Deflated)) {
+            .Ok(_) => included.push(entry_name.clone())
+            .Err(error) => {
+                fail err(
+                    "invalid_archive",
+                    "Cannot add the icon to the modpack ZIP: ${error}",
+                )
+            }
+        }
+    }
+    let wire = zip.Archive.to_bytes(archive)
+    write_atomic_bytes(dest_zip_path, wire.clone(), overwrite)?
+    ModpackExportOutcome {
+        path: dest_zip_path.clone(),
+        pack_name: pack.name.clone(),
+        files: 1 + included.len(),
+        zip_bytes: wire.len(),
+        included_files: included,
+        missing_files: missing,
+    }
+}
+
+// ── Modpack import ───────────────────────────────────────────────────
+
+priv fn import_zip_options() -> zip.Options {
+    zip.Options {
+        max_entries: MAX_MODPACK_ENTRIES,
+        max_archive_bytes: MAX_MODPACK_ZIP_BYTES,
+        max_entry_bytes: MAX_MODPACK_ENTRY_BYTES,
+        max_inflated_bytes: MAX_MODPACK_INFLATED_BYTES,
+        max_inflate_bytes: MAX_MODPACK_ENTRY_BYTES,
+    }
+}
+
+priv fn is_icon_extension(name: str) -> bool {
+    let extension = extension_of(name)
+    extension == ".png" || extension == ".jpg" || extension == ".jpeg"
+        || extension == ".webp" || extension == ".gif"
+        || extension == ".bmp" || extension == ".ico"
+}
+
+priv struct LoadedModpackZip {
+    pack: bluestar.services.mods_online.Modpack
+    /// Normalized in-archive icon path the manifest references
+    /// (wrapper prefix stripped), when it is a safe image path.
+    icon_relative: Option<str>
+    icon_bytes: Vec<u8>
+}
+
+/// Reads and validates a modpack ZIP without writing anything.
+/// Every entry name is validated before any inflation:
+/// entry-count limit, Zip-Slip/absolute paths refused
+/// (`unsafe_path`), case-insensitive duplicates refused. Only
+/// the manifest and the icon it references are inflated (each
+/// bounded by the entry/inflated limits); any other payload
+/// entry is ignored without inflating it, so a zip bomb in an
+/// ignored entry is inert. The manifest is `modpack.json` at
+/// the root (a single wrapper folder containing it is also
+/// accepted). The returned pack's `icon_path` is the normalized
+/// in-archive relative path, or `.None` when the icon is absent,
+/// unsafe or not an image — never a foreign local path.
+priv fn load_modpack_zip(
+    zip_path: str,
+) -> LoadedModpackZip needs { std.sys.Fs } fails { ArchiveError } {
+    let (exists, is_dir, len) = stat_of(zip_path)
+    if !exists || is_dir {
+        fail err("not_found", "Modpack ZIP not found: '${zip_path}'.")
+    }
+    if len > MAX_MODPACK_ZIP_BYTES {
+        fail err(
+            "too_large",
+            "Modpack ZIP '${zip_path}' is larger than ${MAX_MODPACK_ZIP_BYTES} bytes.",
+        )
+    }
+    let bytes = read_bytes(zip_path)?
+    let options = import_zip_options()
+    let archive = match (try zip.Archive.from_bytes_with(
+        bytes.view_of(),
+        options,
+    )) {
+        .Ok(value) => value
+        .Err(error) => {
+            fail err("invalid_archive", "Not a valid zip archive: ${error}")
+        }
+    }
+    let entries = archive.entries()
+    if entries.len() > MAX_MODPACK_ENTRIES {
+        fail err(
+            "too_many_entries",
+            "Modpack ZIP has more than ${MAX_MODPACK_ENTRIES} entries.",
+        )
+    }
+    // Validate every name first; remember where each normalized
+    // path lives so only manifest/icon get inflated afterwards.
+    let index_of: Map<str, u64> = Map.new()
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        if entry.path.ends_with("/") || entry.path.ends_with("\\") {
+            if !bluestar.downloads.runner.entry_path_is_safe(entry.path) {
+                fail err(
+                    "unsafe_path",
+                    "Blocked unsafe Zip-Slip entry path: ${entry.path}",
+                )
+            }
+            continue
+        }
+        let normalized = match bluestar.services.emulator_dlc.normalize_relative(
+            entry.path,
+        ) {
+            .Some(path) => path
+            .None => {
+                fail err(
+                    "unsafe_path",
+                    "Blocked unsafe Zip-Slip entry path: ${entry.path}",
+                )
+            }
+        }
+        if index_of.lookup(lower(normalized)) is .Some(_) {
+            fail err(
+                "duplicate_entry",
+                "Modpack ZIP contains '${normalized}' twice.",
+            )
+        }
+        index_of.insert_str_view(lower(normalized), i)
+        names.push(normalized)
+    }
+    // Locate the manifest: root, or one wrapper folder deep.
+    let manifest_name: Option<str> = .None
+    let prefix = ""
+    for name in names {
+        if eq_ci(name, MODPACK_MANIFEST_ENTRY) {
+            if manifest_name is .Some(_) {
+                fail err(
+                    "invalid_modpack",
+                    "Modpack ZIP contains ${MODPACK_MANIFEST_ENTRY} twice.",
+                )
+            }
+            manifest_name = .Some(name.clone())
+            prefix = ""
+        } else if lower(name).ends_with("/${MODPACK_MANIFEST_ENTRY}") {
+            let folder = name[0..name.len()
+                - MODPACK_MANIFEST_ENTRY.len() - 1].clone()
+            if !folder.contains("/") {
+                if manifest_name is .Some(_) {
+                    fail err(
+                        "invalid_modpack",
+                        "Modpack ZIP contains ${MODPACK_MANIFEST_ENTRY} twice.",
+                    )
+                }
+                manifest_name = .Some(name.clone())
+                prefix = "${folder}/"
+            }
+        }
+    }
+    let manifest_entry_name = match manifest_name {
+        .Some(name) => name
+        .None => {
+            fail err(
+                "invalid_modpack",
+                "The ZIP archive does not contain a valid modpack (missing ${MODPACK_MANIFEST_ENTRY}).",
+            )
+        }
+    }
+    let inflated: u64 = 0
+    let manifest_index = index_of.lookup(lower(manifest_entry_name)) ?? 0
+    let manifest_data = match (try archive.bytes_at(
+        manifest_index,
+        options,
+    )) {
+        .Ok(value) => value
+        .Err(error) => {
+            fail err(
+                "invalid_archive",
+                "Cannot extract '${manifest_entry_name}': ${error}",
+            )
+        }
+    }
+    if manifest_data.len() > MAX_MODPACK_ENTRY_BYTES {
+        fail err(
+            "too_large",
+            "Entry '${manifest_entry_name}' is larger than ${MAX_MODPACK_ENTRY_BYTES} bytes.",
+        )
+    }
+    inflated += manifest_data.len()
+    let manifest_bytes = std.bytes.Bytes.new()
+    manifest_bytes.push_bytes(manifest_data.view_of())
+    let manifest_text = match (try manifest_bytes.to_str()) {
+        .Ok(text) => text
+        .Err(_) => {
+            fail err(
+                "invalid_modpack",
+                "The ${MODPACK_MANIFEST_ENTRY} file contains invalid data.",
+            )
+        }
+    }
+    let parsed = match bluestar.services.mods_online.parse_modpack(
+        manifest_text,
+    ) {
+        .Some(pack) => pack
+        .None => {
+            fail err(
+                "invalid_modpack",
+                "The ${MODPACK_MANIFEST_ENTRY} file contains invalid data.",
+            )
+        }
+    }
+    // Resolve only the referenced icon, and only as a safe
+    // in-archive image path.
+    let icon_relative: Option<str> = .None
+    let icon_bytes: Vec<u8> = []
+    if parsed.icon_path is .Some(icon_path) {
+        let wanted = bluestar.services.emulator_dlc.normalize_relative(
+            icon_path.replace("\\", "/"),
+        )
+        if wanted is .Some(relative) && is_icon_extension(relative) {
+            let key = lower("${prefix}${relative}")
+            if index_of.lookup(key) is .Some(icon_index) {
+                let data = match (try archive.bytes_at(
+                    icon_index,
+                    options,
+                )) {
+                    .Ok(value) => value
+                    .Err(error) => {
+                        fail err(
+                            "invalid_archive",
+                            "Cannot extract '${relative}': ${error}",
+                        )
+                    }
+                }
+                if data.len() > MAX_ICON_BYTES {
+                    fail err(
+                        "too_large",
+                        "Modpack icon '${relative}' is larger than ${MAX_ICON_BYTES} bytes.",
+                    )
+                }
+                inflated += data.len()
+                if inflated > MAX_MODPACK_INFLATED_BYTES {
+                    fail err(
+                        "too_large",
+                        "Modpack ZIP inflates past ${MAX_MODPACK_INFLATED_BYTES} bytes.",
+                    )
+                }
+                icon_relative = .Some(relative)
+                icon_bytes = data
+            }
+        }
+    }
+    LoadedModpackZip {
+        pack: bluestar.services.mods_online.Modpack {
+            name: parsed.name.clone(),
+            created_at: parsed.created_at.clone(),
+            icon_path: icon_relative.clone(),
+            mods: parsed.mods.clone(),
+        },
+        icon_relative: icon_relative,
+        icon_bytes: icon_bytes,
+    }
+}
+
+/// Parses the modpack ZIP at `zip_path` without writing anything
+/// (the `modpack_draft_import` surface: the host shows the pack
+/// and re-injects its selection into the draft). BLU-gated
+/// before any disk work; same validation as import. The
+/// returned `icon_path` is the in-archive relative path or
+/// `.None`, never a foreign local path.
+pub fn preview_modpack_zip(
+    membership: bluestar.core.blu.BluMembership,
+    zip_path: str,
+) -> bluestar.services.mods_online.Modpack
+    needs { std.sys.Fs }
+    fails { ArchiveError } {
+    gate(membership)?
+    load_modpack_zip(zip_path)?.pack
+}
+
+/// Imports the modpack ZIP at `zip_path` into `modpacks_root` and
+/// returns the imported pack as saved. BLU-gated before any disk
+/// work; validation is `load_modpack_zip`'s. Only the referenced
+/// icon is extracted, confined under `modpacks_root`; a pack
+/// with the same name is replaced (`save_modpack` semantics).
+/// When the icon is absent, unsafe or not an image, the saved
+/// pack's `icon_path` is cleared rather than trusting a foreign
+/// path.
+pub fn import_modpack_zip(
+    membership: bluestar.core.blu.BluMembership,
+    separator: str,
+    modpacks_root: str,
+    zip_path: str,
+) -> bluestar.services.mods_online.Modpack
+    needs { std.sys.Fs }
+    fails { ArchiveError } {
+    gate(membership)?
+    let loaded = load_modpack_zip(zip_path)?
+    let saved_icon: Option<str> = .None
+    if loaded.icon_relative is .Some(relative) {
+        let dest = join_relative(separator, modpacks_root, relative)
+        write_atomic_bytes(dest, loaded.icon_bytes.clone(), true)?
+        saved_icon = .Some(dest)
+    }
+    let pack = bluestar.services.mods_online.Modpack {
+        name: loaded.pack.name.clone(),
+        created_at: loaded.pack.created_at.clone(),
+        icon_path: saved_icon,
+        mods: loaded.pack.mods.clone(),
+    }
+    match (try bluestar.services.mods_online.save_modpack(
+        membership,
+        separator,
+        modpacks_root,
+        pack.clone(),
+    )) {
+        .Ok(_) => {}
+        .Err(error) => fail err(error.code, error.message)
+    }
+    move pack
+}
+
+// ── Instance export (streaming stored ZIP) ───────────────────────────
+
+/// Progress snapshot handed to the export callback. Byte counters
+/// count source bytes copied (the CRC pass is not counted), so
+/// `bytes_done / bytes_total` is the honest copy progress.
+pub struct ExportProgress {
+    pub files_done: u64
+    pub files_total: u64
+    pub bytes_done: u64
+    pub bytes_total: u64
+    pub current_file: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ExportControl {
+    Continue
+    Cancel
+}
+
+/// One small in-memory entry added to an instance ZIP (the host's
+/// hook for the edited INI variables the export surface collects).
+/// `name` must already be a normalized relative path. With
+/// `replace`, a tree file of the same name is skipped so the
+/// extra wins (the edited-INI case); without it, a collision is
+/// `duplicate_entry`.
+pub struct ArchiveExtraEntry {
+    pub name: str = ""
+    pub bytes: Vec<u8> = []
+    pub replace: bool = false
+}
+
+/// Builds the edited-INI extra entry for an instance export: the
+/// `ini_vars` the export surface collects, applied over the
+/// install tree's existing INI text (`existing_text`, `.None`
+/// when the tree has none) through the line-preserving
+/// `bluestar.core.ini` writer, so untouched lines survive byte
+/// for byte. Keys/values carrying a newline (or a key carrying
+/// `=`/`[`/`]`) are refused (`invalid_argument`) instead of
+/// injecting extra INI lines. The result has `replace: true`.
+pub fn ini_override_entry(
+    entry_name: str,
+    existing_text: Option<str>,
+    section: str,
+    vars: Vec<(str, str)>,
+) -> ArchiveExtraEntry fails { ArchiveError } {
+    if section.contains("\n") || section.contains("\r")
+        || section.contains("[") || section.contains("]") {
+        fail err("invalid_argument", "Invalid INI section: '${section}'.")
+    }
+    let doc = bluestar.core.ini.parse(existing_text ?? "")
+    for pair in vars {
+        let key = pair.0.trim()
+        let value = pair.1
+        if key.len() == 0 || key.contains("=") || key.contains("[")
+            || key.contains("]") || key.contains("\n")
+            || key.contains("\r") || key.starts_with(";")
+            || key.starts_with("#") {
+            fail err("invalid_argument", "Invalid INI key: '${pair.0}'.")
+        }
+        if value.contains("\n") || value.contains("\r") {
+            fail err(
+                "invalid_argument",
+                "INI value for '${key}' contains a newline.",
+            )
+        }
+        doc = doc.set(section, key, value.trim())
+    }
+    ArchiveExtraEntry {
+        name: entry_name.clone(),
+        bytes: std.bytes.of_str(doc.render()),
+        replace: true,
+    }
+}
+
+pub struct InstanceExportRequest {
+    pub separator: str = "/"
+    /// Install tree to export; its files land at the ZIP root
+    /// preserving relative paths.
+    pub install_root: str = ""
+    /// `instance.json` to embed at the ZIP root. Exactly one of
+    /// this, an extra entry named `instance.json`, or an
+    /// `instance.json` already at the install root must provide
+    /// it, otherwise the export refuses (`missing_instance_json`)
+    /// instead of producing an incomplete archive.
+    pub instance_json_path: Option<str> = .None
+    /// Destination ZIP path, already validated by the GUI
+    /// (sanitized `.zip` file name inside the chosen folder).
+    pub dest_zip_path: str = ""
+    pub overwrite: bool = false
+    pub extra_entries: Vec<ArchiveExtraEntry> = []
+}
+
+pub struct InstanceExportOutcome {
+    pub path: str
+    /// Files written (install files + instance.json + extras).
+    pub files: u64
+    /// Directory entries written (empty folders survive).
+    pub dirs: u64
+    pub source_bytes: u64
+    pub zip_bytes: u64
+    /// Symlinks/special files skipped, never followed.
+    pub skipped_links: Vec<str>
+    /// Relative paths pruned by the cache/log exclusions.
+    pub excluded: Vec<str>
+}
+
+priv struct WalkEntry {
+    relative: str
+    path: str
+    size: u64
+    is_dir: bool
+}
+
+priv struct Walk {
+    entries: Vec<WalkEntry>
+    skipped_links: Vec<str>
+    excluded: Vec<str>
+}
+
+/// Directory names pruned at any depth: caches and logs are
+/// regenerable and can dwarf the game itself.
+priv fn is_excluded_dir(name: str) -> bool {
+    let lowered = lower(name)
+    lowered == "cache" || lowered == "caches"
+        || lowered == "shadercache" || lowered == "shader_cache"
+        || lowered == "logs" || lowered == "log"
+        || lowered == "crashdumps" || lowered == "crashpad"
+        || lowered == ".git"
+}
+
+/// File names pruned at any depth: logs, partial downloads and OS
+/// litter. Everything else, including save data, is exported.
+priv fn is_excluded_file(name: str) -> bool {
+    let lowered = lower(name)
+    lowered.ends_with(".log") || lowered.ends_with(".tmp")
+        || lowered.ends_with(".part") || lowered == "thumbs.db"
+        || lowered == "desktop.ini" || lowered == ".ds_store"
+}
+
+priv fn walk_tree(
+    separator: str,
+    root: str,
+    relative: str,
+    depth: u64,
+    exclude_keys: Vec<str>,
+    mut walk: Walk,
+) -> () needs { std.sys.Fs } fails { ArchiveError } {
+    if depth > MAX_DEPTH {
+        fail err(
+            "unsafe_path",
+            "Install folder is nested too deep: '${root}'.",
+        )
+    }
+    let directory = if relative.len() == 0 {
+        root.clone()
+    } else {
+        join_relative(separator, root, relative)
+    }
+    let entries = match (try std.sys.Fs.list(directory)) {
+        .Ok(value) => value
+        .Err(error) => {
+            fail err("io_error", "Cannot list '${directory}': ${error}")
+        }
+    }
+    for entry in entries {
+        let child_relative = if relative.len() == 0 {
+            entry.name.clone()
+        } else {
+            "${relative}/${entry.name}"
+        }
+        let child_path = join_relative(separator, root, child_relative)
+        let self_excluded = false
+        for key in exclude_keys {
+            if path_key(child_path) == key {
+                self_excluded = true
+            }
+        }
+        if self_excluded {
+            // The destination (or its .tmp) inside the tree never
+            // exports itself.
+            walk.excluded.push(child_relative)
+            continue
+        }
+        if entry.kind is .Dir {
+            if is_excluded_dir(entry.name) {
+                walk.excluded.push(child_relative)
+                continue
+            }
+            walk.entries.push(WalkEntry {
+                relative: child_relative.clone(),
+                path: child_path,
+                size: 0,
+                is_dir: true,
+            })
+            walk_tree(
+                separator,
+                root,
+                child_relative,
+                depth + 1,
+                exclude_keys,
+                mut walk,
+            )?
+        } else if entry.kind is .File {
+            if is_excluded_file(entry.name) {
+                walk.excluded.push(child_relative)
+                continue
+            }
+            let (_exists, _is_dir, len) = stat_of(child_path)
+            walk.entries.push(WalkEntry {
+                relative: child_relative,
+                path: child_path,
+                size: len,
+                is_dir: false,
+            })
+        } else {
+            walk.skipped_links.push(child_relative)
+        }
+        if walk.entries.len() > MAX_INSTANCE_ENTRIES {
+            fail err(
+                "too_many_entries",
+                "Install folder has more than ${MAX_INSTANCE_ENTRIES} entries.",
+            )
+        }
+    }
+}
+
+priv fn compare_walk(a: WalkEntry, b: WalkEntry) -> Ordering {
+    if a.relative < b.relative {
+        return .Less
+    }
+    if a.relative > b.relative {
+        return .Greater
+    }
+    .Equal
+}
+
+priv struct PlanEntry {
+    name: str
+    source_path: Option<str>
+    extra_bytes: Vec<u8>
+    size: u64
+    is_dir: bool
+}
+
+priv struct CentralEntry {
+    name: str
+    crc: u64
+    size: u64
+    offset: u64
+    is_dir: bool
+}
+
+priv struct ZipSink {
+    fd: std.os.Fd
+    written: u64
+    central: Vec<CentralEntry>
+}
+
+priv fn push_u16le(mut out: Vec<u8>, value: u64) {
+    out.push((value & 255).to_u8())
+    out.push(((value >> 8) & 255).to_u8())
+}
+
+priv fn push_u32le(mut out: Vec<u8>, value: u64) {
+    for shift in [0u64, 8, 16, 24] {
+        out.push(((value >> shift) & 255).to_u8())
+    }
+}
+
+priv fn push_u64le(mut out: Vec<u8>, value: u64) {
+    for shift in [0u64, 8, 16, 24, 32, 40, 48, 56] {
+        out.push(((value >> shift) & 255).to_u8())
+    }
+}
+
+priv fn sink_write(
+    mut sink: ZipSink,
+    data: [u8],
+    dest: str,
+) -> () needs { std.sys.Fs } fails { ArchiveError } {
+    if data.len() == 0 {
+        return
+    }
+    match (try std.sys.Fs.write_all(sink.fd, data)) {
+        .Ok(_) => sink.written += data.len()
+        .Err(error) => {
+            fail err("io_error", "Cannot write '${dest}': ${error}")
+        }
+    }
+}
+
+/// ZIP64 extra field carrying the given values in field order.
+priv fn zip64_extra(values: Vec<u64>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if values.len() == 0 {
+        return move out
+    }
+    push_u16le(mut out, 1)
+    push_u16le(mut out, values.len() * 8)
+    for value in values {
+        push_u64le(mut out, value)
+    }
+    move out
+}
+
+/// Writes one local file header and records the central entry.
+/// Stored method, UTF-8 name flag, fixed 1980-01-01 DOS date.
+priv fn sink_begin_entry(
+    mut sink: ZipSink,
+    name: str,
+    crc: u64,
+    size: u64,
+    is_dir: bool,
+    dest: str,
+) -> () needs { std.sys.Fs } fails { ArchiveError } {
+    let name_bytes = std.bytes.of_str(name)
+    if name_bytes.len() > 65535 {
+        fail err("invalid_argument", "Entry name is too long: '${name}'.")
+    }
+    let zip64 = size >= ZIP64_THRESHOLD
+        || sink.written >= ZIP64_THRESHOLD
+    let extra = if size >= ZIP64_THRESHOLD {
+        zip64_extra([size, size])
+    } else {
+        let empty: Vec<u8> = []
+        empty
+    }
+    let header: Vec<u8> = []
+    push_u32le(mut header, 67324752)
+    push_u16le(mut header, if zip64 { 45 } else { 20 })
+    push_u16le(mut header, 2048)
+    push_u16le(mut header, 0)
+    push_u16le(mut header, 0)
+    push_u16le(mut header, 33)
+    push_u32le(mut header, crc)
+    push_u32le(mut header, if zip64 && size >= ZIP64_THRESHOLD {
+        ZIP64_THRESHOLD
+    } else {
+        size
+    })
+    push_u32le(mut header, if zip64 && size >= ZIP64_THRESHOLD {
+        ZIP64_THRESHOLD
+    } else {
+        size
+    })
+    push_u16le(mut header, name_bytes.len())
+    push_u16le(mut header, extra.len())
+    header.push_bytes(name_bytes.view_of())
+    header.push_bytes(extra.view_of())
+    sink.central.push(CentralEntry {
+        name: name.clone(),
+        crc: crc,
+        size: size,
+        offset: sink.written,
+        is_dir: is_dir,
+    })
+    sink_write(mut sink, header.view_of(), dest)?
+}
+
+/// Writes the central directory and end records (ZIP64 when the
+/// entry count, directory size or offset needs it).
+priv fn sink_finish(
+    mut sink: ZipSink,
+    dest: str,
+) -> () needs { std.sys.Fs } fails { ArchiveError } {
+    let cd_offset = sink.written
+    for index in 0..sink.central.len() {
+        let entry = sink.central[index].clone()
+        let name_bytes = std.bytes.of_str(entry.name)
+        let values: Vec<u64> = []
+        if entry.size >= ZIP64_THRESHOLD {
+            values.push(entry.size)
+            values.push(entry.size)
+        }
+        if entry.offset >= ZIP64_THRESHOLD {
+            values.push(entry.offset)
+        }
+        let extra = zip64_extra(values)
+        let zip64 = extra.len() > 0
+        let record: Vec<u8> = []
+        push_u32le(mut record, 33639248)
+        push_u16le(mut record, 768 + if zip64 { 45 } else { 20 })
+        push_u16le(mut record, if zip64 { 45 } else { 20 })
+        push_u16le(mut record, 2048)
+        push_u16le(mut record, 0)
+        push_u16le(mut record, 0)
+        push_u16le(mut record, 33)
+        push_u32le(mut record, entry.crc)
+        push_u32le(mut record, if entry.size >= ZIP64_THRESHOLD {
+            ZIP64_THRESHOLD
+        } else {
+            entry.size
+        })
+        push_u32le(mut record, if entry.size >= ZIP64_THRESHOLD {
+            ZIP64_THRESHOLD
+        } else {
+            entry.size
+        })
+        push_u16le(mut record, name_bytes.len())
+        push_u16le(mut record, extra.len())
+        push_u16le(mut record, 0)
+        push_u16le(mut record, 0)
+        push_u16le(mut record, 0)
+        push_u32le(mut record, if entry.is_dir {
+            1106051088
+        } else {
+            2175008768
+        })
+        push_u32le(mut record, if entry.offset >= ZIP64_THRESHOLD {
+            ZIP64_THRESHOLD
+        } else {
+            entry.offset
+        })
+        record.push_bytes(name_bytes.view_of())
+        record.push_bytes(extra.view_of())
+        sink_write(mut sink, record.view_of(), dest)?
+    }
+    let cd_size = sink.written - cd_offset
+    let count = sink.central.len()
+    let zip64 = count >= 65535 || cd_size >= ZIP64_THRESHOLD
+        || cd_offset >= ZIP64_THRESHOLD
+    if zip64 {
+        let record: Vec<u8> = []
+        push_u32le(mut record, 101075792)
+        push_u64le(mut record, 44)
+        push_u16le(mut record, 45)
+        push_u16le(mut record, 45)
+        push_u32le(mut record, 0)
+        push_u32le(mut record, 0)
+        push_u64le(mut record, count)
+        push_u64le(mut record, count)
+        push_u64le(mut record, cd_size)
+        push_u64le(mut record, cd_offset)
+        sink_write(mut sink, record.view_of(), dest)?
+        let locator: Vec<u8> = []
+        push_u32le(mut locator, 117853008)
+        push_u32le(mut locator, 0)
+        push_u64le(mut locator, cd_offset + cd_size)
+        push_u32le(mut locator, 1)
+        sink_write(mut sink, locator.view_of(), dest)?
+    }
+    let end: Vec<u8> = []
+    push_u32le(mut end, 101010256)
+    push_u16le(mut end, 0)
+    push_u16le(mut end, 0)
+    push_u16le(mut end, if count >= 65535 { 65535 } else { count })
+    push_u16le(mut end, if count >= 65535 { 65535 } else { count })
+    push_u32le(mut end, if cd_size >= ZIP64_THRESHOLD {
+        ZIP64_THRESHOLD
+    } else {
+        cd_size
+    })
+    push_u32le(mut end, if cd_offset >= ZIP64_THRESHOLD {
+        ZIP64_THRESHOLD
+    } else {
+        cd_offset
+    })
+    push_u16le(mut end, 0)
+    sink_write(mut sink, end.view_of(), dest)?
+}
+
+priv struct ProgressState {
+    files_done: u64
+    files_total: u64
+    bytes_done: u64
+    bytes_total: u64
+}
+
+priv fn report(
+    state: ProgressState,
+    current_file: str,
+    on_progress: (ExportProgress) -> ExportControl,
+) -> () fails { ArchiveError } {
+    let control = on_progress(ExportProgress {
+        files_done: state.files_done,
+        files_total: state.files_total,
+        bytes_done: state.bytes_done,
+        bytes_total: state.bytes_total,
+        current_file: current_file.clone(),
+    })
+    if control is .Cancel {
+        fail err("cancelled", "Instance export cancelled.")
+    }
+}
+
+/// First pass over one source file: CRC32 and exact size, chunked.
+/// A size that no longer matches the walk is `source_changed`.
+priv fn crc_file(
+    table: Vec<u64>,
+    path: str,
+    expected_size: u64,
+) -> u64 needs { std.sys.Fs } fails { ArchiveError } {
+    let fd = match (try std.sys.Fs.open(path, std.sys.OpenHow.Read)) {
+        .Ok(value) => value
+        .Err(error) => {
+            fail err("io_error", "Cannot open '${path}': ${error}")
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buffer = std.bytes.Bytes.new()
+    buffer.reserve(CHUNK_BYTES)
+    let state: u64 = 4294967295
+    let total: u64 = 0
+    loop {
+        buffer.clear()
+        let count = match (try std.sys.Fs.read_some(fd, mut buffer)) {
+            .Ok(value) => value
+            .Err(error) => {
+                fail err("io_error", "Cannot read '${path}': ${error}")
+            }
+        }
+        if count == 0 {
+            break
+        }
+        state = crc32_update(table, state, buffer.view_of())
+        total += buffer.len()
+    }
+    if total != expected_size {
+        fail err(
+            "source_changed",
+            "File changed size during export: '${path}'.",
+        )
+    }
+    state ^ 4294967295
+}
+
+/// Second pass: copies one source file into the sink in chunks,
+/// re-verifying size and CRC so a file mutated mid-export aborts
+/// instead of landing corrupt in the archive.
+priv fn copy_file_into(
+    mut sink: ZipSink,
+    table: Vec<u64>,
+    path: str,
+    expected_size: u64,
+    expected_crc: u64,
+    entry_name: str,
+    dest: str,
+    mut state: ProgressState,
+    on_progress: (ExportProgress) -> ExportControl,
+) -> () needs { std.sys.Fs } fails { ArchiveError } {
+    let fd = match (try std.sys.Fs.open(path, std.sys.OpenHow.Read)) {
+        .Ok(value) => value
+        .Err(error) => {
+            fail err("io_error", "Cannot open '${path}': ${error}")
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buffer = std.bytes.Bytes.new()
+    buffer.reserve(CHUNK_BYTES)
+    let crc_state: u64 = 4294967295
+    let total: u64 = 0
+    loop {
+        buffer.clear()
+        let count = match (try std.sys.Fs.read_some(fd, mut buffer)) {
+            .Ok(value) => value
+            .Err(error) => {
+                fail err("io_error", "Cannot read '${path}': ${error}")
+            }
+        }
+        if count == 0 {
+            break
+        }
+        crc_state = crc32_update(table, crc_state, buffer.view_of())
+        total += buffer.len()
+        sink_write(mut sink, buffer.view_of(), dest)?
+        state.bytes_done += buffer.len()
+        report(state, entry_name, on_progress)?
+    }
+    if total != expected_size
+        || (crc_state ^ 4294967295) != expected_crc {
+        fail err(
+            "source_changed",
+            "File changed during export: '${path}'.",
+        )
+    }
+}
+
+/// Writes the whole plan to `tmp` (closed on return, success or
+/// failure) and returns the ZIP size in bytes.
+priv fn write_instance_zip(
+    plan: Vec<PlanEntry>,
+    tmp: str,
+    dest: str,
+    mut state: ProgressState,
+    on_progress: (ExportProgress) -> ExportControl,
+) -> u64 needs { std.sys.Fs } fails { ArchiveError } {
+    // Ours by convention (see `write_atomic_bytes`): never write
+    // through a leftover file or a planted symlink at `.tmp`.
+    remove_quiet(tmp)
+    let fd = match (try std.sys.Fs.open(tmp, std.sys.OpenHow.Truncate)) {
+        .Ok(value) => value
+        .Err(error) => {
+            fail err("io_error", "Cannot create '${tmp}': ${error}")
+        }
+    }
+    let sink = ZipSink { fd: fd, written: 0, central: [] }
+    let result = try fill_sink(mut sink, plan, dest, mut state, on_progress)
+    let written = sink.written
+    let ZipSink { fd, .. } = move sink
+    std.sys.Fs.close_quiet(move fd)
+    match result {
+        .Ok(_) => written
+        .Err(error) => fail error
+    }
+}
+
+priv fn fill_sink(
+    mut sink: ZipSink,
+    plan: Vec<PlanEntry>,
+    dest: str,
+    mut state: ProgressState,
+    on_progress: (ExportProgress) -> ExportControl,
+) -> () needs { std.sys.Fs } fails { ArchiveError } {
+    let table = crc32_table()
+    for entry in plan {
+        report(state, entry.name, on_progress)?
+        if entry.is_dir {
+            sink_begin_entry(
+                mut sink,
+                "${entry.name}/",
+                0,
+                0,
+                true,
+                dest,
+            )?
+            continue
+        }
+        if entry.source_path is .Some(source) {
+            let crc = crc_file(table, source, entry.size)?
+            sink_begin_entry(mut sink, entry.name, crc, entry.size, false, dest)?
+            copy_file_into(
+                mut sink,
+                table,
+                source,
+                entry.size,
+                crc,
+                entry.name,
+                dest,
+                mut state,
+                on_progress,
+            )?
+        } else {
+            let crc = crc32_of(table, entry.extra_bytes.clone())
+            sink_begin_entry(mut sink, entry.name, crc, entry.size, false, dest)?
+            sink_write(mut sink, entry.extra_bytes.view_of(), dest)?
+            state.bytes_done += entry.size
+            report(state, entry.name, on_progress)?
+        }
+        state.files_done += 1
+    }
+    sink_finish(mut sink, dest)?
+}
+
+/// Exports the install tree in `request` to a stored ZIP at
+/// `request.dest_zip_path`, streaming in chunks (see the module
+/// doc for the honest limits). Not BLU-gated, like the GUI
+/// surface. Cache/log directories and log/partial files are
+/// excluded, symlinks are skipped and reported, and the
+/// destination never exports itself when it sits inside the tree.
+/// `on_progress` runs at the start, before each entry and after
+/// each copied chunk; returning `.Cancel` aborts, deletes the
+/// partial ZIP and fails `cancelled`. The ZIP lands atomically
+/// (sibling `.tmp` + rename); an existing destination is refused
+/// unless `request.overwrite`.
+pub fn export_instance_streaming(
+    request: InstanceExportRequest,
+    on_progress: (ExportProgress) -> ExportControl,
+) -> InstanceExportOutcome needs { std.sys.Fs } fails { ArchiveError } {
+    if request.separator.len() == 0
+        || request.install_root.trim().len() == 0
+        || request.dest_zip_path.trim().len() == 0 {
+        fail err(
+            "invalid_argument",
+            "Separator, install root and destination are required.",
+        )
+    }
+    let (root_exists, root_is_dir, _root_len) = stat_of(request.install_root)
+    if !root_exists || !root_is_dir {
+        fail err(
+            "not_found",
+            "Install folder not found: '${request.install_root}'.",
+        )
+    }
+    let (dest_exists, dest_is_dir, _dest_len) = stat_of(request.dest_zip_path)
+    if dest_is_dir {
+        fail err(
+            "invalid_argument",
+            "Destination is a folder: '${request.dest_zip_path}'.",
+        )
+    }
+    if dest_exists && !request.overwrite {
+        fail err(
+            "dest_exists",
+            "Destination already exists: '${request.dest_zip_path}'.",
+        )
+    }
+    let tmp = "${request.dest_zip_path}.tmp"
+    let walk = Walk { entries: [], skipped_links: [], excluded: [] }
+    walk_tree(
+        request.separator,
+        request.install_root,
+        "",
+        0,
+        [path_key(request.dest_zip_path), path_key(tmp)],
+        mut walk,
+    )?
+    walk.entries.sort_by(compare_walk)
+    // Assemble the plan: instance.json, extras, then the tree.
+    // `seen` values: 1 = taken, 2 = a `replace` extra that wins
+    // over the tree file of the same name.
+    let plan: Vec<PlanEntry> = []
+    let seen: Map<str, u64> = Map.new()
+    let tree_files: u64 = 0
+    let has_instance_json = false
+    if request.instance_json_path is .Some(instance_path) {
+        let (exists, is_dir, len) = stat_of(instance_path)
+        if !exists || is_dir {
+            fail err(
+                "not_found",
+                "instance.json not found: '${instance_path}'.",
+            )
+        }
+        // The instance.json already at the install root is the
+        // same file: the tree entry provides it, no duplicate.
+        let tree_provides = false
+        if path_key(instance_path) == path_key(join_relative(
+            request.separator,
+            request.install_root,
+            INSTANCE_MANIFEST_ENTRY,
+        )) {
+            for entry in walk.entries {
+                if !entry.is_dir
+                    && eq_ci(entry.relative, INSTANCE_MANIFEST_ENTRY) {
+                    tree_provides = true
+                }
+            }
+        }
+        if !tree_provides {
+            plan.push(PlanEntry {
+                name: INSTANCE_MANIFEST_ENTRY,
+                source_path: .Some(instance_path.clone()),
+                extra_bytes: [],
+                size: len,
+                is_dir: false,
+            })
+            seen.insert_str_view(lower(INSTANCE_MANIFEST_ENTRY), 1)
+        }
+        has_instance_json = true
+    }
+    for extra in request.extra_entries {
+        let normalized = bluestar.services.emulator_dlc.normalize_relative(
+            extra.name,
+        )
+        if normalized is .None || (normalized ?? "") != extra.name {
+            fail err(
+                "unsafe_path",
+                "Extra entry name is not a normalized relative path: '${extra.name}'.",
+            )
+        }
+        if extra.bytes.len() > MAX_EXTRA_ENTRY_BYTES {
+            fail err(
+                "too_large",
+                "Extra entry '${extra.name}' is larger than ${MAX_EXTRA_ENTRY_BYTES} bytes.",
+            )
+        }
+        if seen.lookup(lower(extra.name)) is .Some(_) {
+            fail err(
+                "duplicate_entry",
+                "Extra entry '${extra.name}' duplicates another entry.",
+            )
+        }
+        seen.insert_str_view(
+            lower(extra.name),
+            if extra.replace { 2 } else { 1 },
+        )
+        if eq_ci(extra.name, INSTANCE_MANIFEST_ENTRY) {
+            has_instance_json = true
+        }
+        plan.push(PlanEntry {
+            name: extra.name.clone(),
+            source_path: .None,
+            extra_bytes: extra.bytes.clone(),
+            size: extra.bytes.len(),
+            is_dir: false,
+        })
+    }
+    let dirs: u64 = 0
+    for entry in walk.entries {
+        if entry.relative.contains("\\") {
+            // A Linux file name containing `\` would become a
+            // path separator (potentially `..\`) for Windows
+            // extractors: refuse instead of shipping a Zip-Slip.
+            fail err(
+                "unsafe_path",
+                "Install folder contains a name with a backslash: '${entry.relative}'.",
+            )
+        }
+        if seen.lookup(lower(entry.relative)) is .Some(mark) {
+            if mark == 2 && !entry.is_dir {
+                // A `replace` extra (edited INI) wins over the
+                // tree file; it still counts as a tree file.
+                tree_files += 1
+                if eq_ci(entry.relative, INSTANCE_MANIFEST_ENTRY) {
+                    has_instance_json = true
+                }
+                continue
+            }
+            fail err(
+                "duplicate_entry",
+                "Install folder contains '${entry.relative}' twice (case-insensitive), or it collides with instance.json/an extra entry.",
+            )
+        }
+        seen.insert_str_view(lower(entry.relative), 1)
+        if entry.is_dir {
+            dirs += 1
+        } else {
+            tree_files += 1
+            if eq_ci(entry.relative, INSTANCE_MANIFEST_ENTRY) {
+                has_instance_json = true
+            }
+        }
+        plan.push(PlanEntry {
+            name: entry.relative.clone(),
+            source_path: .Some(entry.path.clone()),
+            extra_bytes: [],
+            size: entry.size,
+            is_dir: entry.is_dir,
+        })
+    }
+    if tree_files == 0 {
+        fail err(
+            "empty_export",
+            "Install folder '${request.install_root}' has no files to export.",
+        )
+    }
+    if !has_instance_json {
+        fail err(
+            "missing_instance_json",
+            "No instance.json was provided for the export.",
+        )
+    }
+    if plan.len() > MAX_INSTANCE_ENTRIES {
+        fail err(
+            "too_many_entries",
+            "Export has more than ${MAX_INSTANCE_ENTRIES} entries.",
+        )
+    }
+    let files_total: u64 = 0
+    let bytes_total: u64 = 0
+    for entry in plan {
+        if !entry.is_dir {
+            files_total += 1
+            bytes_total += entry.size
+        }
+    }
+    let state = ProgressState {
+        files_done: 0,
+        files_total: files_total,
+        bytes_done: 0,
+        bytes_total: bytes_total,
+    }
+    report(state, "", on_progress)?
+    make_dirs(parent_of(request.dest_zip_path))?
+    let zip_bytes = match (try write_instance_zip(
+        plan,
+        tmp,
+        request.dest_zip_path,
+        mut state,
+        on_progress,
+    )) {
+        .Ok(value) => value
+        .Err(error) => {
+            remove_quiet(tmp)
+            fail error
+        }
+    }
+    rename_final(tmp, request.dest_zip_path, request.overwrite)?
+    let (landed, _dir, landed_len) = stat_of(request.dest_zip_path)
+    if !landed || landed_len != zip_bytes {
+        fail err(
+            "io_error",
+            "Written file '${request.dest_zip_path}' has the wrong size.",
+        )
+    }
+    // Final progress notification only: the ZIP already landed,
+    // so a `.Cancel` here must not turn success into an error.
+    match (try report(state, "", on_progress)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    InstanceExportOutcome {
+        path: request.dest_zip_path.clone(),
+        files: files_total,
+        dirs: dirs,
+        source_bytes: bytes_total,
+        zip_bytes: zip_bytes,
+        skipped_links: walk.skipped_links.clone(),
+        excluded: walk.excluded.clone(),
+    }
+}
+
+// ── Tests (MemFs fixtures) ───────────────────────────────────────────
+
+priv fn active_member() -> bluestar.core.blu.BluMembership {
+    bluestar.core.blu.BluMembership {
+        state: .Active,
+        member_until: .None,
+        slot_lost: false,
+    }
+}
+
+priv fn free_member() -> bluestar.core.blu.BluMembership {
+    bluestar.core.blu.BluMembership.none()
+}
+
+priv fn fixture_pack() -> bluestar.services.mods_online.Modpack {
+    bluestar.services.mods_online.Modpack {
+        name: "Cool Pack",
+        created_at: "2026-12-31T00:00:00Z",
+        icon_path: .Some("icons/cool.png"),
+        mods: [
+            bluestar.services.mods_online.ModpackEntry {
+                id: "local:cool",
+                name: "Cool",
+                version: .Some("1.2"),
+                is_enabled: true,
+            },
+            bluestar.services.mods_online.ModpackEntry {
+                id: "thunderstore:x:y:z",
+                name: "Ghost",
+                version: .None,
+                is_enabled: false,
+            },
+        ],
+    }
+}
+
+test "crc32 known vector" {
+    assert crc32_of(crc32_table(), std.bytes.of_str("123456789"))
+        == 3421780262
+    assert crc32_of(crc32_table(), []) == 0
+}
+
+test "modpack export import roundtrip with icon" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data/modpacks/icons")?
+        std.sys.Fs.write("/data/modpacks/icons/cool.png", b"png-bytes")?
+        bluestar.services.mods_online.save_modpack(
+            active_member(),
+            "/",
+            "/data/modpacks",
+            fixture_pack(),
+        )?
+        let outcome = export_modpack_zip(
+            active_member(),
+            "/",
+            "/data/modpacks",
+            "Cool Pack",
+            "/out/cool.zip",
+            false,
+        )?
+        assert outcome.files == 2
+        assert outcome.included_files == ["icons/cool.png"]
+        assert outcome.missing_files.len() == 0
+        assert !(std.sys.Fs.exists("/out/cool.zip.tmp")?)
+        // The ZIP carries the manifest and the icon, nothing else.
+        let wire = std.sys.Fs.read("/out/cool.zip")?
+        let archive = zip.Archive.from_bytes_with(
+            wire.view_of(),
+            import_zip_options(),
+        )?
+        let names: Vec<str> = []
+        for entry in archive.entries() {
+            names.push(entry.path.clone())
+        }
+        assert names == ["modpack.json", "icons/cool.png"]
+        // Import into a fresh root: pack saved, icon extracted and
+        // icon_path rewritten to the extracted location.
+        let imported = import_modpack_zip(
+            active_member(),
+            "/",
+            "/data2/modpacks",
+            "/out/cool.zip",
+        )?
+        assert imported.name == "Cool Pack"
+        assert imported.mods.len() == 2
+        assert imported.mods[0].id == "local:cool"
+        assert imported.mods[0].is_enabled
+        assert !imported.mods[1].is_enabled
+        assert imported.icon_path
+            == .Some("/data2/modpacks/icons/cool.png")
+        assert std.sys.Fs.read_text("/data2/modpacks/icons/cool.png")?
+            == "png-bytes"
+        assert bluestar.services.mods_online.list_modpacks(
+            active_member(),
+            "/data2/modpacks",
+        )? == ["Cool_Pack"]
+        // Existing destination refuses without the flag and the
+        // original bytes survive; with the flag it is replaced.
+        let refused = try export_modpack_zip(
+            active_member(),
+            "/",
+            "/data/modpacks",
+            "Cool Pack",
+            "/out/cool.zip",
+            false,
+        )
+        assert refused.is_err()
+        if refused is .Err(error) {
+            assert error.code == "dest_exists"
+        }
+        assert std.sys.Fs.read("/out/cool.zip")? == wire
+        export_modpack_zip(
+            active_member(),
+            "/",
+            "/data/modpacks",
+            "Cool Pack",
+            "/out/cool.zip",
+            true,
+        )?
+        // Missing pack is a typed not_found, no file written.
+        let missing = try export_modpack_zip(
+            active_member(),
+            "/",
+            "/data/modpacks",
+            "Nope",
+            "/out/nope.zip",
+            false,
+        )
+        assert missing.is_err()
+        if missing is .Err(error) {
+            assert error.code == "not_found"
+        }
+        assert !(std.sys.Fs.exists("/out/nope.zip")?)
+    }
+}
+
+test "modpack import rejects zip-slip and missing manifest" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/src")?
+        let manifest = bluestar.services.mods_online.modpack_to_json(
+            fixture_pack(),
+        )
+        let evil = zip.Archive.new()
+        evil.put("modpack.json", std.bytes.of_str(manifest), .Stored)?
+        evil.put("../evil.txt", b"evil", .Stored)?
+        std.sys.Fs.write("/src/evil.zip", zip.Archive.to_bytes(evil))?
+        let refused = try import_modpack_zip(
+            active_member(),
+            "/",
+            "/data/modpacks",
+            "/src/evil.zip",
+        )
+        assert refused.is_err()
+        if refused is .Err(error) {
+            assert error.code == "unsafe_path"
+        }
+        assert !(std.sys.Fs.exists("/evil.txt")?)
+        assert !(std.sys.Fs.exists("/data/modpacks")?)
+        let absolute = zip.Archive.new()
+        absolute.put("/etc/passwd", b"x", .Stored)?
+        absolute.put("modpack.json", std.bytes.of_str(manifest), .Stored)?
+        std.sys.Fs.write(
+            "/src/absolute.zip",
+            zip.Archive.to_bytes(absolute),
+        )?
+        let refused_absolute = try import_modpack_zip(
+            active_member(),
+            "/",
+            "/data/modpacks",
+            "/src/absolute.zip",
+        )
+        assert refused_absolute.is_err()
+        if refused_absolute is .Err(error) {
+            assert error.code == "unsafe_path"
+        }
+        let bare = zip.Archive.new()
+        bare.put("readme.txt", b"hi", .Stored)?
+        std.sys.Fs.write("/src/bare.zip", zip.Archive.to_bytes(bare))?
+        let no_manifest = try import_modpack_zip(
+            active_member(),
+            "/",
+            "/data/modpacks",
+            "/src/bare.zip",
+        )
+        assert no_manifest.is_err()
+        if no_manifest is .Err(error) {
+            assert error.code == "invalid_modpack"
+        }
+        assert !(std.sys.Fs.exists("/data/modpacks")?)
+    }
+}
+
+test "modpack zip operations require BLU before disk" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data/modpacks")?
+        bluestar.services.mods_online.save_modpack(
+            active_member(),
+            "/",
+            "/data/modpacks",
+            fixture_pack(),
+        )?
+        let exported = try export_modpack_zip(
+            free_member(),
+            "/",
+            "/data/modpacks",
+            "Cool Pack",
+            "/out/cool.zip",
+            false,
+        )
+        assert exported.is_err()
+        if exported is .Err(error) {
+            assert error.code == "blu_required"
+        }
+        assert !(std.sys.Fs.exists("/out")?)
+        let imported = try import_modpack_zip(
+            free_member(),
+            "/",
+            "/data2/modpacks",
+            "/out/cool.zip",
+        )
+        assert imported.is_err()
+        if imported is .Err(error) {
+            assert error.code == "blu_required"
+        }
+        assert !(std.sys.Fs.exists("/data2")?)
+    }
+}
+
+priv fn write_fixture(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(parent_of(path))?
+    std.sys.write_text(path, text)?
+}
+
+test "instance export streams subdirs and a multi-MB file" {
+    provide { std.sys.MemFs } {
+        write_fixture("/games/fixture/game.exe", "fake-exe")?
+        write_fixture("/games/fixture/data/level.txt", "level-one")?
+        write_fixture("/games/fixture/data/nested/deep.txt", "deep")?
+        write_fixture("/games/fixture/cache/junk.bin", "junk")?
+        write_fixture("/games/fixture/logs/run.log", "log")?
+        write_fixture("/games/fixture/debug.log", "log")?
+        std.sys.Fs.make_dir_all("/games/fixture/empty-dir")?
+        // ~3 MiB patterned payload, built from a repeated block.
+        let block: Vec<u8> = []
+        for i in 0..65536 {
+            block.push((i % 251).to_u8())
+        }
+        let big: Vec<u8> = []
+        for _round in 0..48 {
+            big.push_bytes(block.view_of())
+        }
+        std.sys.Fs.write("/games/fixture/data/big.bin", big.clone())?
+        write_fixture(
+            "/data/instances/abc/instance.json",
+            "{\"id\":\"abc\"}",
+        )?
+        let request = InstanceExportRequest {
+            separator: "/",
+            install_root: "/games/fixture",
+            instance_json_path: .Some("/data/instances/abc/instance.json"),
+            dest_zip_path: "/out/fixture.zip",
+            overwrite: false,
+            extra_entries: [
+                ArchiveExtraEntry {
+                    name: "config/export.ini",
+                    bytes: std.bytes.of_str("[Export]\nMode=1\n"),
+                },
+            ],
+        }
+        let outcome = export_instance_streaming(
+            request,
+            { _progress => ExportControl.Continue },
+        )?
+        assert outcome.files == 6
+        assert outcome.dirs == 3
+        assert outcome.source_bytes == big.len() + 8 + 9 + 4 + 12 + 16
+        assert outcome.excluded.len() == 3
+        assert outcome.skipped_links.len() == 0
+        assert !(std.sys.Fs.exists("/out/fixture.zip.tmp")?)
+        // The stored ZIP is readable by the zip dependency and the
+        // big entry round-trips byte for byte (CRC included).
+        let wire = std.sys.Fs.read("/out/fixture.zip")?
+        assert wire.len() == outcome.zip_bytes
+        let options = zip.Options {
+            max_entries: 1000,
+            max_archive_bytes: 67108864,
+            max_entry_bytes: 67108864,
+            max_inflated_bytes: 67108864,
+            max_inflate_bytes: 67108864,
+        }
+        let archive = zip.Archive.from_bytes_with(wire.view_of(), options)?
+        let names: Vec<str> = []
+        let big_index: u64 = 0
+        let entries = archive.entries()
+        for i in 0..entries.len() {
+            names.push(entries[i].path.clone())
+            if entries[i].path == "data/big.bin" {
+                big_index = i
+            }
+        }
+        assert names == [
+            "instance.json",
+            "config/export.ini",
+            "data/",
+            "data/big.bin",
+            "data/level.txt",
+            "data/nested/",
+            "data/nested/deep.txt",
+            "empty-dir/",
+            "game.exe",
+        ]
+        assert archive.bytes_at(big_index, options)? == big
+        assert archive.bytes_at(0, options)?
+            == std.bytes.of_str("{\"id\":\"abc\"}")
+        // Existing destination refuses without the flag.
+        let refused = try export_instance_streaming(
+            request,
+            { _progress => ExportControl.Continue },
+        )
+        assert refused.is_err()
+        if refused is .Err(error) {
+            assert error.code == "dest_exists"
+        }
+        assert std.sys.Fs.read("/out/fixture.zip")? == wire
+        // Cancellation leaves neither destination nor partial ZIP.
+        let cancel_request = InstanceExportRequest {
+            separator: "/",
+            install_root: "/games/fixture",
+            instance_json_path: .Some("/data/instances/abc/instance.json"),
+            dest_zip_path: "/out/cancelled.zip",
+            overwrite: false,
+            extra_entries: [],
+        }
+        let cancelled = try export_instance_streaming(
+            cancel_request,
+            { _progress => ExportControl.Cancel },
+        )
+        assert cancelled.is_err()
+        if cancelled is .Err(error) {
+            assert error.code == "cancelled"
+        }
+        assert !(std.sys.Fs.exists("/out/cancelled.zip")?)
+        assert !(std.sys.Fs.exists("/out/cancelled.zip.tmp")?)
+        // No instance.json anywhere refuses instead of shipping an
+        // incomplete archive.
+        let bare_request = InstanceExportRequest {
+            separator: "/",
+            install_root: "/games/fixture",
+            instance_json_path: .None,
+            dest_zip_path: "/out/bare.zip",
+            overwrite: false,
+            extra_entries: [],
+        }
+        let bare = try export_instance_streaming(
+            bare_request,
+            { _progress => ExportControl.Continue },
+        )
+        assert bare.is_err()
+        if bare is .Err(error) {
+            assert error.code == "missing_instance_json"
+        }
+        assert !(std.sys.Fs.exists("/out/bare.zip")?)
+    }
+}
+
+test "modpack preview parses without writing and import ignores payload" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/src")?
+        let manifest = bluestar.services.mods_online.modpack_to_json(
+            fixture_pack(),
+        )
+        let archive = zip.Archive.new()
+        archive.put(
+            "wrapper/modpack.json",
+            std.bytes.of_str(manifest),
+            .Stored,
+        )?
+        archive.put("wrapper/icons/cool.png", b"png-bytes", .Stored)?
+        archive.put("wrapper/payload.bin", b"never extracted", .Stored)?
+        std.sys.Fs.write("/src/pack.zip", zip.Archive.to_bytes(archive))?
+        let preview = preview_modpack_zip(active_member(), "/src/pack.zip")?
+        assert preview.name == "Cool Pack"
+        assert preview.mods.len() == 2
+        assert preview.icon_path == .Some("icons/cool.png")
+        // Preview wrote nothing anywhere.
+        assert !(std.sys.Fs.exists("/data")?)
+        let imported = import_modpack_zip(
+            active_member(),
+            "/",
+            "/data/modpacks",
+            "/src/pack.zip",
+        )?
+        assert imported.icon_path
+            == .Some("/data/modpacks/icons/cool.png")
+        assert !(std.sys.Fs.exists("/data/modpacks/payload.bin")?)
+        assert !(std.sys.Fs.exists("/data/modpacks/wrapper")?)
+        // Preview is BLU-gated before disk too.
+        let refused = try preview_modpack_zip(
+            free_member(),
+            "/src/pack.zip",
+        )
+        assert refused.is_err()
+        if refused is .Err(error) {
+            assert error.code == "blu_required"
+        }
+    }
+}
+
+test "modpack export embeds a picked icon outside the root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data/modpacks")?
+        std.sys.Fs.make_dir_all("/home/valen/Pictures")?
+        std.sys.Fs.write("/home/valen/Pictures/cool.png", b"picked")?
+        let pack = fixture_pack()
+        pack.icon_path = .Some("/home/valen/Pictures/cool.png")
+        bluestar.services.mods_online.save_modpack(
+            active_member(),
+            "/",
+            "/data/modpacks",
+            pack,
+        )?
+        let outcome = export_modpack_zip(
+            active_member(),
+            "/",
+            "/data/modpacks",
+            "Cool Pack",
+            "/out/cool.zip",
+            false,
+        )?
+        assert outcome.included_files == ["icon/cool.png"]
+        assert outcome.missing_files.len() == 0
+        let wire = std.sys.Fs.read("/out/cool.zip")?
+        let archive = zip.Archive.from_bytes_with(
+            wire.view_of(),
+            import_zip_options(),
+        )?
+        let manifest = archive.bytes_at(0, import_zip_options())?
+        let manifest_bytes = std.bytes.Bytes.new()
+        manifest_bytes.push_bytes(manifest.view_of())
+        let manifest_text = manifest_bytes.to_str()?
+        // The local path never leaks into the shared ZIP.
+        assert !manifest_text.contains("/home/valen")
+        assert manifest_text.contains("icon/cool.png")
+        // And it round-trips back under the importing root.
+        let imported = import_modpack_zip(
+            active_member(),
+            "/",
+            "/data2/modpacks",
+            "/out/cool.zip",
+        )?
+        assert imported.icon_path
+            == .Some("/data2/modpacks/icon/cool.png")
+        assert std.sys.Fs.read_text("/data2/modpacks/icon/cool.png")?
+            == "picked"
+    }
+}
+
+test "instance export ini override replaces the tree ini" {
+    provide { std.sys.MemFs } {
+        write_fixture("/games/fixture/game.exe", "fake-exe")?
+        write_fixture(
+            "/games/fixture/config/export.ini",
+            "[Export]\nMode=0\nKeep=me\n",
+        )?
+        write_fixture("/games/fixture/instance.json", "{\"id\":\"x\"}")?
+        let entry = ini_override_entry(
+            "config/export.ini",
+            .Some("[Export]\nMode=0\nKeep=me\n"),
+            "Export",
+            [("Mode", "1")],
+        )?
+        assert entry.replace
+        let request = InstanceExportRequest {
+            separator: "/",
+            install_root: "/games/fixture",
+            // Same file the tree already carries at its root:
+            // provided once, not a duplicate.
+            instance_json_path: .Some("/games/fixture/instance.json"),
+            dest_zip_path: "/out/fixture.zip",
+            overwrite: false,
+            extra_entries: [entry],
+        }
+        let outcome = export_instance_streaming(
+            request,
+            { _progress => ExportControl.Continue },
+        )?
+        assert outcome.files == 3
+        let wire = std.sys.Fs.read("/out/fixture.zip")?
+        let options = zip.Options {
+            max_entries: 1000,
+            max_archive_bytes: 67108864,
+            max_entry_bytes: 67108864,
+            max_inflated_bytes: 67108864,
+            max_inflate_bytes: 67108864,
+        }
+        let archive = zip.Archive.from_bytes_with(wire.view_of(), options)?
+        let names: Vec<str> = []
+        let ini_index: u64 = 0
+        let entries = archive.entries()
+        for i in 0..entries.len() {
+            names.push(entries[i].path.clone())
+            if entries[i].path == "config/export.ini" {
+                ini_index = i
+            }
+        }
+        assert names == [
+            "config/export.ini",
+            "config/",
+            "game.exe",
+            "instance.json",
+        ]
+        let ini = archive.bytes_at(ini_index, options)?
+        let ini_bytes = std.bytes.Bytes.new()
+        ini_bytes.push_bytes(ini.view_of())
+        let ini_text = ini_bytes.to_str()?
+        assert ini_text.contains("Mode = 1")
+        assert ini_text.contains("Keep=me")
+        // INI injection through a value is refused.
+        let injected = try ini_override_entry(
+            "config/export.ini",
+            .None,
+            "Export",
+            [("Mode", "1\nEvil=2")],
+        )
+        assert injected.is_err()
+        if injected is .Err(error) {
+            assert error.code == "invalid_argument"
+        }
+    }
+}
+
+test "instance export refuses backslash entry names" {
+    provide { std.sys.MemFs } {
+        write_fixture("/games/fixture/game.exe", "fake-exe")?
+        write_fixture("/games/fixture/instance.json", "{\"id\":\"x\"}")?
+        // MemFs normalizes a backslash in a write path away, so the
+        // refusal is exercised through an extra entry name; the
+        // tree walk applies the same check to real file names.
+        let request = InstanceExportRequest {
+            separator: "/",
+            install_root: "/games/fixture",
+            instance_json_path: .None,
+            dest_zip_path: "/out/fixture.zip",
+            overwrite: false,
+            extra_entries: [ArchiveExtraEntry {
+                name: "..\\evil.txt",
+                bytes: b"evil",
+            }],
+        }
+        let refused = try export_instance_streaming(
+            request,
+            { _progress => ExportControl.Continue },
+        )
+        assert refused.is_err()
+        if refused is .Err(error) {
+            assert error.code == "unsafe_path"
+        }
+        assert !(std.sys.Fs.exists("/out/fixture.zip")?)
+    }
+}
