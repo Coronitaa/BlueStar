@@ -1,0 +1,627 @@
+/// Linux process supervisor for one game session: the driving
+/// half of `bluestar.launcher.session`. Spawns the initial program
+/// in its own process group (the `spawn_io`/`own_group` pattern of
+/// `bluestar.downloads.depot_sidecar`), scans `/proc` for successor
+/// processes under the instance root, keeps the session alive when
+/// the launcher closes but an adopted successor lives, and kills
+/// the whole group with no residuals on kill/timeout.
+///
+/// Adoption evidence on Linux: `std.sys.Fs` has no readlink, so
+/// `/proc/<pid>/exe` cannot be resolved; the snapshot exe path is
+/// the first `/proc/<pid>/cmdline` token under the instance root
+/// (a script successor shows as `/bin/sh <root>/game.sh`), else
+/// argv[0], with `/proc/<pid>/comm` as the name fallback. A native
+/// successor exec'd from the root has argv[0] under the root, so
+/// both shapes adopt; a successor that rewrites its argv and lives
+/// outside the root is the documented gap (known-name matching in
+/// the session machine still covers it when comm matches).
+///
+/// No secrets in argv: program/args/env are the caller's explicit
+/// launch spec, environment is never inherited wholesale.
+namespace bluestar.launcher.supervisor
+
+/// Everything needed to run one supervised session. `timeout_ms`
+/// and `kill_after_ms` are wall-clock budgets from spawn; 0 means
+/// never. `kill_after_ms` is the fixture/CLI knob proving the kill
+/// path while a successor lives.
+pub struct SupervisorSpec {
+    pub program: str
+    pub args: Vec<str>
+    pub env: Vec<str>
+    pub cwd: str
+    pub instance_root: str
+    pub known_exe_names: Vec<str>
+    pub helper_candidate: bool
+    pub timeout_ms: u64
+    pub kill_after_ms: u64
+}
+
+/// How one supervised session settled.
+pub struct SupervisorResult {
+    pub initial_pid: u32
+    pub adopted_pids: Vec<u32>
+    pub exit_code: Option<u64>
+    pub signal: Option<u64>
+    pub elapsed_ms: u64
+    pub killed: bool
+    pub timed_out: bool
+    pub kill_requested: bool
+    /// True when an adopted successor was still alive after the
+    /// initial process exited: the session outlived its launcher.
+    pub successor_outlived_launcher: bool
+    pub playtime_ms: u64
+    pub error: Option<str>
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+priv fn sleep_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.nanos(ms * 1000000))
+}
+
+/// Process-group id from `/proc/<pid>/stat` text: fields after the
+/// parenthesised comm are state, ppid, pgrp. Pure and tested.
+pub fn parse_pgrp(stat_text: str) -> Option<u64> {
+    let close: Option<u64> = .None
+    let index: u64 = 0
+    while index < stat_text.len() {
+        if stat_text.byte(index) == 41u8 {
+            close = .Some(index)
+        }
+        index += 1
+    }
+    if close is .None {
+        return .None
+    }
+    let rest = stat_text[(close ?? 0) + 1..stat_text.len()].trim()
+    let fields = rest.split(" ")
+    let clean: Vec<str> = []
+    for field in fields {
+        if field.len() > 0 {
+            clean.push(field.clone())
+        }
+    }
+    if clean.len() < 3 {
+        return .None
+    }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(clean[2])?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    move parsed
+}
+
+/// cmdline tokens from the NUL-separated `/proc/<pid>/cmdline`
+/// bytes. Pure and tested.
+pub fn cmdline_tokens(bytes: Vec<u8>) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let current = std.bytes.Bytes.new()
+    for byte in bytes {
+        if byte == 0u8 {
+            if current.len() > 0 {
+                tokens.push(std.text.from_utf8_lossy(current.view_of()))
+                current.clear()
+            }
+        } else {
+            current.push_byte(byte)
+        }
+    }
+    if current.len() > 0 {
+        tokens.push(std.text.from_utf8_lossy(current.view_of()))
+    }
+    move tokens
+}
+
+/// Snapshot exe path for one cmdline: first token under the
+/// instance root, else argv[0], else empty. Pure and tested.
+pub fn snapshot_exe_path(tokens: Vec<str>, instance_root: str) -> str {
+    for token in tokens {
+        if bluestar.launcher.session.path_inside_root(token, instance_root) {
+            return token.clone()
+        }
+    }
+    if tokens.len() > 0 {
+        return tokens[0].clone()
+    }
+    ""
+}
+
+priv fn parse_pid(name: str) -> Option<u32> {
+    if name.len() == 0 {
+        return .None
+    }
+    let index: u64 = 0
+    while index < name.len() {
+        let byte = name.byte(index)
+        if byte < 48u8 || byte > 57u8 {
+            return .None
+        }
+        index += 1
+    }
+    let parsed: Option<u64> = try { .Some(std.num.parse_u64(name)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    if parsed is .Some(value) {
+        return .Some(value.to_u32())
+    }
+    .None
+}
+
+/// One `/proc` scan as session snapshots. Processes that vanish or
+/// are unreadable mid-scan are skipped, never fatal.
+pub fn scan_proc(instance_root: str) -> Vec<bluestar.launcher.session.ProcessSnapshot>
+needs { std.sys.Fs } {
+    let snapshots: Vec<bluestar.launcher.session.ProcessSnapshot> = []
+    let entries = match (try std.sys.Fs.list("/proc")) {
+        .Ok(value) => value
+        .Err(_) => return snapshots
+    }
+    for entry in entries {
+        let pid = parse_pid(entry.name)
+        if pid is .None {
+            continue
+        }
+        let cmdline = match (try std.sys.Fs.read("/proc/${entry.name}/cmdline")) {
+            .Ok(value) => value
+            .Err(_) => continue
+        }
+        let tokens = cmdline_tokens(cmdline)
+        let exe_path = snapshot_exe_path(tokens, instance_root)
+        let comm_opt: Option<str> = try { std.sys.Fs.read_text("/proc/${entry.name}/comm")? }
+        let comm = (comm_opt ?? "").trim()
+        snapshots.push(bluestar.launcher.session.ProcessSnapshot {
+            pid: pid ?? 0,
+            exe_path: exe_path,
+            name: comm,
+        })
+    }
+    move snapshots
+}
+
+/// Pids whose process group is `pgid`, from `/proc` stat files:
+/// the group-kill target list when the group leader already
+/// exited and `IoChild.abort` is no longer available.
+pub fn group_member_pids(pgid: u32) -> Vec<u32> needs { std.sys.Fs } {
+    let members: Vec<u32> = []
+    let entries = match (try std.sys.Fs.list("/proc")) {
+        .Ok(value) => value
+        .Err(_) => return members
+    }
+    for entry in entries {
+        let pid = parse_pid(entry.name)
+        if pid is .None {
+            continue
+        }
+        let stat_opt: Option<str> = try { std.sys.Fs.read_text("/proc/${entry.name}/stat")? }
+        if stat_opt is .None {
+            continue
+        }
+        let stat = stat_opt ?? ""
+        if parse_pgrp(stat) == .Some(pgid.to_u64()) {
+            members.push(pid ?? 0)
+        }
+    }
+    move members
+}
+
+pub fn pid_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0 {
+        return false
+    }
+    match (try std.sys.Process.kill(pid.to_u64(), 0)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Kills every member of the group (SIGTERM, short grace, then
+/// SIGKILL) plus any explicitly tracked pids, and waits until
+/// they are gone. Used when the leader already exited; when it
+/// still lives the caller uses `IoChild.abort` instead.
+priv fn kill_group(pgid: u32, extra_pids: Vec<u32>) needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock,
+} {
+    let targets = group_member_pids(pgid)
+    for pid in extra_pids {
+        if !targets.contains(pid) {
+            targets.push(pid)
+        }
+    }
+    for sig in [15i32, 9] {
+        let any_alive = false
+        for pid in targets {
+            if pid_alive(pid) {
+                any_alive = true
+                match (try std.sys.Process.kill(pid.to_u64(), sig)) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+        }
+        if !any_alive {
+            return
+        }
+        let waited: u64 = 0
+        while waited < 500 {
+            let still = false
+            for pid in targets {
+                if pid_alive(pid) {
+                    still = true
+                }
+            }
+            if !still {
+                return
+            }
+            sleep_ms(25)
+            waited += 25
+        }
+    }
+}
+
+priv fn failed_result(started_ms: u64, message: str) -> SupervisorResult
+needs { std.sys.Clock } {
+    SupervisorResult {
+        initial_pid: 0,
+        adopted_pids: [],
+        exit_code: .None,
+        signal: .None,
+        elapsed_ms: now_ms() - started_ms,
+        killed: false,
+        timed_out: false,
+        kill_requested: false,
+        successor_outlived_launcher: false,
+        playtime_ms: 0,
+        error: .Some(message.clone()),
+    }
+}
+
+/// Runs one supervised session to settlement: spawn in its own
+/// group, adopt successors from `/proc`, stay alive while the
+/// session machine says so, and guarantee no group member
+/// survives a kill/timeout return.
+pub fn run_supervised(spec: SupervisorSpec) -> SupervisorResult needs {
+    std.sys.Process, std.sys.Fs, std.sys.Clock,
+} {
+    let started_ms = now_ms()
+    if spec.program.trim().len() == 0 {
+        return failed_result(started_ms, "Launcher program is not configured.")
+    }
+    let known = bluestar.launcher.session.collect_known_exe_names(spec.known_exe_names)
+    let baseline = bluestar.launcher.session.baseline_pids(
+        scan_proc(spec.instance_root),
+        spec.instance_root,
+        known,
+    )
+    let command = std.sys.Command {
+        program: spec.program.clone(),
+        args: spec.args.clone(),
+        cwd: spec.cwd.clone(),
+        env: .Some(spec.env.clone()),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    let child = match (try std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: true,
+        reset_sigpipe: false,
+    })) {
+        .Ok(value) => value
+        .Err(error) => {
+            return failed_result(
+                started_ms,
+                "cannot start launcher '${spec.program}': ${error}",
+            )
+        }
+    }
+    let initial_pid = child.pid()
+    let session = bluestar.launcher.session.track_initial(
+        bluestar.launcher.session.new_session(
+            spec.instance_root,
+            baseline,
+            known,
+            spec.helper_candidate,
+            started_ms,
+        ),
+        bluestar.launcher.session.ProcessSnapshot {
+            pid: initial_pid,
+            exe_path: spec.program.clone(),
+            name: bluestar.launcher.session.exe_stem(spec.program),
+        },
+    )
+    let adopted_pids: Vec<u32> = []
+    let exit: Option<std.sys.Exit> = .None
+    let initial_exited = false
+    let killed = false
+    let timed_out = false
+    let kill_requested = false
+    let successor_outlived = false
+    let last_probe_ms = started_ms
+    let handoff_deadline_ms: Option<u64> = .None
+
+    loop {
+        let now = now_ms()
+        // Initial process exit, exactly once.
+        if !initial_exited {
+            match (try child.try_wait()) {
+                .Ok(.Some(status)) => {
+                    exit = .Some(status)
+                    initial_exited = true
+                    session = bluestar.launcher.session.on_process_exit(
+                        session,
+                        initial_pid,
+                        now,
+                    )
+                    if session.state is .Handoff {
+                        let delay = bluestar.launcher.session.next_handoff_delay_ms(session) ?? 0
+                        handoff_deadline_ms = .Some(now + delay)
+                    }
+                }
+                .Ok(.None) => {}
+                .Err(_) => {
+                    initial_exited = true
+                    session = bluestar.launcher.session.on_process_exit(
+                        session,
+                        initial_pid,
+                        now,
+                    )
+                }
+            }
+        }
+        // Adopted successors that died leave the session.
+        for pid in adopted_pids {
+            if bluestar.launcher.session.is_tracked(session, pid) && !pid_alive(pid) {
+                session = bluestar.launcher.session.on_process_exit(session, pid, now)
+                if session.state is .Handoff {
+                    let delay = bluestar.launcher.session.next_handoff_delay_ms(session) ?? 0
+                    handoff_deadline_ms = .Some(now + delay)
+                }
+            }
+        }
+        if initial_exited {
+            for pid in adopted_pids {
+                if pid_alive(pid) {
+                    successor_outlived = true
+                }
+            }
+        }
+        // Successor probe: every 100 ms while running (the 1 s
+        // contract probe is the ceiling, not a floor, for a
+        // fixture supervisor), and on handoff deadlines.
+        let probe_due = now >= last_probe_ms + 100
+            || (handoff_deadline_ms is .Some(deadline) && now >= deadline)
+        if probe_due && !(session.state is .Ended) && !kill_requested {
+            last_probe_ms = now
+            let snapshot = scan_proc(spec.instance_root)
+            if session.state is .Handoff
+                && handoff_deadline_ms is .Some(deadline) && now >= deadline {
+                let (next, adopted) = bluestar.launcher.session.on_handoff_probe(
+                    session,
+                    snapshot,
+                )
+                session = next
+                for entry in adopted {
+                    adopted_pids.push(entry.pid)
+                }
+                if session.state is .Handoff {
+                    let delay = bluestar.launcher.session.next_handoff_delay_ms(session) ?? 0
+                    handoff_deadline_ms = .Some(now + delay)
+                } else {
+                    handoff_deadline_ms = .None
+                }
+            } else {
+                let (next, adopted) = bluestar.launcher.session.adopt(session, snapshot)
+                session = next
+                for entry in adopted {
+                    if entry.pid != initial_pid {
+                        adopted_pids.push(entry.pid)
+                    }
+                }
+            }
+        }
+        // Kill / timeout budgets.
+        if spec.kill_after_ms > 0 && now >= started_ms + spec.kill_after_ms {
+            kill_requested = true
+        }
+        if spec.timeout_ms > 0 && now >= started_ms + spec.timeout_ms {
+            timed_out = true
+            kill_requested = true
+        }
+        if kill_requested {
+            let (next, _pids) = bluestar.launcher.session.request_kill(session)
+            session = next
+            killed = true
+            break
+        }
+        if !bluestar.launcher.session.is_alive(session) {
+            break
+        }
+        // Safety net: a session with nothing tracked and no
+        // handoff must not spin even if state logic changes.
+        if initial_exited && !bluestar.launcher.session.has_live_process(session)
+            && !(session.state is .Handoff) {
+            break
+        }
+        sleep_ms(25)
+    }
+
+    // Settlement: reap the initial child and, on kill, leave no
+    // group member behind.
+    if killed {
+        if !initial_exited {
+            // Leader alive: abort kills the whole group and reaps.
+            std.sys.IoChild.abort(move child)
+        } else {
+            match (try std.sys.IoChild.close(move child)) {
+                .Ok(output) => {
+                    if exit is .None {
+                        exit = .Some(output.status)
+                    }
+                }
+                .Err(_) => {}
+            }
+            kill_group(initial_pid, adopted_pids)
+        }
+    } else {
+        match (try std.sys.IoChild.close(move child)) {
+            .Ok(output) => {
+                if exit is .None {
+                    exit = .Some(output.status)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+
+    let exit_code: Option<u64> = .None
+    let signal: Option<u64> = .None
+    if exit is .Some(status) {
+        match status {
+            .Code { code } => exit_code = .Some(code.to_u64())
+            .Signal { number } => signal = .Some(number.to_u64())
+            .Unknown => {}
+        }
+    }
+    let playtime = bluestar.launcher.session.playtime_at(session, now_ms())
+    SupervisorResult {
+        initial_pid: initial_pid,
+        adopted_pids: adopted_pids,
+        exit_code: exit_code,
+        signal: signal,
+        elapsed_ms: now_ms() - started_ms,
+        killed: killed,
+        timed_out: timed_out,
+        kill_requested: kill_requested,
+        successor_outlived_launcher: successor_outlived,
+        playtime_ms: playtime.elapsed_ms,
+        error: .None,
+    }
+}
+
+test "proc parsing: pgrp, cmdline tokens, snapshot exe path" {
+    assert parse_pgrp("123 (sh) S 1 123 123 0 -1 4194304") == .Some(123)
+    assert parse_pgrp("45 (weird ) name) S 1 45 45") == .Some(45)
+    assert parse_pgrp("garbage") is .None
+    let bytes = std.bytes.of_str("/bin/sh")
+    bytes.push(0u8)
+    for byte in std.bytes.of_str("/games/foo/game.sh") {
+        bytes.push(byte)
+    }
+    bytes.push(0u8)
+    let tokens = cmdline_tokens(bytes)
+    assert tokens == ["/bin/sh", "/games/foo/game.sh"]
+    assert snapshot_exe_path(tokens, "/games/foo") == "/games/foo/game.sh"
+    assert snapshot_exe_path(["/games/foo/Game", "--flag"], "/games/foo")
+        == "/games/foo/Game"
+    assert snapshot_exe_path(["/usr/bin/tool"], "/games/foo") == "/usr/bin/tool"
+    assert snapshot_exe_path([], "/games/foo") == ""
+}
+
+priv fn write_fixture(dir: str, name: str, body: str) -> str
+needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let path = "${dir}/${name}"
+    std.sys.write_text(path, body)?
+    move path
+}
+
+test "fixture: launcher closes, successor adopted, kill leaves nothing" {
+    if !(bluestar.platform.current_os() is .Linux) {
+        return
+    }
+    provide { std.sys.Host } {
+        let base = "/tmp/bluestar-launcher-test-${std.sys.Process.pid()}"
+        let root = "${base}/instance"
+        // Successor under the instance root; it sleeps in a child
+        // so the kill must take the whole group, not one pid.
+        let _game = write_fixture(root, "game.sh", "#!/bin/sh\nsleep 30\n")?
+        let launcher = write_fixture(
+            base,
+            "launcher.sh",
+            "#!/bin/sh\n/bin/sh \"${root}/game.sh\" &\nsleep 0.2\nexit 0\n",
+        )?
+        let result = run_supervised(SupervisorSpec {
+            program: "/bin/sh",
+            args: [launcher.clone()],
+            env: ["PATH=/usr/bin:/bin"],
+            cwd: base.clone(),
+            instance_root: root.clone(),
+            known_exe_names: ["game"],
+            helper_candidate: true,
+            timeout_ms: 15000,
+            kill_after_ms: 2500,
+        })
+        assert result.error is .None
+        assert result.initial_pid > 0
+        assert result.exit_code == .Some(0)
+        assert result.adopted_pids.len() >= 1
+        assert result.successor_outlived_launcher
+        assert result.killed
+        assert result.kill_requested
+        assert !result.timed_out
+        assert result.elapsed_ms >= 2500
+        assert result.elapsed_ms < 12000
+        // No residuals: initial and every adopted pid are gone.
+        assert !pid_alive(result.initial_pid)
+        for pid in result.adopted_pids {
+            assert !pid_alive(pid)
+        }
+        assert group_member_pids(result.initial_pid).len() == 0
+    }
+}
+
+test "fixture: plain exit and timeout kill" {
+    if !(bluestar.platform.current_os() is .Linux) {
+        return
+    }
+    provide { std.sys.Host } {
+        let base = "/tmp/bluestar-launcher-test2-${std.sys.Process.pid()}"
+        let root = "${base}/instance"
+        std.sys.Fs.make_dir_all(root)?
+        let exited = run_supervised(SupervisorSpec {
+            program: "/bin/sh",
+            args: ["-c", "exit 7"],
+            env: ["PATH=/usr/bin:/bin"],
+            cwd: base.clone(),
+            instance_root: root.clone(),
+            known_exe_names: [],
+            helper_candidate: false,
+            timeout_ms: 10000,
+            kill_after_ms: 0,
+        })
+        assert exited.exit_code == .Some(7)
+        assert !exited.killed
+        assert exited.adopted_pids.len() == 0
+        assert !pid_alive(exited.initial_pid)
+
+        let hung = run_supervised(SupervisorSpec {
+            program: "/bin/sh",
+            args: ["-c", "sleep 30"],
+            env: ["PATH=/usr/bin:/bin"],
+            cwd: base.clone(),
+            instance_root: root.clone(),
+            known_exe_names: [],
+            helper_candidate: false,
+            timeout_ms: 600,
+            kill_after_ms: 0,
+        })
+        assert hung.timed_out
+        assert hung.killed
+        assert hung.elapsed_ms >= 600
+        assert hung.elapsed_ms < 8000
+        assert !pid_alive(hung.initial_pid)
+        // Group kill is asynchronous for grandchildren under load:
+        // settle briefly, then no member may remain.
+        let settle: u64 = 0
+        while group_member_pids(hung.initial_pid).len() > 0 && settle < 40 {
+            sleep_ms(50)
+            settle += 1
+        }
+        assert group_member_pids(hung.initial_pid).len() == 0
+    }
+}

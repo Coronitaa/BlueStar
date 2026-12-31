@@ -1,0 +1,566 @@
+/// Local Steam state as pure functions over fixture text/listings,
+/// ported from BlueStar.Infrastructure (`Steam/LinuxSteamRegistry.cs`,
+/// `Steam/SteamLibraryScanner.cs`). Nothing here touches the disk:
+/// callers pass file contents and directory listings in.
+///
+/// Security rule, stricter than the .NET regexes: any VDF key that
+/// looks like a credential (token/password/secret/credential/cookie/
+/// auth) is dropped by the parser itself, so no caller can ever
+/// receive a Steam token through this module.
+namespace bluestar.launcher.steam_local
+
+/// One VDF node: a leaf (`value` set) or a block (`children`).
+pub struct VdfEntry {
+    pub key: str
+    pub value: Option<str>
+    pub children: Vec<VdfEntry>
+}
+
+priv fn is_sensitive_key(key: str) -> bool {
+    let lower = std.text.ascii_lower_str(key)
+    lower.contains("token") || lower.contains("password")
+        || lower.contains("passwd") || lower.contains("secret")
+        || lower.contains("credential") || lower.contains("cookie")
+        || lower == "auth" || lower.contains("sessionid")
+}
+
+priv struct Parser {
+    priv text: str
+    priv pos: u64
+}
+
+priv fn skip_space_and_comments(mut p: Parser) {
+    loop {
+        if p.pos >= p.text.len() {
+            return
+        }
+        let b = p.text.byte(p.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p.pos += 1
+            continue
+        }
+        // `//` line comment (only outside quoted strings).
+        if b == 47 && p.pos + 1 < p.text.len() && p.text.byte(p.pos + 1) == 47 {
+            loop {
+                if p.pos >= p.text.len() || p.text.byte(p.pos) == 10 {
+                    break
+                }
+                p.pos += 1
+            }
+            continue
+        }
+        return
+    }
+}
+
+/// Next token: quoted string (escapes resolved) or bare word.
+/// `None` at end of input or on a stray brace (consumed by caller).
+priv fn next_token(mut p: Parser) -> Option<str> {
+    skip_space_and_comments(mut p)
+    if p.pos >= p.text.len() {
+        return .None
+    }
+    let b = p.text.byte(p.pos)
+    if b == 123 || b == 125 {
+        return .None
+    }
+    if b == 34 {
+        p.pos += 1
+        let out = ""
+        loop {
+            if p.pos >= p.text.len() {
+                break
+            }
+            let c = p.text.byte(p.pos)
+            p.pos += 1
+            if c == 34 {
+                break
+            }
+            if c == 92 && p.pos < p.text.len() {
+                let esc = p.text.byte(p.pos)
+                p.pos += 1
+                if esc == 110 {
+                    out.push_char(std.text.Char(10))
+                } else if esc == 116 {
+                    out.push_char(std.text.Char(9))
+                } else if esc == 114 {
+                    out.push_char(std.text.Char(13))
+                } else {
+                    out.push_char(std.text.Char(esc.to_u32()))
+                }
+                continue
+            }
+            out.push_char(std.text.Char(c.to_u32()))
+        }
+        return .Some(move out)
+    }
+    let start = p.pos
+    loop {
+        if p.pos >= p.text.len() {
+            break
+        }
+        let c = p.text.byte(p.pos)
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 123 || c == 125 {
+            break
+        }
+        p.pos += 1
+    }
+    .Some(p.text[start..p.pos].clone())
+}
+
+/// Skips a `[$WIN32]`-style conditional after a value/block.
+priv fn skip_conditional(mut p: Parser) {
+    skip_space_and_comments(mut p)
+    if p.pos < p.text.len() && p.text.byte(p.pos) == 91 {
+        loop {
+            if p.pos >= p.text.len() {
+                break
+            }
+            let c = p.text.byte(p.pos)
+            p.pos += 1
+            if c == 93 {
+                break
+            }
+        }
+    }
+}
+
+priv fn parse_entries(mut p: Parser, nested: bool) -> Vec<VdfEntry> {
+    let entries: Vec<VdfEntry> = []
+    loop {
+        skip_space_and_comments(mut p)
+        if p.pos >= p.text.len() {
+            break
+        }
+        if p.text.byte(p.pos) == 125 {
+            p.pos += 1
+            if nested {
+                break
+            }
+            continue
+        }
+        let key = match next_token(mut p) {
+            .Some(k) => k
+            .None => break
+        }
+        skip_space_and_comments(mut p)
+        if p.pos < p.text.len() && p.text.byte(p.pos) == 123 {
+            p.pos += 1
+            let children = parse_entries(mut p, true)
+            skip_conditional(mut p)
+            if !is_sensitive_key(key) {
+                entries.push(VdfEntry { key: key, value: .None, children: children })
+            }
+            continue
+        }
+        let value = next_token(mut p)
+        skip_conditional(mut p)
+        if !is_sensitive_key(key) {
+            entries.push(VdfEntry { key: key, value: value, children: [] })
+        }
+    }
+    move entries
+}
+
+/// Parses Valve KeyValues text (registry.vdf, libraryfolders.vdf,
+/// appmanifest_*.acf). Tolerant like the .NET regex readers: malformed
+/// tails are ignored instead of failing. Sensitive keys are dropped.
+pub fn parse_vdf(text: str) -> Vec<VdfEntry> {
+    let p = Parser { text: text.clone(), pos: 0 }
+    parse_entries(mut p, false)
+}
+
+/// First leaf value for `key` (case-insensitive) among `entries`.
+pub fn vdf_get(entries: Vec<VdfEntry>, key: str) -> Option<str> {
+    let wanted = std.text.ascii_lower_str(key)
+    for entry in entries {
+        if std.text.ascii_lower_str(entry.key) == wanted {
+            if entry.value is .Some(v) {
+                return .Some(v.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Children of the first block named `key` (case-insensitive).
+pub fn vdf_child(entries: Vec<VdfEntry>, key: str) -> Vec<VdfEntry> {
+    let wanted = std.text.ascii_lower_str(key)
+    for entry in entries {
+        if std.text.ascii_lower_str(entry.key) == wanted && entry.children.len() > 0 {
+            return entry.children.clone()
+        }
+    }
+    []
+}
+
+/// First leaf value for `key` anywhere in the tree (depth-first),
+/// mirroring the .NET whole-content regex for `AutoLoginUser`.
+pub fn vdf_find(entries: Vec<VdfEntry>, key: str) -> Option<str> {
+    let direct = vdf_get(entries.clone(), key)
+    if direct is .Some(_) {
+        return direct
+    }
+    for entry in entries {
+        let found = vdf_find(entry.children.clone(), key)
+        if found is .Some(_) {
+            return found
+        }
+    }
+    .None
+}
+
+
+/// First block named `key` anywhere in the tree (the .NET regex
+/// finds ActiveProcess at any nesting depth).
+priv fn find_block(entries: Vec<VdfEntry>, key: str) -> Vec<VdfEntry> {
+    let direct = vdf_child(entries.clone(), key)
+    if direct.len() > 0 {
+        return direct
+    }
+    for entry in entries {
+        let found = find_block(entry.children.clone(), key)
+        if found.len() > 0 {
+            return found
+        }
+    }
+    []
+}
+
+priv fn parse_u64(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 || trimmed.len() > 19 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..trimmed.len() {
+        let byte = trimmed.byte(i)
+        if byte < 48 || byte > 57 {
+            return .None
+        }
+        value = value * 10 + (byte - 48).to_u64()
+    }
+    .Some(value)
+}
+
+/// `LinuxSteamRegistryInfo`: what Linux Steam writes to
+/// `~/.steam/registry.vdf`. No token fields exist here by design.
+pub struct SteamRegistryInfo {
+    pub pid: Option<u64>
+    pub active_user: Option<u64>
+    pub auto_login_user: Option<str>
+}
+
+/// `LinuxSteamRegistry.Parse`: Pid/ActiveUser come from the
+/// ActiveProcess block only and must be positive; AutoLoginUser is
+/// searched in the whole file and blank means `None`.
+pub fn parse_registry(text: str) -> SteamRegistryInfo {
+    let root = parse_vdf(text)
+    let active = find_block(root.clone(), "ActiveProcess")
+    let pid: Option<u64> = match vdf_get(active.clone(), "pid") {
+        .Some(raw) => match parse_u64(raw) {
+            .Some(n) => if n > 0 { .Some(n) } else { .None }
+            .None => .None
+        }
+        .None => .None
+    }
+    let user: Option<u64> = match vdf_get(active, "ActiveUser") {
+        .Some(raw) => match parse_u64(raw) {
+            .Some(n) => if n > 0 { .Some(n) } else { .None }
+            .None => .None
+        }
+        .None => .None
+    }
+    let auto: Option<str> = match vdf_find(root, "AutoLoginUser") {
+        .Some(name) => if name.trim().len() == 0 { .None } else { .Some(name.clone()) }
+        .None => .None
+    }
+    SteamRegistryInfo { pid: pid, active_user: user, auto_login_user: auto }
+}
+
+/// Every `"path"` value in libraryfolders.vdf text, `\\` unescaped,
+/// in file order (the .NET regex scan, without the existence filter).
+pub fn library_folder_paths(text: str) -> Vec<str> {
+    let paths: Vec<str> = []
+    let root = parse_vdf(text)
+    collect_paths(root, mut paths)
+    move paths
+}
+
+priv fn collect_paths(entries: Vec<VdfEntry>, mut paths: Vec<str>) {
+    for entry in entries {
+        if std.text.ascii_lower_str(entry.key) == "path" {
+            if entry.value is .Some(v) {
+                paths.push(v.replace("\\\\", "\\"))
+            }
+        }
+        collect_paths(entry.children.clone(), mut paths)
+    }
+}
+
+priv fn contains_ci(list: Vec<str>, wanted: str) -> bool {
+    let lower = std.text.ascii_lower_str(wanted)
+    for item in list {
+        if std.text.ascii_lower_str(item) == lower {
+            return true
+        }
+    }
+    false
+}
+
+/// `SteamLibraryScanner.GetLibraryFolders` over fixtures: the Steam
+/// root always first, then each libraryfolders `path` that exists in
+/// `existing_dirs`, de-duplicated case-insensitively.
+pub fn library_folders(
+    steam_root: str,
+    libraryfolders_text: Option<str>,
+    existing_dirs: Vec<str>,
+) -> Vec<str> {
+    let folders: Vec<str> = [steam_root.clone()]
+    if libraryfolders_text is .Some(text) {
+        for path in library_folder_paths(text) {
+            if contains_ci(existing_dirs.clone(), path.clone())
+                && !contains_ci(folders.clone(), path.clone()) {
+                folders.push(path.clone())
+            }
+        }
+    }
+    move folders
+}
+
+/// `InstalledSteamGame` from an appmanifest.
+pub struct InstalledSteamGame {
+    pub app_id: u64
+    pub name: str
+    pub install_dir: str
+    pub full_path: str
+    pub size_on_disk: u64
+    pub header_image_url: str
+}
+
+/// AppIds the scanner hides: redistributables, runtimes, Proton, VR.
+pub fn is_excluded_app_id(app_id: u64) -> bool {
+    match app_id {
+        228980 | 1070560 | 1391110 | 1628350 | 893800 | 1113280
+        | 1245040 | 1420170 | 1580130 | 2348590 | 2805730 | 1493710
+        | 22300 => true
+        _ => false
+    }
+}
+
+/// `SteamLibraryScanner.ParseManifest`: `None` without a positive
+/// appid; name falls back to `App <id>`, installdir to the name.
+pub fn parse_app_manifest(text: str, common_dir: str) -> Option<InstalledSteamGame> {
+    let root = parse_vdf(text)
+    let app_state = vdf_child(root.clone(), "AppState")
+    let scope = if app_state.len() > 0 { app_state } else { root }
+    let app_id = match vdf_get(scope.clone(), "appid") {
+        .Some(raw) => match parse_u64(raw) {
+            .Some(n) => if n > 0 { n } else { return .None }
+            .None => return .None
+        }
+        .None => return .None
+    }
+    let name = match vdf_get(scope.clone(), "name") {
+        .Some(n) => if n.len() > 0 { n } else { "App ${app_id}" }
+        .None => "App ${app_id}"
+    }
+    let install_dir = match vdf_get(scope.clone(), "installdir") {
+        .Some(d) => if d.len() > 0 { d } else { name.clone() }
+        .None => name.clone()
+    }
+    let size = match vdf_get(scope, "SizeOnDisk") {
+        .Some(raw) => match parse_u64(raw) {
+            .Some(n) => n
+            .None => 0
+        }
+        .None => 0
+    }
+    .Some(InstalledSteamGame {
+        app_id: app_id,
+        name: name,
+        install_dir: install_dir.clone(),
+        full_path: "${common_dir}/${install_dir}",
+        size_on_disk: size,
+        header_image_url:
+            "https://cdn.cloudflare.steamstatic.com/steam/apps/${app_id}/header.jpg",
+    })
+}
+
+/// One manifest fixture: which library it came from plus its text.
+pub struct ManifestFixture {
+    pub library: str
+    pub text: str
+}
+
+priv fn compare_game_names(a: InstalledSteamGame, b: InstalledSteamGame) -> Ordering {
+    let x = std.text.ascii_lower_str(a.name)
+    let y = std.text.ascii_lower_str(b.name)
+    if x < y {
+        return .Less
+    }
+    if x > y {
+        return .Greater
+    }
+    .Equal
+}
+
+/// `ScanInstalledGamesAsync` over fixtures: excluded AppIds and
+/// games whose install folder is not in `existing_dirs` are dropped,
+/// duplicates keep the first, result sorted by name (ASCII-folded;
+/// .NET folds full Unicode).
+pub fn scan_installed(
+    manifests: Vec<ManifestFixture>,
+    existing_dirs: Vec<str>,
+) -> Vec<InstalledSteamGame> {
+    let games: Vec<InstalledSteamGame> = []
+    for manifest in manifests {
+        let common = "${manifest.library}/steamapps/common"
+        if parse_app_manifest(manifest.text.clone(), common) is .Some(game) {
+            if is_excluded_app_id(game.app_id) {
+                continue
+            }
+            if !contains_ci(existing_dirs.clone(), game.full_path.clone()) {
+                continue
+            }
+            let seen: bool = false
+            for existing in games.clone() {
+                if existing.app_id == game.app_id {
+                    seen = true
+                }
+            }
+            if !seen {
+                games.push(game)
+            }
+        }
+    }
+    games.sort_by(compare_game_names)
+    move games
+}
+
+/// `SteamLibraryScanner.IsGameInstalled` as a pure evaluation:
+/// blank/missing install path is false, AppId 0 trusts the folder,
+/// no Steam install trusts the folder, otherwise a manifest for the
+/// AppId must exist in some library (`manifest_app_ids`).
+pub fn is_installed(
+    app_id: u64,
+    install_path: Option<str>,
+    install_path_exists: bool,
+    steam_found: bool,
+    manifest_app_ids: Vec<u64>,
+) -> bool {
+    match install_path {
+        .None => return false
+        .Some(path) => if path.trim().len() == 0 {
+            return false
+        }
+    }
+    if !install_path_exists {
+        return false
+    }
+    if app_id == 0 {
+        return true
+    }
+    if !steam_found {
+        return install_path_exists
+    }
+    for id in manifest_app_ids {
+        if id == app_id {
+            return true
+        }
+    }
+    false
+}
+
+/// `InstalledSteamGame.FormattedSize` (one decimal, .NET F1 rounding
+/// approximated by truncation after scaling; display only).
+pub fn formatted_size(size_on_disk: u64) -> str {
+    if size_on_disk >= 1073741824 {
+        return "${size_on_disk / 1073741824}.${(size_on_disk % 1073741824) * 10 / 1073741824} GB"
+    }
+    if size_on_disk >= 1048576 {
+        return "${size_on_disk / 1048576}.${(size_on_disk % 1048576) * 10 / 1048576} MB"
+    }
+    if size_on_disk > 0 {
+        return "${size_on_disk / 1024}.${(size_on_disk % 1024) * 10 / 1024} KB"
+    }
+    "Installed"
+}
+
+test "vdf parser handles blocks, escapes, comments, conditionals" {
+    let text = "// comment\n\"AppState\"\n{\n\t\"appid\"\t\t\"570\"\n\t\"name\"\t\t\"Dota \\\"2\\\"\"\n\t\"path\"\t\t\"D:\\\\SteamLibrary\" [$$WIN32]\n\tbare value\n}\n"
+    let root = parse_vdf(text)
+    let app = vdf_child(root, "appstate")
+    assert vdf_get(app.clone(), "APPID") == .Some("570")
+    assert vdf_get(app.clone(), "name") == .Some("Dota \"2\"")
+    assert vdf_get(app.clone(), "path") == .Some("D:\\SteamLibrary")
+    assert vdf_get(app, "bare") == .Some("value")
+}
+
+test "vdf parser drops credential keys everywhere" {
+    let text = "\"Registry\" { \"HKCU\" { \"Software\" { \"Valve\" { \"Steam\" {\n\"AutoLoginUser\" \"valen\"\n\"RefreshToken\" \"SECRET1\"\n\"password\" \"SECRET2\"\n\"ConnectCache\" { \"token\" \"SECRET3\" }\n} } } } }"
+    let root = parse_vdf(text)
+    assert vdf_find(root.clone(), "RefreshToken") == .None
+    assert vdf_find(root.clone(), "password") == .None
+    assert vdf_find(root.clone(), "token") == .None
+    assert vdf_find(root, "AutoLoginUser") == .Some("valen")
+}
+
+test "registry parse mirrors LinuxSteamRegistry" {
+    let text = "\"Registry\" { \"HKCU\" { \"Software\" { \"Valve\" { \"Steam\" {\n\"AutoLoginUser\" \"valen\"\n\"ActiveProcess\" { \"pid\" \"4242\" \"ActiveUser\" \"12345\" }\n} } } } }"
+    let info = parse_registry(text)
+    assert info.pid == .Some(4242)
+    assert info.active_user == .Some(12345)
+    assert info.auto_login_user == .Some("valen")
+    let dead = parse_registry("\"ActiveProcess\" { \"pid\" \"0\" \"ActiveUser\" \"0\" }")
+    assert dead.pid == .None
+    assert dead.active_user == .None
+    assert dead.auto_login_user == .None
+}
+
+test "library folders keep root, filter missing, dedupe" {
+    let vdf = "\"libraryfolders\" { \"0\" { \"path\" \"/home/v/.steam/steam\" } \"1\" { \"path\" \"/mnt/games\" } \"2\" { \"path\" \"/gone\" } }"
+    let libs = library_folders(
+        "/home/v/.steam/steam",
+        .Some(vdf),
+        ["/home/v/.steam/steam", "/mnt/games"],
+    )
+    assert libs.len() == 2
+    assert libs[0] == "/home/v/.steam/steam"
+    assert libs[1] == "/mnt/games"
+    assert library_folders("/steam", .None, []).len() == 1
+}
+
+test "appmanifest parse, exclusions, scan and is_installed" {
+    let manifest = "\"AppState\" { \"appid\" \"570\" \"name\" \"Dota 2\" \"installdir\" \"dota 2 beta\" \"SizeOnDisk\" \"53687091200\" }"
+    let game = parse_app_manifest(manifest, "/steam/steamapps/common")
+    assert game is .Some(_)
+    if game is .Some(g) {
+        assert g.app_id == 570
+        assert g.full_path == "/steam/steamapps/common/dota 2 beta"
+        assert g.size_on_disk == 53687091200
+        assert formatted_size(g.size_on_disk) == "50.0 GB"
+    }
+    assert parse_app_manifest("\"AppState\" { \"name\" \"x\" }", "/c") is .None
+    assert is_excluded_app_id(2805730)
+    assert !is_excluded_app_id(570)
+    let proton = "\"AppState\" { \"appid\" \"2805730\" \"name\" \"Proton 9.0\" \"installdir\" \"Proton 9.0\" }"
+    let scanned = scan_installed(
+        [
+            ManifestFixture { library: "/steam", text: manifest.clone() },
+            ManifestFixture { library: "/steam", text: proton },
+            ManifestFixture { library: "/other", text: manifest },
+        ],
+        ["/steam/steamapps/common/dota 2 beta"],
+    )
+    assert scanned.len() == 1
+    assert scanned[0].app_id == 570
+    assert is_installed(570, .Some("/games/dota"), true, true, [570, 730])
+    assert !is_installed(570, .Some("/games/dota"), true, true, [730])
+    assert is_installed(0, .Some("/games/x"), true, true, [])
+    assert is_installed(570, .Some("/games/dota"), true, false, [])
+    assert !is_installed(570, .None, true, true, [570])
+    assert !is_installed(570, .Some("/games/dota"), false, true, [570])
+    assert formatted_size(0) == "Installed"
+    assert formatted_size(2048) == "2.0 KB"
+}

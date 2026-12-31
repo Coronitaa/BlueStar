@@ -54,6 +54,25 @@ priv fn depot_child_env() -> Vec<str> needs { std.sys.Env } {
     move env
 }
 
+/// Whitelisted environment for a launched game: PATH/HOME plus the
+/// Linux display/session variables a game needs and the Windows
+/// system variables, never inherited wholesale.
+priv fn launch_child_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for name in [
+        "PATH", "HOME", "USER", "LANG", "LC_ALL", "TZ", "TMPDIR",
+        "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE",
+        "DBUS_SESSION_BUS_ADDRESS", "PULSE_SERVER", "PIPEWIRE_RUNTIME_DIR",
+        "SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "APPDATA",
+        "LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)",
+    ] {
+        if env_value(name) is .Some(value) {
+            env.push("${name}=${value}")
+        }
+    }
+    move env
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let os = bluestar.platform.current_os()
     let separator = os.separator()
@@ -129,6 +148,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         depot_cancel_grace_ms: env_u64("BLUESTAR_DEPOT_CANCEL_GRACE_MS", 2000),
         depot_cancel_after_ms: env_u64("BLUESTAR_DEPOT_CANCEL_AFTER_MS", 0),
         depot_env: depot_child_env(),
+        launch_env: launch_child_env(),
     }
     // HTTP wiring for `downloads start` (direct archives). The runner
     // itself enforces the DirectHttp URL rule (HTTPS anywhere, plain

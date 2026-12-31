@@ -1,0 +1,1191 @@
+/// Linux compat (umu / Proton direct / ThroughSteam) as pure
+/// functions over fixture facts, ported from
+/// BlueStar.Infrastructure/Compat (`CompatLauncher.Plan`,
+/// `CompatEnvironmentBuilder`, `CompatPrefix`, `CompatRunnerLocator`,
+/// `CompatHealth`) and `CompatSettings` in Core. Callers gather the
+/// facts (PATH listing, existing files/dirs, sysctl contents); this
+/// module decides. The one .NET throw (no Proton found) becomes
+/// `CompatCommand.error` so the decision stays total.
+namespace bluestar.launcher.compat
+
+/// `CompatLaunchStrategy`. Codes match the .NET enum order.
+@derive(Copy, Eq, Show)
+pub enum Strategy {
+    Umu
+    ProtonDirect
+    ThroughSteam
+}
+
+pub fn Strategy.name(strategy: Strategy) -> str {
+    match strategy {
+        .Umu => "Umu"
+        .ProtonDirect => "ProtonDirect"
+        .ThroughSteam => "ThroughSteam"
+    }
+}
+
+/// One environment variable, in insertion order (the .NET Dictionary
+/// preserves it in practice; user overrides replace in place).
+pub struct EnvPair {
+    pub key: str
+    pub value: str
+}
+
+pub fn env_get(env: Vec<EnvPair>, key: str) -> Option<str> {
+    for pair in env {
+        if pair.key == key {
+            return .Some(pair.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn env_set(mut env: Vec<EnvPair>, key: str, value: str) {
+    let i: u64 = 0
+    loop {
+        if i >= env.len() {
+            break
+        }
+        if env[i].key == key {
+            env[i] = EnvPair { key: key.clone(), value: value.clone() }
+            return
+        }
+        i += 1
+    }
+    env.push(EnvPair { key: key.clone(), value: value.clone() })
+}
+
+/// `CompatSettings`: global, optionally overridden per instance.
+pub struct CompatSettings {
+    pub strategy: Strategy
+    pub runner: Option<str>
+    pub extra_env: Vec<EnvPair>
+    pub extra_dll_overrides: Option<str>
+}
+
+/// PROTONPATH left unset: umu fetches/updates UMU-Proton itself.
+pub fn umu_proton_auto() -> str {
+    "UMU-Proton"
+}
+
+/// umu codename for the latest GE-Proton, fetched by umu.
+pub fn ge_proton_latest() -> str {
+    "GE-Proton"
+}
+
+pub fn default_settings() -> CompatSettings {
+    CompatSettings {
+        strategy: .Umu,
+        runner: .None,
+        extra_env: [],
+        extra_dll_overrides: .None,
+    }
+}
+
+priv fn is_blank(text: Option<str>) -> bool {
+    match text {
+        .None => true
+        .Some(value) => value.trim().len() == 0
+    }
+}
+
+/// `CompatSettings.WithOverride`: the instance wins field by field
+/// (runner when set, environment merged with instance keys winning,
+/// DLL overrides appended); the strategy stays global.
+pub fn with_override(
+    global: CompatSettings,
+    instance_override: Option<CompatSettings>,
+) -> CompatSettings {
+    if instance_override is .None {
+        return global.clone()
+    }
+    let over = match instance_override {
+        .Some(value) => value.clone()
+        .None => global.clone()
+    }
+    let env = global.extra_env.clone()
+    for pair in over.extra_env.clone() {
+        env_set(mut env, pair.key.clone(), pair.value.clone())
+    }
+    let parts: Vec<str> = []
+    if !is_blank(global.extra_dll_overrides.clone()) {
+        if global.extra_dll_overrides is .Some(value) {
+            parts.push(value.clone())
+        }
+    }
+    if !is_blank(over.extra_dll_overrides.clone()) {
+        if over.extra_dll_overrides is .Some(value) {
+            parts.push(value.clone())
+        }
+    }
+    let runner = if is_blank(over.runner.clone()) {
+        global.runner.clone()
+    } else {
+        over.runner.clone()
+    }
+    CompatSettings {
+        strategy: global.strategy,
+        runner: runner,
+        extra_env: env,
+        extra_dll_overrides: if parts.len() == 0 {
+            .None
+        } else {
+            .Some(std.text.join(parts, ";"))
+        },
+    }
+}
+
+/// `CompatSettings.ParseEnvironment`: `KEY=value` per line, blank
+/// lines and `#` comments skipped. Second element is the first
+/// invalid line, if any (parsing stops there, like .NET).
+pub fn parse_environment(text: str) -> (Vec<EnvPair>, Option<str>) {
+    let env: Vec<EnvPair> = []
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.len() == 0 || line.starts_with("#") {
+            continue
+        }
+        let eq = match (try line.find("=")).ok() {
+            .Some(at) => at
+            .None => return (env, .Some(line.clone()))
+        }
+        if eq == 0 {
+            return (env, .Some(line.clone()))
+        }
+        env_set(
+            mut env,
+            line[0..eq].trim().clone(),
+            line[eq + 1..line.len()].trim().clone(),
+        )
+    }
+    (env, .None)
+}
+
+/// Where a game's Wine prefix lives. `wine_prefix` holds drive_c;
+/// `compat_data_path` is Proton's STEAM_COMPAT_DATA_PATH (it uses
+/// `<that>/pfx`). Flat prefixes make both strategies share drive_c.
+pub struct Prefix {
+    pub wine_prefix: str
+    pub compat_data_path: str
+}
+
+pub fn flat_prefix(dir: str) -> Prefix {
+    Prefix { wine_prefix: dir.clone(), compat_data_path: dir.clone() }
+}
+
+pub fn prefix_is_flat(prefix: Prefix) -> bool {
+    prefix.wine_prefix == prefix.compat_data_path
+}
+
+/// The shared drive_c both strategies land in.
+pub fn drive_c_path(prefix: Prefix) -> str {
+    "${prefix.wine_prefix}/drive_c"
+}
+
+/// `$XDG_DATA_HOME` when set and non-empty, else `~/.local/share`.
+pub fn data_home(home: str, xdg_data_home: Option<str>) -> str {
+    match xdg_data_home {
+        .Some(xdg) => if xdg.len() > 0 { xdg.clone() } else { "${home}/.local/share" }
+        .None => "${home}/.local/share"
+    }
+}
+
+priv fn contains_exact(list: Vec<str>, wanted: str) -> bool {
+    for item in list {
+        if item == wanted {
+            return true
+        }
+    }
+    false
+}
+
+/// `CompatPrefix.For` over fixtures. Steam-owned games keep Steam's
+/// own compatdata/<appid> (first library that has it) so saves stay
+/// with the Steam copy; everything else gets a flat BlueStar prefix.
+/// `instance_id` is the Guid "N" form the caller formats.
+pub fn prefix_for(
+    origin_is_steam: bool,
+    app_id: u64,
+    instance_id: str,
+    custom_path: Option<str>,
+    home: str,
+    xdg_data_home: Option<str>,
+    steam_root: Option<str>,
+    libraries: Vec<str>,
+    existing_dirs: Vec<str>,
+) -> Prefix {
+    if !is_blank(custom_path.clone()) {
+        if custom_path is .Some(path) {
+            return flat_prefix(path)
+        }
+    }
+    if origin_is_steam && app_id > 0 && !(steam_root is .None) {
+        for library in libraries {
+            let compat_data = "${library}/steamapps/compatdata/${app_id}"
+            if contains_exact(existing_dirs.clone(), compat_data.clone()) {
+                return Prefix {
+                    wine_prefix: "${compat_data}/pfx",
+                    compat_data_path: compat_data,
+                }
+            }
+        }
+    }
+    flat_prefix(
+        "${data_home(home, xdg_data_home)}/BlueStar/prefixes/${instance_id}",
+    )
+}
+
+/// `CompatPrefix.EnsureCreated` as a plan: for a flat prefix, create
+/// the folder and the `pfx -> .` symlink (the layout umu writes) so
+/// ProtonDirect lands in the same drive_c. Empty when not flat or
+/// when `pfx` already exists in the listing.
+pub fn prefix_creation_plan(prefix: Prefix, existing: Vec<str>) -> Vec<str> {
+    if !prefix_is_flat(prefix.clone()) {
+        return []
+    }
+    let plan: Vec<str> = ["mkdir:${prefix.wine_prefix}"]
+    if !contains_exact(existing, "${prefix.wine_prefix}/pfx") {
+        plan.push("symlink:${prefix.wine_prefix}/pfx -> .")
+    }
+    move plan
+}
+
+/// Whether umu can run here: it starts games in a bubblewrap
+/// container, which needs unprivileged user namespaces and python3.
+pub struct Health {
+    pub umu_found: bool
+    pub userns_blocked: bool
+    pub python3_found: bool
+}
+
+pub fn can_use_umu(health: Health) -> bool {
+    health.umu_found && health.python3_found && !health.userns_blocked
+}
+
+/// Why BlueStar fell back to ProtonDirect; `None` when umu works.
+/// Strings are the exact .NET user-facing reasons.
+pub fn fallback_reason(health: Health) -> Option<str> {
+    if !health.umu_found {
+        return .Some("umu-launcher is not installed")
+    }
+    if !health.python3_found {
+        return .Some("python3 is missing (umu-launcher needs it)")
+    }
+    if health.userns_blocked {
+        return .Some(
+            "the system blocks unprivileged user namespaces (AppArmor kernel.apparmor_restrict_unprivileged_userns=1 or kernel.unprivileged_userns_clone=0), which umu's container needs",
+        )
+    }
+    .None
+}
+
+/// `CompatHealth.Check` over facts: sysctl contents (`None` = file
+/// absent) and the executable-file listing for the PATH python3 scan.
+pub fn evaluate_health(
+    umu_run: Option<str>,
+    path_variable: Option<str>,
+    executable_files: Vec<str>,
+    apparmor_userns_sysctl: Option<str>,
+    userns_clone_sysctl: Option<str>,
+) -> Health {
+    let restricted = match apparmor_userns_sysctl {
+        .Some(value) => value.trim() == "1"
+        .None => false
+    } || match userns_clone_sysctl {
+        .Some(value) => value.trim() == "0"
+        .None => false
+    }
+    let python = match path_variable {
+        .Some(path) => {
+            let found: bool = false
+            for dir in path.split(":") {
+                if dir.len() > 0
+                    && contains_exact(executable_files.clone(), "${dir}/python3") {
+                    found = true
+                }
+            }
+            found
+        }
+        .None => false
+    }
+    Health {
+        umu_found: !(umu_run is .None),
+        userns_blocked: restricted,
+        python3_found: python,
+    }
+}
+
+/// `CompatRunnerLocator.FindUmuRun` over an executable listing:
+/// PATH first, then BlueStar's bundled copy under XDG data home.
+/// Only files the listing marks executable count.
+pub fn find_umu_run(
+    home: str,
+    xdg_data_home: Option<str>,
+    path_variable: Option<str>,
+    executable_files: Vec<str>,
+) -> Option<str> {
+    if path_variable is .Some(path) {
+        for dir in path.split(":") {
+            if dir.len() > 0 {
+                let candidate = "${dir}/umu-run"
+                if contains_exact(executable_files.clone(), candidate.clone()) {
+                    return .Some(candidate)
+                }
+            }
+        }
+    }
+    let bundled = "${data_home(home, xdg_data_home)}/BlueStar/runtimes/umu/umu-run"
+    if contains_exact(executable_files, bundled.clone()) {
+        return .Some(bundled)
+    }
+    .None
+}
+
+/// A Proton build on disk: its folder holds the `proton` script.
+pub struct ProtonInstall {
+    pub name: str
+    pub directory: str
+}
+
+pub fn proton_script(proton: ProtonInstall) -> str {
+    "${proton.directory}/proton"
+}
+
+/// Newer Proton keeps Wine in files/, older (≤ 5.0) in dist/.
+pub fn proton_wine_server(
+    proton: ProtonInstall,
+    existing_files: Vec<str>,
+) -> Option<str> {
+    for sub in ["files", "dist"] {
+        let candidate = "${proton.directory}/${sub}/bin/wineserver"
+        if contains_exact(existing_files.clone(), candidate.clone()) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// Natural ordering: "Proton 9.0" before "Proton 10.0",
+/// "GE-Proton9-27" before "GE-Proton10-3" (digit runs compare
+/// numerically, the rest ASCII-case-insensitively).
+pub fn natural_compare(a: str, b: str) -> Ordering {
+    let x = natural_parts(a)
+    let y = natural_parts(b)
+    let i: u64 = 0
+    loop {
+        if i >= x.len() || i >= y.len() {
+            break
+        }
+        let c = compare_part(x[i].clone(), y[i].clone())
+        if !(c is .Equal) {
+            return c
+        }
+        i += 1
+    }
+    if x.len() < y.len() {
+        return .Less
+    }
+    if x.len() > y.len() {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn natural_parts(text: str) -> Vec<str> {
+    // Regex.Split on ([0-9]+): alternating text/digit runs, with
+    // empty strings at the edges when the text starts/ends numeric.
+    let parts: Vec<str> = []
+    let current = ""
+    let current_digit: bool = false
+    let started: bool = false
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        let digit = byte >= 48 && byte <= 57
+        if !started {
+            started = true
+            current_digit = digit
+            current.push_char(std.text.Char(byte.to_u32()))
+            continue
+        }
+        if digit == current_digit {
+            current.push_char(std.text.Char(byte.to_u32()))
+        } else {
+            parts.push(current.clone())
+            current = ""
+            current.push_char(std.text.Char(byte.to_u32()))
+            current_digit = digit
+        }
+    }
+    parts.push(current)
+    move parts
+}
+
+priv fn parse_part_number(text: str) -> Option<u64> {
+    if text.len() == 0 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte < 48 || byte > 57 {
+            return .None
+        }
+        value = value * 10 + (byte - 48).to_u64()
+    }
+    .Some(value)
+}
+
+priv fn compare_part(a: str, b: str) -> Ordering {
+    let na = parse_part_number(a.clone())
+    let nb = parse_part_number(b.clone())
+    if na is .Some(x) && nb is .Some(y) {
+        if x < y {
+            return .Less
+        }
+        if x > y {
+            return .Greater
+        }
+        return .Equal
+    }
+    let x = std.text.ascii_lower_str(a)
+    let y = std.text.ascii_lower_str(b)
+    if x < y {
+        return .Less
+    }
+    if x > y {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn compare_protons_desc(a: ProtonInstall, b: ProtonInstall) -> Ordering {
+    natural_compare(b.name.clone(), a.name.clone())
+}
+
+priv fn parent_dir(path: str) -> str {
+    let trimmed = trim_trailing_slashes(path)
+    let i = trimmed.len()
+    loop {
+        if i == 0 {
+            return ""
+        }
+        i -= 1
+        if trimmed.byte(i) == 47 {
+            return trimmed[0..i].clone()
+        }
+    }
+}
+
+priv fn base_name(path: str) -> str {
+    let trimmed = trim_trailing_slashes(path)
+    let parent = parent_dir(trimmed.clone())
+    if parent.len() == 0 {
+        return trimmed
+    }
+    trimmed[parent.len() + 1..trimmed.len()].clone()
+}
+
+priv fn trim_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    loop {
+        if end <= 1 || path.byte(end - 1) != 47 {
+            break
+        }
+        end -= 1
+    }
+    path[0..end].clone()
+}
+
+/// `CompatRunnerLocator.FindProtons` over listings: Proton builds in
+/// every Steam library (steamapps/common), Steam's
+/// compatibilitytools.d and umu's compatibilitytools, newest name
+/// first. `dir_listing` is every directory; a build counts when its
+/// `proton` script is in `existing_files`.
+pub fn find_protons(
+    home: str,
+    xdg_data_home: Option<str>,
+    steam_root: Option<str>,
+    libraries: Vec<str>,
+    dir_listing: Vec<str>,
+    existing_files: Vec<str>,
+) -> Vec<ProtonInstall> {
+    let roots: Vec<str> = []
+    if steam_root is .Some(root) {
+        roots.push("${root}/compatibilitytools.d")
+        for library in libraries {
+            roots.push("${library}/steamapps/common")
+        }
+    }
+    roots.push("${data_home(home, xdg_data_home)}/umu/compatibilitytools")
+    let found: Vec<ProtonInstall> = []
+    for dir in dir_listing {
+        if !contains_exact(roots.clone(), parent_dir(dir.clone())) {
+            continue
+        }
+        if !contains_exact(existing_files.clone(), "${dir}/proton") {
+            continue
+        }
+        let duplicate: bool = false
+        for existing in found.clone() {
+            if existing.directory == dir {
+                duplicate = true
+            }
+        }
+        if !duplicate {
+            found.push(ProtonInstall { name: base_name(dir.clone()), directory: dir.clone() })
+        }
+    }
+    found.sort_by(compare_protons_desc)
+    move found
+}
+
+/// `CompatRunnerLocator.SteamLibraries` over fixtures: library
+/// folders from libraryfolders.vdf text, Steam root included, all
+/// filtered to `existing_dirs`, exact de-duplication. (The scanner
+/// in steam_local keeps the root unfiltered, like its .NET twin.)
+pub fn steam_libraries(
+    steam_root: str,
+    libraryfolders_text: Option<str>,
+    existing_dirs: Vec<str>,
+) -> Vec<str> {
+    let libs: Vec<str> = [steam_root.clone()]
+    if libraryfolders_text is .Some(text) {
+        for path in scan_path_values(text) {
+            libs.push(path.clone())
+        }
+    }
+    let kept: Vec<str> = []
+    for lib in libs {
+        if contains_exact(existing_dirs.clone(), lib.clone())
+            && !contains_exact(kept.clone(), lib.clone()) {
+            kept.push(lib.clone())
+        }
+    }
+    move kept
+}
+
+/// The .NET regex `"path"\s+"([^"]+)"` (case-insensitive) with
+/// `\\` unescaped, as a scan.
+priv fn scan_path_values(text: str) -> Vec<str> {
+    let lower = std.text.ascii_lower_str(text)
+    let paths: Vec<str> = []
+    let pos: u64 = 0
+    loop {
+        let rest = lower[pos..lower.len()]
+        let at = match (try rest.find("\"path\"")).ok() {
+            .Some(found) => pos + found + 6
+            .None => break
+        }
+        let i = at
+        loop {
+            if i >= text.len() {
+                break
+            }
+            let byte = text.byte(i)
+            if byte == 32 || byte == 9 || byte == 10 || byte == 13 {
+                i += 1
+            } else {
+                break
+            }
+        }
+        if i >= text.len() || text.byte(i) != 34 {
+            pos = at
+            continue
+        }
+        i += 1
+        let start = i
+        loop {
+            if i >= text.len() || text.byte(i) == 34 {
+                break
+            }
+            i += 1
+        }
+        if i > start {
+            let raw = text[start..i].clone()
+            paths.push(raw.replace("\\\\", "\\").clone())
+        }
+        pos = i
+    }
+    move paths
+}
+
+/// Proxy DLLs mods/ReFix drop next to the exe, in .NET order.
+priv fn proxy_dlls() -> Vec<(str, str)> {
+    [
+        ("winhttp.dll", "winhttp"),
+        ("winmm.dll", "winmm"),
+        ("version.dll", "version"),
+        ("dinput8.dll", "dinput8"),
+    ]
+}
+
+/// `DetectDllOverrides`: proxies present in the exe folder listing
+/// (file names, case-insensitive) that need a native-first override.
+pub fn detect_dll_overrides(exe_dir_files: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    for (dll, name) in proxy_dlls() {
+        for file in exe_dir_files.clone() {
+            if std.text.ascii_lower_str(base_name(file)) == dll {
+                names.push(name.clone())
+            }
+        }
+    }
+    move names
+}
+
+/// `DllOverrides`: detected proxies as `n,b`, then the user's own
+/// entries. `None` when there is nothing to override.
+pub fn dll_overrides(detected: Vec<str>, extra: Option<str>) -> Option<str> {
+    let parts: Vec<str> = []
+    let names: Vec<str> = []
+    for name in detected {
+        let duplicate: bool = false
+        for kept in names.clone() {
+            if std.text.ascii_lower_str(kept) == std.text.ascii_lower_str(name.clone()) {
+                duplicate = true
+            }
+        }
+        if !duplicate {
+            names.push(name.clone())
+        }
+    }
+    if names.len() > 0 {
+        parts.push("${std.text.join(names, ",")}=n,b")
+    }
+    if !is_blank(extra.clone()) {
+        if extra is .Some(value) {
+            parts.push(trim_semicolons(value.trim()))
+        }
+    }
+    if parts.len() == 0 {
+        return .None
+    }
+    .Some(std.text.join(parts, ";"))
+}
+
+priv fn trim_semicolons(text: str) -> str {
+    let start: u64 = 0
+    loop {
+        if start >= text.len() || text.byte(start) != 59 {
+            break
+        }
+        start += 1
+    }
+    let end = text.len()
+    loop {
+        if end <= start || text.byte(end - 1) != 59 {
+            break
+        }
+        end -= 1
+    }
+    text[start..end].clone()
+}
+
+priv fn finish_env(
+    env_in: Vec<EnvPair>,
+    settings: CompatSettings,
+    overrides: Option<str>,
+) -> Vec<EnvPair> {
+    let env = env_in.clone()
+    if overrides is .Some(value) {
+        env_set(mut env, "WINEDLLOVERRIDES", value)
+    }
+    for pair in settings.extra_env {
+        // The user's own values win, even over BlueStar's.
+        env_set(mut env, pair.key.clone(), pair.value.clone())
+    }
+    move env
+}
+
+/// umu-run environment: WINEPREFIX, GAMEID=umu-<appid> (umu-default
+/// without one), STORE=none, PROTONPATH unless the runner is the
+/// auto keyword or unset.
+pub fn env_for_umu(
+    settings: CompatSettings,
+    app_id: u64,
+    prefix: Prefix,
+    overrides: Option<str>,
+) -> Vec<EnvPair> {
+    let env: Vec<EnvPair> = []
+    env_set(mut env, "WINEPREFIX", prefix.wine_prefix.clone())
+    env_set(
+        mut env,
+        "GAMEID",
+        if app_id > 0 { "umu-${app_id}" } else { "umu-default" },
+    )
+    env_set(mut env, "STORE", "none")
+    if !is_blank(settings.runner.clone()) {
+        if settings.runner is .Some(runner) {
+            if runner != umu_proton_auto() {
+                env_set(mut env, "PROTONPATH", runner)
+            }
+        }
+    }
+    finish_env(env, settings, overrides)
+}
+
+/// Proton script environment: compat data path, Steam client path,
+/// WINEPREFIX and the AppId under both Steam names.
+pub fn env_for_proton(
+    settings: CompatSettings,
+    app_id: u64,
+    prefix: Prefix,
+    steam_root: str,
+    overrides: Option<str>,
+) -> Vec<EnvPair> {
+    let env: Vec<EnvPair> = []
+    env_set(mut env, "STEAM_COMPAT_DATA_PATH", prefix.compat_data_path.clone())
+    env_set(mut env, "STEAM_COMPAT_CLIENT_INSTALL_PATH", steam_root)
+    env_set(mut env, "WINEPREFIX", prefix.wine_prefix.clone())
+    env_set(mut env, "SteamAppId", "${app_id}")
+    env_set(mut env, "SteamGameId", "${app_id}")
+    finish_env(env, settings, overrides)
+}
+
+/// IEEE 802.3 CRC32 of the UTF-8 bytes (`ShortcutHelper.ComputeCrc32`),
+/// needed for the ThroughSteam shortcut id.
+pub fn crc32(text: str) -> u64 {
+    let crc: u64 = 4294967295
+    for i in 0..text.len() {
+        crc = crc ^ text.byte(i).to_u64()
+        let bit: u64 = 0
+        loop {
+            if bit >= 8 {
+                break
+            }
+            if crc % 2 == 1 {
+                crc = (crc / 2) ^ 3988292384
+            } else {
+                crc = crc / 2
+            }
+            bit += 1
+        }
+    }
+    crc ^ 4294967295
+}
+
+/// `CompatLauncher.SplitArguments`: spaces split, double-quoted
+/// groups stay together (quotes removed, no escape handling).
+pub fn split_arguments(arguments: Option<str>) -> Vec<str> {
+    let result: Vec<str> = []
+    if is_blank(arguments.clone()) {
+        return result
+    }
+    let text = match arguments {
+        .Some(value) => value
+        .None => ""
+    }
+    let current = ""
+    let quoted: bool = false
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == 34 {
+            quoted = !quoted
+            continue
+        }
+        if (byte == 32 || byte == 9 || byte == 10 || byte == 13) && !quoted {
+            if current.len() > 0 {
+                result.push(current.clone())
+                current = ""
+            }
+            continue
+        }
+        current.push_char(std.text.Char(byte.to_u32()))
+    }
+    if current.len() > 0 {
+        result.push(current)
+    }
+    move result
+}
+
+/// A Proton folder the user picked, else the newest found; the
+/// GE-Proton keyword picks the newest GE build. `runner_has_script`
+/// is the caller's `File.Exists(<runner>/proton)` fact.
+pub fn resolve_proton(
+    runner: Option<str>,
+    protons: Vec<ProtonInstall>,
+    runner_has_script: bool,
+) -> Option<ProtonInstall> {
+    if !is_blank(runner.clone()) && runner_has_script {
+        if runner is .Some(folder) {
+            return .Some(ProtonInstall {
+                name: base_name(folder.clone()),
+                directory: folder.clone(),
+            })
+        }
+    }
+    if runner is .Some(value) {
+        if value == ge_proton_latest() {
+            for proton in protons.clone() {
+                if std.text.ascii_lower_str(proton.name).starts_with("ge-proton") {
+                    return .Some(proton.clone())
+                }
+            }
+        }
+    }
+    if protons.len() > 0 {
+        return .Some(protons[0].clone())
+    }
+    .None
+}
+
+/// What to start for a Windows game on Linux. `steam_url` set means
+/// "hand it to Steam" (BlueStar then cannot track the process);
+/// `error` set is the .NET no-Proton throw, as data.
+pub struct CompatCommand {
+    pub strategy: Strategy
+    pub file_name: str
+    pub arguments: Vec<str>
+    pub environment: Vec<EnvPair>
+    pub prefix: Option<Prefix>
+    pub wine_server: Option<str>
+    pub notice: Option<str>
+    pub steam_url: Option<str>
+    pub error: Option<str>
+}
+
+/// Facts `CompatLauncher.Plan` needs, gathered by the caller.
+pub struct PlanInput {
+    pub settings: CompatSettings
+    pub app_id: u64
+    pub instance_name: str
+    pub origin_is_steam: bool
+    pub exe_path: str
+    pub exe_dir_files: Vec<str>
+    pub launch_arguments: Option<str>
+    pub prefix: Prefix
+    pub steam_root: str
+    pub umu_run: Option<str>
+    pub health: Health
+    pub protons: Vec<ProtonInstall>
+    pub runner_has_script: bool
+    pub existing_files: Vec<str>
+    pub via_steam_shortcut: bool
+}
+
+priv fn through_steam(input: PlanInput) -> CompatCommand {
+    let game_id = if input.origin_is_steam && input.app_id > 0 {
+        input.app_id
+    } else {
+        ((crc32("${input.exe_path}${input.instance_name}") | 2147483648)
+            * 4294967296) | 33554432
+    }
+    let url = "steam://rungameid/${game_id}"
+    CompatCommand {
+        strategy: .ThroughSteam,
+        file_name: "xdg-open",
+        arguments: [url.clone()],
+        environment: [],
+        prefix: .None,
+        wine_server: .None,
+        notice: .None,
+        steam_url: .Some(url),
+        error: .None,
+    }
+}
+
+/// `CompatLauncher.Plan` (the decision logic without touching the
+/// machine): ThroughSteam unless Steam already routed us here, umu
+/// when healthy and not forced to ProtonDirect, else Proton direct
+/// with the fallback notice.
+pub fn plan(input: PlanInput) -> CompatCommand {
+    // Steam already started us through the shortcut: handing the
+    // launch back would restart it forever, so run under Proton/umu
+    // ourselves; Steam still tracks this process tree.
+    if input.settings.strategy is .ThroughSteam && !input.via_steam_shortcut {
+        return through_steam(input)
+    }
+    let overrides = dll_overrides(
+        detect_dll_overrides(input.exe_dir_files.clone()),
+        input.settings.extra_dll_overrides.clone(),
+    )
+    let chosen = resolve_proton(
+        input.settings.runner.clone(),
+        input.protons.clone(),
+        input.runner_has_script,
+    )
+    let args: Vec<str> = [input.exe_path.clone()]
+    for arg in split_arguments(input.launch_arguments.clone()) {
+        args.push(arg.clone())
+    }
+    let wine_server: Option<str> = match chosen.clone() {
+        .Some(proton) => proton_wine_server(proton, input.existing_files.clone())
+        .None => .None
+    }
+    if !(input.settings.strategy is .ProtonDirect) && can_use_umu(input.health.clone()) {
+        return CompatCommand {
+            strategy: .Umu,
+            file_name: match input.umu_run.clone() {
+                .Some(path) => path
+                .None => ""
+            },
+            arguments: args,
+            environment: env_for_umu(
+                input.settings.clone(),
+                input.app_id,
+                input.prefix.clone(),
+                overrides,
+            ),
+            prefix: .Some(input.prefix.clone()),
+            wine_server: wine_server,
+            notice: .None,
+            steam_url: .None,
+            error: .None,
+        }
+    }
+    let notice: Option<str> = if input.settings.strategy is .Umu {
+        match fallback_reason(input.health.clone()) {
+            .Some(reason) => .Some("Started with Proton directly because ${reason}.")
+            .None => .Some("Started with Proton directly because .")
+        }
+    } else if input.settings.strategy is .ThroughSteam {
+        .Some("Started from the Steam shortcut, so BlueStar runs the game under Proton itself.")
+    } else {
+        .None
+    }
+    if chosen is .None {
+        return CompatCommand {
+            strategy: .ProtonDirect,
+            file_name: "",
+            arguments: [],
+            environment: [],
+            prefix: .Some(input.prefix.clone()),
+            wine_server: .None,
+            notice: notice,
+            steam_url: .None,
+            error: .Some(
+                "No Proton found. Install Proton from Steam (Library > Tools) or GE-Proton into compatibilitytools.d.",
+            ),
+        }
+    }
+    let proton = match chosen {
+        .Some(value) => value
+        .None => ProtonInstall { name: "", directory: "" }
+    }
+    let proton_args: Vec<str> = ["waitforexitandrun"]
+    for arg in args {
+        proton_args.push(arg.clone())
+    }
+    CompatCommand {
+        strategy: .ProtonDirect,
+        file_name: proton_script(proton),
+        arguments: proton_args,
+        environment: env_for_proton(
+            input.settings.clone(),
+            input.app_id,
+            input.prefix.clone(),
+            input.steam_root.clone(),
+            overrides,
+        ),
+        prefix: .Some(input.prefix.clone()),
+        wine_server: wine_server,
+        notice: notice,
+        steam_url: .None,
+        error: .None,
+    }
+}
+
+priv fn test_input(strategy: Strategy, health: Health) -> PlanInput {
+    PlanInput {
+        settings: CompatSettings {
+            strategy: strategy,
+            runner: .None,
+            extra_env: [EnvPair { key: "GAMEID", value: "user-wins" }],
+            extra_dll_overrides: .Some("d3d9=n,b"),
+        },
+        app_id: 570,
+        instance_name: "Dota 2",
+        origin_is_steam: true,
+        exe_path: "/games/dota/dota2.exe",
+        exe_dir_files: ["dota2.exe", "winmm.dll", "VERSION.DLL"],
+        launch_arguments: .Some("-novid \"-high fps\""),
+        prefix: flat_prefix("/data/prefixes/abc"),
+        steam_root: "/home/v/.steam/steam",
+        umu_run: .Some("/usr/bin/umu-run"),
+        health: health.clone(),
+        protons: [
+            ProtonInstall {
+                name: "Proton 9.0",
+                directory: "/steam/steamapps/common/Proton 9.0",
+            },
+        ],
+        runner_has_script: false,
+        existing_files: ["/steam/steamapps/common/Proton 9.0/files/bin/wineserver"],
+        via_steam_shortcut: false,
+    }
+}
+
+test "env builders are exact and user values win" {
+    let settings = CompatSettings {
+        strategy: .Umu,
+        runner: .Some("GE-Proton"),
+        extra_env: [EnvPair { key: "WINEPREFIX", value: "/user/prefix" }],
+        extra_dll_overrides: .None,
+    }
+    let prefix = flat_prefix("/data/prefixes/abc")
+    let umu = env_for_umu(settings.clone(), 570, prefix.clone(), .Some("winmm=n,b"))
+    assert env_get(umu.clone(), "WINEPREFIX") == .Some("/user/prefix")
+    assert env_get(umu.clone(), "GAMEID") == .Some("umu-570")
+    assert env_get(umu.clone(), "STORE") == .Some("none")
+    assert env_get(umu.clone(), "PROTONPATH") == .Some("GE-Proton")
+    assert env_get(umu, "WINEDLLOVERRIDES") == .Some("winmm=n,b")
+    let auto = env_for_umu(default_settings(), 0, prefix.clone(), .None)
+    assert env_get(auto.clone(), "GAMEID") == .Some("umu-default")
+    assert env_get(auto, "PROTONPATH") == .None
+    let steam_prefix = Prefix {
+        wine_prefix: "/lib/steamapps/compatdata/570/pfx",
+        compat_data_path: "/lib/steamapps/compatdata/570",
+    }
+    let proton = env_for_proton(default_settings(), 570, steam_prefix, "/steam", .None)
+    assert env_get(proton.clone(), "STEAM_COMPAT_DATA_PATH")
+        == .Some("/lib/steamapps/compatdata/570")
+    assert env_get(proton.clone(), "STEAM_COMPAT_CLIENT_INSTALL_PATH") == .Some("/steam")
+    assert env_get(proton.clone(), "WINEPREFIX")
+        == .Some("/lib/steamapps/compatdata/570/pfx")
+    assert env_get(proton.clone(), "SteamAppId") == .Some("570")
+    assert env_get(proton, "SteamGameId") == .Some("570")
+}
+
+test "dll overrides detect proxies and append user entries" {
+    let detected = detect_dll_overrides(["game.exe", "WinHttp.dll", "dinput8.dll"])
+    assert detected.len() == 2
+    assert detected[0] == "winhttp"
+    assert detected[1] == "dinput8"
+    assert dll_overrides(detected, .Some(" d3d9=n,b; "))
+        == .Some("winhttp,dinput8=n,b;d3d9=n,b")
+    assert dll_overrides([], .None) == .None
+    assert dll_overrides(["winmm", "WINMM"], .None) == .Some("winmm=n,b")
+}
+
+test "settings override merge and environment parsing" {
+    let global = CompatSettings {
+        strategy: .ProtonDirect,
+        runner: .Some("GE-Proton"),
+        extra_env: [EnvPair { key: "A", value: "1" }],
+        extra_dll_overrides: .Some("d3d9=n,b"),
+    }
+    let over = CompatSettings {
+        strategy: .Umu,
+        runner: .None,
+        extra_env: [EnvPair { key: "A", value: "2" }],
+        extra_dll_overrides: .Some("dxgi=n,b"),
+    }
+    let merged = with_override(global, .Some(over))
+    assert merged.strategy is .ProtonDirect
+    assert merged.runner == .Some("GE-Proton")
+    assert env_get(merged.extra_env, "A") == .Some("2")
+    assert merged.extra_dll_overrides == .Some("d3d9=n,b;dxgi=n,b")
+    let (env, bad) = parse_environment("# c\nA=1\n\nB = two\nbroken\nC=3")
+    assert env_get(env, "B") == .Some("two")
+    assert bad == .Some("broken")
+}
+
+test "prefix selection shares drive_c across strategies" {
+    let steam = prefix_for(
+        true, 570, "abc", .None, "/home/v", .None,
+        .Some("/steam"), ["/steam", "/mnt/lib"],
+        ["/mnt/lib/steamapps/compatdata/570"],
+    )
+    assert steam.compat_data_path == "/mnt/lib/steamapps/compatdata/570"
+    assert drive_c_path(steam.clone()) == "/mnt/lib/steamapps/compatdata/570/pfx/drive_c"
+    assert prefix_creation_plan(steam, []).len() == 0
+    let flat = prefix_for(
+        false, 0, "abc", .None, "/home/v", .Some("/xdg"),
+        .None, [], [],
+    )
+    assert flat.wine_prefix == "/xdg/BlueStar/prefixes/abc"
+    assert prefix_is_flat(flat.clone())
+    let creation = prefix_creation_plan(flat, [])
+    assert creation.len() == 2
+    assert creation[1] == "symlink:/xdg/BlueStar/prefixes/abc/pfx -> ."
+}
+
+test "health evaluation and fallback reasons" {
+    let ok = evaluate_health(
+        .Some("/usr/bin/umu-run"), .Some("/usr/bin:/bin"),
+        ["/usr/bin/python3"], .Some("0\n"), .Some("1"),
+    )
+    assert can_use_umu(ok.clone())
+    assert fallback_reason(ok) == .None
+    let blocked = evaluate_health(
+        .Some("/usr/bin/umu-run"), .Some("/usr/bin"),
+        ["/usr/bin/python3"], .Some("1"), .None,
+    )
+    assert !can_use_umu(blocked.clone())
+    assert fallback_reason(blocked) is .Some(_)
+    let no_python = evaluate_health(.Some("/u"), .Some("/usr/bin"), [], .None, .None)
+    assert fallback_reason(no_python)
+        == .Some("python3 is missing (umu-launcher needs it)")
+    let no_umu = evaluate_health(.None, .None, [], .None, .None)
+    assert fallback_reason(no_umu) == .Some("umu-launcher is not installed")
+}
+
+test "locator: umu-run, protons natural order, steam libraries" {
+    assert find_umu_run("/home/v", .None, .Some("/opt/bin:/usr/bin"),
+        ["/usr/bin/umu-run"]) == .Some("/usr/bin/umu-run")
+    assert find_umu_run("/home/v", .Some("/xdg"), .Some("/usr/bin"),
+        ["/xdg/BlueStar/runtimes/umu/umu-run"])
+        == .Some("/xdg/BlueStar/runtimes/umu/umu-run")
+    assert natural_compare("Proton 9.0", "Proton 10.0") is .Less
+    assert natural_compare("GE-Proton10-3", "GE-Proton9-27") is .Greater
+    let protons = find_protons(
+        "/home/v", .None, .Some("/steam"), ["/steam"],
+        [
+            "/steam/steamapps/common/Proton 9.0",
+            "/steam/steamapps/common/Proton 10.0",
+            "/steam/compatibilitytools.d/GE-Proton9-27",
+            "/steam/steamapps/common/NotProton",
+            "/elsewhere/Proton 99.0",
+        ],
+        [
+            "/steam/steamapps/common/Proton 9.0/proton",
+            "/steam/steamapps/common/Proton 10.0/proton",
+            "/steam/compatibilitytools.d/GE-Proton9-27/proton",
+            "/elsewhere/Proton 99.0/proton",
+        ],
+    )
+    assert protons.len() == 3
+    assert protons[0].name == "Proton 10.0"
+    assert protons[2].name == "GE-Proton9-27"
+    let vdf = "\"libraryfolders\" { \"0\" { \"path\" \"/steam\" } \"1\" { \"path\" \"D:\\\\Lib\" } }"
+    let libs = steam_libraries("/steam", .Some(vdf), ["/steam", "D:\\Lib"])
+    assert libs.len() == 2
+    assert libs[1] == "D:\\Lib"
+}
+
+test "plan chooses umu, proton fallback, through-steam, error" {
+    let healthy = Health { umu_found: true, userns_blocked: false, python3_found: true }
+    let umu = plan(test_input(.Umu, healthy.clone()))
+    assert umu.strategy is .Umu
+    assert umu.file_name == "/usr/bin/umu-run"
+    assert umu.arguments.len() == 3
+    assert umu.arguments[2] == "-high fps"
+    assert env_get(umu.environment.clone(), "GAMEID") == .Some("user-wins")
+    assert env_get(umu.environment, "WINEDLLOVERRIDES")
+        == .Some("winmm,version=n,b;d3d9=n,b")
+    assert umu.wine_server
+        == .Some("/steam/steamapps/common/Proton 9.0/files/bin/wineserver")
+
+    let blocked = Health { umu_found: true, userns_blocked: true, python3_found: true }
+    let fallback = plan(test_input(.Umu, blocked))
+    assert fallback.strategy is .ProtonDirect
+    assert fallback.file_name == "/steam/steamapps/common/Proton 9.0/proton"
+    assert fallback.arguments[0] == "waitforexitandrun"
+    assert fallback.notice is .Some(_)
+
+    let direct = plan(test_input(.ProtonDirect, healthy.clone()))
+    assert direct.strategy is .ProtonDirect
+    assert direct.notice == .None
+
+    let steam = plan(test_input(.ThroughSteam, healthy.clone()))
+    assert steam.strategy is .ThroughSteam
+    assert steam.steam_url == .Some("steam://rungameid/570")
+    assert steam.file_name == "xdg-open"
+
+    let mut_input = test_input(.ProtonDirect, healthy)
+    mut_input.protons = []
+    let failed = plan(mut_input)
+    assert failed.error is .Some(_)
+    assert split_arguments(.Some("  -a \"b c\" -d ")) == ["-a", "b c", "-d"]
+    assert crc32("123456789") == 3421780262
+}

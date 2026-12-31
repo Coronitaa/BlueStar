@@ -126,6 +126,10 @@ pub struct Context {
     /// (PATH, proxy, Windows system vars); the child environment is
     /// explicit, never inherited wholesale.
     pub depot_env: Vec<str> = []
+    /// Whitelisted `KEY=VALUE` environment for a launched game
+    /// (PATH, HOME, display/session vars on Linux; system vars on
+    /// Windows). Explicit, never inherited wholesale.
+    pub launch_env: Vec<str> = []
 }
 
 /// Result of one invocation: exit code plus exactly what goes to stdout
@@ -774,6 +778,370 @@ priv fn instances_show_outcome(json: bool, tail: Vec<str>, context: Context) -> 
     }
     let human = "${instance.name} (${instance.id})\n  AppId: ${instance.app_id}   Status: ${bluestar.storage.status_name(instance.status_code)}   Origin: ${bluestar.storage.origin_name(instance.origin_code)}\n  Install: ${instance.install_path}\n  Executable: ${executable}\n  Emulator: ${emulator}\n  Playtime: ${format_play_time(instance.total_play_time.total_seconds)}   Last played: ${last_played}"
     success(json, command, data, human)
+}
+
+/// True when `path` exists in the active filesystem layer.
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(exists) => exists
+        .Err(_) => false
+    }
+}
+
+/// Relative file/dir listing of an install root, bounded depth, for
+/// engine detection and primary-executable heuristics. Paths use `/`
+/// regardless of target separator, matching the engine module.
+priv fn scan_install_listing(
+    root: str,
+    separator: str,
+) -> (Vec<str>, Vec<str>) needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    let dirs: Vec<str> = []
+    scan_install_level(root, "", separator, 0, mut files, mut dirs)
+    (files, dirs)
+}
+
+priv fn scan_install_level(
+    root: str,
+    prefix: str,
+    separator: str,
+    depth: u64,
+    mut files: Vec<str>,
+    mut dirs: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth > 3 || files.len() > 20000 {
+        return
+    }
+    let dir = if prefix.len() == 0 {
+        root.clone()
+    } else {
+        "${root}${separator}${prefix.replace("/", separator)}"
+    }
+    let entries = match (try std.sys.Fs.list(dir)) {
+        .Ok(value) => value
+        .Err(_) => return
+    }
+    for entry in entries {
+        let relative = if prefix.len() == 0 {
+            entry.name.clone()
+        } else {
+            "${prefix}/${entry.name}"
+        }
+        if entry.kind is .File {
+            files.push(relative)
+        } else {
+            dirs.push(relative.clone())
+            scan_install_level(root, relative, separator, depth + 1, mut files, mut dirs)
+        }
+    }
+}
+
+/// Resolves the program to launch: the configured executable
+/// (absolute, or relative to the install root), else the primary
+/// executable heuristic over the install listing. `None` mirrors the
+/// .NET "no executable found" failure.
+priv fn resolve_launch_program(
+    instance: bluestar.storage.GameInstanceRecord,
+    separator: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if instance.executable_path is .Some(configured) {
+        if configured.trim().len() > 0 {
+            let candidate = if configured.starts_with(separator)
+                || configured.contains(":\\") {
+                configured.clone()
+            } else {
+                "${instance.install_path}${separator}${configured}"
+            }
+            if path_exists(candidate) {
+                return .Some(candidate)
+            }
+        }
+    }
+    let (files, _) = scan_install_listing(instance.install_path, separator)
+    match bluestar.launcher.engine.find_primary_executable(
+        instance.install_path,
+        files,
+        .Some(instance.name.clone()),
+    ) {
+        .Some(relative) => .Some(
+            "${instance.install_path}${separator}${relative.replace("/", separator)}",
+        )
+        .None => .None
+    }
+}
+
+/// `instances launch`: dry-run parity, then a real launch. With
+/// `--wait` the session supervisor owns the game until it ends
+/// (adoption of successors, playtime 1x); without it the game is
+/// spawned detached and this process returns at once, exactly the
+/// .NET contract (playtime only tracked while a BlueStar process
+/// waits). Compat/Proton planning for `.exe` games on Linux and the
+/// Steam URL path are not wired yet: a Windows executable on Linux
+/// without a compat runner fails honestly instead of pretending.
+priv fn instances_launch_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let command = "instances launch"
+    let available = available_instances(context)
+    if available is .None {
+        return instances_unavailable(json, command, context)
+    }
+    let options = parse_options(tail)
+    let resolved = resolve_or_failure(json, command, available ?? [], options)
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    if has_flag(options, "dry-run") {
+        return success(
+            json,
+            command,
+            "{\"dryRun\":true,\"launched\":false,\"instance\":${instance_summary_json(instance)}}",
+            "Dry run: would launch ${instance.name} (${instance.id}).",
+        )
+    }
+    if !path_exists(instance.install_path) {
+        return failure(
+            json,
+            command,
+            "launch_failed",
+            "Game install directory does not exist.",
+            "null",
+        )
+    }
+    let program = match resolve_launch_program(instance, context.separator) {
+        .Some(path) => path
+        .None => return failure(
+            json,
+            command,
+            "launch_failed",
+            "No executable (.exe) found in the game folder. Please configure the executable in instance settings.",
+            "null",
+        )
+    }
+    let args = bluestar.launcher.compat.split_arguments(instance.launch_arguments)
+    if has_flag(options, "wait") {
+        let result = bluestar.launcher.supervisor.run_supervised(
+            bluestar.launcher.supervisor.SupervisorSpec {
+                program: program,
+                args: args,
+                env: context.launch_env.clone(),
+                cwd: instance.install_path.clone(),
+                instance_root: instance.install_path.clone(),
+                known_exe_names: [instance.name.clone()],
+                helper_candidate: true,
+                timeout_ms: 0,
+                kill_after_ms: 0,
+            },
+        )
+        if result.error is .Some(message) {
+            return failure(json, command, "launch_failed", message, "null")
+        }
+        let pid_json = if result.initial_pid > 0 {
+            "${result.initial_pid}"
+        } else {
+            "null"
+        }
+        return success(
+            json,
+            command,
+            "{\"launched\":true,\"instance\":${instance_summary_json(instance)},\"processId\":${pid_json},\"waitedForExit\":true,\"message\":\"Game launched successfully.\"}",
+            "${instance.name} exited.",
+        )
+    }
+    let child = match (try std.sys.spawn_io(
+        std.sys.Command {
+            program: program.clone(),
+            args: args,
+            cwd: instance.install_path.clone(),
+            env: .Some(context.launch_env.clone()),
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        },
+        std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Pipe,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            own_group: true,
+            reset_sigpipe: false,
+            detached: true,
+        },
+    )) {
+        .Ok(value) => value
+        .Err(error) => return failure(
+            json,
+            command,
+            "launch_failed",
+            "Launch failed: ${error}",
+            "null",
+        )
+    }
+    let detached_pid = match std.sys.IoChild.detach(move child) {
+        .Ok(pid) => pid
+        .Err(detach_error) => {
+            let std.sys.IoDetachError { child: returned, error: _ } = move detach_error
+            std.sys.IoChild.abort(move returned)
+            return failure(
+                json,
+                command,
+                "launch_failed",
+                "Launch failed: cannot detach the launched process.",
+                "null",
+            )
+        }
+    }
+    success(
+        json,
+        command,
+        "{\"launched\":true,\"instance\":${instance_summary_json(instance)},\"processId\":${detached_pid},\"waitedForExit\":false,\"message\":\"Game launched successfully.\"}",
+        "Launched ${instance.name}. Playtime is only tracked while this process waits; use --wait to track the session.",
+    )
+}
+
+/// `instances kill`: a fresh CLI process tracks no game, so this is
+/// the exact .NET answer for that state (killed=false plus the note
+/// naming the tracking process). Killing a session this process
+/// launched happens through the supervisor in `launch --wait`.
+priv fn instances_kill_outcome(json: bool, tail: Vec<str>, context: Context) -> Outcome {
+    let command = "instances kill"
+    let available = available_instances(context)
+    if available is .None {
+        return instances_unavailable(json, command, context)
+    }
+    let resolved = resolve_or_failure(json, command, available ?? [], parse_options(tail))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    success(
+        json,
+        command,
+        "{\"killed\":false,\"instance\":${instance_summary_json(instance)},\"note\":\"No process for this instance is tracked by this BlueStar process; games launched from the GUI or a Steam shortcut are tracked by that process.\"}",
+        "${instance.name} is not running under this process.",
+    )
+}
+
+/// `engine detect`: pure detection over the install listing, same
+/// result shape as the .NET CLI. Facts a listing cannot carry (PE
+/// architecture, Unity file version) are not gathered yet, so
+/// version/architecture may be null/Unknown where .NET would fill
+/// them from binary metadata.
+priv fn engine_detect_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "engine detect"
+    let available = available_instances(context)
+    if available is .None {
+        return instances_unavailable(json, command, context)
+    }
+    let resolved = resolve_or_failure(json, command, available ?? [], parse_options(tail))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let (files, dirs) = scan_install_listing(instance.install_path, context.separator)
+    let engine = bluestar.launcher.engine.detect_engine(
+        files.clone(),
+        dirs,
+        bluestar.launcher.engine.empty_facts(),
+    )
+    let primary = bluestar.launcher.engine.find_primary_executable(
+        instance.install_path,
+        files,
+        .Some(instance.name.clone()),
+    )
+    let version_json = opt_json_string(engine.version)
+    let version_human = match engine.version {
+        .Some(version) => version.clone()
+        .None => ""
+    }
+    success(
+        json,
+        command,
+        "{\"instance\":${instance_summary_json(instance)},\"engine\":{\"id\":${json_string(engine.id)},\"name\":${json_string(engine.name)},\"type\":${json_string(engine.engine_type)},\"version\":${version_json},\"architecture\":${json_string(engine.architecture)},\"recommendedLoader\":${json_string(engine.recommended_loader)}},\"primaryExecutable\":${opt_json_string(primary)}}",
+        "${instance.name}: ${engine.name} (${engine.engine_type})${version_human}",
+    )
+}
+
+/// `prerequisites check`: on Linux the pure LinuxRequirements
+/// evaluation over facts gathered from the filesystem (Steam root,
+/// python3, Vulkan loader, 32-bit loader). glibc version and
+/// userns/AppArmor state are not gathered yet, so those rows report
+/// from absent facts instead of inventing values. The Windows
+/// redistributable detection is not ported yet.
+priv fn prerequisites_check_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "prerequisites check"
+    let options = parse_options(tail)
+    let instance: Option<bluestar.storage.GameInstanceRecord> = .None
+    if options.positional.len() > 0 {
+        let available = available_instances(context)
+        if available is .None {
+            return instances_unavailable(json, command, context)
+        }
+        let resolved = resolve_or_failure(json, command, available ?? [], options)
+        if resolved.record is .None {
+            return resolved_failure(json, command, resolved)
+        }
+        instance = resolved.record
+    }
+    if context.os_name != "Linux" {
+        return not_ported(json, command)
+    }
+    let home = context.home ?? ""
+    let steam_root: Option<str> = .None
+    for candidate in ["${home}/.steam/steam", "${home}/.local/share/Steam"] {
+        if home.len() > 0 && path_exists(candidate) {
+            steam_root = .Some(candidate.clone())
+            break
+        }
+    }
+    let facts = bluestar.launcher.prerequisites.LinuxFacts {
+        glibc_raw: .None,
+        steam_root: steam_root,
+        umu_run: .None,
+        python3_found: path_exists("/usr/bin/python3") || path_exists("/usr/local/bin/python3"),
+        userns_blocked: false,
+        can_use_umu: false,
+        proton_names: [],
+        vulkan_present: path_exists("/usr/lib/x86_64-linux-gnu/libvulkan.so.1")
+            || path_exists("/usr/lib64/libvulkan.so.1")
+            || path_exists("/usr/lib/libvulkan.so.1"),
+        loader32_present: path_exists("/lib/ld-linux.so.2")
+            || path_exists("/usr/lib32/ld-linux.so.2"),
+    }
+    let results = bluestar.launcher.prerequisites.linux_requirements(facts)
+    let items: Vec<str> = []
+    let lines: Vec<str> = []
+    let all_required_ok = true
+    for result in results {
+        if result.required && !result.ok {
+            all_required_ok = false
+        }
+        items.push(
+            "{\"name\":${json_string(result.name)},\"ok\":${result.ok},\"detail\":${json_string(result.detail)},\"required\":${result.required}}",
+        )
+        let mark = if result.ok { "OK " } else { "MISS" }
+        lines.push("${mark}  ${result.name} — ${result.detail}")
+    }
+    let instance_json = match instance {
+        .Some(record) => instance_summary_json(record)
+        .None => "null"
+    }
+    success(
+        json,
+        command,
+        "{\"platform\":\"linux\",\"instance\":${instance_json},\"allRequiredOk\":${all_required_ok},\"requirements\":[${std.text.join(items, ",")}]}",
+        std.text.join(lines, "\n"),
+    )
 }
 
 priv fn depots_list_outcome(json: bool, tail: Vec<str>, context: Context) -> Outcome {
@@ -1688,6 +2056,10 @@ pub fn dispatch(args: Vec<str>, context: Context) -> Outcome needs { std.sys.Fs,
                 match command {
                     "instances list" => return instances_list_outcome(json, tail, context)
                     "instances show" => return instances_show_outcome(json, tail, context)
+                    "instances launch" => return instances_launch_outcome(json, tail, context)
+                    "instances kill" => return instances_kill_outcome(json, tail, context)
+                    "engine detect" => return engine_detect_outcome(json, tail, context)
+                    "prerequisites check" => return prerequisites_check_outcome(json, tail, context)
                     "depots list" => return depots_list_outcome(json, tail, context)
                     "downloads list" => return downloads_list_outcome(json, context)
                     "downloads history" => return downloads_history_outcome(json, context)
@@ -1858,9 +2230,9 @@ test "doctor reports real fields and nulls for unported ones" {
 
 test "known but unported commands fail structured, never false success" {
     let groups: Vec<str> = [
-        "instances launch", "catalog suggest", "catalog metadata", "emulator deploy",
+        "catalog suggest", "catalog metadata", "emulator deploy",
         "dlc status", "mods list", "blu status", "shortcuts add", "settings set",
-        "updates check", "engine detect", "prerequisites check",
+        "updates check",
         "refix show", "workshop info",
     ]
     for command in groups {
@@ -2229,5 +2601,85 @@ test "downloads start runs a direct archive end to end" {
         )?
         assert history.len() == 1
         assert history[0].status_code == 3
+    }
+}
+
+test "instances launch dry-run and kill fresh process parity" {
+    let context = fixture_context()?
+    let dry = dispatch_test(["instances", "launch", "Fixture Ready", "--dry-run", "--json"], context)
+    assert dry.exit_code == 0
+    assert dry.stdout.contains("\"dryRun\":true,\"launched\":false")
+    let dry_human = dispatch_test(["instances", "launch", "Fixture Ready", "--dry-run"], context)
+    assert dry_human.stdout.starts_with("Dry run: would launch Fixture Ready Game")
+    let kill = dispatch_test(["instances", "kill", "Fixture Ready", "--json"], context)
+    assert kill.exit_code == 0
+    assert kill.stdout.contains("\"killed\":false")
+    assert kill.stdout.contains("tracked by that process")
+    let kill_human = dispatch_test(["instances", "kill", "Fixture Ready"], context)
+    assert kill_human.stdout == "Fixture Ready Game is not running under this process."
+}
+
+test "engine detect and prerequisites check read fixtures" {
+    let instance = bluestar.storage.empty_instance()
+    instance.id = "11111111-2222-3333-4444-555555555555"
+    instance.name = "Unity Fixture"
+    instance.app_id = 4242
+    instance.install_path = "/games/unity"
+    instance.executable_path = .Some("UnityFixture.exe")
+    let context = test_context()
+    context.instances = .Some([instance])
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+    } {
+        std.sys.Fs.make_dir_all("/games/unity/UnityFixture_Data")?
+        std.sys.write_text("/games/unity/UnityFixture.exe", "MZ")?
+        std.sys.write_text("/games/unity/UnityPlayer.dll", "MZ")?
+        std.sys.write_text("/games/unity/UnityFixture_Data/globalgamemanagers", "x")?
+        let engine = dispatch(["engine", "detect", "Unity Fixture", "--json"], context)
+        assert engine.exit_code == 0
+        assert engine.stdout.contains("\"primaryExecutable\":\"UnityFixture.exe\"")
+        let prereq = dispatch(["prerequisites", "check", "--json"], context)
+        assert prereq.exit_code == 0
+        assert prereq.stdout.contains("\"platform\":\"linux\"")
+        assert prereq.stdout.contains("\"requirements\":[")
+    }
+}
+
+test "instances launch --wait runs a fixture game to exit" {
+    if !(bluestar.platform.current_os() is .Linux) {
+        return
+    }
+    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+        let dir = "/tmp/bluestar-launch-test-${std.sys.Process.pid()}"
+        std.sys.Fs.make_dir_all(dir)?
+        let script = "${dir}/game.sh"
+        std.sys.write_text(script, "#!/bin/sh\nexit 0\n")?
+        let instance = bluestar.storage.empty_instance()
+        instance.id = "11111111-2222-3333-4444-555555555555"
+        instance.name = "Launch Fixture"
+        instance.app_id = 4242
+        instance.install_path = dir.clone()
+        instance.executable_path = .Some("/bin/sh")
+        instance.launch_arguments = .Some(script)
+        let context = test_context()
+        context.instances = .Some([instance])
+        context.launch_env = ["PATH=/usr/bin:/bin"]
+        let outcome = dispatch(
+            ["instances", "launch", "Launch Fixture", "--wait", "--json"],
+            context,
+        )
+        assert outcome.exit_code == 0
+        assert outcome.stdout.contains("\"launched\":true")
+        assert outcome.stdout.contains("\"waitedForExit\":true")
+        assert outcome.stdout.contains("\"processId\":")
+        let missing = dispatch(
+            ["instances", "launch", "Launch Fixture", "--json"],
+            test_context(),
+        )
+        assert missing.exit_code == 3
     }
 }

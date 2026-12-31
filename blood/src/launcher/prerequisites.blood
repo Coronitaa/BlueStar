@@ -1,0 +1,1040 @@
+/// Runtime prerequisites and Linux requirements as pure evaluations
+/// over fixture facts, ported from BlueStar.Infrastructure
+/// (`Services/PrerequisiteService.cs` detection half,
+/// `Platform/LinuxRequirements.cs`) and `PrerequisiteItem` in Core.
+/// Nothing here downloads or executes an installer: `install_plan`
+/// only decides what the .NET installer would run, including the
+/// explicit-consent gate for unrecognized bundled installers and
+/// the silent arguments per item. Registry/file probes arrive as
+/// `InstalledFacts`; the decision logic is the .NET logic.
+namespace bluestar.launcher.prerequisites
+
+/// `PrerequisiteItem`. `status` is the PrerequisiteStatus name:
+/// InstalledInSystem, AvailableInGame, NeedsDownload, Installing,
+/// InstalledSuccess, InstallFailed.
+pub struct PrerequisiteItem {
+    pub id: str
+    pub name: str
+    pub category: str
+    pub description: Option<str>
+    pub status: str
+    pub local_installer_path: Option<str>
+    pub download_url: Option<str>
+    pub silent_arguments: str
+    pub is_essential: bool
+    pub is_recognized: bool
+    pub requires_explicit_consent: bool
+}
+
+/// Only missing essentials trigger the startup warning.
+pub fn is_missing_essential(item: PrerequisiteItem) -> bool {
+    item.is_essential && item.status != "InstalledInSystem"
+        && item.status != "InstalledSuccess"
+}
+
+priv fn lower(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+priv fn base_name(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    if parts.len() == 0 {
+        return path.clone()
+    }
+    parts[parts.len() - 1].clone()
+}
+
+priv fn contains_ci(list: Vec<str>, wanted: str) -> bool {
+    for item in list {
+        if lower(item) == lower(wanted.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn all_files_exist(files: Vec<str>, names: Vec<str>) -> bool {
+    for name in names {
+        if !contains_ci(files.clone(), name) {
+            return false
+        }
+    }
+    true
+}
+
+/// `VcRuntimeRegistered` for one registry view: Installed=1,
+/// Major>=14, and Bld absent or >= 24215 (older 2015 installs).
+pub fn vc_runtime_registered(
+    installed: Option<u64>,
+    major: Option<u64>,
+    bld: Option<u64>,
+) -> bool {
+    if installed is .Some(value) {
+        if value != 1 {
+            return false
+        }
+    } else {
+        return false
+    }
+    if major is .Some(value) {
+        if value < 14 {
+            return false
+        }
+    } else {
+        return false
+    }
+    if bld is .Some(value) {
+        if value < 24215 {
+            return false
+        }
+    }
+    true
+}
+
+/// Probe results `DetectInstalled` would gather: registry views
+/// already reduced with `vc_runtime_registered`, file listings per
+/// folder, and the versioned-executable / key-presence checks.
+pub struct InstalledFacts {
+    pub vc_arm64_registered: bool
+    pub vc_x64_registered: bool
+    pub vc_x86_registered: bool
+    /// System32 file names.
+    pub system_files: Vec<str>
+    /// SysWOW64 file names.
+    pub system_x86_files: Vec<str>
+    /// Files next to BlueStar.exe (portable x64 runtime).
+    pub app_files: Vec<str>
+    /// Files in the portable vcruntime\x86 folder.
+    pub portable_x86_files: Vec<str>
+    pub directx_version_present: bool
+    pub directx_key_present: bool
+    pub dotnet_desktop_8_registered: bool
+    pub dotnet_desktop_8_dir_present: bool
+    /// Any EdgeUpdate Clients pv value present and not 0.0.0.0.
+    pub webview2_pv_ok: bool
+    /// msedgewebview2.exe under a version folder.
+    pub webview2_exe_present: bool
+    pub ue_prereqs_registered: bool
+}
+
+pub fn empty_installed_facts() -> InstalledFacts {
+    InstalledFacts {
+        vc_arm64_registered: false,
+        vc_x64_registered: false,
+        vc_x86_registered: false,
+        system_files: [],
+        system_x86_files: [],
+        app_files: [],
+        portable_x86_files: [],
+        directx_version_present: false,
+        directx_key_present: false,
+        dotnet_desktop_8_registered: false,
+        dotnet_desktop_8_dir_present: false,
+        webview2_pv_ok: false,
+        webview2_exe_present: false,
+        ue_prereqs_registered: false,
+    }
+}
+
+/// `PrerequisiteService.IsSystemInstalled` / `DetectInstalled`:
+/// each check has a registry probe and a file-system fallback
+/// (MSIX containers and malformed registry values lied before).
+pub fn is_system_installed(id: str, facts: InstalledFacts) -> bool {
+    match id {
+        "vcredist_2015_2022_arm64" => facts.vc_arm64_registered
+            || all_files_exist(facts.system_files.clone(),
+                ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"])
+            || all_files_exist(facts.app_files.clone(),
+                ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"])
+        "vcredist_2015_2022_x64" => facts.vc_x64_registered
+            || all_files_exist(facts.system_files.clone(),
+                ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"])
+            || all_files_exist(facts.app_files.clone(),
+                ["vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll"])
+        "vcredist_2015_2022_x86" => facts.vc_x86_registered
+            || all_files_exist(facts.system_x86_files.clone(),
+                ["vcruntime140.dll", "msvcp140.dll"])
+            || all_files_exist(facts.portable_x86_files.clone(),
+                ["vcruntime140.dll", "msvcp140.dll"])
+        "directx_enduser" => {
+            if contains_ci(facts.system_files.clone(), "d3dx9_43.dll")
+                && contains_ci(facts.system_files.clone(), "d3dcompiler_43.dll") {
+                return facts.directx_version_present || facts.directx_key_present
+            }
+            false
+        }
+        "dotnet_desktop_8" => facts.dotnet_desktop_8_registered
+            || facts.dotnet_desktop_8_dir_present
+        "webview2_runtime" => facts.webview2_pv_ok || facts.webview2_exe_present
+        "ue_prereqs_x64" => facts.ue_prereqs_registered
+            || (contains_ci(facts.system_files.clone(), "msvcp140.dll")
+                && contains_ci(facts.system_files.clone(), "d3dcompiler_47.dll"))
+        _ => false
+    }
+}
+
+priv fn catalog_item(
+    id: str,
+    name: str,
+    category: str,
+    description: str,
+    download_url: Option<str>,
+    silent_arguments: str,
+    is_essential: bool,
+    facts: InstalledFacts,
+) -> PrerequisiteItem {
+    PrerequisiteItem {
+        id: id.clone(),
+        name: name.clone(),
+        category: category.clone(),
+        description: .Some(description.clone()),
+        status: if is_system_installed(id, facts) {
+            "InstalledInSystem"
+        } else {
+            "NeedsDownload"
+        },
+        local_installer_path: .None,
+        download_url: download_url.clone(),
+        silent_arguments: silent_arguments.clone(),
+        is_essential: is_essential,
+        is_recognized: true,
+        requires_explicit_consent: false,
+    }
+}
+
+/// `DetectSystemPrerequisitesAsync`: the catalog in .NET order
+/// (ARM64 VC++ first on ARM64 hosts), status from the facts.
+/// Descriptions follow the UI language flag like .NET.
+pub fn detect_system(
+    os_arch_arm64: bool,
+    spanish: bool,
+    facts: InstalledFacts,
+) -> Vec<PrerequisiteItem> {
+    let items: Vec<PrerequisiteItem> = []
+    if os_arch_arm64 {
+        items.push(catalog_item(
+            "vcredist_2015_2022_arm64",
+            "Visual C++ 2015-2022 Redistributable (ARM64)",
+            "Visual C++",
+            if spanish {
+                "Requerido por BlueStar nativo y aplicaciones ARM64 (librerías estándar C++ y MSVCP140.dll)."
+            } else {
+                "Required by native BlueStar and ARM64 applications (C++ standard libraries & MSVCP140.dll)."
+            },
+            .Some("https://aka.ms/vs/17/release/vc_redist.arm64.exe"),
+            "/install /quiet /norestart", true, facts.clone()))
+    }
+    items.push(catalog_item(
+        "vcredist_2015_2022_x64",
+        "Visual C++ 2015-2022 Redistributable (x64)",
+        "Visual C++",
+        if spanish {
+            "Requerido por BlueStar, juegos modernos de 64 bits e inyectores (librerías estándar C++ y MSVCP140.dll)."
+        } else {
+            "Required by BlueStar, modern 64-bit Windows games, and injectors (C++ standard libraries & MSVCP140.dll)."
+        },
+        .Some("https://aka.ms/vs/17/release/vc_redist.x64.exe"),
+        "/install /quiet /norestart", true, facts.clone()))
+    items.push(catalog_item(
+        "vcredist_2015_2022_x86",
+        "Visual C++ 2015-2022 Redistributable (x86)",
+        "Visual C++",
+        if spanish {
+            "Requerido por componentes de 32 bits, ejecutables heredados y ganchos de overlay de Steam."
+        } else {
+            "Required by 32-bit components, legacy game binaries, and Steam overlay hooks."
+        },
+        .Some("https://aka.ms/vs/17/release/vc_redist.x86.exe"),
+        "/install /quiet /norestart", true, facts.clone()))
+    items.push(catalog_item(
+        "directx_enduser",
+        if spanish {
+            "DirectX End-User Runtime (D3DX/XAudio2)"
+        } else {
+            "DirectX End-User Runtime (Legacy D3DX/XAudio2)"
+        },
+        "DirectX",
+        if spanish {
+            "Proporciona librerías esenciales DirectX 9.0c, D3DX9, D3DCompiler y XAudio2 para juegos."
+        } else {
+            "Provides legacy DirectX 9.0c, D3DX9, D3DCompiler, and XAudio2 DLLs essential for games."
+        },
+        .Some("https://download.microsoft.com/download/1/7/1/1718CCC4-6315-4D8E-9543-8E28A4E18C4C/dxwebsetup.exe"),
+        "/Q", false, facts.clone()))
+    items.push(catalog_item(
+        "dotnet_desktop_8",
+        ".NET Desktop Runtime 8.0 (x64)",
+        ".NET Runtime",
+        if spanish {
+            "Requerido para C# y frameworks modernos de juegos y mods en Unity/.NET."
+        } else {
+            "Required for C# and modern Unity/.NET game frameworks and mods."
+        },
+        .Some("https://aka.ms/dotnet/8.0/windowsdesktop-runtime-win-x64.exe"),
+        "/install /quiet /norestart", false, facts.clone()))
+    items.push(catalog_item(
+        "webview2_runtime",
+        "Microsoft Edge WebView2 Runtime",
+        if spanish { "Navegador Web" } else { "Web Browser Engine" },
+        if spanish {
+            "Requerido para la Tienda de Steam integrada, SteamDB y paneles de navegación web en BlueStar."
+        } else {
+            "Required for embedded Steam Store, SteamDB, and web navigation panels in BlueStar."
+        },
+        .Some("https://go.microsoft.com/fwlink/p/?LinkId=2124703"),
+        "/silent /install", true, facts))
+    move items
+}
+
+priv fn find_item(items: Vec<PrerequisiteItem>, id: str) -> Option<u64> {
+    let i: u64 = 0
+    loop {
+        if i >= items.len() {
+            return .None
+        }
+        if items[i].id == id {
+            return .Some(i)
+        }
+        i += 1
+    }
+}
+
+priv fn replace_item(
+    items: Vec<PrerequisiteItem>,
+    index: u64,
+    item: PrerequisiteItem,
+) -> Vec<PrerequisiteItem> {
+    let out: Vec<PrerequisiteItem> = []
+    let i: u64 = 0
+    loop {
+        if i >= items.len() {
+            break
+        }
+        if i == index {
+            out.push(item.clone())
+        } else {
+            out.push(items[i].clone())
+        }
+        i += 1
+    }
+    move out
+}
+
+/// Marks a catalog item as available from a bundled installer,
+/// unless it is already installed in the system.
+priv fn claim_bundled(
+    items: Vec<PrerequisiteItem>,
+    id: str,
+    installer: str,
+) -> (Vec<PrerequisiteItem>, bool) {
+    match find_item(items.clone(), id) {
+        .Some(index) => {
+            let item = items[index].clone()
+            item.local_installer_path = .Some(installer.clone())
+            if item.status != "InstalledInSystem" {
+                item.status = "AvailableInGame"
+            }
+            (replace_item(items, index, item), true)
+        }
+        .None => (items.clone(), false)
+    }
+}
+
+priv fn add_discovered(
+    items: Vec<PrerequisiteItem>,
+    file: str,
+    name: str,
+    category: str,
+    description: str,
+    id: Option<str>,
+    silent_args: Option<str>,
+    essential: bool,
+    recognized: bool,
+    consent: bool,
+) -> Vec<PrerequisiteItem> {
+    let resolved_id = match id {
+        .Some(value) => value
+        .None => "pkg_${lower(stem(base_name(file.clone()))).replace(" ", "_").replace("-", "_").replace(".", "_")}"
+    }
+    if !(find_item(items.clone(), resolved_id.clone()) is .None) {
+        return items.clone()
+    }
+    let args = match silent_args {
+        .Some(value) => value
+        .None => if lower(file.clone()).ends_with(".msi") {
+            "/qn /norestart"
+        } else {
+            "/quiet /norestart"
+        }
+    }
+    let out = items.clone()
+    out.push(PrerequisiteItem {
+        id: resolved_id.clone(),
+        name: name.clone(),
+        category: category.clone(),
+        description: .Some(description.clone()),
+        status: "AvailableInGame",
+        local_installer_path: .Some(file.clone()),
+        download_url: .None,
+        silent_arguments: args.clone(),
+        is_essential: essential,
+        is_recognized: recognized,
+        requires_explicit_consent: consent,
+    })
+    move out
+}
+
+priv fn stem(file_name: str) -> str {
+    let i = file_name.len()
+    loop {
+        if i == 0 {
+            return file_name.clone()
+        }
+        i -= 1
+        if file_name.byte(i) == 46 {
+            return file_name[0..i].clone()
+        }
+    }
+}
+
+priv fn pretty_installer_name(file: str) -> str {
+    let raw = stem(base_name(file.clone())).replace("_", " ").replace("-", " ").trim()
+    if raw.len() == 0 {
+        return base_name(file)
+    }
+    let words: Vec<str> = []
+    for word in raw.split(" ") {
+        if word.len() == 0 {
+            continue
+        }
+        if word.len() > 1 {
+            words.push("${upper_first(word[0..1].clone())}${word[1..word.len()]}")
+        } else {
+            words.push(upper_first(word))
+        }
+    }
+    let name = std.text.join(words, " ")
+    let parent = parent_name(file)
+    if parent.len() == 0 {
+        return name
+    }
+    "${name} (${parent})"
+}
+
+priv fn upper_first(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte >= 97 && byte <= 122 {
+            out.push_char(std.text.Char((byte - 32).to_u32()))
+        } else {
+            out.push_char(std.text.Char(byte.to_u32()))
+        }
+    }
+    move out
+}
+
+priv fn parent_name(path: str) -> str {
+    let parts = path.replace("\\", "/").split("/")
+    if parts.len() < 2 {
+        return ""
+    }
+    parts[parts.len() - 2].clone()
+}
+
+priv fn redist_folder_names() -> Vec<str> {
+    [
+        "_commonredist", "commonredist", "_redist", "redist", "redists",
+        "redistributable", "redistributables", "prereq", "prereqs",
+        "prerequisite", "prerequisites", "directx", "vcredist",
+        "installers", "install", "support", "extras", "runtime",
+        "runtimes",
+    ]
+}
+
+priv fn non_prerequisite_names() -> Vec<str> {
+    [
+        "unins", "uninstall", "setup.exe", "launcher", "crashreport",
+        "crashhandler", "epicwebhelper", "steamservice", "quickboot",
+        "eac", "battleye", "activate",
+    ]
+}
+
+/// `IsInRedistributableFolder`: an unknown installer only counts
+/// inside a redist-like folder under the install root, and never
+/// when its name looks like an uninstaller/launcher/etc.
+pub fn is_in_redistributable_folder(file: str, install_root: str) -> bool {
+    let file_name = lower(base_name(file.clone()))
+    for marker in non_prerequisite_names() {
+        if file_name.contains(marker) {
+            return false
+        }
+    }
+    let normalized = file.replace("\\", "/")
+    let root = trim_slash(install_root.replace("\\", "/"))
+    if !lower(normalized.clone()).starts_with("${lower(root.clone())}/") {
+        return false
+    }
+    let relative = normalized[root.len() + 1..normalized.len()].clone()
+    let parts = relative.split("/")
+    if parts.len() < 2 {
+        return false
+    }
+    let i: u64 = 0
+    loop {
+        if i + 1 >= parts.len() {
+            break
+        }
+        if contains_ci(redist_folder_names(), parts[i].clone()) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn trim_slash(path: str) -> str {
+    let end = path.len()
+    loop {
+        if end <= 1 || path.byte(end - 1) != 47 {
+            break
+        }
+        end -= 1
+    }
+    path[0..end].clone()
+}
+
+/// `DetectPrerequisitesAsync` over fixtures: system catalog, the
+/// Unreal item for Unreal instances, then bundled installers found
+/// in the game listing (`.exe`/`.msi` full paths) classified in
+/// .NET order. Unknown installers in redist folders require
+/// explicit consent and are not recognized.
+pub fn detect_for_instance(
+    os_arch_arm64: bool,
+    spanish: bool,
+    facts: InstalledFacts,
+    engine_type: str,
+    install_root: str,
+    files: Vec<str>,
+) -> Vec<PrerequisiteItem> {
+    let items = detect_system(os_arch_arm64, spanish, facts.clone())
+    if engine_type == "UnrealEngine" {
+        items.push(catalog_item(
+            "ue_prereqs_x64",
+            "Unreal Engine Prerequisites (x64)",
+            "Unreal Engine",
+            "Includes DirectX, Visual C++, and Epic Games runtime components for Unreal Engine titles.",
+            .None, "/quiet /norestart", true, facts))
+    }
+    for file in files {
+        let file_name = lower(base_name(file.clone()))
+        if !file_name.ends_with(".exe") && !file_name.ends_with(".msi") {
+            continue
+        }
+        let claimed: bool = true
+        if file_name.contains("vcredist") || file_name.contains("vc_redist") {
+            if file_name.contains("arm64") {
+                let (next, found) = claim_bundled(items.clone(),
+                    "vcredist_2015_2022_arm64", file.clone())
+                items = next
+                if !found {
+                    items = add_discovered(items, file.clone(),
+                        pretty_installer_name(file.clone()), "Visual C++",
+                        "Visual C++ Redistributable ARM64 runtime.",
+                        .None, .Some("/install /quiet /norestart"),
+                        true, true, false)
+                }
+            } else if file_name.contains("x64") || file_name.contains("64") {
+                let (next, found) = claim_bundled(items.clone(),
+                    "vcredist_2015_2022_x64", file.clone())
+                items = next
+                if !found {
+                    items = add_discovered(items, file.clone(),
+                        pretty_installer_name(file.clone()), "Visual C++",
+                        "Visual C++ Redistributable 64-bit runtime.",
+                        .None, .Some("/install /quiet /norestart"),
+                        true, true, false)
+                }
+            } else if file_name.contains("x86") || file_name.contains("32") {
+                let (next, found) = claim_bundled(items.clone(),
+                    "vcredist_2015_2022_x86", file.clone())
+                items = next
+                if !found {
+                    items = add_discovered(items, file.clone(),
+                        pretty_installer_name(file.clone()), "Visual C++",
+                        "Visual C++ Redistributable 32-bit runtime.",
+                        .None, .Some("/install /quiet /norestart"),
+                        true, true, false)
+                }
+            }
+        } else if file_name == "dxsetup.exe" || file_name.contains("dxsetup")
+            || file_name.contains("dxwebsetup") {
+            let (next, _found) = claim_bundled(items.clone(),
+                "directx_enduser", file.clone())
+            items = next
+        } else if file_name.contains("ue4prereq") || file_name.contains("ue5prereq")
+            || file_name.contains("ueprereq") {
+            let (next, found) = claim_bundled(items.clone(),
+                "ue_prereqs_x64", file.clone())
+            items = next
+            if !found {
+                items = add_discovered(items, file.clone(),
+                    "Unreal Engine Prerequisites", "Unreal Engine",
+                    "Visual C++, DirectX and Epic runtime components shipped with this Unreal Engine title.",
+                    .None, .Some("/quiet /norestart"), true, true, false)
+            }
+        } else if file_name.contains("physx") {
+            items = add_discovered(items, file.clone(),
+                "NVIDIA PhysX System Software", "PhysX",
+                "Hardware-accelerated physics engine for legacy and Unreal games.",
+                .Some("nvidia_physx"),
+                .Some(if file_name.ends_with(".msi") {
+                    "/qn /norestart"
+                } else {
+                    "/quiet /norestart"
+                }),
+                false, true, false)
+        } else if file_name.contains("oalinst") || file_name.contains("openal") {
+            items = add_discovered(items, file.clone(),
+                "OpenAL 3D Audio Runtime", "OpenAL",
+                "Cross-platform 3D positional audio API.",
+                .Some("openal_runtime"), .Some("/s"), false, true, false)
+        } else if file_name.contains("xnafx") || file_name.contains("xna") {
+            items = add_discovered(items, file.clone(),
+                "Microsoft XNA Framework Redistributable", "XNA",
+                "Runtime required by XNA / MonoGame titles.",
+                .Some("xna_framework"),
+                .Some(if file_name.ends_with(".msi") {
+                    "/qn /norestart"
+                } else {
+                    "/quiet /norestart"
+                }),
+                false, true, false)
+        } else if file_name.contains("dotnetfx") || file_name.starts_with("ndp")
+            || file_name.contains("netfx") {
+            items = add_discovered(items, file.clone(),
+                ".NET Framework Redistributable", ".NET Runtime",
+                "Legacy .NET Framework runtime shipped with this title.",
+                .Some("dotnet_framework_legacy"), .Some("/q /norestart"),
+                false, true, false)
+        } else if file_name.contains("directx") || file_name.contains("d3d") {
+            items = add_discovered(items, file.clone(),
+                "DirectX Redistributable (bundled)", "DirectX",
+                "DirectX runtime files shipped inside the game package.",
+                .Some("directx_bundled"), .Some("/silent"),
+                false, true, false)
+        } else {
+            claimed = false
+        }
+        if claimed {
+            continue
+        }
+        if is_in_redistributable_folder(file.clone(), install_root.clone()) {
+            items = add_discovered(items, file.clone(),
+                pretty_installer_name(file.clone()), "Unverified Package",
+                "Discovered third-party installer bundled with game package. Requires manual confirmation before execution.",
+                .None, .Some(""), false, false, true)
+        }
+    }
+    move items
+}
+
+/// What installing an item would do, without doing it.
+/// `action`: run_installer, run_interactive, needs_download,
+/// blocked_no_consent, already_installed, unavailable.
+pub struct InstallPlan {
+    pub action: str
+    pub exe_name: str
+    pub arguments: str
+}
+
+/// The install decision from `InstallPrerequisiteAsync`: recognized
+/// items run silently (MSI through msiexec), unrecognized consent
+/// items run interactively with no forced flags, and without
+/// consent they do not run at all. Signature verification and the
+/// download itself stay with the platform layer.
+pub fn install_plan(
+    item: PrerequisiteItem,
+    installer_path: Option<str>,
+    consent_given: bool,
+) -> InstallPlan {
+    if item.status == "InstalledInSystem" || item.status == "InstalledSuccess" {
+        return InstallPlan { action: "already_installed", exe_name: "", arguments: "" }
+    }
+    if item.requires_explicit_consent && !item.is_recognized && !consent_given {
+        return InstallPlan { action: "blocked_no_consent", exe_name: "", arguments: "" }
+    }
+    let path = match installer_path.clone() {
+        .Some(value) => if value.trim().len() > 0 { value } else { "" }
+        .None => match item.local_installer_path.clone() {
+            .Some(value) => value
+            .None => ""
+        }
+    }
+    if path.len() == 0 {
+        if item.download_url is .Some(_) {
+            return InstallPlan { action: "needs_download", exe_name: "", arguments: "" }
+        }
+        return InstallPlan { action: "unavailable", exe_name: "", arguments: "" }
+    }
+    let is_msi = lower(path.clone()).ends_with(".msi")
+    if item.requires_explicit_consent && !item.is_recognized {
+        if is_msi {
+            return InstallPlan {
+                action: "run_interactive",
+                exe_name: "msiexec.exe",
+                arguments: "/i \"${path}\"",
+            }
+        }
+        return InstallPlan {
+            action: "run_interactive",
+            exe_name: path,
+            arguments: "",
+        }
+    }
+    if is_msi {
+        let silent = if item.silent_arguments.trim().len() == 0 {
+            "/qn /norestart"
+        } else {
+            item.silent_arguments.clone()
+        }
+        return InstallPlan {
+            action: "run_installer",
+            exe_name: "msiexec.exe",
+            arguments: "/i \"${path}\" ${silent}",
+        }
+    }
+    InstallPlan {
+        action: "run_installer",
+        exe_name: path,
+        arguments: item.silent_arguments.clone(),
+    }
+}
+
+/// Exit codes the .NET installer counts as success (0, reboot
+/// required/initiated, already installed, newer installed).
+pub fn install_exit_is_success(exit_code: u64) -> bool {
+    match exit_code {
+        0 | 3010 | 1641 | 1638 | 5100 => true
+        _ => false
+    }
+}
+
+/// One line of the Linux requirements page. `required` false means
+/// "only some features need it".
+pub struct RequirementResult {
+    pub name: str
+    pub ok: bool
+    pub detail: str
+    pub required: bool
+}
+
+/// Facts `LinuxRequirements.Check` gathers from the machine.
+pub struct LinuxFacts {
+    pub glibc_raw: Option<str>
+    pub steam_root: Option<str>
+    pub umu_run: Option<str>
+    pub python3_found: bool
+    pub userns_blocked: bool
+    pub can_use_umu: bool
+    pub proton_names: Vec<str>
+    pub vulkan_present: bool
+    pub loader32_present: bool
+}
+
+/// `LinuxRequirements.ParseGlibc`: "2.39" or "2.39-0ubuntu8" is
+/// (2, 39); a bare major gets minor 0.
+pub fn parse_glibc(raw: Option<str>) -> Option<(u64, u64)> {
+    if raw is .None {
+        return .None
+    }
+    let text = match raw {
+        .Some(value) => value
+        .None => ""
+    }
+    if text.trim().len() == 0 {
+        return .None
+    }
+    let numeric = ""
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if (byte >= 48 && byte <= 57) || byte == 46 {
+            numeric.push_char(std.text.Char(byte.to_u32()))
+        } else {
+            break
+        }
+    }
+    let trimmed = trim_dots(numeric)
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let parts = trimmed.split(".")
+    let major = parse_number(parts[0].clone())
+    if major is .None {
+        return .None
+    }
+    let minor: Option<u64> = if parts.len() > 1 {
+        parse_number(parts[1].clone())
+    } else {
+        .Some(0)
+    }
+    if major is .Some(a) {
+        if minor is .Some(b) {
+            return .Some((a, b))
+        }
+    }
+    .None
+}
+
+priv fn trim_dots(text: str) -> str {
+    let start: u64 = 0
+    loop {
+        if start >= text.len() || text.byte(start) != 46 {
+            break
+        }
+        start += 1
+    }
+    let end = text.len()
+    loop {
+        if end <= start || text.byte(end - 1) != 46 {
+            break
+        }
+        end -= 1
+    }
+    text[start..end].clone()
+}
+
+priv fn parse_number(text: str) -> Option<u64> {
+    if text.len() == 0 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte < 48 || byte > 57 {
+            return .None
+        }
+        value = value * 10 + (byte - 48).to_u64()
+    }
+    .Some(value)
+}
+
+/// `LinuxRequirements.Check` over facts: the same eight rows, in
+/// order, with the exact names/details/required flags.
+pub fn linux_requirements(facts: LinuxFacts) -> Vec<RequirementResult> {
+    let glibc = parse_glibc(facts.glibc_raw.clone())
+    let glibc_ok = match glibc {
+        .Some((major, minor)) => major > 2 || (major == 2 && minor >= 31)
+        .None => false
+    }
+    let glibc_detail = match glibc {
+        .Some((major, minor)) => "${major}.${minor}"
+        .None => "unknown"
+    }
+    let proton_ok = facts.proton_names.len() > 0 || facts.can_use_umu
+    let proton_detail = if facts.proton_names.len() > 0 {
+        std.text.join(facts.proton_names.clone(), ", ")
+    } else if facts.can_use_umu {
+        "umu downloads UMU-Proton itself"
+    } else {
+        "none found: install Proton from Steam"
+    }
+    [
+        RequirementResult {
+            name: "glibc ≥ 2.31", ok: glibc_ok,
+            detail: glibc_detail, required: true,
+        },
+        RequirementResult {
+            name: "Steam", ok: !(facts.steam_root is .None),
+            detail: match facts.steam_root.clone() {
+                .Some(root) => root
+                .None => "not found (~/.steam, ~/.local/share/Steam or Flatpak)"
+            },
+            required: false,
+        },
+        RequirementResult {
+            name: "umu-launcher", ok: !(facts.umu_run is .None),
+            detail: match facts.umu_run.clone() {
+                .Some(path) => path
+                .None => "not installed: BlueStar uses Proton directly"
+            },
+            required: false,
+        },
+        RequirementResult {
+            name: "python3", ok: facts.python3_found,
+            detail: if facts.python3_found {
+                "found"
+            } else {
+                "missing (umu-launcher needs it)"
+            },
+            required: false,
+        },
+        RequirementResult {
+            name: "User namespaces", ok: !facts.userns_blocked,
+            detail: if facts.userns_blocked {
+                "blocked by the system: umu cannot run, BlueStar uses Proton directly"
+            } else {
+                "allowed"
+            },
+            required: false,
+        },
+        RequirementResult {
+            name: "Proton", ok: proton_ok,
+            detail: proton_detail, required: true,
+        },
+        RequirementResult {
+            name: "Vulkan", ok: facts.vulkan_present,
+            detail: "libvulkan.so.1 (DXVK/VKD3D need it)", required: true,
+        },
+        RequirementResult {
+            name: "32-bit glibc", ok: facts.loader32_present,
+            detail: "for SteamCMD (Workshop mods): lib32gcc-s1 / glibc.i686",
+            required: false,
+        },
+    ]
+}
+
+test "system catalog order, status and silent args" {
+    let facts = empty_installed_facts()
+    facts.vc_x64_registered = true
+    facts.webview2_pv_ok = true
+    let items = detect_system(false, false, facts)
+    assert items.len() == 5
+    assert items[0].id == "vcredist_2015_2022_x64"
+    assert items[0].status == "InstalledInSystem"
+    assert items[0].silent_arguments == "/install /quiet /norestart"
+    assert items[1].status == "NeedsDownload"
+    assert is_missing_essential(items[1].clone())
+    assert items[2].id == "directx_enduser"
+    assert !items[2].is_essential
+    assert items[2].silent_arguments == "/Q"
+    assert items[4].id == "webview2_runtime"
+    assert items[4].status == "InstalledInSystem"
+    let arm = detect_system(true, true, empty_installed_facts())
+    assert arm.len() == 6
+    assert arm[0].id == "vcredist_2015_2022_arm64"
+    assert arm[5].category == "Navegador Web"
+}
+
+test "is_system_installed probes and fallbacks" {
+    assert vc_runtime_registered(.Some(1), .Some(14), .None)
+    assert vc_runtime_registered(.Some(1), .Some(14), .Some(24215))
+    assert !vc_runtime_registered(.Some(1), .Some(14), .Some(24000))
+    assert !vc_runtime_registered(.Some(0), .Some(14), .None)
+    let facts = empty_installed_facts()
+    facts.portable_x86_files = ["vcruntime140.dll", "msvcp140.dll"]
+    assert is_system_installed("vcredist_2015_2022_x86", facts.clone())
+    assert !is_system_installed("vcredist_2015_2022_x64", facts.clone())
+    facts.system_files = ["d3dx9_43.dll", "d3dcompiler_43.dll"]
+    assert !is_system_installed("directx_enduser", facts.clone())
+    facts.directx_key_present = true
+    assert is_system_installed("directx_enduser", facts.clone())
+    facts.system_files = ["msvcp140.dll", "d3dcompiler_47.dll"]
+    assert is_system_installed("ue_prereqs_x64", facts)
+    assert !is_system_installed("unknown_id", empty_installed_facts())
+}
+
+test "instance detection claims bundled and gates unknown" {
+    let files: Vec<str> = [
+        "/games/ue/Engine/Extras/Redist/en-us/UE4PrereqSetup_x64.exe",
+        "/games/ue/_CommonRedist/vcredist/2019/VC_redist.x64.exe",
+        "/games/ue/_CommonRedist/PhysX/PhysX.msi",
+        "/games/ue/_CommonRedist/mystery/mystery-tool.exe",
+        "/games/ue/mystery2.exe",
+        "/games/ue/_CommonRedist/unins000.exe",
+    ]
+    let items = detect_for_instance(false, false, empty_installed_facts(),
+        "UnrealEngine", "/games/ue", files)
+    let ue = items[5].clone()
+    assert ue.id == "ue_prereqs_x64"
+    assert ue.status == "AvailableInGame"
+    assert items[0].status == "AvailableInGame"
+    assert items[0].local_installer_path
+        == .Some("/games/ue/_CommonRedist/vcredist/2019/VC_redist.x64.exe")
+    let physx_found: bool = false
+    let mystery: Option<PrerequisiteItem> = .None
+    for item in items.clone() {
+        if item.id == "nvidia_physx" {
+            physx_found = true
+            assert item.silent_arguments == "/qn /norestart"
+        }
+        if item.category == "Unverified Package" {
+            mystery = .Some(item.clone())
+        }
+        assert item.id != "pkg_mystery2"
+        assert item.id != "pkg_unins000"
+    }
+    assert physx_found
+    assert mystery is .Some(_)
+    if mystery is .Some(item) {
+        assert item.requires_explicit_consent
+        assert !item.is_recognized
+        assert install_plan(item.clone(), .None, false).action
+            == "blocked_no_consent"
+        let interactive = install_plan(item, .None, true)
+        assert interactive.action == "run_interactive"
+        assert interactive.arguments == ""
+    }
+    assert is_in_redistributable_folder(
+        "/games/ue/_CommonRedist/x/tool.exe", "/games/ue")
+    assert !is_in_redistributable_folder("/games/ue/tool.exe", "/games/ue")
+}
+
+test "install plan silent, msi, download and exit codes" {
+    let items = detect_system(false, false, empty_installed_facts())
+    let vc = items[0].clone()
+    let plan = install_plan(vc.clone(), .Some("/cache/vc_redist.x64.exe"), false)
+    assert plan.action == "run_installer"
+    assert plan.exe_name == "/cache/vc_redist.x64.exe"
+    assert plan.arguments == "/install /quiet /norestart"
+    assert install_plan(vc, .None, false).action == "needs_download"
+    let msi_item = vc.clone()
+    msi_item.silent_arguments = ""
+    msi_item.status = "AvailableInGame"
+    let msi = install_plan(msi_item, .Some("/cache/runtime.msi"), false)
+    assert msi.exe_name == "msiexec.exe"
+    assert msi.arguments == "/i \"/cache/runtime.msi\" /qn /norestart"
+    assert install_exit_is_success(3010)
+    assert install_exit_is_success(1638)
+    assert !install_exit_is_success(1603)
+}
+
+test "linux requirements rows and glibc parsing" {
+    assert parse_glibc(.Some("2.39-0ubuntu8")) == .Some((2, 39))
+    assert parse_glibc(.Some("2")) == .Some((2, 0))
+    assert parse_glibc(.None) == .None
+    let rows = linux_requirements(LinuxFacts {
+        glibc_raw: .Some("2.35"),
+        steam_root: .Some("/home/v/.steam/steam"),
+        umu_run: .None,
+        python3_found: true,
+        userns_blocked: true,
+        can_use_umu: false,
+        proton_names: ["Proton 9.0"],
+        vulkan_present: true,
+        loader32_present: false,
+    })
+    assert rows.len() == 8
+    assert rows[0].name == "glibc ≥ 2.31"
+    assert rows[0].ok && rows[0].required
+    assert rows[0].detail == "2.35"
+    assert !rows[2].ok && !rows[2].required
+    assert !rows[4].ok
+    assert rows[5].ok && rows[5].detail == "Proton 9.0"
+    assert rows[6].ok && rows[6].required
+    assert !rows[7].ok
+    let bare = linux_requirements(LinuxFacts {
+        glibc_raw: .None,
+        steam_root: .None,
+        umu_run: .Some("/usr/bin/umu-run"),
+        python3_found: true,
+        userns_blocked: false,
+        can_use_umu: true,
+        proton_names: [],
+        vulkan_present: false,
+        loader32_present: true,
+    })
+    assert !bare[0].ok && bare[0].detail == "unknown"
+    assert bare[5].ok
+    assert bare[5].detail == "umu downloads UMU-Proton itself"
+}
