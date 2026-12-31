@@ -79,11 +79,11 @@ consumidores, no de su código.
 | CatalogBuilder (herramienta interna) | cáscara 390 líneas + pipeline `Infrastructure/Catalog/*` | verificado (offline) | Generador Blood `bluestar.catalog_builder.main`, mismos flags/assets: `--from-existing --no-enrich` completo y `--community-stats-only` sin bases; gate vs generador .NET misma semilla 24/24 lógico, DB Blood legible por `LocalCatalogRepository` .NET. Red en vivo sigue fallando exit 1 honesto en el binario generador; los builders/parsers HTTP puros (GetAppList/GetItems/community-stats) ya están portados y testeados con fixtures en `blood/src/downloads/ingest_http.blood`, falta cablearlos al generador; PICS/SteamKit2 sigue brecha. Workflows actualizados en `docs/ci/catalog-sync.yml` y `docs/ci/community-stats-sync.yml` sin activar (conector 403); corte real con aprobación de Valen |
 | CLI (55 comandos, `--json`, REPL, dry-run/yes) | `Infrastructure/Cli/*` 2.156, `docs/CLI.md` | verificado (esqueleto + lectura + downloads) | `help`/`version`/`doctor` reales + lectura real sobre storage: `instances list/show`, `depots list`, `dlc list`, `settings show` (secretos redactados), con paridad byte a byte 15/15 y JSON semántica 13/13 contra el CLI .NET (gate blood-anything con oráculo .NET). Catálogo local real: `catalog search/show/explore` sobre `catalog.db` (divergencia: el CLI .NET catalog es online Steam; `suggest/metadata/dlc/events/tags` siguen `not_ported`). El resto sigue `not_ported` exit 1, nunca éxito falso |
 | BLU (membresía, activación, licencia) | `BluMembershipService`, `BluActivationService`, `blu.lic` | verificado (gate/estados) | Gate de mods en servicios (hoy vive en VM/CLI: al portar baja a servicios). Código solo por stdin/env, nunca argumento |
-| Mods + Workshop + Thunderstore/CurseForge/Nexus/mod.io | `Mods/*` 9.658, `Workshop/*` 2.288 | pendiente | Gate BLU obligatorio; workshop bloqueado sin motor de depots/steamcmd; WebView2 en GUI actual |
-| Emulador/ReFix + perfiles/saves | `Emulators/*` 4.320 + scripts `tools/` | pendiente | Deploy de scripts/binarios Windows x86/x64; se empaqueta, no se reescribe en Blood |
-| Import DLCs | `CreamInstallerService` 688 + disclaimer | verificado (nombre/disclaimer/gate) | Nombre y disclaimer EN/ES exactos; scripts sin shortcuts ni elevación, Win+Linux, operaciones entrelazadas |
-| Shortcuts/playtime Steam | `ShortcutHelper` ~1.500, `shortcuts.vdf` binario, COM .lnk | pendiente | VDF directo; .lnk COM solo Windows (FFI) |
-| Launcher/procesos/Proton | `GameLauncherService` 1.046, `Compat/*` | pendiente | Playtime 1x con handoffs; procesos Blood presentes; semántica por SO |
+| Mods + Workshop + Thunderstore/CurseForge/Nexus/mod.io | `Mods/*` 9.658, `Workshop/*` 2.288 | verificado (local + gate, slice 10) | Gate BLU en servicio con verificación offline de `blu.lic` (ECDSA P-256 puro, fixture efímero); ledger writer byte a byte; install/toggle/uninstall/update local archivo/carpeta/zip con placement reducido, conflicto y rollback. Online/Workshop/loaders/perfiles pendientes; BLU Active en Windows espera machine-id FFI, en Linux `None` como .NET hoy |
+| Emulador/ReFix + perfiles/saves | `Emulators/*` 4.320 + scripts `tools/` | verificado (archivos, slice 10) | Deploy/switch/uninstall reducido sobre archivos con payload fixture, sanitización sin shortcuts ni elevación, status heurístico; orquestación completa de suite (detect/deploy_helper/firewall/SteamStub/Unity IL/EOS) y perfiles/saves UTF-16/ZIP pendientes |
+| Import DLCs | `CreamInstallerService` 688 + disclaimer | verificado (slice 10) | Nombre/disclaimer/gate exactos; install nativo Smoke/Cream + camino ini con ReFix, configs byte a byte, uninstall restaura y apaga bypass (corrección del histórico); descarga de payloads y XStore/Scream pendientes |
+| Shortcuts/playtime Steam | `ShortcutHelper` ~1.500, `shortcuts.vdf` binario, COM .lnk | verificado (VDF, slice 10) | Parser/writer binario byte-idéntico, upsert sin duplicar preservando appid/LastPlayTime/tags, multi-perfil, dry-run; .lnk COM/registry/artwork download pendientes |
+| Launcher/procesos/Proton | `GameLauncherService` 1.046, `Compat/*` | verificado (plan+sesión, slice 10) | Plan por plataforma/arch (directo/Steam/umu/Proton, anti-loop), sesión real con adopción Linux /proc, handoff 9,1 s, kill; adopción Windows/locator compat/persistencia playtime completa pendientes |
 | GUI principal WPF | App 103 .cs / 56.903 + 31 XAML / 32.711 | bloqueado | Sin toolkit equivalente: Blood `ui` es render GPU propio (draw/on), Linux exige Vulkan+wgpu-native+Wayland/XCB, Windows Win32/D3D12 experimental. InstanceDetail solo: 20.504 líneas vista+VM |
 | BigPicture | ventana 3.451 + VM 3.338, 5 layouts, OSK, power menu | verificado (lógica pura) | Layouts/foco/grilla/gamepad en `blood/src/core/bigpicture.blood`; render bloqueado como la GUI; gamepad XInput/winmm en Windows, evdev/SDL en Linux (FFI) |
 | Head Linux (Avalonia beta) | 631 líneas C# + ~148 AXAML | pendiente | Referencia de superficie Linux actual; en Blood es el mismo binario que Windows |
@@ -249,5 +249,18 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
    Blood↔Rust, camino segmentado, CI arm64/Windows (aws-lc-sys
    del árbol CM sin probar en esos targets), writer general de
    storage/settings.
-10. GUI/BigPicture render sobre `ui` cuando Windows/Linux lo permitan
+10. Mods/ReFix/Import DLCs/shortcuts/launcher sobre archivos
+    ✅ verificado (2026-12-30, vía A): gate BLU offline + mods local
+    con ledger, deploy/switch/uninstall emulador reducido e Import
+    DLCs nativo/ini con secuencias entrelazadas, VDF binario con
+    upsert/playtime, launcher plan+sesión; CLI conectado
+    (emulator/dlc/mods/blu/shortcuts/launch/kill) con --yes/--dry-run.
+    `blood test` 243/243 (1 flaky de timing del launcher bajo
+    contención, pasa aislado). Gate CLI vs oráculo .NET en fixture:
+    12 comandos, exits/códigos/campos núcleo idénticos; Blood agrega
+    campos aditivos (slotLost/actions/notes/payloadAvailable) y
+    ordena emulator options canónico vs ranking .NET. Brechas:
+    orquestación suite completa, perfiles/saves, online mods/Workshop,
+    loaders, .lnk/registry Windows, machine-id BLU Windows.
+11. GUI/BigPicture render sobre `ui` cuando Windows/Linux lo permitan
     con evidencia; WebView2 sin reemplazo conocido.
