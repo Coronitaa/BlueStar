@@ -24,8 +24,16 @@ Package {
     // target from Coronitaa/DepotDownloaderMod `rust/` and drops
     // it there before `blood build`/`blood test`). Runtime use is
     // opt-in (`BLUESTAR_DEPOT_FFI=1`); the sidecar stays default.
-    // Exact symbols only: the six `ddm_*` entry points plus our
-    // own progress callback.
+    // WebView bridge (src/platform/webview.blood, vía N): our own
+    // C shim in `native/webview/` (versioned sources), compiled by
+    // Blood per target like `ui` does. Windows speaks WebView2 COM
+    // when the packaging step drops the pinned SDK header under
+    // `native/webview/vendor/include/` (gitignored, never
+    // committed) and loads `WebView2Loader.dll` dynamically, so a
+    // missing runtime is a fallback, not a startup failure. Linux
+    // speaks WebKitGTK 6.0 when its dev headers exist and degrades
+    // to an honest stub otherwise (`optional=` libs, `.deplibs`).
+    // Exact symbols only.
     ffi: Ffi {
         symbols: [
             "ddm_version",
@@ -37,17 +45,74 @@ Package {
             "bluestar_ddm_progress_cb",
             // Gamepad Windows (src/platform/gamepad.blood, vía I).
             "XInputGetState",
+            // WebView bridge (src/platform/webview.blood, vía N).
+            "bs_webview_available",
+            "bs_webview_version",
+            "bs_webview_create",
+            "bs_webview_destroy",
+            "bs_webview_navigate",
+            "bs_webview_command",
+            "bs_webview_pump",
+            "bs_webview_last_error",
+            "bluestar_webview_event_cb",
         ]
         common: Link {
             libs: ["depotdownloader_mod"]
             lib_dirs: ["native"]
         }
         linux: Link {
-            libs: ["pthread", "dl", "m"]
+            c_sources: ["native/webview/bs_webview_linux.c"]
+            include_dirs: ["native/webview"]
+            c_flags: [
+                "-std=c11",
+                "-I/usr/include/webkitgtk-6.0",
+                "-I/usr/include/javascriptcoregtk-6.0",
+                "-I/usr/include/gtk-4.0",
+                "-I/usr/include/libsoup-3.0",
+                "-I/usr/include/glib-2.0",
+                "-I/usr/lib/x86_64-linux-gnu/glib-2.0/include",
+                "-I/usr/lib/aarch64-linux-gnu/glib-2.0/include",
+                "-I/usr/include/pango-1.0",
+                "-I/usr/include/cairo",
+                "-I/usr/include/gdk-pixbuf-2.0",
+                "-I/usr/include/graphene-1.0",
+                "-I/usr/lib/x86_64-linux-gnu/graphene-1.0/include",
+                "-I/usr/lib/aarch64-linux-gnu/graphene-1.0/include",
+                "-I/usr/include/harfbuzz",
+                "-I/usr/include/freetype2",
+            ]
+            libs: [
+                "pthread", "dl", "m",
+                "optional=webkitgtk-6.0",
+                "optional=javascriptcoregtk-6.0",
+                "optional=gtk-4",
+                "optional=soup-3.0",
+                "optional=glib-2.0",
+                "optional=gobject-2.0",
+                "optional=gio-2.0",
+            ]
         }
         windows: Link {
-            libs: ["ws2_32", "advapi32", "bcrypt", "userenv", "xinput"]
+            c_sources: ["native/webview/bs_webview_windows.c"]
+            include_dirs: ["native/webview", "native/webview/vendor/include"]
+            c_flags: [
+                "-std=c11",
+                "-DWIN32_LEAN_AND_MEAN",
+                "-DNOMINMAX",
+                "-DUNICODE",
+                "-D_UNICODE",
+                "-DCOBJMACROS",
+            ]
+            libs: [
+                "ws2_32", "advapi32", "bcrypt", "userenv", "xinput",
+                "ole32", "user32", "shell32", "shlwapi",
+            ]
             ld_flags: ["-Wl,/DELAYLOAD:xinput1_4.dll"]
+        }
+        macos: Link {
+            c_sources: ["native/webview/bs_webview_stub.c"]
+            include_dirs: ["native/webview"]
+            c_flags: ["-std=c11", "-DBS_WEBVIEW_STUB_STANDALONE"]
         }
     }
 }

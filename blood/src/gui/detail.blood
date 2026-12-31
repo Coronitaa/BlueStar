@@ -24,10 +24,16 @@
 /// disclaimer gate, emulator option catalogue) and otherwise record
 /// a structured `Effect` intention with an honest code
 /// (`not_ported`, `host_required`, `no_live_session`, ...) instead of
-/// faking success: spawning the game, writing files and the WebView2
-/// store/mod pages belong to the host (WebView2 stays, per Valen
-/// 2026-12-31; the FFI bridge is future work, here only an honest
-/// stub notice). Named divergences vs the .NET screen are listed in
+/// faking success: spawning the game and writing files belong to
+/// the host. The WebView store/workshop/Nexus/mod pages (WebView2
+/// stays, per Valen 2026-12-31) open as a panel here: this screen
+/// records the open/command requests (`webview_request_seq` /
+/// `webview_command_seq`) and the GUI host
+/// (`bluestar.gui.main`) creates/destroys the native
+/// `bluestar.platform.webview` surface and feeds its events back
+/// into the panel state, including an honest unavailable fallback
+/// when no runtime exists. Named divergences vs the .NET screen
+/// are listed in
 /// docs/BLOOD_MIGRATION.md.
 namespace bluestar.gui.detail
 
@@ -104,6 +110,13 @@ pub enum Msg {
     OpenFolder
     CreateShortcuts
     OpenStorePage
+    OpenWorkshopPage
+    OpenNexusPage
+    OpenModPage { url: str, title: str }
+    WebViewBack
+    WebViewForward
+    WebViewReload
+    WebViewClose
     FindSimilar
     DownloadStart
     DownloadPause
@@ -171,6 +184,23 @@ pub struct State {
     pub effects: Vec<Effect> = []
     pub notice: str = ""
     pub launch_log: Vec<bluestar.gui.library.LaunchIntent> = []
+    /// WebView panel (store/workshop/Nexus/mod page). This screen
+    /// only records requests; the GUI host owns the native surface
+    /// and writes status/title/url/loading back from its events.
+    /// `webview_surface` is "store" | "workshop" | "nexus" |
+    /// "mod_page"; `webview_command` is the last panel command
+    /// ("back" | "forward" | "reload" | "close") the host has to
+    /// drain when `webview_command_seq` moves.
+    pub webview_open: bool = false
+    pub webview_surface: str = ""
+    pub webview_url: str = ""
+    pub webview_title: str = ""
+    pub webview_status: str = ""
+    pub webview_loading: bool = false
+    pub webview_request_seq: u64 = 0
+    pub webview_command_seq: u64 = 0
+    pub webview_command: str = ""
+    pub webview_game_domain: str = ""
 }
 
 pub fn default_state() -> State {
@@ -465,6 +495,119 @@ priv fn kill(mut s: State) {
     }
 }
 
+/// Opens (or re-points) the WebView panel and records the request
+/// for the host. `ok=true` only means the request was recorded;
+/// whether a runtime exists is the host's answer, written back
+/// into `webview_status` (never faked here).
+priv fn open_webview(
+    mut s: State,
+    kind: str,
+    surface: str,
+    url: str,
+    title: str,
+    game_domain: str,
+) {
+    s.webview_open = true
+    s.webview_surface = surface.clone()
+    s.webview_url = url.clone()
+    s.webview_title = title.clone()
+    s.webview_game_domain = game_domain.clone()
+    s.webview_loading = true
+    s.webview_status = "loading"
+    s.webview_request_seq += 1
+    record_effect(
+        mut s,
+        kind,
+        true,
+        "webview_open_requested",
+        "${title}: ${url}",
+    )
+}
+
+/// BLU gate shared by every mod surface (workshop/Nexus/mod page),
+/// same `authorize_operation(.Search)` the mods tab already uses.
+/// Returns true when the caller may open the panel.
+priv fn mods_gate(mut s: State, kind: str) -> bool {
+    match (try bluestar.services.mods.authorize_operation(s.membership, .Search)) {
+        .Ok(_) => true
+        .Err(error) => {
+            record_effect(
+                mut s,
+                kind,
+                false,
+                error.code.clone(),
+                error.message.clone(),
+            )
+            false
+        }
+    }
+}
+
+priv fn open_workshop(mut s: State, kind: str) {
+    if s.record.app_id == 0 {
+        record_effect(
+            mut s,
+            kind,
+            false,
+            "no_app_id",
+            "${t(s, "String_AvailableModsTitle")}: no Steam AppID for workshop page",
+        )
+        return
+    }
+    open_webview(
+        mut s,
+        kind,
+        "workshop",
+        bluestar.platform.webview.workshop_url(s.record.app_id),
+        t(s, "String_AvailableModsTitle"),
+        "",
+    )
+}
+
+priv fn open_nexus(mut s: State, kind: str, domain: str) {
+    open_webview(
+        mut s,
+        kind,
+        "nexus",
+        bluestar.platform.webview.nexus_url(domain),
+        t(s, "String_AvailableModsTitle"),
+        domain,
+    )
+}
+
+/// Records one panel command (back/forward/reload/close) for the
+/// host to drain; close also settles the panel state here so the
+/// UI never waits on the native surface to disappear.
+priv fn webview_command(mut s: State, command: str) {
+    if !s.webview_open && command != "close" {
+        record_effect(
+            mut s,
+            "webview_${command}",
+            false,
+            "webview_not_open",
+            "webview ${command}: panel is not open",
+        )
+        return
+    }
+    s.webview_command = command.clone()
+    s.webview_command_seq += 1
+    if command == "close" {
+        s.webview_open = false
+        s.webview_loading = false
+        s.webview_status = "closed"
+    } else {
+        s.webview_loading = true
+        s.webview_status = "loading"
+    }
+    record_effect(
+        mut s,
+        "webview_${command}",
+        true,
+        "webview_command_requested",
+        "webview ${command}: ${s.webview_url}",
+    )
+}
+
 /// Applies one message. Returns the effect recorded by this message
 /// (or a `none` effect for pure navigation) so Home/host can react,
 /// e.g. `back` returns to Library.
@@ -540,13 +683,75 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
             "create_shortcuts",
             t(s, "String_CreateShortcutsTooltip"),
         )
-        .OpenStorePage => record_effect(
-            mut s,
-            "open_store_page",
-            false,
-            "webview2_host_required",
-            "${t(s, "String_OverviewStorePageBtn")}: WebView2 (host bridge pending)",
-        )
+        .OpenStorePage => {
+            if s.record.app_id == 0 {
+                record_effect(
+                    mut s,
+                    "open_store_page",
+                    false,
+                    "no_app_id",
+                    "${t(s, "String_OverviewStorePageBtn")}: no Steam AppID for store page",
+                )
+            } else {
+                open_webview(
+                    mut s,
+                    "open_store_page",
+                    "store",
+                    bluestar.platform.webview.store_url(s.record.app_id),
+                    t(s, "String_OverviewStorePageBtn"),
+                    "",
+                )
+            }
+        }
+        .OpenWorkshopPage => {
+            if mods_gate(mut s, "open_workshop_page") {
+                open_workshop(mut s, "open_workshop_page")
+            }
+        }
+        .OpenNexusPage => {
+            if mods_gate(mut s, "open_nexus_page") {
+                let domain = bluestar.services.mods_online.nexus_known_domain(
+                    s.record.app_id,
+                )
+                if domain is .Some(found) {
+                    open_nexus(mut s, "open_nexus_page", found)
+                } else {
+                    record_effect(
+                        mut s,
+                        "open_nexus_page",
+                        false,
+                        "nexus_domain_unknown",
+                        "${t(s, "String_AvailableModsTitle")}: no known Nexus domain for AppID ${s.record.app_id}",
+                    )
+                }
+            }
+        }
+        .OpenModPage { url, title } => {
+            if mods_gate(mut s, "open_mod_page") {
+                if url.trim().len() == 0 {
+                    record_effect(
+                        mut s,
+                        "open_mod_page",
+                        false,
+                        "no_url",
+                        "mod page: empty url",
+                    )
+                } else {
+                    open_webview(
+                        mut s,
+                        "open_mod_page",
+                        "mod_page",
+                        url.clone(),
+                        if title.trim().len() > 0 { title.clone() } else { url.clone() },
+                        s.webview_game_domain.clone(),
+                    )
+                }
+            }
+        }
+        .WebViewBack => webview_command(mut s, "back")
+        .WebViewForward => webview_command(mut s, "forward")
+        .WebViewReload => webview_command(mut s, "reload")
+        .WebViewClose => webview_command(mut s, "close")
         .FindSimilar => host_required(mut s, "find_similar", t(s, "String_SimilarGames"))
         .DownloadStart => {
             let outcome = s.queue.start(s.record.id, s.record.name)
@@ -670,15 +875,17 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
             }
         }
         .BrowseMods => {
-            match (try bluestar.services.mods.authorize_operation(s.membership, .Search)) {
-                .Ok(_) => host_required(mut s, "mods_browse", t(s, "String_AvailableModsTitle")),
-                .Err(error) => record_effect(
-                    mut s,
-                    "mods_browse",
-                    false,
-                    error.code.clone(),
-                    error.message.clone(),
-                ),
+            // Nexus when the game has a known domain, Steam
+            // Workshop otherwise; both are BLU-gated mod surfaces.
+            if mods_gate(mut s, "mods_browse") {
+                let domain = bluestar.services.mods_online.nexus_known_domain(
+                    s.record.app_id,
+                )
+                if domain is .Some(found) {
+                    open_nexus(mut s, "mods_browse", found)
+                } else {
+                    open_workshop(mut s, "mods_browse")
+                }
             }
         }
         .DeployEmulator(id) => {
@@ -1136,7 +1343,11 @@ priv fn mods_tab(mut v: ui.View<Msg>, s: State) {
         if s.mods.len() == 0 {
             v.text("mods-empty", t(s, "String_NoResultsFound"), v.style(ui.Style {}))
         }
-        v.button("mods-browse", t(s, "String_AvailableModsTitle"), .BrowseMods)
+        v.row("mods-browse-actions", ui.Box { gap: 10.0 }) { mut v =>
+            v.button("mods-browse", t(s, "String_AvailableModsTitle"), .BrowseMods)
+            v.button("mods-workshop", "Workshop", .OpenWorkshopPage)
+            v.button("mods-nexus", "Nexus", .OpenNexusPage)
+        }
     }
 }
 
@@ -1237,6 +1448,56 @@ priv fn logs_tab(mut v: ui.View<Msg>, s: State) {
     }
 }
 
+/// WebView panel: title/url/status/loading, navigation buttons
+/// and the native surface slot. The native window is its own
+/// top-level surface until HWND embedding into `ui` lands, so the
+/// slot is a placeholder; when the host reports the runtime
+/// unavailable the panel says so instead of showing a dead page.
+priv fn webview_panel(mut v: ui.View<Msg>, s: State) {
+    let theme = theme_colors(s)
+    let style = v.style(ui.Style {
+        bg: .Some(theme.surface),
+        pad: ui.Insets.all(12.0),
+    })
+    v.col("webview-panel", ui.Box { gap: 8.0, style: style }) { mut v =>
+        v.row("webview-head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.text(
+                "webview-title",
+                if s.webview_title.len() > 0 { s.webview_title } else { s.webview_surface },
+                v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }),
+            )
+            v.space()
+            v.button("webview-back", "←", .WebViewBack)
+            v.button("webview-forward", "→", .WebViewForward)
+            v.button("webview-reload", "↻", .WebViewReload)
+            v.button("webview-close", "✕", .WebViewClose)
+        }
+        v.text(
+            "webview-url",
+            s.webview_url,
+            v.style(ui.Style { color: .Some(theme.muted) }),
+        )
+        let status_line = if s.webview_loading {
+            "${s.webview_status}…"
+        } else {
+            s.webview_status.clone()
+        }
+        v.text(
+            "webview-status",
+            status_line,
+            v.style(ui.Style { color: .Some(theme.accent) }),
+        )
+        if s.webview_status.contains("unavailable") {
+            v.text(
+                "webview-unavailable",
+                "WebView unavailable on this host; the page cannot be shown here. ${s.webview_url}",
+                v.style(ui.Style {}),
+            )
+        }
+        v.surface("webview-surface", 4242u32, .Fixed(720.0), .Fixed(420.0))
+    }
+}
+
 /// Renders the detail screen inside Home's shell (`main` column):
 /// header, rail + active tab. Keyboard is registered by Home
 /// (Esc back, Enter primary, Left/Right tab cycle in Detail).
@@ -1258,6 +1519,9 @@ pub fn draw(mut v: ui.View<Msg>, s: State) {
             v.button("back", t(s, "String_BackToInstances"), .Back)
         } else {
             header(mut v, s)
+            if s.webview_open {
+                webview_panel(mut v, s)
+            }
             v.row("detail-body", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
                 rail(mut v, s)
                 v.scroll("tab-scroll", ui.Box { h: .Fill }) { mut v =>
@@ -1493,7 +1757,89 @@ test "detail emulator and settings actions record structured effects" {
     let toggle = on(mut s, .ToggleSetting("disable_update_checks"))
     assert toggle.ok
     assert s.record.disable_update_checks
+    // Store page opens the WebView panel (host creates the
+    // surface; the request itself is the honest success here).
     let store = on(mut s, .OpenStorePage)
-    assert !store.ok
-    assert store.code == "webview2_host_required"
+    assert store.ok
+    assert store.code == "webview_open_requested"
+    assert s.webview_open
+    assert s.webview_surface == "store"
+    assert s.webview_url.contains("999001")
+    assert s.webview_request_seq == 1
+    assert s.webview_loading
+    let closed = on(mut s, .WebViewClose)
+    assert closed.ok
+    assert !s.webview_open
+    assert s.webview_command == "close"
+    // No AppID: refused, panel stays closed.
+    s.record.app_id = 0
+    let refused = on(mut s, .OpenStorePage)
+    assert !refused.ok
+    assert refused.code == "no_app_id"
+    assert !s.webview_open
+}
+
+test "detail webview mod surfaces are BLU gated and browse picks nexus or workshop" {
+    // Without BLU every mod surface refuses and nothing opens.
+    let free = fixture_state("en", false)
+    for effect in [
+        on(mut free, .BrowseMods),
+        on(mut free, .OpenWorkshopPage),
+        on(mut free, .OpenNexusPage),
+        on(mut free, .OpenModPage { url: "https://example.com/mod", title: "Mod" }),
+    ] {
+        assert !effect.ok
+        assert effect.code == "blu_required"
+    }
+    assert !free.webview_open
+    assert free.webview_request_seq == 0
+    // Member, unknown Nexus domain for the fixture AppID: Workshop.
+    let member = fixture_state("en", true)
+    let browse = on(mut member, .BrowseMods)
+    assert browse.ok
+    assert browse.code == "webview_open_requested"
+    assert member.webview_open
+    assert member.webview_surface == "workshop"
+    assert member.webview_url.contains("999001")
+    // Panel commands are recorded for the host to drain.
+    let back = on(mut member, .WebViewBack)
+    assert back.ok
+    assert member.webview_command == "back"
+    let reload = on(mut member, .WebViewReload)
+    assert reload.ok
+    assert member.webview_command == "reload"
+    assert member.webview_command_seq == 2
+    // Known Nexus domain: BrowseMods and OpenNexusPage go Nexus.
+    member.record.app_id = 489830
+    let nexus = on(mut member, .BrowseMods)
+    assert nexus.ok
+    assert member.webview_surface == "nexus"
+    assert member.webview_game_domain == "skyrimspecialedition"
+    assert member.webview_url.contains("skyrimspecialedition")
+    // Mod page opens with its fixed url/title.
+    let page = on(
+        mut member,
+        .OpenModPage { url: "https://www.nexusmods.com/skyrimspecialedition/mods/1", title: "A Mod" },
+    )
+    assert page.ok
+    assert member.webview_surface == "mod_page"
+    assert member.webview_title == "A Mod"
+    // Panel renders title/url/status and the navigation buttons.
+    let shell = ui.FakeShell {}
+    let w = opened(member, mut shell)
+    assert w.a11y.speak(
+        ui.key("root").child("detail").child("webview-panel").child("webview-url"),
+    ).contains("nexusmods.com")
+    assert w.a11y.speak(
+        ui.key("root").child("detail").child("webview-panel").child("webview-head")
+            .child("webview-title"),
+    ) == "A Mod, text"
+    // Close settles the panel; further commands refuse honestly.
+    let close = on(mut member, .WebViewClose)
+    assert close.ok
+    assert !member.webview_open
+    assert member.webview_command == "close"
+    let stray = on(mut member, .WebViewBack)
+    assert !stray.ok
+    assert stray.code == "webview_not_open"
 }

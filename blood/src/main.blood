@@ -378,7 +378,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
                 open_detail = true
             }
         }
-        return provide { std.tasks.PoolTasks, ui.WindowHost } {
+        return provide {
+            std.tasks.PoolTasks, ui.WindowHost,
+            bluestar.platform.webview.Sys, bluestar.platform.webview.Live,
+        } {
             bluestar.gui.main.run(bluestar.gui.main.HostFacts {
                 app_data: app_data.clone(),
                 blu: resolve_blu(os, app_data, now_unix),

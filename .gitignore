@@ -102,5 +102,14 @@ anti-slop/
 worktrees/
 
 # Blood FFI: librería Rust del motor de depots, artefacto de build
-# por target (la produce el packaging; nunca se commitea)
-blood/native/
+# por target (la produce el packaging; nunca se commitea). Las
+# fuentes del shim WebView (vía N) sí se versionan; su vendor
+# (header/loader WebView2 del packaging) y objetos, no.
+blood/native/*
+!blood/native/webview/
+!blood/native/webview/**
+blood/native/webview/vendor/
+blood/native/webview/*.a
+blood/native/webview/*.o
+blood/native/webview/*.obj
+blood/native/webview/*.dll

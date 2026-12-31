@@ -21,6 +21,16 @@
 /// `kill_launch_group` are the primitives it will call, and the
 /// supervisor does not expose the session pid mid-run.
 ///
+/// The Detail WebView panel is hosted here too: Detail records
+/// open/command requests in its state, this host drains them
+/// against `bluestar.platform.webview.WebViewHost` (create /
+/// back / forward / reload / destroy), pumps the native surface
+/// and drains its events back into the panel state on every
+/// message (Home arms a 100ms `WebViewTick` while the panel is
+/// open). No runtime means an honest unavailable status in the
+/// panel, never a fake page. The native surface is its own
+/// window until HWND embedding into `ui` lands.
+///
 /// Wired into the package entry as
 /// `bluestar --gui [--fixture] [--detail]` (`bluestar.main`);
 /// every other invocation stays CLI. Running this namespace's
@@ -219,6 +229,20 @@ pub struct ExecutorBox {
     /// because the Elm `on` closure cannot mutate captured locals).
     pub drained: u64 = 0
     pub stop: bool = false
+    /// WebView panel hosting: native handle + event box (0 = none)
+    /// and the Detail request/command sequences already drained,
+    /// so each open/command runs exactly once.
+    pub webview_handle: u64 = 0
+    pub webview_event_box: u64 = 0
+    pub webview_seen_request: u64 = 0
+    pub webview_seen_command: u64 = 0
+    pub webview_surface: str = ""
+    /// Elm -> webview task intent (the Elm closure cannot hold the
+    /// WebViewHost service, so it only publishes here) and the
+    /// task -> Elm outcomes it applies on the next message/tick.
+    pub webview_pending_config: Option<bluestar.platform.webview.Config> = .None
+    pub webview_pending_command: str = ""
+    pub webview_outcomes: Vec<bluestar.platform.webview.Event> = []
 }
 
 /// Creates the executor mailbox seeded with the launch facts; 0
@@ -440,6 +464,458 @@ pub fn apply_outcomes(
     outcomes.len()
 }
 
+/// Snapshot of the WebView fields in the executor mailbox.
+priv struct WebViewBoxState {
+    handle: u64 = 0
+    event_box: u64 = 0
+    seen_request: u64 = 0
+    seen_command: u64 = 0
+    surface: str = ""
+}
+
+priv fn webview_box_get(box_id: u64) -> WebViewBoxState {
+    match std.hot.try_with_box_mut<ExecutorBox, WebViewBoxState>(
+        box_id,
+        { mut box =>
+            WebViewBoxState {
+                handle: box.webview_handle,
+                event_box: box.webview_event_box,
+                seen_request: box.webview_seen_request,
+                seen_command: box.webview_seen_command,
+                surface: box.webview_surface.clone(),
+            }
+        },
+    ) {
+        .Some(value) => value
+        .None => WebViewBoxState {}
+    }
+}
+
+priv fn webview_box_set(box_id: u64, value: WebViewBoxState) {
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        box.webview_handle = value.handle
+        box.webview_event_box = value.event_box
+        box.webview_seen_request = value.seen_request
+        box.webview_seen_command = value.seen_command
+        box.webview_surface = value.surface.clone()
+        true
+    })
+}
+
+priv fn webview_surface_of(id: str) -> bluestar.platform.webview.Surface {
+    match id {
+        "workshop" | "Workshop" => .Workshop
+        "nexus" | "Nexus" => .Nexus
+        "mod_page" | "ModPage" | "modpage" => .ModPage
+        _ => .Store
+    }
+}
+
+priv fn webview_set_status(
+    mut state: bluestar.gui.home.State,
+    status: str,
+    loading: bool,
+    notice: bool,
+) {
+    state.detail.webview_status = status.clone()
+    state.detail.webview_loading = loading
+    state.detail.logs.push("webview: ${status}")
+    if notice {
+        state.detail.notice = status.clone()
+        state.notice = status.clone()
+    }
+}
+
+/// Destroys the native surface if one is live and clears the
+/// handle (the event box is kept for the next open; shutdown
+/// drops it). Best effort: destroy's code is not surfaced.
+priv fn webview_destroy(
+    box_id: u64,
+) needs { bluestar.platform.webview.WebViewHost } {
+    let box_state = webview_box_get(box_id)
+    if box_state.handle != 0 {
+        let _ = bluestar.platform.webview.WebViewHost.destroy(box_state.handle)
+        box_state.handle = 0
+        box_state.surface = ""
+        webview_box_set(box_id, box_state)
+    }
+}
+
+/// Window-close cleanup: destroy the surface and drop the event
+/// box so nothing native outlives the GUI loop.
+priv fn webview_shutdown(
+    box_id: u64,
+) needs { bluestar.platform.webview.WebViewHost } {
+    webview_destroy(box_id)
+    let box_state = webview_box_get(box_id)
+    if box_state.event_box != 0 {
+        bluestar.platform.webview.drop_event_box(box_state.event_box)
+        box_state.event_box = 0
+        webview_box_set(box_id, box_state)
+    }
+}
+
+/// Applies one drained native event to the panel state. Tokens
+/// from nxm captures are never copied into status/logs: only the
+/// domain/mod/file and the manual url travel.
+priv fn webview_apply_event(
+    mut state: bluestar.gui.home.State,
+    event: bluestar.platform.webview.Event,
+) {
+    match event.kind {
+        "ready" => {
+            webview_set_status(mut state, "ready", state.detail.webview_loading, false)
+        }
+        "source" | "source_changed" | "navigation_started" => {
+            if event.url.len() > 0 {
+                state.detail.webview_url = event.url.clone()
+            }
+            webview_set_status(mut state, "loading", true, false)
+        }
+        "title" | "title_changed" => {
+            if event.title.len() > 0 {
+                state.detail.webview_title = event.title.clone()
+            }
+        }
+        "navigation_completed" => {
+            if event.url.len() > 0 {
+                state.detail.webview_url = event.url.clone()
+            }
+            if event.title.len() > 0 {
+                state.detail.webview_title = event.title.clone()
+            }
+            if event.success {
+                webview_set_status(mut state, "ready", false, false)
+            } else {
+                webview_set_status(
+                    mut state,
+                    "navigation failed: ${event.message} (${event.code})",
+                    false,
+                    true,
+                )
+            }
+        }
+        "download_started" => {
+            webview_set_status(
+                mut state,
+                "download started: ${event.path} (${event.total_bytes} bytes)",
+                state.detail.webview_loading,
+                true,
+            )
+        }
+        "download_progress" => {
+            webview_set_status(
+                mut state,
+                "downloading: ${event.bytes_received} / ${event.total_bytes} bytes",
+                state.detail.webview_loading,
+                false,
+            )
+        }
+        "download_completed" => {
+            webview_set_status(
+                mut state,
+                if event.success {
+                    "download completed: ${event.path}"
+                } else {
+                    "download failed: ${event.message} (${event.code})"
+                },
+                state.detail.webview_loading,
+                true,
+            )
+        }
+        "download_failed" | "download_interrupted" => {
+            webview_set_status(
+                mut state,
+                "download failed: ${event.message} (${event.code})",
+                state.detail.webview_loading,
+                true,
+            )
+        }
+        "nxm_captured" => {
+            webview_set_status(
+                mut state,
+                "nxm captured: ${event.game_domain} mod ${event.mod_id} file ${event.file_id}",
+                state.detail.webview_loading,
+                true,
+            )
+            if event.manual_url.len() > 0 {
+                // The webview task already navigated the surface to
+                // the manual url; Elm only mirrors it.
+                state.detail.webview_url = event.manual_url.clone()
+                webview_set_status(mut state, "loading", true, false)
+            }
+        }
+        "error" | "process_failed" => {
+            webview_set_status(
+                mut state,
+                "WebView error: ${event.message} (${event.code})",
+                false,
+                true,
+            )
+        }
+        "closed" => {
+            state.detail.webview_open = false
+            webview_set_status(mut state, "closed", false, false)
+        }
+        "unavailable" => {
+            webview_set_status(mut state, event.message, false, true)
+        }
+        "web_message" => {
+            state.detail.logs.push("webview message: ${event.message}${event.json}")
+            webview_set_status(
+                mut state,
+                "web message received",
+                state.detail.webview_loading,
+                false,
+            )
+        }
+        "script_result" => {
+            state.detail.logs.push(
+                "webview script ${event.request_id}: success=${event.success} ${event.json}${event.message}",
+            )
+            webview_set_status(
+                mut state,
+                "script result ${event.request_id}: ${event.success}",
+                state.detail.webview_loading,
+                false,
+            )
+        }
+        "cookie_result" | "cookie_has" => {
+            webview_set_status(
+                mut state,
+                "cookie present: ${event.present}",
+                state.detail.webview_loading,
+                false,
+            )
+        }
+        _ => {
+            state.detail.logs.push("webview event: ${event.kind}")
+        }
+    }
+}
+
+/// Elm side of the WebView mailbox: publishes Detail's open /
+/// command intents for the dedicated webview task (the Elm closure
+/// cannot hold the WebViewHost service) and applies the outcomes
+/// that task posted. Runs on every GUI message; Home's tick keeps
+/// it polling while the panel is open, and the seen sequences make
+/// opens/commands exactly-once.
+pub fn service_webview(mut state: bluestar.gui.home.State, box_id: u64) {
+    if box_id == 0 {
+        if state.detail.webview_open
+            && !state.detail.webview_status.contains("unavailable") {
+            webview_set_status(
+                mut state,
+                "WebView unavailable: shared mailbox could not be created",
+                false,
+                true,
+            )
+        }
+        return
+    }
+    if state.detail.webview_request_seq != webview_box_get(box_id).seen_request {
+        let box_state = webview_box_get(box_id)
+        box_state.seen_request = state.detail.webview_request_seq
+        webview_box_set(box_id, box_state)
+        if state.detail.webview_open {
+            let surface = webview_surface_of(state.detail.webview_surface)
+            let app_data = if state.facts.app_data.len() > 0 {
+                state.facts.app_data.clone()
+            } else {
+                "."
+            }
+            let config = bluestar.platform.webview.default_config(
+                surface,
+                bluestar.platform.current_os(),
+                app_data,
+                state.detail.webview_url.clone(),
+            )
+            config.game_domain = state.detail.webview_game_domain.clone()
+            config.fixed_url = if surface is .ModPage {
+                state.detail.webview_url.clone()
+            } else {
+                ""
+            }
+            config.title = state.detail.webview_title.clone()
+            config.language = state.language.clone()
+            let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+                box.webview_pending_config = .Some(config.clone())
+                true
+            })
+            webview_set_status(mut state, "loading", true, false)
+        } else {
+            let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+                box.webview_pending_config = .None
+                box.webview_pending_command = "close"
+                true
+            })
+        }
+    }
+    if state.detail.webview_command_seq != webview_box_get(box_id).seen_command {
+        let box_state = webview_box_get(box_id)
+        box_state.seen_command = state.detail.webview_command_seq
+        webview_box_set(box_id, box_state)
+        let command = state.detail.webview_command.clone()
+        if command == "close" && !state.detail.webview_open {
+            let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+                box.webview_pending_command = "close"
+                true
+            })
+        } else if command == "back" || command == "forward" || command == "reload" {
+            if state.detail.webview_open {
+                let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+                    box.webview_pending_command = command.clone()
+                    true
+                })
+                webview_set_status(mut state, "loading", true, false)
+            }
+        }
+    }
+    let outcomes: Vec<bluestar.platform.webview.Event> =
+        match std.hot.try_with_box_mut<ExecutorBox, Vec<bluestar.platform.webview.Event>>(
+            box_id,
+            { mut box => std.mem.take(mut box.webview_outcomes) },
+        ) {
+            .Some(values) => values
+            .None => []
+        }
+    for event in outcomes {
+        webview_apply_event(mut state, event)
+    }
+}
+
+priv fn webview_push_outcome(box_id: u64, event: bluestar.platform.webview.Event) {
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        box.webview_outcomes.push(event.clone())
+        true
+    })
+}
+
+/// Webview-task side of the mailbox: executes the pending open /
+/// command against the native host, pumps it and posts events as
+/// outcomes for Elm. Every native call for a surface happens on
+/// this one task thread, which is the STA/GLib thread the shim
+/// window lives on. Returns how many actions/events it handled.
+pub fn webview_pump_once(
+    box_id: u64,
+) -> u64 needs { bluestar.platform.webview.WebViewHost } {
+    if box_id == 0 {
+        return 0
+    }
+    let handled: u64 = 0
+    let pending: Option<bluestar.platform.webview.Config> =
+        match std.hot.try_with_box_mut<ExecutorBox, Option<bluestar.platform.webview.Config>>(
+            box_id,
+            { mut box => std.mem.take(mut box.webview_pending_config) },
+        ) {
+            .Some(value) => value
+            .None => .None
+        }
+    if pending is .Some(config) {
+        handled += 1
+        webview_destroy(box_id)
+        let availability = bluestar.platform.webview.WebViewHost.available(
+            config.clone(),
+        )
+        if !availability.available {
+            webview_push_outcome(box_id, bluestar.platform.webview.Event {
+                kind: "unavailable",
+                message: "WebView unavailable: ${availability.message} (${availability.code})",
+                code: availability.code.clone(),
+            })
+        } else {
+            let box_state = webview_box_get(box_id)
+            if box_state.event_box == 0 {
+                box_state.event_box = bluestar.platform.webview.event_box_new()
+                webview_box_set(box_id, box_state)
+            }
+            let created = bluestar.platform.webview.WebViewHost.create(
+                config.clone(),
+                webview_box_get(box_id).event_box,
+            )
+            if created.handle == 0 {
+                webview_push_outcome(box_id, bluestar.platform.webview.Event {
+                    kind: "unavailable",
+                    message: "WebView unavailable: create failed: ${created.message} (${created.code})",
+                    code: created.code.clone(),
+                })
+            } else {
+                let box_state = webview_box_get(box_id)
+                box_state.handle = created.handle
+                box_state.surface = config.surface.id()
+                webview_box_set(box_id, box_state)
+                webview_push_outcome(box_id, bluestar.platform.webview.Event {
+                    kind: "ready",
+                    message: availability.version.clone(),
+                })
+            }
+        }
+    }
+    let command: str = match std.hot.try_with_box_mut<ExecutorBox, str>(
+        box_id,
+        { mut box => std.mem.take(mut box.webview_pending_command) },
+    ) {
+        .Some(value) => value
+        .None => ""
+    }
+    if command.len() > 0 {
+        handled += 1
+        if command == "close" {
+            webview_destroy(box_id)
+        } else {
+            let handle = webview_box_get(box_id).handle
+            if handle != 0 {
+                let native = match command {
+                    "back" => bluestar.platform.webview.Command.Back
+                    "forward" => bluestar.platform.webview.Command.Forward
+                    _ => bluestar.platform.webview.Command.Reload
+                }
+                let code = bluestar.platform.webview.WebViewHost.command(handle, native)
+                if code != 0 {
+                    webview_push_outcome(box_id, bluestar.platform.webview.Event {
+                        kind: "error",
+                        message: "command ${command} failed: ${bluestar.platform.webview.WebViewHost.last_error()}",
+                        code: "${code}",
+                    })
+                }
+            } else {
+                webview_push_outcome(box_id, bluestar.platform.webview.Event {
+                    kind: "unavailable",
+                    message: "WebView unavailable: no live surface for ${command}",
+                    code: "webview_unavailable",
+                })
+            }
+        }
+    }
+    let box_state = webview_box_get(box_id)
+    if box_state.handle != 0 {
+        let _ = bluestar.platform.webview.WebViewHost.pump(box_state.handle)
+    }
+    if box_state.event_box != 0 {
+        let events = bluestar.platform.webview.drain_events(box_state.event_box)
+        for event in events {
+            handled += 1
+            if event.kind == "nxm_captured" && event.manual_url.len() > 0 {
+                let handle = webview_box_get(box_id).handle
+                if handle != 0 {
+                    let _ = bluestar.platform.webview.WebViewHost.navigate(
+                        handle,
+                        event.manual_url.clone(),
+                    )
+                }
+            }
+            if event.kind == "closed" {
+                let current = webview_box_get(box_id)
+                current.handle = 0
+                current.surface = ""
+                webview_box_set(box_id, current)
+            }
+            webview_push_outcome(box_id, event)
+        }
+    }
+    handled
+}
+
 /// Elm `on` wrapper: apply finished executor outcomes, run Home's
 /// update, then queue any launch intent it recorded. Named (not a
 /// closure body) because the mailbox closures cannot expand inside
@@ -467,6 +943,7 @@ pub fn on_with_executor(
             true
         },
     )
+    service_webview(mut state, box_id)
     move next
 }
 
@@ -476,6 +953,7 @@ pub fn run(
     host: HostFacts,
 ) -> u8 needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ui.WindowHost,
+    bluestar.platform.webview.WebViewHost,
 } {
     let state = initial_state_host(host)
     let box_id = executor_box_new(state.facts)
@@ -538,6 +1016,29 @@ pub fn run(
                 }
                 true
             }
+            // Webview task: owns every native WebView call on this
+            // one thread (STA/GLib affinity for the shim window);
+            // Elm only publishes intents and applies outcomes
+            // through the mailbox (`service_webview`).
+            let webview_task = fork {
+                loop {
+                    let stopping = match std.hot.try_with_box_mut<ExecutorBox, bool>(
+                        box_id,
+                        { mut box => box.stop },
+                    ) {
+                        .Some(value) => value
+                        .None => true
+                    }
+                    if stopping {
+                        break
+                    }
+                    if webview_pump_once(box_id) == 0 {
+                        std.sys.Clock.sleep(std.time.nanos(50000000))
+                    }
+                }
+                webview_shutdown(box_id)
+                true
+            }
             window.run_with(
                 mut scene,
                 mut state,
@@ -548,6 +1049,7 @@ pub fn run(
                 },
             )
             executor_request_stop(box_id)
+            let _ = std.tasks.Task.join_ok(move webview_task)
             let _ = std.tasks.Task.join_ok(move executor_task)
         }
         0u8
@@ -607,7 +1109,10 @@ pub fn main() -> u8 needs {
             }
         }
     }
-    provide { std.tasks.PoolTasks, ui.WindowHost } {
+    provide {
+        std.tasks.PoolTasks, ui.WindowHost,
+        bluestar.platform.webview.Sys, bluestar.platform.webview.Live,
+    } {
         run(HostFacts {
             app_data: app_data.clone(),
             blu: bluestar.resolve_blu(os, app_data, now_unix),
@@ -766,5 +1271,50 @@ test "gui executor queues intents, pumps a real session, applies outcome" {
         assert state.notice.contains("exited")
         assert state.cards[0].status == .Ready
         assert state.cards[0].playtime_seconds >= before
+    }
+}
+
+test "gui webview host without a runtime reports unavailable and close settles" {
+    provide { std.sys.MemFs, bluestar.platform.webview.NoWebView } {
+        let state = initial_state_host(HostFacts {
+            use_fixtures: true,
+            open_detail: true,
+        })
+        assert state.screen == .Detail
+        assert state.detail.present
+        let box_id = executor_box_new(state.facts)
+        assert box_id != 0
+        // Opening the store page records the request; the host
+        // drain answers honestly: no runtime in this layer, panel
+        // stays open with the fallback status, nothing faked.
+        let _ = on_with_executor(
+            mut state,
+            .Detail(.OpenStorePage),
+            ui.Cmds.new(),
+            box_id,
+        )
+        assert state.detail.webview_open
+        assert state.detail.webview_surface == "store"
+        // The webview task answers the intent; the next tick
+        // applies its outcome to the panel.
+        let _ = webview_pump_once(box_id)
+        let _ = on_with_executor(mut state, .WebViewTick, ui.Cmds.new(), box_id)
+        assert state.detail.webview_status.contains("unavailable")
+        assert !state.detail.webview_loading
+        assert state.notice.contains("unavailable")
+        // A poll tick neither retries the create nor closes it.
+        let _ = on_with_executor(mut state, .WebViewTick, ui.Cmds.new(), box_id)
+        assert state.detail.webview_open
+        assert state.detail.webview_status.contains("unavailable")
+        // Close settles the panel through the same host path.
+        let _ = on_with_executor(
+            mut state,
+            .Detail(.WebViewClose),
+            ui.Cmds.new(),
+            box_id,
+        )
+        assert !state.detail.webview_open
+        assert state.detail.webview_command == "close"
+        assert state.detail.webview_status == "closed"
     }
 }

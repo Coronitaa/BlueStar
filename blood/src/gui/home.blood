@@ -75,6 +75,10 @@ namespace bluestar.gui.home
     Detail(bluestar.gui.detail.Msg)
     Launch
     Back
+    /// Poll tick while Detail's WebView panel is open: the host
+    /// (`bluestar.gui.main`) pumps/drains the native surface on
+    /// every message, this keeps messages coming.
+    WebViewTick
     TabFocus
     FocusSearch
     ImportNotice
@@ -1306,7 +1310,12 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Left, ui.Mods {}, .Detail(.PrevTab))
         v.key(ui.KeyIn.Right, ui.Mods {}, .Detail(.NextTab))
         v.key(ui.KeyIn.Enter, ui.Mods {}, .Detail(.PrimaryAction))
-        v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
+        // Esc closes the WebView panel first, backs out otherwise.
+        if s.detail.webview_open {
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .Detail(.WebViewClose))
+        } else {
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
+        }
         v.key(ui.KeyIn.Tab, ui.Mods {}, .Detail(.NextTab))
     } else {
         v.key(ui.KeyIn.Left, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowLeft.action()))
@@ -1345,6 +1354,12 @@ priv fn search_field_id() -> ui.Id {
 }
 
 pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    // WebView poll chain: Home is the only scheduler. A tick is
+    // armed when the panel opens and re-armed by each tick while
+    // it stays open, so exactly one 100ms loop runs (other
+    // messages do not spawn parallel loops).
+    let webview_was_open = s.detail.webview_open
+    let webview_is_tick = msg is .WebViewTick
     match msg {
         .Select(index) => {
             s.focus_index = index
@@ -1505,6 +1520,13 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .ImportNotice => {
             s.notice = t_or(s, "String_ImportInstanceFrom", "Import instance")
         }
+        .WebViewTick => {
+            // Nothing to update here: the host pumps the native
+            // surface and drains its events around this message.
+        }
+    }
+    if s.detail.webview_open && (webview_is_tick || !webview_was_open) {
+        cmds.after(std.time.millis(100), .WebViewTick)
     }
     move cmds
 }
@@ -1792,4 +1814,26 @@ test "gui detail stop is refused while the executor session runs" {
     assert s.launch_log.len() == 1
     assert visible(s)[2].status == .Running
     assert s.notice.contains("not wired yet")
+}
+
+test "gui escape closes the webview panel before backing out of detail" {
+    let s = fixture_state("en")
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    ui.dispatch_with(mut w, mut s, .Select(2), draw, on)
+    ui.dispatch_with(mut w, mut s, .OpenDetail, draw, on)
+    assert s.screen == .Detail
+    ui.dispatch_with(mut w, mut s, .Detail(.OpenStorePage), draw, on)
+    assert s.detail.webview_open
+    assert s.detail.webview_surface == "store"
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    // First Esc closes the panel, still in Detail.
+    w.input_with(mut s, .Key { key: ui.KeyIn.Escape }, draw, on)
+    assert !s.detail.webview_open
+    assert s.detail.webview_command == "close"
+    assert s.screen == .Detail
+    // Second Esc backs out to the library like before.
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w.input_with(mut s, .Key { key: ui.KeyIn.Escape }, draw, on)
+    assert s.screen == .Library
 }
