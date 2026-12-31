@@ -1,36 +1,90 @@
-/// Home + Library GUI (vía G), built on the vía D spike
-/// (`bluestar.gui_spike.home`) with real data: cards projected from
-/// storage instances + catalog (`bluestar.gui.library`), search
-/// field, status/genre filters, sorts, status badges, cover cache
-/// with `ui.ImageId` + initials fallback, EN/ES strings from the
-/// ported i18n tables, theme from the appearance data (style,
-/// colours, layout, columns) and full keyboard navigation
-/// (arrows/Enter/Esc/Tab, `D` for detail). Launch only records an
-/// intent + the real launch plan for Ready instances; spawning the
-/// game from the GUI is a named gap for the coordinator, as is
-/// decoding real cover files (no image decoder in the deps yet).
+/// Home + Library GUI (vía G, paridad Home vía K, InstanceDetail
+/// vía J), built on the vía D spike (`bluestar.gui_spike.home`)
+/// with real data: cards projected from storage instances +
+/// catalog (`bluestar.gui.library`), search field, status/genre
+/// filters, sorts, status badges, cover cache with `ui.ImageId`
+/// (real PNG/JPEG pixels decoded by the host, initials fallback),
+/// EN/ES strings from the ported i18n tables, theme from the
+/// appearance data (style, colours, layout, columns) and full
+/// keyboard navigation (arrows/Enter/Esc/Tab, `D` for detail).
+/// `Screen.Detail` is the real InstanceDetail screen
+/// (`bluestar.gui.detail`, vía J) composed through `View.scope`:
+/// Home keeps the records/catalog/mod ledgers the detail state is
+/// built from and syncs its record/status/mods/launch log back
+/// into the library model. Launch records an intent + the real
+/// launch plan for Ready instances; the host executor
+/// (`bluestar.gui.main`) drains those intents — including the
+/// ones Detail's primary action syncs back here — and runs the
+/// supervised session, so Play from Home, Library, Explore or
+/// Detail all execute the same way. Stopping a running session
+/// from the GUI is a named gap (see `apply_detail`).
+///
+/// Parity notes (against `Views/HomeView.xaml`,
+/// `Views/LibraryView.xaml`, `Views/MainWindow.xaml` and
+/// `Themes/Colors.xaml` + `Typography.xaml`): the shell is
+/// title bar (brand, BLU pill for members, Ctrl+K search pill,
+/// current screen) + nav (68pt icon rail for classic/right/
+/// floating, 200/220pt labelled sidebar for wide/modern, top bar
+/// for top/theater/bottom) + content + bottom status bar
+/// (downloads count, notice). Home is the greeting hero card
+/// (time-of-day greeting, subtitle, instance/ready/downloading
+/// stat chips, `+` and My Instances actions), the active-download
+/// banner when something is downloading/updating, the featured
+/// "continue playing" hero for the selected card, the Recent
+/// Instances grid and the Explore & Discover entry card. Library
+/// is the H1 title + count pill, search row and the compact
+/// sort/status/genre filter pills over the card grid. Cards carry
+/// cover, title + origin badge, app id / playtime line, genre tag
+/// badges, an amber update badge and the status badge + Play/
+/// Install action, like the XAML card templates. Colours come
+/// from the appearance style (BLU-gated by `resolve_theme`); the
+/// fixed dark tokens below are the classic `Colors.xaml` values
+/// for surfaces the style does not repaint.
+///
+/// Named divergences: Explore renders the local cards instead of
+/// the discovery catalog (the catalog rows in `State` feed
+/// Detail, not Explore yet); import (`+`), settings and Big
+/// Picture are notice-only until their flows land; there are no
+/// vector icons, hover states, carousels, skeletons, selection
+/// mode, groups or modals; the download banner has no progress
+/// percentages because `GameCard` carries none; Home scrolls
+/// only the grid, not the whole page.
 namespace bluestar.gui.home
 
 
-@derive(Copy, Eq, Show) pub enum Screen { Home, Library, Detail }
+@derive(Copy, Eq, Show) pub enum Screen { Home, Explore, Library, Detail }
 
 /// Keyboard focus zone, cycled with Tab.
 @derive(Copy, Eq, Show) pub enum Zone { Grid, Search, Controls }
 
 @derive(Eq) pub enum Msg {
     Select(u64)
+    SelectId { id: str }
     Nav(bluestar.core.bigpicture.NavAction)
     SearchChanged { value: str }
     CycleSort
     CycleStatusFilter
     CycleGenreFilter
+    SelectGenre { genre: str }
+    ClearFilters
     ToggleLanguage
     ShowHome
+    ShowExplore
     ShowLibrary
     OpenDetail
+    Detail(bluestar.gui.detail.Msg)
     Launch
     Back
     TabFocus
+    FocusSearch
+    ImportNotice
+}
+
+/// One instance's mod ledger, loaded by the entry point so opening
+/// Detail needs no filesystem access in `on`.
+pub struct InstanceMods {
+    pub instance_id: str = ""
+    pub mods: Vec<bluestar.storage.ModRecord> = []
 }
 
 pub struct State {
@@ -45,6 +99,13 @@ pub struct State {
         bluestar.storage.default_settings(),
         false,
     )
+    /// BLU membership as resolved by the host; drives the BLU pill
+    /// and (through `resolve_theme`) the effective style/layout.
+    pub member: bool = false
+    /// Local hour 0-23 for the Home greeting, set by the host from
+    /// its clock. 24 (the default) is out of range on purpose and
+    /// falls into the evening branch, like the XAML view model.
+    pub greeting_hour: u64 = 24
     pub screen: Screen = .Home
     pub zone: Zone = .Grid
     pub query: str = ""
@@ -53,6 +114,12 @@ pub struct State {
     pub sort: bluestar.gui.library.SortMode = .Name
     pub focus_index: u64 = 0
     pub detail_id: str = ""
+    pub records: Vec<bluestar.storage.GameInstanceRecord> = []
+    pub catalog_apps: Vec<bluestar.catalog.CatalogApp> = []
+    pub mod_ledgers: Vec<InstanceMods> = []
+    pub membership: bluestar.core.blu.BluMembership = bluestar.core.blu.BluMembership.none()
+    pub detail: bluestar.gui.detail.State = bluestar.gui.detail.default_state()
+    pub detail_launch_seen: u64 = 0
     pub launch_log: Vec<bluestar.gui.library.LaunchIntent> = []
     pub notice: str = ""
     pub facts: bluestar.gui.library.LaunchFacts = bluestar.gui.library.LaunchFacts {}
@@ -60,6 +127,8 @@ pub struct State {
 
 /// Builds the GUI state from loaded records: language and theme from
 /// settings (BLU gate via `member`), covers interned in the cache.
+/// Cards-only variant: Detail then has no record to show and renders
+/// its honest empty state; the entry point uses `new_state_with_data`.
 pub fn new_state(
     cards: Vec<bluestar.gui.library.GameCard>,
     settings: bluestar.storage.SettingsRecord,
@@ -68,8 +137,41 @@ pub fn new_state(
     separator: str,
     facts: bluestar.gui.library.LaunchFacts,
 ) -> State {
+    new_state_with_data(
+        cards,
+        [],
+        [],
+        [],
+        settings,
+        member,
+        bluestar.core.blu.BluMembership.none(),
+        cache_dir,
+        separator,
+        facts,
+    )
+}
+
+/// Full variant: also keeps the instance records, catalog rows and
+/// mod ledgers `Screen.Detail` (InstanceDetail) is built from, plus
+/// the BLU membership its mods gate checks.
+pub fn new_state_with_data(
+    cards: Vec<bluestar.gui.library.GameCard>,
+    records: Vec<bluestar.storage.GameInstanceRecord>,
+    catalog_apps: Vec<bluestar.catalog.CatalogApp>,
+    mod_ledgers: Vec<InstanceMods>,
+    settings: bluestar.storage.SettingsRecord,
+    member: bool,
+    membership: bluestar.core.blu.BluMembership,
+    cache_dir: str,
+    separator: str,
+    facts: bluestar.gui.library.LaunchFacts,
+) -> State {
     let state = State {
         cards: cards.clone(),
+        records: records.clone(),
+        catalog_apps: catalog_apps.clone(),
+        mod_ledgers: mod_ledgers.clone(),
+        membership: membership.clone(),
         cache_dir: cache_dir.clone(),
         separator: separator.clone(),
         strings: bluestar.i18n.localization.load(),
@@ -77,6 +179,7 @@ pub fn new_state(
             bluestar.storage.settings_language(settings),
         ),
         theme: bluestar.gui.library.resolve_theme(settings, member),
+        member: member,
         facts: facts.clone(),
     }
     for card in state.cards {
@@ -85,19 +188,58 @@ pub fn new_state(
     move state
 }
 
-/// Demo/test state over the real wire-format fixtures.
+/// Demo/test state over the real wire-format fixtures, records and
+/// the Ready instance's mod ledger included so Detail is real too.
 pub fn fixture_state(language: str) -> State {
     let settings = bluestar.storage.default_settings()
     settings.language = .Some(language.clone())
     settings.instances_column_count = 3
-    new_state(
-        bluestar.gui.library.fixture_cards(),
+    let records = bluestar.gui.library.fixture_records()
+    let ledgers: Vec<InstanceMods> = [
+        InstanceMods {
+            instance_id: records[0].id.clone(),
+            mods: bluestar.gui.detail.fixture_mods(),
+        },
+    ]
+    new_state_with_data(
+        bluestar.gui.library.cards_from_instances(records, []),
+        records,
+        [],
+        ledgers,
         settings,
         false,
+        bluestar.core.blu.BluMembership.none(),
         "/fixture/cache",
         "/",
         bluestar.gui.library.LaunchFacts { os: .Windows, arch: .X64, separator: "\\" },
     )
+}
+
+/// Home greeting key for a local hour, same buckets as
+/// `HomeViewModel.SetTimeBasedGreeting` (5-12 morning, 12-18
+/// afternoon, evening otherwise, including out-of-range hours).
+pub fn greeting_key(hour: u64) -> str {
+    if hour >= 5 && hour < 12 {
+        return "String_GreetingMorning"
+    }
+    if hour >= 12 && hour < 18 {
+        return "String_GreetingAfternoon"
+    }
+    "String_GreetingEvening"
+}
+
+/// Origin badge label for a card (`InstanceOrigin` codes: 0
+/// DepotBox, 1 Steam, 2 ImportedFolder, 3 EpicGames, 4
+/// MicrosoftStore), matching the origin icons next to card titles
+/// in the XAML templates.
+pub fn origin_label(origin_code: i64) -> str {
+    match origin_code {
+        1 => "Steam"
+        2 => "Folder"
+        3 => "Epic"
+        4 => "Microsoft"
+        _ => "BlueStar"
+    }
 }
 
 priv fn t(s: State, key: str) -> str {
@@ -128,13 +270,149 @@ priv fn selected(s: State) -> Option<bluestar.gui.library.GameCard> {
     .Some(cards[index].clone())
 }
 
-priv fn detail_card(s: State) -> Option<bluestar.gui.library.GameCard> {
-    for card in s.cards {
-        if card.id == s.detail_id {
-            return .Some(card.clone())
+/// Opens InstanceDetail for the selected card, building its state
+/// from the real record/catalog row/mod ledger Home was loaded with.
+/// Reopening the same instance keeps its tab/queue/effects and only
+/// refreshes the shell facts (language, theme, launch facts, BLU).
+/// Without a matching record the detail renders its empty state
+/// instead of inventing data. Returns false when nothing is selected.
+/// Uploaded cover image for a card, `none` when the cache has no
+/// pixels for it yet (Detail then renders initials).
+priv fn cover_image_for(s: State, card: bluestar.gui.library.GameCard) -> ui.ImageId {
+    let entry = s.covers.get(bluestar.gui.library.cover_key(card))
+    if entry is .Some(found) && found.uploaded {
+        return found.image
+    }
+    ui.ImageId.none()
+}
+
+pub fn open_detail(mut s: State) -> bool {
+    let card = selected(s)
+    if card is .None {
+        return false
+    }
+    if card is .Some(found) {
+        s.detail_id = found.id.clone()
+        if s.detail.present && s.detail.record.id == found.id {
+            s.detail.strings = s.strings.clone()
+            s.detail.language = s.language.clone()
+            s.detail.theme = s.theme.clone()
+            s.detail.facts = s.facts.clone()
+            s.detail.membership = s.membership.clone()
+            s.detail.cover_image = cover_image_for(s, found)
+            s.detail.card = .Some(found.clone())
+            s.screen = .Detail
+            return true
+        }
+        let record: Option<bluestar.storage.GameInstanceRecord> = .None
+        for candidate in s.records {
+            if candidate.id == found.id {
+                record = .Some(candidate.clone())
+            }
+        }
+        if record is .None {
+            s.detail = bluestar.gui.detail.default_state()
+            s.detail.cover_image = cover_image_for(s, found)
+            s.detail.strings = s.strings.clone()
+            s.detail.language = s.language.clone()
+            s.detail.theme = s.theme.clone()
+            s.detail_launch_seen = 0
+            s.screen = .Detail
+            return true
+        }
+        if record is .Some(found_record) {
+            let catalog: Option<bluestar.catalog.CatalogApp> = .None
+            for app in s.catalog_apps {
+                if found_record.app_id > 0 && app.app_id == found_record.app_id {
+                    catalog = .Some(app.clone())
+                }
+            }
+            let mods: Vec<bluestar.storage.ModRecord> = []
+            for ledger in s.mod_ledgers {
+                if ledger.instance_id == found.id {
+                    mods = ledger.mods.clone()
+                }
+            }
+            s.detail = bluestar.gui.detail.new_state(
+                found_record,
+                .Some(found.clone()),
+                catalog,
+                mods,
+                s.strings,
+                s.language,
+                s.theme,
+                s.facts,
+                s.membership,
+            )
+            s.detail.cover_image = cover_image_for(s, found)
+            s.detail_launch_seen = 0
+            s.screen = .Detail
+            return true
         }
     }
-    selected(s)
+    false
+}
+
+/// Syncs Detail mutations back into the library model: record (status
+/// after launch/kill/download, emulator/settings toggles), card
+/// status, mod ledger, notice and any new launch intents. In-memory
+/// only; persisting record/ledger writes is a host step (named gap).
+priv fn sync_detail(mut s: State) {
+    if !s.detail.present {
+        return
+    }
+    for i in 0..s.records.len() {
+        if s.records[i].id == s.detail.record.id {
+            s.records[i] = s.detail.record.clone()
+        }
+    }
+    for i in 0..s.cards.len() {
+        if s.cards[i].id == s.detail.record.id {
+            s.cards[i].status = bluestar.gui.detail.status(s.detail)
+            s.cards[i].status_code = s.detail.record.status_code
+        }
+    }
+    for i in 0..s.mod_ledgers.len() {
+        if s.mod_ledgers[i].instance_id == s.detail.record.id {
+            s.mod_ledgers[i].mods = s.detail.mods.clone()
+        }
+    }
+    if s.detail.notice.len() > 0 {
+        s.notice = s.detail.notice.clone()
+    }
+    let i = s.detail_launch_seen
+    loop {
+        if i >= s.detail.launch_log.len() {
+            break
+        }
+        s.launch_log.push(s.detail.launch_log[i].clone())
+        i += 1
+    }
+    s.detail_launch_seen = s.detail.launch_log.len()
+}
+
+/// Applies one InstanceDetail message and syncs back; its `back`
+/// effect returns to the library, like `String_BackToInstances`.
+priv fn apply_detail(mut s: State, move msg: bluestar.gui.detail.Msg) {
+    // Detail's primary action on a running instance is Stop, but
+    // the supervised executor session cannot be killed from the
+    // GUI yet (the supervisor does not expose the session pid
+    // mid-run; `kill_launch_group` is the primitive it will
+    // call). Refuse honestly instead of settling Detail's
+    // in-memory registry while the game keeps running: the
+    // executor outcome settles card/record/detail on exit.
+    if msg is .PrimaryAction && s.detail.present && bluestar.gui.detail.is_running(s.detail) {
+        s.notice =
+            "${t(s, "String_StopProcess")}: ${s.detail.record.name} (stopping a running session from the GUI is not wired yet)"
+        s.detail.notice = s.notice.clone()
+        return
+    }
+    let effect = bluestar.gui.detail.on(mut s.detail, move msg)
+    sync_detail(mut s)
+    if effect.kind == "back" {
+        s.screen = .Library
+        s.zone = .Grid
+    }
 }
 
 priv fn clamp_focus(mut s: State) {
@@ -144,6 +422,49 @@ priv fn clamp_focus(mut s: State) {
     } else if s.focus_index >= count {
         s.focus_index = count - 1
     }
+}
+
+priv fn count_status(s: State, wanted: bluestar.core.instances.InstanceStatus) -> u64 {
+    let count: u64 = 0
+    for card in s.cards {
+        if card.status == wanted {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Ready + Running, the Home "Ready to Play" stat.
+priv fn ready_count(s: State) -> u64 {
+    count_status(s, .Ready) + count_status(s, .Running)
+}
+
+/// Downloading + Updating, the downloads the status bar reports.
+priv fn active_downloads(s: State) -> u64 {
+    count_status(s, .Downloading) + count_status(s, .Updating)
+}
+
+priv fn first_active_download(s: State) -> Option<bluestar.gui.library.GameCard> {
+    for card in s.cards {
+        if card.status == .Downloading || card.status == .Updating {
+            return .Some(card.clone())
+        }
+    }
+    .None
+}
+
+/// Most recently played cards first (never-played last), capped
+/// like the sidebar recent shortcuts / Home recent row.
+priv fn recent_cards(s: State, cap: u64) -> Vec<bluestar.gui.library.GameCard> {
+    let sorted = bluestar.gui.library.visible_cards(s.cards, "", .None, .None, .LastPlayed)
+    let recent: Vec<bluestar.gui.library.GameCard> = []
+    for card in sorted {
+        if recent.len() >= cap {
+            break
+        }
+        recent.push(card.clone())
+    }
+    move recent
 }
 
 priv fn status_label(s: State, status: bluestar.core.instances.InstanceStatus) -> str {
@@ -167,14 +488,67 @@ priv fn status_tone(status: bluestar.core.instances.InstanceStatus) -> ui.kit.Ba
     }
 }
 
+/// Palette: style colours from the appearance data (background,
+/// surface, primary accent, secondary/play) over the classic
+/// `Colors.xaml` dark tokens for everything the style does not
+/// repaint (sidebar #101014, elevated #24242E, input #1B1B22,
+/// subtle border #262630, secondary text #A1A1AA, muted #8E8E9E,
+/// success #10B981, warning/update amber #F59E0B).
+priv struct Palette {
+    bg: ui.Color
+    surface: ui.Color
+    elevated: ui.Color
+    input: ui.Color
+    sidebar: ui.Color
+    accent: ui.Color
+    play: ui.Color
+    border: ui.Color
+    text: ui.Color
+    secondary_text: ui.Color
+    muted: ui.Color
+    success: ui.Color
+    warning: ui.Color
+}
+
+priv fn hex(value: str) -> ui.Color {
+    bluestar.gui.library.parse_hex_color(value)
+}
+
+priv fn palette(s: State) -> Palette {
+    Palette {
+        bg: hex(s.theme.background),
+        surface: hex(s.theme.surface),
+        elevated: hex("#24242E"),
+        input: hex("#1B1B22"),
+        sidebar: hex("#101014"),
+        accent: hex(s.theme.primary),
+        play: hex(s.theme.secondary),
+        border: hex("#262630"),
+        text: hex("#FAFAFA"),
+        secondary_text: hex("#A1A1AA"),
+        muted: hex("#8E8E9E"),
+        success: hex("#10B981"),
+        warning: hex("#F59E0B"),
+    }
+}
+
 priv fn theme_colors(s: State) -> ui.Theme {
     let base = ui.Theme.dark()
+    let p = palette(s)
     ui.Theme {
-        bg: bluestar.gui.library.parse_hex_color(s.theme.background),
-        surface: bluestar.gui.library.parse_hex_color(s.theme.surface),
-        accent: bluestar.gui.library.parse_hex_color(s.theme.primary),
+        bg: p.bg,
+        surface: p.surface,
+        accent: p.accent,
+        border: p.border,
+        muted: p.muted,
         ..base
     }
+}
+
+/// RadiusLg (12) for hero/section cards, theme radius for game
+/// cards, RadiusSm (6) for stat chips.
+priv fn radius_lg(s: State) -> f32 {
+    if s.theme.radius > 12.0 { s.theme.radius } else { 12.0 }
 }
 
 priv fn cover_color(card: bluestar.gui.library.GameCard) -> ui.Color {
@@ -219,6 +593,34 @@ priv fn cover(mut v: ui.View<Msg>, s: State, card: bluestar.gui.library.GameCard
     }
 }
 
+/// Small pill chip (stat chips, count pill): input surface,
+/// RadiusSm, 11pt semibold value + caption label.
+priv fn stat_chip(mut v: ui.View<Msg>, s: State, id: str, value: str, label: str, tone: ui.Color) {
+    let p = palette(s)
+    let style = v.style(ui.Style {
+        radius: 6.0,
+        bg: .Some(p.input),
+        border_w: 1.0,
+        border: .Some(p.border),
+        pad: ui.Insets.all(6.0),
+    })
+    v.row(id, ui.Box { align: .Center, gap: 5.0, style: style }) { mut v =>
+        v.text(
+            "value",
+            value,
+            v.style(ui.Style {
+                font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+                color: .Some(tone),
+            }),
+        )
+        v.text(
+            "label",
+            label,
+            v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(p.secondary_text) }),
+        )
+    }
+}
+
 priv fn card_view(
     mut v: ui.View<Msg>,
     s: State,
@@ -226,13 +628,13 @@ priv fn card_view(
     card: bluestar.gui.library.GameCard,
     focused: bool,
 ) {
-    let theme = theme_colors(s)
-    let border = if focused { theme.accent } else { theme.border }
-    let pad: f32 = if s.theme.compact { 6.0 } else { 10.0 }
-    let cover_height: f32 = if s.theme.compact { 56.0 } else { 84.0 }
+    let p = palette(s)
+    let border = if focused { p.accent } else { p.border }
+    let pad: f32 = if s.theme.compact { 8.0 } else { 12.0 }
+    let cover_height: f32 = if s.theme.compact { 72.0 } else { 110.0 }
     let card_style = v.style(ui.Style {
         radius: s.theme.radius,
-        bg: .Some(theme.surface),
+        bg: .Some(p.surface),
         border_w: if focused { 2.0 } else { 1.0 },
         border: .Some(border),
         pad: ui.Insets.all(pad),
@@ -241,24 +643,65 @@ priv fn card_view(
     v.col_ix(index, ui.Box { gap: 8.0, style: card_style }) { mut v =>
         v.on_click(.Select(index))
         cover(mut v, s, card, cover_height)
+        // Title + origin badge, like the XAML card header row.
+        v.row("title-row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text(
+                "name",
+                card.name,
+                v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
+            )
+            v.space()
+            ui.kit.badge(mut v, "origin", origin_label(card.origin_code), .Neutral, .Dark)
+        }
+        // App id + playtime caption line.
+        let meta = if card.playtime_seconds > 0 {
+            "#${card.app_id} · ${card.playtime_seconds / 3600}h"
+        } else {
+            "#${card.app_id}"
+        }
         v.text(
-            "name",
-            card.name,
-            v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }),
+            "meta-line",
+            meta,
+            v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(p.muted) }),
         )
+        // Genre tag badges (first two, one row like the XAML).
+        if card.genres.len() > 0 {
+            v.row("tags", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                ui.kit.badge(mut v, "tag-0", card.genres[0], .Neutral, .Dark)
+                if card.genres.len() > 1 {
+                    ui.kit.badge(mut v, "tag-1", card.genres[1], .Neutral, .Dark)
+                }
+                if card.review_percent is .Some(review) {
+                    ui.kit.badge(mut v, "review", "${review}%", .Ok, .Dark)
+                }
+            }
+        }
+        // Status badge + amber update badge + Play/Install action.
         v.row("meta", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             ui.kit.badge(mut v, "status", status_label(s, card.status), status_tone(card.status), .Dark)
-            v.space()
             if card.has_update_available {
-                v.text("update", "↑", v.style(ui.Style { color: .Some(theme.accent) }))
+                ui.kit.badge(
+                    mut v,
+                    "update",
+                    "↑ ${t_or(s, "String_UpdateAvailable", "Update")}",
+                    .Warn,
+                    .Dark,
+                )
             }
+            v.space()
             if focused {
                 v.text(
                     "hint",
                     "Enter: ${t(s, "String_Play")}",
-                    v.style(ui.Style { color: .Some(theme.muted) }),
+                    v.style(ui.Style { color: .Some(p.muted) }),
                 )
             }
+            let action = if card.status == .NotInstalled {
+                t_or(s, "String_InstallShort", "Install")
+            } else {
+                t_or(s, "String_PlayShort", t(s, "String_Play"))
+            }
+            v.button("play", "▶ ${action}", .Launch)
         }
     }
 }
@@ -277,20 +720,33 @@ priv fn grid_tracks(columns: u64) -> Vec<ui.GridTrack> {
 }
 
 priv fn library_grid(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s)
     let cards = visible(s)
     if cards.len() == 0 {
-        v.col("empty", ui.Box { gap: 6.0, style: v.style(ui.Style { pad: ui.Insets.all(24.0) }) }) { mut v =>
+        let empty_style = v.style(ui.Style {
+            radius: radius_lg(s),
+            bg: .Some(p.surface),
+            border_w: 1.0,
+            border: .Some(p.border),
+            pad: ui.Insets.all(24.0),
+        })
+        v.col("empty", ui.Box { gap: 6.0, style: empty_style }) { mut v =>
             v.text(
                 "empty-title",
                 t(s, "String_NoResultsFound"),
-                v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) }),
+                v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
             )
-            v.text("empty-desc", t_or(s, "String_NoResultsFoundDesc", ""), v.style(ui.Style {}))
+            v.text(
+                "empty-desc",
+                t_or(s, "String_NoResultsFoundDesc", ""),
+                v.style(ui.Style { color: .Some(p.secondary_text) }),
+            )
+            v.button("empty-clear", t_or(s, "String_ClearFilters", "Clear filters"), .ClearFilters)
         }
         return
     }
     v.scroll("grid-scroll", ui.Box { h: .Fill }) { mut v =>
-        v.grid("grid", ui.Box { gap: 14.0 }, grid_tracks(s.theme.columns)) { mut v =>
+        v.grid("grid", ui.Box { gap: 16.0 }, grid_tracks(s.theme.columns)) { mut v =>
             for i in 0..cards.len() {
                 card_view(mut v, s, i, cards[i], i == s.focus_index)
             }
@@ -298,239 +754,610 @@ priv fn library_grid(mut v: ui.View<Msg>, s: State) {
     }
 }
 
+/// Search row + compact filter pills, shared by Library/Explore
+/// (and Home, where the XAML puts search in the discovery section).
 priv fn toolbar(mut v: ui.View<Msg>, s: State) {
-    let theme = theme_colors(s)
+    let p = palette(s)
     let sort_label = "${t(s, "String_SortBy")}: ${t(s, s.sort.label_key())}"
     let status_label_text = match s.status_filter {
         .None => t(s, "String_AllInstances")
         .Some(status) => status_label(s, status)
     }
     let genre_label = s.genre_filter.clone() ?? t(s, "String_AllInstances")
-    v.row("toolbar", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
-        v.field(
-            "search",
-            t(s, "String_SearchLibraryPlaceholder"),
-            s.query,
-            ui.FieldSpec { w: .Fixed { pt: 260.0 } },
-            |move value| .SearchChanged { value: move value },
-        )
-        v.button("sort", sort_label, .CycleSort)
-        v.button("status-filter", status_label_text, .CycleStatusFilter)
-        v.button("genre-filter", genre_label, .CycleGenreFilter)
-        v.space()
-        v.text(
-            "count",
-            "${visible(s).len()} / ${s.cards.len()}",
-            v.style(ui.Style { color: .Some(theme.muted) }),
-        )
+    v.col("toolbar", ui.Box { gap: 10.0 }) { mut v =>
+        v.row("search-row", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.field(
+                "search",
+                t(s, "String_SearchLibraryPlaceholder"),
+                s.query,
+                ui.FieldSpec { w: .Fixed { pt: 420.0 } },
+                |move value| .SearchChanged { value: move value },
+            )
+            v.space()
+            v.text(
+                "count",
+                "${visible(s).len()} / ${s.cards.len()}",
+                v.style(ui.Style { color: .Some(p.muted) }),
+            )
+        }
+        v.row("filter-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.button("sort", "⇅ ${sort_label}", .CycleSort)
+            v.button("status-filter", status_label_text, .CycleStatusFilter)
+            v.button("genre-filter", genre_label, .CycleGenreFilter)
+            if s.query.len() > 0 || s.status_filter is .Some(_) || s.genre_filter is .Some(_) {
+                v.button("clear-filters", t_or(s, "String_ClearFilters", "Clear filters"), .ClearFilters)
+            }
+        }
     }
 }
 
+/// Labelled nav (wide/modern sidebar and top/theater/bottom bar)
+/// versus the 68pt classic icon rail.
+priv fn nav_labelled(s: State) -> bool {
+    s.theme.layout_id == "wide" || s.theme.layout_id == "modern" || s.theme.top_bar
+}
+
+priv fn nav_items(mut v: ui.View<Msg>, s: State) {
+    let labelled = nav_labelled(s)
+    let home_label = if labelled { "⌂ ${t(s, "String_NavDashboard")}" } else { "⌂" }
+    let explore_label = if labelled { "◎ ${t(s, "String_NavExplore")}" } else { "◎" }
+    let library_label = if labelled { "▦ ${t(s, "String_NavLibrary")}" } else { "▦" }
+    v.button("nav-home", home_label, .ShowHome)
+    v.button("nav-explore", explore_label, .ShowExplore)
+    v.button("nav-library", library_label, .ShowLibrary)
+}
+
 priv fn sidebar(mut v: ui.View<Msg>, s: State) {
-    let theme = theme_colors(s)
-    let style = v.style(ui.Style { bg: .Some(theme.surface), pad: ui.Insets.all(16.0) })
+    let p = palette(s)
     if s.theme.top_bar {
+        let style = v.style(ui.Style {
+            bg: .Some(p.sidebar),
+            border_w: 1.0,
+            border: .Some(p.border),
+            pad: ui.Insets.all(10.0),
+        })
         v.row("sidebar", ui.Box { align: .Center, gap: 10.0, style: style }) { mut v =>
-            v.text("logo", "BlueStar", v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) }))
-            v.button("nav-home", t(s, "String_NavDashboard"), .ShowHome)
-            v.button("nav-library", t(s, "String_NavLibrary"), .ShowLibrary)
-            v.button("nav-detail", t_or(s, "String_BigPictureDetailsBtn", "Details"), .OpenDetail)
+            v.text(
+                "logo",
+                "★ BlueStar",
+                v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
+            )
+            nav_items(mut v, s)
+            v.button("nav-add", "+", .ImportNotice)
             v.space()
+            if s.member {
+                ui.kit.badge(mut v, "blu", t(s, "String_BluBadge"), .Accent, .Dark)
+            }
             v.button("language", bluestar.i18n.localization.display_name(s.language), .ToggleLanguage)
         }
         return
     }
-    v.col("sidebar", ui.Box { w: .Fixed { pt: 210.0 }, h: .Fill, gap: 10.0, style: style }) { mut v =>
-        v.text("logo", "BlueStar", v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) }))
-        v.button("nav-home", t(s, "String_NavDashboard"), .ShowHome)
-        v.button("nav-library", t(s, "String_NavLibrary"), .ShowLibrary)
-        v.button("nav-detail", t_or(s, "String_BigPictureDetailsBtn", "Details"), .OpenDetail)
+    let labelled = nav_labelled(s)
+    let width: f32 = match s.theme.layout_id {
+        "wide" => 200.0
+        "modern" => 220.0
+        _ => 68.0
+    }
+    let floating = s.theme.layout_id == "floating"
+    let style = v.style(ui.Style {
+        radius: if floating { 16.0 } else { 0.0 },
+        bg: .Some(p.sidebar),
+        border_w: 1.0,
+        border: .Some(p.border),
+        pad: ui.Insets.all(if labelled { 14.0 } else { 10.0 }),
+    })
+    v.col("sidebar", ui.Box { w: .Fixed { pt: width }, h: .Fill, gap: 8.0, style: style }) { mut v =>
+        if labelled {
+            v.text(
+                "logo",
+                "★ BlueStar",
+                v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
+            )
+        } else {
+            v.text(
+                "logo",
+                "★",
+                v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD), color: .Some(p.accent) }),
+            )
+        }
+        nav_items(mut v, s)
+        v.button("nav-add", "+", .ImportNotice)
+        // Recent instance shortcuts (up to 5), like MainWindow.
+        let recent = recent_cards(s, 5)
+        if recent.len() > 0 {
+            if labelled {
+                v.text(
+                    "recent-header",
+                    t(s, "String_RecentInstances"),
+                    v.style(ui.Style {
+                        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+                        color: .Some(p.muted),
+                    }),
+                )
+            }
+            for i in 0..recent.len() {
+                let card = recent[i]
+                let label = if labelled {
+                    card.name.clone()
+                } else {
+                    bluestar.gui.library.cover_initials(card.name)
+                }
+                v.button("recent-${i}", label, .SelectId { id: card.id.clone() })
+            }
+        }
         v.space()
-        if selected(s) is .Some(card) {
-            v.text("sel", card.name, v.style(ui.Style { color: .Some(theme.muted) }))
+        if labelled && selected(s) is .Some(card) {
+            v.text("sel", card.name, v.style(ui.Style { color: .Some(p.muted) }))
         }
+        if s.member {
+            ui.kit.badge(mut v, "blu", t(s, "String_BluBadge"), .Accent, .Dark)
+        }
+        let language_label = if labelled {
+            bluestar.i18n.localization.display_name(s.language)
+        } else if s.language == "es" {
+            "ES"
+        } else {
+            "EN"
+        }
+        v.button("language", language_label, .ToggleLanguage)
+    }
+}
+
+/// Top title bar: brand + BLU pill + current screen on the left,
+/// Ctrl+K search pill in the middle, downloads on the right. The
+/// host window owns minimize/maximize/close.
+priv fn titlebar(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s)
+    let style = v.style(ui.Style {
+        bg: .Some(hex("#0E0E12")),
+        border_w: 1.0,
+        border: .Some(p.border),
+        pad: ui.Insets.all(10.0),
+    })
+    let screen_title = match s.screen {
+        .Home => t(s, "String_NavDashboard")
+        .Explore => t(s, "String_NavExplore")
+        .Library => t(s, "String_NavLibrary")
+        .Detail => t_or(s, "String_BigPictureDetailsBtn", "Details")
+    }
+    v.row("titlebar", ui.Box { align: .Center, gap: 10.0, style: style }) { mut v =>
+        v.text(
+            "brand",
+            "BlueStar",
+            v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
+        )
+        if s.member {
+            ui.kit.badge(mut v, "blu-pill", t(s, "String_BluBadge"), .Accent, .Dark)
+        }
+        v.text("screen-title", screen_title, v.style(ui.Style { color: .Some(p.secondary_text) }))
+        v.space()
+        v.button(
+            "search-pill",
+            "⌕ ${t(s, "String_SearchLibraryPlaceholder")}  Ctrl+K",
+            .FocusSearch,
+        )
+        v.space()
+        if active_downloads(s) > 0 {
+            ui.kit.badge(
+                mut v,
+                "downloads-pill",
+                "↓ ${active_downloads(s)}",
+                .Accent,
+                .Dark,
+            )
+        }
+    }
+}
+
+/// Bottom status bar: downloads summary left, notice right.
+priv fn statusbar(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s)
+    let style = v.style(ui.Style {
+        bg: .Some(p.sidebar),
+        border_w: 1.0,
+        border: .Some(p.border),
+        pad: ui.Insets.all(8.0),
+    })
+    v.row("statusbar", ui.Box { align: .Center, gap: 10.0, style: style }) { mut v =>
+        let downloads = active_downloads(s)
+        let label = if downloads > 0 {
+            "↓ ${t(s, "String_DownloadingStat")}: ${downloads}"
+        } else {
+            "↓ ${t_or(s, "String_ViewDownloads", "Downloads")}"
+        }
+        v.text("downloads", label, v.style(ui.Style { color: .Some(p.secondary_text) }))
+        v.space()
         if s.notice.len() > 0 {
-            v.text("notice", s.notice, v.style(ui.Style { color: .Some(theme.accent) }))
+            v.text("notice", s.notice, v.style(ui.Style { color: .Some(p.accent) }))
         }
-        v.button("language", bluestar.i18n.localization.display_name(s.language), .ToggleLanguage)
+    }
+}
+
+/// Greeting hero card: greeting + star, subtitle, stat chips,
+/// `+` import and My Instances actions.
+priv fn greeting_hero(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s)
+    let style = v.style(ui.Style {
+        radius: radius_lg(s),
+        bg: .Some(p.surface),
+        border_w: 1.0,
+        border: .Some(p.border),
+        pad: ui.Insets.all(16.0),
+    })
+    v.row("hero-header", ui.Box { align: .Center, gap: 16.0, style: style }) { mut v =>
+        v.col("hero-text", ui.Box { gap: 6.0 }) { mut v =>
+            v.row("greeting-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text(
+                    "title",
+                    t(s, greeting_key(s.greeting_hour)),
+                    v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
+                )
+                v.text(
+                    "star",
+                    "★",
+                    v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(p.accent) }),
+                )
+            }
+            v.text(
+                "subtitle",
+                t(s, "String_HeroSubtitle"),
+                v.style(ui.Style { color: .Some(p.secondary_text) }),
+            )
+            v.row("stats", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                stat_chip(mut v, s, "stat-total", "${s.cards.len()}", t(s, "String_InstancesStat"), p.text)
+                stat_chip(
+                    mut v,
+                    s,
+                    "stat-ready",
+                    "${ready_count(s)}",
+                    t(s, "String_ReadyStat"),
+                    p.success,
+                )
+                if active_downloads(s) > 0 {
+                    stat_chip(
+                        mut v,
+                        s,
+                        "stat-downloading",
+                        "●",
+                        t(s, "String_DownloadingStat"),
+                        p.accent,
+                    )
+                }
+            }
+        }
+        v.space()
+        v.button("import", "+", .ImportNotice)
+        ui.kit.button(
+            mut v,
+            "my-instances",
+            "🎮 ${t(s, "String_MyInstances")}",
+            ui.kit.ButtonStyle { kind: .Primary, size: .Lg },
+            .Dark,
+            .ShowLibrary,
+        )
+    }
+}
+
+/// Active-download banner (elevated card, accent border, stage
+/// labels). No percentages: `GameCard` carries no progress.
+priv fn download_banner(mut v: ui.View<Msg>, s: State, card: bluestar.gui.library.GameCard) {
+    let p = palette(s)
+    let style = v.style(ui.Style {
+        radius: radius_lg(s),
+        bg: .Some(p.elevated),
+        border_w: 1.0,
+        border: .Some(p.accent),
+        pad: ui.Insets.all(14.0),
+    })
+    v.col("download-banner", ui.Box { gap: 8.0, style: style }) { mut v =>
+        v.row("banner-head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.text(
+                "banner-label",
+                "↓ ${t(s, "String_ActiveDownload")}",
+                v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), color: .Some(p.secondary_text) }),
+            )
+            v.text(
+                "banner-name",
+                card.name,
+                v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
+            )
+            ui.kit.badge(mut v, "banner-status", status_label(s, card.status), status_tone(card.status), .Dark)
+            v.space()
+            v.button("banner-downloads", t(s, "String_ViewDownloads"), .ShowLibrary)
+        }
+        v.row("banner-stages", ui.Box { align: .Center, gap: 16.0 }) { mut v =>
+            v.text(
+                "stage-download",
+                t_or(s, "String_DlStageDownloading", "Downloading"),
+                v.style(ui.Style {
+                    font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+                    color: .Some(if card.status == .Downloading { p.accent } else { p.muted }),
+                }),
+            )
+            v.text(
+                "stage-verify",
+                t_or(s, "String_DlStageVerifying", "Verifying"),
+                v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(p.muted) }),
+            )
+            v.text(
+                "stage-install",
+                t_or(s, "String_DlStageInstalling", "Installing"),
+                v.style(ui.Style {
+                    font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+                    color: .Some(if card.status == .Updating { p.accent } else { p.muted }),
+                }),
+            )
+        }
+    }
+}
+
+/// Featured "continue playing" hero for the selected card.
+priv fn featured_hero(mut v: ui.View<Msg>, s: State, card: bluestar.gui.library.GameCard) {
+    let p = palette(s)
+    let style = v.style(ui.Style {
+        radius: radius_lg(s),
+        bg: .Some(p.elevated),
+        border_w: 1.0,
+        border: .Some(p.border),
+        pad: ui.Insets.all(16.0),
+        clip_children: true,
+    })
+    v.row("hero", ui.Box { gap: 16.0, align: .Center, style: style }) { mut v =>
+        cover(mut v, s, card, 120.0)
+        v.col("hero-meta", ui.Box { gap: 8.0 }) { mut v =>
+            v.text(
+                "hero-kicker",
+                t(s, "String_PageFeaturedContinue"),
+                v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(p.play) }),
+            )
+            v.text(
+                "hero-name",
+                card.name,
+                v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
+            )
+            v.row("hero-badges", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                ui.kit.badge(
+                    mut v,
+                    "hero-status",
+                    status_label(s, card.status),
+                    status_tone(card.status),
+                    .Dark,
+                )
+                ui.kit.badge(mut v, "hero-origin", origin_label(card.origin_code), .Neutral, .Dark)
+                if card.has_update_available {
+                    ui.kit.badge(
+                        mut v,
+                        "hero-update",
+                        "↑ ${t_or(s, "String_UpdateAvailable", "Update")}",
+                        .Warn,
+                        .Dark,
+                    )
+                }
+            }
+            if card.genres.len() > 0 {
+                v.text(
+                    "hero-genres",
+                    std.text.join(card.genres, " · "),
+                    v.style(ui.Style { color: .Some(p.secondary_text) }),
+                )
+            }
+            v.row("hero-actions", ui.Box { gap: 10.0 }) { mut v =>
+                ui.kit.button(
+                    mut v,
+                    "hero-play",
+                    "▶ ${t(s, "String_Play")}",
+                    ui.kit.ButtonStyle { kind: .Primary, size: .Lg },
+                    .Dark,
+                    .Launch,
+                )
+                v.button("hero-detail", t_or(s, "String_BigPictureDetailsBtn", "Details"), .OpenDetail)
+            }
+        }
+    }
+}
+
+/// Section header row: title left, optional action right.
+priv fn section_header(mut v: ui.View<Msg>, s: State, id: str, title: str) {
+    let p = palette(s)
+    v.row(id, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.text(
+            "section-title",
+            title,
+            v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
+        )
+        v.space()
+        v.button("view-all", t(s, "String_ViewAll"), .ShowLibrary)
     }
 }
 
 priv fn home_main(mut v: ui.View<Msg>, s: State) {
-    let theme = theme_colors(s)
-    v.col("main", ui.Box { h: .Fill, gap: 14.0, style: v.style(ui.Style { pad: ui.Insets.all(20.0) }) }) { mut v =>
-        v.text(
-            "title",
-            t(s, "String_NavDashboard"),
-            v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD) }),
-        )
-        toolbar(mut v, s)
-        if selected(s) is .Some(card) {
-            v.row("hero", ui.Box { gap: 16.0, align: .Center }) { mut v =>
-                cover(mut v, s, card, 120.0)
-                v.col("hero-meta", ui.Box { gap: 8.0 }) { mut v =>
-                    v.text(
-                        "hero-name",
-                        card.name,
-                        v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD) }),
-                    )
-                    ui.kit.badge(
-                        mut v,
-                        "hero-status",
-                        status_label(s, card.status),
-                        status_tone(card.status),
-                        .Dark,
-                    )
-                    if card.genres.len() > 0 {
-                        v.text(
-                            "hero-genres",
-                            std.text.join(card.genres, " · "),
-                            v.style(ui.Style { color: .Some(theme.muted) }),
-                        )
-                    }
-                    v.row("hero-actions", ui.Box { gap: 10.0 }) { mut v =>
-                        ui.kit.button(
-                            mut v,
-                            "hero-play",
-                            t(s, "String_Play"),
-                            ui.kit.ButtonStyle { kind: .Primary, size: .Lg },
-                            .Dark,
-                            .Launch,
-                        )
-                        v.button("hero-detail", t_or(s, "String_BigPictureDetailsBtn", "Details"), .OpenDetail)
-                    }
-                }
-            }
+    let p = palette(s)
+    v.col("main", ui.Box { h: .Fill, gap: 16.0, style: v.style(ui.Style { pad: ui.Insets.all(24.0) }) }) { mut v =>
+        greeting_hero(mut v, s)
+        if first_active_download(s) is .Some(card) {
+            download_banner(mut v, s, card)
         }
-        library_grid(mut v, s)
+        if selected(s) is .Some(card) {
+            featured_hero(mut v, s, card)
+        }
+        section_header(mut v, s, "recent-header", "🎮 ${t(s, "String_RecentInstances")}")
+        toolbar(mut v, s)
+        if s.cards.len() == 0 {
+            v.col("empty", ui.Box { gap: 6.0, style: v.style(ui.Style { pad: ui.Insets.all(24.0) }) }) { mut v =>
+                v.text(
+                    "empty-title",
+                    t(s, "String_NoRecentInstances"),
+                    v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
+                )
+                v.text(
+                    "empty-desc",
+                    t_or(s, "String_NoRecentInstancesDesc", ""),
+                    v.style(ui.Style { color: .Some(p.secondary_text) }),
+                )
+            }
+        } else {
+            library_grid(mut v, s)
+        }
+        // Explore & Discover entry card (full section is Explore).
+        let explore_style = v.style(ui.Style {
+            radius: radius_lg(s),
+            bg: .Some(p.surface),
+            border_w: 1.0,
+            border: .Some(p.border),
+            pad: ui.Insets.all(14.0),
+        })
+        v.row("explore-card", ui.Box { align: .Center, gap: 14.0, style: explore_style }) { mut v =>
+            v.col("explore-text", ui.Box { gap: 4.0 }) { mut v =>
+                v.text(
+                    "explore-title",
+                    "◎ ${t(s, "String_ExploreDiscoverGames")}",
+                    v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
+                )
+                v.text(
+                    "explore-desc",
+                    t(s, "String_ExploreDiscoverGamesDesc"),
+                    v.style(ui.Style { color: .Some(p.secondary_text) }),
+                )
+            }
+            v.space()
+            v.button("explore-open", t_or(s, "String_FullCatalogView", "Explore"), .ShowExplore)
+        }
     }
 }
 
 priv fn library_main(mut v: ui.View<Msg>, s: State) {
-    v.col("main", ui.Box { h: .Fill, gap: 14.0, style: v.style(ui.Style { pad: ui.Insets.all(20.0) }) }) { mut v =>
-        v.text(
-            "title",
-            t(s, "String_LibraryTitle"),
-            v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD) }),
-        )
+    let p = palette(s)
+    v.col("main", ui.Box { h: .Fill, gap: 14.0, style: v.style(ui.Style { pad: ui.Insets.all(24.0) }) }) { mut v =>
+        v.row("library-header", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.text(
+                "title",
+                t(s, "String_LibraryTitle"),
+                v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
+            )
+            stat_chip(mut v, s, "count-pill", "${s.cards.len()}", t(s, "String_InstancesStat"), p.accent)
+            v.space()
+            v.button("new-instance", "+ ${t_or(s, "String_NewInstance", "New instance")}", .ImportNotice)
+        }
         toolbar(mut v, s)
         library_grid(mut v, s)
     }
 }
 
-priv fn detail_main(mut v: ui.View<Msg>, s: State) {
-    let theme = theme_colors(s)
-    v.col("main", ui.Box { h: .Fill, gap: 14.0, style: v.style(ui.Style { pad: ui.Insets.all(20.0) }) }) { mut v =>
-        v.button("back", t(s, "String_Back"), .Back)
-        if detail_card(s) is .Some(card) {
-            v.row("detail-head", ui.Box { gap: 16.0, align: .Center }) { mut v =>
-                cover(mut v, s, card, 140.0)
-                v.col("detail-meta", ui.Box { gap: 8.0 }) { mut v =>
-                    v.text(
-                        "detail-name",
-                        card.name,
-                        v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_SEMIBOLD) }),
-                    )
-                    ui.kit.badge(
-                        mut v,
-                        "detail-status",
-                        status_label(s, card.status),
-                        status_tone(card.status),
-                        .Dark,
-                    )
-                    if card.developer is .Some(developer) {
-                        v.text("detail-dev", developer, v.style(ui.Style { color: .Some(theme.muted) }))
-                    }
-                    if card.release_date is .Some(release) {
-                        v.text("detail-release", release, v.style(ui.Style { color: .Some(theme.muted) }))
-                    }
-                    if card.genres.len() > 0 {
-                        v.text(
-                            "detail-genres",
-                            std.text.join(card.genres, " · "),
-                            v.style(ui.Style { color: .Some(theme.muted) }),
-                        )
-                    }
-                    let hours = card.playtime_seconds / 3600
-                    v.text(
-                        "detail-playtime",
-                        s.strings.format_text(s.language, "String_Playtime", ["${hours}h"]),
-                        v.style(ui.Style { color: .Some(theme.muted) }),
-                    )
-                    v.text(
-                        "detail-path",
-                        card.install_path,
-                        v.style(ui.Style { color: .Some(theme.muted) }),
-                    )
-                    ui.kit.button(
-                        mut v,
-                        "detail-play",
-                        t(s, "String_Play"),
-                        ui.kit.ButtonStyle { kind: .Primary, size: .Lg },
-                        .Dark,
-                        .Launch,
-                    )
-                    if s.notice.len() > 0 {
-                        v.text("detail-notice", s.notice, v.style(ui.Style { color: .Some(theme.accent) }))
-                    }
+priv fn explore_main(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s)
+    v.col("main", ui.Box { h: .Fill, gap: 14.0, style: v.style(ui.Style { pad: ui.Insets.all(24.0) }) }) { mut v =>
+        v.text(
+            "title",
+            t(s, "String_ExploreDiscoverGames"),
+            v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
+        )
+        v.text(
+            "explore-desc",
+            t(s, "String_ExploreDiscoverGamesDesc"),
+            v.style(ui.Style { color: .Some(p.secondary_text) }),
+        )
+        toolbar(mut v, s)
+        // Genre suggestion chips, like the trending chips row.
+        let genres = bluestar.gui.library.genres_of(s.cards)
+        if genres.len() > 0 {
+            v.row("genre-chips", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text(
+                    "chips-label",
+                    t_or(s, "String_TrendingSuggestions", "Trending"),
+                    v.style(ui.Style { color: .Some(p.muted) }),
+                )
+                for i in 0..genres.len() {
+                    v.button("chip-${i}", genres[i], .SelectGenre { genre: genres[i].clone() })
                 }
             }
-        } else {
-            v.text("detail-empty", t(s, "String_NoResultsFound"), v.style(ui.Style {}))
         }
+        library_grid(mut v, s)
+    }
+}
+
+/// InstanceDetail composed into Home's shell: `View.scope` maps its
+/// messages into `Msg.Detail`, so buttons/fields inside Detail reach
+/// `apply_detail` through the normal Elm loop.
+priv fn detail_main(mut v: ui.View<Msg>, s: State) {
+    v.scope(
+        "main",
+        |move m: bluestar.gui.detail.Msg| -> Msg { .Detail(move m) },
+        |mut v| {
+            bluestar.gui.detail.draw(mut v, s.detail)
+        },
+    )
+}
+
+priv fn screen_main(mut v: ui.View<Msg>, s: State) {
+    match s.screen {
+        .Home => home_main(mut v, s)
+        .Explore => explore_main(mut v, s)
+        .Library => library_main(mut v, s)
+        .Detail => detail_main(mut v, s)
     }
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let theme = theme_colors(s)
-    v.key(ui.KeyIn.Left, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowLeft.action()))
-    v.key(ui.KeyIn.Right, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowRight.action()))
-    v.key(ui.KeyIn.Up, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowUp.action()))
-    v.key(ui.KeyIn.Down, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowDown.action()))
-    v.key(ui.KeyIn.Enter, ui.Mods {}, .Launch)
-    v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
-    v.key(ui.KeyIn.Tab, ui.Mods {}, .TabFocus)
-    v.key(ui.KeyIn.Char { ch: 100 }, ui.Mods {}, .OpenDetail)
+    if s.screen == .Detail {
+        // InstanceDetail keyboard: Left/Right (and Tab) cycle the
+        // visible rail tabs, Enter is the primary action, Esc backs
+        // out to the library.
+        v.key(ui.KeyIn.Left, ui.Mods {}, .Detail(.PrevTab))
+        v.key(ui.KeyIn.Right, ui.Mods {}, .Detail(.NextTab))
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Detail(.PrimaryAction))
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
+        v.key(ui.KeyIn.Tab, ui.Mods {}, .Detail(.NextTab))
+    } else {
+        v.key(ui.KeyIn.Left, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowLeft.action()))
+        v.key(ui.KeyIn.Right, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowRight.action()))
+        v.key(ui.KeyIn.Up, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowUp.action()))
+        v.key(ui.KeyIn.Down, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowDown.action()))
+        v.key(ui.KeyIn.Enter, ui.Mods {}, .Launch)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
+        v.key(ui.KeyIn.Tab, ui.Mods {}, .TabFocus)
+        v.key(ui.KeyIn.Char { ch: 100 }, ui.Mods {}, .OpenDetail)
+    }
     v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(theme.bg) }) }) { mut v =>
+        titlebar(mut v, s)
         if s.theme.top_bar {
             v.col("shell", ui.Box { h: .Fill }) { mut v =>
                 sidebar(mut v, s)
-                match s.screen {
-                    .Home => home_main(mut v, s)
-                    .Library => library_main(mut v, s)
-                    .Detail => detail_main(mut v, s)
-                }
+                screen_main(mut v, s)
             }
         } else {
             v.row("shell", ui.Box { h: .Fill }) { mut v =>
                 if s.theme.sidebar_right {
-                    match s.screen {
-                        .Home => home_main(mut v, s)
-                        .Library => library_main(mut v, s)
-                        .Detail => detail_main(mut v, s)
-                    }
+                    screen_main(mut v, s)
                     sidebar(mut v, s)
                 } else {
                     sidebar(mut v, s)
-                    match s.screen {
-                        .Home => home_main(mut v, s)
-                        .Library => library_main(mut v, s)
-                        .Detail => detail_main(mut v, s)
-                    }
+                    screen_main(mut v, s)
                 }
             }
         }
+        statusbar(mut v, s)
     }
 }
 
 priv fn search_field_id() -> ui.Id {
-    ui.key("root").child("shell").child("main").child("toolbar").child("search")
+    ui.key("root").child("shell").child("main").child("toolbar").child("search-row").child("search")
 }
 
 pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     match msg {
         .Select(index) => {
             s.focus_index = index
+            s.zone = .Grid
+            clamp_focus(mut s)
+        }
+        .SelectId { id } => {
+            let cards = visible(s)
+            for i in 0..cards.len() {
+                if cards[i].id == id {
+                    s.focus_index = i
+                }
+            }
             s.zone = .Grid
             clamp_focus(mut s)
         }
@@ -585,11 +1412,28 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.focus_index = 0
             clamp_focus(mut s)
         }
+        .SelectGenre { genre } => {
+            s.genre_filter = .Some(genre.clone())
+            s.focus_index = 0
+            clamp_focus(mut s)
+        }
+        .ClearFilters => {
+            s.query = ""
+            s.status_filter = .None
+            s.genre_filter = .None
+            s.focus_index = 0
+            clamp_focus(mut s)
+        }
         .ToggleLanguage => {
             s.language = if s.language == "es" { "en" } else { "es" }
+            s.detail.language = s.language.clone()
         }
         .ShowHome => {
             s.screen = .Home
+            s.zone = .Grid
+        }
+        .ShowExplore => {
+            s.screen = .Explore
             s.zone = .Grid
         }
         .ShowLibrary => {
@@ -597,30 +1441,36 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.zone = .Grid
         }
         .OpenDetail => {
-            if selected(s) is .Some(card) {
-                s.detail_id = card.id.clone()
-                s.screen = .Detail
-            }
+            let _ = open_detail(mut s)
+        }
+        .Detail(detail_msg) => {
+            apply_detail(mut s, move detail_msg)
         }
         .Launch => {
-            let card = if s.screen == .Detail { detail_card(s) } else { selected(s) }
-            if card is .Some(found) {
-                let intent = bluestar.gui.library.launch_intent(found, s.facts)
-                if intent is .Some(recorded) {
-                    s.notice = if recorded.plan_kind is .Some(kind) {
-                        "${t(s, "String_Play")}: ${recorded.instance_name} (${kind})"
+            if s.screen == .Detail && s.detail.present {
+                apply_detail(mut s, .PrimaryAction)
+            } else if s.screen == .Detail {
+                s.notice = t(s, "String_NoResultsFound")
+            } else {
+                let card = selected(s)
+                if card is .Some(found) {
+                    let intent = bluestar.gui.library.launch_intent(found, s.facts)
+                    if intent is .Some(recorded) {
+                        s.notice = if recorded.plan_kind is .Some(kind) {
+                            "${t(s, "String_Play")}: ${recorded.instance_name} (${kind})"
+                        } else {
+                            recorded.error.clone() ?? ""
+                        }
+                        s.launch_log.push(recorded)
                     } else {
-                        recorded.error.clone() ?? ""
+                        s.notice = status_label(s, found.status)
                     }
-                    s.launch_log.push(recorded)
-                } else {
-                    s.notice = status_label(s, found.status)
                 }
             }
         }
         .Back => {
             if s.screen == .Detail {
-                s.screen = .Library
+                apply_detail(mut s, .Back)
             } else if s.zone == .Search {
                 s.zone = .Grid
                 cmds.focus(ui.Id.none())
@@ -645,6 +1495,16 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 cmds.focus(ui.Id.none())
             }
         }
+        .FocusSearch => {
+            if s.screen == .Detail {
+                s.screen = .Library
+            }
+            s.zone = .Search
+            cmds.focus(search_field_id())
+        }
+        .ImportNotice => {
+            s.notice = t_or(s, "String_ImportInstanceFrom", "Import instance")
+        }
     }
     move cmds
 }
@@ -657,12 +1517,29 @@ priv fn opened(s: State, mut shell: ui.FakeShell) -> ui.Scene<Msg> {
 
 test "gui home renders sidebar, hero, grid and badges from fixture data" {
     let s = fixture_state("en")
+    s.greeting_hour = 9
     let shell = ui.FakeShell {}
     let w = opened(s, mut shell)
-    assert w.a11y.speak(ui.key("root").child("shell").child("sidebar").child("logo")) == "BlueStar, text"
-    assert w.a11y.speak(ui.key("root").child("shell").child("main").child("title")) == "Dashboard, text"
+    // Classic layout is the 68pt icon rail: star logo, glyph nav.
+    assert w.a11y.speak(ui.key("root").child("shell").child("sidebar").child("logo")).contains(", text")
+    assert w.a11y.speak(
+        ui.key("root").child("shell").child("main").child("hero-header")
+            .child("hero-text").child("greeting-row").child("title"),
+    ) == "Good morning, text"
+    assert w.a11y.speak(
+        ui.key("root").child("shell").child("main").child("hero-header")
+            .child("hero-text").child("subtitle"),
+    ) == "Your favorite games in one place, text"
     assert w.slab.v.decl.len() > 60
     assert visible(s).len() == 5
+    assert ready_count(s) == 2
+    assert active_downloads(s) == 1
+    assert greeting_key(5) == "String_GreetingMorning"
+    assert greeting_key(12) == "String_GreetingAfternoon"
+    assert greeting_key(24) == "String_GreetingEvening"
+    assert origin_label(1) == "Steam"
+    assert origin_label(3) == "Epic"
+    assert origin_label(0) == "BlueStar"
 }
 
 test "gui search field filters the library" {
@@ -675,7 +1552,8 @@ test "gui search field filters the library" {
     assert visible(s)[0].status == .Downloading
     let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
     assert w.a11y.speak(
-        ui.key("root").child("shell").child("main").child("toolbar").child("count"),
+        ui.key("root").child("shell").child("main").child("toolbar")
+            .child("search-row").child("count"),
     ) == "1 / 5, text"
     ui.dispatch_with(mut w, mut s, .SearchChanged { value: "no-such-game" }, draw, on)
     assert visible(s).len() == 0
@@ -683,6 +1561,8 @@ test "gui search field filters the library" {
     assert w.a11y.speak(
         ui.key("root").child("shell").child("main").child("empty").child("empty-title"),
     ) == "No results found, text"
+    ui.dispatch_with(mut w, mut s, .ClearFilters, draw, on)
+    assert visible(s).len() == 5
 }
 
 test "gui sort and filters cycle through the model" {
@@ -701,6 +1581,29 @@ test "gui sort and filters cycle through the model" {
     ui.dispatch_with(mut w, mut s, .CycleGenreFilter, draw, on)
     assert s.genre_filter == .Some("Action")
     assert visible(s).len() == 1
+}
+
+test "gui explore screen, genre chips and recent shortcuts select cards" {
+    let s = fixture_state("en")
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    ui.dispatch_with(mut w, mut s, .ShowExplore, draw, on)
+    assert s.screen == .Explore
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert w.a11y.speak(ui.key("root").child("shell").child("main").child("title"))
+        .contains("Explore")
+    ui.dispatch_with(mut w, mut s, .SelectGenre { genre: "Indie" }, draw, on)
+    assert s.genre_filter == .Some("Indie")
+    assert visible(s).len() >= 1
+    ui.dispatch_with(mut w, mut s, .ClearFilters, draw, on)
+    // Recent shortcut selects by id wherever the card sits in the grid.
+    let target = recent_cards(s, 5)[0]
+    ui.dispatch_with(mut w, mut s, .SelectId { id: target.id.clone() }, draw, on)
+    assert selected(s) is .Some(card) && card.id == target.id
+    ui.dispatch_with(mut w, mut s, .FocusSearch, draw, on)
+    assert s.zone == .Search
+    ui.dispatch_with(mut w, mut s, .ImportNotice, draw, on)
+    assert s.notice.len() > 0
 }
 
 test "gui arrows, Tab, Enter and Escape drive focus and launch" {
@@ -729,8 +1632,8 @@ test "gui arrows, Tab, Enter and Escape drive focus and launch" {
     assert s.screen == .Detail
     let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
     assert w.a11y.speak(
-        ui.key("root").child("shell").child("main").child("detail-head")
-            .child("detail-meta").child("detail-name"),
+        ui.key("root").child("shell").child("main").child("detail")
+            .child("detail-header").child("hero").child("hero-meta").child("detail-name"),
     ) == "Fixture Ready Game, text"
     w.input_with(mut s, .Key { key: ui.KeyIn.Escape }, draw, on)
     assert s.screen == .Library
@@ -755,18 +1658,59 @@ test "gui non-Ready instances never launch" {
 
 test "gui language switch re-renders strings in Spanish" {
     let s = fixture_state("en")
+    s.greeting_hour = 9
     let shell = ui.FakeShell {}
     let w = opened(s, mut shell)
     ui.dispatch_with(mut w, mut s, .ShowLibrary, draw, on)
     let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
-    assert w.a11y.speak(ui.key("root").child("shell").child("main").child("title")) == "Library, text"
+    assert w.a11y.speak(
+        ui.key("root").child("shell").child("main").child("library-header").child("title"),
+    ) == "Library, text"
     ui.dispatch_with(mut w, mut s, .ToggleLanguage, draw, on)
     assert s.language == "es"
     let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
-    assert w.a11y.speak(ui.key("root").child("shell").child("main").child("title")) == "Biblioteca, text"
+    assert w.a11y.speak(
+        ui.key("root").child("shell").child("main").child("library-header").child("title"),
+    ) == "Biblioteca, text"
+    // The classic rail is icon-only; the labelled title bar and the
+    // Home greeting carry the Spanish strings instead.
+    assert w.a11y.speak(ui.key("root").child("titlebar").child("screen-title")).contains("Biblioteca")
+    ui.dispatch_with(mut w, mut s, .ShowHome, draw, on)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert w.a11y.speak(
+        ui.key("root").child("shell").child("main").child("hero-header")
+            .child("hero-text").child("greeting-row").child("title"),
+    ).contains("Buenos d")
+}
+
+test "gui BLU member gets the pill and the saved layout, free does not" {
+    let settings = bluestar.storage.default_settings()
+    settings.layout_id = .Some("wide")
+    settings.instances_column_count = 3
+    let member_state = new_state(
+        bluestar.gui.library.fixture_cards(),
+        settings,
+        true,
+        "/fixture/cache",
+        "/",
+        bluestar.gui.library.LaunchFacts { os: .Windows, arch: .X64, separator: "\\" },
+    )
+    assert member_state.member
+    assert member_state.theme.layout_id == "wide"
+    assert nav_labelled(member_state)
+    let shell = ui.FakeShell {}
+    let w = opened(member_state, mut shell)
+    assert w.a11y.speak(ui.key("root").child("shell").child("sidebar").child("logo"))
+        .contains("BlueStar")
     assert w.a11y.speak(
         ui.key("root").child("shell").child("sidebar").child("nav-library"),
-    ).contains("Biblioteca")
+    ).contains("Instance Library")
+    let free_state = fixture_state("en")
+    assert !free_state.member
+    assert !nav_labelled(free_state)
+    let shell2 = ui.FakeShell {}
+    let w2 = opened(free_state, mut shell2)
+    assert w2.a11y.speak(ui.key("root").child("titlebar").child("brand")) == "BlueStar, text"
 }
 
 test "gui uploaded cover renders as image, fallback otherwise" {
@@ -780,5 +1724,72 @@ test "gui uploaded cover renders as image, fallback otherwise" {
     w.invalidate()
     let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
     assert shell.core.fb.images.len() >= 1
+    // Detail receives the same uploaded cover from the cache
+    // (cards[0] is the Ready fixture, focus 2 under name sort).
+    ui.dispatch_with(mut w, mut s, .Select(2), draw, on)
+    ui.dispatch_with(mut w, mut s, .OpenDetail, draw, on)
+    assert s.screen == .Detail
+    assert !s.detail.cover_image.is_none()
+    w.invalidate()
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert shell.core.fb.images.len() >= 1
 }
 
+test "gui detail is the real InstanceDetail over the fixture record" {
+    let s = fixture_state("en")
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    // Name sort focus 2 is the Ready fixture; D opens its detail.
+    ui.dispatch_with(mut w, mut s, .Select(2), draw, on)
+    w.input_with(mut s, .Key { key: ui.KeyIn.Char { ch: 100 } }, draw, on)
+    assert s.screen == .Detail
+    assert s.detail.present
+    assert s.detail.record.name == "Fixture Ready Game"
+    assert s.detail.record.depots.len() > 0
+    assert s.detail.mods.len() == 1
+    assert bluestar.gui.detail.visible_tabs(s.detail).len() == 8
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert w.a11y.speak(
+        ui.key("root").child("shell").child("main").child("detail")
+            .child("detail-body").child("rail").child("tab-Overview"),
+    ).contains("Overview")
+    // Right cycles the rail, Enter launches through Detail and the
+    // running status syncs back into the library card/record.
+    w.input_with(mut s, .Key { key: ui.KeyIn.Right }, draw, on)
+    assert s.detail.tab == .Files
+    w.input_with(mut s, .Key { key: ui.KeyIn.Left }, draw, on)
+    assert s.detail.tab == .Overview
+    w.input_with(mut s, .Key { key: ui.KeyIn.Enter }, draw, on)
+    assert s.launch_log.len() == 1
+    assert bluestar.gui.detail.is_running(s.detail)
+    assert visible(s)[2].status == .Running
+    // Esc returns to the library; reopening keeps the detail state.
+    w.input_with(mut s, .Key { key: ui.KeyIn.Escape }, draw, on)
+    assert s.screen == .Library
+    ui.dispatch_with(mut w, mut s, .OpenDetail, draw, on)
+    assert s.screen == .Detail
+    assert s.detail.effects.len() > 0
+    // Detail messages through the scope wrapper: tab switch + back.
+    ui.dispatch_with(mut w, mut s, .Detail(.SwitchTab(.Logs)), draw, on)
+    assert s.detail.tab == .Logs
+    ui.dispatch_with(mut w, mut s, .Detail(.Back), draw, on)
+    assert s.screen == .Library
+}
+
+test "gui detail stop is refused while the executor session runs" {
+    let s = fixture_state("en")
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    ui.dispatch_with(mut w, mut s, .Select(2), draw, on)
+    ui.dispatch_with(mut w, mut s, .OpenDetail, draw, on)
+    ui.dispatch_with(mut w, mut s, .Detail(.PrimaryAction), draw, on)
+    assert bluestar.gui.detail.is_running(s.detail)
+    assert s.launch_log.len() == 1
+    // Second primary action would be Stop in Detail alone; with
+    // the executor owning the session it must not fake a kill.
+    ui.dispatch_with(mut w, mut s, .Detail(.PrimaryAction), draw, on)
+    assert bluestar.gui.detail.is_running(s.detail)
+    assert s.launch_log.len() == 1
+    assert visible(s)[2].status == .Running
+    assert s.notice.contains("not wired yet")
+}
