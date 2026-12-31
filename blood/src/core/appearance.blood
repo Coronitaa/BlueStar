@@ -1,0 +1,695 @@
+/// BLU appearance catalogs as pure data: the Blood counterpart of
+/// `StyleCatalog` + `PageLayoutCatalog` in BlueStar.App (Services/
+/// Appearance) and the display names in Themes/Strings.{en,es}.xaml.
+/// Colours are "#RRGGBB" (`ColourMath.ToHex` shape). `radius_tenths` /
+/// `border_tenths` are `StyleChoice.Radius` / `.Border` times ten (the
+/// .NET values are all exact tenths); skin traits are the `SkinSpec`
+/// enum member names, with the `SkinSpec.Plain` defaults filled in.
+///
+/// BLU gate (AppearanceService.Resolve / PageLayoutService.Effective):
+/// without an active membership the effective appearance is the free
+/// one — classic style, blue primary, aqua secondary, classic layout,
+/// free page-variant defaults — whatever is saved; saved choices are
+/// never cleared and come back when the membership does. Unknown ids
+/// (older or newer files) also resolve to the free choice. Animations
+/// are free for everyone (accessibility) and are not gated here.
+/// Nothing in this module reads settings or the licence: callers pass
+/// the saved id and the membership flag.
+namespace bluestar.core.appearance
+
+/// One catalog colour usable as primary (accent) or secondary.
+pub struct ColourChoice {
+    pub id: str
+    pub name_key: str
+    pub name_en: str
+    pub name_es: str
+    pub hex: str
+}
+
+/// Card/panel traits of a style (`SkinSpec`); enum names as in .NET.
+pub struct SkinSpec {
+    pub fill: str
+    pub border: str
+    pub shadow: str
+    pub corner: str
+    pub header: str
+    pub texture: str
+    pub motif: Option<str>
+}
+
+/// One BLU style (`StyleChoice`) with its four default colours.
+pub struct StyleChoice {
+    pub id: str
+    pub name_key: str
+    pub name_en: str
+    pub name_es: str
+    pub background: str
+    pub surface: str
+    pub primary: str
+    pub secondary: str
+    pub effect: str
+    pub radius_tenths: i64
+    pub border_tenths: i64
+    pub font: Option<str>
+    pub skin: SkinSpec
+}
+
+/// One shell layout (`LayoutChoice`); the id is also the value the
+/// shell exposes to the views and the pageLayouts key prefix.
+pub struct LayoutChoice {
+    pub id: str
+    pub name_key: str
+    pub name_en: str
+    pub name_es: str
+}
+
+/// A quick primary/secondary colour pair (`ColourPreset`).
+pub struct ColourPreset {
+    pub id: str
+    pub name_key: str
+    pub name_en: str
+    pub name_es: str
+    pub primary: str
+    pub secondary: str
+}
+
+/// One selectable page variant (`PageVariant`), "auto" excluded.
+pub struct PageVariant {
+    pub id: str
+    pub name_key: str
+    pub name_en: str
+    pub name_es: str
+}
+
+/// A page that has variants (`PageSection`); the first option is the
+/// free default.
+pub struct PageSection {
+    pub id: str
+    pub name_key: str
+    pub name_en: str
+    pub name_es: str
+    pub options: Vec<PageVariant>
+}
+
+/// Free-tier ids (`AppearanceService.Free`): classic style and layout,
+/// blue primary, aqua secondary.
+pub const FREE_STYLE_ID: str = "classic"
+pub const FREE_LAYOUT_ID: str = "classic"
+pub const FREE_ACCENT_ID: str = "blue"
+pub const FREE_SECONDARY_ID: str = "aqua"
+
+/// Accent/secondary colour catalog (`StyleCatalog.Colours`), in order.
+pub fn appearance_colours() -> Vec<ColourChoice> {
+    [
+        ColourChoice { id: "blue", name_key: "String_BluAccentBlue", name_en: "Blue", name_es: "Azul", hex: "#1B90FF" },
+        ColourChoice { id: "aqua", name_key: "String_BluAccentAqua", name_en: "Aqua", name_es: "Aguamarina", hex: "#14B8A6" },
+        ColourChoice { id: "violet", name_key: "String_BluAccentViolet", name_en: "Violet", name_es: "Violeta", hex: "#A78BFA" },
+        ColourChoice { id: "pink", name_key: "String_BluAccentPink", name_en: "Pink", name_es: "Rosa", hex: "#F472B6" },
+        ColourChoice { id: "cyan", name_key: "String_BluAccentCyan", name_en: "Cyan", name_es: "Cian", hex: "#22D3EE" },
+        ColourChoice { id: "orange", name_key: "String_BluAccentOrange", name_en: "Orange", name_es: "Naranja", hex: "#FB923C" },
+        ColourChoice { id: "red", name_key: "String_BluAccentRed", name_en: "Red", name_es: "Rojo", hex: "#F87171" },
+        ColourChoice { id: "gold", name_key: "String_BluAccentGold", name_en: "Gold", name_es: "Dorado", hex: "#FACC15" },
+        ColourChoice { id: "lime", name_key: "String_BluAccentLime", name_en: "Lime", name_es: "Lima", hex: "#A3E635" },
+        ColourChoice { id: "rosegold", name_key: "String_BluAccentRoseGold", name_en: "Rose gold", name_es: "Oro rosa", hex: "#E8A598" },
+        ColourChoice { id: "mono", name_key: "String_BluAccentMono", name_en: "Grey", name_es: "Gris", hex: "#D4D4D8" },
+    ]
+}
+
+/// Style catalog (`StyleCatalog.Styles`), in order; classic first (free).
+pub fn appearance_styles() -> Vec<StyleChoice> {
+    [
+        StyleChoice {
+            id: "classic", name_key: "String_BluStyleClassic", name_en: "Classic", name_es: "Clásico",
+            background: "#0B0B0E", surface: "#16161B", primary: "#1B90FF", secondary: "#14B8A6",
+            effect: "none", radius_tenths: 10, border_tenths: 5, font: .None,
+            skin: SkinSpec { fill: "Solid", border: "Thin", shadow: "None", corner: "Rounded", header: "None", texture: "None", motif: .None },
+        },
+        StyleChoice {
+            id: "oled", name_key: "String_BluStyleOled", name_en: "OLED black", name_es: "Negro OLED",
+            background: "#000000", surface: "#0A0A0A", primary: "#1B90FF", secondary: "#14B8A6",
+            effect: "none", radius_tenths: 10, border_tenths: 4, font: .None,
+            skin: SkinSpec { fill: "Solid", border: "Thin", shadow: "None", corner: "Rounded", header: "Underline", texture: "None", motif: .Some("oled") },
+        },
+        StyleChoice {
+            id: "abyss", name_key: "String_BluStyleAbyss", name_en: "Abyss", name_es: "Abismo",
+            background: "#070B14", surface: "#0F1626", primary: "#22D3EE", secondary: "#A78BFA",
+            effect: "abyss", radius_tenths: 10, border_tenths: 5, font: .Some("rounded"),
+            skin: SkinSpec { fill: "Glass", border: "Glow", shadow: "None", corner: "Rounded", header: "None", texture: "None", motif: .Some("abyss") },
+        },
+        StyleChoice {
+            id: "coffee", name_key: "String_BluStyleCoffee", name_en: "Coffee", name_es: "Café",
+            background: "#120D0A", surface: "#1D1511", primary: "#E0A060", secondary: "#C97B4A",
+            effect: "coffee", radius_tenths: 11, border_tenths: 5, font: .Some("humanist"),
+            skin: SkinSpec { fill: "Gradient", border: "Thin", shadow: "None", corner: "Rounded", header: "None", texture: "Paper", motif: .Some("coffee") },
+        },
+        StyleChoice {
+            id: "slate", name_key: "String_BluStyleSlate", name_en: "Slate", name_es: "Pizarra",
+            background: "#0F1215", surface: "#181D22", primary: "#60A5FA", secondary: "#A3E635",
+            effect: "slate", radius_tenths: 9, border_tenths: 6, font: .Some("geometric"),
+            skin: SkinSpec { fill: "Solid", border: "Thick", shadow: "None", corner: "Rounded", header: "LeftBar", texture: "Brick", motif: .Some("slate") },
+        },
+        StyleChoice {
+            id: "aurora", name_key: "String_BluStyleAurora", name_en: "Aurora", name_es: "Aurora",
+            background: "#0A0E12", surface: "#141826", primary: "#A78BFA", secondary: "#22D3EE",
+            effect: "aurora", radius_tenths: 12, border_tenths: 4, font: .Some("rounded"),
+            skin: SkinSpec { fill: "Glass", border: "Thin", shadow: "None", corner: "Rounded", header: "TopBar", texture: "None", motif: .Some("aurora") },
+        },
+        StyleChoice {
+            id: "crimson", name_key: "String_BluStyleCrimson", name_en: "Crimson", name_es: "Carmesí",
+            background: "#110A0C", surface: "#1C1013", primary: "#F87171", secondary: "#E8A598",
+            effect: "crimson", radius_tenths: 10, border_tenths: 5, font: .Some("classical"),
+            skin: SkinSpec { fill: "Gradient", border: "Double", shadow: "None", corner: "Rounded", header: "None", texture: "Grain", motif: .Some("crimson") },
+        },
+        StyleChoice {
+            id: "neon", name_key: "String_BluStyleNeon", name_en: "Neon", name_es: "Neón",
+            background: "#07040F", surface: "#120A1F", primary: "#FF28D2", secondary: "#00EBFF",
+            effect: "neon", radius_tenths: 12, border_tenths: 8, font: .Some("geometric"),
+            skin: SkinSpec { fill: "Glass", border: "Neon", shadow: "Glow", corner: "Rounded", header: "None", texture: "None", motif: .Some("neon") },
+        },
+        StyleChoice {
+            id: "cyberpunk", name_key: "String_BluStyleCyberpunk", name_en: "Cyberpunk", name_es: "Cyberpunk",
+            background: "#0A0A10", surface: "#14141C", primary: "#FFE600", secondary: "#00BEB4",
+            effect: "cyberpunk", radius_tenths: 5, border_tenths: 7, font: .Some("condensed"),
+            skin: SkinSpec { fill: "Solid", border: "Thin", shadow: "None", corner: "Rounded", header: "None", texture: "Scanlines", motif: .Some("cyberpunk") },
+        },
+        StyleChoice {
+            id: "retrowave", name_key: "String_BluStyleRetrowave", name_en: "Retro wave", name_es: "Retro wave",
+            background: "#0D0716", surface: "#1A0F2A", primary: "#FF46BE", secondary: "#783CE6",
+            effect: "retrowave", radius_tenths: 8, border_tenths: 6, font: .Some("rounded"),
+            skin: SkinSpec { fill: "Gradient", border: "Neon", shadow: "None", corner: "Rounded", header: "None", texture: "Grid", motif: .Some("retrowave") },
+        },
+        StyleChoice {
+            id: "terminal", name_key: "String_BluStyleTerminal", name_en: "Terminal", name_es: "Terminal",
+            background: "#030803", surface: "#0A130A", primary: "#3DFF72", secondary: "#9AFFB0",
+            effect: "terminal", radius_tenths: 2, border_tenths: 7, font: .Some("mono"),
+            skin: SkinSpec { fill: "Solid", border: "Dashed", shadow: "None", corner: "Rounded", header: "None", texture: "Scanlines", motif: .Some("terminal") },
+        },
+        StyleChoice {
+            id: "matrix", name_key: "String_BluStyleMatrix", name_en: "Matrix", name_es: "Matrix",
+            background: "#000A03", surface: "#051207", primary: "#00E54B", secondary: "#9AFFB0",
+            effect: "matrix", radius_tenths: 2, border_tenths: 6, font: .Some("mono"),
+            skin: SkinSpec { fill: "Glass", border: "Neon", shadow: "None", corner: "Rounded", header: "None", texture: "Grain", motif: .Some("matrix") },
+        },
+        StyleChoice {
+            id: "steampunk", name_key: "String_BluStyleSteampunk", name_en: "Steampunk", name_es: "Steampunk",
+            background: "#14100A", surface: "#211A10", primary: "#C58A3C", secondary: "#B87333",
+            effect: "steampunk", radius_tenths: 6, border_tenths: 7, font: .Some("slab"),
+            skin: SkinSpec { fill: "Gradient", border: "Double", shadow: "None", corner: "Rounded", header: "None", texture: "Grain", motif: .Some("steampunk") },
+        },
+        StyleChoice {
+            id: "space", name_key: "String_BluStyleSpace", name_en: "Space", name_es: "Espacio",
+            background: "#05060F", surface: "#0D1020", primary: "#8B9CFF", secondary: "#C084FC",
+            effect: "space", radius_tenths: 12, border_tenths: 4, font: .Some("geometric"),
+            skin: SkinSpec { fill: "Glass", border: "Glow", shadow: "None", corner: "Rounded", header: "None", texture: "Grain", motif: .Some("space") },
+        },
+        StyleChoice {
+            id: "blackglass", name_key: "String_BluStyleBlackglass", name_en: "Black glass", name_es: "Cristal negro",
+            background: "#08090B", surface: "#12141A", primary: "#B4C0D0", secondary: "#7C8CA0",
+            effect: "blackglass", radius_tenths: 15, border_tenths: 3, font: .None,
+            skin: SkinSpec { fill: "Glass", border: "Thin", shadow: "None", corner: "Rounded", header: "None", texture: "None", motif: .Some("blackglass") },
+        },
+        StyleChoice {
+            id: "inferno", name_key: "String_BluStyleInferno", name_en: "Inferno", name_es: "Infierno",
+            background: "#120605", surface: "#1F0D09", primary: "#FF5A1F", secondary: "#FFB020",
+            effect: "inferno", radius_tenths: 9, border_tenths: 6, font: .None,
+            skin: SkinSpec { fill: "Gradient", border: "Glow", shadow: "None", corner: "Rounded", header: "None", texture: "Grain", motif: .Some("inferno") },
+        },
+        StyleChoice {
+            id: "blueprint", name_key: "String_BluStyleBlueprint", name_en: "Blueprint", name_es: "Plano técnico",
+            background: "#061428", surface: "#0A1C38", primary: "#7DD3FC", secondary: "#E0F2FE",
+            effect: "blueprint", radius_tenths: 3, border_tenths: 10, font: .Some("mono"),
+            skin: SkinSpec { fill: "Solid", border: "Dashed", shadow: "None", corner: "Rounded", header: "None", texture: "Grid", motif: .Some("blueprint") },
+        },
+        StyleChoice {
+            id: "goldluxury", name_key: "String_BluStyleGoldluxury", name_en: "Gold luxury", name_es: "Lujo dorado",
+            background: "#0B0A07", surface: "#17140D", primary: "#D4AF37", secondary: "#E8D48A",
+            effect: "goldluxury", radius_tenths: 7, border_tenths: 8, font: .Some("classical"),
+            skin: SkinSpec { fill: "Gradient", border: "Double", shadow: "None", corner: "Rounded", header: "None", texture: "Paper", motif: .Some("goldluxury") },
+        },
+        StyleChoice {
+            id: "vaporwave", name_key: "String_BluStyleVaporwave", name_en: "Vaporwave", name_es: "Vaporwave",
+            background: "#0E0A1E", surface: "#1A1230", primary: "#FF71CE", secondary: "#01CDFE",
+            effect: "vaporwave", radius_tenths: 10, border_tenths: 5, font: .Some("rounded"),
+            skin: SkinSpec { fill: "Gradient", border: "Neon", shadow: "None", corner: "Rounded", header: "None", texture: "Scanlines", motif: .Some("vaporwave") },
+        },
+        StyleChoice {
+            id: "frost", name_key: "String_BluStyleFrost", name_en: "Frost", name_es: "Escarcha",
+            background: "#0A1219", surface: "#101D27", primary: "#9AE0FF", secondary: "#BFE9FF",
+            effect: "frost", radius_tenths: 13, border_tenths: 5, font: .Some("rounded"),
+            skin: SkinSpec { fill: "Glass", border: "Thin", shadow: "None", corner: "Rounded", header: "None", texture: "Grain", motif: .Some("frost") },
+        },
+        StyleChoice {
+            id: "sakura", name_key: "String_BluStyleSakura", name_en: "Sakura", name_es: "Sakura",
+            background: "#140A10", surface: "#21131B", primary: "#F9A8D4", secondary: "#FFC8DD",
+            effect: "sakura", radius_tenths: 16, border_tenths: 4, font: .Some("rounded"),
+            skin: SkinSpec { fill: "Gradient", border: "Thin", shadow: "Glow", corner: "Rounded", header: "None", texture: "Paper", motif: .Some("sakura") },
+        },
+        StyleChoice {
+            id: "brutalist", name_key: "String_BluStyleBrutalist", name_en: "Brutalist", name_es: "Brutalista",
+            background: "#0A0A0A", surface: "#141414", primary: "#FFD60A", secondary: "#FF4D4D",
+            effect: "brutalist", radius_tenths: 0, border_tenths: 10, font: .Some("condensed"),
+            skin: SkinSpec { fill: "Solid", border: "Thick", shadow: "Hard", corner: "Rounded", header: "LeftBar", texture: "None", motif: .Some("brutalist") },
+        },
+        StyleChoice {
+            id: "holographic", name_key: "String_BluStyleHolographic", name_en: "Holographic", name_es: "Holográfico",
+            background: "#08091A", surface: "#12142A", primary: "#80D8FF", secondary: "#E879F9",
+            effect: "holographic", radius_tenths: 14, border_tenths: 4, font: .None,
+            skin: SkinSpec { fill: "Glass", border: "Neon", shadow: "None", corner: "Rounded", header: "None", texture: "Hex", motif: .Some("holographic") },
+        },
+        StyleChoice {
+            id: "lavalamp", name_key: "String_BluStyleLavalamp", name_en: "Lava lamp", name_es: "Lámpara de lava",
+            background: "#12060F", surface: "#200C1C", primary: "#FF7A59", secondary: "#C77DFF",
+            effect: "lavalamp", radius_tenths: 16, border_tenths: 4, font: .Some("rounded"),
+            skin: SkinSpec { fill: "Gradient", border: "Thin", shadow: "Glow", corner: "Rounded", header: "None", texture: "None", motif: .Some("lavalamp") },
+        },
+        StyleChoice {
+            id: "tactical", name_key: "String_BluStyleTactical", name_en: "Tactical", name_es: "Táctico",
+            background: "#0A0D0A", surface: "#131813", primary: "#9BD04A", secondary: "#F59E0B",
+            effect: "tactical", radius_tenths: 3, border_tenths: 9, font: .Some("condensed"),
+            skin: SkinSpec { fill: "Solid", border: "Thick", shadow: "None", corner: "Rounded", header: "LeftBar", texture: "Hex", motif: .Some("tactical") },
+        },
+        StyleChoice {
+            id: "storm", name_key: "String_BluStyleStorm", name_en: "Storm", name_es: "Tormenta",
+            background: "#0A0E14", surface: "#131A24", primary: "#7FA8D6", secondary: "#94A3B8",
+            effect: "storm", radius_tenths: 9, border_tenths: 6, font: .Some("geometric"),
+            skin: SkinSpec { fill: "Gradient", border: "Thin", shadow: "None", corner: "Rounded", header: "None", texture: "Grain", motif: .Some("storm") },
+        },
+    ]
+}
+
+/// Shell layout catalog (`StyleCatalog.Layouts`), in order; classic first (free).
+pub fn appearance_layouts() -> Vec<LayoutChoice> {
+    [
+        LayoutChoice { id: "classic", name_key: "String_BluLayoutClassic", name_en: "Classic", name_es: "Clásica" },
+        LayoutChoice { id: "modern", name_key: "String_BluLayoutModern", name_en: "Modern", name_es: "Moderno" },
+        LayoutChoice { id: "right", name_key: "String_BluLayoutRight", name_en: "Right", name_es: "Derecha" },
+        LayoutChoice { id: "wide", name_key: "String_BluLayoutWide", name_en: "Wide", name_es: "Ancha" },
+        LayoutChoice { id: "top", name_key: "String_BluLayoutTop", name_en: "Top bar", name_es: "Barra superior" },
+        LayoutChoice { id: "bottom", name_key: "String_BluLayoutBottom", name_en: "Bottom dock", name_es: "Dock inferior" },
+        LayoutChoice { id: "theater", name_key: "String_BluLayoutTheater", name_en: "Theater", name_es: "Cine" },
+        LayoutChoice { id: "floating", name_key: "String_BluLayoutFloating", name_en: "Floating", name_es: "Flotante" },
+        LayoutChoice { id: "compact", name_key: "String_BluLayoutCompact", name_en: "Compact", name_es: "Compacto" },
+    ]
+}
+
+/// Quick colour pairs (`StyleCatalog.Presets`), in order.
+pub fn appearance_presets() -> Vec<ColourPreset> {
+    [
+        ColourPreset { id: "sunset", name_key: "String_BluPresetSunset", name_en: "Sunset", name_es: "Atardecer", primary: "#FF8A28", secondary: "#FF4696" },
+        ColourPreset { id: "ocean", name_key: "String_BluPresetOcean", name_en: "Ocean", name_es: "Océano", primary: "#14C8BE", secondary: "#286EFF" },
+        ColourPreset { id: "aurora", name_key: "String_BluPresetAurora", name_en: "Aurora", name_es: "Aurora", primary: "#3CEB96", secondary: "#9664FF" },
+        ColourPreset { id: "goldblack", name_key: "String_BluPresetGoldblack", name_en: "Gold and black", name_es: "Oro y negro", primary: "#F0BE32", secondary: "#5A5A66" },
+        ColourPreset { id: "bloodash", name_key: "String_BluPresetBloodash", name_en: "Blood and ash", name_es: "Sangre y ceniza", primary: "#C81824", secondary: "#78787E" },
+        ColourPreset { id: "mintlilac", name_key: "String_BluPresetMintlilac", name_en: "Mint and lilac", name_es: "Menta y lila", primary: "#78EBBE", secondary: "#BEA0FF" },
+        ColourPreset { id: "neon", name_key: "String_BluPresetNeon", name_en: "Neon", name_es: "Neón", primary: "#FF28D2", secondary: "#00EBFF" },
+        ColourPreset { id: "fire", name_key: "String_BluPresetFire", name_en: "Fire", name_es: "Fuego", primary: "#EB281E", secondary: "#FFD232" },
+        ColourPreset { id: "royal", name_key: "String_BluPresetRoyal", name_en: "Royal", name_es: "Real", primary: "#8250E6", secondary: "#FAC83C" },
+        ColourPreset { id: "synthwave", name_key: "String_BluPresetSynthwave", name_en: "Synthwave", name_es: "Synthwave", primary: "#FF46BE", secondary: "#783CE6" },
+        ColourPreset { id: "candy", name_key: "String_BluPresetCandy", name_en: "Candy", name_es: "Caramelo", primary: "#FF78BE", secondary: "#6ECDFF" },
+        ColourPreset { id: "coffee", name_key: "String_BluPresetCoffee", name_en: "Coffee", name_es: "Café", primary: "#825434", secondary: "#F0E1C3" },
+        ColourPreset { id: "cherrycream", name_key: "String_BluPresetCherrycream", name_en: "Cherry and cream", name_es: "Cereza y crema", primary: "#D21E46", secondary: "#FFF0D7" },
+        ColourPreset { id: "toxic", name_key: "String_BluPresetToxic", name_en: "Toxic", name_es: "Tóxico", primary: "#A0FF1E", secondary: "#9632D2" },
+        ColourPreset { id: "rosegold", name_key: "String_BluPresetRosegold", name_en: "Rose gold", name_es: "Oro rosa", primary: "#E6968C", secondary: "#F5D2AA" },
+        ColourPreset { id: "cyber", name_key: "String_BluPresetCyber", name_en: "Cyber yellow", name_es: "Amarillo cyber", primary: "#FFE600", secondary: "#00BEB4" },
+    ]
+}
+
+/// Page-variant catalog (`PageLayoutCatalog.Sections`), in order.
+pub fn page_sections() -> Vec<PageSection> {
+    [
+        PageSection {
+            id: "home", name_key: "String_PageSectionHome", name_en: "Home", name_es: "Inicio",
+            options: [
+                PageVariant { id: "panel", name_key: "String_PageVariantHomePanel", name_en: "Dashboard", name_es: "Panel" },
+                PageVariant { id: "featured", name_key: "String_PageVariantHomeFeatured", name_en: "Featured", name_es: "Destacado" },
+                PageVariant { id: "compact", name_key: "String_PageVariantHomeCompact", name_en: "Compact", name_es: "Compacto" },
+            ],
+        },
+        PageSection {
+            id: "explore", name_key: "String_PageSectionExplore", name_en: "Explore", name_es: "Explorar",
+            options: [
+                PageVariant { id: "grid", name_key: "String_PageVariantExploreGrid", name_en: "Grid", name_es: "Cuadrícula" },
+                PageVariant { id: "compact", name_key: "String_PageVariantExploreCompact", name_en: "Compact", name_es: "Compacto" },
+            ],
+        },
+        PageSection {
+            id: "library", name_key: "String_PageSectionLibrary", name_en: "Library", name_es: "Biblioteca",
+            options: [
+                PageVariant { id: "compact", name_key: "String_PageVariantLibraryCompact", name_en: "Compact grid", name_es: "Cuadrícula compacta" },
+                PageVariant { id: "large", name_key: "String_PageVariantLibraryLarge", name_en: "Large cards", name_es: "Tarjetas grandes" },
+                PageVariant { id: "list", name_key: "String_PageVariantLibraryList", name_en: "List", name_es: "Lista" },
+            ],
+        },
+        PageSection {
+            id: "instance", name_key: "String_PageSectionInstance", name_en: "Game page", name_es: "Página del juego",
+            options: [
+                PageVariant { id: "side", name_key: "String_PageVariantInstanceSide", name_en: "Side", name_es: "Lateral" },
+                PageVariant { id: "top", name_key: "String_PageVariantInstanceTop", name_en: "Top", name_es: "Superior" },
+                PageVariant { id: "immersive", name_key: "String_PageVariantInstanceImmersive", name_en: "Immersive", name_es: "Inmersivo" },
+            ],
+        },
+        PageSection {
+            id: "downloads", name_key: "String_PageSectionDownloads", name_en: "Downloads", name_es: "Descargas",
+            options: [
+                PageVariant { id: "split", name_key: "String_PageVariantDownloadsSplit", name_en: "Split (telemetry rail)", name_es: "Dividido (panel lateral)" },
+                PageVariant { id: "stacked", name_key: "String_PageVariantDownloadsStacked", name_en: "Stacked", name_es: "Apilado" },
+            ],
+        },
+        PageSection {
+            id: "bigpicture", name_key: "String_PageSectionBigPicture", name_en: "Big Picture", name_es: "Big Picture",
+            options: [
+                PageVariant { id: "horizon", name_key: "String_PageVariantBigpictureHorizon", name_en: "Horizon Morph", name_es: "Horizon Morph" },
+                PageVariant { id: "steam", name_key: "String_PageVariantBigpictureSteam", name_en: "Steam Editorial", name_es: "Steam Editorial" },
+                PageVariant { id: "inline", name_key: "String_PageVariantBigpictureInline", name_en: "Morph in Place", name_es: "Morph En Sitio" },
+                PageVariant { id: "spotlight", name_key: "String_PageVariantBigpictureSpotlight", name_en: "Spotlight Minimal", name_es: "Spotlight Minimal" },
+                PageVariant { id: "dock", name_key: "String_PageVariantBigpictureDock", name_en: "Console Dock", name_es: "Consola Dock" },
+            ],
+        },
+    ]
+}
+
+
+/// Catalog lookup by exact id (`.NET` compares ordinally: case matters).
+pub fn find_colour(id: str) -> Option<ColourChoice> {
+    for colour in appearance_colours() {
+        if colour.id == id {
+            return .Some(colour.clone())
+        }
+    }
+    .None
+}
+
+pub fn find_style(id: str) -> Option<StyleChoice> {
+    for style in appearance_styles() {
+        if style.id == id {
+            return .Some(style.clone())
+        }
+    }
+    .None
+}
+
+pub fn find_layout(id: str) -> Option<LayoutChoice> {
+    for layout in appearance_layouts() {
+        if layout.id == id {
+            return .Some(layout.clone())
+        }
+    }
+    .None
+}
+
+pub fn find_preset(id: str) -> Option<ColourPreset> {
+    for preset in appearance_presets() {
+        if preset.id == id {
+            return .Some(preset.clone())
+        }
+    }
+    .None
+}
+
+pub fn is_known_colour_id(id: str) -> bool {
+    find_colour(id) is .Some(_)
+}
+
+pub fn is_known_style_id(id: str) -> bool {
+    find_style(id) is .Some(_)
+}
+
+pub fn is_known_layout_id(id: str) -> bool {
+    find_layout(id) is .Some(_)
+}
+
+/// True when choosing this style needs BLU: a known style other than
+/// the free classic. Unknown ids fall back to classic, so they are not
+/// gated (they are simply not honoured).
+pub fn style_requires_blu(id: str) -> bool {
+    is_known_style_id(id) && id != FREE_STYLE_ID
+}
+
+pub fn layout_requires_blu(id: str) -> bool {
+    is_known_layout_id(id) && id != FREE_LAYOUT_ID
+}
+
+/// Legacy `accentId` gate: any known colour but the free blue.
+pub fn accent_requires_blu(id: str) -> bool {
+    is_known_colour_id(id) && id != FREE_ACCENT_ID
+}
+
+/// Legacy `secondaryColorId` gate: any known colour but the free aqua.
+pub fn secondary_requires_blu(id: str) -> bool {
+    is_known_colour_id(id) && id != FREE_SECONDARY_ID
+}
+
+/// Effective style id (`AppearanceService.Resolve`): the saved style
+/// for members, classic for everyone else and for unknown/unset ids.
+pub fn effective_style_id(saved: Option<str>, member: bool) -> str {
+    if member {
+        if saved is .Some(id) {
+            if is_known_style_id(id) {
+                return id.clone()
+            }
+        }
+    }
+    FREE_STYLE_ID
+}
+
+pub fn effective_layout_id(saved: Option<str>, member: bool) -> str {
+    if member {
+        if saved is .Some(id) {
+            if is_known_layout_id(id) {
+                return id.clone()
+            }
+        }
+    }
+    FREE_LAYOUT_ID
+}
+
+/// Effective legacy accent id; current builds migrate `accentId` into
+/// per-style colour overrides (see `legacy_colour_hexes`), so this is
+/// for validating/displaying the stored value, not for painting.
+pub fn effective_accent_id(saved: Option<str>, member: bool) -> str {
+    if member {
+        if saved is .Some(id) {
+            if is_known_colour_id(id) {
+                return id.clone()
+            }
+        }
+    }
+    FREE_ACCENT_ID
+}
+
+pub fn effective_secondary_id(saved: Option<str>, member: bool) -> str {
+    if member {
+        if saved is .Some(id) {
+            if is_known_colour_id(id) {
+                return id.clone()
+            }
+        }
+    }
+    FREE_SECONDARY_ID
+}
+
+/// Hex overrides the legacy accent/secondary ids migrate to
+/// (`AppearanceService.MigrateLegacy`): the colour's hex when it is
+/// known and not the free default for that slot, else `None` (no
+/// override written). Feed both into the settings migration.
+pub struct LegacyColourHexes {
+    pub primary: Option<str>
+    pub secondary: Option<str>
+}
+
+pub fn legacy_colour_hexes(accent_id: Option<str>, secondary_id: Option<str>) -> LegacyColourHexes {
+    let primary: Option<str> = .None
+    if accent_id is .Some(id) {
+        if id != FREE_ACCENT_ID {
+            if find_colour(id) is .Some(colour) {
+                primary = .Some(colour.hex.clone())
+            }
+        }
+    }
+    let secondary: Option<str> = .None
+    if secondary_id is .Some(id) {
+        if id != FREE_SECONDARY_ID {
+            if find_colour(id) is .Some(colour) {
+                secondary = .Some(colour.hex.clone())
+            }
+        }
+    }
+    LegacyColourHexes { primary: primary, secondary: secondary }
+}
+
+/// True when `id` is a known variant of `section`
+/// (`PageLayoutCatalog.Known`); "auto" is not a variant.
+pub fn is_known_page_variant(section: str, id: str) -> bool {
+    for candidate in page_sections() {
+        if candidate.id == section {
+            for option in candidate.options {
+                if option.id == id {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+    false
+}
+
+/// Variant a section shows on automatic for a shell layout
+/// (`PageLayoutCatalog.DefaultFor`); "" for an unknown section.
+pub fn page_variant_default(section: str, layout_id: str) -> str {
+    match (layout_id, section) {
+        ("theater", "home") => return "featured"
+        ("theater", "library") => return "compact"
+        ("theater", "instance") => return "immersive"
+        ("compact", "home") => return "compact"
+        ("compact", "explore") => return "compact"
+        ("compact", "library") => return "compact"
+        _ => {}
+    }
+    for candidate in page_sections() {
+        if candidate.id == section {
+            return candidate.options[0].id.clone()
+        }
+    }
+    ""
+}
+
+/// Variant actually shown (`PageLayoutService.Effective`): members get
+/// their saved known variant or the layout default; non-members always
+/// get the free (classic-layout) default. `saved` is the stored
+/// pageLayouts value for "<layout>/<section>", if any.
+pub fn effective_page_variant(
+    section: str,
+    layout_id: str,
+    saved: Option<str>,
+    member: bool,
+) -> str {
+    if !member {
+        return page_variant_default(section, FREE_LAYOUT_ID)
+    }
+    if saved is .Some(id) {
+        if is_known_page_variant(section, id) {
+            return id.clone()
+        }
+    }
+    page_variant_default(section, layout_id)
+}
+
+test "appearance catalog counts match dotnet" {
+    assert appearance_styles().len() == 26
+    assert appearance_layouts().len() == 9
+    assert appearance_colours().len() == 11
+    assert appearance_presets().len() == 16
+    assert page_sections().len() == 6
+    // Free choices are the first catalog entries, as in .NET.
+    assert appearance_styles()[0].id == FREE_STYLE_ID
+    assert appearance_layouts()[0].id == FREE_LAYOUT_ID
+    assert appearance_colours()[0].id == FREE_ACCENT_ID
+    assert appearance_colours()[1].id == FREE_SECONDARY_ID
+    // No duplicate ids in any catalog.
+    for i in 0..appearance_styles().len() {
+        for j in i + 1..appearance_styles().len() {
+            assert appearance_styles()[i].id != appearance_styles()[j].id
+        }
+    }
+    for i in 0..appearance_layouts().len() {
+        for j in i + 1..appearance_layouts().len() {
+            assert appearance_layouts()[i].id != appearance_layouts()[j].id
+        }
+    }
+}
+
+test "appearance catalog spot values" {
+    let classic = find_style("classic")
+    assert classic is .Some(_)
+    if classic is .Some(style) {
+        assert style.background == "#0B0B0E"
+        assert style.primary == "#1B90FF"
+        assert style.secondary == "#14B8A6"
+        assert style.effect == "none"
+        assert style.radius_tenths == 10
+        assert style.skin.motif is .None
+    }
+    if find_style("neon") is .Some(style) {
+        assert style.primary == "#FF28D2"
+        assert style.skin.fill == "Glass"
+        assert style.skin.border == "Neon"
+        assert style.skin.shadow == "Glow"
+        assert style.skin.motif == .Some("neon")
+        assert style.font == .Some("geometric")
+    } else {
+        assert false
+    }
+    if find_colour("rosegold") is .Some(colour) {
+        assert colour.hex == "#E8A598"
+        assert colour.name_key == "String_BluAccentRoseGold"
+    } else {
+        assert false
+    }
+    if find_layout("theater") is .Some(layout) {
+        assert layout.name_en == "Theater"
+    } else {
+        assert false
+    }
+    if find_preset("bloodash") is .Some(preset) {
+        assert preset.primary == "#C81824"
+        assert preset.secondary == "#78787E"
+    } else {
+        assert false
+    }
+    assert find_style("bigpicture") is .None
+    assert find_layout("bigpicture") is .None
+    assert !is_known_style_id("Classic")
+}
+
+test "appearance blu gate and effective ids" {
+    assert !style_requires_blu("classic")
+    assert style_requires_blu("neon")
+    assert !style_requires_blu("from-the-future")
+    assert !layout_requires_blu("classic")
+    assert layout_requires_blu("theater")
+    assert !accent_requires_blu("blue")
+    assert accent_requires_blu("pink")
+    assert !secondary_requires_blu("aqua")
+    assert secondary_requires_blu("blue")
+    // Members keep saved choices; non-members and unknown ids get free.
+    assert effective_style_id(.Some("neon"), true) == "neon"
+    assert effective_style_id(.Some("neon"), false) == "classic"
+    assert effective_style_id(.Some("nope"), true) == "classic"
+    assert effective_style_id(.None, true) == "classic"
+    assert effective_layout_id(.Some("theater"), true) == "theater"
+    assert effective_layout_id(.Some("theater"), false) == "classic"
+    assert effective_accent_id(.Some("pink"), true) == "pink"
+    assert effective_accent_id(.Some("pink"), false) == "blue"
+    assert effective_secondary_id(.Some("pink"), true) == "pink"
+    assert effective_secondary_id(.None, true) == "aqua"
+}
+
+test "appearance legacy colour migration hexes" {
+    let migrated = legacy_colour_hexes(.Some("pink"), .Some("gold"))
+    assert migrated.primary == .Some("#F472B6")
+    assert migrated.secondary == .Some("#FACC15")
+    // Free defaults and unknown ids write no override.
+    let free = legacy_colour_hexes(.Some("blue"), .Some("aqua"))
+    assert free.primary is .None
+    assert free.secondary is .None
+    let unknown = legacy_colour_hexes(.Some("nope"), .None)
+    assert unknown.primary is .None
+    assert unknown.secondary is .None
+}
+
+test "appearance page variants" {
+    assert is_known_page_variant("library", "grid") == false
+    assert is_known_page_variant("explore", "grid")
+    assert is_known_page_variant("bigpicture", "dock")
+    assert !is_known_page_variant("home", "auto")
+    assert !is_known_page_variant("nope", "panel")
+    assert page_variant_default("home", "classic") == "panel"
+    assert page_variant_default("home", "theater") == "featured"
+    assert page_variant_default("library", "compact") == "compact"
+    assert page_variant_default("instance", "theater") == "immersive"
+    assert page_variant_default("nope", "classic") == ""
+    assert effective_page_variant("home", "theater", .Some("compact"), true) == "compact"
+    assert effective_page_variant("home", "theater", .Some("auto"), true) == "featured"
+    assert effective_page_variant("home", "theater", .Some("compact"), false) == "panel"
+    assert effective_page_variant("library", "classic", .None, false) == "compact"
+}

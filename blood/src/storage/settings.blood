@@ -6,9 +6,10 @@
 /// Absent fields take the `AppSettings` initializer defaults. Secret
 /// fields (`defaultApiKey`, `modApiKeys.*`) are reduced to "configured"
 /// booleans during parsing: their values are never stored in the record,
-/// so no later code can print them. Read-only: the migrations
-/// `AppSettingsService.LoadSettings` performs (legacy domain, layout ids,
-/// bundled-key removal) are not applied and nothing is rewritten.
+/// so no later code can print them. Writing (below) patches spans over
+/// the original text so secrets and unknown fields survive byte for
+/// byte; the `LoadSettings` migrations are a pure transform the caller
+/// applies and persists only when they changed something.
 namespace bluestar.storage
 
 /// Per-style colour overrides (`StyleColourOverride`).
@@ -368,6 +369,1022 @@ pub fn load_settings(path: str) -> SettingsLoad needs { std.sys.Fs } {
     }
 }
 
+// Writing `settings.json`. Two shapes, mirroring what
+// `AppSettingsService.SaveAsync` emits (System.Text.Json, camelCase,
+// `WriteIndented`, nulls included, record declaration order, no
+// trailing newline):
+//
+// - `serialize_settings`: a complete fresh document from the record.
+//   Secrets cannot appear (the record only has configured flags):
+//   `defaultApiKey` writes the `"YOUR-API-KEY"` placeholder when not
+//   configured and `null` when configured-but-unknown, and
+//   `modApiKeys` writes `null`, or an all-null object when any mod
+//   flag is set. Empty `styleColours`/`pageLayouts` write `null`
+//   (the record cannot tell null from an empty dictionary; null is
+//   the `AppSettings` default).
+// - `patch_settings_json`: byte-preserving span patch over the
+//   original text, like the instance.json writer. Only fields whose
+//   value changed are replaced (or inserted when absent); secrets,
+//   unknown fields, formatting and escapes of everything else stay
+//   byte for byte. Clearing a configured flag writes `null` over the
+//   secret span; setting one without a value is an error — use
+//   `apply_settings_secret` + `patch_settings_secret_json`, which
+//   carry the value separately from the record.
+
+priv fn settings_opt_json(value: Option<str>) -> str {
+    match value {
+        .Some(text) => dotnet_json_string(text)
+        .None => "null"
+    }
+}
+
+priv fn settings_bool_json(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+/// `lastCommunitySyncUtc` in System.Text.Json DateTimeOffset shape:
+/// fractional digits trimmed of trailing zeros (omitted when zero),
+/// numeric offset. Unparseable text is written as stored.
+priv fn settings_timestamp_json(value: Option<str>) -> str {
+    if value is .None {
+        return "null"
+    }
+    let text = value ?? ""
+    if parse_timestamp(text) is .Some(parts) {
+        let fraction = parts.fraction.clone()
+        loop {
+            if fraction.len() == 0 || fraction.byte(fraction.len() - 1) != 48 {
+                break
+            }
+            fraction = fraction[0..fraction.len() - 1].clone()
+        }
+        let fraction_text = if fraction.len() == 0 { "" } else { ".${fraction}" }
+        return dotnet_json_string(
+            "${pad4(parts.year)}-${pad2(parts.month)}-${pad2(parts.day)}T${pad2(parts.hour)}:${pad2(parts.minute)}:${pad2(parts.second)}${fraction_text}${offset_text(parts.offset_minutes)}",
+        )
+    }
+    dotnet_json_string(text)
+}
+
+/// `styleColours` object at field indent `indent` ("  " at top level),
+/// or `null` when empty.
+priv fn style_colours_json(pairs: Vec<StyleColourPair>, indent: str) -> str {
+    if pairs.len() == 0 {
+        return "null"
+    }
+    let lines: Vec<str> = ["{"]
+    for i in 0..pairs.len() {
+        let comma = if i + 1 < pairs.len() { "," } else { "" }
+        let colours = pairs[i].colours.clone()
+        lines.push("${indent}  ${dotnet_json_string(pairs[i].style_id)}: {")
+        lines.push("${indent}    \"primary\": ${settings_opt_json(colours.primary)},")
+        lines.push("${indent}    \"secondary\": ${settings_opt_json(colours.secondary)},")
+        lines.push("${indent}    \"background\": ${settings_opt_json(colours.background)},")
+        lines.push("${indent}    \"surface\": ${settings_opt_json(colours.surface)}")
+        lines.push("${indent}  }${comma}")
+    }
+    lines.push("${indent}}")
+    std.text.join(lines, "\n")
+}
+
+/// String dictionary object at field indent `indent`; `null` when
+/// `null_when_empty` and there are no entries, else `{}`.
+priv fn settings_str_map_json(pairs: Vec<StrPair>, indent: str, null_when_empty: bool) -> str {
+    if pairs.len() == 0 {
+        return if null_when_empty { "null" } else { "{}" }
+    }
+    let lines: Vec<str> = ["{"]
+    for i in 0..pairs.len() {
+        let comma = if i + 1 < pairs.len() { "," } else { "" }
+        lines.push(
+            "${indent}  ${dotnet_json_string(pairs[i].key)}: ${dotnet_json_string(pairs[i].value)}${comma}",
+        )
+    }
+    lines.push("${indent}}")
+    std.text.join(lines, "\n")
+}
+
+/// `compat` object at field indent `indent`, or `null`.
+priv fn settings_compat_json(compat: Option<CompatRecord>, indent: str) -> str {
+    if compat is .None {
+        return "null"
+    }
+    let record = compat ?? default_compat()
+    let lines: Vec<str> = [
+        "{",
+        "${indent}  \"strategy\": ${record.strategy_code},",
+        "${indent}  \"runner\": ${settings_opt_json(record.runner)},",
+        "${indent}  \"extraEnvironment\": ${settings_str_map_json(record.extra_environment, "${indent}  ", false)},",
+        "${indent}  \"extraDllOverrides\": ${settings_opt_json(record.extra_dll_overrides)}",
+        "${indent}}",
+    ]
+    std.text.join(lines, "\n")
+}
+
+priv fn any_mod_key_configured(settings: SettingsRecord) -> bool {
+    settings.curseforge_key_configured || settings.nexusmods_key_configured
+        || settings.modio_key_configured || settings.thunderstore_key_configured
+        || settings.modio_api_url_configured
+}
+
+/// `modApiKeys` object at field indent `indent` with every value null
+/// except `field` (a JSON key), which takes `raw_value`. Used for a
+/// fresh document (field "" = all null) and when a secret patch has to
+/// create the object.
+priv fn mod_api_keys_json(indent: str, field: str, raw_value: str) -> str {
+    let keys: Vec<str> = ["curseForge", "nexusMods", "modIo", "thunderstore", "modIoApiUrl"]
+    let lines: Vec<str> = ["{"]
+    for i in 0..keys.len() {
+        let comma = if i + 1 < keys.len() { "," } else { "" }
+        let value = if keys[i] == field { raw_value } else { "null" }
+        lines.push("${indent}  \"${keys[i]}\": ${value}${comma}")
+    }
+    lines.push("${indent}}")
+    std.text.join(lines, "\n")
+}
+
+/// Complete `settings.json` document for `settings`, byte-shaped like
+/// `AppSettingsService.SaveAsync` (see the module note above for the
+/// secret and empty-dictionary rules). No trailing newline.
+pub fn serialize_settings(settings: SettingsRecord) -> str {
+    let indent = "  "
+    let default_api_key = if settings.default_api_key_configured {
+        "null"
+    } else {
+        "\"YOUR-API-KEY\""
+    }
+    let mod_api_keys = if any_mod_key_configured(settings) {
+        mod_api_keys_json(indent, "", "null")
+    } else {
+        "null"
+    }
+    let lines: Vec<str> = [
+        "{",
+        "  \"language\": ${settings_opt_json(settings.language)},",
+        "  \"accentId\": ${settings_opt_json(settings.accent_id)},",
+        "  \"secondaryColorId\": ${settings_opt_json(settings.secondary_color_id)},",
+        "  \"styleId\": ${settings_opt_json(settings.style_id)},",
+        "  \"layoutId\": ${settings_opt_json(settings.layout_id)},",
+        "  \"styleColours\": ${style_colours_json(settings.style_colours, indent)},",
+        "  \"pageLayouts\": ${settings_str_map_json(settings.page_layouts, indent, true)},",
+        "  \"animationsEnabled\": ${settings_bool_json(settings.animations_enabled)},",
+        "  \"lastInstallDirectory\": ${settings_opt_json(settings.last_install_directory)},",
+        "  \"defaultDownloadDirectory\": ${settings_opt_json(settings.default_download_directory)},",
+        "  \"deleteDepotsAfterInstall\": ${settings_bool_json(settings.delete_depots_after_install)},",
+        "  \"maxDownloadSpeedKbps\": ${settings.max_download_speed_kbps},",
+        "  \"downloadScheduleEnabled\": ${settings_bool_json(settings.download_schedule_enabled)},",
+        "  \"downloadScheduleStartMinute\": ${settings.download_schedule_start_minute},",
+        "  \"downloadScheduleEndMinute\": ${settings.download_schedule_end_minute},",
+        "  \"pauseDownloadsWhilePlaying\": ${settings_bool_json(settings.pause_downloads_while_playing)},",
+        "  \"postDownloadPowerAction\": ${settings_opt_json(settings.post_download_power_action)},",
+        "  \"showNsfwContent\": ${settings_bool_json(settings.show_nsfw_content)},",
+        "  \"showDrmContent\": ${settings_bool_json(settings.show_drm_content)},",
+        "  \"exploreGridView\": ${settings_bool_json(settings.explore_grid_view)},",
+        "  \"checkSystemRequirementsOnStartup\": ${settings_bool_json(settings.check_system_requirements_on_startup)},",
+        "  \"enableAdvancedBuildOptions\": ${settings_bool_json(settings.enable_advanced_build_options)},",
+        "  \"enableDebugSystem\": ${settings_bool_json(settings.enable_debug_system)},",
+        "  \"enableBigPicture\": ${settings_bool_json(settings.enable_big_picture)},",
+        "  \"enableRequirementsComparison\": ${settings_bool_json(settings.enable_requirements_comparison)},",
+        "  \"hasAcceptedImportDlcsDisclaimer\": ${settings_bool_json(settings.has_accepted_import_dlcs_disclaimer)},",
+        "  \"enableCommunityTelemetry\": ${settings_bool_json(settings.enable_community_telemetry)},",
+        "  \"catalogManifestUrl\": ${settings_opt_json(settings.catalog_manifest_url)},",
+        "  \"lastCommunitySyncUtc\": ${settings_timestamp_json(settings.last_community_sync_utc)},",
+        "  \"compat\": ${settings_compat_json(settings.compat, indent)},",
+        "  \"defaultExploreSort\": ${settings_opt_json(settings.default_explore_sort)},",
+        "  \"defaultExploreSortDescending\": ${settings_bool_json(settings.default_explore_sort_descending)},",
+        "  \"defaultExploreStoreList\": ${settings_opt_json(settings.default_explore_store_list)},",
+        "  \"defaultApiUrl\": ${settings_opt_json(settings.default_api_url)},",
+        "  \"defaultApiKey\": ${default_api_key},",
+        "  \"hideForceDlcWarning\": ${settings_bool_json(settings.hide_force_dlc_warning)},",
+        "  \"instancesColumnCount\": ${settings.instances_column_count},",
+        "  \"downloadServerCellId\": ${settings.download_server_cell_id},",
+        "  \"modApiKeys\": ${mod_api_keys}",
+        "}",
+    ]
+    std.text.join(lines, "\n")
+}
+
+priv struct SettingsFieldChange {
+    key: str
+    raw: str
+    changed: bool
+}
+
+priv fn push_settings_change(
+    mut changes: Vec<SettingsFieldChange>,
+    key: str,
+    raw: str,
+    changed: bool,
+) {
+    changes.push(SettingsFieldChange { key: key.clone(), raw: raw.clone(), changed: changed })
+}
+
+priv fn opt_str_eq(a: Option<str>, b: Option<str>) -> bool {
+    if a is .None && b is .None {
+        return true
+    }
+    if a is .Some(left) && b is .Some(right) {
+        return left == right
+    }
+    false
+}
+
+priv fn str_pairs_eq(a: Vec<StrPair>, b: Vec<StrPair>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].key != b[i].key || a[i].value != b[i].value {
+            return false
+        }
+    }
+    true
+}
+
+priv fn style_colours_eq(a: Vec<StyleColourPair>, b: Vec<StyleColourPair>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let left = a[i].colours.clone()
+        let right = b[i].colours.clone()
+        if a[i].style_id != b[i].style_id
+            || !opt_str_eq(left.primary, right.primary)
+            || !opt_str_eq(left.secondary, right.secondary)
+            || !opt_str_eq(left.background, right.background)
+            || !opt_str_eq(left.surface, right.surface) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn compat_eq(a: Option<CompatRecord>, b: Option<CompatRecord>) -> bool {
+    if a is .None && b is .None {
+        return true
+    }
+    if a is .Some(left) && b is .Some(right) {
+        return left.strategy_code == right.strategy_code
+            && opt_str_eq(left.runner, right.runner)
+            && str_pairs_eq(left.extra_environment, right.extra_environment)
+            && opt_str_eq(left.extra_dll_overrides, right.extra_dll_overrides)
+    }
+    false
+}
+
+/// One insertion edit adding every missing field after the root `{`,
+/// in record order, shaped like the object around it (indented line
+/// per field, or a compact prefix). Existing fields keep their place,
+/// so inserted fields do not land in .NET declaration order relative
+/// to them; that is the byte-preserving trade-off.
+priv fn settings_missing_fields_edit(
+    text: str,
+    root: u64,
+    missing: Vec<SettingsFieldChange>,
+) -> TextEdit {
+    let first_key_at = skip_ws(text, root + 1)
+    let indent: Option<str> = .None
+    let scan = root + 1
+    loop {
+        if scan >= first_key_at {
+            break
+        }
+        if text.byte(scan) == 10 {
+            indent = .Some(text[scan + 1..first_key_at].clone())
+        }
+        scan += 1
+    }
+    if first_key_at < text.len() && text.byte(first_key_at) == 125 {
+        // Empty object: fields only, no trailing comma.
+        let parts: Vec<str> = []
+        for change in missing {
+            parts.push("\"${change.key}\": ${change.raw}")
+        }
+        return TextEdit {
+            start: root + 1,
+            end: root + 1,
+            replacement: std.text.join(parts, ", "),
+        }
+    }
+    let replacement = ""
+    match indent {
+        .Some(pad) => {
+            for change in missing {
+                replacement = "${replacement}\n${pad}\"${change.key}\": ${change.raw},"
+            }
+        }
+        .None => {
+            for change in missing {
+                replacement = "${replacement}\"${change.key}\": ${change.raw}, "
+            }
+        }
+    }
+    TextEdit { start: root + 1, end: root + 1, replacement: replacement }
+}
+
+/// Patches `original` so it reads as `settings`, preserving every
+/// untouched byte (secrets, unknown fields, formatting). Fields whose
+/// value did not change keep their original span even when the
+/// record's encoding would differ (escapes, dictionary order inside
+/// an unchanged object, a timestamp's stored shape). A configured
+/// flag going true without a secret value is an error; going false
+/// nulls the stored secret. An empty object has nothing to preserve
+/// and serializes fresh in .NET order.
+pub fn patch_settings_json(
+    original: str,
+    settings: SettingsRecord,
+) -> str fails { StorageError } {
+    let old = parse_settings(original)?
+    if settings.default_api_key_configured && !old.default_api_key_configured {
+        fail storage_error(
+            "settings.json: 'defaultApiKey' became configured but its value is not in the record; write it with a secret patch",
+        )
+    }
+    if settings.curseforge_key_configured && !old.curseforge_key_configured {
+        fail storage_error(
+            "settings.json: 'modApiKeys.curseForge' became configured but its value is not in the record; write it with a secret patch",
+        )
+    }
+    if settings.nexusmods_key_configured && !old.nexusmods_key_configured {
+        fail storage_error(
+            "settings.json: 'modApiKeys.nexusMods' became configured but its value is not in the record; write it with a secret patch",
+        )
+    }
+    if settings.modio_key_configured && !old.modio_key_configured {
+        fail storage_error(
+            "settings.json: 'modApiKeys.modIo' became configured but its value is not in the record; write it with a secret patch",
+        )
+    }
+    if settings.thunderstore_key_configured && !old.thunderstore_key_configured {
+        fail storage_error(
+            "settings.json: 'modApiKeys.thunderstore' became configured but its value is not in the record; write it with a secret patch",
+        )
+    }
+    if settings.modio_api_url_configured && !old.modio_api_url_configured {
+        fail storage_error(
+            "settings.json: 'modApiKeys.modIoApiUrl' became configured but its value is not in the record; write it with a secret patch",
+        )
+    }
+    let root = skip_ws(original, 0)
+    let fields = object_fields(original, root)?
+    if fields.len() == 0 {
+        return serialize_settings(settings)
+    }
+    let indent = "  "
+    let changes: Vec<SettingsFieldChange> = []
+    push_settings_change(mut changes, "language", settings_opt_json(settings.language),
+        !opt_str_eq(old.language, settings.language))
+    push_settings_change(mut changes, "accentId", settings_opt_json(settings.accent_id),
+        !opt_str_eq(old.accent_id, settings.accent_id))
+    push_settings_change(mut changes, "secondaryColorId",
+        settings_opt_json(settings.secondary_color_id),
+        !opt_str_eq(old.secondary_color_id, settings.secondary_color_id))
+    push_settings_change(mut changes, "styleId", settings_opt_json(settings.style_id),
+        !opt_str_eq(old.style_id, settings.style_id))
+    push_settings_change(mut changes, "layoutId", settings_opt_json(settings.layout_id),
+        !opt_str_eq(old.layout_id, settings.layout_id))
+    push_settings_change(mut changes, "styleColours",
+        style_colours_json(settings.style_colours, indent),
+        !style_colours_eq(old.style_colours, settings.style_colours))
+    push_settings_change(mut changes, "pageLayouts",
+        settings_str_map_json(settings.page_layouts, indent, true),
+        !str_pairs_eq(old.page_layouts, settings.page_layouts))
+    push_settings_change(mut changes, "animationsEnabled",
+        settings_bool_json(settings.animations_enabled),
+        old.animations_enabled != settings.animations_enabled)
+    push_settings_change(mut changes, "lastInstallDirectory",
+        settings_opt_json(settings.last_install_directory),
+        !opt_str_eq(old.last_install_directory, settings.last_install_directory))
+    push_settings_change(mut changes, "defaultDownloadDirectory",
+        settings_opt_json(settings.default_download_directory),
+        !opt_str_eq(old.default_download_directory, settings.default_download_directory))
+    push_settings_change(mut changes, "deleteDepotsAfterInstall",
+        settings_bool_json(settings.delete_depots_after_install),
+        old.delete_depots_after_install != settings.delete_depots_after_install)
+    push_settings_change(mut changes, "maxDownloadSpeedKbps",
+        "${settings.max_download_speed_kbps}",
+        old.max_download_speed_kbps != settings.max_download_speed_kbps)
+    push_settings_change(mut changes, "downloadScheduleEnabled",
+        settings_bool_json(settings.download_schedule_enabled),
+        old.download_schedule_enabled != settings.download_schedule_enabled)
+    push_settings_change(mut changes, "downloadScheduleStartMinute",
+        "${settings.download_schedule_start_minute}",
+        old.download_schedule_start_minute != settings.download_schedule_start_minute)
+    push_settings_change(mut changes, "downloadScheduleEndMinute",
+        "${settings.download_schedule_end_minute}",
+        old.download_schedule_end_minute != settings.download_schedule_end_minute)
+    push_settings_change(mut changes, "pauseDownloadsWhilePlaying",
+        settings_bool_json(settings.pause_downloads_while_playing),
+        old.pause_downloads_while_playing != settings.pause_downloads_while_playing)
+    push_settings_change(mut changes, "postDownloadPowerAction",
+        settings_opt_json(settings.post_download_power_action),
+        !opt_str_eq(old.post_download_power_action, settings.post_download_power_action))
+    push_settings_change(mut changes, "showNsfwContent",
+        settings_bool_json(settings.show_nsfw_content),
+        old.show_nsfw_content != settings.show_nsfw_content)
+    push_settings_change(mut changes, "showDrmContent",
+        settings_bool_json(settings.show_drm_content),
+        old.show_drm_content != settings.show_drm_content)
+    push_settings_change(mut changes, "exploreGridView",
+        settings_bool_json(settings.explore_grid_view),
+        old.explore_grid_view != settings.explore_grid_view)
+    push_settings_change(mut changes, "checkSystemRequirementsOnStartup",
+        settings_bool_json(settings.check_system_requirements_on_startup),
+        old.check_system_requirements_on_startup != settings.check_system_requirements_on_startup)
+    push_settings_change(mut changes, "enableAdvancedBuildOptions",
+        settings_bool_json(settings.enable_advanced_build_options),
+        old.enable_advanced_build_options != settings.enable_advanced_build_options)
+    push_settings_change(mut changes, "enableDebugSystem",
+        settings_bool_json(settings.enable_debug_system),
+        old.enable_debug_system != settings.enable_debug_system)
+    push_settings_change(mut changes, "enableBigPicture",
+        settings_bool_json(settings.enable_big_picture),
+        old.enable_big_picture != settings.enable_big_picture)
+    push_settings_change(mut changes, "enableRequirementsComparison",
+        settings_bool_json(settings.enable_requirements_comparison),
+        old.enable_requirements_comparison != settings.enable_requirements_comparison)
+    push_settings_change(mut changes, "hasAcceptedImportDlcsDisclaimer",
+        settings_bool_json(settings.has_accepted_import_dlcs_disclaimer),
+        old.has_accepted_import_dlcs_disclaimer != settings.has_accepted_import_dlcs_disclaimer)
+    push_settings_change(mut changes, "enableCommunityTelemetry",
+        settings_bool_json(settings.enable_community_telemetry),
+        old.enable_community_telemetry != settings.enable_community_telemetry)
+    push_settings_change(mut changes, "catalogManifestUrl",
+        settings_opt_json(settings.catalog_manifest_url),
+        !opt_str_eq(old.catalog_manifest_url, settings.catalog_manifest_url))
+    push_settings_change(mut changes, "lastCommunitySyncUtc",
+        settings_timestamp_json(settings.last_community_sync_utc),
+        !opt_str_eq(old.last_community_sync_utc, settings.last_community_sync_utc))
+    push_settings_change(mut changes, "compat",
+        settings_compat_json(settings.compat, indent),
+        !compat_eq(old.compat, settings.compat))
+    push_settings_change(mut changes, "defaultExploreSort",
+        settings_opt_json(settings.default_explore_sort),
+        !opt_str_eq(old.default_explore_sort, settings.default_explore_sort))
+    push_settings_change(mut changes, "defaultExploreSortDescending",
+        settings_bool_json(settings.default_explore_sort_descending),
+        old.default_explore_sort_descending != settings.default_explore_sort_descending)
+    push_settings_change(mut changes, "defaultExploreStoreList",
+        settings_opt_json(settings.default_explore_store_list),
+        !opt_str_eq(old.default_explore_store_list, settings.default_explore_store_list))
+    push_settings_change(mut changes, "defaultApiUrl",
+        settings_opt_json(settings.default_api_url),
+        !opt_str_eq(old.default_api_url, settings.default_api_url))
+    // Secret clear only; an unchanged or still-configured key keeps its
+    // original span byte for byte.
+    push_settings_change(mut changes, "defaultApiKey", "null",
+        old.default_api_key_configured && !settings.default_api_key_configured)
+    push_settings_change(mut changes, "hideForceDlcWarning",
+        settings_bool_json(settings.hide_force_dlc_warning),
+        old.hide_force_dlc_warning != settings.hide_force_dlc_warning)
+    push_settings_change(mut changes, "instancesColumnCount",
+        "${settings.instances_column_count}",
+        old.instances_column_count != settings.instances_column_count)
+    push_settings_change(mut changes, "downloadServerCellId",
+        "${settings.download_server_cell_id}",
+        old.download_server_cell_id != settings.download_server_cell_id)
+
+    let edits: Vec<TextEdit> = []
+    let missing: Vec<SettingsFieldChange> = []
+    for change in changes {
+        if !change.changed {
+            continue
+        }
+        match find_field(fields, change.key) {
+            .Some(field) => edits.push(TextEdit {
+                start: field.value_start,
+                end: field.value_end,
+                replacement: change.raw.clone(),
+            })
+            .None => missing.push(change.clone())
+        }
+    }
+    // Cleared mod keys: null their spans inside `modApiKeys`, leaving
+    // the other stored keys untouched.
+    let cleared: Vec<str> = []
+    if old.curseforge_key_configured && !settings.curseforge_key_configured {
+        cleared.push("curseForge")
+    }
+    if old.nexusmods_key_configured && !settings.nexusmods_key_configured {
+        cleared.push("nexusMods")
+    }
+    if old.modio_key_configured && !settings.modio_key_configured {
+        cleared.push("modIo")
+    }
+    if old.thunderstore_key_configured && !settings.thunderstore_key_configured {
+        cleared.push("thunderstore")
+    }
+    if old.modio_api_url_configured && !settings.modio_api_url_configured {
+        cleared.push("modIoApiUrl")
+    }
+    if cleared.len() > 0 {
+        match find_field(fields.clone(), "modApiKeys") {
+            .Some(field) => {
+                if original.byte(field.value_start) == 123 {
+                    let subfields = object_fields(original, field.value_start)?
+                    for key in cleared {
+                        match find_field(subfields, key) {
+                            .Some(subfield) => edits.push(TextEdit {
+                                start: subfield.value_start,
+                                end: subfield.value_end,
+                                replacement: "null",
+                            })
+                            .None => {}
+                        }
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    if missing.len() > 0 {
+        edits.push(settings_missing_fields_edit(original, root, missing))
+    }
+    apply_edits(original, edits)
+}
+
+/// Which stored secret a `SettingsSecretPatch` writes. `ModIoApiUrl`
+/// is the per-account mod.io API path: not a key, but account-specific
+/// enough to travel the same never-logged path.
+@derive(Copy, Eq, Show)
+pub enum SettingsSecretField {
+    DefaultApiKey
+    CurseForge
+    NexusMods
+    ModIo
+    Thunderstore
+    ModIoApiUrl
+}
+
+/// A secret value on its way to disk, kept apart from the record.
+/// `value` is trimmed; `None` clears the stored secret. Never log,
+/// print or include this in CLI output or errors.
+pub struct SettingsSecretPatch {
+    pub field: SettingsSecretField
+    pub value: Option<str>
+}
+
+/// Record after a secret set/clear plus the patch that writes the
+/// value itself.
+pub struct SettingsSecretUpdate {
+    pub settings: SettingsRecord
+    pub patch: SettingsSecretPatch
+}
+
+/// Sets or clears one secret (`AppSettingsService.
+/// SetDefaultApiKeyAsync` for the default key: blank clears, the
+/// stored value is trimmed; mod keys have no .NET setter — they are
+/// read from the file, environment or bundle — so this is the
+/// internal write path for them, never a CLI argument). The record
+/// only gains the configured flag; the value rides in the patch.
+pub fn apply_settings_secret(
+    settings: SettingsRecord,
+    field: SettingsSecretField,
+    value: Option<str>,
+) -> SettingsSecretUpdate {
+    let trimmed: Option<str> = .None
+    if value is .Some(text) {
+        if text.trim().len() > 0 {
+            trimmed = .Some(text.trim().clone())
+        }
+    }
+    let updated = settings.clone()
+    match field {
+        .DefaultApiKey => updated.default_api_key_configured = api_key_configured(trimmed)
+        .CurseForge => updated.curseforge_key_configured = api_key_configured(trimmed)
+        .NexusMods => updated.nexusmods_key_configured = api_key_configured(trimmed)
+        .ModIo => updated.modio_key_configured = api_key_configured(trimmed)
+        .Thunderstore => updated.thunderstore_key_configured = api_key_configured(trimmed)
+        .ModIoApiUrl => updated.modio_api_url_configured = trimmed is .Some(_)
+    }
+    SettingsSecretUpdate {
+        settings: updated,
+        patch: SettingsSecretPatch { field: field, value: trimmed },
+    }
+}
+
+priv fn settings_secret_json_key(field: SettingsSecretField) -> str {
+    match field {
+        .DefaultApiKey => "defaultApiKey"
+        .CurseForge => "curseForge"
+        .NexusMods => "nexusMods"
+        .ModIo => "modIo"
+        .Thunderstore => "thunderstore"
+        .ModIoApiUrl => "modIoApiUrl"
+    }
+}
+
+/// Writes one secret patch into `original`, preserving every other
+/// byte. Creates `modApiKeys` (all-null but the patched field, .NET
+/// field order) when a mod secret is set and the object is absent or
+/// null; clearing an absent secret is the identity.
+pub fn patch_settings_secret_json(
+    original: str,
+    patch: SettingsSecretPatch,
+) -> str fails { StorageError } {
+    let _ = parse_settings(original)?
+    let root = skip_ws(original, 0)
+    let fields = object_fields(original, root)?
+    let raw = settings_opt_json(patch.value)
+    if patch.field is .DefaultApiKey {
+        match find_field(fields.clone(), "defaultApiKey") {
+            .Some(field) => {
+                return apply_edits(original, [TextEdit {
+                    start: field.value_start,
+                    end: field.value_end,
+                    replacement: raw,
+                }])
+            }
+            .None => {
+                if patch.value is .None {
+                    return original.clone()
+                }
+                return apply_edits(original, [
+                    settings_missing_fields_edit(original, root, [
+                        SettingsFieldChange { key: "defaultApiKey", raw: raw, changed: true },
+                    ]),
+                ])
+            }
+        }
+    }
+    let key = settings_secret_json_key(patch.field)
+    match find_field(fields.clone(), "modApiKeys") {
+        .Some(field) => {
+            if original.byte(field.value_start) == 123 {
+                let subfields = object_fields(original, field.value_start)?
+                match find_field(subfields, key) {
+                    .Some(subfield) => apply_edits(original, [TextEdit {
+                        start: subfield.value_start,
+                        end: subfield.value_end,
+                        replacement: raw,
+                    }])
+                    .None => {
+                        if patch.value is .None {
+                            return original.clone()
+                        }
+                        apply_edits(original, [
+                            settings_missing_fields_edit(original, field.value_start, [
+                                SettingsFieldChange { key: key, raw: raw, changed: true },
+                            ]),
+                        ])
+                    }
+                }
+            } else {
+                // `modApiKeys: null` (or another non-object the reader
+                // already rejected): replace with a fresh object.
+                if patch.value is .None {
+                    return original.clone()
+                }
+                apply_edits(original, [TextEdit {
+                    start: field.value_start,
+                    end: field.value_end,
+                    replacement: mod_api_keys_json("  ", key, raw),
+                }])
+            }
+        }
+        .None => {
+            if patch.value is .None {
+                return original.clone()
+            }
+            apply_edits(original, [
+                settings_missing_fields_edit(original, root, [
+                    SettingsFieldChange {
+                        key: "modApiKeys",
+                        raw: mod_api_keys_json("  ", key, raw),
+                        changed: true,
+                    },
+                ]),
+            ])
+        }
+    }
+}
+
+/// The document to write for `settings`: patch over `original` when
+/// there is one (applying the secret patch first, so a newly
+/// configured flag has its value on disk before the record patch
+/// checks it), else a fresh serialization with the secret patched in.
+pub fn save_settings_json(
+    original: Option<str>,
+    settings: SettingsRecord,
+    secret_patch: Option<SettingsSecretPatch>,
+) -> str fails { StorageError } {
+    match original {
+        .Some(text) => {
+            let with_secret = text.clone()
+            if secret_patch is .Some(patch) {
+                with_secret = patch_settings_secret_json(with_secret, patch)?
+            }
+            patch_settings_json(with_secret, settings)?
+        }
+        .None => {
+            let fresh = serialize_settings(settings)
+            match secret_patch {
+                .Some(patch) => patch_settings_secret_json(fresh, patch)?
+                .None => fresh
+            }
+        }
+    }
+}
+
+/// Persists `settings` to `path` atomically (`<path>.tmp` + rename,
+/// like `SaveAsync`): patch over the existing file when present,
+/// fresh document when missing. A corrupt existing file is an error
+/// and is left untouched — .NET recovers to defaults and overwrites
+/// on the next save, but that would silently destroy stored secrets
+/// and unknown fields, so the caller decides. Returns the record as
+/// re-read from the written text.
+pub fn persist_settings(
+    path: str,
+    settings: SettingsRecord,
+    secret_patch: Option<SettingsSecretPatch>,
+) -> SettingsRecord needs { std.sys.Fs } fails { StorageError } {
+    let found = true
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: _ } => {
+            if kind is .NotFound {
+                found = false
+                ""
+            } else {
+                fail storage_error("${path}: cannot read: ${kind}")
+            }
+        }
+        std.Malformed { .. } => {
+            fail storage_error("${path}: not valid UTF-8; refusing to overwrite")
+        }
+    }
+    let original: Option<str> = if found { .Some(text) } else { .None }
+    let document = save_settings_json(original, settings, secret_patch)?
+    let tmp_path = "${path}.tmp"
+    match (try std.sys.write_text(tmp_path, document)) {
+        .Ok(_) => {}
+        .Err(error) => fail storage_error("${tmp_path}: cannot write: ${error}")
+    }
+    match (try std.sys.Fs.rename(tmp_path, path)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            match (try std.sys.Fs.remove(tmp_path)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            fail storage_error("${path}: cannot replace: ${error}")
+        }
+    }
+    parse_settings(document)?
+}
+
+/// Result of the pure `LoadSettings` migrations: the migrated record
+/// and whether anything changed (`.NET` rewrites the file only then).
+pub struct SettingsMigration {
+    pub settings: SettingsRecord
+    pub changed: bool
+}
+
+priv fn replace_case_insensitive(text: str, needle: str, replacement: str) -> str {
+    let lower = std.text.ascii_lower_str(text)
+    let needle_lower = std.text.ascii_lower_str(needle)
+    let out = ""
+    let at: u64 = 0
+    loop {
+        if at >= text.len() {
+            break
+        }
+        if at + needle.len() <= text.len()
+            && lower[at..at + needle.len()] == needle_lower {
+            out = "${out}${replacement}"
+            at += needle.len()
+        } else {
+            out = "${out}${text[at..at + 1]}"
+            at += 1
+        }
+    }
+    move out
+}
+
+/// The `LoadSettings` migrations as a pure transform:
+/// - legacy `depotbox.org` in `defaultApiUrl` becomes `depotbox.lol`
+///   (case-insensitive, every occurrence);
+/// - `layoutId` "bigpicture" (any case) becomes "theater", and
+///   `pageLayouts` keys "bigpicture/<section>" become
+///   "theater/<section>" (case-insensitive prefix; on collision the
+///   later entry wins, keeping the first key's casing, like the
+///   .NET `OrdinalIgnoreCase` dictionary);
+/// - the bundled-key removal: `stored_key_is_bundled` is computed by
+///   the caller (trimmed stored `defaultApiKey` equals the trimmed
+///   bundled key, which must be a real key) so neither secret enters
+///   the record; when true the configured flag clears and the writer
+///   nulls the stored span.
+pub fn migrate_settings(
+    settings: SettingsRecord,
+    stored_key_is_bundled: bool,
+) -> SettingsMigration {
+    let migrated = settings.clone()
+    let changed = false
+    if migrated.default_api_url is .Some(url) {
+        if std.text.ascii_lower_str(url).contains("depotbox.org") {
+            migrated.default_api_url =
+                .Some(replace_case_insensitive(url, "depotbox.org", "depotbox.lol"))
+            changed = true
+        }
+    }
+    if stored_key_is_bundled && migrated.default_api_key_configured {
+        migrated.default_api_key_configured = false
+        changed = true
+    }
+    if migrated.layout_id is .Some(layout) {
+        if std.text.ascii_lower_str(layout) == "bigpicture" {
+            migrated.layout_id = .Some("theater")
+            changed = true
+        }
+    }
+    let has_legacy_keys = false
+    for pair in migrated.page_layouts {
+        if std.text.ascii_lower_str(pair.key).starts_with("bigpicture/") {
+            has_legacy_keys = true
+        }
+    }
+    if has_legacy_keys {
+        let pairs: Vec<StrPair> = []
+        for pair in migrated.page_layouts {
+            let key = pair.key.clone()
+            if std.text.ascii_lower_str(key).starts_with("bigpicture/") {
+                key = "theater/${key[11..key.len()]}"
+            }
+            let replaced = false
+            for i in 0..pairs.len() {
+                if std.text.ascii_lower_str(pairs[i].key)
+                    == std.text.ascii_lower_str(key) {
+                    pairs[i].value = pair.value.clone()
+                    replaced = true
+                }
+            }
+            if !replaced {
+                pairs.push(StrPair { key: key, value: pair.value.clone() })
+            }
+        }
+        migrated.page_layouts = pairs
+        changed = true
+    }
+    SettingsMigration { settings: migrated, changed: changed }
+}
+
+/// `MigratePageLayoutsAsync`: plain "section" keys move to
+/// "<distribution>/section"; a key already in the target form wins
+/// over a plain one regardless of order. No plain keys, no change.
+pub fn migrate_page_layout_sections(
+    settings: SettingsRecord,
+    distribution_id: str,
+) -> SettingsMigration {
+    let has_plain = false
+    for pair in settings.page_layouts {
+        if !pair.key.contains("/") {
+            has_plain = true
+        }
+    }
+    if !has_plain {
+        return SettingsMigration { settings: settings.clone(), changed: false }
+    }
+    let migrated = settings.clone()
+    let pairs: Vec<StrPair> = []
+    for pair in migrated.page_layouts {
+        let key = if pair.key.contains("/") {
+            pair.key.clone()
+        } else {
+            "${distribution_id}/${pair.key}"
+        }
+        let existing: Option<u64> = .None
+        for i in 0..pairs.len() {
+            if pairs[i].key == key {
+                existing = .Some(i)
+            }
+        }
+        match existing {
+            .Some(index) => {
+                if pair.key.contains("/") {
+                    pairs[index].value = pair.value.clone()
+                }
+            }
+            .None => pairs.push(StrPair { key: key, value: pair.value.clone() })
+        }
+    }
+    migrated.page_layouts = pairs
+    SettingsMigration { settings: migrated, changed: true }
+}
+
+/// `MigrateLegacyColours`: the legacy accent/secondary ids become
+/// colour overrides of the saved style (default "classic") where that
+/// slot has no override yet, then the ids clear. `primary_hex` /
+/// `secondary_hex` are the resolved catalogue hexes (`None` for the
+/// free default or an unknown id — see appearance's
+/// `legacy_colour_hexes`). An override left empty is removed, like
+/// `SetStyleColoursAsync`. No legacy ids, no change.
+pub fn migrate_legacy_colours(
+    settings: SettingsRecord,
+    primary_hex: Option<str>,
+    secondary_hex: Option<str>,
+) -> SettingsMigration {
+    if settings.accent_id is .None && settings.secondary_color_id is .None {
+        return SettingsMigration { settings: settings.clone(), changed: false }
+    }
+    let migrated = settings.clone()
+    let style = migrated.style_id.clone() ?? "classic"
+    let colours = StyleColourRecord {
+        primary: .None,
+        secondary: .None,
+        background: .None,
+        surface: .None,
+    }
+    for pair in migrated.style_colours {
+        if pair.style_id == style {
+            colours = pair.colours.clone()
+        }
+    }
+    if colours.primary is .None {
+        colours.primary = primary_hex.clone()
+    }
+    if colours.secondary is .None {
+        colours.secondary = secondary_hex.clone()
+    }
+    let pairs: Vec<StyleColourPair> = []
+    for pair in migrated.style_colours {
+        if pair.style_id != style {
+            pairs.push(pair.clone())
+        }
+    }
+    if colours.primary is .Some(_) || colours.secondary is .Some(_)
+        || colours.background is .Some(_) || colours.surface is .Some(_) {
+        pairs.push(StyleColourPair { style_id: style, colours: colours })
+    }
+    migrated.style_colours = pairs
+    migrated.accent_id = .None
+    migrated.secondary_color_id = .None
+    SettingsMigration { settings: migrated, changed: true }
+}
+
+/// `settings set` failure, shaped like the CLI's `CliException`:
+/// stable `code` ("invalid_argument" / "unknown_setting") and the
+/// exact .NET message. The offending value is only echoed for the
+/// boolean keys, exactly as .NET does; secret keys are not accepted
+/// here at all (whitelist), so no secret can reach an error.
+pub struct SettingsSetError {
+    pub code: str
+    pub message: str
+}
+
+/// `settings set` success: the updated record plus the normalized key
+/// and the value as given, for the CLI's `Set {key} = {value}.` line
+/// and its `{"key": ..., "value": ...}` data.
+pub struct SettingsSetResult {
+    pub settings: SettingsRecord
+    pub key: str
+    pub value: str
+}
+
+priv fn parse_settings_bool(value: str) -> bool fails { SettingsSetError } {
+    match std.text.ascii_lower_str(value) {
+        "true" | "on" | "yes" | "1" => true
+        "false" | "off" | "no" | "0" => false
+        _ => fail SettingsSetError {
+            code: "invalid_argument",
+            message: "'${value}' is not a boolean (true/false).",
+        }
+    }
+}
+
+/// `settings set <key> <value>` as a pure function
+/// (`BlueStarCli.SettingsSetAsync`): the key is lowercased, the value
+/// is taken as given (the CLI joins the remaining positionals with
+/// spaces). Whitelist only — language, download-dir (sets both the
+/// default download and last install directory, like
+/// `SetDefaultDownloadDirectoryAsync`), delete-depots-after-install,
+/// show-nsfw, show-drm, explore-grid-view. API keys are deliberately
+/// absent: .NET sets them in the GUI, never via argv.
+pub fn apply_settings_set(
+    settings: SettingsRecord,
+    key: str,
+    value: str,
+) -> SettingsSetResult fails { SettingsSetError } {
+    let normalized = std.text.ascii_lower_str(key)
+    let updated = settings.clone()
+    match normalized {
+        "language" => updated.language = .Some(value.clone())
+        "download-dir" => {
+            updated.default_download_directory = .Some(value.clone())
+            updated.last_install_directory = .Some(value.clone())
+        }
+        "delete-depots-after-install" =>
+            updated.delete_depots_after_install = parse_settings_bool(value)?
+        "show-nsfw" => updated.show_nsfw_content = parse_settings_bool(value)?
+        "show-drm" => updated.show_drm_content = parse_settings_bool(value)?
+        "explore-grid-view" => updated.explore_grid_view = parse_settings_bool(value)?
+        _ => fail SettingsSetError {
+            code: "unknown_setting",
+            message: "Unknown setting '${normalized}'. Valid: language, download-dir, delete-depots-after-install, show-nsfw, show-drm, explore-grid-view.",
+        }
+    }
+    SettingsSetResult { settings: updated, key: normalized, value: value.clone() }
+}
+
+
 test "parses the settings fixture written by dotnet" {
     let settings = parse_settings(bluestar.storage.fixtures.SETTINGS_JSON)?
     assert settings.language == .Some("es")
@@ -460,5 +1477,287 @@ test "load_settings falls back to defaults like the dotnet service" {
         let loaded = load_settings("/data/settings.json")
         assert loaded.source is .Loaded
         assert loaded.settings.language == .Some("es")
+    }
+}
+
+test "settings writer serializes defaults in dotnet shape" {
+    let expected = """
+{
+  "language": null,
+  "accentId": null,
+  "secondaryColorId": null,
+  "styleId": null,
+  "layoutId": null,
+  "styleColours": null,
+  "pageLayouts": null,
+  "animationsEnabled": true,
+  "lastInstallDirectory": null,
+  "defaultDownloadDirectory": null,
+  "deleteDepotsAfterInstall": true,
+  "maxDownloadSpeedKbps": 0,
+  "downloadScheduleEnabled": false,
+  "downloadScheduleStartMinute": 0,
+  "downloadScheduleEndMinute": 360,
+  "pauseDownloadsWhilePlaying": true,
+  "postDownloadPowerAction": "none",
+  "showNsfwContent": false,
+  "showDrmContent": true,
+  "exploreGridView": true,
+  "checkSystemRequirementsOnStartup": true,
+  "enableAdvancedBuildOptions": false,
+  "enableDebugSystem": false,
+  "enableBigPicture": true,
+  "enableRequirementsComparison": true,
+  "hasAcceptedImportDlcsDisclaimer": false,
+  "enableCommunityTelemetry": false,
+  "catalogManifestUrl": null,
+  "lastCommunitySyncUtc": null,
+  "compat": null,
+  "defaultExploreSort": "Reviews",
+  "defaultExploreSortDescending": true,
+  "defaultExploreStoreList": "popularnew",
+  "defaultApiUrl": "https://depotbox.lol",
+  "defaultApiKey": "YOUR-API-KEY",
+  "hideForceDlcWarning": false,
+  "instancesColumnCount": 0,
+  "downloadServerCellId": 0,
+  "modApiKeys": null
+}
+"""
+    assert serialize_settings(default_settings()) == expected
+    // And it reads back as the defaults.
+    let reread = parse_settings(expected)?
+    assert settings_language(reread) == "en"
+    assert !reread.default_api_key_configured
+}
+
+test "settings patch round-trips the dotnet fixture byte for byte" {
+    let fixture = bluestar.storage.fixtures.SETTINGS_JSON
+    let settings = parse_settings(fixture)?
+    // Unchanged record: identity, secrets and escapes included.
+    assert patch_settings_json(fixture, settings)? == fixture
+    // Fresh serialization keeps the shape but cannot carry secrets.
+    let fresh = serialize_settings(settings)
+    assert !fresh.contains("FIXTURE-FAKE")
+    assert fresh.contains("\"defaultApiKey\": null")
+    assert fresh.contains("\"curseForge\": null")
+    assert fresh.contains("\"lastCommunitySyncUtc\": \"2026-12-28T08:00:00\\u002B00:00\"")
+    let reread = parse_settings(fresh)?
+    assert reread.language == .Some("es")
+    assert !reread.default_api_key_configured
+    assert !reread.curseforge_key_configured
+}
+
+test "settings patch preserves secrets and unknown fields" {
+    let original = """
+{
+  "language": "en",
+  "futureSetting": {"nested": [1, 2]},
+  "defaultApiKey": "FIXTURE-FAKE-KEY",
+  "modApiKeys": {
+    "curseForge": "FIXTURE-FAKE-CF",
+    "nexusMods": null,
+    "modIo": null,
+    "thunderstore": null,
+    "modIoApiUrl": null
+  },
+  "showNsfwContent": false
+}
+"""
+    let settings = parse_settings(original)?
+    settings.language = .Some("es")
+    settings.show_nsfw_content = true
+    settings.instances_column_count = 3
+    let patched = patch_settings_json(original, settings)?
+    assert patched.contains("\"language\": \"es\"")
+    assert patched.contains("\"showNsfwContent\": true")
+    // Inserted after the opening brace, indented like the document.
+    assert patched.contains("{\n  \"instancesColumnCount\": 3,\n  \"language\": \"es\"")
+    // Untouched bytes: secret and unknown field.
+    assert patched.contains("\"defaultApiKey\": \"FIXTURE-FAKE-KEY\"")
+    assert patched.contains("\"futureSetting\": {\"nested\": [1, 2]}")
+    assert patched.contains("\"curseForge\": \"FIXTURE-FAKE-CF\"")
+    assert patched.ends_with("}")
+    let reread = parse_settings(patched)?
+    assert reread.language == .Some("es")
+    assert reread.default_api_key_configured
+    assert reread.curseforge_key_configured
+    assert reread.instances_column_count == 3
+}
+
+test "settings patch clears secrets and refuses valueless sets" {
+    let fixture = bluestar.storage.fixtures.SETTINGS_JSON
+    let settings = parse_settings(fixture)?
+    settings.default_api_key_configured = false
+    settings.curseforge_key_configured = false
+    let patched = patch_settings_json(fixture, settings)?
+    assert patched.contains("\"defaultApiKey\": null")
+    assert patched.contains("\"curseForge\": null")
+    // The other stored secrets stay byte for byte.
+    assert patched.contains("\"modIo\": \"FIXTURE-FAKE-MODIO-KEY\"")
+    assert patched.contains("\"modIoApiUrl\": \"https://example.invalid/modio\"")
+    // Setting a flag without the value is an error, never a guess.
+    let bare = parse_settings("{}")?
+    bare.default_api_key_configured = true
+    assert (try patch_settings_json("{\"language\": \"es\"}", bare)).is_err()
+    bare.default_api_key_configured = false
+    bare.modio_key_configured = true
+    assert (try patch_settings_json("{\"language\": \"es\"}", bare)).is_err()
+    // Empty object serializes fresh in .NET order.
+    let fresh = patch_settings_json("{}", parse_settings("{}")?)?
+    assert fresh == serialize_settings(default_settings())
+}
+
+test "settings secret patch writes values apart from the record" {
+    let settings = parse_settings("{}")?
+    let update = apply_settings_secret(settings, .DefaultApiKey, .Some("  FIXTURE-FAKE-NEW  "))
+    assert update.settings.default_api_key_configured
+    assert update.patch.value == .Some("FIXTURE-FAKE-NEW")
+    let document = save_settings_json(.None, update.settings, .Some(update.patch))?
+    assert document.contains("\"defaultApiKey\": \"FIXTURE-FAKE-NEW\"")
+    assert parse_settings(document)?.default_api_key_configured
+    // Blank clears, like SetDefaultApiKeyAsync.
+    let cleared = apply_settings_secret(update.settings, .DefaultApiKey, .Some("   "))
+    assert !cleared.settings.default_api_key_configured
+    assert cleared.patch.value is .None
+    let cleared_doc = save_settings_json(.Some(document), cleared.settings, .Some(cleared.patch))?
+    assert cleared_doc.contains("\"defaultApiKey\": null")
+    assert !cleared_doc.contains("FIXTURE-FAKE-NEW")
+    // Placeholder counts as not configured.
+    let placeholder = apply_settings_secret(settings, .CurseForge, .Some("YOUR-API-KEY"))
+    assert !placeholder.settings.curseforge_key_configured
+    // Mod secret creates the object in .NET field order.
+    let mod_update = apply_settings_secret(settings, .NexusMods, .Some("FIXTURE-FAKE-NEXUS"))
+    let mod_doc = save_settings_json(.Some("{\"language\": \"es\"}"),
+        mod_update.settings, .Some(mod_update.patch.clone()))?
+    assert mod_doc.contains("\"nexusMods\": \"FIXTURE-FAKE-NEXUS\"")
+    assert mod_doc.contains("\"curseForge\": null")
+    assert parse_settings(mod_doc)?.nexusmods_key_configured
+    // Clearing an absent secret is the identity.
+    let noop = apply_settings_secret(settings, .Thunderstore, .None)
+    assert patch_settings_secret_json("{\"language\": \"es\"}", noop.patch)?
+        == "{\"language\": \"es\"}"
+    // Secret into an empty object stays valid JSON.
+    let empty_doc = patch_settings_secret_json("{}", mod_update.patch)?
+    assert parse_settings(empty_doc)?.nexusmods_key_configured
+}
+
+test "settings migrations match LoadSettings" {
+    let legacy = parse_settings(
+        "{\"defaultApiUrl\": \"https://DEPOTBOX.ORG/api\", \"layoutId\": \"BigPicture\", \"pageLayouts\": {\"bigpicture/home\": \"featured\", \"theater/home\": \"panel\", \"classic/library\": \"list\"}, \"defaultApiKey\": \"FIXTURE-FAKE-BUNDLED\"}",
+    )?
+    let migrated = migrate_settings(legacy, true)
+    assert migrated.changed
+    assert migrated.settings.default_api_url == .Some("https://depotbox.lol/api")
+    assert migrated.settings.layout_id == .Some("theater")
+    assert !migrated.settings.default_api_key_configured
+    // bigpicture/home -> theater/home, later theater/home wins in place.
+    assert migrated.settings.page_layouts.len() == 2
+    assert migrated.settings.page_layouts[0].key == "theater/home"
+    assert migrated.settings.page_layouts[0].value == "panel"
+    assert migrated.settings.page_layouts[1].key == "classic/library"
+    // Nothing to migrate: unchanged, bundled flag alone does not clear
+    // an unconfigured key.
+    let current = parse_settings(bluestar.storage.fixtures.SETTINGS_JSON)?
+    let untouched = migrate_settings(current, false)
+    assert !untouched.changed
+    assert untouched.settings.default_api_key_configured
+    let no_key = migrate_settings(parse_settings("{}")?, true)
+    assert !no_key.changed
+}
+
+test "settings page layout and legacy colour migrations" {
+    let plain = parse_settings(
+        "{\"pageLayouts\": {\"home\": \"featured\", \"classic/home\": \"panel\", \"library\": \"list\"}}",
+    )?
+    let moved = migrate_page_layout_sections(plain, "classic")
+    assert moved.changed
+    assert moved.settings.page_layouts.len() == 2
+    assert moved.settings.page_layouts[0].key == "classic/home"
+    assert moved.settings.page_layouts[0].value == "panel"
+    assert moved.settings.page_layouts[1].key == "classic/library"
+    let already = migrate_page_layout_sections(moved.settings, "classic")
+    assert !already.changed
+
+    let legacy = parse_settings(
+        "{\"styleId\": \"neon\", \"accentId\": \"pink\", \"secondaryColorId\": \"gold\", \"styleColours\": {\"neon\": {\"primary\": \"#111111\", \"secondary\": null, \"background\": null, \"surface\": null}}}",
+    )?
+    let colours = migrate_legacy_colours(legacy, .Some("#F472B6"), .Some("#FACC15"))
+    assert colours.changed
+    assert colours.settings.accent_id is .None
+    assert colours.settings.secondary_color_id is .None
+    assert colours.settings.style_colours.len() == 1
+    // Existing override wins; the empty slot takes the legacy hex.
+    assert colours.settings.style_colours[0].colours.primary == .Some("#111111")
+    assert colours.settings.style_colours[0].colours.secondary == .Some("#FACC15")
+    let none = migrate_legacy_colours(parse_settings("{}")?, .None, .None)
+    assert !none.changed
+}
+
+test "settings set validation matches the dotnet cli" {
+    let settings = default_settings()
+    let language = apply_settings_set(settings, "LANGUAGE", "es")?
+    assert language.key == "language"
+    assert language.value == "es"
+    assert language.settings.language == .Some("es")
+    let dir = apply_settings_set(settings, "download-dir", "/data/my games")?
+    assert dir.settings.default_download_directory == .Some("/data/my games")
+    assert dir.settings.last_install_directory == .Some("/data/my games")
+    for spelling in ["true", "on", "yes", "1", "TRUE"] {
+        assert apply_settings_set(settings, "show-nsfw", spelling)?.settings.show_nsfw_content
+    }
+    for spelling in ["false", "off", "no", "0", "Off"] {
+        assert !apply_settings_set(settings, "show-drm", spelling)?.settings.show_drm_content
+    }
+    assert apply_settings_set(settings, "delete-depots-after-install", "no")?
+        .settings.delete_depots_after_install == false
+    assert apply_settings_set(settings, "explore-grid-view", "off")?
+        .settings.explore_grid_view == false
+    // Boolean error echoes the value, exactly like .NET.
+    match (try apply_settings_set(settings, "show-nsfw", "maybe")) {
+        .Ok(_) => assert false
+        .Err(error) => {
+            assert error.code == "invalid_argument"
+            assert error.message == "'maybe' is not a boolean (true/false)."
+        }
+    }
+    // Secrets and everything else are unknown settings, never echoed
+    // beyond the lowercased key.
+    match (try apply_settings_set(settings, "api-key", "FIXTURE-FAKE")) {
+        .Ok(_) => assert false
+        .Err(error) => {
+            assert error.code == "unknown_setting"
+            assert !error.message.contains("FIXTURE-FAKE")
+            assert error.message.contains("Unknown setting 'api-key'. Valid: language")
+        }
+    }
+}
+
+test "persist_settings writes atomically and preserves the file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        // Missing file: fresh document plus the secret patch.
+        let update = apply_settings_secret(default_settings(), .DefaultApiKey,
+            .Some("FIXTURE-FAKE-PERSIST"))
+        let saved = persist_settings("/data/settings.json", update.settings, .Some(update.patch))?
+        assert saved.default_api_key_configured
+        assert !(std.sys.Fs.exists("/data/settings.json.tmp")?)
+        let text = std.sys.Fs.read_text("/data/settings.json")?
+        assert text.contains("\"defaultApiKey\": \"FIXTURE-FAKE-PERSIST\"")
+        // Existing file: patch preserves the secret and unknown fields.
+        std.sys.write_text("/data/settings.json",
+            "{\"language\": \"en\", \"futureSetting\": true, \"defaultApiKey\": \"FIXTURE-FAKE-KEEP\"}")?
+        let current = load_settings("/data/settings.json").settings
+        let changed = apply_settings_set(current, "language", "es")?.settings
+        let reread = persist_settings("/data/settings.json", changed, .None)?
+        assert reread.language == .Some("es")
+        assert reread.default_api_key_configured
+        let patched = std.sys.Fs.read_text("/data/settings.json")?
+        assert patched.contains("\"futureSetting\": true")
+        assert patched.contains("\"defaultApiKey\": \"FIXTURE-FAKE-KEEP\"")
+        // Corrupt file: error, original untouched.
+        std.sys.write_text("/data/settings.json", "{corrupt")?
+        assert (try persist_settings("/data/settings.json", changed, .None)).is_err()
+        assert std.sys.Fs.read_text("/data/settings.json")? == "{corrupt"
     }
 }

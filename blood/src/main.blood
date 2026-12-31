@@ -253,14 +253,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
     let instances: Option<Vec<bluestar.storage.GameInstanceRecord>> = .None
     let instances_error: Option<str> = .None
     let settings: Option<bluestar.storage.SettingsRecord> = .None
+    let settings_path: Option<str> = .None
     if app_data is .Some(dir) {
         let instances_root = bluestar.platform.join_path(os, dir, "instances")
         match (try bluestar.storage.load_instances(instances_root, separator)) {
             .Ok(load) => instances = .Some(load.instances)
             .Err(error) => instances_error = .Some(error.message)
         }
-        let settings_path = bluestar.platform.join_path(os, dir, "settings.json")
-        settings = .Some(bluestar.storage.load_settings(settings_path).settings)
+        let path = bluestar.platform.join_path(os, dir, "settings.json")
+        settings_path = .Some(path.clone())
+        settings = .Some(bluestar.storage.load_settings(path).settings)
     }
     let catalog_path: Option<str> = .None
     let catalog_count: Option<i64> = .None
@@ -409,6 +411,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         proton_script: proton_script,
         wineserver: wineserver,
         compat_prefix_root: compat_prefix_root,
+        settings_path: settings_path,
     }
     // HTTP wiring for `downloads start` (direct archives). The runner
     // itself enforces the DirectHttp URL rule (HTTPS anywhere, plain
