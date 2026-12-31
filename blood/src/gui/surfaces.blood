@@ -1,0 +1,1960 @@
+/// Superficies del shell GUI (vía P): command palette, popups/menús
+/// dropdown, flyout de tareas activas, banner de actualización y
+/// grupos de biblioteca de sesión. Módulo Elm puro estilo
+/// dialogs/home: `State`/`Msg`/`Effect`/`on`/`draw`, sin Fs, red,
+/// reloj ni procesos. El host/Home alimenta snapshots (ítems de la
+/// palette, entradas de menú, tareas, banner, instancias) y ejecuta
+/// los efectos; acá solo vive la máquina de estados y el render con
+/// overlay propio sobre `GuiTheme` (sin `ui.kit.dialog`).
+///
+/// Honestidad de efectos: lo que resuelve esta superficie (elegir en
+/// la palette/menú, guardar/borrar un grupo de sesión, descartar el
+/// banner con «más tarde») sale `ok=true`; lo que debe ejecutar el
+/// host (cancelar una tarea, instalar la actualización, borrar una
+/// entrada de menú que no es un grupo local) sale `ok=false` con
+/// `code="host_required"`, nunca éxito falso.
+///
+/// Decisiones nombradas:
+/// - Grupos de sesión sin persistencia ni BLU: viven en `State.groups`
+///   y mueren con el proceso; persistirlos es del host si algún día
+///   se pide. `MenuDelete` sobre el menú de grupos borra el grupo
+///   local si `delete_id` (o `id`) coincide con su nombre, limpia el
+///   filtro si era el activo y retira la entrada del menú, para que
+///   la superficie sea autónoma; cualquier otro borrado es efecto
+///   `host_required` y el menú queda abierto para que el coordinador
+///   refresque o cierre.
+/// - En `LibraryFilter` el menú queda abierto al elegir: dentro de
+///   una sección (entradas tras un header `section`) la elección es
+///   radio (se desmarcan las demás de la sección); sin sección
+///   previa alterna `checked`. La entrada `clear_filters` cierra.
+/// - `group_contains` con filtro inexistente devuelve `true`, como
+///   el `TryGetValue` del WPF: un filtro huérfano no esconde nada.
+/// - `SetUpdate` con banner nuevo limpia `dismissed`/`after`; con
+///   `None` limpia todo. «Después de las descargas» sin descargas
+///   equivale a instalar ahora (efecto host, banner visible).
+/// - El render no carga `image_url` ni dibuja `icon_key` (sin red ni
+///   assets en este módulo); el color `color_hex` sí tiñe el punto
+///   de la fila. Los anclajes son aproximados (palette arriba
+///   centrada ~622pt, menú arriba a la derecha, tareas abajo a la
+///   derecha) porque el host no pasa la geometría del botón origen.
+namespace bluestar.gui.surfaces
+
+
+/// Acción que el host ejecuta al elegir un ítem de la palette.
+@derive(Eq)
+pub enum PaletteAction {
+    Nav { screen: str }
+    OpenInstance { id: str }
+    ExploreSearch { query: str }
+    BigPicture
+    PauseDownloads
+}
+
+/// Un ítem de la command palette, snapshot que arma el host.
+@derive(Eq)
+pub struct PaletteItem {
+    pub id: str = ""
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub category: str = ""
+    pub icon_key: str = ""
+    pub color_hex: str = ""
+    pub image_url: str = ""
+    pub action: PaletteAction = .Nav { screen: "" }
+}
+
+/// Familia de popup/menú dropdown del shell.
+@derive(Copy, Eq, Show)
+pub enum MenuKind {
+    Import
+    LibrarySort
+    LibraryGroup
+    LibraryFilter
+    ModsSort
+    Colour
+}
+
+/// Id estable de un `MenuKind`, para `Effect.menu_kind`.
+pub fn menu_kind_id(kind: MenuKind) -> str {
+    match kind {
+        .Import => "import"
+        .LibrarySort => "library_sort"
+        .LibraryGroup => "library_group"
+        .LibraryFilter => "library_filter"
+        .ModsSort => "mods_sort"
+        .Colour => "colour"
+    }
+}
+
+/// Una entrada de menú. `section` no vacío la convierte en header
+/// de sección no seleccionable; `delete_id` no vacío muestra el
+/// botón de borrar (grupos, colores) y es el valor del efecto
+/// `menu_delete`.
+@derive(Eq)
+pub struct MenuEntry {
+    pub id: str = ""
+    pub label: str = ""
+    pub detail: str = ""
+    pub checked: bool = false
+    pub enabled: bool = true
+    pub destructive: bool = false
+    pub section: str = ""
+    pub delete_id: str = ""
+}
+
+/// Una tarea en segundo plano del flyout. `percent_x10` es el
+/// porcentaje en décimas (425 = 42,5%); puede venir fuera de
+/// 0..1000 y se clampea al mostrar/promediar.
+@derive(Eq)
+pub struct TaskItem {
+    pub id: str = ""
+    pub title: str = ""
+    pub step: str = ""
+    pub percent_x10: i64 = 0
+    pub can_cancel: bool = true
+    pub active: bool = true
+}
+
+/// Banner de actualización disponible, snapshot del host.
+@derive(Eq)
+pub struct UpdateBanner {
+    pub version: str = ""
+    pub tooltip: str = ""
+    pub has_downloads: bool = false
+}
+
+/// Grupo de biblioteca de sesión: nombre + ids de instancias.
+pub struct Group {
+    pub name: str = ""
+    pub instance_ids: Vec<str> = []
+}
+
+/// Instancia elegible al crear un grupo.
+@derive(Eq)
+pub struct GroupInstance {
+    pub id: str = ""
+    pub name: str = ""
+}
+
+/// Resultado honesto del último mensaje, para que el padre/host lo
+/// interprete (patrón `last_effect` de dialogs). `palette_action`
+/// lleva la acción elegida; `menu_kind` el id del menú;
+/// `group_name` el grupo afectado.
+pub struct Effect {
+    pub kind: str = "none"
+    pub value: str = ""
+    pub confirmed: bool = false
+    pub ok: bool = true
+    pub code: str = "none"
+    pub message: str = ""
+    pub palette_action: Option<PaletteAction> = .None
+    pub menu_kind: str = ""
+    pub group_name: str = ""
+}
+
+@derive(Eq)
+pub enum Msg {
+    OpenPalette { items: Vec<PaletteItem> }
+    PaletteQuery { value: str }
+    PaletteMove { delta: i64 }
+    PaletteExecuteSelected
+    PaletteExecute { index: u64 }
+    ClosePalette
+    ToggleMenu { kind: MenuKind, entries: Vec<MenuEntry> }
+    MenuMove { delta: i64 }
+    MenuPick { index: u64 }
+    MenuDelete { index: u64 }
+    CloseMenu
+    SetTasks { tasks: Vec<TaskItem> }
+    ToggleTasks
+    CloseTasks
+    CancelTask { id: str }
+    SetUpdate { banner: Option<UpdateBanner> }
+    BannerInstallNow
+    BannerAfterDownloads
+    BannerLater
+    OpenCreateGroup { instances: Vec<GroupInstance> }
+    GroupNameChanged { value: str }
+    ToggleGroupInstance { id: str }
+    SaveGroup
+    CancelCreateGroup
+    SelectGroup { name: str }
+    DeleteGroup { name: str }
+    ClearGroupFilter
+}
+
+pub struct State {
+    pub strings: bluestar.i18n.localization.StringTable =
+        bluestar.i18n.localization.StringTable { keys: [], en: [], es: [] }
+    pub language: str = "en"
+    pub theme: bluestar.gui.library.GuiTheme = bluestar.gui.library.resolve_theme(
+        bluestar.storage.default_settings(),
+        false,
+    )
+    pub palette_open: bool = false
+    pub palette_query: str = ""
+    pub palette_items: Vec<PaletteItem> = []
+    pub palette_selected: i64 = -1
+    pub menu: Option<MenuKind> = .None
+    pub menu_entries: Vec<MenuEntry> = []
+    pub menu_highlight: i64 = -1
+    pub tasks_open: bool = false
+    pub tasks: Vec<TaskItem> = []
+    pub banner: Option<UpdateBanner> = .None
+    pub banner_dismissed: bool = false
+    pub banner_after_downloads: bool = false
+    pub groups: Vec<Group> = []
+    pub group_filter: Option<str> = .None
+    pub group_draft_open: bool = false
+    pub group_draft_name: str = ""
+    pub group_draft_instances: Vec<GroupInstance> = []
+    pub group_draft_selected: Vec<str> = []
+    pub last_effect: Effect = Effect {}
+}
+
+pub fn new_state(
+    strings: bluestar.i18n.localization.StringTable,
+    language: str,
+    theme: bluestar.gui.library.GuiTheme,
+) -> State {
+    State {
+        strings: strings.clone(),
+        language: bluestar.i18n.localization.normalize_language(language),
+        theme: theme.clone(),
+    }
+}
+
+/// Estado demo/test con tabla real cargada.
+pub fn fixture_state(language: str) -> State {
+    new_state(
+        bluestar.i18n.localization.load(),
+        language,
+        bluestar.gui.library.resolve_theme(bluestar.storage.default_settings(), false),
+    )
+}
+
+/// Sincroniza strings/idioma/tema desde el shell sin tocar el
+/// estado de las superficies.
+pub fn sync_shell(
+    mut s: State,
+    strings: bluestar.i18n.localization.StringTable,
+    language: str,
+    theme: bluestar.gui.library.GuiTheme,
+) {
+    s.strings = strings.clone()
+    s.language = bluestar.i18n.localization.normalize_language(language)
+    s.theme = theme.clone()
+}
+
+priv fn t_or(s: State, key: str, fallback: str) -> str {
+    s.strings.text_or(s.language, key, fallback)
+}
+
+/// Fallback bilingüe para textos sin clave i18n.
+priv fn fb(s: State, en: str, es: str) -> str {
+    if s.language == "es" { es.clone() } else { en.clone() }
+}
+
+/// ¿Hay alguna superficie abierta que deba gatear el fondo?
+pub fn is_open(s: State) -> bool {
+    s.palette_open || s.menu is .Some(_) || s.tasks_open || s.group_draft_open
+}
+
+
+// ---------- Command palette: scoring y resultados ----------
+
+priv struct ScoredItem {
+    item: PaletteItem = PaletteItem {}
+    score: u64 = 0
+    index: u64 = 0
+}
+
+/// Orden estable: score descendente, empate por orden original.
+priv fn compare_scored(a: ScoredItem, b: ScoredItem) -> Ordering {
+    if a.score > b.score {
+        return .Less
+    }
+    if a.score < b.score {
+        return .Greater
+    }
+    if a.index < b.index {
+        return .Less
+    }
+    if a.index > b.index {
+        return .Greater
+    }
+    .Equal
+}
+
+/// ¿`needle` es subsecuencia de `hay`? (ambos ya en minúscula ASCII)
+priv fn is_subsequence(needle: str, hay: str) -> bool {
+    let pos: u64 = 0
+    for i in 0..hay.len() {
+        if pos < needle.len() && hay.byte(i) == needle.byte(pos) {
+            pos += 1
+        }
+    }
+    pos >= needle.len()
+}
+
+/// Score WPF: título exacto 1000, prefijo 500, contiene 250,
+/// subtítulo contiene 120, categoría contiene 80, subsecuencia
+/// fuzzy del título 40. Case-insensitive ASCII, gana el mayor.
+priv fn score_item(item: PaletteItem, query_lower: str) -> u64 {
+    let title = std.text.ascii_lower_str(item.title)
+    if title == query_lower {
+        return 1000
+    }
+    if title.starts_with(query_lower) {
+        return 500
+    }
+    if title.contains(query_lower) {
+        return 250
+    }
+    if std.text.ascii_lower_str(item.subtitle).contains(query_lower) {
+        return 120
+    }
+    if std.text.ascii_lower_str(item.category).contains(query_lower) {
+        return 80
+    }
+    if is_subsequence(query_lower, title) {
+        return 40
+    }
+    0
+}
+
+/// Ítem sintético «buscar en Explorar» que cierra la lista cuando
+/// hay query, fuera del top 12.
+priv fn explore_item(s: State, query: str) -> PaletteItem {
+    let template = t_or(s, "String_PaletteSearchExploreFmt", "Search Explore for \"{0}\"")
+    PaletteItem {
+        id: "explore_search",
+        title: template.replace("{0}", query),
+        subtitle: t_or(s, "String_PaletteSearchCatalogDesc", "Open catalog search results"),
+        category: t_or(s, "String_NavExplore", "Explore"),
+        icon_key: "explore",
+        action: .ExploreSearch { query: query.clone() },
+    }
+}
+
+/// Resultados visibles: sin query, los primeros 12 del snapshot;
+/// con query, los que puntúan ordenados (top 12) más el ítem de
+/// Explorar al final.
+pub fn results(s: State) -> Vec<PaletteItem> {
+    let query = s.palette_query.trim()
+    let out: Vec<PaletteItem> = []
+    if query.len() == 0 {
+        for i in 0..s.palette_items.len() {
+            if out.len() < 12 {
+                out.push(s.palette_items[i].clone())
+            }
+        }
+        return out
+    }
+    let needle = std.text.ascii_lower_str(query)
+    let scored: Vec<ScoredItem> = []
+    for i in 0..s.palette_items.len() {
+        let score = score_item(s.palette_items[i].clone(), needle)
+        if score > 0 {
+            scored.push(ScoredItem {
+                item: s.palette_items[i].clone(),
+                score: score,
+                index: i,
+            })
+        }
+    }
+    scored.sort_by(compare_scored)
+    for entry in scored {
+        if out.len() < 12 {
+            out.push(entry.item.clone())
+        }
+    }
+    out.push(explore_item(s, query))
+    out
+}
+
+// ---------- Tareas: estado derivado ----------
+
+priv fn active_tasks(s: State) -> Vec<TaskItem> {
+    let out: Vec<TaskItem> = []
+    for task in s.tasks {
+        if task.active {
+            out.push(task.clone())
+        }
+    }
+    out
+}
+
+priv fn clamp_x10(value: i64) -> u64 {
+    if value < 0 {
+        return 0
+    }
+    if value > 1000 {
+        return 1000
+    }
+    value.to_u64()
+}
+
+/// Promedio de las tareas activas en décimas de porcentaje,
+/// clampeado a 0..1000. Sin activas, 0.
+pub fn total_percent_x10(s: State) -> u64 {
+    let active = active_tasks(s)
+    if active.len() == 0 {
+        return 0
+    }
+    let sum: i64 = 0
+    for task in active {
+        // Clamp amplio por tarea solo para no desbordar la suma;
+        // el clamp de contrato es sobre el promedio.
+        let value = task.percent_x10
+        sum += if value < -100000 {
+            -100000
+        } else if value > 100000 {
+            100000
+        } else {
+            value
+        }
+    }
+    clamp_x10(sum / active.len().to_i64())
+}
+
+/// Texto de estado del botón/flyout de tareas, como el WPF:
+/// 0 = sin tareas, 1 = «{title} ({pct}%)», varias =
+/// «{n} tasks ({avg}%)» (sin localizar en el original).
+pub fn status_text(s: State) -> str {
+    let active = active_tasks(s)
+    if active.len() == 0 {
+        return t_or(s, "String_NoActiveTasks", "No active operations in progress.")
+    }
+    let pct = total_percent_x10(s) / 10
+    if active.len() == 1 {
+        return "${active[0].title} (${pct}%)"
+    }
+    "${active.len()} tasks (${pct}%)"
+}
+
+// ---------- Banner y grupos: consultas ----------
+
+pub fn banner_visible(s: State) -> bool {
+    s.banner is .Some(_) && !s.banner_dismissed
+}
+
+/// ¿La instancia pasa el filtro de grupo activo? Sin filtro,
+/// `true`; filtro inexistente, `true` (como el `TryGetValue` del
+/// WPF); si el grupo existe, membresía.
+pub fn group_contains(s: State, id: str) -> bool {
+    if s.group_filter is .Some(name) {
+        for group in s.groups {
+            if group.name == name {
+                for member in group.instance_ids {
+                    if member == id {
+                        return true
+                    }
+                }
+                return false
+            }
+        }
+        return true
+    }
+    true
+}
+
+priv fn contains_id(ids: Vec<str>, id: str) -> bool {
+    for existing in ids {
+        if existing == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Borra un grupo local y limpia el filtro si era el activo.
+/// Devuelve si existía.
+priv fn delete_group_local(mut s: State, name: str) -> bool {
+    let kept: Vec<Group> = []
+    let found = false
+    for group in s.groups {
+        if group.name == name {
+            found = true
+        } else {
+            kept.push(group.clone())
+        }
+    }
+    if found {
+        s.groups = kept
+        if s.group_filter is .Some(active) && active == name {
+            s.group_filter = .None
+        }
+    }
+    found
+}
+
+
+// ---------- Máquina de estados ----------
+
+priv fn wrap_index(value: i64, count: i64) -> i64 {
+    let rest = value % count
+    if rest < 0 { rest + count } else { rest }
+}
+
+priv fn execute_palette_at(mut s: State, index: u64) {
+    if !s.palette_open {
+        return
+    }
+    let visible = results(s)
+    if index >= visible.len() {
+        return
+    }
+    let item = visible[index].clone()
+    // Cierra primero; el efecto lleva la acción para el host.
+    s.palette_open = false
+    s.palette_selected = index.to_i64()
+    s.last_effect = Effect {
+        kind: "palette_action",
+        value: item.id.clone(),
+        confirmed: true,
+        ok: true,
+        code: "selected",
+        palette_action: .Some(item.action.clone()),
+    }
+}
+
+priv fn entry_selectable(entry: MenuEntry) -> bool {
+    entry.section.len() == 0 && entry.enabled
+}
+
+priv fn first_selectable(entries: Vec<MenuEntry>) -> i64 {
+    for i in 0..entries.len() {
+        if entry_selectable(entries[i].clone()) {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+/// Deja `menu_highlight` en una entrada seleccionable cercana a
+/// `preferred` (hacia adelante primero, luego hacia atrás).
+priv fn normalize_highlight(mut s: State, preferred: i64) {
+    let count = s.menu_entries.len().to_i64()
+    if count == 0 {
+        s.menu_highlight = -1
+        return
+    }
+    let start = if preferred < 0 {
+        0
+    } else if preferred >= count {
+        count - 1
+    } else {
+        preferred
+    }
+    let probe = start
+    loop {
+        if probe >= count {
+            break
+        }
+        if entry_selectable(s.menu_entries[probe.to_u64()].clone()) {
+            s.menu_highlight = probe
+            return
+        }
+        probe += 1
+    }
+    let probe = start
+    loop {
+        if probe < 0 {
+            break
+        }
+        if entry_selectable(s.menu_entries[probe.to_u64()].clone()) {
+            s.menu_highlight = probe
+            return
+        }
+        probe -= 1
+    }
+    s.menu_highlight = -1
+}
+
+/// Elección en `LibraryFilter` (menú abierto): radio dentro de la
+/// sección del header previo, toggle si no hay sección.
+priv fn apply_filter_pick(mut s: State, index: u64) {
+    let start: u64 = 0
+    let has_header = false
+    for i in 0..index {
+        if s.menu_entries[i].section.len() > 0 {
+            start = i + 1
+            has_header = true
+        }
+    }
+    if !has_header {
+        s.menu_entries[index].checked = !s.menu_entries[index].checked
+        return
+    }
+    let end = s.menu_entries.len()
+    for i in index + 1..s.menu_entries.len() {
+        if end == s.menu_entries.len() && s.menu_entries[i].section.len() > 0 {
+            end = i
+        }
+    }
+    for i in start..end {
+        if s.menu_entries[i].section.len() == 0 {
+            s.menu_entries[i].checked = i == index
+        }
+    }
+}
+
+priv fn pick_menu(mut s: State, index: u64) {
+    if s.menu is .Some(kind) {
+        if index >= s.menu_entries.len() {
+            return
+        }
+        let entry = s.menu_entries[index].clone()
+        if !entry_selectable(entry) {
+            return
+        }
+        s.menu_highlight = index.to_i64()
+        s.last_effect = Effect {
+            kind: "menu_pick",
+            value: entry.id.clone(),
+            confirmed: true,
+            ok: true,
+            code: "selected",
+            menu_kind: menu_kind_id(kind),
+            group_name: if kind == .LibraryGroup { entry.id.clone() } else { "" },
+        }
+        if kind == .LibraryFilter && entry.id != "clear_filters" {
+            apply_filter_pick(mut s, index)
+        } else {
+            s.menu = .None
+        }
+    }
+}
+
+priv fn delete_menu_entry(mut s: State, index: u64) {
+    if s.menu is .Some(kind) {
+        if index >= s.menu_entries.len() {
+            return
+        }
+        let entry = s.menu_entries[index].clone()
+        if entry.section.len() > 0 {
+            return
+        }
+        let value = if entry.delete_id.len() > 0 {
+            entry.delete_id.clone()
+        } else {
+            entry.id.clone()
+        }
+        // Grupo local: se borra acá y la superficie queda autónoma.
+        // Cualquier otro caso lo decide/ejecuta el host.
+        let deleted_local = false
+        if kind == .LibraryGroup {
+            deleted_local = delete_group_local(mut s, value)
+            if deleted_local {
+                let kept: Vec<MenuEntry> = []
+                for i in 0..s.menu_entries.len() {
+                    if i != index {
+                        kept.push(s.menu_entries[i].clone())
+                    }
+                }
+                s.menu_entries = kept
+                let preferred = if s.menu_highlight > index.to_i64() {
+                    s.menu_highlight - 1
+                } else {
+                    s.menu_highlight
+                }
+                normalize_highlight(mut s, preferred)
+            }
+        }
+        s.last_effect = Effect {
+            kind: "menu_delete",
+            value: value.clone(),
+            confirmed: true,
+            ok: deleted_local,
+            code: if deleted_local { "group_deleted" } else { "host_required" },
+            menu_kind: menu_kind_id(kind),
+            group_name: if kind == .LibraryGroup { value.clone() } else { "" },
+        }
+    }
+}
+
+priv fn banner_effect(mut s: State, kind: str, confirmed: bool, ok: bool, code: str) {
+    if s.banner is .Some(banner) {
+        s.last_effect = Effect {
+            kind: kind.clone(),
+            value: banner.version.clone(),
+            confirmed: confirmed,
+            ok: ok,
+            code: code.clone(),
+            message: banner.tooltip.clone(),
+        }
+    }
+}
+
+priv fn install_now(mut s: State) {
+    if banner_visible(s) {
+        // El banner sigue visible: instalar/reiniciar es del host.
+        banner_effect(mut s, "update_install_now", true, false, "host_required")
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg) -> Effect {
+    s.last_effect = Effect {}
+    match msg {
+        .OpenPalette { items } => {
+            s.palette_items = items.clone()
+            s.palette_query = ""
+            s.palette_open = true
+            s.palette_selected = if results(s).len() > 0 { 0 } else { -1 }
+        }
+        .PaletteQuery { value } => {
+            if s.palette_open {
+                s.palette_query = value.clone()
+                s.palette_selected = if results(s).len() > 0 { 0 } else { -1 }
+            }
+        }
+        .PaletteMove { delta } => {
+            if s.palette_open {
+                let count = results(s).len().to_i64()
+                if count > 0 && delta != 0 {
+                    let current = if s.palette_selected < 0 || s.palette_selected >= count {
+                        if delta > 0 { -1 } else { 0 }
+                    } else {
+                        s.palette_selected
+                    }
+                    s.palette_selected = wrap_index(current + delta, count)
+                }
+            }
+        }
+        .PaletteExecuteSelected => {
+            if s.palette_selected >= 0 {
+                execute_palette_at(mut s, s.palette_selected.to_u64())
+            }
+        }
+        .PaletteExecute { index } => execute_palette_at(mut s, index)
+        .ClosePalette => {
+            s.palette_open = false
+        }
+        .ToggleMenu { kind, entries } => {
+            if s.menu is .Some(current) && current == kind {
+                s.menu = .None
+            } else {
+                s.menu = .Some(kind)
+                s.menu_entries = entries.clone()
+                s.menu_highlight = first_selectable(s.menu_entries)
+            }
+        }
+        .MenuMove { delta } => {
+            if s.menu is .Some(_) && delta != 0 {
+                let selectable: Vec<i64> = []
+                for i in 0..s.menu_entries.len() {
+                    if entry_selectable(s.menu_entries[i].clone()) {
+                        selectable.push(i.to_i64())
+                    }
+                }
+                if selectable.len() > 0 {
+                    let position: i64 = -1
+                    for i in 0..selectable.len() {
+                        if selectable[i] == s.menu_highlight {
+                            position = i.to_i64()
+                        }
+                    }
+                    let start = if position >= 0 {
+                        position
+                    } else if delta > 0 {
+                        -1
+                    } else {
+                        0
+                    }
+                    let next = wrap_index(start + delta, selectable.len().to_i64())
+                    s.menu_highlight = selectable[next.to_u64()]
+                }
+            }
+        }
+        .MenuPick { index } => pick_menu(mut s, index)
+        .MenuDelete { index } => delete_menu_entry(mut s, index)
+        .CloseMenu => {
+            s.menu = .None
+        }
+        .SetTasks { tasks } => {
+            s.tasks = tasks.clone()
+            if active_tasks(s).len() == 0 {
+                s.tasks_open = false
+            }
+        }
+        .ToggleTasks => {
+            if active_tasks(s).len() > 0 {
+                s.tasks_open = !s.tasks_open
+            } else {
+                s.tasks_open = false
+            }
+        }
+        .CloseTasks => {
+            s.tasks_open = false
+        }
+        .CancelTask { id } => {
+            for task in s.tasks {
+                if task.id == id && task.active && task.can_cancel {
+                    // La fila queda: cancelar el job es del host y
+                    // el próximo SetTasks refleja el resultado.
+                    s.last_effect = Effect {
+                        kind: "cancel_task",
+                        value: id.clone(),
+                        confirmed: true,
+                        ok: false,
+                        code: "host_required",
+                        message: task.title.clone(),
+                    }
+                }
+            }
+        }
+        .SetUpdate { banner } => {
+            s.banner = banner.clone()
+            s.banner_dismissed = false
+            s.banner_after_downloads = false
+        }
+        .BannerInstallNow => install_now(mut s)
+        .BannerAfterDownloads => {
+            if banner_visible(s) {
+                if s.banner is .Some(banner) && banner.has_downloads {
+                    s.banner_after_downloads = true
+                    s.banner_dismissed = true
+                    banner_effect(
+                        mut s,
+                        "update_after_downloads",
+                        true,
+                        false,
+                        "host_required",
+                    )
+                } else {
+                    install_now(mut s)
+                }
+            }
+        }
+        .BannerLater => {
+            if banner_visible(s) {
+                s.banner_dismissed = true
+                banner_effect(mut s, "update_later", false, true, "dismissed")
+            }
+        }
+        .OpenCreateGroup { instances } => {
+            s.palette_open = false
+            s.menu = .None
+            s.tasks_open = false
+            s.group_draft_open = true
+            s.group_draft_name = "Group ${s.groups.len() + 1}"
+            s.group_draft_instances = instances.clone()
+            s.group_draft_selected = []
+        }
+        .GroupNameChanged { value } => {
+            if s.group_draft_open {
+                s.group_draft_name = value.clone()
+            }
+        }
+        .ToggleGroupInstance { id } => {
+            if s.group_draft_open {
+                let known = false
+                for instance in s.group_draft_instances {
+                    if instance.id == id {
+                        known = true
+                    }
+                }
+                if known {
+                    if contains_id(s.group_draft_selected, id) {
+                        let kept: Vec<str> = []
+                        for selected in s.group_draft_selected {
+                            if selected != id {
+                                kept.push(selected.clone())
+                            }
+                        }
+                        s.group_draft_selected = kept
+                    } else {
+                        s.group_draft_selected.push(id.clone())
+                    }
+                }
+            }
+        }
+        .SaveGroup => {
+            if s.group_draft_open {
+                let name = s.group_draft_name.trim()
+                s.group_draft_open = false
+                if name.len() == 0 {
+                    s.last_effect = Effect {
+                        kind: "group_cancelled",
+                        confirmed: false,
+                        ok: true,
+                        code: "empty",
+                    }
+                } else {
+                    let members: Vec<str> = []
+                    for selected in s.group_draft_selected {
+                        if !contains_id(members, selected) {
+                            members.push(selected.clone())
+                        }
+                    }
+                    let replaced = false
+                    for i in 0..s.groups.len() {
+                        if s.groups[i].name == name {
+                            s.groups[i].instance_ids = members.clone()
+                            replaced = true
+                        }
+                    }
+                    if !replaced {
+                        s.groups.push(Group { name: name.clone(), instance_ids: members })
+                    }
+                    s.group_filter = .Some(name.clone())
+                    s.last_effect = Effect {
+                        kind: "group_saved",
+                        value: name.clone(),
+                        confirmed: true,
+                        ok: true,
+                        code: "saved",
+                        group_name: name.clone(),
+                    }
+                }
+            }
+        }
+        .CancelCreateGroup => {
+            if s.group_draft_open {
+                s.group_draft_open = false
+                s.last_effect = Effect {
+                    kind: "group_cancelled",
+                    confirmed: false,
+                    ok: true,
+                    code: "cancelled",
+                }
+            }
+        }
+        .SelectGroup { name } => {
+            s.group_filter = .Some(name.clone())
+            s.last_effect = Effect {
+                kind: "group_selected",
+                value: name.clone(),
+                confirmed: true,
+                ok: true,
+                code: "selected",
+                group_name: name.clone(),
+            }
+        }
+        .DeleteGroup { name } => {
+            let deleted = delete_group_local(mut s, name)
+            s.last_effect = Effect {
+                kind: "group_deleted",
+                value: name.clone(),
+                confirmed: true,
+                ok: deleted,
+                code: if deleted { "deleted" } else { "not_found" },
+                group_name: name.clone(),
+            }
+        }
+        .ClearGroupFilter => {
+            s.group_filter = .None
+            s.last_effect = Effect {
+                kind: "group_filter_cleared",
+                confirmed: true,
+                ok: true,
+                code: "cleared",
+            }
+        }
+    }
+    s.last_effect.clone()
+}
+
+
+// ---------- Render ----------
+
+priv struct Colors {
+    surface: ui.Color
+    elevated: ui.Color
+    accent: ui.Color
+    secondary: ui.Color
+    border: ui.Color
+    text: ui.Color
+    muted: ui.Color
+    warning: ui.Color
+    danger: ui.Color
+}
+
+priv fn colors(s: State) -> Colors {
+    Colors {
+        surface: bluestar.gui.library.parse_hex_color(s.theme.surface),
+        elevated: bluestar.gui.library.parse_hex_color("#24242E"),
+        accent: bluestar.gui.library.parse_hex_color(s.theme.primary),
+        secondary: bluestar.gui.library.parse_hex_color(s.theme.secondary),
+        border: bluestar.gui.library.parse_hex_color("#262630"),
+        text: bluestar.gui.library.parse_hex_color("#FAFAFA"),
+        muted: bluestar.gui.library.parse_hex_color("#8E8E9E"),
+        warning: bluestar.gui.library.parse_hex_color("#F59E0B"),
+        danger: bluestar.gui.library.parse_hex_color("#EF4444"),
+    }
+}
+
+/// Backdrop que bloquea el fondo y cierra al clic. La tarjeta va
+/// como hermana posterior con `blocks_input`, así sus clics no
+/// caen en el backdrop.
+priv fn draw_backdrop(mut v: ui.View<Msg>, id: str, move msg: Msg) {
+    let style = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.55)),
+    })
+    v.col(id, ui.Box { w: .Fill, h: .Fill, style: style }) { mut v =>
+        v.on_click(move msg)
+        v.space()
+    }
+}
+
+priv fn draw_palette(s: State, mut v: ui.View<Msg>) {
+    let p = colors(s)
+    draw_backdrop(mut v, "palette-backdrop", .ClosePalette)
+    let overlay = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+        pad: ui.Insets.all(24.0),
+    })
+    let card = v.style(ui.Style {
+        blocks_input: true,
+        radius: s.theme.radius,
+        bg: .Some(p.surface),
+        border_w: 1.0,
+        border: .Some(p.border),
+        pad: ui.Insets.all(16.0),
+    })
+    v.col("palette-overlay", ui.Box { w: .Fill, h: .Fill, style: overlay }) { mut v =>
+        v.row("palette-anchor", ui.Box { gap: 0.0 }) { mut v =>
+            v.space()
+            v.col("palette-card", ui.Box { w: .Fixed { pt: 622.0 }, gap: 10.0, style: card }) {
+                mut v =>
+                v.field(
+                    "palette-query",
+                    t_or(
+                        s,
+                        "String_CommandPalettePlaceholder",
+                        "Search games, routes, or commands...",
+                    ),
+                    s.palette_query,
+                    ui.FieldSpec { w: .Fixed { pt: 590.0 } },
+                    |move value| .PaletteQuery { value: move value },
+                )
+                let visible = results(s)
+                if visible.len() == 0 {
+                    v.text(
+                        "palette-empty",
+                        t_or(s, "String_NoResultsFound", "No results found"),
+                        v.style(ui.Style { color: .Some(p.muted) }),
+                    )
+                }
+                for i in 0..visible.len() {
+                    let item = visible[i].clone()
+                    let selected = s.palette_selected == i.to_i64()
+                    let mark = if selected { "› " } else { "  " }
+                    let subtitle = if item.subtitle.len() > 0 {
+                        " — ${item.subtitle}"
+                    } else {
+                        ""
+                    }
+                    let category = if item.category.len() > 0 {
+                        "  [${item.category}]"
+                    } else {
+                        ""
+                    }
+                    v.row("palette-row-${i}", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        if item.color_hex.len() > 0 {
+                            v.text(
+                                "palette-dot-${i}",
+                                "●",
+                                v.style(ui.Style {
+                                    color: .Some(
+                                        bluestar.gui.library.parse_hex_color(item.color_hex),
+                                    ),
+                                }),
+                            )
+                        }
+                        ui.kit.button(
+                            mut v,
+                            "palette-item-${i}",
+                            "${mark}${item.title}${subtitle}${category}",
+                            ui.kit.ButtonStyle {
+                                kind: if selected { .Primary } else { .Secondary },
+                                size: .Md,
+                            },
+                            .Dark,
+                            .PaletteExecute { index: i },
+                        )
+                    }
+                }
+                v.text(
+                    "palette-hints",
+                    "${t_or(s, "String_CommandPaletteHints", "Arrows navigate · Enter execute · Esc close")} · Esc",
+                    v.style(ui.Style {
+                        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+                        color: .Some(p.muted),
+                    }),
+                )
+            }
+            v.space()
+        }
+    }
+}
+
+priv fn draw_menu(s: State, mut v: ui.View<Msg>) {
+    let p = colors(s)
+    draw_backdrop(mut v, "menu-backdrop", .CloseMenu)
+    let overlay = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+        pad: ui.Insets.all(24.0),
+    })
+    let card = v.style(ui.Style {
+        blocks_input: true,
+        radius: s.theme.radius,
+        bg: .Some(p.elevated),
+        border_w: 1.0,
+        border: .Some(p.border),
+        pad: ui.Insets.all(10.0),
+    })
+    v.col("menu-overlay", ui.Box { w: .Fill, h: .Fill, style: overlay }) { mut v =>
+        v.row("menu-anchor", ui.Box { gap: 0.0 }) { mut v =>
+            v.space()
+            v.col("menu-card", ui.Box { w: .Fixed { pt: 340.0 }, gap: 6.0, style: card }) {
+                mut v =>
+                if s.menu_entries.len() == 0 {
+                    v.text(
+                        "menu-empty",
+                        t_or(s, "String_NoResultsFound", "No results found"),
+                        v.style(ui.Style { color: .Some(p.muted) }),
+                    )
+                }
+                for i in 0..s.menu_entries.len() {
+                    let entry = s.menu_entries[i].clone()
+                    if entry.section.len() > 0 {
+                        let heading = if entry.label.len() > 0 {
+                            entry.label.clone()
+                        } else {
+                            entry.section.clone()
+                        }
+                        v.text(
+                            "menu-section-${i}",
+                            heading,
+                            v.style(ui.Style {
+                                font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD),
+                                color: .Some(p.muted),
+                            }),
+                        )
+                    } else {
+                        let highlighted = s.menu_highlight == i.to_i64()
+                        let mark = if highlighted { "› " } else { "  " }
+                        let check = if entry.checked { "✓ " } else { "" }
+                        let disabled = if entry.enabled { "" } else { "⊘ " }
+                        let detail = if entry.detail.len() > 0 {
+                            " — ${entry.detail}"
+                        } else {
+                            ""
+                        }
+                        v.row("menu-row-${i}", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                            ui.kit.button(
+                                mut v,
+                                "menu-entry-${i}",
+                                "${mark}${disabled}${check}${entry.label}${detail}",
+                                ui.kit.ButtonStyle {
+                                    kind: if entry.destructive {
+                                        .Danger
+                                    } else if highlighted {
+                                        .Primary
+                                    } else {
+                                        .Secondary
+                                    },
+                                    size: .Md,
+                                },
+                                .Dark,
+                                .MenuPick { index: i },
+                            )
+                            if entry.delete_id.len() > 0 {
+                                v.button("menu-delete-${i}", "✕", .MenuDelete { index: i })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_tasks(s: State, mut v: ui.View<Msg>) {
+    let p = colors(s)
+    let overlay = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+        pad: ui.Insets.all(24.0),
+    })
+    let card = v.style(ui.Style {
+        blocks_input: true,
+        radius: s.theme.radius,
+        bg: .Some(p.elevated),
+        border_w: 1.0,
+        border: .Some(p.border),
+        pad: ui.Insets.all(14.0),
+    })
+    let active = active_tasks(s)
+    v.col("tasks-overlay", ui.Box { w: .Fill, h: .Fill, style: overlay }) { mut v =>
+        v.space()
+        v.row("tasks-anchor", ui.Box { gap: 0.0 }) { mut v =>
+            v.space()
+            v.col("tasks-card", ui.Box { w: .Fixed { pt: 400.0 }, gap: 10.0, style: card }) {
+                mut v =>
+                v.row("tasks-head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    v.text(
+                        "tasks-title",
+                        t_or(s, "String_ActiveTasks", "Active Tasks"),
+                        v.style(ui.Style {
+                            font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD),
+                            color: .Some(p.text),
+                        }),
+                    )
+                    v.space()
+                    v.button("tasks-close", "✕", .CloseTasks)
+                }
+                v.text(
+                    "tasks-status",
+                    status_text(s),
+                    v.style(ui.Style { color: .Some(p.muted) }),
+                )
+                if active.len() > 1 {
+                    v.row("tasks-total-head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text(
+                            "tasks-total-label",
+                            t_or(s, "String_TotalProgress", "Total Progress"),
+                            v.style(ui.Style {
+                                font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD),
+                                color: .Some(p.text),
+                            }),
+                        )
+                        v.space()
+                        v.text(
+                            "tasks-total-pct",
+                            "${total_percent_x10(s) / 10}%",
+                            v.style(ui.Style { color: .Some(p.secondary) }),
+                        )
+                    }
+                    ui.kit.progress_bar(
+                        mut v,
+                        "tasks-total-bar",
+                        (total_percent_x10(s).to_f64() / 1000.0).to_f32(),
+                        372.0,
+                        .Dark,
+                    )
+                }
+                if active.len() == 0 {
+                    v.text(
+                        "tasks-empty",
+                        t_or(
+                            s,
+                            "String_NoActiveTasks",
+                            "No active operations in progress.",
+                        ),
+                        v.style(ui.Style { color: .Some(p.muted) }),
+                    )
+                }
+                for i in 0..active.len() {
+                    let task = active[i].clone()
+                    let pct = clamp_x10(task.percent_x10)
+                    v.col("task-${i}", ui.Box { gap: 4.0 }) { mut v =>
+                        v.row("task-head-${i}", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                            v.text(
+                                "task-title-${i}",
+                                task.title,
+                                v.style(ui.Style {
+                                    font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+                                    color: .Some(p.text),
+                                }),
+                            )
+                            v.space()
+                            v.text(
+                                "task-pct-${i}",
+                                "${pct / 10}%",
+                                v.style(ui.Style { color: .Some(p.secondary) }),
+                            )
+                            if task.can_cancel {
+                                v.button(
+                                    "task-cancel-${i}",
+                                    t_or(s, "String_CancelTask", "Cancel task"),
+                                    .CancelTask { id: task.id.clone() },
+                                )
+                            }
+                        }
+                        ui.kit.progress_bar(
+                            mut v,
+                            "task-bar-${i}",
+                            (pct.to_f64() / 1000.0).to_f32(),
+                            372.0,
+                            .Dark,
+                        )
+                        if task.step.len() > 0 {
+                            v.text(
+                                "task-step-${i}",
+                                task.step,
+                                v.style(ui.Style { color: .Some(p.muted) }),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_group_draft(s: State, mut v: ui.View<Msg>) {
+    let p = colors(s)
+    draw_backdrop(mut v, "group-backdrop", .CancelCreateGroup)
+    let overlay = v.style(ui.Style {
+        overlay: true,
+        blocks_input: false,
+        pad: ui.Insets.all(24.0),
+    })
+    let card = v.style(ui.Style {
+        blocks_input: true,
+        radius: s.theme.radius,
+        bg: .Some(p.surface),
+        border_w: 1.0,
+        border: .Some(p.border),
+        pad: ui.Insets.all(18.0),
+    })
+    let count_template = t_or(s, "String_SelectedCountFormat", "{0} selected")
+    v.col("group-overlay", ui.Box { w: .Fill, h: .Fill, style: overlay }) { mut v =>
+        v.space()
+        v.row("group-anchor", ui.Box { gap: 0.0 }) { mut v =>
+            v.space()
+            v.col("group-card", ui.Box { w: .Fixed { pt: 560.0 }, gap: 12.0, style: card }) {
+                mut v =>
+                v.text(
+                    "group-title",
+                    t_or(s, "String_NewGroup", fb(s, "New group", "Nuevo grupo")),
+                    v.style(ui.Style {
+                        font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD),
+                        color: .Some(p.text),
+                    }),
+                )
+                v.text(
+                    "group-subtitle",
+                    t_or(
+                        s,
+                        "String_CreateGroupSubtitle",
+                        fb(
+                            s,
+                            "Organize selected instances into a reusable collection",
+                            "Organiza tus instancias seleccionadas en una colección reutilizable",
+                        ),
+                    ),
+                    v.style(ui.Style { color: .Some(p.muted) }),
+                )
+                v.field(
+                    "group-name",
+                    t_or(s, "String_NewGroup", fb(s, "New group", "Nuevo grupo")),
+                    s.group_draft_name,
+                    ui.FieldSpec { w: .Fixed { pt: 524.0 } },
+                    |move value| .GroupNameChanged { value: move value },
+                )
+                v.text(
+                    "group-count",
+                    count_template.replace("{0}", "${s.group_draft_selected.len()}"),
+                    v.style(ui.Style { color: .Some(p.secondary) }),
+                )
+                if s.group_draft_instances.len() == 0 {
+                    v.text(
+                        "group-empty",
+                        t_or(
+                            s,
+                            "String_NoGameInstancesFound",
+                            fb(s, "No game instances found", "No se encontraron instancias"),
+                        ),
+                        v.style(ui.Style { color: .Some(p.muted) }),
+                    )
+                } else {
+                    v.scroll("group-list", ui.Box { h: .Fixed { pt: 280.0 } }) { mut v =>
+                        v.col("group-instances", ui.Box { gap: 6.0 }) { mut v =>
+                            for i in 0..s.group_draft_instances.len() {
+                                let instance = s.group_draft_instances[i].clone()
+                                let added = contains_id(s.group_draft_selected, instance.id)
+                                v.row(
+                                    "group-instance-${i}",
+                                    ui.Box { align: .Center, gap: 8.0 },
+                                ) { mut v =>
+                                    v.text(
+                                        "group-instance-name-${i}",
+                                        if added {
+                                            "✓ ${instance.name}"
+                                        } else {
+                                            instance.name.clone()
+                                        },
+                                        v.style(ui.Style { color: .Some(p.text) }),
+                                    )
+                                    v.space()
+                                    ui.kit.button(
+                                        mut v,
+                                        "group-toggle-${i}",
+                                        if added {
+                                            t_or(s, "String_AddedToGroup", "Added")
+                                        } else {
+                                            t_or(s, "String_AddToGroup", "Add")
+                                        },
+                                        ui.kit.ButtonStyle {
+                                            kind: if added { .Primary } else { .Secondary },
+                                            size: .Md,
+                                        },
+                                        .Dark,
+                                        .ToggleGroupInstance { id: instance.id.clone() },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                v.row("group-actions", ui.Box { gap: 10.0, justify: .End }) { mut v =>
+                    ui.kit.button(
+                        mut v,
+                        "group-cancel",
+                        t_or(s, "String_Cancel", "Cancel"),
+                        ui.kit.ButtonStyle { kind: .Secondary, size: .Md },
+                        .Dark,
+                        .CancelCreateGroup,
+                    )
+                    ui.kit.button(
+                        mut v,
+                        "group-save",
+                        t_or(s, "String_Save", "Save"),
+                        ui.kit.ButtonStyle { kind: .Primary, size: .Md },
+                        .Dark,
+                        .SaveGroup,
+                    )
+                }
+            }
+            v.space()
+        }
+        v.space()
+    }
+}
+
+/// Banner de actualización como fila en flujo (no overlay): el
+/// host lo ubica en el shell. Sin banner visible no dibuja nada.
+pub fn draw_banner(s: State, mut v: ui.View<Msg>) {
+    if !banner_visible(s) {
+        return
+    }
+    if s.banner is .Some(banner) {
+        let p = colors(s)
+        let card = v.style(ui.Style {
+            radius: s.theme.radius,
+            bg: .Some(p.elevated),
+            border_w: 1.0,
+            border: .Some(p.warning),
+            pad: ui.Insets.all(12.0),
+        })
+        v.row("update-banner", ui.Box { align: .Center, gap: 10.0, style: card }) { mut v =>
+            ui.kit.badge(mut v, "banner-badge", "↑", .Warn, .Dark)
+            v.col("banner-text", ui.Box { gap: 2.0 }) { mut v =>
+                v.text(
+                    "banner-tooltip",
+                    if banner.tooltip.len() > 0 {
+                        banner.tooltip.clone()
+                    } else {
+                        t_or(
+                            s,
+                            "String_AppUpdateReadyTitle",
+                            fb(s, "Update ready", "Actualización lista"),
+                        )
+                    },
+                    v.style(ui.Style {
+                        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+                        color: .Some(p.text),
+                    }),
+                )
+                if banner.version.len() > 0 {
+                    v.text(
+                        "banner-version",
+                        banner.version,
+                        v.style(ui.Style { color: .Some(p.muted) }),
+                    )
+                }
+            }
+            v.space()
+            ui.kit.button(
+                mut v,
+                "banner-install",
+                t_or(s, "String_UpdateBannerInstallNow", "Install & restart"),
+                ui.kit.ButtonStyle { kind: .Primary, size: .Md },
+                .Dark,
+                .BannerInstallNow,
+            )
+            if banner.has_downloads {
+                ui.kit.button(
+                    mut v,
+                    "banner-after",
+                    t_or(s, "String_UpdateBannerAfterDownloads", "After downloads"),
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Md },
+                    .Dark,
+                    .BannerAfterDownloads,
+                )
+            }
+            ui.kit.button(
+                mut v,
+                "banner-later",
+                t_or(s, "String_UpdateBannerLater", "Later"),
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Md },
+                .Dark,
+                .BannerLater,
+            )
+        }
+    }
+}
+
+/// Render de las superficies abiertas. Las teclas se registran
+/// solo para la superficie superior (grupo > palette > menú >
+/// tareas) para no duplicar atajos; el padre gatea las suyas con
+/// `is_open`.
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    v.col("surfaces-root", ui.Box { h: .Fill }) { mut v =>
+        if s.tasks_open {
+            draw_tasks(s, mut v)
+        }
+        if s.menu is .Some(_) {
+            draw_menu(s, mut v)
+        }
+        if s.palette_open {
+            draw_palette(s, mut v)
+        }
+        if s.group_draft_open {
+            draw_group_draft(s, mut v)
+        }
+        // Teclas después de las superficies: el overlay bloqueante no
+        // debe tragarse flechas/Esc de la superficie superior.
+        if s.group_draft_open {
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .CancelCreateGroup)
+            v.key(ui.KeyIn.Enter, ui.Mods {}, .SaveGroup)
+        } else if s.palette_open {
+            v.key(ui.KeyIn.Up, ui.Mods {}, .PaletteMove { delta: -1 })
+            v.key(ui.KeyIn.Down, ui.Mods {}, .PaletteMove { delta: 1 })
+            v.key(ui.KeyIn.Enter, ui.Mods {}, .PaletteExecuteSelected)
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .ClosePalette)
+        } else if s.menu is .Some(_) {
+            v.key(ui.KeyIn.Up, ui.Mods {}, .MenuMove { delta: -1 })
+            v.key(ui.KeyIn.Down, ui.Mods {}, .MenuMove { delta: 1 })
+            if s.menu_highlight >= 0 {
+                v.key(
+                    ui.KeyIn.Enter,
+                    ui.Mods {},
+                    .MenuPick { index: s.menu_highlight.to_u64() },
+                )
+            }
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseMenu)
+        } else if s.tasks_open {
+            v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseTasks)
+        }
+    }
+}
+
+// ---------- Tests ----------
+
+priv fn opened(s: State, mut shell: ui.FakeShell) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(256, 1180.0, 760.0)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w
+}
+
+priv fn opened_banner(s: State, mut shell: ui.FakeShell) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(256, 1180.0, 760.0)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_banner)
+    w
+}
+
+priv fn on_entry(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let _ = on(mut s, move msg)
+    move cmds
+}
+
+priv fn palette_item(id: str, title: str, subtitle: str, category: str) -> PaletteItem {
+    PaletteItem {
+        id: id.clone(),
+        title: title.clone(),
+        subtitle: subtitle.clone(),
+        category: category.clone(),
+        action: .Nav { screen: id.clone() },
+    }
+}
+
+test "surfaces palette scoring orders exact prefix contains subtitle category fuzzy" {
+    let s = fixture_state("en")
+    let _ = on(mut s, .OpenPalette { items: [
+        palette_item("fuzzy", "Alpxha", "", ""),
+        palette_item("category", "Gamma", "", "Alpha tools"),
+        palette_item("none", "Zulu", "nothing", "Misc"),
+        palette_item("subtitle", "Beta", "alpha build", ""),
+        palette_item("contains", "Team Alpha", "", ""),
+        palette_item("prefix", "Alphabet", "", ""),
+        palette_item("exact", "Alpha", "", ""),
+    ] })
+    assert s.palette_open && s.palette_selected == 0
+    let _ = on(mut s, .PaletteQuery { value: "ALPHA" })
+    let visible = results(s)
+    assert visible.len() == 7
+    assert visible[0].id == "exact"
+    assert visible[1].id == "prefix"
+    assert visible[2].id == "contains"
+    assert visible[3].id == "subtitle"
+    assert visible[4].id == "category"
+    assert visible[5].id == "fuzzy"
+    // Explorar cierra la lista, fuera del ranking.
+    assert visible[6].id == "explore_search"
+    assert visible[6].title.contains("ALPHA")
+    assert visible[6].action == .ExploreSearch { query: "ALPHA" }
+}
+
+test "surfaces palette top twelve stable and explore outside the cap" {
+    let s = fixture_state("es")
+    let items: Vec<PaletteItem> = []
+    for i in 0..15 {
+        items.push(palette_item("game-${i}", "Game ${i}", "", ""))
+    }
+    let _ = on(mut s, .OpenPalette { items: items })
+    assert results(s).len() == 12
+    assert results(s)[0].id == "game-0"
+    assert results(s)[11].id == "game-11"
+    let _ = on(mut s, .PaletteQuery { value: "game" })
+    let visible = results(s)
+    assert visible.len() == 13
+    assert visible[12].id == "explore_search"
+    assert visible[12].title.contains("game")
+}
+
+test "surfaces palette move wraps query resets execute closes empty is no-op" {
+    let s = fixture_state("en")
+    let _ = on(mut s, .OpenPalette { items: [
+        palette_item("home", "Home", "", ""),
+        PaletteItem {
+            id: "big-picture",
+            title: "Big Picture",
+            action: .BigPicture,
+        },
+        PaletteItem {
+            id: "instance-1",
+            title: "Fixture Game",
+            action: .OpenInstance { id: "instance-1" },
+        },
+    ] })
+    let _ = on(mut s, .PaletteMove { delta: -1 })
+    assert s.palette_selected == 2
+    let _ = on(mut s, .PaletteMove { delta: 1 })
+    assert s.palette_selected == 0
+    let _ = on(mut s, .PaletteMove { delta: 1 })
+    assert s.palette_selected == 1
+    // La query resetea la selección al primer resultado.
+    let _ = on(mut s, .PaletteQuery { value: "fixture" })
+    assert s.palette_selected == 0
+    assert results(s)[0].id == "instance-1"
+    let effect = on(mut s, .PaletteExecuteSelected)
+    assert !s.palette_open
+    assert effect.kind == "palette_action"
+    assert effect.value == "instance-1"
+    assert effect.confirmed && effect.ok
+    assert effect.palette_action is .Some(action)
+        && action == .OpenInstance { id: "instance-1" }
+    // Ejecutar por índice también cierra primero.
+    let _ = on(mut s, .OpenPalette { items: [
+        PaletteItem { id: "bp", title: "Big Picture", action: .BigPicture },
+    ] })
+    let by_index = on(mut s, .PaletteExecute { index: 0 })
+    assert !s.palette_open && by_index.value == "bp"
+    assert by_index.palette_action is .Some(action) && action == .BigPicture
+    // Sin resultados Enter es no-op y la palette sigue abierta.
+    let _ = on(mut s, .OpenPalette { items: [] })
+    assert s.palette_selected == -1
+    let noop = on(mut s, .PaletteExecuteSelected)
+    assert s.palette_open && noop.kind == "none"
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    assert w.slab.v.decl.len() > 5
+    w.input_with(mut s, .Key { key: ui.KeyIn.Escape }, draw, on_entry)
+    assert !s.palette_open
+}
+
+test "surfaces palette renders and arrows move in spanish" {
+    let s = fixture_state("es")
+    let _ = on(mut s, .OpenPalette { items: [
+        palette_item("home", "Inicio", "Panel", "Ir a"),
+        palette_item("library", "Biblioteca", "Juegos", "Ir a"),
+    ] })
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    assert w.slab.v.decl.len() > 10
+    w.input_with(mut s, .Key { key: ui.KeyIn.Down }, draw, on_entry)
+    assert s.palette_selected == 1
+    w.input_with(mut s, .Key { key: ui.KeyIn.Up }, draw, on_entry)
+    assert s.palette_selected == 0
+}
+
+test "surfaces menu toggle highlight skips headers and disabled filter stays open" {
+    let s = fixture_state("en")
+    let entries: Vec<MenuEntry> = [
+        MenuEntry { section: "Status" },
+        MenuEntry { id: "disabled", label: "Disabled", enabled: false },
+        MenuEntry { id: "ready", label: "Ready", checked: true },
+        MenuEntry { id: "downloading", label: "Downloading" },
+        MenuEntry { section: "Genre" },
+        MenuEntry { id: "rpg", label: "RPG" },
+        MenuEntry { id: "clear_filters", label: "Clear filters" },
+    ]
+    let _ = on(mut s, .ToggleMenu { kind: .LibraryFilter, entries: entries })
+    assert s.menu is .Some(kind) && kind == .LibraryFilter
+    assert s.menu_highlight == 2
+    let _ = on(mut s, .MenuMove { delta: -1 })
+    assert s.menu_highlight == 6
+    let _ = on(mut s, .MenuMove { delta: 1 })
+    assert s.menu_highlight == 2
+    // Header y deshabilitada no se eligen.
+    let header = on(mut s, .MenuPick { index: 0 })
+    assert header.kind == "none" && s.menu is .Some(_)
+    let disabled = on(mut s, .MenuPick { index: 1 })
+    assert disabled.kind == "none" && s.menu is .Some(_)
+    // Radio por sección: elegir Downloading desmarca Ready y el
+    // menú de filtros queda abierto.
+    let picked = on(mut s, .MenuPick { index: 3 })
+    assert picked.kind == "menu_pick" && picked.value == "downloading"
+    assert picked.menu_kind == "library_filter" && picked.confirmed && picked.ok
+    assert s.menu is .Some(_)
+    assert !s.menu_entries[2].checked && s.menu_entries[3].checked
+    // Otra sección no toca la anterior.
+    let _ = on(mut s, .MenuPick { index: 5 })
+    assert s.menu_entries[3].checked && s.menu_entries[5].checked
+    // clear_filters cierra.
+    let cleared = on(mut s, .MenuPick { index: 6 })
+    assert cleared.value == "clear_filters"
+    assert s.menu is .None
+    // Toggle del mismo kind cierra; otro kind reemplaza.
+    let _ = on(mut s, .ToggleMenu { kind: .Import, entries: [
+        MenuEntry { id: "steam", label: "Steam" },
+    ] })
+    assert s.menu is .Some(kind) && kind == .Import
+    let _ = on(mut s, .ToggleMenu { kind: .Import, entries: [] })
+    assert s.menu is .None
+    let _ = on(mut s, .ToggleMenu { kind: .LibrarySort, entries: [
+        MenuEntry { id: "name", label: "Name", checked: true },
+    ] })
+    let sorted = on(mut s, .MenuPick { index: 0 })
+    assert sorted.menu_kind == "library_sort"
+    assert s.menu is .None
+    let shell = ui.FakeShell {}
+    let _ = on(mut s, .ToggleMenu { kind: .Colour, entries: [
+        MenuEntry { id: "blue", label: "Blue", checked: true },
+    ] })
+    let w = opened(s, mut shell)
+    assert w.slab.v.decl.len() > 5
+    w.input_with(mut s, .Key { key: ui.KeyIn.Escape }, draw, on_entry)
+    assert s.menu is .None
+}
+
+test "surfaces menu delete removes local group and other deletes are host effects" {
+    let s = fixture_state("en")
+    s.groups.push(Group { name: "Favourites", instance_ids: ["a", "b"] })
+    s.group_filter = .Some("Favourites")
+    let _ = on(mut s, .ToggleMenu { kind: .LibraryGroup, entries: [
+        MenuEntry { id: "all", label: "All instances" },
+        MenuEntry {
+            id: "Favourites",
+            label: "Favourites",
+            checked: true,
+            delete_id: "Favourites",
+        },
+    ] })
+    let effect = on(mut s, .MenuDelete { index: 1 })
+    assert effect.kind == "menu_delete" && effect.value == "Favourites"
+    assert effect.menu_kind == "library_group" && effect.group_name == "Favourites"
+    assert effect.ok && effect.code == "group_deleted"
+    assert s.groups.len() == 0
+    assert s.group_filter is .None
+    assert s.menu_entries.len() == 1
+    assert s.menu is .Some(_)
+    // Un color no es local: efecto host honesto, entrada intacta.
+    let _ = on(mut s, .ToggleMenu { kind: .Colour, entries: [
+        MenuEntry { id: "custom", label: "Custom", delete_id: "custom" },
+    ] })
+    let colour = on(mut s, .MenuDelete { index: 0 })
+    assert colour.kind == "menu_delete" && colour.value == "custom"
+    assert !colour.ok && colour.code == "host_required"
+    assert s.menu_entries.len() == 1
+}
+
+test "surfaces tasks status total autoclose and cancel is host required" {
+    let s = fixture_state("en")
+    assert status_text(s) == "No active operations in progress."
+    assert total_percent_x10(s) == 0
+    let _ = on(mut s, .ToggleTasks)
+    assert !s.tasks_open
+    let _ = on(mut s, .SetTasks { tasks: [
+        TaskItem { id: "dl-1", title: "Fixture Game", step: "Downloading", percent_x10: 425 },
+        TaskItem { id: "old", title: "Done", percent_x10: 1000, active: false },
+    ] })
+    assert status_text(s) == "Fixture Game (42%)"
+    assert total_percent_x10(s) == 425
+    let _ = on(mut s, .ToggleTasks)
+    assert s.tasks_open && is_open(s)
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    assert w.slab.v.decl.len() > 10
+    let cancel = on(mut s, .CancelTask { id: "dl-1" })
+    assert cancel.kind == "cancel_task" && cancel.value == "dl-1"
+    assert !cancel.ok && cancel.code == "host_required"
+    assert s.tasks.len() == 2
+    // Promedio clampeado; las inactivas no cuentan.
+    let _ = on(mut s, .SetTasks { tasks: [
+        TaskItem { id: "a", title: "A", percent_x10: 1500 },
+        TaskItem { id: "b", title: "B", percent_x10: 500 },
+    ] })
+    assert total_percent_x10(s) == 1000
+    assert status_text(s) == "2 tasks (100%)"
+    // Sin activas el flyout se cierra solo.
+    let _ = on(mut s, .SetTasks { tasks: [
+        TaskItem { id: "a", title: "A", percent_x10: 1000, active: false },
+    ] })
+    assert !s.tasks_open
+    let _ = on(mut s, .ToggleTasks)
+    assert !s.tasks_open
+}
+
+test "surfaces banner later after downloads and install are honest" {
+    let s = fixture_state("es")
+    let _ = on(mut s, .SetUpdate { banner: .Some(UpdateBanner {
+        version: "2.0.0",
+        tooltip: "BlueStar 2.0.0",
+        has_downloads: true,
+    }) })
+    assert banner_visible(s)
+    let shell = ui.FakeShell {}
+    let w = opened_banner(s, mut shell)
+    assert w.slab.v.decl.len() > 5
+    // Instalar es del host y el banner sigue visible.
+    let install = on(mut s, .BannerInstallNow)
+    assert install.kind == "update_install_now" && install.value == "2.0.0"
+    assert !install.ok && install.code == "host_required"
+    assert banner_visible(s)
+    // Después de las descargas: se descarta y queda marcado.
+    let after = on(mut s, .BannerAfterDownloads)
+    assert after.kind == "update_after_downloads"
+    assert !after.ok && after.code == "host_required"
+    assert s.banner_after_downloads && s.banner_dismissed
+    assert !banner_visible(s)
+    // Banner nuevo limpia dismissed/after.
+    let _ = on(mut s, .SetUpdate { banner: .Some(UpdateBanner {
+        version: "2.0.1",
+        tooltip: "BlueStar 2.0.1",
+    }) })
+    assert banner_visible(s) && !s.banner_after_downloads
+    // Sin descargas, «después» equivale a instalar ahora.
+    let equivalent = on(mut s, .BannerAfterDownloads)
+    assert equivalent.kind == "update_install_now"
+    assert banner_visible(s)
+    // Más tarde descarta con ok (lo resuelve la superficie).
+    let later = on(mut s, .BannerLater)
+    assert later.kind == "update_later" && later.ok && !later.confirmed
+    assert !banner_visible(s)
+    let _ = on(mut s, .SetUpdate { banner: .None })
+    assert s.banner is .None && !s.banner_dismissed && !s.banner_after_downloads
+}
+
+test "surfaces groups save replace delete filter and cancel" {
+    let s = fixture_state("en")
+    // Abrir el borrador cierra las demás superficies.
+    let _ = on(mut s, .OpenPalette { items: [palette_item("home", "Home", "", "")] })
+    let _ = on(mut s, .SetTasks { tasks: [TaskItem { id: "t", title: "T" }] })
+    let _ = on(mut s, .ToggleTasks)
+    let instances: Vec<GroupInstance> = [
+        GroupInstance { id: "a", name: "Game A" },
+        GroupInstance { id: "b", name: "Game B" },
+        GroupInstance { id: "c", name: "Game C" },
+    ]
+    let _ = on(mut s, .OpenCreateGroup { instances: instances.clone() })
+    assert s.group_draft_open && is_open(s)
+    assert !s.palette_open && !s.tasks_open && s.menu is .None
+    assert s.group_draft_name == "Group 1"
+    let _ = on(mut s, .ToggleGroupInstance { id: "a" })
+    let _ = on(mut s, .ToggleGroupInstance { id: "b" })
+    let _ = on(mut s, .ToggleGroupInstance { id: "b" })
+    let _ = on(mut s, .ToggleGroupInstance { id: "b" })
+    assert s.group_draft_selected.len() == 2
+    let _ = on(mut s, .GroupNameChanged { value: "  Favourites  " })
+    let saved = on(mut s, .SaveGroup)
+    assert saved.kind == "group_saved" && saved.ok && saved.group_name == "Favourites"
+    assert !s.group_draft_open
+    assert s.groups.len() == 1 && s.groups[0].instance_ids.len() == 2
+    assert group_contains(s, "a") && group_contains(s, "b")
+    assert !group_contains(s, "c")
+    // Guardar el mismo nombre reemplaza la membresía sin duplicar.
+    let _ = on(mut s, .OpenCreateGroup { instances: instances.clone() })
+    assert s.group_draft_name == "Group 2"
+    let _ = on(mut s, .ToggleGroupInstance { id: "c" })
+    let _ = on(mut s, .GroupNameChanged { value: "Favourites" })
+    let _ = on(mut s, .SaveGroup)
+    assert s.groups.len() == 1
+    assert group_contains(s, "c") && !group_contains(s, "a")
+    // Cero seleccionados está permitido.
+    let _ = on(mut s, .OpenCreateGroup { instances: instances.clone() })
+    let _ = on(mut s, .GroupNameChanged { value: "Empty" })
+    let _ = on(mut s, .SaveGroup)
+    assert s.groups.len() == 2
+    assert !group_contains(s, "a")
+    // Filtro inexistente no esconde nada (TryGetValue del WPF).
+    let selected = on(mut s, .SelectGroup { name: "Ghost" })
+    assert selected.kind == "group_selected" && selected.ok
+    assert group_contains(s, "a")
+    // Borrar el grupo activo limpia el filtro.
+    let _ = on(mut s, .SelectGroup { name: "Favourites" })
+    let deleted = on(mut s, .DeleteGroup { name: "Favourites" })
+    assert deleted.kind == "group_deleted" && deleted.ok
+    assert s.group_filter is .None
+    assert group_contains(s, "a")
+    let cleared = on(mut s, .ClearGroupFilter)
+    assert cleared.kind == "group_filter_cleared" && cleared.ok
+    // Cancelar no muta; nombre vacío cierra sin crear.
+    let before = s.groups.len()
+    let _ = on(mut s, .OpenCreateGroup { instances: instances.clone() })
+    let cancelled = on(mut s, .CancelCreateGroup)
+    assert cancelled.kind == "group_cancelled" && cancelled.code == "cancelled"
+    assert s.groups.len() == before
+    let _ = on(mut s, .OpenCreateGroup { instances: instances.clone() })
+    let _ = on(mut s, .GroupNameChanged { value: "   " })
+    let empty = on(mut s, .SaveGroup)
+    assert empty.kind == "group_cancelled" && empty.code == "empty"
+    assert !s.group_draft_open && s.groups.len() == before
+}
+
+test "surfaces group draft and banner render in english and spanish" {
+    for language in ["en", "es"] {
+        let s = fixture_state(language)
+        let _ = on(mut s, .OpenCreateGroup { instances: [
+            GroupInstance { id: "a", name: "Game A" },
+            GroupInstance { id: "b", name: "Game B" },
+        ] })
+        let _ = on(mut s, .ToggleGroupInstance { id: "a" })
+        let shell = ui.FakeShell {}
+        let w = opened(s, mut shell)
+        assert w.slab.v.decl.len() > 10
+        w.input_with(mut s, .Key { key: ui.KeyIn.Escape }, draw, on_entry)
+        assert !s.group_draft_open
+        let _ = on(mut s, .SetUpdate { banner: .Some(UpdateBanner {
+            version: "2.0.0",
+            tooltip: "BlueStar 2.0.0",
+            has_downloads: true,
+        }) })
+        let banner_shell = ui.FakeShell {}
+        let banner_scene = opened_banner(s, mut banner_shell)
+        assert banner_scene.slab.v.decl.len() > 5
+    }
+}
+
+test "surfaces sync shell swaps language strings and theme" {
+    let s = fixture_state("en")
+    assert status_text(s) == "No active operations in progress."
+    assert !is_open(s)
+    sync_shell(
+        mut s,
+        bluestar.i18n.localization.load(),
+        "es",
+        bluestar.gui.library.resolve_theme(bluestar.storage.default_settings(), false),
+    )
+    assert s.language == "es"
+    assert status_text(s) == "No hay tareas activas en progreso."
+}

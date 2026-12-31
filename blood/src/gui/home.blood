@@ -90,6 +90,15 @@ pub enum Msg {
     ImportNotice
     DeleteSelected
     Dialog(bluestar.gui.dialogs.Msg)
+    Surfaces(bluestar.gui.surfaces.Msg)
+    SurfacesTick
+    OpenPalette
+    OpenImportMenu
+    OpenSortMenu
+    OpenGroupMenu
+    OpenFilterMenu
+    OpenColourMenu { secondary: bool }
+    ToggleTasksFlyout
 }
 
 /// One instance's mod ledger, loaded by the entry point so opening
@@ -141,6 +150,12 @@ pub struct State {
     pub explore_effects: Vec<bluestar.gui.explore.Effect> = []
     /// Pila modal del shell (vía M): import, eliminar, toasts.
     pub dialog: bluestar.gui.dialogs.State = bluestar.gui.dialogs.State {}
+    /// Superficies vía P: palette, popups, flyout, banner, grupos.
+    pub surfaces: bluestar.gui.surfaces.State = bluestar.gui.surfaces.State {}
+    pub surfaces_effects: Vec<bluestar.gui.surfaces.Effect> = []
+    pub big_picture_enabled: bool = true
+    pub engine_filter: str = ""
+    pub colour_secondary: bool = false
 }
 
 /// Builds the GUI state from loaded records: language and theme from
@@ -200,6 +215,10 @@ pub fn new_state_with_data(
         member: member,
         facts: facts.clone(),
     }
+    state.big_picture_enabled = settings.enable_big_picture
+    state.surfaces = bluestar.gui.surfaces.new_state(
+        state.strings, state.language, state.theme,
+    )
     state.settings_state = bluestar.gui.settings.new_state(settings, member, state.strings)
     state.explore_state = bluestar.gui.explore.with_shell(
         catalog_apps, [], state.strings, state.language, state.theme, settings)
@@ -273,13 +292,41 @@ priv fn t_or(s: State, key: str, fallback: str) -> str {
 
 /// Cards currently visible under search/filters/sort.
 pub fn visible(s: State) -> Vec<bluestar.gui.library.GameCard> {
-    bluestar.gui.library.visible_cards(
+    let base = bluestar.gui.library.visible_cards(
         s.cards,
         s.query,
         s.status_filter,
         s.genre_filter,
         s.sort,
     )
+    let filtered: Vec<bluestar.gui.library.GameCard> = []
+    for card in base {
+        if s.surfaces.group_filter is .Some(_)
+            && !bluestar.gui.surfaces.group_contains(s.surfaces, card.id) {
+            continue
+        }
+        if s.engine_filter.len() > 0 {
+            let engine = ""
+            for record in s.records {
+                if record.id == card.id && record.engine is .Some(found) {
+                    engine = std.text.ascii_lower_str(found.name)
+                }
+            }
+            let wanted = std.text.ascii_lower_str(s.engine_filter)
+            let matches = if wanted == "other" {
+                engine.len() > 0 && !engine.contains("unreal")
+                    && !engine.contains("unity") && !engine.contains("godot")
+                    && !engine.contains("source")
+            } else {
+                engine.contains(wanted)
+            }
+            if !matches {
+                continue
+            }
+        }
+        filtered.push(card.clone())
+    }
+    move filtered
 }
 
 priv fn selected(s: State) -> Option<bluestar.gui.library.GameCard> {
@@ -323,6 +370,14 @@ pub fn open_detail(mut s: State) -> bool {
             s.detail.dialog.theme = s.theme.clone()
             s.detail.facts = s.facts.clone()
             s.detail.membership = s.membership.clone()
+            s.detail.separator = s.separator.clone()
+            s.detail.disclaimer_accepted =
+                s.settings_state.settings.has_accepted_import_dlcs_disclaimer
+            s.detail.install_base_dir = bluestar.storage.settings_download_directory(
+                s.settings_state.settings, .None, s.separator,
+            )
+            s.detail.export_destination = s.detail.install_base_dir.clone()
+            bluestar.gui.detail.sync_surfaces_snapshot(mut s.detail)
             s.detail.cover_image = cover_image_for(s, found)
             s.detail.card = .Some(found.clone())
             s.screen = .Detail
@@ -371,6 +426,14 @@ pub fn open_detail(mut s: State) -> bool {
                 s.facts,
                 s.membership,
             )
+            s.detail.separator = s.separator.clone()
+            s.detail.disclaimer_accepted =
+                s.settings_state.settings.has_accepted_import_dlcs_disclaimer
+            s.detail.install_base_dir = bluestar.storage.settings_download_directory(
+                s.settings_state.settings, .None, s.separator,
+            )
+            s.detail.export_destination = s.detail.install_base_dir.clone()
+            bluestar.gui.detail.sync_surfaces_snapshot(mut s.detail)
             s.detail.cover_image = cover_image_for(s, found)
             s.detail_launch_seen = 0
             s.screen = .Detail
@@ -445,7 +508,9 @@ priv fn apply_detail(mut s: State, move msg: bluestar.gui.detail.Msg) {
 /// ¿Hay un modal abierto (shell o Detail)? Gate de teclas de fondo.
 pub fn dialog_open(s: State) -> bool {
     bluestar.gui.dialogs.is_open(s.dialog)
+        || bluestar.gui.surfaces.is_open(s.surfaces)
         || (s.screen == .Detail && bluestar.gui.dialogs.is_open(s.detail.dialog))
+        || (s.screen == .Detail && bluestar.gui.detail.surfaces_open(s.detail))
 }
 
 priv fn open_dialog(mut s: State, dialog: bluestar.gui.dialogs.Dialog) {
@@ -462,38 +527,14 @@ priv fn apply_dialog(mut s: State, move msg: bluestar.gui.dialogs.Msg) {
     let effect = bluestar.gui.dialogs.on(mut s.dialog, move msg)
     match effect.kind {
         "import_source" => {
-            match effect.value {
-                "zip" => {
-                    open_dialog(mut s, bluestar.gui.dialogs.file_picker_dialog(
-                        "import_zip", "", "open_file", "*.zip", false,
-                    ))
-                    s.notice = "${s.dialog.last_effect.code}: ${t_or(s, "String_BrowseZipFile", "Browse ZIP file")}"
-                }
-                "folder" => {
-                    open_dialog(mut s, bluestar.gui.dialogs.file_picker_dialog(
-                        "import_folder", "", "open_folder", "", false,
-                    ))
-                    s.notice = "${s.dialog.last_effect.code}: ${t_or(s, "String_BrowseGameFolder", "Browse game folder")}"
-                }
-                "explore" => {
-                    s.screen = .Explore
-                    s.zone = .Grid
-                }
-                _ => {
-                    s.notice =
-                        "${effect.value}: ${t_or(s, "String_NotPortedYet", "host step required")}"
-                    let _ = bluestar.gui.dialogs.push_toast(
-                        mut s.dialog, .Info, s.notice, "", "", "", 4000,
-                    )
-                }
-            }
+            apply_import_source(mut s, effect.value)
         }
         "delete_instance" => {
             if effect.confirmed {
                 s.notice =
                     "${t(s, "String_Delete")}: ${effect.target} (${effect.value}, host step required)"
                 let _ = bluestar.gui.dialogs.push_toast(
-                    mut s.dialog, .Warning, s.notice, "", "", "", 4000,
+                    mut s.dialog, .Warning, s.notice, "", "", "", 20000,
                 )
             } else {
                 s.notice = t(s, "String_Cancel")
@@ -510,6 +551,455 @@ priv fn apply_dialog(mut s: State, move msg: bluestar.gui.dialogs.Msg) {
             s.notice = effect.message.clone()
         }
         "toast_action" => {
+            s.notice = effect.value.clone()
+            s.surfaces_effects.push(bluestar.gui.surfaces.Effect {
+                kind: "toast_action",
+                value: effect.value.clone(),
+                confirmed: true,
+                ok: false,
+                code: "host_required",
+                message: effect.message.clone(),
+            })
+        }
+        _ => {}
+    }
+}
+
+priv fn sync_surfaces_shell(mut s: State) {
+    bluestar.gui.surfaces.sync_shell(mut s.surfaces, s.strings, s.language, s.theme)
+}
+
+priv fn palette_items(s: State) -> Vec<bluestar.gui.surfaces.PaletteItem> {
+    let items: Vec<bluestar.gui.surfaces.PaletteItem> = []
+    let nav_category = t_or(s, "String_PaletteCatNavigate", "Navigate")
+    items.push(bluestar.gui.surfaces.PaletteItem {
+        id: "nav:home", title: t(s, "String_NavDashboard"),
+        subtitle: t_or(s, "String_PaletteNavLibraryDesc", ""),
+        category: nav_category.clone(), icon_key: "home",
+        action: .Nav { screen: "home" },
+    })
+    items.push(bluestar.gui.surfaces.PaletteItem {
+        id: "nav:explore", title: t(s, "String_NavExplore"),
+        category: nav_category.clone(), icon_key: "explore",
+        action: .Nav { screen: "explore" },
+    })
+    items.push(bluestar.gui.surfaces.PaletteItem {
+        id: "nav:library", title: t(s, "String_NavLibrary"),
+        subtitle: t_or(s, "String_PaletteNavLibraryDesc", ""),
+        category: nav_category.clone(), icon_key: "library",
+        action: .Nav { screen: "library" },
+    })
+    items.push(bluestar.gui.surfaces.PaletteItem {
+        id: "nav:downloads", title: t_or(s, "String_ViewDownloads", "Downloads"),
+        category: nav_category.clone(), icon_key: "downloads",
+        action: .Nav { screen: "downloads" },
+    })
+    items.push(bluestar.gui.surfaces.PaletteItem {
+        id: "nav:settings", title: t(s, "String_NavSettings"),
+        category: nav_category.clone(), icon_key: "settings",
+        action: .Nav { screen: "settings" },
+    })
+    if s.big_picture_enabled {
+        items.push(bluestar.gui.surfaces.PaletteItem {
+            id: "big_picture",
+            title: t_or(s, "String_PaletteBigPictureTitle", "Big Picture"),
+            subtitle: t_or(s, "String_PaletteFullscreenDesc", ""),
+            category: t_or(s, "String_PaletteCatAction", "Actions"),
+            icon_key: "big_picture",
+            action: .BigPicture,
+        })
+    }
+    items.push(bluestar.gui.surfaces.PaletteItem {
+        id: "pause_downloads",
+        title: t_or(s, "String_PauseAllDownloads", "Pause all downloads"),
+        category: t_or(s, "String_PaletteCatAction", "Actions"),
+        icon_key: "pause",
+        action: .PauseDownloads,
+    })
+    for card in recent_cards(s, s.cards.len()) {
+        items.push(bluestar.gui.surfaces.PaletteItem {
+            id: "instance:${card.id}",
+            title: card.name.clone(),
+            subtitle: status_label(s, card.status),
+            category: t(s, "String_NavLibrary"),
+            icon_key: "instance",
+            image_url: card.cover_url.clone() ?? "",
+            action: .OpenInstance { id: card.id.clone() },
+        })
+    }
+    move items
+}
+
+priv fn menu_entry(id: str, label: str, detail: str, checked: bool) -> bluestar.gui.surfaces.MenuEntry {
+    bluestar.gui.surfaces.MenuEntry {
+        id: id.clone(), label: label.clone(), detail: detail.clone(),
+        checked: checked,
+    }
+}
+
+priv fn import_menu_entries(s: State) -> Vec<bluestar.gui.surfaces.MenuEntry> {
+    [
+        menu_entry("steam", t_or(s, "String_AddModalSteamTitle", "Steam"), t_or(s, "String_AddModalSteamDesc", ""), false),
+        menu_entry("epic", t_or(s, "String_AddModalEpicTitle", "Epic Games"), t_or(s, "String_AddModalEpicDesc", ""), false),
+        menu_entry("microsoft", t_or(s, "String_AddModalMicrosoftTitle", "Microsoft Store"), t_or(s, "String_AddModalMicrosoftDesc", ""), false),
+        menu_entry("zip", t_or(s, "String_AddModalZipTitle", "ZIP"), t_or(s, "String_AddModalZipDesc", ""), false),
+        menu_entry("folder", t_or(s, "String_AddModalFolderTitle", "Folder"), t_or(s, "String_AddModalFolderDesc", ""), false),
+        menu_entry("explore", t_or(s, "String_AddModalExploreTitle", "Explore"), t_or(s, "String_AddModalExploreDesc", ""), false),
+    ]
+}
+
+priv fn sort_menu_entries(s: State) -> Vec<bluestar.gui.surfaces.MenuEntry> {
+    [
+        menu_entry("name", t(s, bluestar.gui.library.SortMode.Name.label_key()), "", s.sort == .Name),
+        menu_entry("last_played", t(s, bluestar.gui.library.SortMode.LastPlayed.label_key()), "", s.sort == .LastPlayed),
+        menu_entry("playtime", t(s, bluestar.gui.library.SortMode.Playtime.label_key()), "", s.sort == .Playtime),
+        menu_entry("status", t(s, bluestar.gui.library.SortMode.Status.label_key()), "", s.sort == .Status),
+    ]
+}
+
+priv fn group_menu_entries(s: State) -> Vec<bluestar.gui.surfaces.MenuEntry> {
+    let entries: Vec<bluestar.gui.surfaces.MenuEntry> = []
+    entries.push(menu_entry(
+        "__all__", t(s, "String_AllInstances"), "",
+        s.surfaces.group_filter is .None,
+    ))
+    for group in s.surfaces.groups {
+        let entry = menu_entry(
+            group.name.clone(), group.name.clone(),
+            "${group.instance_ids.len()}",
+            s.surfaces.group_filter == .Some(group.name.clone()),
+        )
+        entry.delete_id = group.name.clone()
+        entries.push(entry)
+    }
+    entries.push(menu_entry(
+        "__new_group__",
+        t_or(s, "String_NewGroup", "New group"), "", false,
+    ))
+    move entries
+}
+
+priv fn filter_menu_entries(s: State) -> Vec<bluestar.gui.surfaces.MenuEntry> {
+    let entries: Vec<bluestar.gui.surfaces.MenuEntry> = []
+    entries.push(bluestar.gui.surfaces.MenuEntry {
+        id: "engine_header", label: t_or(s, "String_FilterEngine", "Engine"),
+        section: "engine",
+    })
+    for engine in ["", "unreal", "unity", "godot", "source", "other"] {
+        let label = if engine.len() == 0 {
+            t(s, "String_AllInstances")
+        } else {
+            engine.clone()
+        }
+        entries.push(menu_entry(
+            "engine:${engine}", label, "", s.engine_filter == engine,
+        ))
+    }
+    entries.push(bluestar.gui.surfaces.MenuEntry {
+        id: "status_header", label: t_or(s, "String_FilterStatus", "Status"),
+        section: "status",
+    })
+    entries.push(menu_entry(
+        "status:all", t(s, "String_AllInstances"), "",
+        s.status_filter is .None,
+    ))
+    for status in [
+        bluestar.core.instances.InstanceStatus.Ready,
+        bluestar.core.instances.InstanceStatus.Downloading,
+        bluestar.core.instances.InstanceStatus.NotInstalled,
+        bluestar.core.instances.InstanceStatus.Updating,
+    ] {
+        let id = match status {
+            .Ready => "status:ready"
+            .Downloading => "status:downloading"
+            .NotInstalled => "status:not_installed"
+            .Updating => "status:update_available"
+            _ => "status:all"
+        }
+        entries.push(menu_entry(
+            id, status_label(s, status), "",
+            s.status_filter == .Some(status),
+        ))
+    }
+    entries.push(menu_entry(
+        "clear_filters",
+        t_or(s, "String_ClearFilters", "Clear filters"), "", false,
+    ))
+    move entries
+}
+
+priv fn colour_menu_entries(s: State) -> Vec<bluestar.gui.surfaces.MenuEntry> {
+    let entries: Vec<bluestar.gui.surfaces.MenuEntry> = []
+    let current_hex = if s.colour_secondary {
+        s.theme.secondary.clone()
+    } else {
+        s.theme.primary.clone()
+    }
+    for colour in bluestar.core.appearance.appearance_colours() {
+        let entry = menu_entry(
+            colour.id.clone(),
+            t_or(s, colour.name_key, if s.language == "es" { colour.name_es } else { colour.name_en }),
+            colour.hex.clone(),
+            std.text.ascii_lower_str(colour.hex) == std.text.ascii_lower_str(current_hex),
+        )
+        entries.push(entry)
+    }
+    move entries
+}
+
+pub fn sync_tasks(mut s: State) {
+    sync_surfaces_shell(mut s)
+    let tasks: Vec<bluestar.gui.surfaces.TaskItem> = []
+    if s.detail.present {
+        let job = s.detail.queue.get(s.detail.record.id)
+        if job is .Some(found) && found.status.is_active() {
+            tasks.push(bluestar.gui.surfaces.TaskItem {
+                id: found.instance_id.clone(),
+                title: found.name.clone(),
+                step: found.operation_label(),
+                percent_x10: found.percentage_x10.to_i64(),
+                can_cancel: found.status.can_cancel(),
+                active: true,
+            })
+        }
+    }
+    for card in s.cards {
+        if card.status == .Downloading || card.status == .Updating {
+            let known = false
+            for task in tasks {
+                if task.id == card.id {
+                    known = true
+                }
+            }
+            if !known {
+                tasks.push(bluestar.gui.surfaces.TaskItem {
+                    id: card.id.clone(),
+                    title: card.name.clone(),
+                    step: status_label(s, card.status),
+                    percent_x10: 0,
+                    can_cancel: true,
+                    active: true,
+                })
+            }
+        }
+    }
+    let _ = bluestar.gui.surfaces.on(mut s.surfaces, .SetTasks { tasks: tasks })
+}
+
+priv fn apply_import_source(mut s: State, source: str) {
+    match source {
+        "zip" => {
+            open_dialog(mut s, bluestar.gui.dialogs.file_picker_dialog(
+                "import_zip", "", "open_file", "*.zip", false,
+            ))
+            s.notice = t_or(s, "String_BrowseZipFile", "Browse ZIP file")
+        }
+        "folder" => {
+            open_dialog(mut s, bluestar.gui.dialogs.file_picker_dialog(
+                "import_folder", "", "open_folder", "", false,
+            ))
+            s.notice = t_or(s, "String_BrowseGameFolder", "Browse game folder")
+        }
+        "explore" => {
+            s.screen = .Explore
+            s.zone = .Grid
+        }
+        _ => {
+            s.notice = "${source}: ${t_or(s, "String_NotPortedYet", "host step required")}"
+            let _ = bluestar.gui.dialogs.push_toast(
+                mut s.dialog, .Info, s.notice, "", "", "", 20000,
+            )
+        }
+    }
+}
+
+priv fn apply_surfaces(mut s: State, move msg: bluestar.gui.surfaces.Msg) {
+    sync_surfaces_shell(mut s)
+    let effect = bluestar.gui.surfaces.on(mut s.surfaces, move msg)
+    if effect.kind != "none" {
+        s.surfaces_effects.push(effect.clone())
+    }
+    match effect.kind {
+        "palette_action" => {
+            if effect.palette_action is .Some(action) {
+                match action {
+                    .Nav { screen } => {
+                        match screen {
+                            "home" => s.screen = .Home
+                            "explore" => s.screen = .Explore
+                            "library" => s.screen = .Library
+                            "settings" => s.screen = .Settings
+                            "downloads" => {
+                                sync_tasks(mut s)
+                                let _ = bluestar.gui.surfaces.on(
+                                    mut s.surfaces, .ToggleTasks,
+                                )
+                                if s.surfaces.tasks.len() == 0 {
+                                    s.notice = t_or(
+                                        s, "String_NoActiveTasks", "No active tasks",
+                                    )
+                                }
+                            }
+                            _ => {}
+                        }
+                        s.zone = .Grid
+                    }
+                    .OpenInstance { id } => {
+                        let cards = visible(s)
+                        for i in 0..cards.len() {
+                            if cards[i].id == id {
+                                s.focus_index = i
+                            }
+                        }
+                        if !(selected(s) is .Some(card) && card.id == id) {
+                            // Fuera del filtro actual: limpiar para abrir.
+                            s.query = ""
+                            s.status_filter = .None
+                            s.genre_filter = .None
+                            s.engine_filter = ""
+                            s.surfaces.group_filter = .None
+                            let all = visible(s)
+                            for i in 0..all.len() {
+                                if all[i].id == id {
+                                    s.focus_index = i
+                                }
+                            }
+                        }
+                        let _ = open_detail(mut s)
+                    }
+                    .ExploreSearch { query } => {
+                        s.screen = .Explore
+                        s.zone = .Grid
+                        let _ = bluestar.gui.explore.on(
+                            mut s.explore_state, .SearchChanged { value: query },
+                        )
+                    }
+                    .BigPicture => {
+                        s.notice = "${t_or(s, "String_PaletteBigPictureTitle", "Big Picture")}: host_required"
+                    }
+                    .PauseDownloads => {
+                        if s.detail.present {
+                            let ok = s.detail.queue.pause(s.detail.record.id)
+                            s.notice = if ok {
+                                t(s, "String_Pause")
+                            } else {
+                                "${t_or(s, "String_PauseAllDownloads", "Pause all downloads")}: host_required"
+                            }
+                        } else {
+                            s.notice = "${t_or(s, "String_PauseAllDownloads", "Pause all downloads")}: host_required"
+                        }
+                    }
+                }
+            }
+        }
+        "menu_pick" => {
+            match effect.menu_kind {
+                "import" => apply_import_source(mut s, effect.value)
+                "library_sort" => {
+                    s.sort = match effect.value {
+                        "last_played" => .LastPlayed
+                        "playtime" => .Playtime
+                        "status" => .Status
+                        _ => .Name
+                    }
+                    clamp_focus(mut s)
+                }
+                "library_group" => {
+                    if effect.value == "__new_group__" {
+                        let instances: Vec<bluestar.gui.surfaces.GroupInstance> = []
+                        for card in s.cards {
+                            instances.push(bluestar.gui.surfaces.GroupInstance {
+                                id: card.id.clone(), name: card.name.clone(),
+                            })
+                        }
+                        let _ = bluestar.gui.surfaces.on(
+                            mut s.surfaces, .OpenCreateGroup { instances: instances },
+                        )
+                    } else if effect.value == "__all__" {
+                        s.surfaces.group_filter = .None
+                        s.focus_index = 0
+                        clamp_focus(mut s)
+                    } else {
+                        s.surfaces.group_filter = .Some(effect.value.clone())
+                        s.focus_index = 0
+                        clamp_focus(mut s)
+                    }
+                }
+                "library_filter" => {
+                    if effect.value == "clear_filters" {
+                        s.engine_filter = ""
+                        s.status_filter = .None
+                        s.genre_filter = .None
+                        s.query = ""
+                    } else if effect.value.starts_with("engine:") {
+                        s.engine_filter = effect.value[7..effect.value.len()].clone()
+                    } else if effect.value.starts_with("status:") {
+                        s.status_filter = match effect.value {
+                            "status:ready" => .Some(.Ready)
+                            "status:downloading" => .Some(.Downloading)
+                            "status:not_installed" => .Some(.NotInstalled)
+                            "status:update_available" => .Some(.Updating)
+                            _ => .None
+                        }
+                    }
+                    s.focus_index = 0
+                    clamp_focus(mut s)
+                }
+                "colour" => {
+                    let settings_msg = if s.colour_secondary {
+                        bluestar.gui.settings.Msg.SetSecondaryColour { id: effect.value.clone() }
+                    } else {
+                        bluestar.gui.settings.Msg.SetAccentColour { id: effect.value.clone() }
+                    }
+                    // Reusar la cadena Settings de on() vía efecto directo:
+                    let effects = bluestar.gui.settings.on(
+                        mut s.settings_state, move settings_msg,
+                    )
+                    for settings_effect in effects {
+                        match settings_effect.clone() {
+                            .PersistSettings { settings, changed } => {
+                                s.settings_effects.push(.PersistSettings {
+                                    settings: settings.clone(), changed: changed.clone(),
+                                })
+                            }
+                            .ThemeChanged { theme, settings } => {
+                                s.theme = theme.clone()
+                                s.detail.theme = theme.clone()
+                                s.explore_state.theme = theme.clone()
+                                s.dialog.theme = theme.clone()
+                                s.detail.dialog.theme = theme.clone()
+                                sync_surfaces_shell(mut s)
+                                s.settings_effects.push(.ThemeChanged {
+                                    theme: theme, settings: settings.clone(),
+                                })
+                            }
+                            .BlockedBlu { control: _, attempted: _ } => {
+                                s.notice = s.settings_state.notice.clone()
+                            }
+                            .Notice { code: _, message } => {
+                                s.notice = message.clone()
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        "group_saved" | "group_selected" | "group_deleted" | "group_filter_cleared" | "menu_delete" => {
+            s.focus_index = 0
+            clamp_focus(mut s)
+            if effect.group_name.len() > 0 {
+                s.notice = effect.group_name.clone()
+            }
+        }
+        "cancel_task" => {
+            s.notice = "${effect.message}: host_required"
+        }
+        "update_install_now" | "update_after_downloads" => {
+            s.notice = "${effect.value}: host_required"
+        }
+        "update_later" => {
             s.notice = effect.value.clone()
         }
         _ => {}
@@ -882,9 +1372,20 @@ priv fn toolbar(mut v: ui.View<Msg>, s: State) {
             )
         }
         v.row("filter-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            v.button("sort", "⇅ ${sort_label}", .CycleSort)
-            v.button("status-filter", status_label_text, .CycleStatusFilter)
+            v.button("sort", "⇅ ${sort_label}", .OpenSortMenu)
+            v.button("status-filter", status_label_text, .OpenFilterMenu)
             v.button("genre-filter", genre_label, .CycleGenreFilter)
+            v.button(
+                "group-filter",
+                s.surfaces.group_filter.clone()
+                    ?? t_or(s, "String_CustomGroup", "Group"),
+                .OpenGroupMenu,
+            )
+            v.button(
+                "colour-menu",
+                t_or(s, "String_BluAccentColour", "Colour"),
+                .OpenColourMenu { secondary: false },
+            )
             if s.query.len() > 0 || s.status_filter is .Some(_) || s.genre_filter is .Some(_) {
                 v.button("clear-filters", t_or(s, "String_ClearFilters", "Clear filters"), .ClearFilters)
             }
@@ -926,7 +1427,7 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State) {
                 v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(p.text) }),
             )
             nav_items(mut v, s)
-            v.button("nav-add", "+", .ImportNotice)
+            v.button("nav-add", "+", .OpenImportMenu)
             v.space()
             if s.member {
                 ui.kit.badge(mut v, "blu", t(s, "String_BluBadge"), .Accent, .Dark)
@@ -964,7 +1465,7 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State) {
             )
         }
         nav_items(mut v, s)
-        v.button("nav-add", "+", .ImportNotice)
+        v.button("nav-add", "+", .OpenImportMenu)
         // Recent instance shortcuts (up to 5), like MainWindow.
         let recent = recent_cards(s, 5)
         if recent.len() > 0 {
@@ -1038,7 +1539,7 @@ priv fn titlebar(mut v: ui.View<Msg>, s: State) {
         v.button(
             "search-pill",
             "⌕ ${t(s, "String_SearchLibraryPlaceholder")}  Ctrl+K",
-            .FocusSearch,
+            .OpenPalette,
         )
         v.space()
         if active_downloads(s) > 0 {
@@ -1070,6 +1571,13 @@ priv fn statusbar(mut v: ui.View<Msg>, s: State) {
             "↓ ${t_or(s, "String_ViewDownloads", "Downloads")}"
         }
         v.text("downloads", label, v.style(ui.Style { color: .Some(p.secondary_text) }))
+        if s.surfaces.tasks.len() > 0 {
+            v.button(
+                "tasks-flyout",
+                bluestar.gui.surfaces.status_text(s.surfaces),
+                .ToggleTasksFlyout,
+            )
+        }
         v.space()
         if s.notice.len() > 0 {
             v.text("notice", s.notice, v.style(ui.Style { color: .Some(p.accent) }))
@@ -1130,7 +1638,7 @@ priv fn greeting_hero(mut v: ui.View<Msg>, s: State) {
             }
         }
         v.space()
-        v.button("import", "+", .ImportNotice)
+        v.button("import", "+", .OpenImportMenu)
         ui.kit.button(
             mut v,
             "my-instances",
@@ -1340,7 +1848,7 @@ priv fn library_main(mut v: ui.View<Msg>, s: State) {
             )
             stat_chip(mut v, s, "count-pill", "${s.cards.len()}", t(s, "String_InstancesStat"), p.accent)
             v.space()
-            v.button("new-instance", "+ ${t_or(s, "String_NewInstance", "New instance")}", .ImportNotice)
+            v.button("new-instance", "+ ${t_or(s, "String_NewInstance", "New instance")}", .OpenImportMenu)
             v.button("delete-selected", t(s, "String_Delete"), .DeleteSelected)
         }
         toolbar(mut v, s)
@@ -1389,6 +1897,13 @@ priv fn screen_main(mut v: ui.View<Msg>, s: State) {
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
     let theme = theme_colors(s)
+    if !dialog_open(s) {
+        v.key(
+            ui.KeyIn.Char { ch: 107 },
+            ui.Mods { ctrl: true },
+            .OpenPalette,
+        )
+    }
     if dialog_open(s) {
         // Modal abierto: solo teclas del diálogo (las registra su
         // draw dentro del scope); el fondo queda gateado y el scrim
@@ -1437,6 +1952,13 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
     }
     v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(theme.bg) }) }) { mut v =>
         titlebar(mut v, s)
+        v.scope(
+            "update-banner",
+            |move m: bluestar.gui.surfaces.Msg| -> Msg { .Surfaces(move m) },
+            |mut v| {
+                bluestar.gui.surfaces.draw_banner(s.surfaces, mut v)
+            },
+        )
         if s.theme.top_bar {
             v.col("shell", ui.Box { h: .Fill }) { mut v =>
                 sidebar(mut v, s)
@@ -1462,6 +1984,13 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             bluestar.gui.dialogs.draw(s.dialog, mut v)
         },
     )
+    v.scope(
+        "surfaces",
+        |move m: bluestar.gui.surfaces.Msg| -> Msg { .Surfaces(move m) },
+        |mut v| {
+            bluestar.gui.surfaces.draw(s.surfaces, mut v)
+        },
+    )
 }
 
 priv fn search_field_id() -> ui.Id {
@@ -1475,6 +2004,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
     // messages do not spawn parallel loops).
     let webview_was_open = s.detail.webview_open
     let webview_is_tick = msg is .WebViewTick
+    let surfaces_is_tick = msg is .SurfacesTick
     match msg {
         .Select(index) => {
             s.focus_index = index
@@ -1551,6 +2081,8 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.query = ""
             s.status_filter = .None
             s.genre_filter = .None
+            s.engine_filter = ""
+            s.surfaces.group_filter = .None
             s.focus_index = 0
             clamp_focus(mut s)
         }
@@ -1561,6 +2093,8 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.explore_state.language = s.language.clone()
             s.dialog.language = s.language.clone()
             s.detail.dialog.language = s.language.clone()
+            sync_surfaces_shell(mut s)
+            s.detail.surfaces.language = s.language.clone()
         }
         .ShowHome => {
             s.screen = .Home
@@ -1591,6 +2125,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                         s.explore_state.language = language.clone()
                         s.dialog.language = language.clone()
                         s.detail.dialog.language = language.clone()
+                        sync_surfaces_shell(mut s)
                         s.settings_effects.push(.LanguageChanged { language: language, settings: settings.clone() })
                     }
                     .ThemeChanged { theme, settings } => {
@@ -1599,6 +2134,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                         s.explore_state.theme = theme.clone()
                         s.dialog.theme = theme.clone()
                         s.detail.dialog.theme = theme.clone()
+                        sync_surfaces_shell(mut s)
                         s.settings_effects.push(.ThemeChanged { theme: theme, settings: settings.clone() })
                     }
                     .Notice { code: _, message } => { s.notice = message.clone() }
@@ -1698,7 +2234,10 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         }
         .ImportNotice => {
             s.notice = t_or(s, "String_ImportInstanceFrom", "Import instance")
-            open_dialog(mut s, bluestar.gui.dialogs.import_source_dialog())
+            sync_surfaces_shell(mut s)
+            apply_surfaces(mut s, .ToggleMenu {
+                kind: .Import, entries: import_menu_entries(s),
+            })
         }
         .DeleteSelected => {
             let card = selected(s)
@@ -1713,6 +2252,49 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Dialog(dialog_msg) => {
             apply_dialog(mut s, move dialog_msg)
         }
+        .Surfaces(surface_msg) => {
+            apply_surfaces(mut s, move surface_msg)
+        }
+        .SurfacesTick => {
+            let _ = bluestar.gui.dialogs.on(mut s.dialog, .Tick { ms: 250 })
+            let _ = bluestar.gui.dialogs.on(mut s.detail.dialog, .Tick { ms: 250 })
+            sync_tasks(mut s)
+        }
+        .OpenPalette => {
+            sync_tasks(mut s)
+            apply_surfaces(mut s, .OpenPalette { items: palette_items(s) })
+        }
+        .OpenImportMenu => {
+            s.notice = t_or(s, "String_ImportInstanceFrom", "Import instance")
+            apply_surfaces(mut s, .ToggleMenu {
+                kind: .Import, entries: import_menu_entries(s),
+            })
+        }
+        .OpenSortMenu => {
+            apply_surfaces(mut s, .ToggleMenu {
+                kind: .LibrarySort, entries: sort_menu_entries(s),
+            })
+        }
+        .OpenGroupMenu => {
+            apply_surfaces(mut s, .ToggleMenu {
+                kind: .LibraryGroup, entries: group_menu_entries(s),
+            })
+        }
+        .OpenFilterMenu => {
+            apply_surfaces(mut s, .ToggleMenu {
+                kind: .LibraryFilter, entries: filter_menu_entries(s),
+            })
+        }
+        .OpenColourMenu { secondary } => {
+            s.colour_secondary = secondary
+            apply_surfaces(mut s, .ToggleMenu {
+                kind: .Colour, entries: colour_menu_entries(s),
+            })
+        }
+        .ToggleTasksFlyout => {
+            sync_tasks(mut s)
+            apply_surfaces(mut s, .ToggleTasks)
+        }
         .WebViewTick => {
             // Nothing to update here: the host pumps the native
             // surface and drains its events around this message.
@@ -1720,6 +2302,16 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
     }
     if s.detail.webview_open && (webview_is_tick || !webview_was_open) {
         cmds.after(std.time.millis(100), .WebViewTick)
+    }
+    if (s.dialog.toasts.len() > 0 || s.detail.dialog.toasts.len() > 0
+        || s.surfaces.tasks_open)
+        && (surfaces_is_tick || s.surfaces.tasks_open
+            || s.dialog.toasts.len() > 0 || s.detail.dialog.toasts.len() > 0) {
+        // Una sola cadena de 250 ms mientras haya toasts/flyout:
+        // se rearma en cada tick y al abrir superficies con toast.
+        if surfaces_is_tick || s.surfaces.tasks_open {
+            cmds.after(std.time.millis(250), .SurfacesTick)
+        }
     }
     move cmds
 }
@@ -2061,12 +2653,13 @@ test "gui modal dialog gates background keys and import chains picker" {
     assert dialog_open(s)
     w.input_with(mut s, .Key { key: ui.KeyIn.Escape }, draw, on)
     assert !dialog_open(s)
-    // Import abre selector de fuente; ZIP encadena picker host.
+    // Import abre popup vía P; ZIP encadena picker host.
     ui.dispatch_with(mut w, mut s, .ImportNotice, draw, on)
     assert dialog_open(s)
-    ui.dispatch_with(mut w, mut s, .Dialog(.SelectItem(3)), draw, on)
+    assert s.surfaces.menu is .Some(kind) && kind == .Import
+    ui.dispatch_with(mut w, mut s, .Surfaces(.MenuPick { index: 3 }), draw, on)
     assert dialog_open(s)
-    assert s.notice.contains("host_required:open_file")
+    assert bluestar.gui.dialogs.is_open(s.dialog)
     ui.dispatch_with(mut w, mut s, .Dialog(.PickerPicked { value: "/games/a.zip" }), draw, on)
     assert !dialog_open(s)
     assert s.notice == "/games/a.zip"
@@ -2092,4 +2685,58 @@ test "gui escape closes the webview panel before backing out of detail" {
     let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
     w.input_with(mut s, .Key { key: ui.KeyIn.Escape }, draw, on)
     assert s.screen == .Library
+}
+
+test "gui surfaces palette menus groups tasks banner and toast tick integrate" {
+    let s = fixture_state("es")
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    ui.dispatch_with(mut w, mut s, .OpenPalette, draw, on)
+    assert s.surfaces.palette_open
+    assert bluestar.gui.surfaces.results(s.surfaces).len() > 0
+    ui.dispatch_with(mut w, mut s, .Surfaces(.PaletteQuery { value: "biblioteca" }), draw, on)
+    ui.dispatch_with(mut w, mut s, .Surfaces(.PaletteExecuteSelected), draw, on)
+    assert !s.surfaces.palette_open
+    // Menú sort + filtro estado que queda abierto.
+    ui.dispatch_with(mut w, mut s, .OpenSortMenu, draw, on)
+    ui.dispatch_with(mut w, mut s, .Surfaces(.MenuPick { index: 2 }), draw, on)
+    assert s.sort == .Playtime
+    ui.dispatch_with(mut w, mut s, .OpenFilterMenu, draw, on)
+    // Índices: header engine, all, unreal, unity, godot, source,
+    // other, header status, all, ready...
+    ui.dispatch_with(mut w, mut s, .Surfaces(.MenuPick { index: 9 }), draw, on)
+    assert s.status_filter == .Some(.Ready)
+    assert s.surfaces.menu is .Some(_)
+    ui.dispatch_with(mut w, mut s, .Surfaces(.CloseMenu), draw, on)
+    ui.dispatch_with(mut w, mut s, .ClearFilters, draw, on)
+    // Grupo de sesión filtra visible().
+    ui.dispatch_with(mut w, mut s, .OpenGroupMenu, draw, on)
+    ui.dispatch_with(mut w, mut s, .Surfaces(.MenuPick { index: 1 }), draw, on)
+    assert s.surfaces.group_draft_open
+    let first_id = s.cards[0].id.clone()
+    ui.dispatch_with(mut w, mut s, .Surfaces(.ToggleGroupInstance { id: first_id.clone() }), draw, on)
+    ui.dispatch_with(mut w, mut s, .Surfaces(.GroupNameChanged { value: "Favoritos" }), draw, on)
+    ui.dispatch_with(mut w, mut s, .Surfaces(.SaveGroup), draw, on)
+    assert visible(s).len() == 1
+    assert visible(s)[0].id == first_id
+    ui.dispatch_with(mut w, mut s, .ClearFilters, draw, on)
+    assert visible(s).len() == 5
+    // Flyout tareas + banner + toast TTL 20 s por tick.
+    sync_tasks(mut s)
+    assert s.surfaces.tasks.len() >= 1
+    ui.dispatch_with(mut w, mut s, .ToggleTasksFlyout, draw, on)
+    assert s.surfaces.tasks_open
+    ui.dispatch_with(mut w, mut s, .Surfaces(.SetUpdate {
+        banner: .Some(bluestar.gui.surfaces.UpdateBanner {
+            version: "2.0.0", tooltip: "BlueStar 2.0.0", has_downloads: true,
+        }),
+    }), draw, on)
+    assert bluestar.gui.surfaces.banner_visible(s.surfaces)
+    let _ = bluestar.gui.dialogs.push_toast(
+        mut s.dialog, .Progress, "Descargando", "", "", "", 20000,
+    )
+    assert s.dialog.toasts.len() == 1
+    ui.dispatch_with(mut w, mut s, .SurfacesTick, draw, on)
+    assert s.dialog.toasts.len() == 1
+    assert s.dialog.toasts[0].elapsed_ms == 250
 }

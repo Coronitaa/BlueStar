@@ -234,6 +234,7 @@ pub fn initial_state_host(
     } else if host.open_screen == "explore" {
         state.screen = .Explore
     }
+    bluestar.gui.home.sync_tasks(mut state)
     if host.open_detail {
         let visible_cards = bluestar.gui.home.visible(state)
         for i in 0..visible_cards.len() {
@@ -272,6 +273,9 @@ pub struct ExecutorBox {
     pub drained: u64 = 0
     pub settings_drained: u64 = 0
     pub explore_drained: u64 = 0
+    pub surfaces_drained: u64 = 0
+    pub detail_surfaces_drained: u64 = 0
+    pub install_plans_drained: u64 = 0
     pub settings_queue: Vec<bluestar.storage.SettingsRecord> = []
     pub add_queue: Vec<bluestar.catalog.CatalogApp> = []
     pub load_queue: u64 = 0
@@ -525,10 +529,22 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
     if box_id == 0 { return }
     let settings_from = 0u64
     let explore_from = 0u64
-    match std.hot.try_with_box_mut<ExecutorBox, (u64, u64)>(box_id, { mut box =>
-        (box.settings_drained, box.explore_drained)
+    let surfaces_from = 0u64
+    let detail_surfaces_from = 0u64
+    let install_plans_from = 0u64
+    match std.hot.try_with_box_mut<ExecutorBox, (u64, u64, u64, u64, u64)>(box_id, { mut box =>
+        (
+            box.settings_drained, box.explore_drained, box.surfaces_drained,
+            box.detail_surfaces_drained, box.install_plans_drained,
+        )
     }) {
-        .Some(values) => { settings_from = values.0; explore_from = values.1 }
+        .Some(values) => {
+            settings_from = values.0
+            explore_from = values.1
+            surfaces_from = values.2
+            detail_surfaces_from = values.3
+            install_plans_from = values.4
+        }
         .None => {}
     }
     let records: Vec<bluestar.storage.SettingsRecord> = []
@@ -555,12 +571,46 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
         }
         j += 1
     }
+    // Superficies vía P: requests host estructurados. La ejecución
+    // real (picker nativo, modpack ZIP, browser online, export
+    // streaming, .lnk, update apply) queda para el host/O; acá se
+    // drenan una sola vez como notices honestos, nunca éxito falso.
+    let surface_notices: Vec<str> = []
+    let k = surfaces_from
+    loop {
+        if k >= state.surfaces_effects.len() { break }
+        let effect = state.surfaces_effects[k].clone()
+        if effect.code.starts_with("host_required") {
+            surface_notices.push("${effect.kind}: host_required ${effect.value}")
+        }
+        k += 1
+    }
+    let m = detail_surfaces_from
+    loop {
+        if m >= state.detail.surface_requests.len() { break }
+        let effect = state.detail.surface_requests[m].clone()
+        surface_notices.push("${effect.kind}: ${effect.code} ${effect.value}")
+        m += 1
+    }
+    let n = install_plans_from
+    loop {
+        if n >= state.detail.install_plans.len() { break }
+        let plan = state.detail.install_plans[n].clone()
+        surface_notices.push(
+            "install_plan: host_required persist ${plan.game_name} -> ${plan.install_path}",
+        )
+        n += 1
+    }
     let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
         for record in records { box.settings_queue.push(record.clone()) }
         for app in adds { box.add_queue.push(app.clone()) }
+        for notice in surface_notices { box.screen_notices.push(notice.clone()) }
         box.load_queue += loads
         box.settings_drained = state.settings_effects.len()
         box.explore_drained = state.explore_effects.len()
+        box.surfaces_drained = state.surfaces_effects.len()
+        box.detail_surfaces_drained = state.detail.surface_requests.len()
+        box.install_plans_drained = state.detail.install_plans.len()
         true
     })
 }

@@ -1,0 +1,3250 @@
+/// Superficies de InstanceDetail (vía P): modpacks, navegador de
+/// mods de cuatro proveedores, exportar instancia a ZIP y crear
+/// accesos directos, como módulo Elm puro.
+///
+/// Contrato con el host/coordinador:
+/// - `on`/`draw` no hacen Fs, red, procesos ni leen reloj. El host
+///   alimenta snapshots con `Msg.SetSnapshot` (y puede ajustar campos
+///   públicos como `separator`, `browser_results` o `browser_total`)
+///   y ejecuta los `Effect` devueltos; los efectos que requieren
+///   host se acumulan además en `State.requests` (append-only).
+/// - Honestidad: lo que todavía debe hacer el host sale con
+///   `ok=false`, `code="host_required"` (o `host_required:<picker>`
+///   para pickers nativos). Nunca se finge persistencia: aplicar,
+///   borrar o importar un modpack solo cambia el snapshot local
+///   cuando llega `Msg.HostResult` con `ok=true`. Guardar un
+///   modpack sí actualiza el snapshot local de inmediato (es el
+///   borrador que el usuario ve) pero el efecto sigue siendo
+///   `host_required` y el borrador se cierra recién con el
+///   `HostResult` de `modpack_save`.
+/// - Gate BLU en GUI: modpacks y navegador exigen membresía activa
+///   (`authorize_operation(.Search)`, el mismo gate del servicio).
+///   Sin BLU, cualquier Msg de esas superficies devuelve
+///   `ok=false`, `code="blu_required"` y no muta nada salvo
+///   `notice`/`error`/`last_effect`. `CloseSurface` queda siempre
+///   disponible como salida de emergencia y exportar/accesos
+///   directos no requieren BLU.
+/// - Secretos: nunca API keys ni enlaces `nxm` crudos en State,
+///   Effect o logs. El input manual se sanitiza al tipear: un
+///   enlace nxm/vortex se guarda como centinela y el host debe
+///   capturar el enlace real fuera de la GUI (protocolo nxm del
+///   sistema); una URL con credenciales en la query se redacta y
+///   se rechaza con `manual_link_redacted`.
+///
+/// Brechas nombradas: el host resuelve soporte de proveedor,
+/// búsqueda/instalación, pickers, ZIP/INI y accesos; importar un
+/// modpack dentro del borrador pide al host que parsee el archivo
+/// y reinyecte la selección (no hay Msg de selección de borrador,
+/// el coordinador puede usar Toggle/SelectAll tras el snapshot).
+namespace bluestar.gui.detail_surfaces
+
+
+/// Un mod instalado del snapshot del host.
+pub struct ModEntry {
+    pub id: str = ""
+    pub name: str = ""
+    pub version: str = ""
+    pub enabled: bool = false
+    pub source: str = ""
+    pub size_bytes: i64 = 0
+}
+
+/// Proveedores del navegador de mods, en orden de pestañas.
+@derive(Copy, Eq, Show)
+pub enum Provider {
+    Thunderstore
+    Workshop
+    CurseForge
+    Nexus
+}
+
+pub fn Provider.id(provider: Provider) -> str {
+    match provider {
+        .Thunderstore => "thunderstore"
+        .Workshop => "workshop"
+        .CurseForge => "curseforge"
+        .Nexus => "nexus"
+    }
+}
+
+pub fn Provider.label_key(provider: Provider) -> str {
+    match provider {
+        .Thunderstore => "String_ThunderstoreBrowserTitle"
+        .Workshop => "String_WorkshopBrowserTitle"
+        .CurseForge => "String_CurseForgeBrowserTitle"
+        .Nexus => "String_NexusBrowserTitle"
+    }
+}
+
+pub fn all_providers() -> Vec<Provider> {
+    [.Thunderstore, .Workshop, .CurseForge, .Nexus]
+}
+
+/// Soporte de un proveedor para esta instancia, según el host.
+/// `known=false` = todavía sin resolver: la GUI pide al host que
+/// resuelva/busque. `known && !supported` = no soportado para este
+/// juego: buscar/instalar se rechaza con `unsupported_provider`.
+pub struct ProviderSupport {
+    pub provider: Provider = .Thunderstore
+    pub supported: bool = false
+    pub known: bool = false
+    pub detail: str = ""
+    pub community: str = ""
+    pub game_id: i64 = 0
+    pub domain: str = ""
+}
+
+/// Un resultado del navegador, tal como lo entrega el host.
+pub struct BrowserItem {
+    pub id: str = ""
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub version: str = ""
+    pub author: str = ""
+    pub downloads: i64 = 0
+    pub installed: bool = false
+    pub can_install: bool = true
+    pub page_url: str = ""
+    pub file_id: str = ""
+}
+
+/// Variable INI editable al exportar (el host escribe el INI/ZIP).
+pub struct IniVar {
+    pub key: str = ""
+    pub value: str = ""
+}
+
+/// Resultado estructurado de un Msg. `confirmed` dice si el usuario
+/// resolvió afirmativamente; `ok` solo si el paso corrió en este
+/// proceso. `pack` lleva el modpack a persistir en `modpack_save`;
+/// `ini_vars` las variables de `export_instance`; `destinations`
+/// los destinos de `create_shortcuts`; `selected` ids o parámetros
+/// estructurados según `kind`.
+pub struct Effect {
+    pub kind: str = "none"
+    pub target: str = ""
+    pub confirmed: bool = false
+    pub ok: bool = true
+    pub code: str = "none"
+    pub message: str = ""
+    pub value: str = ""
+    pub path: str = ""
+    pub selected: Vec<str> = []
+    pub pack: Option<bluestar.services.mods_online.Modpack> = .None
+    pub ini_vars: Vec<IniVar> = []
+    pub destinations: Vec<str> = []
+}
+
+pub struct State {
+    pub strings: bluestar.i18n.localization.StringTable =
+        bluestar.i18n.localization.StringTable { keys: [], en: [], es: [] }
+    pub language: str = "en"
+    pub theme: bluestar.gui.library.GuiTheme = bluestar.gui.library.resolve_theme(
+        bluestar.storage.default_settings(),
+        false,
+    )
+    pub membership: bluestar.core.blu.BluMembership = bluestar.core.blu.BluMembership.none()
+    /// Separador de rutas del host; Detail lo ajusta directo.
+    pub separator: str = "/"
+    // Snapshot de la instancia (host).
+    pub instance_id: str = ""
+    pub app_id: u64 = 0
+    pub instance_name: str = ""
+    pub install_path: str = ""
+    pub mods: Vec<ModEntry> = []
+    pub modpacks: Vec<bluestar.services.mods_online.Modpack> = []
+    pub active_modpack: Option<str> = .None
+    // Modpacks.
+    pub modpack_view_blocks: bool = true
+    pub modpack_draft_open: bool = false
+    /// Nombre original si el borrador edita un pack existente.
+    pub modpack_draft_editing: str = ""
+    pub modpack_draft_name: str = ""
+    pub modpack_draft_icon_path: str = ""
+    pub modpack_draft_selected: Vec<str> = []
+    pub pending_delete_modpack: str = ""
+    pub pending_export_modpack: str = ""
+    pub pending_apply_modpack: str = ""
+    // Navegador de mods.
+    pub browser_open: bool = false
+    pub browser_provider: Provider = .Thunderstore
+    pub provider_support: Vec<ProviderSupport> = []
+    pub browser_query: str = ""
+    pub browser_sort: str = ""
+    pub browser_tag: str = ""
+    pub browser_category: str = ""
+    pub browser_page: u64 = 0
+    pub browser_results: Vec<BrowserItem> = []
+    pub browser_total: i64 = 0
+    pub browser_busy: bool = false
+    pub browser_status: str = ""
+    /// Input manual ya sanitizado: jamás un nxm crudo ni una URL
+    /// con credenciales (ver `sanitize_manual_input`).
+    pub manual_input: str = ""
+    // Exportar instancia.
+    pub export_open: bool = false
+    pub export_file_name: str = ""
+    pub export_destination: str = ""
+    pub export_ini_vars: Vec<IniVar> = []
+    // Accesos directos.
+    pub shortcut_open: bool = false
+    pub shortcut_name: str = ""
+    pub shortcut_executables: Vec<str> = []
+    pub shortcut_selected_exe: str = ""
+    pub shortcut_desktop: bool = true
+    pub shortcut_start_menu: bool = true
+    pub shortcut_steam: bool = false
+    pub steam_installed: bool = false
+    pub shortcut_status: str = ""
+    // Salida.
+    pub notice: str = ""
+    pub error: str = ""
+    pub last_effect: Effect = Effect {}
+    /// Efectos host confirmados/request, append-only para el host.
+    pub requests: Vec<Effect> = []
+}
+
+pub enum Msg {
+    SetSnapshot {
+        instance_id: str,
+        app_id: u64,
+        instance_name: str,
+        install_path: str,
+        mods: Vec<ModEntry>,
+        modpacks: Vec<bluestar.services.mods_online.Modpack>,
+        active_modpack: Option<str>,
+        provider_support: Vec<ProviderSupport>,
+        steam_installed: bool,
+        shortcut_executables: Vec<str>,
+        export_destination: str,
+        export_ini_vars: Vec<IniVar>,
+    }
+    // Modpacks (BLU).
+    OpenCreateModpack
+    OpenManageModpack { name: str }
+    ModpackNameChanged { value: str }
+    ModpackIconChanged { value: str }
+    ToggleModpackMod { id: str }
+    SelectAllModpackMods
+    SelectNoneModpackMods
+    SaveModpack
+    CancelModpackDraft
+    ApplyModpack { name: str }
+    SelectDefaultModpack
+    RequestDeleteModpack { name: str }
+    ConfirmDeleteModpack
+    CancelDeleteModpack
+    ImportModpack
+    ExportModpack { name: str }
+    ToggleModpackView
+    PickModpackIcon
+    ClearModpackIcon
+    ImportIntoModpackDraft
+    // Navegador de mods (BLU).
+    OpenBrowser
+    CloseBrowser
+    SelectProvider { provider: Provider }
+    BrowserQueryChanged { value: str }
+    BrowserSortChanged { value: str }
+    BrowserTagChanged { value: str }
+    BrowserCategoryChanged { value: str }
+    ExecuteBrowserSearch
+    SetBrowserResults { items: Vec<BrowserItem>, total: i64 }
+    LoadMoreBrowser
+    InstallBrowserItem { id: str }
+    OpenBrowserItemPage { id: str }
+    ManualInputChanged { value: str }
+    DownloadManual
+    // Exportar instancia (sin BLU).
+    OpenExport
+    ExportFileNameChanged { value: str }
+    ExportDestinationChanged { value: str }
+    BrowseExportDestination
+    ExportIniChanged { key: str, value: str }
+    ConfirmExport
+    CancelExport
+    // Accesos directos (sin BLU).
+    OpenShortcuts
+    ShortcutNameChanged { value: str }
+    SelectShortcutExe { path: str }
+    BrowseShortcutExe
+    ToggleShortcutDestination { destination: str }
+    CreateShortcuts
+    RestartSteam
+    CancelShortcuts
+    // Respuestas del host.
+    HostResult {
+        kind: str,
+        ok: bool,
+        code: str,
+        message: str,
+        value: str,
+        path: str,
+    }
+    PickerPicked { purpose: str, path: str }
+    CloseSurface
+}
+
+pub fn new_state(
+    strings: bluestar.i18n.localization.StringTable,
+    language: str,
+    theme: bluestar.gui.library.GuiTheme,
+    membership: bluestar.core.blu.BluMembership,
+) -> State {
+    State {
+        strings: strings.clone(),
+        language: bluestar.i18n.localization.normalize_language(language),
+        theme: theme.clone(),
+        membership: membership.clone(),
+    }
+}
+
+/// Estado de ejemplo útil para tests y preview: instancia con mods,
+/// dos modpacks, soporte de los cuatro proveedores (CurseForge no
+/// soportado, Nexus sin resolver), resultados y ejecutables.
+pub fn fixture_state(language: str, member: bool) -> State {
+    let membership = if member {
+        bluestar.core.blu.BluMembership {
+            state: .Active,
+            member_until: .Some("2027-01-01T00:00:00Z"),
+            slot_lost: false,
+        }
+    } else {
+        bluestar.core.blu.BluMembership.none()
+    }
+    let s = new_state(
+        bluestar.i18n.localization.load(),
+        language,
+        bluestar.gui.library.resolve_theme(bluestar.storage.default_settings(), member),
+        membership,
+    )
+    s.instance_id = "fixture-instance"
+    s.app_id = 123456
+    s.instance_name = "Fixture Game: Deluxe"
+    s.install_path = "/games/fixture"
+    s.mods = [
+        ModEntry {
+            id: "mod-a",
+            name: "Alpha Mod",
+            version: "1.2.0",
+            enabled: true,
+            source: "thunderstore",
+            size_bytes: 2048,
+        },
+        ModEntry {
+            id: "mod-b",
+            name: "Beta Mod",
+            version: "",
+            enabled: false,
+            source: "local",
+            size_bytes: 1024,
+        },
+        ModEntry {
+            id: "mod-c",
+            name: "Gamma Mod",
+            version: "3.0",
+            enabled: true,
+            source: "nexus",
+            size_bytes: 4096,
+        },
+    ]
+    s.modpacks = [
+        bluestar.services.mods_online.Modpack {
+            name: "Base",
+            created_at: "2026-01-01T00:00:00Z",
+            icon_path: .None,
+            mods: [
+                bluestar.services.mods_online.ModpackEntry {
+                    id: "mod-a",
+                    name: "Alpha Mod",
+                    version: .Some("1.2.0"),
+                    is_enabled: true,
+                },
+                bluestar.services.mods_online.ModpackEntry {
+                    id: "mod-b",
+                    name: "Beta Mod",
+                    version: .None,
+                    is_enabled: false,
+                },
+            ],
+        },
+        bluestar.services.mods_online.Modpack {
+            name: "Hardcore",
+            created_at: "2026-02-01T00:00:00Z",
+            icon_path: .Some("/icons/hardcore.png"),
+            mods: [
+                bluestar.services.mods_online.ModpackEntry {
+                    id: "mod-c",
+                    name: "Gamma Mod",
+                    version: .Some("3.0"),
+                    is_enabled: true,
+                },
+            ],
+        },
+    ]
+    s.active_modpack = .Some("Base")
+    s.provider_support = [
+        ProviderSupport {
+            provider: .Thunderstore,
+            supported: true,
+            known: true,
+            detail: "Thunderstore community found",
+            community: "fixture-game",
+            game_id: 0,
+            domain: "",
+        },
+        ProviderSupport {
+            provider: .Workshop,
+            supported: true,
+            known: true,
+            detail: "Steam Workshop available",
+            community: "",
+            game_id: 123456,
+            domain: "",
+        },
+        ProviderSupport {
+            provider: .CurseForge,
+            supported: false,
+            known: true,
+            detail: "No CurseForge game mapping",
+            community: "",
+            game_id: 0,
+            domain: "",
+        },
+        ProviderSupport {
+            provider: .Nexus,
+            supported: false,
+            known: false,
+            detail: "",
+            community: "",
+            game_id: 0,
+            domain: "fixturegame",
+        },
+    ]
+    s.browser_results = [
+        BrowserItem {
+            id: "pkg-alpha",
+            title: "Alpha Package",
+            subtitle: "Fixture author",
+            version: "1.2.0",
+            author: "fixture",
+            downloads: 4200,
+            installed: true,
+            can_install: true,
+            page_url: "https://example.invalid/mods/pkg-alpha",
+            file_id: "file-1",
+        },
+        BrowserItem {
+            id: "pkg-delta",
+            title: "Delta Package",
+            subtitle: "New",
+            version: "0.9",
+            author: "fixture",
+            downloads: 12,
+            installed: false,
+            can_install: true,
+            page_url: "https://example.invalid/mods/pkg-delta",
+            file_id: "file-2",
+        },
+    ]
+    s.browser_total = 2
+    s.export_destination = "/exports"
+    s.export_ini_vars = [
+        IniVar { key: "Language", value: "es" },
+        IniVar { key: "Windowed", value: "true" },
+    ]
+    s.shortcut_executables = ["/games/fixture/game.exe", "/games/fixture/launcher.exe"]
+    s.shortcut_selected_exe = "/games/fixture/game.exe"
+    s.steam_installed = true
+    move s
+}
+
+/// Re-sincroniza los hechos del shell (strings/idioma/tema/BLU).
+pub fn sync_shell(
+    mut s: State,
+    strings: bluestar.i18n.localization.StringTable,
+    language: str,
+    theme: bluestar.gui.library.GuiTheme,
+    membership: bluestar.core.blu.BluMembership,
+) {
+    s.strings = strings.clone()
+    s.language = bluestar.i18n.localization.normalize_language(language)
+    s.theme = theme.clone()
+    s.membership = membership.clone()
+}
+
+/// ¿Hay alguna superficie overlay abierta?
+pub fn is_open(s: State) -> bool {
+    s.modpack_draft_open || s.browser_open || s.export_open || s.shortcut_open
+        || s.pending_delete_modpack.len() > 0
+}
+
+/// Gate BLU compartido con el servicio de mods.
+pub fn blu_active(s: State) -> bool {
+    match (try bluestar.services.mods.authorize_operation(s.membership, .Search)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Soporte del proveedor según el snapshot (default sin resolver).
+pub fn provider_support(s: State, provider: Provider) -> ProviderSupport {
+    for support in s.provider_support {
+        if support.provider == provider {
+            return support.clone()
+        }
+    }
+    ProviderSupport { provider: provider }
+}
+
+// ── Helpers puros ────────────────────────────────────────────────────
+
+priv fn t(s: State, key: str) -> str {
+    s.strings.text(s.language, key)
+}
+
+priv fn t_or(s: State, key: str, fallback: str) -> str {
+    s.strings.text_or(s.language, key, fallback)
+}
+
+/// Etiqueta i18n con fallback bilingüe para claves que la tabla no
+/// trae (mismo patrón que Explore/Settings).
+priv fn label(s: State, key: str, en: str, es: str) -> str {
+    t_or(s, key, if s.language == "es" { es } else { en })
+}
+
+priv fn lower(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+priv fn eq_ci(left: str, right: str) -> bool {
+    lower(left.trim()) == lower(right.trim())
+}
+
+priv fn contains_str(values: Vec<str>, needle: str) -> bool {
+    for value in values {
+        if value == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn without_str(values: Vec<str>, needle: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for value in values {
+        if value != needle {
+            out.push(value.clone())
+        }
+    }
+    move out
+}
+
+priv fn find_pack(s: State, name: str) -> Option<bluestar.services.mods_online.Modpack> {
+    for pack in s.modpacks {
+        if pack.name == name {
+            return .Some(pack.clone())
+        }
+    }
+    for pack in s.modpacks {
+        if eq_ci(pack.name, name) {
+            return .Some(pack.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_mod(s: State, id: str) -> Option<ModEntry> {
+    for mod in s.mods {
+        if mod.id == id {
+            return .Some(mod.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_item(s: State, id: str) -> Option<BrowserItem> {
+    for item in s.browser_results {
+        if item.id == id {
+            return .Some(item.clone())
+        }
+    }
+    .None
+}
+
+priv fn join_path(separator: str, root: str, leaf: str) -> str {
+    let sep = if separator.len() == 0 { "/" } else { separator.clone() }
+    if root.len() == 0 {
+        return leaf.clone()
+    }
+    if root.ends_with(sep) {
+        return "${root}${leaf}"
+    }
+    "${root}${sep}${leaf}"
+}
+
+/// Nombre de archivo seguro: reemplaza `/\\:*?"<>|` y controles.
+priv fn sanitize_file_name(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        let invalid = byte < 32 || byte == 47 || byte == 92 || byte == 58
+            || byte == 42 || byte == 63 || byte == 34 || byte == 60
+            || byte == 62 || byte == 124
+        if invalid {
+            out.push("_")
+        } else {
+            out = "${out}${name[i..i + 1]}"
+        }
+    }
+    let trimmed = out.trim().clone()
+    loop {
+        if trimmed.len() > 0 && (trimmed.starts_with(".") || trimmed.starts_with(" ")) {
+            trimmed = trimmed[1..trimmed.len()].clone()
+        } else if trimmed.len() > 0
+            && (trimmed.ends_with(".") || trimmed.ends_with(" ")) {
+            trimmed = trimmed[0..trimmed.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    move trimmed
+}
+
+priv fn has_sensitive_query(text: str) -> bool {
+    let lowered = lower(text)
+    for marker in [
+        "api_key=",
+        "apikey=",
+        "key=",
+        "token=",
+        "auth=",
+        "signature=",
+        "sig=",
+        "secret=",
+        "password=",
+    ] {
+        if lowered.contains(marker) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_nxm_link(text: str) -> bool {
+    let lowered = lower(text.trim())
+    lowered.starts_with("nxm:") || lowered.starts_with("vortex:")
+        || lowered.contains("nxm://")
+}
+
+pub const MANUAL_NXM_SENTINEL: str = "nexus_manual_link"
+pub const MANUAL_REDACTED_SENTINEL: str = "manual_link_redacted"
+
+/// Sanitiza el input manual antes de guardarlo: un nxm/vortex se
+/// vuelve centinela (el enlace real nunca entra al State) y una
+/// URL con credenciales en la query se redacta entera.
+priv fn sanitize_manual_input(value: str) -> str {
+    if is_nxm_link(value) {
+        return MANUAL_NXM_SENTINEL.clone()
+    }
+    if has_sensitive_query(value) {
+        return MANUAL_REDACTED_SENTINEL.clone()
+    }
+    value.clone()
+}
+
+/// Texto seguro para notice/error: si el host ecoa un secreto, se
+/// reemplaza por el código.
+priv fn safe_message(code: str, message: str) -> str {
+    if is_nxm_link(message) || has_sensitive_query(message) {
+        return code.clone()
+    }
+    message.clone()
+}
+
+priv fn finish(mut s: State, effect: Effect, append_request: bool) -> Effect {
+    s.last_effect = effect.clone()
+    if append_request {
+        s.requests.push(effect.clone())
+    }
+    effect.clone()
+}
+
+priv fn simple_effect(kind: str, ok: bool, code: str, message: str) -> Effect {
+    Effect {
+        kind: kind.clone(),
+        ok: ok,
+        code: code.clone(),
+        message: message.clone(),
+    }
+}
+
+priv fn host_effect(
+    s: State,
+    kind: str,
+    code: str,
+    message: str,
+    value: str,
+    path: str,
+    confirmed: bool,
+) -> Effect {
+    Effect {
+        kind: kind.clone(),
+        target: s.instance_id.clone(),
+        confirmed: confirmed,
+        ok: false,
+        code: code.clone(),
+        message: message.clone(),
+        value: value.clone(),
+        path: path.clone(),
+    }
+}
+
+priv fn blu_message(s: State) -> str {
+    label(
+        s,
+        "String_ModsBluNotice",
+        "Mods and modpacks require an active BLU membership.",
+        "Los mods y modpacks requieren una membresía BLU activa.",
+    )
+}
+
+/// Rechazo del gate: no muta salvo notice/error/last_effect.
+priv fn blu_refusal(mut s: State, kind: str) -> Effect {
+    let message = blu_message(s)
+    s.error = message.clone()
+    s.notice = message.clone()
+    finish(mut s, simple_effect(kind, false, "blu_required", message), false)
+}
+
+priv fn validation(mut s: State, kind: str, code: str, message: str) -> Effect {
+    s.error = message.clone()
+    s.notice = ""
+    finish(mut s, simple_effect(kind, false, code, message), false)
+}
+
+priv fn close_others(mut s: State, keep: str) {
+    if keep != "draft" {
+        s.modpack_draft_open = false
+    }
+    if keep != "browser" {
+        s.browser_open = false
+        s.browser_busy = false
+        s.manual_input = ""
+    }
+    if keep != "export" {
+        s.export_open = false
+    }
+    if keep != "shortcut" {
+        s.shortcut_open = false
+    }
+    if keep != "delete" {
+        s.pending_delete_modpack = ""
+    }
+}
+
+priv fn clear_draft(mut s: State) {
+    s.modpack_draft_open = false
+    s.modpack_draft_editing = ""
+    s.modpack_draft_name = ""
+    s.modpack_draft_icon_path = ""
+    s.modpack_draft_selected = []
+}
+
+priv fn support_blocked(s: State) -> bool {
+    let support = provider_support(s, s.browser_provider)
+    support.known && !support.supported
+}
+
+priv fn browser_request_selected(s: State) -> Vec<str> {
+    [
+        "sort:${s.browser_sort}",
+        "tag:${s.browser_tag}",
+        "category:${s.browser_category}",
+        "page:${s.browser_page}",
+        "app:${s.app_id}",
+    ]
+}
+
+priv fn browser_search_effect(mut s: State, kind: str) -> Effect {
+    if support_blocked(s) {
+        let support = provider_support(s, s.browser_provider)
+        let message = if support.detail.len() > 0 {
+            support.detail.clone()
+        } else {
+            label(
+                s,
+                "String_ProviderUnsupported",
+                "This provider is not supported for this game.",
+                "Este proveedor no está soportado para este juego.",
+            )
+        }
+        s.browser_busy = false
+        s.browser_status = message.clone()
+        return validation(mut s, kind, "unsupported_provider", message)
+    }
+    s.browser_busy = true
+    s.browser_status = label(s, "String_Searching", "Searching…", "Buscando…")
+    s.error = ""
+    let effect = host_effect(
+        s,
+        kind,
+        "host_required",
+        s.browser_status.clone(),
+        "${s.browser_provider.id()}:${s.browser_query}",
+        s.install_path.clone(),
+        true,
+    )
+    effect.selected = browser_request_selected(s)
+    s.notice = s.browser_status.clone()
+    finish(mut s, effect, true)
+}
+
+priv fn picker_effect(
+    mut s: State,
+    kind: str,
+    picker: str,
+    purpose: str,
+    value: str,
+    path: str,
+    message: str,
+) -> Effect {
+    s.error = ""
+    s.notice = message.clone()
+    let effect = host_effect(
+        s,
+        kind,
+        "host_required:${picker}",
+        message,
+        value,
+        path,
+        false,
+    )
+    effect.selected = [purpose.clone()]
+    finish(mut s, effect, true)
+}
+
+// ── on ───────────────────────────────────────────────────────────────
+
+pub fn on(mut s: State, move msg: Msg) -> Effect {
+    match msg {
+        .SetSnapshot {
+            instance_id,
+            app_id,
+            instance_name,
+            install_path,
+            mods,
+            modpacks,
+            active_modpack,
+            provider_support,
+            steam_installed,
+            shortcut_executables,
+            export_destination,
+            export_ini_vars,
+        } => {
+            s.instance_id = instance_id.clone()
+            s.app_id = app_id
+            s.instance_name = instance_name.clone()
+            s.install_path = install_path.clone()
+            s.mods = mods.clone()
+            s.modpacks = modpacks.clone()
+            s.active_modpack = active_modpack.clone()
+            s.provider_support = provider_support.clone()
+            s.steam_installed = steam_installed
+            s.shortcut_executables = shortcut_executables.clone()
+            if s.shortcut_selected_exe.len() == 0
+                || !contains_str(s.shortcut_executables, s.shortcut_selected_exe) {
+                s.shortcut_selected_exe = if s.shortcut_executables.len() > 0 {
+                    s.shortcut_executables[0].clone()
+                } else {
+                    ""
+                }
+            }
+            s.export_destination = export_destination.clone()
+            s.export_ini_vars = export_ini_vars.clone()
+            finish(
+                mut s,
+                simple_effect("snapshot", true, "snapshot_applied", s.instance_name.clone()),
+                false,
+            )
+        }
+        // ── Modpacks (BLU) ──
+        .OpenCreateModpack => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "modpack_create")
+            }
+            close_others(mut s, "draft")
+            s.modpack_draft_open = true
+            s.modpack_draft_editing = ""
+            s.modpack_draft_name = ""
+            s.modpack_draft_icon_path = ""
+            let selected: Vec<str> = []
+            for mod in s.mods {
+                if mod.enabled {
+                    selected.push(mod.id.clone())
+                }
+            }
+            s.modpack_draft_selected = selected
+            s.error = ""
+            finish(
+                mut s,
+                simple_effect(
+                    "modpack_create",
+                    true,
+                    "draft_open",
+                    t_or(s, "String_CreateModpackTitle", "Create modpack"),
+                ),
+                false,
+            )
+        }
+        .OpenManageModpack { name } => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "modpack_manage")
+            }
+            let found = find_pack(s, name)
+            if found is .None {
+                return validation(
+                    mut s,
+                    "modpack_manage",
+                    "not_found",
+                    label(s, "String_ModpackNotFound", "Modpack not found.", "Modpack no encontrado."),
+                )
+            }
+            let pack = found ?? bluestar.services.mods_online.Modpack {
+                name: "",
+                created_at: "",
+                icon_path: .None,
+                mods: [],
+            }
+            close_others(mut s, "draft")
+            s.modpack_draft_open = true
+            s.modpack_draft_editing = pack.name.clone()
+            s.modpack_draft_name = pack.name.clone()
+            s.modpack_draft_icon_path = pack.icon_path.clone() ?? ""
+            let selected: Vec<str> = []
+            for entry in pack.mods {
+                if !contains_str(selected, entry.id) {
+                    selected.push(entry.id.clone())
+                }
+            }
+            s.modpack_draft_selected = selected
+            s.error = ""
+            finish(
+                mut s,
+                simple_effect(
+                    "modpack_manage",
+                    true,
+                    "draft_open",
+                    t_or(s, "String_EditModpackTitle", "Manage modpack"),
+                ),
+                false,
+            )
+        }
+        .ModpackNameChanged { value } => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "modpack_draft")
+            }
+            s.modpack_draft_name = value.clone()
+            s.error = ""
+            finish(mut s, simple_effect("modpack_draft", true, "name_changed", ""), false)
+        }
+        .ModpackIconChanged { value } => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "modpack_draft")
+            }
+            s.modpack_draft_icon_path = value.clone()
+            finish(mut s, simple_effect("modpack_draft", true, "icon_changed", ""), false)
+        }
+        .ToggleModpackMod { id } => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "modpack_draft")
+            }
+            if contains_str(s.modpack_draft_selected, id) {
+                s.modpack_draft_selected = without_str(s.modpack_draft_selected, id)
+            } else {
+                s.modpack_draft_selected.push(id.clone())
+            }
+            s.error = ""
+            finish(mut s, simple_effect("modpack_draft", true, "selection_changed", ""), false)
+        }
+        .SelectAllModpackMods => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "modpack_draft")
+            }
+            let selected: Vec<str> = []
+            for mod in s.mods {
+                selected.push(mod.id.clone())
+            }
+            s.modpack_draft_selected = selected
+            finish(mut s, simple_effect("modpack_draft", true, "selection_changed", ""), false)
+        }
+        .SelectNoneModpackMods => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "modpack_draft")
+            }
+            s.modpack_draft_selected = []
+            finish(mut s, simple_effect("modpack_draft", true, "selection_changed", ""), false)
+        }
+        .SaveModpack => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "modpack_save")
+            }
+            if !s.modpack_draft_open {
+                return validation(
+                    mut s,
+                    "modpack_save",
+                    "surface_not_open",
+                    label(s, "String_ModpackDraftClosed", "No modpack draft is open.", "No hay un borrador de modpack abierto."),
+                )
+            }
+            let name = s.modpack_draft_name.trim().clone()
+            if name.len() == 0 {
+                return validation(
+                    mut s,
+                    "modpack_save",
+                    "invalid_name",
+                    t_or(s, "String_ModpackNameEmpty", "The modpack needs a name."),
+                )
+            }
+            if s.modpack_draft_selected.len() == 0 {
+                return validation(
+                    mut s,
+                    "modpack_save",
+                    "no_mods_selected",
+                    t_or(s, "String_ModpackNoModsSelected", "Select at least one mod."),
+                )
+            }
+            let entries: Vec<bluestar.services.mods_online.ModpackEntry> = []
+            for mod in s.mods {
+                if contains_str(s.modpack_draft_selected, mod.id) {
+                    entries.push(bluestar.services.mods_online.ModpackEntry {
+                        id: mod.id.clone(),
+                        name: mod.name.clone(),
+                        version: if mod.version.trim().len() > 0 {
+                            .Some(mod.version.clone())
+                        } else {
+                            .None
+                        },
+                        is_enabled: mod.enabled,
+                    })
+                }
+            }
+            // Al editar, conservar entradas del pack que ya no están
+            // instaladas si siguen seleccionadas (no perder datos).
+            let original = if s.modpack_draft_editing.len() > 0 {
+                find_pack(s, s.modpack_draft_editing)
+            } else {
+                find_pack(s, name)
+            }
+            if original is .Some(pack) {
+                for entry in pack.mods {
+                    if contains_str(s.modpack_draft_selected, entry.id)
+                        && find_mod(s, entry.id) is .None {
+                        entries.push(entry.clone())
+                    }
+                }
+            }
+            if entries.len() == 0 {
+                return validation(
+                    mut s,
+                    "modpack_save",
+                    "no_mods_selected",
+                    t_or(s, "String_ModpackNoModsSelected", "Select at least one mod."),
+                )
+            }
+            let created_at = if original is .Some(pack) {
+                pack.created_at.clone()
+            } else {
+                // Sin reloj en GUI: el host completa created_at.
+                ""
+            }
+            let icon = s.modpack_draft_icon_path.trim().clone()
+            let pack = bluestar.services.mods_online.Modpack {
+                name: name.clone(),
+                created_at: created_at,
+                icon_path: if icon.len() > 0 { .Some(icon) } else { .None },
+                mods: entries,
+            }
+            // Snapshot local: reemplazar el original (si renombra) y
+            // cualquier pack con el mismo nombre (case-insensitive).
+            let kept: Vec<bluestar.services.mods_online.Modpack> = []
+            for existing in s.modpacks {
+                let is_editing = s.modpack_draft_editing.len() > 0
+                    && eq_ci(existing.name, s.modpack_draft_editing)
+                if !is_editing && !eq_ci(existing.name, name) {
+                    kept.push(existing.clone())
+                }
+            }
+            kept.push(pack.clone())
+            s.modpacks = kept
+            if s.active_modpack is .Some(active)
+                && s.modpack_draft_editing.len() > 0
+                && eq_ci(active, s.modpack_draft_editing) {
+                s.active_modpack = .Some(name.clone())
+            }
+            s.error = ""
+            s.notice = label(
+                s,
+                "String_ModpackSaveHost",
+                "Saving modpack…",
+                "Guardando modpack…",
+            )
+            let effect = host_effect(
+                s,
+                "modpack_save",
+                "host_required",
+                s.notice.clone(),
+                name.clone(),
+                "",
+                true,
+            )
+            effect.selected = s.modpack_draft_selected.clone()
+            effect.pack = .Some(pack)
+            finish(mut s, effect, true)
+        }
+        .CancelModpackDraft => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "modpack_draft")
+            }
+            clear_draft(mut s)
+            s.error = ""
+            finish(mut s, simple_effect("modpack_draft", true, "cancelled", ""), false)
+        }
+        .ApplyModpack { name } => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "modpack_apply")
+            }
+            let found = find_pack(s, name)
+            if found is .None {
+                return validation(
+                    mut s,
+                    "modpack_apply",
+                    "not_found",
+                    label(s, "String_ModpackNotFound", "Modpack not found.", "Modpack no encontrado."),
+                )
+            }
+            let pack_name = (found ?? bluestar.services.mods_online.Modpack {
+                name: name.clone(),
+                created_at: "",
+                icon_path: .None,
+                mods: [],
+            }).name.clone()
+            // Sin optimismo: active cambia con el HostResult.
+            s.pending_apply_modpack = pack_name.clone()
+            s.error = ""
+            s.notice = label(s, "String_ModpackApplying", "Applying modpack…", "Aplicando modpack…")
+            finish(
+                mut s,
+                host_effect(s, "modpack_apply", "host_required", s.notice.clone(), pack_name, "", true),
+                true,
+            )
+        }
+        .SelectDefaultModpack => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "modpack_default")
+            }
+            s.pending_apply_modpack = ""
+            s.error = ""
+            s.notice = t_or(s, "String_ModpackDefaultDesc", "Default profile")
+            finish(
+                mut s,
+                host_effect(s, "modpack_default", "host_required", s.notice.clone(), "default", "", true),
+                true,
+            )
+        }
+        .RequestDeleteModpack { name } => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "modpack_delete")
+            }
+            let found = find_pack(s, name)
+            if found is .None {
+                return validation(
+                    mut s,
+                    "modpack_delete",
+                    "not_found",
+                    label(s, "String_ModpackNotFound", "Modpack not found.", "Modpack no encontrado."),
+                )
+            }
+            let pack_name = (found ?? bluestar.services.mods_online.Modpack {
+                name: name.clone(),
+                created_at: "",
+                icon_path: .None,
+                mods: [],
+            }).name.clone()
+            close_others(mut s, "delete")
+            s.pending_delete_modpack = pack_name.clone()
+            s.error = ""
+            let effect = simple_effect(
+                "modpack_delete",
+                true,
+                "confirmation_required",
+                pack_name.clone(),
+            )
+            effect.value = pack_name
+            finish(mut s, effect, false)
+        }
+        .ConfirmDeleteModpack => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "modpack_delete")
+            }
+            if s.pending_delete_modpack.len() == 0 {
+                return validation(
+                    mut s,
+                    "modpack_delete",
+                    "no_pending_delete",
+                    label(s, "String_ModpackDeleteNone", "No modpack deletion is pending.", "No hay un borrado de modpack pendiente."),
+                )
+            }
+            // El pack sale del snapshot recién con HostResult ok.
+            s.error = ""
+            s.notice = label(s, "String_ModpackDeleting", "Deleting modpack…", "Borrando modpack…")
+            finish(
+                mut s,
+                host_effect(
+                    s,
+                    "modpack_delete",
+                    "host_required",
+                    s.notice.clone(),
+                    s.pending_delete_modpack.clone(),
+                    "",
+                    true,
+                ),
+                true,
+            )
+        }
+        .CancelDeleteModpack => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "modpack_delete")
+            }
+            s.pending_delete_modpack = ""
+            finish(mut s, simple_effect("modpack_delete", true, "cancelled", ""), false)
+        }
+        .ImportModpack => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "modpack_import")
+            }
+            picker_effect(
+                mut s,
+                "modpack_import",
+                "open_file",
+                "modpack_import",
+                "modpack_import",
+                "",
+                label(s, "String_ImportModpack", "Import modpack", "Importar modpack"),
+            )
+        }
+        .ExportModpack { name } => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "modpack_export")
+            }
+            let found = find_pack(s, name)
+            if found is .None {
+                return validation(
+                    mut s,
+                    "modpack_export",
+                    "not_found",
+                    label(s, "String_ModpackNotFound", "Modpack not found.", "Modpack no encontrado."),
+                )
+            }
+            let pack_name = (found ?? bluestar.services.mods_online.Modpack {
+                name: name.clone(),
+                created_at: "",
+                icon_path: .None,
+                mods: [],
+            }).name.clone()
+            s.pending_export_modpack = pack_name.clone()
+            picker_effect(
+                mut s,
+                "modpack_export",
+                "save_file",
+                "modpack_export",
+                pack_name,
+                "",
+                t_or(s, "String_ExportModpackDialogTitle", "Export modpack"),
+            )
+        }
+        .ToggleModpackView => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "modpack_view")
+            }
+            s.modpack_view_blocks = !s.modpack_view_blocks
+            finish(
+                mut s,
+                simple_effect(
+                    "modpack_view",
+                    true,
+                    if s.modpack_view_blocks { "blocks" } else { "list" },
+                    "",
+                ),
+                false,
+            )
+        }
+        .PickModpackIcon => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "modpack_icon")
+            }
+            if !s.modpack_draft_open {
+                return validation(
+                    mut s,
+                    "modpack_icon",
+                    "surface_not_open",
+                    label(s, "String_ModpackDraftClosed", "No modpack draft is open.", "No hay un borrador de modpack abierto."),
+                )
+            }
+            picker_effect(
+                mut s,
+                "modpack_icon",
+                "open_file",
+                "modpack_icon",
+                s.modpack_draft_name.clone(),
+                s.modpack_draft_icon_path.clone(),
+                t_or(s, "String_SelectModpackIconDialogTitle", "Select modpack icon"),
+            )
+        }
+        .ClearModpackIcon => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "modpack_icon")
+            }
+            s.modpack_draft_icon_path = ""
+            finish(mut s, simple_effect("modpack_icon", true, "icon_cleared", ""), false)
+        }
+        .ImportIntoModpackDraft => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "modpack_draft_import")
+            }
+            if !s.modpack_draft_open {
+                return validation(
+                    mut s,
+                    "modpack_draft_import",
+                    "surface_not_open",
+                    label(s, "String_ModpackDraftClosed", "No modpack draft is open.", "No hay un borrador de modpack abierto."),
+                )
+            }
+            picker_effect(
+                mut s,
+                "modpack_draft_import",
+                "open_file",
+                "modpack_draft_import",
+                s.modpack_draft_name.clone(),
+                "",
+                label(s, "String_ImportIntoModpack", "Import into draft", "Importar al borrador"),
+            )
+        }
+        // ── Navegador de mods (BLU) ──
+        .OpenBrowser => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "browser")
+            }
+            close_others(mut s, "browser")
+            s.browser_open = true
+            s.error = ""
+            let support = provider_support(s, s.browser_provider)
+            if support.detail.len() > 0 {
+                s.browser_status = support.detail.clone()
+            }
+            finish(mut s, simple_effect("browser", true, "browser_open", s.browser_status.clone()), false)
+        }
+        .CloseBrowser => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "browser")
+            }
+            s.browser_open = false
+            s.browser_busy = false
+            s.manual_input = ""
+            finish(mut s, simple_effect("browser", true, "browser_closed", ""), false)
+        }
+        .SelectProvider { provider } => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "browser")
+            }
+            s.browser_provider = provider
+            s.browser_page = 0
+            s.browser_results = []
+            s.browser_total = 0
+            s.browser_busy = false
+            s.browser_sort = ""
+            s.browser_tag = ""
+            s.browser_category = ""
+            let support = provider_support(s, provider)
+            s.browser_status = support.detail.clone()
+            s.error = ""
+            let effect = simple_effect("browser", true, "provider_selected", s.browser_status.clone())
+            effect.value = provider.id()
+            finish(mut s, effect, false)
+        }
+        .BrowserQueryChanged { value } => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "browser")
+            }
+            s.browser_query = value.clone()
+            s.browser_page = 0
+            finish(mut s, simple_effect("browser", true, "query_changed", ""), false)
+        }
+        .BrowserSortChanged { value } => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "browser")
+            }
+            s.browser_sort = value.clone()
+            s.browser_page = 0
+            finish(mut s, simple_effect("browser", true, "sort_changed", ""), false)
+        }
+        .BrowserTagChanged { value } => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "browser")
+            }
+            s.browser_tag = value.clone()
+            s.browser_page = 0
+            finish(mut s, simple_effect("browser", true, "tag_changed", ""), false)
+        }
+        .BrowserCategoryChanged { value } => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "browser")
+            }
+            s.browser_category = value.clone()
+            s.browser_page = 0
+            finish(mut s, simple_effect("browser", true, "category_changed", ""), false)
+        }
+        .ExecuteBrowserSearch => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "browser_search")
+            }
+            s.browser_page = 0
+            browser_search_effect(mut s, "browser_search")
+        }
+        .SetBrowserResults { items, total } => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "browser_results")
+            }
+            s.browser_results = items.clone()
+            s.browser_total = total
+            s.browser_busy = false
+            s.error = ""
+            finish(
+                mut s,
+                simple_effect("browser_results", true, "results_applied", "${items.len()}"),
+                false,
+            )
+        }
+        .LoadMoreBrowser => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "browser_load_more")
+            }
+            if s.browser_total > 0
+                && s.browser_results.len().to_i64() >= s.browser_total {
+                return validation(
+                    mut s,
+                    "browser_load_more",
+                    "no_more_results",
+                    label(s, "String_NoMoreResults", "No more results.", "No hay más resultados."),
+                )
+            }
+            if support_blocked(s) {
+                return browser_search_effect(mut s, "browser_load_more")
+            }
+            s.browser_page += 1
+            browser_search_effect(mut s, "browser_load_more")
+        }
+        .InstallBrowserItem { id } => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "browser_install")
+            }
+            let found = find_item(s, id)
+            if found is .None {
+                return validation(
+                    mut s,
+                    "browser_install",
+                    "not_found",
+                    label(s, "String_BrowserItemNotFound", "Mod not found in results.", "Mod no encontrado en los resultados."),
+                )
+            }
+            let item = found ?? BrowserItem {}
+            if !item.can_install {
+                return validation(
+                    mut s,
+                    "browser_install",
+                    "cannot_install",
+                    label(s, "String_BrowserCannotInstall", "This mod cannot be installed from here.", "Este mod no se puede instalar desde acá."),
+                )
+            }
+            if support_blocked(s) {
+                let support = provider_support(s, s.browser_provider)
+                s.browser_status = support.detail.clone()
+                return validation(
+                    mut s,
+                    "browser_install",
+                    "unsupported_provider",
+                    if support.detail.len() > 0 {
+                        support.detail.clone()
+                    } else {
+                        label(s, "String_ProviderUnsupported", "This provider is not supported for this game.", "Este proveedor no está soportado para este juego.")
+                    },
+                )
+            }
+            // Instalado también permite actualizar, como el WPF.
+            s.browser_busy = true
+            s.browser_status = label(s, "String_Downloading", "Downloading…", "Descargando…")
+            s.error = ""
+            s.notice = s.browser_status.clone()
+            let effect = host_effect(
+                s,
+                "browser_install",
+                "host_required",
+                item.title.clone(),
+                "${s.browser_provider.id()}:${item.id}",
+                s.install_path.clone(),
+                true,
+            )
+            effect.selected = [item.file_id.clone(), item.version.clone()]
+            finish(mut s, effect, true)
+        }
+        .OpenBrowserItemPage { id } => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "browser_open_page")
+            }
+            let found = find_item(s, id)
+            if found is .None {
+                return validation(
+                    mut s,
+                    "browser_open_page",
+                    "not_found",
+                    label(s, "String_BrowserItemNotFound", "Mod not found in results.", "Mod no encontrado en los resultados."),
+                )
+            }
+            let item = found ?? BrowserItem {}
+            if item.page_url.trim().len() == 0 {
+                return validation(
+                    mut s,
+                    "browser_open_page",
+                    "no_page_url",
+                    label(s, "String_BrowserNoPage", "This mod has no page.", "Este mod no tiene página."),
+                )
+            }
+            if is_nxm_link(item.page_url) || has_sensitive_query(item.page_url) {
+                return validation(
+                    mut s,
+                    "browser_open_page",
+                    "page_url_redacted",
+                    label(s, "String_BrowserPageRedacted", "The mod page link was redacted for safety.", "El enlace a la página se redactó por seguridad."),
+                )
+            }
+            s.error = ""
+            finish(
+                mut s,
+                host_effect(
+                    s,
+                    "browser_open_page",
+                    "host_required",
+                    item.title.clone(),
+                    "${s.browser_provider.id()}:${item.id}",
+                    item.page_url.clone(),
+                    true,
+                ),
+                true,
+            )
+        }
+        .ManualInputChanged { value } => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "manual_download")
+            }
+            s.manual_input = sanitize_manual_input(value)
+            s.error = ""
+            finish(mut s, simple_effect("manual_download", true, "input_changed", ""), false)
+        }
+        .DownloadManual => {
+            if !blu_active(s) {
+                return blu_refusal(mut s, "manual_download")
+            }
+            let input = s.manual_input.trim().clone()
+            if input.len() == 0 {
+                return validation(
+                    mut s,
+                    "manual_download",
+                    "empty_input",
+                    label(s, "String_ManualEmpty", "Paste a mod link or ID first.", "Pegá primero un enlace o ID de mod."),
+                )
+            }
+            if input == MANUAL_NXM_SENTINEL || is_nxm_link(input) {
+                // El nxm crudo nunca viajó: el host captura el
+                // protocolo nxm fuera de la GUI.
+                s.manual_input = ""
+                s.browser_busy = true
+                s.browser_status = label(
+                    s,
+                    "String_NexusManualHost",
+                    "Waiting for the Nexus link handler…",
+                    "Esperando el manejador de enlaces de Nexus…",
+                )
+                s.error = ""
+                s.notice = s.browser_status.clone()
+                return finish(
+                    mut s,
+                    host_effect(s, "manual_download", "host_required", s.browser_status.clone(), "nexus_manual", "", true),
+                    true,
+                )
+            }
+            if input == MANUAL_REDACTED_SENTINEL || has_sensitive_query(input) {
+                s.manual_input = ""
+                return validation(
+                    mut s,
+                    "manual_download",
+                    "manual_link_redacted",
+                    label(
+                        s,
+                        "String_ManualLinkRedacted",
+                        "That link carries credentials and was redacted; use the provider page instead.",
+                        "Ese enlace lleva credenciales y se redactó; usá la página del proveedor.",
+                    ),
+                )
+            }
+            let lowered = lower(input)
+            let is_url = lowered.starts_with("https://") || lowered.starts_with("http://")
+            if !is_url && input.contains(" ") {
+                return validation(
+                    mut s,
+                    "manual_download",
+                    "invalid_input",
+                    label(s, "String_ManualInvalid", "That does not look like a mod link or ID.", "Eso no parece un enlace o ID de mod."),
+                )
+            }
+            s.manual_input = ""
+            s.browser_busy = true
+            s.browser_status = label(s, "String_Downloading", "Downloading…", "Descargando…")
+            s.error = ""
+            s.notice = s.browser_status.clone()
+            finish(
+                mut s,
+                host_effect(
+                    s,
+                    "manual_download",
+                    "host_required",
+                    s.browser_status.clone(),
+                    s.browser_provider.id(),
+                    input,
+                    true,
+                ),
+                true,
+            )
+        }
+        // ── Exportar instancia (sin BLU) ──
+        .OpenExport => {
+            close_others(mut s, "export")
+            s.export_open = true
+            let base = sanitize_file_name(s.instance_name)
+            s.export_file_name = "${if base.len() > 0 { base } else { "instance" }}.zip"
+            s.error = ""
+            finish(
+                mut s,
+                simple_effect(
+                    "export_instance",
+                    true,
+                    "export_open",
+                    t_or(s, "String_ExportInstanceModalTitle", "Export instance"),
+                ),
+                false,
+            )
+        }
+        .ExportFileNameChanged { value } => {
+            s.export_file_name = value.clone()
+            s.error = ""
+            finish(mut s, simple_effect("export_instance", true, "file_name_changed", ""), false)
+        }
+        .ExportDestinationChanged { value } => {
+            s.export_destination = value.clone()
+            s.error = ""
+            finish(mut s, simple_effect("export_instance", true, "destination_changed", ""), false)
+        }
+        .BrowseExportDestination => {
+            picker_effect(
+                mut s,
+                "export_destination",
+                "open_folder",
+                "export_destination",
+                "export_destination",
+                s.export_destination.clone(),
+                t_or(s, "String_SelectDefaultDownloadDirDialogTitle", "Select destination folder"),
+            )
+        }
+        .ExportIniChanged { key, value } => {
+            let updated = false
+            for i in 0..s.export_ini_vars.len() {
+                if s.export_ini_vars[i].key == key {
+                    s.export_ini_vars[i].value = value.clone()
+                    updated = true
+                }
+            }
+            if !updated {
+                s.export_ini_vars.push(IniVar { key: key.clone(), value: value.clone() })
+            }
+            finish(mut s, simple_effect("export_instance", true, "ini_changed", ""), false)
+        }
+        .ConfirmExport => {
+            if s.install_path.trim().len() == 0 {
+                return validation(
+                    mut s,
+                    "export_instance",
+                    "no_install_path",
+                    label(s, "String_ExportNoInstall", "The instance has no install path.", "La instancia no tiene ruta de instalación."),
+                )
+            }
+            if s.export_destination.trim().len() == 0 {
+                return validation(
+                    mut s,
+                    "export_instance",
+                    "no_destination",
+                    t_or(s, "String_ExportDestination", "Destination"),
+                )
+            }
+            let clean = sanitize_file_name(s.export_file_name)
+            let has_alnum = false
+            for i in 0..clean.len() {
+                let byte = clean.byte(i)
+                if (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90)
+                    || (byte >= 97 && byte <= 122) || byte >= 128 {
+                    has_alnum = true
+                }
+            }
+            if clean.len() == 0 || clean == ".zip" || !has_alnum {
+                return validation(
+                    mut s,
+                    "export_instance",
+                    "invalid_file_name",
+                    t_or(s, "String_ExportFileName", "File name"),
+                )
+            }
+            let file_name = if lower(clean).ends_with(".zip") {
+                clean.clone()
+            } else {
+                "${clean}.zip"
+            }
+            s.export_file_name = file_name.clone()
+            s.error = ""
+            s.notice = label(s, "String_Exporting", "Exporting instance…", "Exportando instancia…")
+            let effect = host_effect(
+                s,
+                "export_instance",
+                "host_required",
+                s.notice.clone(),
+                file_name.clone(),
+                join_path(s.separator, s.export_destination.trim(), file_name),
+                true,
+            )
+            effect.selected = [s.install_path.clone(), s.export_destination.trim().clone()]
+            effect.ini_vars = s.export_ini_vars.clone()
+            finish(mut s, effect, true)
+        }
+        .CancelExport => {
+            s.export_open = false
+            s.error = ""
+            finish(mut s, simple_effect("export_instance", true, "cancelled", ""), false)
+        }
+        // ── Accesos directos (sin BLU) ──
+        .OpenShortcuts => {
+            close_others(mut s, "shortcut")
+            s.shortcut_open = true
+            s.shortcut_name = s.instance_name.clone()
+            s.shortcut_selected_exe = if s.shortcut_executables.len() > 0 {
+                s.shortcut_executables[0].clone()
+            } else {
+                ""
+            }
+            s.shortcut_desktop = true
+            s.shortcut_start_menu = true
+            s.shortcut_steam = s.steam_installed
+            s.shortcut_status = ""
+            s.error = ""
+            finish(
+                mut s,
+                simple_effect(
+                    "create_shortcuts",
+                    true,
+                    "shortcuts_open",
+                    t_or(s, "String_CreateShortcutsModalTitle", "Create shortcuts"),
+                ),
+                false,
+            )
+        }
+        .ShortcutNameChanged { value } => {
+            s.shortcut_name = value.clone()
+            s.error = ""
+            finish(mut s, simple_effect("create_shortcuts", true, "name_changed", ""), false)
+        }
+        .SelectShortcutExe { path } => {
+            if path.trim().len() > 0 && !contains_str(s.shortcut_executables, path) {
+                let next: Vec<str> = [path.clone()]
+                for exe in s.shortcut_executables {
+                    next.push(exe.clone())
+                }
+                s.shortcut_executables = next
+            }
+            s.shortcut_selected_exe = path.clone()
+            finish(mut s, simple_effect("create_shortcuts", true, "exe_selected", ""), false)
+        }
+        .BrowseShortcutExe => {
+            picker_effect(
+                mut s,
+                "shortcut_exe",
+                "open_file",
+                "shortcut_exe",
+                "shortcut_exe",
+                s.shortcut_selected_exe.clone(),
+                t_or(s, "String_SelectGameExecutableDialogTitle", "Select game executable"),
+            )
+        }
+        .ToggleShortcutDestination { destination } => {
+            match destination {
+                "desktop" => {
+                    s.shortcut_desktop = !s.shortcut_desktop
+                }
+                "start_menu" => {
+                    s.shortcut_start_menu = !s.shortcut_start_menu
+                }
+                "steam" => {
+                    if !s.shortcut_steam && !s.steam_installed {
+                        return validation(
+                            mut s,
+                            "create_shortcuts",
+                            "steam_not_installed",
+                            label(s, "String_SteamNotInstalled", "Steam is not installed.", "Steam no está instalado."),
+                        )
+                    }
+                    s.shortcut_steam = !s.shortcut_steam
+                }
+                _ => {
+                    return validation(
+                        mut s,
+                        "create_shortcuts",
+                        "unknown_destination",
+                        label(s, "String_ShortcutUnknownDestination", "Unknown shortcut destination.", "Destino de acceso directo desconocido."),
+                    )
+                }
+            }
+            s.error = ""
+            finish(mut s, simple_effect("create_shortcuts", true, "destination_toggled", ""), false)
+        }
+        .CreateShortcuts => {
+            let name = s.shortcut_name.trim().clone()
+            if name.len() == 0 {
+                return validation(
+                    mut s,
+                    "create_shortcuts",
+                    "invalid_name",
+                    t_or(s, "String_ShortcutNameLabel", "Shortcut name"),
+                )
+            }
+            if s.shortcut_selected_exe.trim().len() == 0 {
+                return validation(
+                    mut s,
+                    "create_shortcuts",
+                    "no_executable",
+                    t_or(s, "String_ExecutableLabel", "Executable"),
+                )
+            }
+            let destinations: Vec<str> = []
+            if s.shortcut_desktop {
+                destinations.push("desktop")
+            }
+            if s.shortcut_start_menu {
+                destinations.push("start_menu")
+            }
+            if s.shortcut_steam {
+                destinations.push("steam")
+            }
+            if destinations.len() == 0 {
+                return validation(
+                    mut s,
+                    "create_shortcuts",
+                    "no_destination",
+                    t_or(s, "String_ShortcutDestinationsLabel", "Destinations"),
+                )
+            }
+            s.error = ""
+            s.shortcut_status = t_or(s, "String_CreatingShortcuts", "Creating shortcuts…")
+            s.notice = s.shortcut_status.clone()
+            let effect = host_effect(
+                s,
+                "create_shortcuts",
+                "host_required",
+                s.shortcut_status.clone(),
+                s.shortcut_selected_exe.clone(),
+                name,
+                true,
+            )
+            effect.selected = destinations.clone()
+            effect.destinations = destinations
+            finish(mut s, effect, true)
+        }
+        .RestartSteam => {
+            s.error = ""
+            s.shortcut_status = label(s, "String_RestartingSteam", "Restarting Steam…", "Reiniciando Steam…")
+            s.notice = s.shortcut_status.clone()
+            finish(
+                mut s,
+                host_effect(s, "restart_steam", "host_required", s.shortcut_status.clone(), "steam", "", true),
+                true,
+            )
+        }
+        .CancelShortcuts => {
+            s.shortcut_open = false
+            s.error = ""
+            finish(mut s, simple_effect("create_shortcuts", true, "cancelled", ""), false)
+        }
+        // ── Respuestas del host ──
+        .HostResult { kind, ok, code, message, value, path } => {
+            let gated = kind.starts_with("modpack_") || kind.starts_with("browser_")
+                || kind == "manual_download"
+            if gated && !blu_active(s) {
+                return blu_refusal(mut s, kind.clone())
+            }
+            let final_code = if code.len() > 0 {
+                code.clone()
+            } else if ok {
+                "ok"
+            } else {
+                "host_error"
+            }
+            let safe = safe_message(final_code, message)
+            let shown = if safe.len() > 0 { safe.clone() } else { final_code.clone() }
+            if ok {
+                s.notice = shown.clone()
+                s.error = ""
+            } else {
+                s.error = shown.clone()
+                s.notice = ""
+            }
+            if kind.starts_with("browser_") || kind == "manual_download" {
+                s.browser_busy = false
+                s.browser_status = shown.clone()
+            }
+            if kind == "modpack_delete" {
+                let target_name = if value.len() > 0 {
+                    value.clone()
+                } else {
+                    s.pending_delete_modpack.clone()
+                }
+                if ok && target_name.len() > 0 {
+                    let kept: Vec<bluestar.services.mods_online.Modpack> = []
+                    for pack in s.modpacks {
+                        if !eq_ci(pack.name, target_name) {
+                            kept.push(pack.clone())
+                        }
+                    }
+                    s.modpacks = kept
+                    if s.active_modpack is .Some(active) && eq_ci(active, target_name) {
+                        s.active_modpack = .None
+                    }
+                }
+                s.pending_delete_modpack = ""
+            } else if kind == "modpack_apply" {
+                if ok {
+                    let applied = if value.len() > 0 {
+                        value.clone()
+                    } else {
+                        s.pending_apply_modpack.clone()
+                    }
+                    if applied.len() > 0 {
+                        s.active_modpack = .Some(applied)
+                    }
+                }
+                s.pending_apply_modpack = ""
+            } else if kind == "modpack_default" {
+                if ok {
+                    s.active_modpack = .None
+                }
+                s.pending_apply_modpack = ""
+            } else if kind == "modpack_save" {
+                if ok {
+                    clear_draft(mut s)
+                }
+            } else if kind == "export_instance" || kind == "create_shortcuts"
+                || kind == "restart_steam" || kind == "shortcut_exe_picked" {
+                s.shortcut_status = if kind == "export_instance" {
+                    s.shortcut_status.clone()
+                } else {
+                    shown.clone()
+                }
+            }
+            let effect = Effect {
+                kind: kind.clone(),
+                target: s.instance_id.clone(),
+                confirmed: true,
+                ok: ok,
+                code: final_code,
+                message: safe,
+                value: if is_nxm_link(value) || has_sensitive_query(value) {
+                    ""
+                } else {
+                    value.clone()
+                },
+                path: if is_nxm_link(path) || has_sensitive_query(path) {
+                    ""
+                } else {
+                    path.clone()
+                },
+            }
+            finish(mut s, effect, false)
+        }
+        .PickerPicked { purpose, path } => {
+            let gated = purpose.starts_with("modpack_")
+            if gated && !blu_active(s) {
+                return blu_refusal(mut s, purpose.clone())
+            }
+            if path.trim().len() == 0 {
+                if purpose == "modpack_export" {
+                    s.pending_export_modpack = ""
+                }
+                let effect = simple_effect(purpose.clone(), true, "cancelled", "")
+                effect.value = purpose.clone()
+                return finish(mut s, effect, false)
+            }
+            match purpose {
+                "modpack_import" => {
+                    s.error = ""
+                    s.notice = label(s, "String_ModpackImporting", "Importing modpack…", "Importando modpack…")
+                    finish(
+                        mut s,
+                        host_effect(s, "modpack_import", "host_required", s.notice.clone(), "modpack_import", path.clone(), true),
+                        true,
+                    )
+                }
+                "modpack_export" => {
+                    let pack_name = s.pending_export_modpack.clone()
+                    s.pending_export_modpack = ""
+                    s.error = ""
+                    s.notice = label(s, "String_ModpackExporting", "Exporting modpack…", "Exportando modpack…")
+                    finish(
+                        mut s,
+                        host_effect(s, "modpack_export", "host_required", s.notice.clone(), pack_name, path.clone(), true),
+                        true,
+                    )
+                }
+                "modpack_icon" => {
+                    s.modpack_draft_icon_path = path.clone()
+                    s.error = ""
+                    s.notice = label(s, "String_ModpackIconPicked", "Icon selected.", "Ícono seleccionado.")
+                    finish(
+                        mut s,
+                        host_effect(s, "modpack_icon", "host_required", s.notice.clone(), s.modpack_draft_name.clone(), path.clone(), true),
+                        true,
+                    )
+                }
+                "modpack_draft_import" => {
+                    s.error = ""
+                    s.notice = label(s, "String_ModpackImporting", "Importing modpack…", "Importando modpack…")
+                    finish(
+                        mut s,
+                        host_effect(s, "modpack_draft_import", "host_required", s.notice.clone(), s.modpack_draft_name.clone(), path.clone(), true),
+                        true,
+                    )
+                }
+                "export_destination" => {
+                    s.export_destination = path.clone()
+                    s.error = ""
+                    let effect = simple_effect("export_destination", true, "picked", "")
+                    effect.path = path.clone()
+                    finish(mut s, effect, false)
+                }
+                "shortcut_exe" => {
+                    let next: Vec<str> = [path.clone()]
+                    for exe in s.shortcut_executables {
+                        if exe != path {
+                            next.push(exe.clone())
+                        }
+                    }
+                    s.shortcut_executables = next
+                    s.shortcut_selected_exe = path.clone()
+                    s.error = ""
+                    // El host persiste ConfiguredExecutablePath; la
+                    // GUI no finge haberlo guardado.
+                    s.shortcut_status = label(
+                        s,
+                        "String_ShortcutExePicked",
+                        "Executable selected; saving…",
+                        "Ejecutable seleccionado; guardando…",
+                    )
+                    s.notice = s.shortcut_status.clone()
+                    finish(
+                        mut s,
+                        host_effect(s, "shortcut_exe_picked", "host_required", s.shortcut_status.clone(), path.clone(), path.clone(), true),
+                        true,
+                    )
+                }
+                _ => validation(
+                    mut s,
+                    "file_picker",
+                    "unknown_picker_purpose",
+                    label(s, "String_UnknownPicker", "Unknown file picker.", "Selector de archivos desconocido."),
+                ),
+            }
+        }
+        .CloseSurface => {
+            clear_draft(mut s)
+            s.browser_open = false
+            s.browser_busy = false
+            s.manual_input = ""
+            s.export_open = false
+            s.shortcut_open = false
+            s.pending_delete_modpack = ""
+            s.pending_export_modpack = ""
+            s.error = ""
+            finish(mut s, simple_effect("surface", true, "closed", ""), false)
+        }
+    }
+}
+
+// ── Render ───────────────────────────────────────────────────────────
+
+priv fn theme_colors(s: State) -> ui.Theme {
+    let base = ui.Theme.dark()
+    ui.Theme {
+        bg: bluestar.gui.library.parse_hex_color(s.theme.background),
+        surface: bluestar.gui.library.parse_hex_color(s.theme.surface),
+        accent: bluestar.gui.library.parse_hex_color(s.theme.primary),
+        ..base
+    }
+}
+
+priv fn locked_label(s: State, text: str) -> str {
+    if blu_active(s) { text.clone() } else { "🔒 ${text}" }
+}
+
+priv fn format_bytes(bytes: i64) -> str {
+    if bytes < 1024 {
+        return "${bytes} B"
+    }
+    if bytes < 1024 * 1024 {
+        return "${bytes / 1024} KiB"
+    }
+    "${bytes / (1024 * 1024)} MiB"
+}
+
+priv fn surface_title(s: State) -> str {
+    if s.pending_delete_modpack.len() > 0 {
+        return label(s, "String_DeleteModpackTitle", "Delete modpack", "Borrar modpack")
+    }
+    if s.modpack_draft_open {
+        if s.modpack_draft_editing.len() > 0 {
+            return t_or(s, "String_EditModpackTitle", "Manage modpack")
+        }
+        return t_or(s, "String_CreateModpackTitle", "Create modpack")
+    }
+    if s.browser_open {
+        return label(s, "String_AvailableModsTitle", "Mod browser", "Navegador de mods")
+    }
+    if s.export_open {
+        return t_or(s, "String_ExportInstanceModalTitle", "Export instance")
+    }
+    t_or(s, "String_CreateShortcutsModalTitle", "Create shortcuts")
+}
+
+/// Estantería de modpacks para embeber en la pestaña Mods (sin
+/// overlay): packs, perfil por defecto, crear/importar y acciones
+/// por pack. Sin BLU muestra aviso y botones con candado; el Msg
+/// igual pasa por el gate de `on`.
+pub fn draw_modpack_shelf(s: State, mut v: ui.View<Msg>) {
+    let theme = theme_colors(s)
+    let style = v.style(ui.Style {
+        radius: s.theme.radius,
+        bg: .Some(theme.surface),
+        border_w: 1.0,
+        border: .Some(theme.accent),
+        pad: ui.Insets.all(12.0),
+    })
+    v.col("modpack-shelf", ui.Box { gap: 10.0, style: style }) { mut v =>
+        v.row("modpack-shelf-header", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.text(
+                "modpack-shelf-title",
+                t_or(s, "String_ModpackProfilesHeader", "Modpack profiles"),
+                v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }),
+            )
+            v.space()
+            v.button(
+                "modpack-view-toggle",
+                locked_label(
+                    s,
+                    if s.modpack_view_blocks {
+                        t_or(s, "String_ModpackCurrentViewBlocks", "Blocks")
+                    } else {
+                        t_or(s, "String_ModpackCurrentViewList", "List")
+                    },
+                ),
+                .ToggleModpackView,
+            )
+            v.button(
+                "modpack-create",
+                locked_label(s, t_or(s, "String_CreateModpackCardBtn", "Create modpack")),
+                .OpenCreateModpack,
+            )
+            v.button(
+                "modpack-import",
+                locked_label(s, label(s, "String_ImportModpack", "Import", "Importar")),
+                .ImportModpack,
+            )
+        }
+        v.text(
+            "modpack-shelf-subtitle",
+            t_or(s, "String_ModpackProfilesSubtitle", "Switch the enabled mod set in one click."),
+            v.style(ui.Style { color: .Some(theme.muted) }),
+        )
+        if !blu_active(s) {
+            ui.kit.callout(
+                mut v,
+                "modpack-blu-notice",
+                .Warn,
+                t(s, "String_BluBadge"),
+                blu_message(s),
+                .Dark,
+            )
+        }
+        // Perfil por defecto.
+        v.row("modpack-default", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            let is_default = s.active_modpack is .None
+            v.text(
+                "modpack-default-name",
+                "${if is_default { "● " } else { "" }}${t_or(s, "String_ModpackDefaultName", "Default")}",
+                v.style(ui.Style {}),
+            )
+            v.text(
+                "modpack-default-desc",
+                t_or(s, "String_ModpackDefaultDesc", "No modpack applied"),
+                v.style(ui.Style { color: .Some(theme.muted) }),
+            )
+            v.space()
+            v.button(
+                "modpack-default-apply",
+                locked_label(s, t(s, "String_Apply")),
+                .SelectDefaultModpack,
+            )
+        }
+        if s.modpacks.len() == 0 {
+            v.text(
+                "modpack-empty",
+                label(s, "String_ModpackEmpty", "No modpacks yet.", "Todavía no hay modpacks."),
+                v.style(ui.Style { color: .Some(theme.muted) }),
+            )
+        }
+        for i in 0..s.modpacks.len() {
+            let pack = s.modpacks[i].clone()
+            let is_active = s.active_modpack is .Some(active) && eq_ci(active, pack.name)
+            if s.modpack_view_blocks {
+                let card = v.style(ui.Style {
+                    radius: s.theme.radius,
+                    bg: .Some(theme.bg),
+                    border_w: if is_active { 1.0 } else { 0.0 },
+                    border: .Some(theme.accent),
+                    pad: ui.Insets.all(10.0),
+                })
+                v.col("modpack-block-${i}", ui.Box { gap: 6.0, style: card }) { mut v =>
+                    v.row("modpack-block-head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text(
+                            "modpack-block-name",
+                            pack.name.clone(),
+                            v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }),
+                        )
+                        if is_active {
+                            ui.kit.badge(
+                                mut v,
+                                "modpack-active-badge",
+                                t_or(s, "String_ModpackActiveBadge", "Active"),
+                                .Accent,
+                                .Dark,
+                            )
+                        }
+                        v.space()
+                        v.text(
+                            "modpack-block-count",
+                            "${pack.mods.len()} ${t(s, "String_Mods")}",
+                            v.style(ui.Style { color: .Some(theme.muted) }),
+                        )
+                    }
+                    if pack.icon_path is .Some(icon) {
+                        v.text(
+                            "modpack-block-icon",
+                            icon.clone(),
+                            v.style(ui.Style { color: .Some(theme.muted) }),
+                        )
+                    }
+                    modpack_actions(mut v, s, i, pack.name.clone())
+                }
+            } else {
+                v.row("modpack-row-${i}", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    v.text(
+                        "modpack-row-name",
+                        "${if is_active { "● " } else { "" }}${pack.name}",
+                        v.style(ui.Style {}),
+                    )
+                    v.text(
+                        "modpack-row-count",
+                        "${pack.mods.len()} ${t(s, "String_Mods")}",
+                        v.style(ui.Style { color: .Some(theme.muted) }),
+                    )
+                    v.space()
+                    modpack_actions(mut v, s, i, pack.name.clone())
+                }
+            }
+        }
+        if s.error.len() > 0 {
+            v.text("modpack-shelf-error", s.error.clone(), v.style(ui.Style {}))
+        } else if s.notice.len() > 0 {
+            v.text(
+                "modpack-shelf-notice",
+                s.notice.clone(),
+                v.style(ui.Style { color: .Some(theme.muted) }),
+            )
+        }
+    }
+}
+
+priv fn modpack_actions(mut v: ui.View<Msg>, s: State, index: u64, name: str) {
+    v.row("modpack-actions-${index}", ui.Box { gap: 8.0 }) { mut v =>
+        v.button(
+            "modpack-apply-${index}",
+            locked_label(s, t(s, "String_Apply")),
+            .ApplyModpack { name: name.clone() },
+        )
+        v.button(
+            "modpack-manage-${index}",
+            locked_label(s, label(s, "String_Manage", "Manage", "Gestionar")),
+            .OpenManageModpack { name: name.clone() },
+        )
+        v.button(
+            "modpack-export-${index}",
+            locked_label(s, t_or(s, "String_ExportModpackBtn", "Export")),
+            .ExportModpack { name: name.clone() },
+        )
+        v.button(
+            "modpack-delete-${index}",
+            locked_label(s, label(s, "String_Delete", "Delete", "Borrar")),
+            .RequestDeleteModpack { name: name.clone() },
+        )
+    }
+}
+
+/// Overlay propio con GuiTheme: backdrop que bloquea input, card
+/// con scroll y Escape → `CloseSurface`. Sin superficie abierta no
+/// dibuja nada (la estantería vive en `draw_modpack_shelf`).
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    if !is_open(s) {
+        return
+    }
+    let theme = theme_colors(s)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseSurface)
+    let backdrop = v.style(ui.Style {
+        overlay: true,
+        blocks_input: true,
+        bg: .Some(theme.bg),
+        pad: ui.Insets.all(18.0),
+    })
+    v.col(
+        "detail-surfaces-overlay",
+        ui.Box { h: .Fill, gap: 12.0, style: backdrop },
+    ) { mut v =>
+        v.scroll("detail-surfaces-scroll", ui.Box { h: .Fill }) { mut v =>
+            let card = v.style(ui.Style {
+                radius: s.theme.radius,
+                bg: .Some(theme.surface),
+                border_w: 1.0,
+                border: .Some(theme.accent),
+                pad: ui.Insets.all(16.0),
+            })
+            v.col("detail-surfaces-card", ui.Box { gap: 12.0, style: card }) { mut v =>
+                v.row("detail-surfaces-header", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                    v.text(
+                        "detail-surfaces-title",
+                        surface_title(s),
+                        v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) }),
+                    )
+                    v.space()
+                    if s.instance_name.len() > 0 {
+                        v.text(
+                            "detail-surfaces-instance",
+                            s.instance_name.clone(),
+                            v.style(ui.Style { color: .Some(theme.muted) }),
+                        )
+                    }
+                    v.button("detail-surfaces-close", "✕", .CloseSurface)
+                }
+                if s.error.len() > 0 {
+                    ui.kit.callout(mut v, "detail-surfaces-error", .Danger, "", s.error.clone(), .Dark)
+                } else if s.notice.len() > 0 {
+                    v.text(
+                        "detail-surfaces-notice",
+                        s.notice.clone(),
+                        v.style(ui.Style { color: .Some(theme.muted) }),
+                    )
+                }
+                if s.pending_delete_modpack.len() > 0 {
+                    draw_delete_confirm(mut v, s)
+                } else if s.modpack_draft_open {
+                    draw_modpack_draft(mut v, s)
+                } else if s.browser_open {
+                    draw_browser(mut v, s)
+                } else if s.export_open {
+                    draw_export(mut v, s)
+                } else if s.shortcut_open {
+                    draw_shortcuts(mut v, s)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_delete_confirm(mut v: ui.View<Msg>, s: State) {
+    v.col("modpack-delete-confirm", ui.Box { gap: 10.0 }) { mut v =>
+        v.text(
+            "modpack-delete-body",
+            "${label(s, "String_DeleteModpackBody", "Delete this modpack?", "¿Borrar este modpack?")} ${s.pending_delete_modpack}",
+            v.style(ui.Style {}),
+        )
+        v.row("modpack-delete-actions", ui.Box { gap: 10.0, justify: .End }) { mut v =>
+            v.button("modpack-delete-cancel", t(s, "String_Cancel"), .CancelDeleteModpack)
+            ui.kit.button(
+                mut v,
+                "modpack-delete-confirm-btn",
+                locked_label(s, label(s, "String_Delete", "Delete", "Borrar")),
+                ui.kit.ButtonStyle { kind: .Danger, size: .Md },
+                .Dark,
+                .ConfirmDeleteModpack,
+            )
+        }
+    }
+}
+
+priv fn draw_modpack_draft(mut v: ui.View<Msg>, s: State) {
+    let theme = theme_colors(s)
+    v.col("modpack-draft", ui.Box { gap: 10.0 }) { mut v =>
+        if !blu_active(s) {
+            ui.kit.callout(mut v, "modpack-draft-blu", .Warn, t(s, "String_BluBadge"), blu_message(s), .Dark)
+        }
+        v.text(
+            "modpack-draft-subtitle",
+            if s.modpack_draft_editing.len() > 0 {
+                t_or(s, "String_EditModpackSubtitle", "Edit the profile and its mods.")
+            } else {
+                t_or(s, "String_CreateModpackSubtitle", "Name the profile and pick its mods.")
+            },
+            v.style(ui.Style { color: .Some(theme.muted) }),
+        )
+        v.text(
+            "modpack-name-label",
+            t_or(s, "String_ModpackNameLabel", "Name"),
+            v.style(ui.Style { color: .Some(theme.accent) }),
+        )
+        v.field(
+            "modpack-name-field",
+            t_or(s, "String_ModpackNameLabel", "Name"),
+            s.modpack_draft_name,
+            ui.FieldSpec { w: .Fixed { pt: 420.0 } },
+            |move value| .ModpackNameChanged { value: move value },
+        )
+        v.text(
+            "modpack-icon-label",
+            t_or(s, "String_ModpackProfileImage", "Profile image"),
+            v.style(ui.Style { color: .Some(theme.accent) }),
+        )
+        v.row("modpack-icon-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.field(
+                "modpack-icon-field",
+                t_or(s, "String_ModpackProfileImage", "Profile image"),
+                s.modpack_draft_icon_path,
+                ui.FieldSpec { w: .Fixed { pt: 320.0 } },
+                |move value| .ModpackIconChanged { value: move value },
+            )
+            v.button(
+                "modpack-icon-pick",
+                locked_label(s, t(s, "String_BrowseBtn")),
+                .PickModpackIcon,
+            )
+            v.button(
+                "modpack-icon-clear",
+                locked_label(s, t(s, "String_Clear")),
+                .ClearModpackIcon,
+            )
+        }
+        v.row("modpack-draft-tools", ui.Box { gap: 8.0 }) { mut v =>
+            v.button(
+                "modpack-select-all",
+                locked_label(s, t_or(s, "String_SelectAllMods", "Select all")),
+                .SelectAllModpackMods,
+            )
+            v.button(
+                "modpack-select-none",
+                locked_label(s, t_or(s, "String_ClearSelection", "Select none")),
+                .SelectNoneModpackMods,
+            )
+            v.button(
+                "modpack-draft-import",
+                locked_label(s, label(s, "String_ImportIntoModpack", "Import into draft", "Importar al borrador")),
+                .ImportIntoModpackDraft,
+            )
+            v.space()
+            v.text(
+                "modpack-selected-count",
+                "${s.modpack_draft_selected.len()} / ${s.mods.len()}",
+                v.style(ui.Style { color: .Some(theme.muted) }),
+            )
+        }
+        if s.mods.len() == 0 {
+            v.text(
+                "modpack-draft-empty",
+                t(s, "String_NoResultsFound"),
+                v.style(ui.Style { color: .Some(theme.muted) }),
+            )
+        }
+        for i in 0..s.mods.len() {
+            let mod = s.mods[i].clone()
+            let checked = contains_str(s.modpack_draft_selected, mod.id)
+            v.row("modpack-draft-mod-${i}", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                ui.kit.checkbox(
+                    mut v,
+                    "modpack-draft-check-${i}",
+                    "${mod.name}${if mod.version.len() > 0 { " ${mod.version}" } else { "" }}",
+                    if checked { .Checked } else { .Unchecked },
+                    .ToggleModpackMod { id: mod.id.clone() },
+                    .Dark,
+                )
+                v.space()
+                v.text(
+                    "modpack-draft-mod-meta",
+                    "${mod.source} · ${format_bytes(mod.size_bytes)}${if mod.enabled { "" } else { " · off" }}",
+                    v.style(ui.Style { color: .Some(theme.muted) }),
+                )
+            }
+        }
+        v.row("modpack-draft-actions", ui.Box { gap: 10.0, justify: .End }) { mut v =>
+            v.button("modpack-draft-cancel", t(s, "String_Cancel"), .CancelModpackDraft)
+            ui.kit.button(
+                mut v,
+                "modpack-draft-save",
+                locked_label(s, t_or(s, "String_SaveModpackBtn", "Save modpack")),
+                ui.kit.ButtonStyle { kind: .Primary, size: .Md },
+                .Dark,
+                .SaveModpack,
+            )
+        }
+    }
+}
+
+priv fn provider_name(provider: Provider) -> str {
+    match provider {
+        .Thunderstore => "Thunderstore"
+        .Workshop => "Steam Workshop"
+        .CurseForge => "CurseForge"
+        .Nexus => "Nexus Mods"
+    }
+}
+
+priv fn draw_browser(mut v: ui.View<Msg>, s: State) {
+    let theme = theme_colors(s)
+    let support = provider_support(s, s.browser_provider)
+    v.col("mod-browser", ui.Box { gap: 10.0 }) { mut v =>
+        if !blu_active(s) {
+            ui.kit.callout(mut v, "browser-blu", .Warn, t(s, "String_BluBadge"), blu_message(s), .Dark)
+        }
+        v.row("browser-providers", ui.Box { gap: 8.0 }) { mut v =>
+            for provider in all_providers() {
+                let mark = if provider == s.browser_provider { "● " } else { "" }
+                v.button(
+                    "browser-provider-${provider.id()}",
+                    locked_label(s, "${mark}${provider_name(provider)}"),
+                    .SelectProvider { provider: provider },
+                )
+            }
+            v.space()
+            v.button("browser-close", t(s, "String_Close"), .CloseBrowser)
+        }
+        let support_line = if !support.known {
+            label(
+                s,
+                "String_ProviderUnknown",
+                "Provider support not resolved yet; searching will ask the host.",
+                "Soporte del proveedor sin resolver; buscar le pedirá al host.",
+            )
+        } else if support.supported {
+            if support.detail.len() > 0 {
+                support.detail.clone()
+            } else {
+                label(s, "String_ProviderSupported", "Supported for this game.", "Soportado para este juego.")
+            }
+        } else if support.detail.len() > 0 {
+            support.detail.clone()
+        } else {
+            label(s, "String_ProviderUnsupported", "Not supported for this game.", "No soportado para este juego.")
+        }
+        v.text(
+            "browser-support",
+            support_line,
+            v.style(ui.Style { color: .Some(theme.muted) }),
+        )
+        if support.community.len() > 0 || support.domain.len() > 0 || support.game_id > 0 {
+            v.text(
+                "browser-support-meta",
+                "${support.community}${support.domain}${if support.game_id > 0 { " · ${support.game_id}" } else { "" }}",
+                v.style(ui.Style { color: .Some(theme.muted) }),
+            )
+        }
+        v.row("browser-search-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.field(
+                "browser-query-field",
+                t(s, "String_Search"),
+                s.browser_query,
+                ui.FieldSpec { w: .Fixed { pt: 360.0 } },
+                |move value| .BrowserQueryChanged { value: move value },
+            )
+            v.button(
+                "browser-search-btn",
+                locked_label(s, t(s, "String_SearchButton")),
+                .ExecuteBrowserSearch,
+            )
+            v.button(
+                "browser-load-more-btn",
+                locked_label(s, t_or(s, "String_CurseForgeLoadMore", "Load more")),
+                .LoadMoreBrowser,
+            )
+        }
+        v.row("browser-filters", ui.Box { gap: 8.0 }) { mut v =>
+            v.field(
+                "browser-sort-field",
+                t_or(s, "String_SortBy", "Sort"),
+                s.browser_sort,
+                ui.FieldSpec { w: .Fixed { pt: 160.0 } },
+                |move value| .BrowserSortChanged { value: move value },
+            )
+            v.field(
+                "browser-tag-field",
+                t_or(s, "String_SearchTagsWatermark", "Tag"),
+                s.browser_tag,
+                ui.FieldSpec { w: .Fixed { pt: 160.0 } },
+                |move value| .BrowserTagChanged { value: move value },
+            )
+            v.field(
+                "browser-category-field",
+                t_or(s, "String_CategoryLabel", "Category"),
+                s.browser_category,
+                ui.FieldSpec { w: .Fixed { pt: 180.0 } },
+                |move value| .BrowserCategoryChanged { value: move value },
+            )
+        }
+        v.text(
+            "browser-status",
+            "${if s.browser_busy { "… " } else { "" }}${s.browser_status} · ${s.browser_results.len()} / ${s.browser_total} · ${label(s, "String_Page", "page", "página")} ${s.browser_page + 1}",
+            v.style(ui.Style { color: .Some(theme.muted) }),
+        )
+        if s.browser_results.len() == 0 {
+            v.text(
+                "browser-empty",
+                t(s, "String_NoResultsFound"),
+                v.style(ui.Style { color: .Some(theme.muted) }),
+            )
+        }
+        for i in 0..s.browser_results.len() {
+            let item = s.browser_results[i].clone()
+            v.row("browser-item-${i}", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                v.col("browser-item-text", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text(
+                        "browser-item-title",
+                        item.title.clone(),
+                        v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }),
+                    )
+                    v.text(
+                        "browser-item-meta",
+                        "${item.subtitle} ${item.version} ${item.author} · ${item.downloads}",
+                        v.style(ui.Style { color: .Some(theme.muted) }),
+                    )
+                }
+                v.space()
+                if item.installed {
+                    ui.kit.badge(
+                        mut v,
+                        "browser-item-installed",
+                        label(s, "String_Installed", "Installed", "Instalado"),
+                        .Ok,
+                        .Dark,
+                    )
+                }
+                v.button(
+                    "browser-item-install-${i}",
+                    locked_label(
+                        s,
+                        if item.installed {
+                            label(s, "String_Update", "Update", "Actualizar")
+                        } else {
+                            t(s, "String_DownloadInstallModBtn")
+                        },
+                    ),
+                    .InstallBrowserItem { id: item.id.clone() },
+                )
+                v.button(
+                    "browser-item-page-${i}",
+                    locked_label(s, label(s, "String_ModPage", "Page", "Página")),
+                    .OpenBrowserItemPage { id: item.id.clone() },
+                )
+            }
+        }
+        v.text(
+            "browser-manual-label",
+            label(s, "String_ManualDownload", "Manual link or ID", "Enlace o ID manual"),
+            v.style(ui.Style { color: .Some(theme.accent) }),
+        )
+        v.row("browser-manual-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.field(
+                "browser-manual-field",
+                label(s, "String_ManualDownload", "Manual link or ID", "Enlace o ID manual"),
+                s.manual_input,
+                ui.FieldSpec { w: .Fixed { pt: 420.0 } },
+                |move value| .ManualInputChanged { value: move value },
+            )
+            v.button(
+                "browser-manual-download",
+                locked_label(s, t(s, "String_Download")),
+                .DownloadManual,
+            )
+        }
+    }
+}
+
+priv fn draw_export(mut v: ui.View<Msg>, s: State) {
+    let theme = theme_colors(s)
+    v.col("export-instance", ui.Box { gap: 10.0 }) { mut v =>
+        v.text(
+            "export-desc",
+            t_or(s, "String_ExportInstanceModalDesc", "Export the instance as a ZIP archive."),
+            v.style(ui.Style { color: .Some(theme.muted) }),
+        )
+        v.text(
+            "export-source",
+            s.install_path.clone(),
+            v.style(ui.Style { color: .Some(theme.muted) }),
+        )
+        v.text(
+            "export-file-label",
+            t_or(s, "String_ExportFileName", "File name"),
+            v.style(ui.Style { color: .Some(theme.accent) }),
+        )
+        v.field(
+            "export-file-field",
+            t_or(s, "String_ExportFileName", "File name"),
+            s.export_file_name,
+            ui.FieldSpec { w: .Fixed { pt: 420.0 } },
+            |move value| .ExportFileNameChanged { value: move value },
+        )
+        v.text(
+            "export-destination-label",
+            t_or(s, "String_ExportDestination", "Destination"),
+            v.style(ui.Style { color: .Some(theme.accent) }),
+        )
+        v.row("export-destination-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.field(
+                "export-destination-field",
+                t_or(s, "String_ExportDestination", "Destination"),
+                s.export_destination,
+                ui.FieldSpec { w: .Fixed { pt: 420.0 } },
+                |move value| .ExportDestinationChanged { value: move value },
+            )
+            v.button("export-browse", t(s, "String_BrowseBtn"), .BrowseExportDestination)
+        }
+        if s.export_ini_vars.len() > 0 {
+            v.text(
+                "export-ini-title",
+                label(s, "String_ExportIniVars", "INI variables", "Variables INI"),
+                v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }),
+            )
+        }
+        for i in 0..s.export_ini_vars.len() {
+            let ini_var = s.export_ini_vars[i].clone()
+            let ini_key = ini_var.key.clone()
+            v.row("export-ini-${i}", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text("export-ini-key", ini_var.key.clone(), v.style(ui.Style {}))
+                v.field(
+                    "export-ini-field-${i}",
+                    ini_var.key.clone(),
+                    ini_var.value.clone(),
+                    ui.FieldSpec { w: .Fixed { pt: 260.0 } },
+                    |move value| .ExportIniChanged { key: ini_key.clone(), value: move value },
+                )
+            }
+        }
+        v.row("export-actions", ui.Box { gap: 10.0, justify: .End }) { mut v =>
+            v.button("export-cancel", t(s, "String_Cancel"), .CancelExport)
+            ui.kit.button(
+                mut v,
+                "export-confirm",
+                t_or(s, "String_ExportInstanceBtn", "Export"),
+                ui.kit.ButtonStyle { kind: .Primary, size: .Md },
+                .Dark,
+                .ConfirmExport,
+            )
+        }
+    }
+}
+
+priv fn draw_shortcuts(mut v: ui.View<Msg>, s: State) {
+    let theme = theme_colors(s)
+    v.col("create-shortcuts", ui.Box { gap: 10.0 }) { mut v =>
+        v.text(
+            "shortcut-name-label",
+            t_or(s, "String_ShortcutNameLabel", "Shortcut name"),
+            v.style(ui.Style { color: .Some(theme.accent) }),
+        )
+        v.field(
+            "shortcut-name-field",
+            t_or(s, "String_ShortcutNameLabel", "Shortcut name"),
+            s.shortcut_name,
+            ui.FieldSpec { w: .Fixed { pt: 420.0 } },
+            |move value| .ShortcutNameChanged { value: move value },
+        )
+        v.text(
+            "shortcut-exe-label",
+            t_or(s, "String_ExecutableLabel", "Executable"),
+            v.style(ui.Style { color: .Some(theme.accent) }),
+        )
+        if s.shortcut_executables.len() == 0 {
+            v.text(
+                "shortcut-exe-empty",
+                label(s, "String_NoExecutable", "No executable found.", "No se encontró ejecutable."),
+                v.style(ui.Style { color: .Some(theme.muted) }),
+            )
+        }
+        for i in 0..s.shortcut_executables.len() {
+            let exe = s.shortcut_executables[i].clone()
+            let mark = if exe == s.shortcut_selected_exe { "● " } else { "○ " }
+            v.button(
+                "shortcut-exe-${i}",
+                "${mark}${exe}",
+                .SelectShortcutExe { path: exe.clone() },
+            )
+        }
+        v.row("shortcut-exe-tools", ui.Box { gap: 8.0 }) { mut v =>
+            v.button("shortcut-browse-exe", t_or(s, "String_BrowseExe", "Browse…"), .BrowseShortcutExe)
+            v.button(
+                "shortcut-restart-steam",
+                label(s, "String_RestartSteam", "Restart Steam", "Reiniciar Steam"),
+                .RestartSteam,
+            )
+        }
+        v.text(
+            "shortcut-destinations-label",
+            t_or(s, "String_ShortcutDestinationsLabel", "Destinations"),
+            v.style(ui.Style { color: .Some(theme.accent) }),
+        )
+        ui.kit.checkbox(
+            mut v,
+            "shortcut-destination-desktop",
+            label(s, "String_DesktopShortcutOption", "Desktop", "Escritorio"),
+            if s.shortcut_desktop { .Checked } else { .Unchecked },
+            .ToggleShortcutDestination { destination: "desktop" },
+            .Dark,
+        )
+        ui.kit.checkbox(
+            mut v,
+            "shortcut-destination-start-menu",
+            t_or(s, "String_StartMenuShortcutOption", "Start menu"),
+            if s.shortcut_start_menu { .Checked } else { .Unchecked },
+            .ToggleShortcutDestination { destination: "start_menu" },
+            .Dark,
+        )
+        ui.kit.checkbox(
+            mut v,
+            "shortcut-destination-steam",
+            "${t_or(s, "String_SteamLibraryShortcutOption", "Steam library")}${if s.steam_installed { "" } else { " (—)" }}",
+            if s.shortcut_steam { .Checked } else { .Unchecked },
+            .ToggleShortcutDestination { destination: "steam" },
+            .Dark,
+        )
+        if s.shortcut_status.len() > 0 {
+            v.text(
+                "shortcut-status",
+                s.shortcut_status.clone(),
+                v.style(ui.Style { color: .Some(theme.muted) }),
+            )
+        }
+        v.row("shortcut-actions", ui.Box { gap: 10.0, justify: .End }) { mut v =>
+            v.button("shortcut-cancel", t(s, "String_Cancel"), .CancelShortcuts)
+            ui.kit.button(
+                mut v,
+                "shortcut-create",
+                t_or(s, "String_CreateShortcutsModalTitle", "Create shortcuts"),
+                ui.kit.ButtonStyle { kind: .Primary, size: .Md },
+                .Dark,
+                .CreateShortcuts,
+            )
+        }
+    }
+}
+
+// ── Tests ────────────────────────────────────────────────────────────
+
+priv fn draw_entry(s: State, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { h: .Fill }) { mut v =>
+        draw(s, mut v)
+    }
+}
+
+priv fn shelf_entry(s: State, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { h: .Fill }) { mut v =>
+        draw_modpack_shelf(s, mut v)
+    }
+}
+
+priv fn opened(s: State, mut shell: ui.FakeShell) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(256, 1180.0, 760.0)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_entry)
+    w
+}
+
+priv fn opened_shelf(s: State, mut shell: ui.FakeShell) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(256, 1180.0, 760.0)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, shelf_entry)
+    w
+}
+
+priv fn request_kinds(s: State) -> Vec<str> {
+    let kinds: Vec<str> = []
+    for request in s.requests {
+        kinds.push(request.kind.clone())
+    }
+    move kinds
+}
+
+test "detail surfaces BLU gate blocks modpacks and browser without mutation" {
+    let s = fixture_state("es", false)
+    assert !blu_active(s)
+    let refused = on(mut s, .OpenCreateModpack)
+    assert !refused.ok && refused.code == "blu_required"
+    assert !s.modpack_draft_open
+    let refused_browser = on(mut s, .OpenBrowser)
+    assert refused_browser.code == "blu_required" && !s.browser_open
+    let view_before = s.modpack_view_blocks
+    assert on(mut s, .ToggleModpackView).code == "blu_required"
+    assert s.modpack_view_blocks == view_before
+    assert on(mut s, .ManualInputChanged { value: "nxm://secret" }).code == "blu_required"
+    assert s.manual_input.len() == 0
+    assert s.requests.len() == 0
+    assert s.error.contains("BLU")
+    // Exportar y accesos no requieren BLU.
+    assert on(mut s, .OpenExport).ok && s.export_open
+    assert on(mut s, .CancelExport).ok && !s.export_open
+    assert on(mut s, .OpenShortcuts).ok && s.shortcut_open
+}
+
+test "detail surfaces create and manage modpack save requests" {
+    let s = fixture_state("en", true)
+    assert blu_active(s)
+    assert on(mut s, .OpenCreateModpack).ok
+    // Preseleccionados: solo los habilitados.
+    assert s.modpack_draft_selected.len() == 2
+    assert contains_str(s.modpack_draft_selected, "mod-a")
+    assert !contains_str(s.modpack_draft_selected, "mod-b")
+    let _ = on(mut s, .ModpackNameChanged { value: "  Coop  " })
+    let _ = on(mut s, .ToggleModpackMod { id: "mod-c" })
+    let saved = on(mut s, .SaveModpack)
+    assert !saved.ok && saved.code == "host_required" && saved.confirmed
+    assert saved.pack is .Some(pack) && pack.name == "Coop" && pack.mods.len() == 1
+    assert saved.pack is .Some(pack) && pack.mods[0].version == .Some("1.2.0")
+    assert saved.pack is .Some(pack) && pack.created_at.len() == 0
+    assert find_pack(s, "coop") is .Some(_)
+    // El borrador se cierra recién con el HostResult.
+    assert s.modpack_draft_open
+    let _ = on(mut s, .HostResult {
+        kind: "modpack_save",
+        ok: true,
+        code: "ok",
+        message: "Saved",
+        value: "Coop",
+        path: "",
+    })
+    assert !s.modpack_draft_open
+
+    // Gestionar/renombrar conserva created_at y reemplaza el original.
+    assert on(mut s, .OpenManageModpack { name: "Base" }).ok
+    assert s.modpack_draft_editing == "Base"
+    assert s.modpack_draft_selected.len() == 2
+    let _ = on(mut s, .SelectAllModpackMods)
+    let _ = on(mut s, .ModpackNameChanged { value: "Base Plus" })
+    let renamed = on(mut s, .SaveModpack)
+    assert renamed.pack is .Some(pack) && pack.created_at == "2026-01-01T00:00:00Z"
+    assert renamed.pack is .Some(pack) && pack.mods.len() == 3
+    assert find_pack(s, "Base") is .None
+    assert s.active_modpack == .Some("Base Plus")
+    assert contains_str(request_kinds(s), "modpack_save")
+
+    // Validaciones: nombre vacío y sin mods.
+    let _ = on(mut s, .CancelModpackDraft)
+    let _ = on(mut s, .OpenCreateModpack)
+    assert on(mut s, .SaveModpack).code == "invalid_name"
+    let _ = on(mut s, .ModpackNameChanged { value: "Empty" })
+    let _ = on(mut s, .SelectNoneModpackMods)
+    let no_mods = on(mut s, .SaveModpack)
+    assert no_mods.code == "no_mods_selected"
+    assert no_mods.message.len() > 0
+}
+
+test "detail surfaces apply delete and pickers wait for host" {
+    let s = fixture_state("en", true)
+    let applied = on(mut s, .ApplyModpack { name: "Hardcore" })
+    assert applied.code == "host_required" && applied.value == "Hardcore"
+    // Sin optimismo: el activo no cambia hasta el HostResult.
+    assert s.active_modpack == .Some("Base")
+    let _ = on(mut s, .HostResult {
+        kind: "modpack_apply",
+        ok: true,
+        code: "ok",
+        message: "Applied",
+        value: "Hardcore",
+        path: "",
+    })
+    assert s.active_modpack == .Some("Hardcore")
+
+    let _ = on(mut s, .RequestDeleteModpack { name: "Hardcore" })
+    assert s.pending_delete_modpack == "Hardcore"
+    let deleting = on(mut s, .ConfirmDeleteModpack)
+    assert deleting.code == "host_required"
+    assert find_pack(s, "Hardcore") is .Some(_)
+    let _ = on(mut s, .HostResult {
+        kind: "modpack_delete",
+        ok: true,
+        code: "ok",
+        message: "Deleted",
+        value: "Hardcore",
+        path: "",
+    })
+    assert find_pack(s, "Hardcore") is .None
+    assert s.active_modpack is .None
+    assert s.pending_delete_modpack.len() == 0
+
+    // Picker cancelado: sin request. Con ruta: request host.
+    let before = s.requests.len()
+    let _ = on(mut s, .ImportModpack)
+    assert s.requests.len() == before + 1
+    let cancelled = on(mut s, .PickerPicked { purpose: "modpack_import", path: "" })
+    assert cancelled.code == "cancelled"
+    assert s.requests.len() == before + 1
+    let imported = on(mut s, .PickerPicked {
+        purpose: "modpack_import",
+        path: "/tmp/pack.zip",
+    })
+    assert imported.code == "host_required" && imported.path == "/tmp/pack.zip"
+    assert s.requests.len() == before + 2
+
+    let _ = on(mut s, .ExportModpack { name: "Base" })
+    let exported = on(mut s, .PickerPicked {
+        purpose: "modpack_export",
+        path: "/tmp/base.zip",
+    })
+    assert exported.value == "Base" && exported.path == "/tmp/base.zip"
+
+    // Default también espera al host.
+    let _ = on(mut s, .ApplyModpack { name: "Base" })
+    let _ = on(mut s, .HostResult {
+        kind: "modpack_apply",
+        ok: true,
+        code: "ok",
+        message: "",
+        value: "Base",
+        path: "",
+    })
+    assert s.active_modpack == .Some("Base")
+    assert on(mut s, .SelectDefaultModpack).code == "host_required"
+    assert s.active_modpack == .Some("Base")
+    let _ = on(mut s, .HostResult {
+        kind: "modpack_default",
+        ok: true,
+        code: "ok",
+        message: "",
+        value: "default",
+        path: "",
+    })
+    assert s.active_modpack is .None
+}
+
+test "detail surfaces browser providers search install and manual redaction" {
+    let s = fixture_state("es", true)
+    assert provider_support(s, .CurseForge).known
+    assert !provider_support(s, .CurseForge).supported
+    assert !provider_support(s, .Nexus).known
+    assert on(mut s, .OpenBrowser).ok && s.browser_open
+
+    // Proveedor conocido no soportado: sin request.
+    let _ = on(mut s, .SelectProvider { provider: .CurseForge })
+    let before = s.requests.len()
+    let unsupported = on(mut s, .ExecuteBrowserSearch)
+    assert unsupported.code == "unsupported_provider"
+    assert s.requests.len() == before && !s.browser_busy
+
+    // Thunderstore: búsqueda host con query/sort estructurados.
+    let _ = on(mut s, .SelectProvider { provider: .Thunderstore })
+    let _ = on(mut s, .BrowserQueryChanged { value: "alpha" })
+    let _ = on(mut s, .BrowserSortChanged { value: "downloads" })
+    let search = on(mut s, .ExecuteBrowserSearch)
+    assert search.kind == "browser_search" && search.code == "host_required"
+    assert search.value == "thunderstore:alpha"
+    assert contains_str(search.selected, "sort:downloads")
+    assert s.browser_busy
+    let _ = on(mut s, .HostResult {
+        kind: "browser_search",
+        ok: true,
+        code: "ok",
+        message: "2 mods",
+        value: "",
+        path: "",
+    })
+    assert !s.browser_busy && s.browser_status == "2 mods"
+    let _ = on(mut s, .SetBrowserResults {
+        items: [
+            BrowserItem {
+                id: "pkg-alpha", title: "Alpha Package", version: "1.2.0",
+                installed: true, can_install: true, file_id: "file-1",
+            },
+        ],
+        total: 1,
+    })
+
+    // Instalar (también actualizar un instalado) pide al host.
+    let install = on(mut s, .InstallBrowserItem { id: "pkg-alpha" })
+    assert install.value == "thunderstore:pkg-alpha"
+    assert contains_str(install.selected, "file-1")
+    assert s.browser_busy
+    let _ = on(mut s, .HostResult {
+        kind: "browser_install",
+        ok: false,
+        code: "download_failed",
+        message: "boom",
+        value: "",
+        path: "",
+    })
+    assert !s.browser_busy && s.error == "boom"
+
+    // nxm crudo: nunca entra al State ni al Effect.
+    let _ = on(mut s, .ManualInputChanged { value: "nxm://fixture/mods/1?key=secret" })
+    assert s.manual_input == MANUAL_NXM_SENTINEL
+    let manual = on(mut s, .DownloadManual)
+    assert manual.value == "nexus_manual" && manual.path.len() == 0
+    assert !manual.message.contains("secret")
+    assert s.manual_input.len() == 0
+
+    // URL con credenciales: redactada y rechazada sin request.
+    let before_manual = s.requests.len()
+    let _ = on(mut s, .ManualInputChanged {
+        value: "https://example.invalid/dl?token=secret",
+    })
+    assert s.manual_input == MANUAL_REDACTED_SENTINEL
+    let redacted = on(mut s, .DownloadManual)
+    assert redacted.code == "manual_link_redacted"
+    assert s.requests.len() == before_manual
+    assert s.manual_input.len() == 0
+
+    // URL pública sin query sensible: viaja como path.
+    let _ = on(mut s, .ManualInputChanged { value: "https://example.invalid/mod.zip" })
+    let public_manual = on(mut s, .DownloadManual)
+    assert public_manual.code == "host_required"
+    assert public_manual.path == "https://example.invalid/mod.zip"
+}
+
+test "detail surfaces export validation zip and ini" {
+    let s = fixture_state("en", false)
+    assert on(mut s, .OpenExport).ok
+    // Nombre sanitizado desde la instancia + .zip.
+    assert s.export_file_name == "Fixture Game_ Deluxe.zip"
+    let _ = on(mut s, .ExportIniChanged { key: "Language", value: "en" })
+    let _ = on(mut s, .ExportFileNameChanged { value: "my export" })
+    let exported = on(mut s, .ConfirmExport)
+    assert exported.kind == "export_instance" && exported.code == "host_required"
+    assert exported.value == "my export.zip"
+    assert exported.path == "/exports/my export.zip"
+    assert exported.ini_vars.len() == 2
+    assert exported.ini_vars[0].value == "en"
+    assert contains_str(request_kinds(s), "export_instance")
+
+    // Picker de destino actualiza sin request extra de export.
+    let _ = on(mut s, .BrowseExportDestination)
+    let picked = on(mut s, .PickerPicked { purpose: "export_destination", path: "/backups" })
+    assert picked.ok && s.export_destination == "/backups"
+
+    // Validaciones.
+    let _ = on(mut s, .ExportDestinationChanged { value: "" })
+    assert on(mut s, .ConfirmExport).code == "no_destination"
+    let _ = on(mut s, .ExportDestinationChanged { value: "/exports" })
+    let _ = on(mut s, .ExportFileNameChanged { value: "///" })
+    assert on(mut s, .ConfirmExport).code == "invalid_file_name"
+}
+
+test "detail surfaces shortcuts defaults destinations and picker" {
+    let s = fixture_state("es", false)
+    assert on(mut s, .OpenShortcuts).ok
+    assert s.shortcut_name == "Fixture Game: Deluxe"
+    assert s.shortcut_selected_exe == "/games/fixture/game.exe"
+    assert s.shortcut_desktop && s.shortcut_start_menu && s.shortcut_steam
+    let created = on(mut s, .CreateShortcuts)
+    assert created.kind == "create_shortcuts" && created.code == "host_required"
+    assert created.value == "/games/fixture/game.exe"
+    assert created.destinations.len() == 3
+    assert contains_str(created.destinations, "steam")
+
+    // Picker: inserta al frente, selecciona y pide persistir.
+    let _ = on(mut s, .BrowseShortcutExe)
+    let picked = on(mut s, .PickerPicked {
+        purpose: "shortcut_exe",
+        path: "/games/fixture/other.exe",
+    })
+    assert picked.kind == "shortcut_exe_picked" && picked.code == "host_required"
+    assert s.shortcut_executables[0] == "/games/fixture/other.exe"
+    assert s.shortcut_selected_exe == "/games/fixture/other.exe"
+
+    assert on(mut s, .RestartSteam).kind == "restart_steam"
+
+    // Sin destinos no crea.
+    let _ = on(mut s, .ToggleShortcutDestination { destination: "desktop" })
+    let _ = on(mut s, .ToggleShortcutDestination { destination: "start_menu" })
+    let _ = on(mut s, .ToggleShortcutDestination { destination: "steam" })
+    assert on(mut s, .CreateShortcuts).code == "no_destination"
+    assert on(mut s, .ToggleShortcutDestination { destination: "bogus" }).code
+        == "unknown_destination"
+}
+
+test "detail surfaces shelf and overlay render en es" {
+    let member = fixture_state("en", true)
+    let shell = ui.FakeShell {}
+    let shelf = opened_shelf(member, mut shell)
+    assert shelf.slab.v.decl.len() > 20
+    assert shelf.a11y.speak(
+        ui.key("root").child("modpack-shelf").child("modpack-shelf-header")
+            .child("modpack-shelf-title"),
+    ).contains(", text")
+
+    let free = fixture_state("es", false)
+    let shell_es = ui.FakeShell {}
+    let shelf_es = opened_shelf(free, mut shell_es)
+    assert shelf_es.slab.v.decl.len() > 20
+
+    let browser_state = fixture_state("es", true)
+    let _ = on(mut browser_state, .OpenBrowser)
+    assert is_open(browser_state)
+    let shell_browser = ui.FakeShell {}
+    let browser_scene = opened(browser_state, mut shell_browser)
+    assert browser_scene.slab.v.decl.len() > 30
+    assert browser_scene.a11y.speak(
+        ui.key("root").child("detail-surfaces-overlay").child("detail-surfaces-scroll")
+            .child("detail-surfaces-card").child("detail-surfaces-header")
+            .child("detail-surfaces-title"),
+    ).contains(", text")
+
+    let draft_state = fixture_state("en", true)
+    let _ = on(mut draft_state, .OpenCreateModpack)
+    let shell_draft = ui.FakeShell {}
+    assert opened(draft_state, mut shell_draft).slab.v.decl.len() > 20
+
+    let export_state = fixture_state("es", false)
+    let _ = on(mut export_state, .OpenExport)
+    let shell_export = ui.FakeShell {}
+    assert opened(export_state, mut shell_export).slab.v.decl.len() > 15
+
+    let shortcut_state = fixture_state("en", false)
+    let _ = on(mut shortcut_state, .OpenShortcuts)
+    let shell_shortcut = ui.FakeShell {}
+    assert opened(shortcut_state, mut shell_shortcut).slab.v.decl.len() > 15
+
+    // CloseSurface cierra todo sin requests.
+    let before = browser_state.requests.len()
+    assert on(mut browser_state, .CloseSurface).ok
+    assert !is_open(browser_state)
+    assert browser_state.requests.len() == before
+}
