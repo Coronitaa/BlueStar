@@ -448,3 +448,31 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     cada vía (runtime WebView2 sin verificar, embedding sin
     HWND, ejecución host de diálogos, Explore online por
     host, arm64/Windows solo IR).
+
+19. Vía O cableado host + kill (2026-12-31,
+    `feat/blood-track-host` sobre 88cd04a): canal de efectos
+    Home/Detail→host (`host_effects`/`kill_log`/
+    `detail_mutations` en el modelo, mailbox + `host_pump`/
+    `apply_host_results` en `gui/main.blood`). Ejecutados en el
+    host: delete_instance unlink/delete_all con guardas
+    (id seguro, install_path no raíz/appData, no Running),
+    uninstall_files, clear_cache (con manifiestos si checkbox),
+    wipe_data (cache/settings/historial, instancias y juegos
+    quedan), delete_mod y delete_modpack por sus servicios,
+    install preparado y persistido (installPath/status/
+    emulator/unlockedDlcIds, cola en Detail), picker nativo
+    zenity/kdialog con respuesta `PickerPicked`, y mutaciones
+    de Detail persistidas (campos record byte-preserving +
+    `save_mod_ledger`). Kill real: flag compartido en el
+    supervisor (`kill_box`, publica pid/adoptados), botón Kill
+    en Home y Stop en Detail lo solicitan y el grupo entero se
+    asienta sin residuales con playtime persistido.
+    `greeting_hour` poblado desde el reloj del host
+    (`date +%H`, 24 si no disponible) en ambos entries.
+    Honestos sin servicio: activación BLU (sin endpoint/
+    writer blu.lic/machine-id Windows; el código nunca se
+    loguea ni se guarda), uninstall de mod loader, bulk
+    delete (el diálogo no transporta ids), picker Windows.
+    Evidencia: check ok, suite 486/486 (host pump + kill e2e
+    nuevos), lint exit 0 solo advices, IR linux-arm64 y
+    windows-x64 278 shards c/u.

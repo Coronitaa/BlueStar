@@ -80,6 +80,7 @@ pub enum Msg {
     OpenDetail
     Detail(bluestar.gui.detail.Msg)
     Launch
+    KillSelected
     Back
     /// Poll tick while Detail's WebView panel is open: the host
     /// (`bluestar.gui.main`) pumps/drains the native surface on
@@ -141,6 +142,26 @@ pub struct State {
     pub explore_effects: Vec<bluestar.gui.explore.Effect> = []
     /// Pila modal del shell (vía M): import, eliminar, toasts.
     pub dialog: bluestar.gui.dialogs.State = bluestar.gui.dialogs.State {}
+    /// Host work log (vía O): confirmed dialog effects and Detail
+    /// host effects the GUI host (`gui/main`) drains and executes
+    /// (delete/install/BLU/picker/...). Append-only; the host
+    /// tracks how many it drained, like `launch_log`.
+    pub host_effects: Vec<bluestar.gui.dialogs.Effect> = []
+    /// Kill requests by instance id (vía O): Home Kill button and
+    /// Detail Stop append here; the host forwards them to the
+    /// supervised session's kill flag.
+    pub kill_log: Vec<str> = []
+    pub detail_host_seen: u64 = 0
+    /// Detail mutation snapshots (record+mods) for host
+    /// persistence (vía O), append-only like `launch_log`.
+    pub detail_mutations: Vec<DetailMutation> = []
+}
+
+/// One Detail mutation snapshot for host persistence.
+pub struct DetailMutation {
+    pub record: bluestar.storage.GameInstanceRecord =
+        bluestar.storage.empty_instance()
+    pub mods: Vec<bluestar.storage.ModRecord> = []
 }
 
 /// Builds the GUI state from loaded records: language and theme from
@@ -429,13 +450,29 @@ priv fn apply_detail(mut s: State, move msg: bluestar.gui.detail.Msg) {
     // in-memory registry while the game keeps running: the
     // executor outcome settles card/record/detail on exit.
     if msg is .PrimaryAction && s.detail.present && bluestar.gui.detail.is_running(s.detail) {
-        s.notice =
-            "${t(s, "String_StopProcess")}: ${s.detail.record.name} (stopping a running session from the GUI is not wired yet)"
+        // Stop is a host kill request (vía O): the executor's
+        // kill flag settles the supervised group and the outcome
+        // settles card/record/Detail; nothing is faked here.
+        s.kill_log.push(s.detail.record.id.clone())
+        s.notice = "${t(s, "String_StopProcess")}: ${s.detail.record.name}..."
         s.detail.notice = s.notice.clone()
         return
     }
+    let mutating = msg is .ToggleMod(_) || msg is .ToggleSetting(_)
+        || msg is .ToggleEmulator || msg is .ImportDlcs
+        || msg is .UninstallDlcUnlocker || msg is .DownloadStart
     let effect = bluestar.gui.detail.on(mut s.detail, move msg)
     sync_detail(mut s)
+    while s.detail_host_seen < s.detail.host_effects.len() {
+        s.host_effects.push(s.detail.host_effects[s.detail_host_seen].clone())
+        s.detail_host_seen += 1
+    }
+    if mutating && s.detail.present {
+        s.detail_mutations.push(DetailMutation {
+            record: s.detail.record.clone(),
+            mods: s.detail.mods.clone(),
+        })
+    }
     if effect.kind == "back" {
         s.screen = .Library
         s.zone = .Grid
@@ -460,6 +497,12 @@ priv fn open_dialog(mut s: State, dialog: bluestar.gui.dialogs.Dialog) {
 /// confirmado como efecto host honesto + toast, picker resuelto.
 priv fn apply_dialog(mut s: State, move msg: bluestar.gui.dialogs.Msg) {
     let effect = bluestar.gui.dialogs.on(mut s.dialog, move msg)
+    if effect.confirmed && effect.code.starts_with("host_required") {
+        s.host_effects.push(effect.clone())
+    }
+    if effect.kind == "file_picker" && effect.code.starts_with("host_required") {
+        s.host_effects.push(effect.clone())
+    }
     match effect.kind {
         "import_source" => {
             match effect.value {
@@ -467,12 +510,14 @@ priv fn apply_dialog(mut s: State, move msg: bluestar.gui.dialogs.Msg) {
                     open_dialog(mut s, bluestar.gui.dialogs.file_picker_dialog(
                         "import_zip", "", "open_file", "*.zip", false,
                     ))
+                    s.host_effects.push(s.dialog.last_effect.clone())
                     s.notice = "${s.dialog.last_effect.code}: ${t_or(s, "String_BrowseZipFile", "Browse ZIP file")}"
                 }
                 "folder" => {
                     open_dialog(mut s, bluestar.gui.dialogs.file_picker_dialog(
                         "import_folder", "", "open_folder", "", false,
                     ))
+                    s.host_effects.push(s.dialog.last_effect.clone())
                     s.notice = "${s.dialog.last_effect.code}: ${t_or(s, "String_BrowseGameFolder", "Browse game folder")}"
                 }
                 "explore" => {
@@ -797,12 +842,20 @@ priv fn card_view(
                     v.style(ui.Style { color: .Some(p.muted) }),
                 )
             }
-            let action = if card.status == .NotInstalled {
-                t_or(s, "String_InstallShort", "Install")
+            if card.status == .Running {
+                v.button(
+                    "kill",
+                    "■ ${t_or(s, "String_StopProcess", "Stop")}",
+                    .KillSelected,
+                )
             } else {
-                t_or(s, "String_PlayShort", t(s, "String_Play"))
+                let action = if card.status == .NotInstalled {
+                    t_or(s, "String_InstallShort", "Install")
+                } else {
+                    t_or(s, "String_PlayShort", t(s, "String_Play"))
+                }
+                v.button("play", "▶ ${action}", .Launch)
             }
-            v.button("play", "▶ ${action}", .Launch)
         }
     }
 }
@@ -1657,6 +1710,13 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 }
             }
         }
+        .KillSelected => {
+            let card = selected(s)
+            if card is .Some(found) && found.status == .Running {
+                s.kill_log.push(found.id.clone())
+                s.notice = "${t(s, "String_StopProcess")}: ${found.name}..."
+            }
+        }
         .Back => {
             if s.screen == .Settings {
                 let _ = bluestar.gui.settings.on(mut s.settings_state, .Back)
@@ -2000,7 +2060,7 @@ test "gui detail is the real InstanceDetail over the fixture record" {
     assert s.screen == .Library
 }
 
-test "gui detail stop is refused while the executor session runs" {
+test "gui detail stop records a host kill request while session runs" {
     let s = fixture_state("en")
     let shell = ui.FakeShell {}
     let w = opened(s, mut shell)
@@ -2009,13 +2069,15 @@ test "gui detail stop is refused while the executor session runs" {
     ui.dispatch_with(mut w, mut s, .Detail(.PrimaryAction), draw, on)
     assert bluestar.gui.detail.is_running(s.detail)
     assert s.launch_log.len() == 1
-    // Second primary action would be Stop in Detail alone; with
-    // the executor owning the session it must not fake a kill.
+    // Second primary action is Stop: it records a host kill
+    // request (vía O) and stays Running until the executor
+    // outcome settles it; nothing is faked in the model.
     ui.dispatch_with(mut w, mut s, .Detail(.PrimaryAction), draw, on)
     assert bluestar.gui.detail.is_running(s.detail)
     assert s.launch_log.len() == 1
+    assert s.kill_log.len() == 1
+    assert s.kill_log[0] == s.detail.record.id
     assert visible(s)[2].status == .Running
-    assert s.notice.contains("not wired yet")
 }
 
 test "gui settings and explore screens compose with effects" {

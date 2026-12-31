@@ -187,6 +187,9 @@ pub struct State {
     pub launch_log: Vec<bluestar.gui.library.LaunchIntent> = []
     /// Pila modal (vía M): confirmaciones, install, disclaimer.
     pub dialog: bluestar.gui.dialogs.State = bluestar.gui.dialogs.State {}
+    /// Confirmed dialog/host effects for the GUI host to execute
+    /// (vía O), append-only; Home syncs them into its host log.
+    pub host_effects: Vec<bluestar.gui.dialogs.Effect> = []
     /// WebView panel (store/workshop/Nexus/mod page). This screen
     /// only records requests; the GUI host owns the native surface
     /// and writes status/title/url/loading back from its events.
@@ -354,6 +357,18 @@ priv fn record_effect(mut s: State, kind: str, ok: bool, code: str, message: str
 }
 
 priv fn host_required(mut s: State, kind: str, what: str) {
+    s.host_effects.push(bluestar.gui.dialogs.Effect {
+        kind: kind.clone(),
+        target: s.record.id.clone(),
+        confirmed: true,
+        ok: false,
+        code: "host_required",
+        message: what.clone(),
+        value: "",
+        path: s.record.install_path.clone(),
+        checked: false,
+        selected: [],
+    })
     record_effect(
         mut s,
         kind,
@@ -541,6 +556,18 @@ priv fn open_install_dialog(mut s: State) {
 /// install confirmado encola en la cola real de descargas.
 priv fn apply_dialog(mut s: State, move msg: bluestar.gui.dialogs.Msg) {
     let effect = bluestar.gui.dialogs.on(mut s.dialog, move msg)
+    if effect.confirmed && (effect.code.starts_with("host_required")
+        || effect.code.starts_with("cancel_host_required")
+        || effect.code.starts_with("retry_host_required")) {
+        let host_effect = effect.clone()
+        if host_effect.target.len() == 0 {
+            host_effect.target = s.record.id.clone()
+        }
+        s.host_effects.push(host_effect)
+    }
+    if effect.kind == "file_picker" && effect.code.starts_with("host_required") {
+        s.host_effects.push(effect.clone())
+    }
     match effect.kind {
         "install" => {
             if effect.confirmed {

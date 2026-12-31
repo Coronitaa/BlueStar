@@ -401,6 +401,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
                 use_fixtures: use_fixtures,
                 open_detail: open_detail,
             open_screen: open_screen,
+            greeting_hour: bluestar.gui.main.local_hour(),
             })
         }
     }
