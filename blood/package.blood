@@ -18,4 +18,33 @@ Package {
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
         Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
+    // In-process depot engine (src/downloads/depot_ffi.blood): the
+    // Rust `libdepotdownloader_mod` static library, linked from
+    // `native/` (gitignored; the packaging step builds it per
+    // target from Coronitaa/DepotDownloaderMod `rust/` and drops
+    // it there before `blood build`/`blood test`). Runtime use is
+    // opt-in (`BLUESTAR_DEPOT_FFI=1`); the sidecar stays default.
+    // Exact symbols only: the six `ddm_*` entry points plus our
+    // own progress callback.
+    ffi: Ffi {
+        symbols: [
+            "ddm_version",
+            "ddm_cancel_token_new",
+            "ddm_cancel_token_cancel",
+            "ddm_cancel_token_free",
+            "ddm_download_json",
+            "ddm_last_error",
+            "bluestar_ddm_progress_cb",
+        ]
+        common: Link {
+            libs: ["depotdownloader_mod"]
+            lib_dirs: ["native"]
+        }
+        linux: Link {
+            libs: ["pthread", "dl", "m"]
+        }
+        windows: Link {
+            libs: ["ws2_32", "advapi32", "bcrypt", "userenv"]
+        }
+    }
 }

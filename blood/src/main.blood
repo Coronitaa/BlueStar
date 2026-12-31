@@ -32,7 +32,12 @@
 /// in a 0600 file for the child; it never reaches argv, the child
 /// environment or any output. Without an engine program depot
 /// downloads answer `not_ported`; account auth (login/QR) and
-/// Workshop are not ported yet.
+/// Workshop are not ported yet. `BLUESTAR_DEPOT_FFI=1` opts into
+/// the in-process FFI engine instead of the sidecar (same CM
+/// resolution, cooperative cancel/timeout, no kill);
+/// `BLUESTAR_DEPOT_BRANCH`, `BLUESTAR_DEPOT_BRANCH_PASSWORD`
+/// (secret, FFI request JSON only) and `BLUESTAR_DEPOT_MANIFEST_ID`
+/// refine that path.
 namespace bluestar
 
 priv fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
@@ -44,6 +49,18 @@ priv fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
     match env_value(name) {
         .Some(text) => bluestar.storage.parse_decimal_u64(text.trim()) ?? fallback
         .None => fallback
+    }
+}
+
+/// Boolean opt-in flag: `1`/`true`/`yes` (any case) enable,
+/// anything else (including unset) keeps the default.
+priv fn env_flag(name: str) -> bool needs { std.sys.Env } {
+    match env_value(name) {
+        .Some(text) => {
+            let value = std.text.ascii_lower_str(text.trim())
+            value == "1" || value == "true" || value == "yes"
+        }
+        .None => false
     }
 }
 
@@ -399,6 +416,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         depot_cancel_grace_ms: env_u64("BLUESTAR_DEPOT_CANCEL_GRACE_MS", 2000),
         depot_cancel_after_ms: env_u64("BLUESTAR_DEPOT_CANCEL_AFTER_MS", 0),
         depot_env: depot_child_env(),
+        depot_ffi: env_flag("BLUESTAR_DEPOT_FFI"),
+        depot_branch: env_value("BLUESTAR_DEPOT_BRANCH"),
+        depot_branch_password: env_value("BLUESTAR_DEPOT_BRANCH_PASSWORD"),
+        depot_manifest_id: env_u64("BLUESTAR_DEPOT_MANIFEST_ID", 0),
         blu_membership: resolve_blu(os, app_data, now_unix),
         steam_root: steam_root,
         emulator_payload_root: emulator_payload_root,
@@ -432,6 +453,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         http.DnsLookup,
         tls.awslc.Sys,
         tls.awslc.Live,
+        bluestar.downloads.depot_ffi.Engine,
+        bluestar.downloads.depot_ffi.Live,
         std.tasks.PoolTasks,
         http.Client.Reactor(http.ClientReactorConfig {
             allow_http: true,

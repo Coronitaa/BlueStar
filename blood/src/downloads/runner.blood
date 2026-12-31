@@ -588,6 +588,69 @@ priv fn scan_install_executable(
     .None
 }
 
+/// One progress sink for both engine paths: the sidecar emits
+/// started/progress/done, the FFI embedding also resolved /
+/// delta_reuse / file_completed, which carry no byte counters
+/// and must not reset the job card — they just continue (cancel
+/// still lands on the next byte-bearing event).
+priv fn depot_event_control(
+    mut queue: bluestar.downloads.queue.Queue,
+    mut store: bluestar.core.instances.InstanceStore,
+    instance: bluestar.storage.GameInstanceRecord,
+    config: RunConfig,
+    on_progress: (bluestar.downloads.queue.Job) -> Control,
+    mut lines: Vec<str>,
+    mut job_snapshot: Option<bluestar.downloads.queue.Job>,
+    mut last_print_ms: u64,
+    depot_id: u64,
+    event: bluestar.downloads.depot_sidecar.ProgressEvent,
+) -> bluestar.downloads.depot_sidecar.SidecarControl
+needs { std.sys.Clock, std.sys.Stdio } {
+    if event.kind == "resolved" || event.kind == "delta_reuse"
+        || event.kind == "file_completed" {
+        return bluestar.downloads.depot_sidecar.SidecarControl.Continue
+    }
+    let phase = match event.kind {
+        "started" => "FetchingManifest"
+        "done" => "Installing"
+        _ => "Downloading"
+    }
+    let pct = if event.kind == "done" {
+        1000
+    } else if event.total_bytes > 0 {
+        event.done_bytes * 1000 / event.total_bytes
+    } else {
+        0
+    }
+    let eta: Option<u64> = if event.bytes_per_sec > 1024 {
+        bluestar.downloads.queue.eta_seconds(
+            event.done_bytes, event.total_bytes, event.bytes_per_sec,
+        )
+    } else {
+        .None
+    }
+    let file = if event.kind == "started" {
+        "Depot ${depot_id}: ${event.total_chunks} chunks, ${event.skipped_chunks} already on disk"
+    } else if event.kind == "done" {
+        "Depot ${depot_id} ready"
+    } else {
+        "Depot ${depot_id} chunk ${event.done_chunks}/${event.total_chunks}"
+    }
+    let (next, next_snapshot, next_printed) = report_progress(
+        mut queue, mut store, instance, config, on_progress,
+        mut lines, last_print_ms, event.done_bytes,
+        event.total_bytes, phase, pct, event.bytes_per_sec, eta,
+        file,
+    )
+    job_snapshot = next_snapshot
+    last_print_ms = next_printed
+    match next {
+        .Continue => bluestar.downloads.depot_sidecar.SidecarControl.Continue
+        .Pause => bluestar.downloads.depot_sidecar.SidecarControl.Pause
+        .Cancel => bluestar.downloads.depot_sidecar.SidecarControl.Cancel
+    }
+}
+
 /// Runs one Steam depot download through the bounded Rust sidecar
 /// (`depot_sidecar`): same queue, store, schedule, history and
 /// Ready persistence as the direct path, with engine progress
@@ -603,15 +666,27 @@ priv fn scan_install_executable(
 /// program is required: without a manifest override the engine
 /// resolves the depot over anonymous CM, and without an engine
 /// program the CLI keeps answering `not_ported` instead of calling
-/// this.
+/// this. With `ffi` set (`BLUESTAR_DEPOT_FFI=1`) the same download
+/// runs in-process through `depot_ffi` instead: no child, cancel
+/// and timeout cooperative through the engine token, no kill —
+/// the sidecar remains the default for its isolation (see
+/// `depot_ffi` header for the full decision).
 pub fn run_depot(
     mut queue: bluestar.downloads.queue.Queue,
     mut store: bluestar.core.instances.InstanceStore,
     instance: bluestar.storage.GameInstanceRecord,
     config: RunConfig,
     depot: bluestar.downloads.depot_sidecar.DepotSidecarConfig,
+    ffi: Option<bluestar.downloads.depot_ffi.DepotFfiConfig>,
     on_progress: (bluestar.downloads.queue.Job) -> Control,
-) -> RunOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+) -> RunOutcome
+needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Process,
+    bluestar.downloads.depot_ffi.DepotEngine,
+} {
     let (early, history_before, last_job) = begin_run(
         mut queue, mut store, instance, config,
     )
@@ -629,7 +704,7 @@ pub fn run_depot(
             "Instance InstallPath cannot be empty.",
         )
     }
-    if depot.program.trim().len() == 0 {
+    if ffi is .None && depot.program.trim().len() == 0 {
         return settle_fail(
             mut queue, mut store, instance, config, history_before,
             0, 0, 0, false, installed, lines,
@@ -656,47 +731,26 @@ pub fn run_depot(
         )
     }
     let depot_id = depot.depot_id
-    let result = bluestar.downloads.depot_sidecar.run_depot(depot, { event =>
-        let phase = match event.kind {
-            "started" => "FetchingManifest"
-            "done" => "Installing"
-            _ => "Downloading"
-        }
-        let pct = if event.kind == "done" {
-            1000
-        } else if event.total_bytes > 0 {
-            event.done_bytes * 1000 / event.total_bytes
-        } else {
-            0
-        }
-        let eta: Option<u64> = if event.bytes_per_sec > 1024 {
-            bluestar.downloads.queue.eta_seconds(
-                event.done_bytes, event.total_bytes, event.bytes_per_sec,
-            )
-        } else {
-            .None
-        }
-        let file = if event.kind == "started" {
-            "Depot ${depot_id}: ${event.total_chunks} chunks, ${event.skipped_chunks} already on disk"
-        } else if event.kind == "done" {
-            "Depot ${depot_id} ready"
-        } else {
-            "Depot ${depot_id} chunk ${event.done_chunks}/${event.total_chunks}"
-        }
-        let (next, next_snapshot, next_printed) = report_progress(
-            mut queue, mut store, instance, config, on_progress,
-            mut lines, last_print_ms, event.done_bytes,
-            event.total_bytes, phase, pct, event.bytes_per_sec, eta,
-            file,
+    // Sidecar by default (process isolation, guaranteed kill);
+    // FFI only when the caller opted in. Same progress sink and
+    // result shape either way, so settlement below is path-blind.
+    let result = match ffi {
+        .Some(ffi_config) => bluestar.downloads.depot_ffi.DepotEngine.run(
+            ffi_config,
+            { event => depot_event_control(
+                mut queue, mut store, instance, config, on_progress,
+                mut lines, mut job_snapshot, mut last_print_ms,
+                depot_id, event,
+            ) },
         )
-        job_snapshot = next_snapshot
-        last_print_ms = next_printed
-        match next {
-            .Continue => bluestar.downloads.depot_sidecar.SidecarControl.Continue
-            .Pause => bluestar.downloads.depot_sidecar.SidecarControl.Pause
-            .Cancel => bluestar.downloads.depot_sidecar.SidecarControl.Cancel
-        }
-    })
+        .None => bluestar.downloads.depot_sidecar.run_depot(depot, { event =>
+            depot_event_control(
+                mut queue, mut store, instance, config, on_progress,
+                mut lines, mut job_snapshot, mut last_print_ms,
+                depot_id, event,
+            )
+        })
+    }
     let downloaded = result.done_bytes
     let total = result.total_bytes
     match result.outcome {

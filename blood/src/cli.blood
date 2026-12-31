@@ -136,6 +136,22 @@ pub struct Context {
     /// (PATH, proxy, Windows system vars); the child environment is
     /// explicit, never inherited wholesale.
     pub depot_env: Vec<str> = []
+    /// Opt-in in-process FFI depot engine (`BLUESTAR_DEPOT_FFI=1`).
+    /// Default false: the bounded sidecar runs the download. With
+    /// it, no engine program is needed (the library is linked in)
+    /// and cancel/timeout are cooperative, with no kill behind
+    /// them — see `depot_ffi` for the coexistence decision.
+    pub depot_ffi: bool = false
+    /// Branch for CM resolution (`BLUESTAR_DEPOT_BRANCH`), `None`
+    /// for the engine default (`public`).
+    pub depot_branch: Option<str> = .None
+    /// Branch password (`BLUESTAR_DEPOT_BRANCH_PASSWORD`), FFI
+    /// path only: it travels inside the in-memory request JSON,
+    /// never argv/environment/output. A secret, never printed.
+    pub depot_branch_password: Option<str> = .None
+    /// Pinned manifest id (`BLUESTAR_DEPOT_MANIFEST_ID`), 0 = the
+    /// engine resolves the current one over CM.
+    pub depot_manifest_id: u64 = 0
     /// BLU membership snapshot, verified by the entry point from
     /// `blu.lic` when one exists (Windows only, like the .NET CLI
     /// today: on Linux there is no licence path or machine-id, so
@@ -1591,7 +1607,15 @@ priv fn downloads_start_outcome(
     json: bool,
     tail: Vec<str>,
     context: Context,
-) -> Outcome needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+) -> Outcome
+needs {
+    http.Client,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Process,
+    bluestar.downloads.depot_ffi.DepotEngine,
+} {
     let command = "downloads start"
     let options = parse_options(tail)
     let resolved = downloads_resolve(json, command, tail, context)
@@ -1711,17 +1735,17 @@ priv fn downloads_start_outcome(
         // (or a selected depot) there is no honest way to run, so
         // keep answering `not_ported` instead of pretending a
         // download began.
-        if (context.depot_engine_path ?? "").trim().len() == 0
+        if (!context.depot_ffi && (context.depot_engine_path ?? "").trim().len() == 0)
             || selected_ids.len() == 0 {
             return failure(
                 json,
                 command,
                 "not_ported",
-                "Steam depot download needs the Rust depot engine (BLUESTAR_DEPOT_ENGINE); with it, public depots resolve over anonymous Steam CM (account auth/QR/Workshop are not ported yet); validation passed for '${instance.name}'.",
+                "Steam depot download needs the Rust depot engine (BLUESTAR_DEPOT_ENGINE, or BLUESTAR_DEPOT_FFI=1 for the in-process library); with it, public depots resolve over anonymous Steam CM (account auth/QR/Workshop are not ported yet); validation passed for '${instance.name}'.",
                 "{\"command\":\"downloads start\",\"ported\":false,\"instance\":${instance_summary_json(instance)}}",
             )
         }
-        engine = "rust-sidecar"
+        engine = if context.depot_ffi { "rust-ffi" } else { "rust-sidecar" }
         let secret_dir = match context.app_data {
             .Some(dir) => "${dir}${context.separator}depot-keys"
             .None => ".bluestar-depot-keys"
@@ -1742,6 +1766,30 @@ priv fn downloads_start_outcome(
                 cancel_after_ms: context.depot_cancel_after_ms,
                 cancel_grace_ms: context.depot_cancel_grace_ms,
                 max_downloads: 8,
+            },
+            if context.depot_ffi {
+                .Some(bluestar.downloads.depot_ffi.DepotFfiConfig {
+                    app_id: instance.app_id,
+                    depot_id: selected_ids[0],
+                    branch: (context.depot_branch ?? "").clone(),
+                    manifest_id: if context.depot_manifest_id > 0 {
+                        .Some(context.depot_manifest_id)
+                    } else {
+                        .None
+                    },
+                    manifest_file: context.depot_manifest_file.clone(),
+                    install_path: instance.install_path.clone(),
+                    cdn_base: context.depot_cdn_base.clone(),
+                    depot_key_hex: context.depot_key_hex.clone(),
+                    branch_password: context.depot_branch_password.clone(),
+                    timeout_ms: context.depot_timeout_ms,
+                    cancel_after_ms: context.depot_cancel_after_ms,
+                    max_concurrent: 8,
+                    validate: false,
+                    delta: true,
+                })
+            } else {
+                .None
             },
             { job => if job.instance_id.len() == 0 {
                 bluestar.downloads.runner.Control.Cancel
@@ -1766,6 +1814,8 @@ priv fn downloads_start_outcome(
     }
     let note = if outcome.status is .Paused {
         "Waiting for the scheduled download window; run downloads start again inside the window."
+    } else if engine == "rust-ffi" && outcome.instance_persisted {
+        "Depot download ran in-process through the Rust FFI engine; the instance is Ready and persisted to instance.json."
     } else if engine == "rust-sidecar" && outcome.instance_persisted {
         "Depot download ran through the bounded Rust sidecar; the instance is Ready and persisted to instance.json."
     } else if outcome.instance_persisted {
@@ -4235,7 +4285,15 @@ priv fn instances_kill_outcome(
 /// Runs one CLI invocation. A leading `cli`/`--cli` is accepted like the
 /// current executable, `--json` may appear anywhere, and the hosted
 /// `--depotdownloader` mode answers `not_ported` until the engine lands.
-pub fn dispatch(args: Vec<str>, context: Context) -> Outcome needs { std.sys.Fs, http.Client, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+pub fn dispatch(args: Vec<str>, context: Context) -> Outcome
+needs {
+    std.sys.Fs,
+    http.Client,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Process,
+    bluestar.downloads.depot_ffi.DepotEngine,
+} {
     let json: bool = false
     for arg in args {
         if arg == "--json" {
@@ -4399,6 +4457,7 @@ priv fn dispatch_test(args: Vec<str>, context: Context) -> Outcome {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi,
     } {
         dispatch(args, context)
     }
@@ -4790,6 +4849,32 @@ test "downloads start depot gate needs only the engine, manifest optional" {
     assert !outcome.stderr.contains("not_ported")
 }
 
+test "downloads start FFI opt-in needs no engine program" {
+    // BLUESTAR_DEPOT_FFI path: no sidecar program configured, the
+    // gate still passes and the in-process engine is attempted
+    // (NoFfi makes it fail hermetically), never `not_ported`.
+    // Without the opt-in the same context stays `not_ported`:
+    // the sidecar is the default.
+    let context = fixture_context()?
+    context.settings = .Some(bluestar.storage.default_settings())
+    assert context.depot_engine_path is .None
+    assert !context.depot_ffi
+    let defaulted = dispatch_test(
+        ["downloads", "start", "Fixture Ready", "--wait", "--json"],
+        context,
+    )
+    assert defaulted.stderr.contains("\"code\":\"not_ported\"")
+    context.depot_ffi = true
+    let outcome = dispatch_test(
+        ["downloads", "start", "Fixture Ready", "--wait", "--json"],
+        context,
+    )
+    assert outcome.exit_code == 1
+    assert outcome.stderr.contains("\"code\":\"download_failed\"")
+    assert outcome.stderr.contains("Depot FFI engine is not wired")
+    assert !outcome.stderr.contains("not_ported")
+}
+
 test "downloads control is a no-op success without a job" {
     let context = fixture_context()?
     for action in ["pause", "resume", "retry", "cancel"] {
@@ -4822,6 +4907,7 @@ test "downloads start runs a direct archive end to end" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi,
     } {
         std.sys.Fs.make_dir_all("/data")?
         let instance_dir = "/home/valen/.config/BlueStar/instances/11111111-2222-3333-4444-555555555555"
@@ -4948,6 +5034,7 @@ test "emulator deploy previews without payload and refuses honestly" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -4988,6 +5075,7 @@ test "emulator deploy and uninstall round-trip over MemFs" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5063,6 +5151,7 @@ test "dlc status install uninstall carry the disclaimer" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5119,6 +5208,7 @@ test "dlc native install needs a payload and uses it when present" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5159,6 +5249,7 @@ test "mods gate without BLU has zero effects, online works with BLU" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5227,6 +5318,7 @@ test "workshop info and support are public, no BLU gate" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi,
     } {
         let context = slice10_context()
         // Known map answers without any HTTP route.
@@ -5272,6 +5364,7 @@ test "mods install toggle uninstall round-trip with BLU" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5364,6 +5457,7 @@ test "shortcuts add dry-run, steam write and partial destination failure" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5412,6 +5506,7 @@ test "shortcuts add without an executable is not found" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         let outcome = dispatch(["shortcuts", "add", "Slice Game", "--json"], context)
@@ -5433,6 +5528,7 @@ test "instances launch dry-run, kill and honest plan failures" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5470,6 +5566,7 @@ test "instances launch wait runs a real session and persists playtime" {
     provide {
         std.sys.Host,
         http.Client.Stub(.empty()),
+        bluestar.downloads.depot_ffi.NoFfi,
     } {
         let root = "/tmp/bluestar-cli-launch-${std.sys.Process.pid()}"
         let context = slice10_context()
@@ -5542,6 +5639,7 @@ test "engine detect and prerequisites check read fixtures" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi,
     } {
         std.sys.Fs.make_dir_all("/games/unity/UnityFixture_Data")?
         std.sys.write_text("/games/unity/UnityFixture.exe", "MZ")?
@@ -5561,7 +5659,11 @@ test "instances launch --wait runs a fixture game to exit" {
     if !(bluestar.platform.current_os() is .Linux) {
         return
     }
-    provide { std.sys.Host, http.Client.Stub(.empty()) } {
+    provide {
+        std.sys.Host,
+        http.Client.Stub(.empty()),
+        bluestar.downloads.depot_ffi.NoFfi,
+    } {
         let dir = "/tmp/bluestar-launch-test-${std.sys.Process.pid()}"
         std.sys.Fs.make_dir_all(dir)?
         let script = "${dir}/game.sh"

@@ -1,0 +1,131 @@
+name: Package Blood portable
+
+# SIN ACTIVAR: este workflow vive en docs/ci/ a propósito. Para activarlo,
+# copiarlo a .github/workflows/package-blood.yml (decisión de Valen).
+# No toca los workflows existentes ni publica releases: sube los portables
+# como artefactos del run.
+#
+# Matriz: linux-x64, linux-arm64 (runner arm nativo, sin cross fingido) y
+# windows-x64. Windows arm64 no es target de entrega en Blood 0.x.
+# Cada job compila el binario Blood (blood/) y el motor Rust
+# (Coronitaa/DepotDownloaderMod, rust/) y empaqueta con packaging/blood/.
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.28"
+
+jobs:
+  linux:
+    name: Portable linux-${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+            appimagetool_arch: x86_64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            appimagetool_arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout depot engine (Rust)
+        uses: actions/checkout@v4
+        with:
+          repository: Coronitaa/DepotDownloaderMod
+          path: engine
+      - name: Install pinned Blood toolchain
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh -o /tmp/blood-install.sh
+          sh /tmp/blood-install.sh --version "$BLOOD_VERSION" --root "$HOME/.blood-toolchain"
+          echo "$HOME/.blood-toolchain/bin" >> "$GITHUB_PATH"
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install AppImage packaging deps
+        # appimagetool 1.9 aborta si falta desktop-file-validate.
+        run: sudo apt-get update && sudo apt-get install -y desktop-file-utils squashfs-tools
+      - name: Install appimagetool
+        env:
+          APPIMAGETOOL_VERSION: "1.9.0"
+        run: |
+          curl -fsSL -o /tmp/appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-${{ matrix.appimagetool_arch }}.AppImage"
+          chmod +x /tmp/appimagetool
+          echo "APPIMAGETOOL=/tmp/appimagetool" >> "$GITHUB_ENV"
+      - name: Package portable (tar.gz + AppImage)
+        env:
+          BLOOD_TOOLCHAIN: local
+        run: |
+          packaging/blood/package-linux.sh \
+            --arch "${{ matrix.arch }}" \
+            --engine-src engine/rust \
+            --require-appimage \
+            --out dist/blood
+      - name: Smoke test from clean dir
+        run: |
+          mkdir -p /tmp/smoke && tar -xzf dist/blood/*.tar.gz -C /tmp/smoke
+          cd /tmp/smoke/BlueStar-*/
+          ./bluestar version --json
+          ./bluestar doctor --json
+          sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bluestar-blood-linux-${{ matrix.arch }}
+          path: |
+            dist/blood/*.tar.gz
+            dist/blood/*.AppImage
+            dist/blood/*.sha256
+            dist/blood/SHA256SUMS
+          if-no-files-found: error
+
+  windows-x64:
+    name: Portable win-x64 (experimental Blood)
+    runs-on: windows-latest
+    # Windows es experimental en Blood 0.x (ver docs/ci/blood-migration.yml):
+    # que no tape el resultado de Linux hasta que madure.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - name: Checkout depot engine (Rust)
+        uses: actions/checkout@v4
+        with:
+          repository: Coronitaa/DepotDownloaderMod
+          path: engine
+      - name: Install pinned Blood toolchain
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.ps1 -OutFile install.ps1
+          pwsh -File install.ps1 -Version $env:BLOOD_VERSION -NoPathUpdate
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+      - name: Package portable (zip)
+        shell: pwsh
+        env:
+          BLOOD_TOOLCHAIN: local
+        run: |
+          pwsh packaging/blood/package-windows.ps1 -Arch x64 -EngineSrc engine\rust
+      - name: Smoke test from clean dir
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem dist\blood\*.zip | Select-Object -First 1
+          Expand-Archive $zip.FullName -DestinationPath $env:TEMP\smoke
+          $dir = Get-ChildItem $env:TEMP\smoke -Directory | Select-Object -First 1
+          & (Join-Path $dir.FullName "bluestar.exe") version --json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bluestar-blood-win-x64
+          path: |
+            dist/blood/*.zip
+            dist/blood/*.sha256
+          if-no-files-found: error

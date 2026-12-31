@@ -100,3 +100,7 @@ token_admin.json
 # AI harness / temporary worktrees
 anti-slop/
 worktrees/
+
+# Blood FFI: librería Rust del motor de depots, artefacto de build
+# por target (la produce el packaging; nunca se commitea)
+blood/native/

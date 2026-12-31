@@ -96,6 +96,7 @@ each file; the directory tree mirrors them.
 | `src/downloads/ingest_http.blood` | `bluestar.downloads.ingest_http` | HTTP-pure catalog ingest: GetAppList/GetItems/appdetails/community-stats/GitHub-release builders and parsers |
 | `src/downloads/runner.blood` | `bluestar.downloads.runner` | Direct-archive and depot download runners: probe/Range resume, size+SHA-256 validation, Zip-Slip-safe extraction, queue/store/history settlement |
 | `src/downloads/depot_sidecar.blood` | `bluestar.downloads.depot_sidecar` | Bounded Rust depot-engine sidecar: spawn with secret-free argv (0600 keys file), JSON-lines progress, stdin cancel, hard timeout, group kill, structured errors |
+| `src/downloads/depot_ffi.blood` | `bluestar.downloads.depot_ffi` | In-process Rust depot engine over FFI (`ddm_download_json`): request JSON (CM or fixture form), callback progress normalized to the sidecar events, cancel-token cancellation, structured errors by return code |
 
 Tests are inline `test` blocks in each file; `blood test` runs all of
 them.
@@ -189,6 +190,19 @@ them.
   instances still answer `not_ported`; account auth (login/QR) and
   Workshop are not ported yet. Not yet: the .NET 4-connection
   segmented path for large archives.
+  `BLUESTAR_DEPOT_FFI=1` opts into the same engine in-process
+  (`depot_ffi`, `libdepotdownloader_mod` linked from the
+  gitignored `blood/native/`; the packaging step builds it per
+  target from DepotDownloaderMod `rust/` before `blood build` /
+  `blood test`, so a clean tree without it does not link). No
+  child process and no spawn; the request — including
+  `BLUESTAR_DEPOT_BRANCH_PASSWORD` and the depot key — travels as
+  JSON in this process's memory only, and
+  `BLUESTAR_DEPOT_BRANCH` / `BLUESTAR_DEPOT_MANIFEST_ID` refine
+  CM resolution. The trade is isolation: cancel and timeout are
+  cooperative through the engine's cancel token, with no kill
+  behind them if the engine wedges, and a native crash takes the
+  host down. That is why the sidecar stays the default.
 
 ## Not ported yet
 
