@@ -83,15 +83,15 @@ consumidores, no de su código.
 | Emulador/ReFix + perfiles/saves | `Emulators/*` 4.320 + scripts `tools/` | pendiente | Deploy de scripts/binarios Windows x86/x64; se empaqueta, no se reescribe en Blood |
 | Import DLCs | `CreamInstallerService` 688 + disclaimer | verificado (nombre/disclaimer/gate) | Nombre y disclaimer EN/ES exactos; scripts sin shortcuts ni elevación, Win+Linux, operaciones entrelazadas |
 | Shortcuts/playtime Steam | `ShortcutHelper` ~1.500, `shortcuts.vdf` binario, COM .lnk | pendiente | VDF directo; .lnk COM solo Windows (FFI) |
-| Launcher/procesos/Proton | `GameLauncherService` 1.046, `Compat/*` | pendiente | Playtime 1x con handoffs; procesos Blood presentes; semántica por SO |
+| Launcher/procesos/Proton | `GameLauncherService` 1.046, `Compat/*` | verificado (vía B, Linux) | `blood/src/launcher/session.blood` máquina pura (handoff delays, adopción solo procesos nuevos bajo raíz, playtime 1x checkpoint 60 s, kill) + `supervisor.blood` Linux (spawn own_group, adopción de sucesor vía /proc cmdline —sin readlink en std—, kill de grupo sin residuales, e2e fixture launcher→sucesor) + `compat.blood` Plan/env/prefix/locator/health puros. CLI `instances launch` real (dry-run paridad, `--wait` supervisado, sin wait detached) y `instances kill` paridad proceso fresco. Brechas: cableado Compat/Proton y Steam URL en launch, adopción Windows por main module, kill interactivo entre procesos |
 | GUI principal WPF | App 103 .cs / 56.903 + 31 XAML / 32.711 | bloqueado | Sin toolkit equivalente: Blood `ui` es render GPU propio (draw/on), Linux exige Vulkan+wgpu-native+Wayland/XCB, Windows Win32/D3D12 experimental. InstanceDetail solo: 20.504 líneas vista+VM |
 | BigPicture | ventana 3.451 + VM 3.338, 5 layouts, OSK, power menu | verificado (lógica pura) | Layouts/foco/grilla/gamepad en `blood/src/core/bigpicture.blood`; render bloqueado como la GUI; gamepad XInput/winmm en Windows, evdev/SDL en Linux (FFI) |
 | Head Linux (Avalonia beta) | 631 líneas C# + ~148 AXAML | pendiente | Referencia de superficie Linux actual; en Blood es el mismo binario que Windows |
 | WebView2 (Steam store/sesión, Workshop, Nexus) | App Services + vistas | bloqueado | Blood no trae WebView; alternativa degradada: navegador externo sin sesión integrada |
 | Settings + apariencia BLU + i18n | ~35 campos, 26 estilos, 9 layouts shell, 2.186 claves ×2 | pendiente | Datos directos; aplicación visual bloqueada sin GUI |
 | Secretos (DPAPI, keyring Linux, `bluestar.dat`) | `SecureStorage`, `LinuxSecureStorage`, `BundledSecrets` | bloqueado parcial | DPAPI ilegible fuera de Windows para datos existentes; AES/HMAC y keyring por FFI/proceso |
-| Steam cliente (registry, VDF, sesión, biblioteca) | `Steam/*` 2.637, sin SDK Steamworks enlazado | pendiente | Registry/VDF/sesión por plataforma; token nunca expuesto |
-| Prerequisitos/hardware/engine | `PrerequisiteService` 977, `EngineDetector` 1.179 | pendiente | Detección por SO (FFI) |
+| Steam cliente (registry, VDF, sesión, biblioteca) | `Steam/*` 2.637, sin SDK Steamworks enlazado | verificado (parsers, vía B) | `blood/src/launcher/steam_local.blood`: parser VDF, registry.vdf (Pid/ActiveUser/AutoLoginUser, claves sensibles descartadas), libraryfolders + appmanifest → biblioteca/is_installed. Brechas: registry Windows real, sesión/token (nunca expuesto), doctor Steam sin cablear |
+| Prerequisitos/hardware/engine | `PrerequisiteService` 977, `EngineDetector` 1.179 | verificado (detección pura, vía B) | `blood/src/launcher/engine.blood` detección por marcas en el orden .NET + primary executable; `prerequisites.blood` modelo/detección por hechos + LinuxRequirements puro. CLI `engine detect` y `prerequisites check` (Linux) reales. Brechas: hechos de binario (PE arch, Unity FileVersion), glibc/userns reales, redistribuibles Windows e instalación (sin ejecutar instaladores) |
 | Update GitHub, notificaciones, fondo | `GitHubUpdateService` 609 y afines | pendiente | HTTP directo |
 | Empaquetado (portable, Inno, MSIX, tar.gz/AppImage x64/arm64) | `build-release.ps1`, `installer.iss`, `packaging/linux/` | pendiente | Se rehace por plataforma sobre binarios Blood |
 | Tests como oráculo | 1.162 métodos xUnit | en curso | Portar primero Core/Infrastructure sin WPF; cada slice Blood con tests propios |
@@ -249,5 +249,10 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
    Blood↔Rust, camino segmentado, CI arm64/Windows (aws-lc-sys
    del árbol CM sin probar en esos targets), writer general de
    storage/settings.
-10. GUI/BigPicture render sobre `ui` cuando Windows/Linux lo permitan
+10. Vía B launcher/Proton/Steam/prerequisitos ✅ (rama
+    `feat/blood-track-launcher`, 2026-12-30, con OK explícito de
+    Valen para ese árbol): sesión+supervisor Linux, Compat puro,
+    parsers Steam local, engine/prerequisitos puros, CLI
+    launch/kill/engine/prerequisites. Brechas en las filas del mapa.
+11. GUI/BigPicture render sobre `ui` cuando Windows/Linux lo permitan
     con evidencia; WebView2 sin reemplazo conocido.
