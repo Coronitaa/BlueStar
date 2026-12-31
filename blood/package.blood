@@ -34,6 +34,10 @@ Package {
     // speaks WebKitGTK 6.0 when its dev headers exist and degrades
     // to an honest stub otherwise (`optional=` libs, `.deplibs`).
     // Exact symbols only.
+    // Machine identity (src/services/secrets.blood, vía S): our own
+    // C shim in `native/machineid/` — registry MachineGuid, SMBIOS
+    // firmware table and the Wine linux id on Windows, honest null
+    // stub elsewhere. Strings only across the boundary.
     ffi: Ffi {
         symbols: [
             "ddm_version",
@@ -55,14 +59,21 @@ Package {
             "bs_webview_pump",
             "bs_webview_last_error",
             "bluestar_webview_event_cb",
+            // Machine identity (src/services/secrets.blood, vía S).
+            "bs_machine_id_wine_linux_id",
+            "bs_machine_id_machine_guid",
+            "bs_machine_id_smbios_hex",
         ]
         common: Link {
             libs: ["depotdownloader_mod"]
             lib_dirs: ["native"]
         }
         linux: Link {
-            c_sources: ["native/webview/bs_webview_linux.c"]
-            include_dirs: ["native/webview"]
+            c_sources: [
+                "native/webview/bs_webview_linux.c",
+                "native/machineid/bs_machine_id_stub.c",
+            ]
+            include_dirs: ["native/webview", "native/machineid"]
             c_flags: [
                 "-std=c11",
                 "-I/usr/include/webkitgtk-6.0",
@@ -93,8 +104,14 @@ Package {
             ]
         }
         windows: Link {
-            c_sources: ["native/webview/bs_webview_windows.c"]
-            include_dirs: ["native/webview", "native/webview/vendor/include"]
+            c_sources: [
+                "native/webview/bs_webview_windows.c",
+                "native/machineid/bs_machine_id_windows.c",
+            ]
+            include_dirs: [
+                "native/webview", "native/webview/vendor/include",
+                "native/machineid",
+            ]
             c_flags: [
                 "-std=c11",
                 "-DWIN32_LEAN_AND_MEAN",
@@ -110,8 +127,11 @@ Package {
             ld_flags: ["-Wl,/DELAYLOAD:xinput1_4.dll"]
         }
         macos: Link {
-            c_sources: ["native/webview/bs_webview_stub.c"]
-            include_dirs: ["native/webview"]
+            c_sources: [
+                "native/webview/bs_webview_stub.c",
+                "native/machineid/bs_machine_id_stub.c",
+            ]
+            include_dirs: ["native/webview", "native/machineid"]
             c_flags: ["-std=c11", "-DBS_WEBVIEW_STUB_STANDALONE"]
         }
     }

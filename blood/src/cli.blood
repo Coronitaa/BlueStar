@@ -159,6 +159,14 @@ pub struct Context {
     /// never reach this value.
     pub blu_membership: bluestar.core.blu.BluMembership =
         bluestar.core.blu.BluMembership.none()
+    /// BLU activation facts resolved by the entry point (licence
+    /// path, machine id, endpoint). Default is the Linux shape: no
+    /// path, no machine id, no endpoint.
+    pub blu_config: bluestar.services.blu_activation.BluConfig =
+        bluestar.services.blu_activation.BluConfig {}
+    /// `BLUESTAR_BLU_CODE` when set. A secret: only `blu activate`
+    /// reads it, and it is never printed, logged or echoed.
+    pub blu_code_env: Option<str> = .None
     /// Steam installation root discovered by the entry point
     /// (`find_linux_steam_path` / `find_windows_steam_path`), `None`
     /// when Steam was not found. Shortcuts and compat plans consume
@@ -2450,6 +2458,98 @@ priv fn blu_status_outcome(json: bool, context: Context) -> Outcome {
     success(json, "blu status", blu_summary_json(membership), human)
 }
 
+/// Membership summary re-read after an activation/verify, so the
+/// answer reflects what is actually stored now.
+priv fn blu_summary_now(
+    context: Context,
+) -> bluestar.core.blu.BluMembership needs { std.sys.Fs } {
+    bluestar.services.blu_activation.current_membership(
+        context.blu_config, context.now_unix)
+}
+
+/// `blu activate`: code from `BLUESTAR_BLU_CODE` or piped stdin,
+/// never an argument (`BluActivateAsync` in .NET).
+priv fn blu_activate_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, http.Client } {
+    let command = "blu activate"
+    let checked = try bluestar.core.blu.validate_activation_args(tail)
+    if checked is .Err(error) {
+        return failure(json, command, error.code, error.message, "null")
+    }
+    let code = ""
+    if context.blu_code_env is .Some(value) && value.trim().len() > 0 {
+        code = value.trim().clone()
+    } else if !std.sys.Stdio.is_tty(0) {
+        let bytes = match (try std.sys.Stdio.read_all_bytes(65536)) {
+            .Ok(value) => value
+            .Err(_) => std.bytes.Bytes.new()
+        }
+        code = (bytes.to_str() ?? "").trim().clone()
+    }
+    if code.len() == 0 {
+        return failure(
+            json,
+            command,
+            "usage",
+            "Pipe the BLU code via stdin or set BLUESTAR_BLU_CODE. Codes are never accepted as arguments (they would leak into shell history).",
+            "null",
+        )
+    }
+    let result = bluestar.services.blu_activation.activate(
+        context.blu_config, code, context.now_unix)
+    let summary = blu_summary_json(blu_summary_now(context))
+    if result != .Success {
+        return failure(
+            json,
+            command,
+            "blu_activation_failed",
+            "BLU activation failed: ${result.name()}. Nothing was changed.",
+            "{\"result\":${json_string(result.name())},\"blu\":${summary}}",
+        )
+    }
+    success(
+        json,
+        command,
+        "{\"result\":${json_string(result.name())},\"blu\":${summary}}",
+        "BLU membership activated.",
+    )
+}
+
+/// `blu verify`: forced server check of the saved licence
+/// (`BluVerifyAsync` in .NET).
+priv fn blu_verify_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let command = "blu verify"
+    let checked = try bluestar.core.blu.validate_activation_args(tail)
+    if checked is .Err(error) {
+        return failure(json, command, error.code, error.message, "null")
+    }
+    let state = bluestar.services.blu_activation.RefreshState {}
+    let result = bluestar.services.blu_activation.verify_with_server(
+        context.blu_config, mut state, context.now_unix)
+    let summary = blu_summary_json(blu_summary_now(context))
+    let server_result = match result {
+        .Some(value) => json_string(value.name())
+        .None => "null"
+    }
+    let human = match result {
+        .Some(value) => "BLU licence verified with the server: ${value.name()}."
+        .None => "No usable local BLU licence to verify."
+    }
+    success(
+        json,
+        command,
+        "{\"serverResult\":${server_result},\"blu\":${summary}}",
+        human,
+    )
+}
+
 /// `emulator options <ref>`: the three ReFix products with the
 /// active one marked from the stored option id. Community ratings
 /// are not ported yet, so votes/score report the zero-vote shape
@@ -4373,6 +4473,8 @@ needs {
                     "workshop info" => return workshop_info_outcome(json, tail, context)
                     "workshop support" => return workshop_support_outcome(json, tail, context)
                     "blu status" => return blu_status_outcome(json, context)
+                    "blu activate" => return blu_activate_outcome(json, tail, context)
+                    "blu verify" => return blu_verify_outcome(json, tail, context)
                     "shortcuts add" => return shortcuts_add_outcome(json, tail, context)
                     "settings show" => return settings_show_outcome(json, context)
                     "settings get" => return settings_get_outcome(json, tail, context)
@@ -4382,12 +4484,6 @@ needs {
                     "catalog show" => return catalog_show_outcome(json, tail, context)
                     "catalog explore" => return catalog_explore_outcome(json, tail, context)
                     _ => {}
-                }
-                if command == "blu activate" {
-                    let checked = try bluestar.core.blu.validate_activation_args(tail)
-                    if checked is .Err(error) {
-                        return failure(json, command, error.code, error.message, "null")
-                    }
                 }
                 not_ported(json, command)
             } else {
@@ -4547,7 +4643,7 @@ test "doctor reports real fields from the context" {
 test "known but unported commands fail structured, never false success" {
     let groups: Vec<str> = [
         "instances clone", "instances delete", "catalog suggest", "catalog metadata",
-        "refix show", "refix check-update", "blu verify",
+        "refix show", "refix check-update",
     ]
     for command in groups {
         let parts = command.split(" ")
@@ -4598,9 +4694,11 @@ test "blu activate rejects codes as arguments before anything else" {
     assert with_code.exit_code == 2
     assert with_code.stderr.contains("\"code\":\"usage\"")
     assert with_code.stderr.contains("Codes are never accepted as arguments")
+    // No env code and no piped stdin (Null stdio): usage, like .NET.
     let clean = dispatch_test(["blu", "activate", "--json"], test_context())
-    assert clean.exit_code == 1
-    assert clean.stderr.contains("\"code\":\"not_ported\"")
+    assert clean.exit_code == 2
+    assert clean.stderr.contains("\"code\":\"usage\"")
+    assert clean.stderr.contains("Pipe the BLU code via stdin")
 }
 
 test "repl and depotdownloader modes are honestly not ported" {
@@ -5005,6 +5103,48 @@ test "blu status reports the membership snapshot, never a code" {
     assert active.stdout.contains("\"memberUntil\":\"2027-12-30T00:00:00.0000000+00:00\"")
     let active_human = dispatch_test(["blu", "status"], active_blu_context())
     assert active_human.stdout.contains("BLU membership: Active (until ")
+}
+
+test "blu activate via env and verify hit the service, code never echoed" {
+    // Synthetic fixture licence (ephemeral key, as in core.blu tests).
+    let key = match (try std.enc.hex_decode_vec(
+        "aa4d2d09f2c9d9f3f68a07fb0367fcb6671ec5df982aa2ab57615fabef2800426ceca7daba7b4a55073d2e9c4866db9008c5e00682f379bce936aa7de3a49663",
+    )) {
+        .Ok(bytes) => bytes
+        .Err(_) => []
+    }
+    let token = "BLU2.MnxkOWM1OWUwMmI2MTg1ZTM1Y2Q5NmE0Y2JhMTE4NDI3YjEzMDkzNjlkOGJmNWIxYjIyZjg2OTRmOGI5MDQ1ZTI1fDE3NjcyMjU2MDB8MTgxMTgwODAwMHwxODMwMjExMjAw.UHZrsd1J80S9kTY003XEAbVRDLgu8fEeifc1tMkRxkvmz8Ee41jajF_VHgQkkl73mwkY_eiIjPwxmRiARMATBQ"
+    let context = test_context()
+    context.blu_config = bluestar.services.blu_activation.BluConfig {
+        licence_path: .Some("/data/ReFix/blu.lic"),
+        separator: "/",
+        machine_id: std.bytes.of_str("fixture-machine-id"),
+        activate_url: .Some("https://blu.example/activate"),
+        public_key: key,
+    }
+    context.blu_code_env = .Some("BLU-0000-0000-0000-0000")
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi,
+    } {
+        http.ClientStubCtrl.on_post(
+            "/activate", 200, "{\"token\":\"${token}\",\"slots_used\":1}")
+        let activated = dispatch(["blu", "activate", "--json"], context)
+        assert activated.exit_code == 0
+        assert activated.stdout.contains("\"result\":\"Success\"")
+        assert activated.stdout.contains("\"state\":\"Active\"")
+        assert !activated.stdout.contains("BLU-0000")
+        assert !activated.stderr.contains("BLU-0000")
+        let verified = dispatch(["blu", "verify", "--json"], context)
+        assert verified.exit_code == 0
+        assert verified.stdout.contains("\"serverResult\":\"Success\"")
+        let human = dispatch(["blu", "verify"], context)
+        assert human.stdout == "BLU licence verified with the server: Success."
+    }
 }
 
 test "emulator options mark the stored option active" {

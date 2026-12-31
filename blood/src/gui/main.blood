@@ -22,8 +22,11 @@
 /// Confirmed dialog effects and Detail mutation snapshots drain
 /// through the same mailbox (`host_pump`): delete/uninstall/
 /// cache/wipe/mod/modpack/install-prep/picker execute here, BLU
-/// activation and loader uninstall answer honestly (no service
-/// yet), and `greeting_hour` comes from the host clock.
+/// activation/verify run the real activation service (vía S) and
+/// fold the fresh membership back into the state, loader uninstall
+/// answers honestly, and `greeting_hour` comes from the host clock.
+/// Startup BLU renewal (expired or token age >= 48 h) is queued
+/// once on the executor, like `App.xaml.cs` in .NET.
 ///
 /// The Detail WebView panel is hosted here too: Detail records
 /// open/command requests in its state, this host drains them
@@ -63,6 +66,10 @@ pub struct HostFacts {
     pub app_data: Option<str> = .None
     pub blu: bluestar.core.blu.BluMembership =
         bluestar.core.blu.BluMembership.none()
+    /// BLU activation facts (licence path, machine id, endpoint)
+    /// for the host executor; default is the no-licence shape.
+    pub blu_config: bluestar.services.blu_activation.BluConfig =
+        bluestar.services.blu_activation.BluConfig {}
     pub steam_root: Option<str> = .None
     pub umu_run: Option<str> = .None
     pub proton_script: Option<str> = .None
@@ -404,6 +411,15 @@ pub struct ExecutorBox {
     pub pending_kills: Vec<str> = []
     pub membership: bluestar.core.blu.BluMembership =
         bluestar.core.blu.BluMembership.none()
+    /// BLU activation config + refresh backoff/single-flight state,
+    /// the startup-renewal queue flag, and the Settings verify
+    /// cooldown stamp (30 min, like `BluCardViewModel`).
+    pub blu_config: bluestar.services.blu_activation.BluConfig =
+        bluestar.services.blu_activation.BluConfig {}
+    pub blu_state: bluestar.services.blu_activation.RefreshState =
+        bluestar.services.blu_activation.RefreshState {}
+    pub blu_renew_pending: bool = false
+    pub blu_last_verify: i64 = 0
 }
 
 /// One confirmed dialog effect plus the record snapshot the host
@@ -422,6 +438,12 @@ pub struct HostResult {
     pub notice: str = ""
     pub picked_path: str = ""
     pub deleted: bool = false
+    /// BLU outcomes: fresh membership to fold into the state, and
+    /// the activation/refresh result name for the localized notice.
+    pub membership: bluestar.core.blu.BluMembership =
+        bluestar.core.blu.BluMembership.none()
+    pub has_membership: bool = false
+    pub blu_result: str = ""
 }
 
 /// Creates the executor mailbox seeded with the launch facts; 0
@@ -681,6 +703,10 @@ pub fn queue_host_work(mut state: bluestar.gui.home.State, box_id: u64) {
             record = state.detail.record.clone()
         }
         jobs.push(HostJob { effect: effect, record: record })
+        if state.host_effects[i].kind == "blu_activation" {
+            // The code lives only in the queued job now.
+            state.host_effects[i].value = ""
+        }
         i += 1
     }
     let kills: Vec<str> = []
@@ -814,21 +840,44 @@ priv fn run_picker(kind: str, filter: str) -> Option<str>
 /// mutation persistence. Every outcome is reported back; what
 /// has no service yet says so instead of faking success.
 pub fn host_pump(box_id: u64) -> u64
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client }
 {
     if box_id == 0 { return 0 }
-    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostJob>, Vec<bluestar.gui.home.DetailMutation>, str, str, bluestar.core.blu.BluMembership, Vec<str>)>(box_id, { mut box =>
+    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostJob>, Vec<bluestar.gui.home.DetailMutation>, str, str, bluestar.core.blu.BluMembership, Vec<str>, bluestar.services.blu_activation.BluConfig, bluestar.services.blu_activation.RefreshState, bool, i64)>(box_id, { mut box =>
         let jobs = std.mem.take(mut box.host_queue)
         let mutations = std.mem.take(mut box.mutation_queue)
+        let renew = box.blu_renew_pending
+        box.blu_renew_pending = false
         (jobs, mutations, box.app_data.clone(), box.separator.clone(),
-         box.membership.clone(), box.running.clone())
+         box.membership.clone(), box.running.clone(),
+         box.blu_config.clone(), box.blu_state, renew,
+         box.blu_last_verify)
     }) {
         .Some(values) => values
         .None => return 0
     }
-    let (jobs, mutations, app_data, separator, membership, running) = job
-    if jobs.len() == 0 && mutations.len() == 0 { return 0 }
+    let (jobs, mutations, app_data, separator, membership, running,
+        blu_config, blu_state, blu_renew, blu_last_verify) = job
+    if jobs.len() == 0 && mutations.len() == 0 && !blu_renew { return 0 }
+    let blu_now = std.sys.Clock.wall().ns / 1000000000
+    let blu_membership = membership.clone()
     let results: Vec<HostResult> = []
+    if blu_renew {
+        let renewed = bluestar.services.blu_activation.renew_if_due(
+            blu_config, mut blu_state, blu_now)
+        if renewed is .Some(outcome) {
+            blu_membership = bluestar.services.blu_activation.current_membership(
+                blu_config, blu_now)
+            results.push(HostResult {
+                kind: "blu_renewal", target: "",
+                ok: outcome == .Success,
+                notice: "", picked_path: "", deleted: false,
+                membership: blu_membership.clone(),
+                has_membership: true,
+                blu_result: outcome.name(),
+            })
+        }
+    }
     for mutation in mutations {
         let record = mutation.record
         let fields: Vec<(str, str)> = [
@@ -1007,14 +1056,37 @@ pub fn host_pump(box_id: u64) -> u64
                 }
             }
             "blu_activation" => {
-                // No activation service exists yet (no endpoint,
-                // licence writer or Windows machine-id): validate
-                // the shape and say so; the code is never logged.
-                let code = effect.value.trim()
-                result.notice = if code.starts_with("BLU-") && code.len() >= 12 {
-                    "BLU activation is not wired yet in Blood; code was not stored."
-                } else {
-                    "That is not a BLU code."
+                // Real activation service (vía S). The code comes
+                // from the dialog effect only and is never logged;
+                // the notice is localized by the Elm side from
+                // `blu_result`.
+                let outcome = bluestar.services.blu_activation.activate(
+                    blu_config, effect.value, blu_now)
+                blu_membership =
+                    bluestar.services.blu_activation.current_membership(
+                        blu_config, blu_now)
+                result.ok = outcome == .Success
+                result.membership = blu_membership.clone()
+                result.has_membership = true
+                result.blu_result = outcome.name()
+            }
+            "blu_verify" => {
+                // Settings BLU row opened: forced server verify
+                // with the .NET 30-minute cooldown.
+                if blu_last_verify == 0 || blu_now - blu_last_verify >= 1800 {
+                    blu_last_verify = blu_now
+                    let outcome =
+                        bluestar.services.blu_activation.verify_with_server(
+                            blu_config, mut blu_state, blu_now)
+                    if outcome is .Some(found) {
+                        blu_membership =
+                            bluestar.services.blu_activation.current_membership(
+                                blu_config, blu_now)
+                        result.ok = found == .Success
+                        result.membership = blu_membership.clone()
+                        result.has_membership = true
+                        result.blu_result = found.name()
+                    }
                 }
             }
             "file_picker" => {
@@ -1037,9 +1109,12 @@ pub fn host_pump(box_id: u64) -> u64
         }
         results.push(result)
     }
-    let done = jobs.len() + mutations.len()
+    let done = jobs.len() + mutations.len() + if blu_renew { 1 } else { 0 }
     let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
         for result in results { box.host_results.push(result.clone()) }
+        box.blu_state = blu_state
+        box.blu_last_verify = blu_last_verify
+        box.membership = blu_membership.clone()
         true
     })
     done
@@ -1056,6 +1131,28 @@ pub fn apply_host_results(mut state: bluestar.gui.home.State, box_id: u64) {
         .None => return
     }
     for result in results {
+        if result.has_membership {
+            bluestar.gui.home.apply_membership(mut state, result.membership)
+        }
+        if result.blu_result.len() > 0
+            && (result.kind == "blu_activation"
+                || result.blu_result == "Revoked"
+                || result.blu_result == "SlotLost") {
+            let key = match result.blu_result {
+                "Success" => "String_BluActivated"
+                "BadCode" => "String_BluErrorBadCode"
+                "UnknownCode" => "String_BluErrorUnknown"
+                "SlotLost" => "String_BluErrorSlotLost"
+                "Expired" => "String_BluErrorExpired"
+                "Revoked" => "String_BluErrorRevoked"
+                "Offline" => "String_BluErrorOffline"
+                "SaveFailed" => "String_BluErrorSave"
+                "ClockWrong" => "String_BluErrorClock"
+                _ => "String_BluErrorServer"
+            }
+            state.notice = state.strings.text_or(
+                state.language, key, result.blu_result)
+        }
         if result.notice.len() > 0 {
             state.notice = result.notice.clone()
         }
@@ -2386,6 +2483,7 @@ pub fn run(
     bluestar.platform.webview.WebViewHost, http.Client,
 } {
     let use_fixtures = host.use_fixtures
+    let blu_config = host.blu_config.clone()
     let state = initial_state_host(host)
     let box_id = executor_box_new(state.facts)
     let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
@@ -2393,6 +2491,8 @@ pub fn run(
         box.cache_dir = state.cache_dir.clone()
         box.separator = state.separator.clone()
         box.membership = state.membership.clone()
+        box.blu_config = blu_config.clone()
+        box.blu_renew_pending = !use_fixtures
         box.use_fixtures = use_fixtures
         true
     })
@@ -2589,6 +2689,13 @@ pub fn main() -> u8 needs {
         }
     }
     let now_unix = std.sys.Clock.wall().ns / 1000000000
+    let self_path: Option<str> = try { std.sys.Process.self_path()? }
+    let blu_config = provide {
+        bluestar.services.secrets.MachineIdSys,
+        bluestar.services.secrets.Live,
+    } {
+        bluestar.resolve_blu_config(os, app_data, self_path)
+    }
     let steam_root = bluestar.discover_steam_root(os, home)
     let proton_script = bluestar.locate_proton_script(steam_root, separator)
     let wineserver: Option<str> = .None
@@ -2623,7 +2730,8 @@ pub fn main() -> u8 needs {
     } {
         run(HostFacts {
             app_data: app_data.clone(),
-            blu: bluestar.resolve_blu(os, app_data, now_unix),
+            blu: bluestar.resolve_blu(blu_config, now_unix),
+            blu_config: blu_config.clone(),
             steam_root: steam_root,
             umu_run: bluestar.locate_umu_run(home, separator),
             proton_script: proton_script,
@@ -2864,7 +2972,7 @@ test "gui webview host without a runtime reports unavailable and close settles" 
 }
 
 test "gui host pump deletes instance, persists detail mutation, greeting" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, bluestar.downloads.depot_sidecar.NoProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()), bluestar.downloads.depot_sidecar.NoProcess } {
         let id = "11111111-2222-3333-4444-555555555555"
         let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances/${id}")
         let _ = try std.sys.write_text(

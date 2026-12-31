@@ -15,8 +15,8 @@
 /// tests and support, with the default unchanged.
 ///
 /// The entry point also resolves the slice-10 context facts: BLU
-/// membership from `blu.lic` (Windows only, empty machine-id until
-/// Win32 FFI exists, so never a fabricated `Active`), the Steam
+/// membership from `blu.lic` (Windows only, machine-id from the
+/// registry/SMBIOS shim, so never a fabricated `Active`), the Steam
 /// root, emulator/DLC payload roots under app-data `tools/`, the
 /// BlueStar launcher path for shortcuts, compat runners
 /// (umu-run/Proton) and the broad game environment whitelist.
@@ -128,38 +128,61 @@ pub fn launch_child_env() -> Vec<str> needs { std.sys.Env } {
     move env
 }
 
-/// BLU membership from `blu.lic`, resolved the way the .NET CLI does
-/// today: the licence only exists on Windows (`%APPDATA%\ReFix\
-/// blu.lic`, the sibling of the BlueStar app-data directory), and
-/// there is no machine-id source in Blood yet (MachineGuid/SMBIOS
-/// need Win32 FFI), so verification runs with an empty machine-id
-/// and a genuine licence reports `WrongDevice`, never a fabricated
-/// `Active`. On Linux the honest state is `None`, like .NET. The
-/// code and token are read only to verify; they never leave this
-/// function.
-pub fn resolve_blu(
+/// BLU activation facts for this host: licence path (Windows
+/// sibling `ReFix\blu.lic`), machine id (registry/SMBIOS shim, Wine
+/// `linux|` case; `None` on Linux like .NET), and the endpoint
+/// (`BLUESTAR_BLU_ACTIVATE_URL`, else bundled `bluActivateUrl` from
+/// `bluestar.dat` next to the executable or the dev fallback; an
+/// invalid env value means no endpoint, never a fallback). The
+/// bundled build key comes from `BLUESTAR_SECRETS_KEY` until the
+/// packaging step embeds it like .NET's AssemblyMetadata.
+pub fn resolve_blu_config(
     os: bluestar.platform.TargetOs,
     app_data: Option<str>,
+    self_path: Option<str>,
+) -> bluestar.services.blu_activation.BluConfig
+needs { std.sys.Env, std.sys.Fs, bluestar.services.secrets.MachineId } {
+    let activate_env = env_value("BLUESTAR_BLU_ACTIVATE_URL")
+    let bundled_url: Option<str> = .None
+    if activate_env is .None {
+        let exe_dir = match self_path {
+            .Some(path) => bluestar.services.shortcuts.parent_dir(path)
+            .None => ""
+        }
+        if exe_dir.len() > 0 {
+            let build_key: Option<Vec<u8>> =
+                match env_value("BLUESTAR_SECRETS_KEY") {
+                    .Some(text) =>
+                        bluestar.services.secrets.decode_bundled_key(text)
+                    .None => .None
+                }
+            let bundled = bluestar.services.secrets.load_bundled_secrets(
+                exe_dir, os, build_key)
+            if bundled is .Some(found) {
+                bundled_url = found.blu_activate_url.clone()
+            }
+        }
+    }
+    bluestar.services.blu_activation.BluConfig {
+        licence_path: bluestar.services.blu_activation.licence_path_for(
+            os, app_data),
+        separator: os.separator(),
+        machine_id: bluestar.services.secrets.blu_machine_id(os) ?? [],
+        activate_url: bluestar.services.blu_activation.resolve_activate_url(
+            activate_env, bundled_url),
+        public_key: bluestar.core.blu.blu_public_key(),
+    }
+}
+
+/// BLU membership from `blu.lic`, verified offline against the
+/// resolved machine id. On Linux the honest state is `None`, like
+/// .NET. The code and token are read only to verify; they never
+/// leave the activation service.
+pub fn resolve_blu(
+    config: bluestar.services.blu_activation.BluConfig,
     now_unix: i64,
 ) -> bluestar.core.blu.BluMembership needs { std.sys.Fs } {
-    if !(os is .Windows) {
-        return bluestar.core.blu.BluMembership.none()
-    }
-    let dir = match app_data {
-        .Some(value) => value.clone()
-        .None => return bluestar.core.blu.BluMembership.none()
-    }
-    let separator = os.separator()
-    let parent = bluestar.services.shortcuts.parent_dir(dir)
-    if parent.len() == 0 {
-        return bluestar.core.blu.BluMembership.none()
-    }
-    let licence_path = "${parent}${separator}ReFix${separator}blu.lic"
-    let text: Option<str> = try { std.sys.Fs.read_text(licence_path)? }
-    match text {
-        .Some(contents) => bluestar.core.blu.verify_licence(contents, [], now_unix)
-        .None => bluestar.core.blu.BluMembership.none()
-    }
+    bluestar.services.blu_activation.current_membership(config, now_unix)
 }
 
 /// Steam root discovery without a registry: the service layer's
@@ -366,6 +389,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
     // GUI head (`--gui [--fixture] [--detail]`): same host facts the CLI
     // context below carries, handed to the GUI entry. Anything
     // else falls through to CLI dispatch untouched.
+    let blu_config = provide {
+        bluestar.services.secrets.MachineIdSys,
+        bluestar.services.secrets.Live,
+    } {
+        resolve_blu_config(os, app_data, self_path)
+    }
     let gui_args = std.os.args()
     if gui_args.len() > 0 && gui_args[0] == "--gui" {
         let use_fixtures = false
@@ -397,7 +426,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         } {
             bluestar.gui.main.run(bluestar.gui.main.HostFacts {
                 app_data: app_data.clone(),
-                blu: resolve_blu(os, app_data, now_unix),
+                blu: resolve_blu(blu_config, now_unix),
+                blu_config: blu_config.clone(),
                 steam_root: steam_root.clone(),
                 umu_run: locate_umu_run(home, separator),
                 proton_script: proton_script.clone(),
@@ -470,7 +500,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         depot_branch: env_value("BLUESTAR_DEPOT_BRANCH"),
         depot_branch_password: env_value("BLUESTAR_DEPOT_BRANCH_PASSWORD"),
         depot_manifest_id: env_u64("BLUESTAR_DEPOT_MANIFEST_ID", 0),
-        blu_membership: resolve_blu(os, app_data, now_unix),
+        blu_membership: resolve_blu(blu_config, now_unix),
+        blu_config: blu_config.clone(),
+        blu_code_env: env_value("BLUESTAR_BLU_CODE"),
         steam_root: steam_root,
         emulator_payload_root: emulator_payload_root,
         dlc_payload_root: dlc_payload_root,
@@ -488,7 +520,21 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
     // itself enforces the DirectHttp URL rule (HTTPS anywhere, plain
     // HTTP only on loopback) before any request, which is why the
     // client may allow HTTP and private addresses here: loopback is a
-    // supported direct source, and no other command issues requests.
+    // supported direct source. `blu activate|verify` is the exception:
+    // the code is a bearer secret, so those two commands run under
+    // the strict reactor (HTTPS only, no private addresses), the
+    // same policy the GUI head always uses.
+    let blu_command = false
+    let words: Vec<str> = []
+    for arg in dispatch_args {
+        if arg != "--json" && arg != "cli" && arg != "--cli" {
+            words.push(std.text.ascii_lower_str(arg.clone()))
+        }
+    }
+    if words.len() >= 2 && words[0] == "blu"
+        && (words[1] == "activate" || words[1] == "verify") {
+        blu_command = true
+    }
     // No decompression layer: the .NET handler does not auto-decode
     // content-encoding either, and an archive must land byte-exact.
     // TLS is `tls.awslc` (AWS-LC via FFI, verified on linux-x64 in
@@ -507,8 +553,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         bluestar.downloads.depot_ffi.Live,
         std.tasks.PoolTasks,
         http.Client.Reactor(http.ClientReactorConfig {
-            allow_http: true,
-            allow_private_ips: true,
+            allow_http: !blu_command,
+            allow_private_ips: !blu_command,
         }),
         http.Client.Redirects(http.RedirectConfig {}),
     } {

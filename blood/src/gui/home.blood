@@ -249,6 +249,7 @@ pub fn new_state_with_data(
         state.strings, state.language, state.theme,
     )
     state.settings_state = bluestar.gui.settings.new_state(settings, member, state.strings)
+    state.settings_state.membership = membership.clone()
     state.explore_state = bluestar.gui.explore.with_shell(
         catalog_apps, [], state.strings, state.language, state.theme, settings)
     for card in state.cards {
@@ -558,6 +559,28 @@ priv fn open_dialog(mut s: State, dialog: bluestar.gui.dialogs.Dialog) {
     let _ = bluestar.gui.dialogs.open(mut s.dialog, dialog)
 }
 
+/// Aplica una membresía BLU recién resuelta (activación, renovación
+/// o verify del host): pill, tema efectivo, Settings y Detail quedan
+/// en sincronía, como `AppearanceService.NotifyMembership` en .NET.
+pub fn apply_membership(
+    mut s: State,
+    membership: bluestar.core.blu.BluMembership,
+) {
+    s.membership = membership.clone()
+    s.member = membership.is_active()
+    s.theme = bluestar.gui.library.resolve_theme(
+        s.settings_state.settings, s.member)
+    s.settings_state.membership = membership.clone()
+    let settings_now = s.settings_state.settings.clone()
+    let member_now = s.member
+    let _ = bluestar.gui.settings.refresh(
+        mut s.settings_state, settings_now, member_now)
+    s.detail.membership = membership.clone()
+    s.dialog.theme = s.theme.clone()
+    s.detail.dialog.theme = s.theme.clone()
+    s.explore_state.theme = s.theme.clone()
+}
+
 /// Interpreta el resultado modal del shell: fuente de importación
 /// (ZIP/carpeta encadenan el picker host en la pila), eliminar
 /// confirmado como efecto host honesto + toast, picker resuelto.
@@ -565,6 +588,16 @@ priv fn apply_dialog(mut s: State, move msg: bluestar.gui.dialogs.Msg) {
     let effect = bluestar.gui.dialogs.on(mut s.dialog, move msg)
     if effect.confirmed && effect.code.starts_with("host_required") {
         s.host_effects.push(effect.clone())
+    }
+    if effect.kind == "blu_activation" {
+        // The code now lives only in the queued host effect; scrub
+        // every other copy from dialog state.
+        s.dialog.last_effect.value = ""
+        for i in 0..s.dialog.stack.len() {
+            if s.dialog.stack[i].kind == .BluActivation {
+                s.dialog.stack[i].input_value = ""
+            }
+        }
     }
     if effect.kind == "file_picker" && effect.code.starts_with("host_required") {
         s.host_effects.push(effect.clone())
@@ -2205,7 +2238,33 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                     .BlockedBlu { control: _, attempted: _ } => {
                         s.notice = s.settings_state.notice.clone()
                     }
-                    .HostRequired { action } => { s.notice = action.clone() }
+                    .HostRequired { action } => {
+                        if action == "blu_activation" {
+                            // Settings BLU row: open the activation
+                            // dialog and ask the host to verify the
+                            // saved licence (30 min cooldown there),
+                            // like expanding the BLU card in .NET.
+                            s.settings_state.notice = ""
+                            open_dialog(
+                                mut s,
+                                bluestar.gui.dialogs.blu_activation_dialog(),
+                            )
+                            s.host_effects.push(bluestar.gui.dialogs.Effect {
+                                kind: "blu_verify",
+                                target: "",
+                                confirmed: true,
+                                ok: false,
+                                code: "host_required",
+                                message: "",
+                                value: "",
+                                path: "",
+                                checked: false,
+                                selected: [],
+                            })
+                        } else {
+                            s.notice = action.clone()
+                        }
+                    }
                     .Back => { s.screen = .Home }
                 }
             }

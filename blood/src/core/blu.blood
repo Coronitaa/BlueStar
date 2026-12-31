@@ -183,9 +183,9 @@ test "code source prefers environment, then stdin" {
 /// a code (`NormalizeCode` in the .NET service): separators `-`, space and
 /// tab are dropped, letters upper-case, and the usual misreadings O/I/L
 /// fold to 0/1/1 before the Crockford base32 alphabet (no I, L, O, U) is
-/// checked. Private on purpose: the normalized code is a secret and
-/// never leaves this module.
-priv fn normalize_code(typed: str) -> str {
+/// checked. The normalized code is a secret: callers (the activation
+/// service) must never log it or put it in argv/output.
+pub fn normalize_code(typed: str) -> str {
     let plain = ""
     for i in 0..typed.len() {
         let byte = typed.byte(i)
@@ -234,7 +234,7 @@ priv fn normalize_code(typed: str) -> str {
 /// SHA-256 of `ReFix-BLU-device|<machineId>|<code>` as 64 lowercase hex
 /// characters; `""` without a machine id (`DeviceTag` in .NET). The tag is
 /// what the signed token carries, so it reveals neither input.
-priv fn device_tag(machine_id: Vec<u8>, code: str) -> str {
+pub fn device_tag(machine_id: Vec<u8>, code: str) -> str {
     if machine_id.len() == 0 {
         return ""
     }
@@ -257,7 +257,7 @@ priv fn device_tag(machine_id: Vec<u8>, code: str) -> str {
 /// Like C's `atoll` (`ParseLeadingNumber` in .NET): leading blanks,
 /// optional sign, digits up to the first other character, 0 if none,
 /// saturating on overflow.
-priv fn parse_leading_number(text: str) -> i64 {
+pub fn parse_leading_number(text: str) -> i64 {
     let i: u64 = 0
     loop {
         if i >= text.len() {
@@ -833,14 +833,29 @@ priv fn iso_from_unix_utc(unix_seconds: i64) -> str {
 /// two days, and `last_seen` (the newest time the licence file has seen)
 /// counts for both the clock check and expiry, so winding the clock back
 /// does not revive a token.
-priv fn verify_token(
+///
+/// Token check outcome plus the token's `issued` time (0 until the
+/// signature verifies), which renewal scheduling needs (`Verify(...
+/// out issued)` in .NET).
+pub struct TokenCheck {
+    pub membership: BluMembership
+    pub issued: i64
+}
+
+priv fn token_check(membership: BluMembership, issued: i64) -> TokenCheck {
+    TokenCheck { membership: membership.clone(), issued: issued }
+}
+
+/// Verifies one token against an explicit public key (the fixture-key
+/// entry point; production passes `blu_public_key()`).
+pub fn verify_token_with_key(
     token: str,
     tag: str,
     public_key: Vec<u8>,
     now_unix: i64,
     last_seen: i64,
-) -> BluMembership {
-    let invalid = membership(.Invalid, .None, false)
+) -> TokenCheck {
+    let invalid = token_check(membership(.Invalid, .None, false), 0)
     if token.len() > 1024 || !token.starts_with("BLU2.") {
         return invalid
     }
@@ -879,7 +894,7 @@ priv fn verify_token(
         return invalid
     }
     if tag.len() == 0 || fields[1] != tag {
-        return membership(.WrongDevice, .None, false)
+        return token_check(membership(.WrongDevice, .None, false), issued)
     }
     let newest = if issued > last_seen { issued } else { last_seen }
     let state = if now_unix + 172800 < newest {
@@ -889,7 +904,17 @@ priv fn verify_token(
     } else {
         BluState.Expired
     }
-    membership(state, .Some(iso_from_unix_utc(member_exp)), false)
+    token_check(membership(state, .Some(iso_from_unix_utc(member_exp)), false), issued)
+}
+
+priv fn verify_token(
+    token: str,
+    tag: str,
+    public_key: Vec<u8>,
+    now_unix: i64,
+    last_seen: i64,
+) -> BluMembership {
+    verify_token_with_key(token, tag, public_key, now_unix, last_seen).membership
 }
 
 /// Offline verification of a whole `blu.lic` text against an explicit
