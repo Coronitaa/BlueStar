@@ -1,0 +1,1939 @@
+/// BigPicture UI (vía I): the five layouts, focus zones, overlays, the
+/// on-screen keyboard and the power menu over `ui`, following the
+/// `BigPictureViewModel` contract and the pure logic already ported in
+/// `bluestar.core.bigpicture` (layouts/capabilities, `move_zone`,
+/// `Input.action`, `GridFocus`).
+///
+/// Honest scope: the catalogue is typed fixture data (no instance store,
+/// catalog service or artwork yet — covers are colour rects derived from
+/// a hue), and every outward action is an `Effect` value left in the
+/// state for the host to execute: nothing here launches a game, opens
+/// settings, exits or shuts the PC down. The physical gamepad is not
+/// read here either; the coordinator feeds `Msg.Pad` / `Msg.Button`
+/// from whatever device layer lands. Rendering is verified headless
+/// with `ui.FakeShell` in the tests below; the real wgpu window
+/// (Linux Vulkan, Windows Win32/D3D12 experimental) is not verified
+/// from this module, and `main` is a standalone entry the coordinator
+/// may wire — `bluestar.main` is untouched.
+namespace bluestar.gui.bigpicture
+
+/// Overlay on top of the home screen (`ActiveOverlay` in the view
+/// model). `None` is the plain browsing state.
+@derive(Copy, Eq, Show)
+pub enum Overlay {
+    None
+    InstanceDrawer
+    ExploreFilterDrawer
+    CatalogSheet
+    VirtualKeyboard
+    PowerMenu
+}
+
+/// Which device the hints speak for. Gamepad input flips it to
+/// `Gamepad`, keyboard/mouse input to `Keyboard`, like
+/// `IsGamepadMode` in the view model.
+@derive(Copy, Eq, Show)
+pub enum InputMode {
+    Gamepad
+    Keyboard
+}
+
+/// UI language; the code feeds `bluestar.i18n.localization`.
+@derive(Copy, Eq, Show)
+pub enum Language {
+    En
+    Es
+}
+
+pub fn Language.code(language: Language) -> str {
+    match language {
+        .En => "en"
+        .Es => "es"
+    }
+}
+
+/// Conceptual gamepad buttons. A/B/LB/RB/d-pad map through the core
+/// `Input.action` table; X/Y/Start/Back are the buttons the core
+/// navigation table does not cover (drawer, keyboard, power menu,
+/// activity), so they live here instead of depending on the physical
+/// gamepad module another front is building.
+@derive(Copy, Eq, Show)
+pub enum PadButton {
+    A
+    B
+    X
+    Y
+    Start
+    Back
+    Lb
+    Rb
+    DpadLeft
+    DpadRight
+    DpadUp
+    DpadDown
+}
+
+/// Outward action for the host, left in `State.last_effect` by `on`
+/// (cleared at the start of every message, so it always describes the
+/// last message processed). This module never executes any of these:
+/// launching, installing, settings, exit and shutdown belong to the
+/// host, exactly like the view model's `On*Requested` callbacks.
+@derive(Eq, Show)
+pub enum Effect {
+    None
+    Launched(str)
+    Stopped(str)
+    InstallRequested(str)
+    DrawerAction(str)
+    SheetAction(str)
+    FiltersChanged(u64)
+    SearchSubmitted(str)
+    OpenSettings
+    ExitBigPicture
+    ShutdownPc
+}
+
+/// One fixture game: name, instance status, cover hue and whether the
+/// catalog already has it in the library (drives the sheet actions).
+pub struct Fixture {
+    pub zone: bluestar.core.bigpicture.FocusZone
+    pub name: str
+    pub status: bluestar.core.instances.InstanceStatus
+    pub hue: u8
+    pub in_library: bool
+}
+
+/// Fixture catalogue for the four zones. Replace with the instance
+/// store + catalog service when the coordinator wires real data; the
+/// zone/focus logic does not care where the rows come from.
+pub const FIXTURES: [Fixture; 26] = [
+    Fixture { zone: .Recent, name: "Spacewar", status: .Ready, hue: 210u8, in_library: true },
+    Fixture { zone: .Recent, name: "Portal 2", status: .Ready, hue: 28u8, in_library: true },
+    Fixture { zone: .Recent, name: "Hades II", status: .Downloading, hue: 9u8, in_library: true },
+    Fixture { zone: .Recent, name: "Celeste", status: .Ready, hue: 84u8, in_library: true },
+    Fixture { zone: .Installed, name: "Factorio", status: .Updating, hue: 45u8, in_library: true },
+    Fixture { zone: .Installed, name: "Stardew Valley", status: .Ready, hue: 120u8, in_library: true },
+    Fixture { zone: .Installed, name: "Elden Ring", status: .Error, hue: 55u8, in_library: true },
+    Fixture { zone: .Installed, name: "Terraria", status: .Ready, hue: 150u8, in_library: true },
+    Fixture { zone: .Installed, name: "Baldur's Gate 3", status: .Running, hue: 0u8, in_library: true },
+    Fixture { zone: .Installed, name: "Slay the Spire", status: .Ready, hue: 24u8, in_library: true },
+    Fixture { zone: .Installed, name: "Hollow Knight", status: .NotInstalled, hue: 190u8, in_library: true },
+    Fixture { zone: .Installed, name: "Dead Cells", status: .NotInstalled, hue: 100u8, in_library: true },
+    Fixture { zone: .PopularNew, name: "Balatro", status: .NotInstalled, hue: 94u8, in_library: false },
+    Fixture { zone: .PopularNew, name: "Helldivers 2", status: .NotInstalled, hue: 60u8, in_library: false },
+    Fixture { zone: .PopularNew, name: "Palworld", status: .NotInstalled, hue: 170u8, in_library: true },
+    Fixture { zone: .PopularNew, name: "Black Myth: Wukong", status: .NotInstalled, hue: 35u8, in_library: false },
+    Fixture { zone: .PopularNew, name: "Lethal Company", status: .NotInstalled, hue: 200u8, in_library: false },
+    Fixture { zone: .PopularNew, name: "Vampire Survivors", status: .NotInstalled, hue: 24u8, in_library: true },
+    Fixture { zone: .Catalog, name: "Stardew Valley", status: .Ready, hue: 120u8, in_library: true },
+    Fixture { zone: .Catalog, name: "Dave the Diver", status: .NotInstalled, hue: 195u8, in_library: false },
+    Fixture { zone: .Catalog, name: "Pizza Tower", status: .NotInstalled, hue: 15u8, in_library: false },
+    Fixture { zone: .Catalog, name: "Dredge", status: .NotInstalled, hue: 220u8, in_library: false },
+    Fixture { zone: .Catalog, name: "Cocoon", status: .NotInstalled, hue: 4u8, in_library: false },
+    Fixture { zone: .Catalog, name: "Sea of Stars", status: .NotInstalled, hue: 240u8, in_library: false },
+    Fixture { zone: .Catalog, name: "Chained Echoes", status: .NotInstalled, hue: 90u8, in_library: false },
+    Fixture { zone: .Catalog, name: "Cassette Beasts", status: .NotInstalled, hue: 64u8, in_library: false },
+]
+
+/// Grid columns per zone, from the view model (installed 5, popular
+/// carousel 3, catalog 4; recent is a single shelf row).
+pub fn zone_columns(zone: bluestar.core.bigpicture.FocusZone) -> u64 {
+    match zone {
+        .Recent => 4
+        .Installed => 5
+        .PopularNew => 3
+        .Catalog => 4
+    }
+}
+
+pub fn zone_count(zone: bluestar.core.bigpicture.FocusZone) -> u64 {
+    let count: u64 = 0
+    for i in 0..26u64 {
+        if FIXTURES[i].zone == zone {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Item counts in Recent/Installed/PopularNew/Catalog order, the shape
+/// `move_zone` expects.
+pub fn zone_counts() -> Vec<u64> {
+    [
+        zone_count(.Recent),
+        zone_count(.Installed),
+        zone_count(.PopularNew),
+        zone_count(.Catalog),
+    ]
+}
+
+/// Fixture at `index` inside `zone`; out-of-range indexes fall back to
+/// the first fixture so rendering never traps on a stale focus.
+pub fn item_at(zone: bluestar.core.bigpicture.FocusZone, index: u64) -> Fixture {
+    let seen: u64 = 0
+    for i in 0..26u64 {
+        if FIXTURES[i].zone == zone {
+            if seen == index {
+                return FIXTURES[i]
+            }
+            seen += 1
+        }
+    }
+    FIXTURES[0]
+}
+
+/// Colours resolved from a BLU appearance style: the four hexes as
+/// `ui.Color` plus the corner radius in points. The hex strings stay
+/// around so tests and the host can see exactly what was resolved.
+pub struct Theme {
+    pub style_id: str
+    pub background_hex: str
+    pub surface_hex: str
+    pub primary_hex: str
+    pub secondary_hex: str
+    pub bg: ui.Color
+    pub surface: ui.Color
+    pub primary: ui.Color
+    pub secondary: ui.Color
+    pub radius: f64
+}
+
+priv fn hex_digit(raw: u8) -> u64 {
+    let byte = raw.to_u64()
+    if byte >= 48 && byte <= 57 {
+        return byte - 48
+    }
+    if byte >= 65 && byte <= 70 {
+        return byte - 55
+    }
+    if byte >= 97 && byte <= 102 {
+        return byte - 87
+    }
+    0
+}
+
+/// `#RRGGBB` to its three bytes; malformed input degrades to black
+/// instead of trapping (catalog hexes are well-formed, this is only
+/// belt-and-braces for host-supplied overrides later).
+pub fn hex_rgb(hex: str) -> (u8, u8, u8) {
+    if hex.len() != 7 || hex.byte(0) != 35 {
+        return (0u8, 0u8, 0u8)
+    }
+    let r = (hex_digit(hex.byte(1)) * 16 + hex_digit(hex.byte(2))).to_u8()
+    let g = (hex_digit(hex.byte(3)) * 16 + hex_digit(hex.byte(4))).to_u8()
+    let b = (hex_digit(hex.byte(5)) * 16 + hex_digit(hex.byte(6))).to_u8()
+    (r, g, b)
+}
+
+pub fn hex_color(hex: str) -> ui.Color {
+    let (r, g, b) = hex_rgb(hex)
+    ui.Color.srgb(r, g, b, 1.0)
+}
+
+/// Theme for a saved style id under the BLU gate: members get their
+/// saved style, everyone else (and unknown ids) the free classic,
+/// exactly `effective_style_id` + `find_style` from appearance.
+pub fn resolve_theme(saved_style_id: str, member: bool) -> Theme {
+    let effective = bluestar.core.appearance.effective_style_id(
+        .Some(saved_style_id.clone()),
+        member,
+    )
+    let style = bluestar.core.appearance.find_style(effective)
+    if style is .Some(found) {
+        return Theme {
+            style_id: found.id.clone(),
+            background_hex: found.background.clone(),
+            surface_hex: found.surface.clone(),
+            primary_hex: found.primary.clone(),
+            secondary_hex: found.secondary.clone(),
+            bg: hex_color(found.background),
+            surface: hex_color(found.surface),
+            primary: hex_color(found.primary),
+            secondary: hex_color(found.secondary),
+            radius: found.radius_tenths.to_f64() / 10.0,
+        }
+    }
+    // Unreachable while classic is in the catalog; keep a sane theme
+    // rather than trapping if the catalog ever changes under us.
+    Theme {
+        style_id: "classic",
+        background_hex: "#0B0B0E",
+        surface_hex: "#16161B",
+        primary_hex: "#1B90FF",
+        secondary_hex: "#14B8A6",
+        bg: hex_color("#0B0B0E"),
+        surface: hex_color("#16161B"),
+        primary: hex_color("#1B90FF"),
+        secondary: hex_color("#14B8A6"),
+        radius: 1.0,
+    }
+}
+
+/// Shutdown hold timings from the view model: hold 1500 ms to confirm,
+/// progress drains over 350 ms when released.
+pub const HOLD_MS: u64 = 1500
+pub const HOLD_DRAIN_MS: u64 = 350
+
+pub struct State {
+    pub layout: bluestar.core.bigpicture.Layout = .Horizon
+    pub zone: bluestar.core.bigpicture.FocusZone = .Recent
+    pub focus_recent: bluestar.core.bigpicture.GridFocus =
+        bluestar.core.bigpicture.GridFocus.new(4, 4, true)
+    pub focus_installed: bluestar.core.bigpicture.GridFocus =
+        bluestar.core.bigpicture.GridFocus.new(5, 8, true)
+    pub focus_popular: bluestar.core.bigpicture.GridFocus =
+        bluestar.core.bigpicture.GridFocus.new(3, 6, true)
+    pub focus_catalog: bluestar.core.bigpicture.GridFocus =
+        bluestar.core.bigpicture.GridFocus.new(4, 8, true)
+    pub overlay: Overlay = .None
+    pub activity_open: bool = false
+    pub drawer_index: u64 = 0
+    pub filter_index: u64 = 0
+    pub filter_mask: u64 = 0
+    pub sheet_index: u64 = 0
+    pub osk_buffer: str = ""
+    pub osk_row: u64 = 1
+    pub osk_col: u64 = 0
+    pub search_term: str = ""
+    pub power_index: u64 = 0
+    pub shutdown_confirm: bool = false
+    pub hold_active: bool = false
+    pub hold_progress: f64 = 0.0
+    pub language: str = "es"
+    pub style_id: str = "classic"
+    pub member: bool = false
+    pub theme: Theme = resolve_theme("classic", false)
+    pub strings: bluestar.i18n.localization.StringTable =
+        bluestar.i18n.localization.StringTable { keys: [], en: [], es: [] }
+    pub input_mode: InputMode = .Keyboard
+    pub last_effect: Effect = .None
+}
+
+/// Fresh state with the real string tables loaded. `State {}` alone
+/// renders keys instead of text (empty table), so hosts and tests
+/// should start here.
+pub fn new_state() -> State {
+    State { strings: bluestar.i18n.localization.load() }
+}
+
+/// Fresh state from host settings: layout id is the persisted page
+/// variant (`horizon`/`steam`/`inline`/`spotlight`/`dock`, unknown
+/// falls back to Horizon), style goes through the BLU gate.
+pub fn state_with(
+    layout_id: str,
+    language: Language,
+    style_id: str,
+    member: bool,
+    input_mode: InputMode,
+) -> State {
+    let layout = bluestar.core.bigpicture.Layout.parse(layout_id) ?? .Horizon
+    State {
+        layout: layout,
+        language: language.code(),
+        style_id: style_id.clone(),
+        member: member,
+        theme: resolve_theme(style_id, member),
+        strings: bluestar.i18n.localization.load(),
+        input_mode: input_mode,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    Nav(bluestar.core.bigpicture.NavAction)
+    Button(bluestar.core.bigpicture.Input)
+    Pad(PadButton)
+    PadReleased(PadButton)
+    HoldReleased
+    StepHold(u64)
+    Select(bluestar.core.bigpicture.FocusZone, u64)
+    SelectZone(bluestar.core.bigpicture.FocusZone)
+    SelectLayout(bluestar.core.bigpicture.Layout)
+    OpenOverlay(Overlay)
+    CloseOverlay
+    ActionClick(u64)
+    OskKey(u64, u64)
+    OskBackspace
+    TypeChar(u64)
+    SetLanguage(Language)
+    SetStyle(u64, bool)
+    SetInputMode(InputMode)
+    ClearEffect
+}
+
+/// Physical gamepad button (`bluestar.platform.gamepad.Button`) as the
+/// conceptual button this UI consumes. Triggers and Guide have no
+/// BigPicture action of their own: triggers stay visible to the host,
+/// and Guide only matters through the hold gesture below.
+pub fn pad_button(button: bluestar.platform.gamepad.Button) -> Option<PadButton> {
+    match button {
+        .A => .Some(.A)
+        .B => .Some(.B)
+        .X => .Some(.X)
+        .Y => .Some(.Y)
+        .Start => .Some(.Start)
+        .Back => .Some(.Back)
+        .LeftShoulder => .Some(.Lb)
+        .RightShoulder => .Some(.Rb)
+        .DPadUp => .Some(.DpadUp)
+        .DPadDown => .Some(.DpadDown)
+        .DPadLeft => .Some(.DpadLeft)
+        .DPadRight => .Some(.DpadRight)
+        .LeftTrigger | .RightTrigger | .Guide => .None
+    }
+}
+
+/// One physical gamepad event as a UI message, or `None` when the UI
+/// has nothing to do with it (trigger presses, hold progress — the
+/// host draws that ring). Activity and connection flip the hint mode;
+/// a completed Back/Guide hold opens the power menu, and releasing A
+/// drains an armed shutdown hold.
+pub fn msg_for_event(event: bluestar.platform.gamepad.Event) -> Option<Msg> {
+    match event {
+        .Pressed { button: button, repeat: _ } => match pad_button(button) {
+            .Some(pad) => .Some(.Pad(pad))
+            .None => .None
+        }
+        .Released { button: button } => match pad_button(button) {
+            .Some(pad) => .Some(.PadReleased(pad))
+            .None => .None
+        }
+        .Activity => .Some(.SetInputMode(.Gamepad))
+        .ConnectionChanged { connected: connected } => {
+            if connected {
+                .Some(.SetInputMode(.Gamepad))
+            } else {
+                .Some(.SetInputMode(.Keyboard))
+            }
+        }
+        .ControllerTypeChanged { controller_type: _ } => .Some(.SetInputMode(.Gamepad))
+        .HoldProgress { progress: _ } => .None
+        .HoldCompleted => .Some(.OpenOverlay(.PowerMenu))
+    }
+}
+
+/// Localized string for `key` in the state's language.
+pub fn text(s: State, key: str) -> str {
+    s.strings.text(s.language, key)
+}
+
+pub fn focus_of(s: State, zone: bluestar.core.bigpicture.FocusZone) -> bluestar.core.bigpicture.GridFocus {
+    match zone {
+        .Recent => s.focus_recent
+        .Installed => s.focus_installed
+        .PopularNew => s.focus_popular
+        .Catalog => s.focus_catalog
+    }
+}
+
+priv fn set_focus(
+    mut s: State,
+    zone: bluestar.core.bigpicture.FocusZone,
+    focus: bluestar.core.bigpicture.GridFocus,
+) {
+    match zone {
+        .Recent => { s.focus_recent = focus }
+        .Installed => { s.focus_installed = focus }
+        .PopularNew => { s.focus_popular = focus }
+        .Catalog => { s.focus_catalog = focus }
+    }
+}
+
+/// Currently focused fixture of the active zone.
+pub fn selected(s: State) -> Fixture {
+    item_at(s.zone, focus_of(s, s.zone).index)
+}
+
+priv fn zone_title_key(zone: bluestar.core.bigpicture.FocusZone) -> str {
+    match zone {
+        .Recent => "String_BigPictureSecRecent"
+        .Installed => "String_BigPictureSecInstalled"
+        .PopularNew => "String_BigPictureSecPopularNew"
+        .Catalog => "String_BigPictureSecCatalog"
+    }
+}
+
+priv fn layout_name_key(layout: bluestar.core.bigpicture.Layout) -> str {
+    match layout {
+        .Horizon => "String_PageVariantBigpictureHorizon"
+        .Steam => "String_PageVariantBigpictureSteam"
+        .Inline => "String_PageVariantBigpictureInline"
+        .Spotlight => "String_PageVariantBigpictureSpotlight"
+        .Dock => "String_PageVariantBigpictureDock"
+    }
+}
+
+priv fn status_key(status: bluestar.core.instances.InstanceStatus) -> str {
+    match status {
+        .NotInstalled => "String_BigPictureStatusNotInstalled"
+        .Downloading => "String_BigPictureStatusDownloading"
+        .Ready => "String_BigPictureStatusReady"
+        .Error => "String_StatusError"
+        .Updating => "String_BigPictureStatusUpdating"
+        .Running => "String_BigPictureStatusRunning"
+    }
+}
+
+priv fn status_tone(status: bluestar.core.instances.InstanceStatus) -> ui.kit.BadgeTone {
+    match status {
+        .Ready => .Ok
+        .Downloading | .Updating => .Accent
+        .Error => .Danger
+        .Running => .Warn
+        .NotInstalled => .Neutral
+    }
+}
+
+/// Hints line key for the current overlay (and zone, for catalog
+/// browsing), mirroring `ControllerHintsText` in the view model.
+pub fn hints_key(s: State) -> str {
+    match s.overlay {
+        .VirtualKeyboard => "String_BigPictureHintsOsk"
+        .InstanceDrawer | .ExploreFilterDrawer => "String_BigPictureHintsDrawer"
+        .CatalogSheet => "String_BigPictureHintsSheet"
+        .PowerMenu => "String_BigPictureHintsPower"
+        .None => {
+            if s.zone.is_catalog() {
+                return "String_BigPictureHintsCatalog"
+            }
+            "String_BigPictureHints"
+        }
+    }
+}
+
+pub fn hints_text(s: State) -> str {
+    text(s, hints_key(s))
+}
+
+/// Instance drawer action ids, in view-model order. Play/install is
+/// first; the rest are host effects (`Effect.DrawerAction`).
+pub fn drawer_action_ids() -> Vec<str> {
+    ["play", "similar", "profile", "update", "folder", "desktop"]
+}
+
+priv fn drawer_action_key(s: State, id: str) -> str {
+    match id {
+        "play" => {
+            if selected(s).status == .NotInstalled {
+                return "String_BigPictureInstallBtn"
+            }
+            "String_BigPicturePlayBtn"
+        }
+        "similar" => "String_BigPictureFindSimilar"
+        "profile" => "String_BigPictureDrawerSwitchProfile"
+        "update" => "String_BigPictureDrawerUpdateGame"
+        "folder" => "String_BigPictureDrawerOpenFolder"
+        _ => "String_BigPictureDrawerFullView"
+    }
+}
+
+/// Catalog sheet action ids: in-library items play or jump to the
+/// library, the rest install now or add only (`BuildCatalogSheetActions`).
+pub fn sheet_action_ids(s: State) -> Vec<str> {
+    if selected(s).in_library {
+        return ["play_existing", "view_in_library"]
+    }
+    ["install_now", "add_only"]
+}
+
+priv fn sheet_action_key(id: str) -> str {
+    match id {
+        "play_existing" => "String_BigPicturePlayBtn"
+        "view_in_library" => "String_BigPictureSheetGoToLibrary"
+        "install_now" => "String_BigPictureInstallNowBtn"
+        _ => "String_BigPictureAddToLibraryBtn"
+    }
+}
+
+/// Power menu action ids in order: back, settings, exit, shutdown.
+pub fn power_action_ids() -> Vec<str> {
+    ["back", "settings", "exit", "shutdown"]
+}
+
+priv fn power_action_key(id: str) -> str {
+    match id {
+        "back" => "String_BigPicturePowerBack"
+        "settings" => "String_BigPicturePowerSettings"
+        "exit" => "String_BigPicturePowerExit"
+        _ => "String_BigPicturePowerShutdown"
+    }
+}
+
+priv fn power_action_desc_key(id: str) -> str {
+    match id {
+        "back" => "String_BigPicturePowerBackDesc"
+        "settings" => "String_BigPicturePowerSettingsDesc"
+        "exit" => "String_BigPicturePowerExitDesc"
+        _ => "String_BigPicturePowerShutdownDesc"
+    }
+}
+
+/// Explore filter fixture: preset/category rows plus clear. Toggling
+/// flips bits in `State.filter_mask`; real tag/category data is host
+/// work, the interaction shape is the view model's.
+pub fn filter_label_keys() -> Vec<str> {
+    [
+        "String_BigPictureFilterAll",
+        "String_BigPicturePresetAction",
+        "String_BigPicturePresetAdventure",
+        "String_BigPicturePresetCoop",
+        "String_BigPicturePresetHorror",
+        "String_BigPicturePresetIndie",
+        "String_BigPicturePresetPopular",
+        "String_BigPicturePresetNew",
+        "String_BigPictureExploreClearFilters",
+    ]
+}
+
+/// On-screen keyboard rows, exactly the view model's 4x10 grid. The
+/// last row's Space/Clear/Search labels localize at render time.
+pub const OSK_ROWS: [[str; 10]; 4] = [
+    ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
+    ["Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P"],
+    ["A", "S", "D", "F", "G", "H", "J", "K", "L", "⌫"],
+    ["Z", "X", "C", "V", "B", "N", "M", "Space", "Clear", "Search"],
+]
+
+@derive(Copy, Eq, Show)
+pub enum OskKind {
+    Char
+    Backspace
+    Space
+    Clear
+    Search
+}
+
+pub fn osk_kind(row: u64, col: u64) -> OskKind {
+    if row == 2 && col == 9 {
+        return .Backspace
+    }
+    if row == 3 && col == 7 {
+        return .Space
+    }
+    if row == 3 && col == 8 {
+        return .Clear
+    }
+    if row == 3 && col == 9 {
+        return .Search
+    }
+    .Char
+}
+
+/// Display label of an OSK key in the state's language.
+pub fn osk_label(s: State, row: u64, col: u64) -> str {
+    match osk_kind(row, col) {
+        .Space => text(s, "String_BigPictureOskSpace")
+        .Clear => text(s, "String_BigPictureOskClear")
+        .Search => text(s, "String_BigPictureOskSearch")
+        _ => OSK_ROWS[row][col].clone()
+    }
+}
+
+priv fn osk_space(mut s: State) {
+    // Space only lands on a non-empty buffer not already ending in one.
+    if s.osk_buffer.len() > 0 && !s.osk_buffer.ends_with(" ") {
+        s.osk_buffer.push(" ")
+    }
+}
+
+priv fn osk_backspace(mut s: State) {
+    // The buffer only ever holds OSK/physical ASCII, so dropping the
+    // last byte drops the last character.
+    if s.osk_buffer.len() > 0 {
+        s.osk_buffer = s.osk_buffer[0..s.osk_buffer.len() - 1].clone()
+    }
+}
+
+priv fn osk_submit(mut s: State) {
+    let term = s.osk_buffer.trim().clone()
+    s.search_term = term.clone()
+    s.overlay = .None
+    s.last_effect = .SearchSubmitted(term)
+}
+
+priv fn osk_activate(mut s: State, row: u64, col: u64) {
+    match osk_kind(row, col) {
+        .Char => {
+            let lowered = std.text.ascii_lower_str(OSK_ROWS[row][col].clone())
+            s.osk_buffer.push(lowered)
+        }
+        .Backspace => osk_backspace(mut s)
+        .Space => osk_space(mut s)
+        .Clear => { s.osk_buffer = "" }
+        .Search => osk_submit(mut s)
+    }
+}
+
+priv fn open_osk(mut s: State) {
+    s.osk_buffer = s.search_term.clone()
+    s.osk_row = 1
+    s.osk_col = 0
+    s.activity_open = false
+    s.overlay = .VirtualKeyboard
+}
+
+priv fn open_power(mut s: State) {
+    s.power_index = 0
+    s.shutdown_confirm = false
+    s.hold_active = false
+    s.hold_progress = 0.0
+    s.activity_open = false
+    s.overlay = .PowerMenu
+}
+
+priv fn close_overlay(mut s: State) {
+    s.overlay = .None
+    s.shutdown_confirm = false
+    s.hold_active = false
+    s.hold_progress = 0.0
+    s.activity_open = false
+}
+
+priv fn open_context_drawer(mut s: State) {
+    s.activity_open = false
+    if s.zone.is_owned() {
+        s.drawer_index = 0
+        s.overlay = .InstanceDrawer
+    } else {
+        s.overlay = .ExploreFilterDrawer
+    }
+}
+
+/// Primary action on the focused owned game: launch, stop when
+/// running, install when missing; downloading/updating do nothing
+/// (the view model would only re-enter its launch path).
+priv fn activate_owned(mut s: State) {
+    let game = selected(s)
+    match game.status {
+        .Ready | .Error => { s.last_effect = .Launched(game.name.clone()) }
+        .Running => { s.last_effect = .Stopped(game.name.clone()) }
+        .NotInstalled => { s.last_effect = .InstallRequested(game.name.clone()) }
+        .Downloading | .Updating => {}
+    }
+}
+
+priv fn execute_drawer_action(mut s: State, index: u64) {
+    let ids = drawer_action_ids()
+    if index >= ids.len() {
+        return
+    }
+    let id = ids[index].clone()
+    close_overlay(mut s)
+    if id == "play" {
+        activate_owned(mut s)
+    } else {
+        s.last_effect = .DrawerAction(id)
+    }
+}
+
+priv fn execute_sheet_action(mut s: State, index: u64) {
+    let ids = sheet_action_ids(s)
+    if index >= ids.len() {
+        return
+    }
+    let id = ids[index].clone()
+    let game = selected(s)
+    close_overlay(mut s)
+    if id == "view_in_library" {
+        // Jump focus to the same game in the owned zones when present.
+        for i in 0..26u64 {
+            if FIXTURES[i].zone.is_owned() && FIXTURES[i].name == game.name {
+                let zone = FIXTURES[i].zone
+                let seen: u64 = 0
+                for j in 0..i {
+                    if FIXTURES[j].zone == zone {
+                        seen += 1
+                    }
+                }
+                s.zone = zone
+                set_focus(mut s, zone, bluestar.core.bigpicture.GridFocus {
+                    index: seen,
+                    columns: zone_columns(zone),
+                    count: zone_count(zone),
+                    wrap: true,
+                })
+                break
+            }
+        }
+    }
+    s.last_effect = .SheetAction(id)
+}
+
+priv fn execute_power_action(mut s: State, index: u64) {
+    let ids = power_action_ids()
+    if index >= ids.len() || s.shutdown_confirm {
+        return
+    }
+    match ids[index] {
+        "back" => close_overlay(mut s)
+        "settings" => {
+            close_overlay(mut s)
+            s.last_effect = .OpenSettings
+        }
+        "exit" => {
+            close_overlay(mut s)
+            s.last_effect = .ExitBigPicture
+        }
+        _ => {
+            // Shutdown never fires directly: it arms the hold-to-confirm.
+            s.hold_active = false
+            s.hold_progress = 0.0
+            s.shutdown_confirm = true
+        }
+    }
+}
+
+priv fn toggle_filter(mut s: State, index: u64) {
+    let labels = filter_label_keys()
+    if index >= labels.len() {
+        return
+    }
+    s.filter_index = index
+    if index == labels.len() - 1 {
+        s.filter_mask = 0
+    } else {
+        s.filter_mask = s.filter_mask ^ (1u64 << index)
+    }
+    s.last_effect = .FiltersChanged(s.filter_mask)
+}
+
+/// A/Enter everywhere: overlay action, catalog sheet, or launch.
+priv fn activate_primary(mut s: State) {
+    match s.overlay {
+        .VirtualKeyboard => osk_activate(mut s, s.osk_row, s.osk_col)
+        .InstanceDrawer => execute_drawer_action(mut s, s.drawer_index)
+        .ExploreFilterDrawer => toggle_filter(mut s, s.filter_index)
+        .CatalogSheet => execute_sheet_action(mut s, s.sheet_index)
+        .PowerMenu => {
+            if s.shutdown_confirm {
+                // Pressing confirm starts the hold; releasing (pad A
+                // up / HoldReleased) lets StepHold drain it.
+                s.hold_active = true
+            } else {
+                execute_power_action(mut s, s.power_index)
+            }
+        }
+        .None => {
+            if s.zone.is_catalog() {
+                s.sheet_index = 0
+                s.activity_open = false
+                s.overlay = .CatalogSheet
+            } else {
+                activate_owned(mut s)
+            }
+        }
+    }
+}
+
+/// B/Esc: close activity, cancel the shutdown confirm, close the
+/// overlay, or open the power menu when nothing is open.
+priv fn back_or_exit(mut s: State) {
+    if s.activity_open {
+        s.activity_open = false
+        return
+    }
+    if s.overlay == .PowerMenu && s.shutdown_confirm {
+        s.hold_active = false
+        s.hold_progress = 0.0
+        s.shutdown_confirm = false
+        s.power_index = power_action_ids().len() - 1
+        return
+    }
+    if s.overlay != .None {
+        close_overlay(mut s)
+        return
+    }
+    open_power(mut s)
+}
+
+priv fn wrap_step(index: u64, count: u64, forward: bool) -> u64 {
+    if count == 0 {
+        return 0
+    }
+    if forward {
+        return (index + 1) % count
+    }
+    (index + count - 1) % count
+}
+
+priv fn move_in_overlay(mut s: State, action: bluestar.core.bigpicture.NavAction) {
+    let forward = action == .MoveDown || action == .MoveRight
+    let vertical = action == .MoveDown || action == .MoveUp
+    match s.overlay {
+        .VirtualKeyboard => {
+            if vertical {
+                s.osk_row = wrap_step(s.osk_row, 4, forward)
+            } else {
+                s.osk_col = wrap_step(s.osk_col, 10, forward)
+            }
+        }
+        .InstanceDrawer => {
+            if vertical {
+                s.drawer_index = wrap_step(s.drawer_index, drawer_action_ids().len(), forward)
+            }
+        }
+        .ExploreFilterDrawer => {
+            s.filter_index = wrap_step(s.filter_index, filter_label_keys().len(), forward)
+        }
+        .CatalogSheet => {
+            if vertical {
+                s.sheet_index = wrap_step(s.sheet_index, sheet_action_ids(s).len(), forward)
+            }
+        }
+        .PowerMenu => {
+            if vertical && !s.shutdown_confirm {
+                s.power_index = wrap_step(s.power_index, power_action_ids().len(), forward)
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn jump_zone(mut s: State, forward: bool) {
+    // LB/RB and Tab/Shift+Tab: ignored while typing or holding the
+    // shutdown confirm; otherwise they close any overlay and move to
+    // the next non-empty zone, wrapping (core `move_zone`).
+    if s.overlay == .VirtualKeyboard {
+        return
+    }
+    if s.overlay == .PowerMenu && s.shutdown_confirm {
+        return
+    }
+    close_overlay(mut s)
+    s.zone = bluestar.core.bigpicture.move_zone(s.zone, zone_counts(), forward)
+}
+
+priv fn handle_nav(mut s: State, action: bluestar.core.bigpicture.NavAction) {
+    match action {
+        .Confirm => activate_primary(mut s)
+        .Back => back_or_exit(mut s)
+        .JumpForward => jump_zone(mut s, true)
+        .JumpBack => jump_zone(mut s, false)
+        .None => {}
+        _ => {
+            if s.overlay != .None {
+                move_in_overlay(mut s, action)
+                return
+            }
+            // Browsing: up/down cross into the neighbouring zone at the
+            // grid edge (view model behaviour); everything else is the
+            // core GridFocus step with row/column wrap.
+            let focus = focus_of(s, s.zone)
+            let cols = zone_columns(s.zone)
+            let count = zone_count(s.zone)
+            let last_row = if count == 0 { 0 } else { (count - 1) / cols }
+            if action == .MoveDown && focus.row() >= last_row && s.zone != .Catalog {
+                s.zone = bluestar.core.bigpicture.move_zone(s.zone, zone_counts(), true)
+                return
+            }
+            if action == .MoveUp && focus.row() == 0 && s.zone != .Recent {
+                s.zone = bluestar.core.bigpicture.move_zone(s.zone, zone_counts(), false)
+                return
+            }
+            set_focus(mut s, s.zone, focus.apply(action))
+        }
+    }
+}
+
+priv fn handle_pad(mut s: State, button: PadButton) {
+    s.input_mode = .Gamepad
+    match button {
+        .A => handle_nav(mut s, bluestar.core.bigpicture.Input.ButtonSouth.action())
+        .B => handle_nav(mut s, bluestar.core.bigpicture.Input.ButtonEast.action())
+        .Lb => handle_nav(mut s, bluestar.core.bigpicture.Input.BumperLeft.action())
+        .Rb => handle_nav(mut s, bluestar.core.bigpicture.Input.BumperRight.action())
+        .DpadLeft => handle_nav(mut s, bluestar.core.bigpicture.Input.DpadLeft.action())
+        .DpadRight => handle_nav(mut s, bluestar.core.bigpicture.Input.DpadRight.action())
+        .DpadUp => handle_nav(mut s, bluestar.core.bigpicture.Input.DpadUp.action())
+        .DpadDown => handle_nav(mut s, bluestar.core.bigpicture.Input.DpadDown.action())
+        .X => {
+            if s.overlay == .VirtualKeyboard {
+                osk_backspace(mut s)
+            } else if s.overlay == .None {
+                open_context_drawer(mut s)
+            }
+        }
+        .Y => {
+            if s.overlay == .VirtualKeyboard {
+                osk_space(mut s)
+            } else if s.overlay == .None {
+                open_osk(mut s)
+            }
+        }
+        .Start => {
+            if s.overlay == .VirtualKeyboard {
+                osk_submit(mut s)
+            } else if s.overlay == .PowerMenu {
+                close_overlay(mut s)
+            } else if s.overlay == .None {
+                open_power(mut s)
+            }
+        }
+        .Back => {
+            // Activity dropdown (downloads/tasks) toggle.
+            if s.overlay == .None {
+                s.activity_open = !s.activity_open
+            }
+        }
+    }
+}
+
+priv fn is_keyboard_input(input: bluestar.core.bigpicture.Input) -> bool {
+    match input {
+        .ArrowLeft | .ArrowRight | .ArrowUp | .ArrowDown | .Enter | .Escape | .Tab | .ShiftTab => true
+        _ => false
+    }
+}
+
+/// Advance the shutdown hold by `delta_ms` of host time. Holding fills
+/// progress over HOLD_MS and fires `Effect.ShutdownPc` at 100%;
+/// released, it drains over HOLD_DRAIN_MS. No clock is read here, so
+/// tests drive it deterministically; the host steps it per frame.
+priv fn step_hold(mut s: State, delta_ms: u64) {
+    if s.overlay != .PowerMenu || !s.shutdown_confirm {
+        s.hold_active = false
+        s.hold_progress = 0.0
+        return
+    }
+    let clamped = if delta_ms > 2000 { 2000 } else { delta_ms }
+    if s.hold_active {
+        let next = s.hold_progress + clamped.to_f64() * 100.0 / HOLD_MS.to_f64()
+        if next >= 100.0 {
+            close_overlay(mut s)
+            s.last_effect = .ShutdownPc
+            return
+        }
+        s.hold_progress = next
+    } else if s.hold_progress > 0.0 {
+        let next = s.hold_progress - clamped.to_f64() * 100.0 / HOLD_DRAIN_MS.to_f64()
+        s.hold_progress = if next < 0.0 { 0.0 } else { next }
+    }
+}
+
+/// Hold progress as a whole percent, for the confirm prompt.
+pub fn hold_percent(s: State) -> u64 {
+    s.hold_progress.to_u64()
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.last_effect = .None
+    match msg {
+        .Nav(action) => handle_nav(mut s, action)
+        .Button(input) => {
+            s.input_mode = if is_keyboard_input(input) { .Keyboard } else { .Gamepad }
+            handle_nav(mut s, input.action())
+        }
+        .Pad(button) => handle_pad(mut s, button)
+        .PadReleased(button) => {
+            if button == .A {
+                s.hold_active = false
+            }
+        }
+        .HoldReleased => { s.hold_active = false }
+        .StepHold(delta_ms) => step_hold(mut s, delta_ms)
+        .Select(zone, index) => {
+            if s.overlay == .None && index < zone_count(zone) {
+                s.input_mode = .Keyboard
+                s.zone = zone
+                set_focus(mut s, zone, bluestar.core.bigpicture.GridFocus {
+                    index: index,
+                    columns: zone_columns(zone),
+                    count: zone_count(zone),
+                    wrap: true,
+                })
+            }
+        }
+        .SelectZone(zone) => {
+            if s.overlay == .None {
+                s.input_mode = .Keyboard
+                s.zone = zone
+            }
+        }
+        .SelectLayout(layout) => { s.layout = layout }
+        .OpenOverlay(overlay) => {
+            match overlay {
+                .None => close_overlay(mut s)
+                .InstanceDrawer => {
+                    s.drawer_index = 0
+                    s.activity_open = false
+                    s.overlay = .InstanceDrawer
+                }
+                .ExploreFilterDrawer => {
+                    s.activity_open = false
+                    s.overlay = .ExploreFilterDrawer
+                }
+                .CatalogSheet => {
+                    s.sheet_index = 0
+                    s.activity_open = false
+                    s.overlay = .CatalogSheet
+                }
+                .VirtualKeyboard => open_osk(mut s)
+                .PowerMenu => open_power(mut s)
+            }
+        }
+        .CloseOverlay => close_overlay(mut s)
+        .ActionClick(index) => {
+            s.input_mode = .Keyboard
+            match s.overlay {
+                .InstanceDrawer => execute_drawer_action(mut s, index)
+                .ExploreFilterDrawer => toggle_filter(mut s, index)
+                .CatalogSheet => execute_sheet_action(mut s, index)
+                .PowerMenu => {
+                    if !s.shutdown_confirm {
+                        s.power_index = index
+                        execute_power_action(mut s, index)
+                    }
+                }
+                _ => {}
+            }
+        }
+        .OskKey(row, col) => {
+            if s.overlay == .VirtualKeyboard && row < 4 && col < 10 {
+                s.input_mode = .Keyboard
+                s.osk_row = row
+                s.osk_col = col
+                osk_activate(mut s, row, col)
+            }
+        }
+        .OskBackspace => {
+            if s.overlay == .VirtualKeyboard {
+                osk_backspace(mut s)
+            }
+        }
+        .TypeChar(code) => {
+            s.input_mode = .Keyboard
+            if s.overlay == .VirtualKeyboard {
+                if code == 32 {
+                    osk_space(mut s)
+                } else if code >= 33 && code <= 126 {
+                    let ch = ""
+                    ch.push_byte(code.to_u8())
+                    s.osk_buffer.push(std.text.ascii_lower_str(ch))
+                }
+            } else if s.overlay == .None && code >= 33 && code <= 126 {
+                // Physical typing opens the keyboard with the character,
+                // like TypeCharacterFromPhysicalKeyboard.
+                open_osk(mut s)
+                s.osk_buffer = s.search_term.clone()
+                let ch = ""
+                ch.push_byte(code.to_u8())
+                s.osk_buffer.push(std.text.ascii_lower_str(ch))
+            }
+        }
+        .SetLanguage(language) => { s.language = language.code() }
+        .SetStyle(index, member) => {
+            let styles = bluestar.core.appearance.appearance_styles()
+            if index < styles.len() {
+                s.style_id = styles[index].id.clone()
+                s.member = member
+                s.theme = resolve_theme(s.style_id.clone(), member)
+            }
+        }
+        .SetInputMode(mode) => { s.input_mode = mode }
+        .ClearEffect => {}
+    }
+    move cmds
+}
+
+priv fn cover_color(hue: u8) -> ui.Color {
+    // Fixture cover: full colour derived from the hue, no assets yet.
+    ui.Color.srgb(hue, hue.wrapping_add(85u8), hue.wrapping_add(170u8), 1.0)
+}
+
+priv fn card_radius(s: State) -> f32 {
+    // Appearance radius is a scale factor (1 = classic), not points.
+    (12.0 * s.theme.radius).to_f32()
+}
+
+priv fn tile(
+    mut v: ui.View<Msg>,
+    s: State,
+    zone: bluestar.core.bigpicture.FocusZone,
+    index: u64,
+    w: f32,
+    h: f32,
+    show_name: bool,
+) {
+    let t = ui.Theme.dark()
+    let game = item_at(zone, index)
+    let focused = s.zone == zone && focus_of(s, zone).index == index
+    let style = v.style(ui.Style {
+        radius: card_radius(s), bg: .Some(s.theme.surface)
+        border_w: if focused { 3.0 } else { 1.0 }
+        border: .Some(if focused { s.theme.primary } else { t.border })
+        pad: ui.Insets.all(8.0), clip_children: true
+    })
+    v.col("tile-${zone.name()}-${index}", ui.Box { w: .Fixed { pt: w }, gap: 6.0, style: style }) { mut v =>
+        v.on_click(.Select(zone, index))
+        let cover = v.style(ui.Style { radius: card_radius(s) * 0.66, bg: .Some(cover_color(game.hue)) })
+        v.rect("cover", ui.Box { h: .Fixed { pt: h }, style: cover })
+        if show_name {
+            v.text("name", game.name.clone(), v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }))
+            ui.kit.badge(mut v, "status", text(s, status_key(game.status)), status_tone(game.status), .Dark)
+        }
+    }
+}
+
+priv fn section_block(
+    mut v: ui.View<Msg>,
+    s: State,
+    zone: bluestar.core.bigpicture.FocusZone,
+    tile_w: f32,
+    tile_h: f32,
+) {
+    let t = ui.Theme.dark()
+    let active = s.zone == zone
+    v.col("section-${zone.name()}", ui.Box { gap: 8.0 }) { mut v =>
+        v.row("section-head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.text(
+                "section-title",
+                text(s, zone_title_key(zone)),
+                v.style(ui.Style {
+                    font: ui.Font.sized(if active { 20.0 } else { 16.0 }, ui.FACE_SEMIBOLD)
+                    color: .Some(if active { s.theme.primary } else { t.muted })
+                }),
+            )
+            v.text("section-count", "${zone_count(zone)}", v.style(ui.Style { color: .Some(t.muted) }))
+        }
+        v.row("section-tiles", ui.Box { gap: 10.0 }) { mut v =>
+            for i in 0..zone_count(zone) {
+                tile(mut v, s, zone, i, tile_w, tile_h, active)
+            }
+        }
+    }
+}
+
+priv fn hero(mut v: ui.View<Msg>, s: State, height: f32) {
+    let game = selected(s)
+    v.col("hero", ui.Box { gap: 12.0 }) { mut v =>
+        let cover = v.style(ui.Style { radius: card_radius(s) * 1.33, bg: .Some(cover_color(game.hue)) })
+        v.rect("hero-cover", ui.Box { h: .Fixed { pt: height }, style: cover })
+        v.row("hero-meta", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.text("hero-name", game.name.clone(), v.style(ui.Style { font: ui.Font.sized(30.0, ui.FACE_SEMIBOLD) }))
+            ui.kit.badge(mut v, "hero-status", text(s, status_key(game.status)), status_tone(game.status), .Dark)
+            v.space()
+            let label = if s.zone.is_catalog() {
+                text(s, "String_BigPictureDetailsBtn")
+            } else if game.status == .NotInstalled {
+                text(s, "String_BigPictureInstallBtn")
+            } else {
+                text(s, "String_BigPicturePlayBtn")
+            }
+            ui.kit.button(
+                mut v, "hero-play", label,
+                ui.kit.ButtonStyle { kind: .Primary, size: .Lg }, .Dark,
+                .Nav(.Confirm),
+            )
+        }
+    }
+}
+
+priv fn top_tabs(mut v: ui.View<Msg>, s: State) {
+    let t = ui.Theme.dark()
+    v.row("top-tabs", ui.Box { gap: 10.0 }) { mut v =>
+        let zones: Vec<bluestar.core.bigpicture.FocusZone> = [.Recent, .Installed, .PopularNew, .Catalog]
+        for zone in zones {
+            let active = s.zone == zone
+            let style = v.style(ui.Style {
+                radius: card_radius(s)
+                bg: .Some(if active { s.theme.surface } else { s.theme.bg })
+                border_w: if active { 2.0 } else { 1.0 }
+                border: .Some(if active { s.theme.primary } else { t.border })
+                pad: ui.Insets.all(10.0)
+            })
+            v.col("tab-${zone.name()}", ui.Box { style: style }) { mut v =>
+                v.on_click(.SelectZone(zone))
+                v.text(
+                    "tab-label",
+                    text(s, zone_title_key(zone)),
+                    v.style(ui.Style {
+                        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+                        color: .Some(if active { s.theme.primary } else { t.muted })
+                    }),
+                )
+            }
+        }
+    }
+}
+
+priv fn action_row(mut v: ui.View<Msg>, s: State, index: u64, label: str, desc: str, focused: bool) {
+    let t = ui.Theme.dark()
+    let style = v.style(ui.Style {
+        radius: card_radius(s), bg: .Some(s.theme.surface)
+        border_w: if focused { 3.0 } else { 1.0 }
+        border: .Some(if focused { s.theme.primary } else { t.border })
+        pad: ui.Insets.all(12.0)
+    })
+    v.col("action-${index}", ui.Box { gap: 4.0, style: style }) { mut v =>
+        v.on_click(.ActionClick(index))
+        v.text("action-label", label, v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }))
+        if desc.len() > 0 {
+            v.text("action-desc", desc, v.style(ui.Style { color: .Some(t.muted) }))
+        }
+    }
+}
+
+priv fn overlay_content(mut v: ui.View<Msg>, s: State) {
+    let t = ui.Theme.dark()
+    let panel = v.style(ui.Style {
+        radius: card_radius(s) * 1.33, bg: .Some(s.theme.surface)
+        border_w: 1.0, border: .Some(t.border)
+        pad: ui.Insets.all(20.0)
+    })
+    v.col("overlay", ui.Box { gap: 12.0, style: panel }) { mut v =>
+        match s.overlay {
+            .InstanceDrawer => {
+                v.text("overlay-title", text(s, "String_BigPictureDrawerTitle"), v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) }))
+                v.text("overlay-subtitle", selected(s).name.clone(), v.style(ui.Style { color: .Some(t.muted) }))
+                let ids = drawer_action_ids()
+                for i in 0..ids.len() {
+                    action_row(mut v, s, i, text(s, drawer_action_key(s, ids[i].clone())), "", i == s.drawer_index)
+                }
+            }
+            .ExploreFilterDrawer => {
+                v.text("overlay-title", text(s, "String_BigPictureExploreFiltersTitle"), v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) }))
+                let labels = filter_label_keys()
+                for i in 0..labels.len() {
+                    let checked = i + 1 < labels.len() && (s.filter_mask & (1u64 << i)) != 0
+                    let mark = if checked { "[x] " } else { "[ ] " }
+                    action_row(mut v, s, i, "${mark}${text(s, labels[i].clone())}", "", i == s.filter_index)
+                }
+            }
+            .CatalogSheet => {
+                v.text("overlay-title", selected(s).name.clone(), v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_SEMIBOLD) }))
+                v.text("overlay-subtitle", text(s, status_key(selected(s).status)), v.style(ui.Style { color: .Some(t.muted) }))
+                let ids = sheet_action_ids(s)
+                for i in 0..ids.len() {
+                    action_row(mut v, s, i, text(s, sheet_action_key(ids[i].clone())), "", i == s.sheet_index)
+                }
+            }
+            .VirtualKeyboard => {
+                v.text("overlay-title", text(s, "String_BigPictureOskTitle"), v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) }))
+                let buffer = if s.osk_buffer.len() > 0 {
+                    s.osk_buffer.clone()
+                } else {
+                    text(s, "String_BigPictureOskPlaceholder")
+                }
+                v.text("osk-buffer", buffer, v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(s.theme.primary) }))
+                for r in 0..4u64 {
+                    v.row("osk-row-${r}", ui.Box { gap: 8.0 }) { mut v =>
+                        for c in 0..10u64 {
+                            let focused = s.osk_row == r && s.osk_col == c
+                            let key_style = v.style(ui.Style {
+                                radius: card_radius(s)
+                                bg: .Some(if focused { s.theme.primary } else { s.theme.bg })
+                                border_w: if focused { 3.0 } else { 1.0 }
+                                border: .Some(if focused { s.theme.secondary } else { t.border })
+                                pad: ui.Insets.all(10.0)
+                            })
+                            v.col("osk-key-${r}-${c}", ui.Box { w: .Fixed { pt: 64.0 }, style: key_style }) { mut v =>
+                                v.on_click(.OskKey(r, c))
+                                v.text("osk-key-label", osk_label(s, r, c), v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }))
+                            }
+                        }
+                    }
+                }
+            }
+            .PowerMenu => {
+                v.text("overlay-title", text(s, "String_BigPicturePowerMenuTitle"), v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) }))
+                if s.shutdown_confirm {
+                    v.text("power-confirm-title", text(s, "String_BigPicturePowerShutdownConfirm"), v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD) }))
+                    v.text("power-confirm-desc", text(s, "String_BigPicturePowerShutdownHoldDesc"), v.style(ui.Style { color: .Some(t.muted) }))
+                    let prompt_key = if s.input_mode == .Gamepad {
+                        "String_BigPictureHoldConfirmXbox"
+                    } else {
+                        "String_BigPictureHoldConfirmMouseKey"
+                    }
+                    v.text("power-hold-prompt", text(s, prompt_key), v.style(ui.Style { color: .Some(s.theme.secondary) }))
+                    v.text("power-hold-progress", "${hold_percent(s)}%", v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD), color: .Some(s.theme.primary) }))
+                    v.text("power-hold-cancel", text(s, "String_BigPictureHoldCancel"), v.style(ui.Style { color: .Some(t.muted) }))
+                } else {
+                    let ids = power_action_ids()
+                    for i in 0..ids.len() {
+                        action_row(
+                            mut v, s, i,
+                            text(s, power_action_key(ids[i].clone())),
+                            text(s, power_action_desc_key(ids[i].clone())),
+                            i == s.power_index,
+                        )
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+priv fn layout_body(mut v: ui.View<Msg>, s: State) {
+    let t = ui.Theme.dark()
+    match s.layout {
+        .Horizon => {
+            // Hero stage + morph shelf + every section, dual rings.
+            v.scroll("sections-scroll", ui.Box { h: .Fill }) { mut v =>
+                v.col("horizon", ui.Box { gap: 18.0 }) { mut v =>
+                    hero(mut v, s, 200.0)
+                    section_block(mut v, s, .Recent, 150.0, 90.0)
+                    section_block(mut v, s, .Installed, 130.0, 78.0)
+                    section_block(mut v, s, .PopularNew, 150.0, 90.0)
+                    section_block(mut v, s, .Catalog, 130.0, 78.0)
+                }
+            }
+        }
+        .Steam => {
+            // Editorial hero with a single vertical ring of the zone.
+            v.row("steam", ui.Box { h: .Fill, gap: 20.0 }) { mut v =>
+                v.col("editorial", ui.Box { gap: 14.0 }) { mut v =>
+                    hero(mut v, s, 300.0)
+                    v.text("steam-section", text(s, zone_title_key(s.zone)), v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(s.theme.primary) }))
+                }
+                v.col("ring", ui.Box { w: .Fixed { pt: 320.0 }, gap: 8.0 }) { mut v =>
+                    for i in 0..zone_count(s.zone) {
+                        let game = item_at(s.zone, i)
+                        let focused = focus_of(s, s.zone).index == i
+                        let style = v.style(ui.Style {
+                            radius: card_radius(s), bg: .Some(s.theme.surface)
+                            border_w: if focused { 3.0 } else { 1.0 }
+                            border: .Some(if focused { s.theme.primary } else { t.border })
+                            pad: ui.Insets.all(10.0)
+                        })
+                        v.col("ring-item-${i}", ui.Box { style: style }) { mut v =>
+                            v.on_click(.Select(s.zone, i))
+                            v.text("ring-name", game.name.clone(), v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }))
+                            v.text("ring-status", text(s, status_key(game.status)), v.style(ui.Style { color: .Some(t.muted) }))
+                        }
+                    }
+                }
+            }
+        }
+        .Inline => {
+            // No hero stage: the active shelf expands in place with
+            // names/status, other sections stay compact.
+            v.scroll("sections-scroll", ui.Box { h: .Fill }) { mut v =>
+                v.col("inline", ui.Box { gap: 18.0 }) { mut v =>
+                    v.row("inline-selected", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                        v.text("inline-name", selected(s).name.clone(), v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD) }))
+                        ui.kit.badge(mut v, "inline-status", text(s, status_key(selected(s).status)), status_tone(selected(s).status), .Dark)
+                    }
+                    section_block(mut v, s, .Recent, 160.0, 96.0)
+                    section_block(mut v, s, .Installed, 140.0, 84.0)
+                    section_block(mut v, s, .PopularNew, 160.0, 96.0)
+                    section_block(mut v, s, .Catalog, 140.0, 84.0)
+                }
+            }
+        }
+        .Spotlight => {
+            // Minimal single ring, no top tabs, bottom-sheet overlays.
+            v.col("spotlight", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
+                v.text("spotlight-section", text(s, zone_title_key(s.zone)), v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(t.muted) }))
+                hero(mut v, s, 240.0)
+                v.row("spotlight-ring", ui.Box { gap: 12.0 }) { mut v =>
+                    for i in 0..zone_count(s.zone) {
+                        tile(mut v, s, s.zone, i, 110.0, 66.0, false)
+                    }
+                }
+            }
+        }
+        .Dock => {
+            // Hero stage over a console dock of the active zone.
+            v.col("dock-layout", ui.Box { h: .Fill, gap: 16.0 }) { mut v =>
+                hero(mut v, s, 280.0)
+                v.row("dock-sections", ui.Box { gap: 16.0 }) { mut v =>
+                    let zones: Vec<bluestar.core.bigpicture.FocusZone> = [.Recent, .Installed, .PopularNew, .Catalog]
+                    for zone in zones {
+                        v.text(
+                            "dock-section-${zone.name()}",
+                            text(s, zone_title_key(zone)),
+                            v.style(ui.Style { color: .Some(if s.zone == zone { s.theme.primary } else { t.muted }) }),
+                        )
+                    }
+                }
+                v.space()
+                let dock_style = v.style(ui.Style {
+                    radius: card_radius(s) * 1.33, bg: .Some(s.theme.surface)
+                    border_w: 1.0, border: .Some(t.border)
+                    pad: ui.Insets.all(14.0)
+                })
+                v.row("dock", ui.Box { gap: 12.0, style: dock_style }) { mut v =>
+                    for i in 0..zone_count(s.zone) {
+                        tile(mut v, s, s.zone, i, 120.0, 72.0, true)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    // Keyboard: arrows/Enter/Esc/Tab enter through the same core
+    // Input.action table the gamepad uses.
+    v.key(ui.KeyIn.Left, ui.Mods {}, .Button(.ArrowLeft))
+    v.key(ui.KeyIn.Right, ui.Mods {}, .Button(.ArrowRight))
+    v.key(ui.KeyIn.Up, ui.Mods {}, .Button(.ArrowUp))
+    v.key(ui.KeyIn.Down, ui.Mods {}, .Button(.ArrowDown))
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .Button(.Enter))
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Button(.Escape))
+    v.key(ui.KeyIn.Tab, ui.Mods {}, .Button(.Tab))
+    v.key(ui.KeyIn.Tab, ui.Mods { shift: true }, .Button(.ShiftTab))
+    if s.overlay == .VirtualKeyboard {
+        // Physical typing into the OSK buffer.
+        for code in 97..123u64 {
+            v.key(ui.KeyIn.Char { ch: code.to_u32() }, ui.Mods {}, .TypeChar(code))
+        }
+        for code in 48..58u64 {
+            v.key(ui.KeyIn.Char { ch: code.to_u32() }, ui.Mods {}, .TypeChar(code))
+        }
+        v.key(ui.KeyIn.Char { ch: 32 }, ui.Mods {}, .TypeChar(32))
+        v.key(ui.KeyIn.Backspace, ui.Mods {}, .OskBackspace)
+    } else if s.overlay == .None {
+        // Unified keyboard shortcuts from the hints: X drawer, Y
+        // keyboard, Q/E jump block, D activity; other letters start
+        // a physical search.
+        v.key(ui.KeyIn.Char { ch: 120 }, ui.Mods {}, .Pad(.X))
+        v.key(ui.KeyIn.Char { ch: 121 }, ui.Mods {}, .Pad(.Y))
+        v.key(ui.KeyIn.Char { ch: 113 }, ui.Mods {}, .Pad(.Lb))
+        v.key(ui.KeyIn.Char { ch: 101 }, ui.Mods {}, .Pad(.Rb))
+        v.key(ui.KeyIn.Char { ch: 100 }, ui.Mods {}, .Pad(.Back))
+        for code in 97..123u64 {
+            if code != 120 && code != 121 && code != 113 && code != 101 && code != 100 {
+                v.key(ui.KeyIn.Char { ch: code.to_u32() }, ui.Mods {}, .TypeChar(code))
+            }
+        }
+    }
+    v.col("root", ui.Box { h: .Fill, gap: 14.0, style: v.style(ui.Style { bg: .Some(s.theme.bg), pad: ui.Insets.all(28.0) }) }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
+            v.text("layout-name", text(s, layout_name_key(s.layout)), v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) }))
+            v.text("zone-name", text(s, zone_title_key(s.zone)), v.style(ui.Style { color: .Some(s.theme.primary) }))
+            v.space()
+            v.text(
+                "input-mode",
+                if s.input_mode == .Gamepad { "Gamepad" } else { "Keyboard" },
+                v.style(ui.Style { color: .Some(t.muted) }),
+            )
+        }
+        if s.layout.shows_top_jump_tabs() {
+            top_tabs(mut v, s)
+        }
+        if s.activity_open {
+            let style = v.style(ui.Style {
+                radius: card_radius(s), bg: .Some(s.theme.surface)
+                border_w: 1.0, border: .Some(t.border)
+                pad: ui.Insets.all(14.0)
+            })
+            v.col("activity", ui.Box { gap: 6.0, style: style }) { mut v =>
+                v.text("activity-title", text(s, "String_BigPictureActivityTitle"), v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD) }))
+                v.text("activity-empty", text(s, "String_BigPictureDownloadsEmptyTitle"), v.style(ui.Style { color: .Some(t.muted) }))
+            }
+        }
+        // Overlay placement follows the layout capabilities: right
+        // drawer (Horizon/Dock), bottom sheet (Spotlight), centre
+        // modal (Steam/Inline); OSK and power are always modal.
+        let drawer_like = s.overlay == .InstanceDrawer
+            || s.overlay == .ExploreFilterDrawer
+            || s.overlay == .CatalogSheet
+        if s.overlay != .None && drawer_like && s.layout.uses_right_drawer() {
+            v.row("body", ui.Box { h: .Fill, gap: 18.0 }) { mut v =>
+                v.col("body-main", ui.Box { h: .Fill }) { mut v =>
+                    layout_body(mut v, s)
+                }
+                v.col("drawer", ui.Box { w: .Fixed { pt: 360.0 } }) { mut v =>
+                    overlay_content(mut v, s)
+                }
+            }
+        } else if s.overlay != .None && drawer_like && s.layout.uses_bottom_sheet() {
+            v.col("body", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+                layout_body(mut v, s)
+                v.col("sheet", ui.Box {}) { mut v =>
+                    overlay_content(mut v, s)
+                }
+            }
+        } else if s.overlay != .None {
+            v.col("body", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+                layout_body(mut v, s)
+                v.col("modal", ui.Box { style: v.style(ui.Style { pad: ui.Insets.all(24.0) }) }) { mut v =>
+                    overlay_content(mut v, s)
+                }
+            }
+        } else {
+            v.col("body", ui.Box { h: .Fill }) { mut v =>
+                layout_body(mut v, s)
+            }
+        }
+        v.row("hints", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.text(
+                "hint-keys",
+                if s.input_mode == .Gamepad { "A · B · X · Y · LB/RB · Start" } else { "Enter · Esc · X · Y · Tab · Q/E" },
+                v.style(ui.Style { color: .Some(s.theme.secondary) }),
+            )
+            v.text("hints-text", hints_text(s), v.style(ui.Style { color: .Some(t.muted) }))
+        }
+    }
+}
+
+/// Standalone BigPicture window for the coordinator to wire; not
+/// called from `bluestar.main`. Real-window rendering is unverified
+/// here (headless FakeShell tests only).
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        ui.run("BlueStar Big Picture", 1280.0, 800.0, new_state(), draw, on)
+    }
+}
+
+priv fn opened(s: State, mut shell: ui.FakeShell) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(512, 1280.0, 800.0)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    w
+}
+
+priv fn send(mut w: ui.Scene<Msg>, mut s: State, msg: Msg) {
+    ui.dispatch_with(mut w, mut s, msg, draw, on)
+}
+
+test "bigpicture ui: every layout renders headless with its marker" {
+    let layouts: Vec<str> = ["horizon", "steam", "inline", "spotlight", "dock"]
+    let names: Vec<str> = [
+        "Horizon Morph", "Steam Editorial", "Morph En Sitio",
+        "Spotlight Minimal", "Consola Dock",
+    ]
+    for i in 0..5u64 {
+        let s = state_with(layouts[i].clone(), .Es, "classic", false, .Keyboard)
+        let shell = ui.FakeShell {}
+        let w = opened(s, mut shell)
+        assert w.a11y.speak(ui.key("root").child("head").child("layout-name")) == "${names[i]}, text"
+        assert w.slab.v.decl.len() > 25
+    }
+    // Top jump tabs exist on Horizon/Steam/Inline only.
+    let horizon = state_with("horizon", .Es, "classic", false, .Keyboard)
+    let shell = ui.FakeShell {}
+    let w = opened(horizon, mut shell)
+    assert w.a11y.speak(
+        ui.key("root").child("top-tabs").child("tab-Recent").child("tab-label"),
+    ) == "Recientes, text"
+    assert bluestar.core.bigpicture.Layout.Spotlight.shows_top_jump_tabs() == false
+    assert bluestar.core.bigpicture.Layout.Dock.shows_top_jump_tabs() == false
+    assert bluestar.core.bigpicture.Layout.Horizon.uses_right_drawer()
+    assert bluestar.core.bigpicture.Layout.Steam.uses_center_modal()
+    assert bluestar.core.bigpicture.Layout.Spotlight.uses_bottom_sheet()
+}
+
+test "bigpicture ui: navigation moves focus, crosses zones and jumps" {
+    let s = new_state()
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    send(mut w, mut s, .Nav(.MoveRight))
+    assert s.zone == .Recent && s.focus_recent.index == 1
+    // Down at the shelf edge crosses into Installed.
+    send(mut w, mut s, .Nav(.MoveDown))
+    assert s.zone == .Installed
+    send(mut w, mut s, .Nav(.MoveDown))
+    assert s.focus_installed.index == 5
+    // Down from the last installed row crosses into PopularNew.
+    send(mut w, mut s, .Nav(.MoveDown))
+    assert s.zone == .PopularNew
+    send(mut w, mut s, .Nav(.MoveUp))
+    assert s.zone == .Installed
+    // LB/RB jump zones with wrap.
+    send(mut w, mut s, .Pad(.Rb))
+    assert s.zone == .PopularNew && s.input_mode == .Gamepad
+    send(mut w, mut s, .Pad(.Rb))
+    assert s.zone == .Catalog
+    send(mut w, mut s, .Pad(.Rb))
+    assert s.zone == .Recent
+    send(mut w, mut s, .Pad(.Lb))
+    assert s.zone == .Catalog
+    // Keyboard input flips the hint mode back.
+    send(mut w, mut s, .Button(.ArrowRight))
+    assert s.input_mode == .Keyboard && s.focus_catalog.index == 1
+    send(mut w, mut s, .Button(.ShiftTab))
+    assert s.zone == .PopularNew
+    // Click select sets zone and focus together.
+    send(mut w, mut s, .Select(.Installed, 3))
+    assert s.zone == .Installed && s.focus_installed.index == 3
+    send(mut w, mut s, .SelectLayout(.Dock))
+    assert s.layout == .Dock && s.zone == .Installed
+}
+
+test "bigpicture ui: confirm launches, stops, installs or opens the sheet" {
+    let s = new_state()
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    send(mut w, mut s, .Nav(.Confirm))
+    assert s.last_effect == .Launched("Spacewar")
+    send(mut w, mut s, .Select(.Installed, 4))
+    send(mut w, mut s, .Nav(.Confirm))
+    assert s.last_effect == .Stopped("Baldur's Gate 3")
+    send(mut w, mut s, .Select(.Installed, 6))
+    send(mut w, mut s, .Nav(.Confirm))
+    assert s.last_effect == .InstallRequested("Hollow Knight")
+    // Downloading games do nothing on confirm.
+    send(mut w, mut s, .Select(.Recent, 2))
+    send(mut w, mut s, .Nav(.Confirm))
+    assert s.last_effect == .None
+    // Catalog confirm opens the sheet; install is a host effect.
+    send(mut w, mut s, .Select(.Catalog, 1))
+    send(mut w, mut s, .Nav(.Confirm))
+    assert s.overlay == .CatalogSheet
+    send(mut w, mut s, .Nav(.Confirm))
+    assert s.overlay == .None && s.last_effect == .SheetAction("install_now")
+    // In-library sheet can jump focus back to the owned copy.
+    send(mut w, mut s, .Select(.Catalog, 0))
+    send(mut w, mut s, .Nav(.Confirm))
+    send(mut w, mut s, .Nav(.MoveDown))
+    send(mut w, mut s, .Nav(.Confirm))
+    assert s.last_effect == .SheetAction("view_in_library")
+    assert s.zone == .Installed && s.focus_installed.index == 1
+}
+
+test "bigpicture ui: drawer, filter drawer and activity" {
+    let s = new_state()
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    // X on an owned zone opens the instance drawer; up wraps.
+    send(mut w, mut s, .Pad(.X))
+    assert s.overlay == .InstanceDrawer && s.drawer_index == 0
+    send(mut w, mut s, .Nav(.MoveUp))
+    assert s.drawer_index == 5
+    send(mut w, mut s, .Nav(.Confirm))
+    assert s.overlay == .None && s.last_effect == .DrawerAction("desktop")
+    // Drawer play launches through the same primary path.
+    send(mut w, mut s, .Pad(.X))
+    send(mut w, mut s, .Nav(.Confirm))
+    assert s.last_effect == .Launched("Spacewar")
+    // X on a catalog zone opens the explore filters instead.
+    send(mut w, mut s, .SelectZone(.PopularNew))
+    send(mut w, mut s, .Pad(.X))
+    assert s.overlay == .ExploreFilterDrawer
+    send(mut w, mut s, .Nav(.Confirm))
+    assert s.filter_mask == 1 && s.last_effect == .FiltersChanged(1)
+    send(mut w, mut s, .Nav(.MoveDown))
+    send(mut w, mut s, .Nav(.Confirm))
+    assert s.filter_mask == 3
+    send(mut w, mut s, .ActionClick(8))
+    assert s.filter_mask == 0
+    send(mut w, mut s, .Nav(.Back))
+    assert s.overlay == .None
+    // Back button toggles activity; B closes it before opening power.
+    send(mut w, mut s, .Pad(.Back))
+    assert s.activity_open
+    send(mut w, mut s, .Pad(.B))
+    assert !s.activity_open && s.overlay == .None
+    send(mut w, mut s, .Pad(.B))
+    assert s.overlay == .PowerMenu
+}
+
+test "bigpicture ui: on-screen keyboard types, edits and searches" {
+    let s = new_state()
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    send(mut w, mut s, .Pad(.Y))
+    assert s.overlay == .VirtualKeyboard && s.osk_row == 1 && s.osk_col == 0
+    // Wrap around both axes.
+    send(mut w, mut s, .Nav(.MoveUp))
+    assert s.osk_row == 0
+    send(mut w, mut s, .Nav(.MoveUp))
+    assert s.osk_row == 3
+    send(mut w, mut s, .Nav(.MoveLeft))
+    assert s.osk_col == 9
+    send(mut w, mut s, .CloseOverlay)
+    send(mut w, mut s, .Pad(.Y))
+    // Type "hi" with d-pad + A: H is row 2 col 5, I is row 1 col 7.
+    send(mut w, mut s, .Nav(.MoveDown))
+    for _ in 0..5u64 { send(mut w, mut s, .Nav(.MoveRight)) }
+    send(mut w, mut s, .Pad(.A))
+    assert s.osk_buffer == "h"
+    send(mut w, mut s, .Nav(.MoveUp))
+    send(mut w, mut s, .Nav(.MoveRight))
+    send(mut w, mut s, .Nav(.MoveRight))
+    send(mut w, mut s, .Pad(.A))
+    assert s.osk_buffer == "hi"
+    // Y spaces once, never twice in a row; X backspaces.
+    send(mut w, mut s, .Pad(.Y))
+    assert s.osk_buffer == "hi "
+    send(mut w, mut s, .Pad(.Y))
+    assert s.osk_buffer == "hi "
+    send(mut w, mut s, .Pad(.X))
+    assert s.osk_buffer == "hi"
+    // Clear key (row 3, col 8) empties the buffer.
+    send(mut w, mut s, .OskKey(3, 8))
+    assert s.osk_buffer == ""
+    // Physical typing appends lowercased; Search trims and submits.
+    send(mut w, mut s, .TypeChar(65))
+    send(mut w, mut s, .TypeChar(98))
+    send(mut w, mut s, .TypeChar(32))
+    assert s.osk_buffer == "ab "
+    send(mut w, mut s, .OskKey(3, 9))
+    assert s.overlay == .None
+    assert s.search_term == "ab"
+    assert s.last_effect == .SearchSubmitted("ab")
+    // Reopening seeds the buffer from the term; Start submits.
+    send(mut w, mut s, .Pad(.Y))
+    assert s.osk_buffer == "ab" && s.osk_row == 1 && s.osk_col == 0
+    send(mut w, mut s, .Pad(.B))
+    assert s.overlay == .None
+    // Space on an empty buffer is a no-op.
+    s.search_term = ""
+    send(mut w, mut s, .Pad(.Y))
+    send(mut w, mut s, .Pad(.Y))
+    assert s.osk_buffer == ""
+}
+
+test "bigpicture ui: power menu, hold to shut down, drain and cancel" {
+    let s = new_state()
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    send(mut w, mut s, .Pad(.Start))
+    assert s.overlay == .PowerMenu && s.power_index == 0
+    send(mut w, mut s, .Nav(.MoveUp))
+    assert s.power_index == 3
+    // Shutdown arms the confirm instead of firing.
+    send(mut w, mut s, .Nav(.Confirm))
+    assert s.shutdown_confirm && s.last_effect == .None
+    // Hold half the time, release, watch it drain to zero.
+    send(mut w, mut s, .Pad(.A))
+    assert s.hold_active
+    send(mut w, mut s, .StepHold(750))
+    assert hold_percent(s) == 50
+    send(mut w, mut s, .PadReleased(.A))
+    assert !s.hold_active
+    send(mut w, mut s, .StepHold(175))
+    assert hold_percent(s) == 0
+    // Full hold fires the host effect and closes everything.
+    send(mut w, mut s, .Pad(.A))
+    send(mut w, mut s, .StepHold(1500))
+    assert s.last_effect == .ShutdownPc
+    assert s.overlay == .None && !s.shutdown_confirm && hold_percent(s) == 0
+    // B cancels the confirm back to the list, Start closes the menu.
+    send(mut w, mut s, .Pad(.Start))
+    send(mut w, mut s, .ActionClick(3))
+    assert s.shutdown_confirm
+    send(mut w, mut s, .Pad(.B))
+    assert !s.shutdown_confirm && s.overlay == .PowerMenu && s.power_index == 3
+    send(mut w, mut s, .Pad(.Start))
+    assert s.overlay == .None
+    // Settings and exit are host effects; back just closes.
+    send(mut w, mut s, .Pad(.Start))
+    send(mut w, mut s, .ActionClick(1))
+    assert s.last_effect == .OpenSettings && s.overlay == .None
+    send(mut w, mut s, .Pad(.Start))
+    send(mut w, mut s, .ActionClick(2))
+    assert s.last_effect == .ExitBigPicture && s.overlay == .None
+    send(mut w, mut s, .Pad(.Start))
+    send(mut w, mut s, .ActionClick(0))
+    assert s.last_effect == .None && s.overlay == .None
+}
+
+test "bigpicture ui: hints and labels localize in es and en" {
+    let es = state_with("horizon", .Es, "classic", false, .Gamepad)
+    let en = state_with("horizon", .En, "classic", false, .Gamepad)
+    assert hints_text(es) == "Cruceta / Flechas navegar · A / Enter jugar · X detalles · Y cuadrícula/carrusel · LB/RB pestañas · Start menú · B / Esc salir"
+    assert hints_text(en) == "D-Pad / Arrows navigate · A / Enter play · X details · Y grid/shelf · LB/RB tabs · Start menu · B / Esc exit"
+    assert text(es, "String_BigPictureSecRecent") == "Recientes"
+    assert text(en, "String_BigPictureSecRecent") == "Recent"
+    assert text(es, "String_BigPicturePowerShutdown") == "Apagar PC"
+    assert text(en, "String_BigPicturePowerShutdown") == "Shut Down PC"
+    assert text(es, "String_BigPictureOskSearch") == "Buscar"
+    assert text(en, "String_BigPictureOskSearch") == "Search"
+    // Overlay hints switch with the overlay.
+    let s = state_with("horizon", .Es, "classic", false, .Gamepad)
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    send(mut w, mut s, .Pad(.Y))
+    assert hints_key(s) == "String_BigPictureHintsOsk"
+    // OutlineText mangles non-ASCII in speak(), so assert the string
+    // itself here and use speak() on the ASCII power title below.
+    assert text(s, "String_BigPictureOskTitle") == "Búsqueda con mando"
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert w.slab.v.decl.len() > 40
+    send(mut w, mut s, .CloseOverlay)
+    send(mut w, mut s, .Pad(.Start))
+    assert hints_key(s) == "String_BigPictureHintsPower"
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert w.a11y.speak(
+        ui.key("root").child("body").child("modal").child("overlay").child("overlay-title"),
+    ) == "Sistema y apagado, text"
+    send(mut w, mut s, .SetLanguage(.En))
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert w.a11y.speak(
+        ui.key("root").child("body").child("modal").child("overlay").child("overlay-title"),
+    ) == "Power & System, text"
+}
+
+test "bigpicture ui: theme resolves classic and BLU styles through the gate" {
+    let classic = resolve_theme("classic", false)
+    assert classic.style_id == "classic"
+    assert classic.background_hex == "#0B0B0E"
+    assert classic.primary_hex == "#1B90FF"
+    assert classic.secondary_hex == "#14B8A6"
+    assert classic.radius == 1.0
+    let neon = resolve_theme("neon", true)
+    assert neon.style_id == "neon"
+    assert neon.primary_hex == "#FF28D2"
+    assert neon.secondary_hex == "#00EBFF"
+    assert neon.radius == 1.2
+    // Non-members and unknown ids fall back to the free classic.
+    assert resolve_theme("neon", false).style_id == "classic"
+    assert resolve_theme("from-the-future", true).style_id == "classic"
+    let (r, g, b) = hex_rgb("#1B90FF")
+    assert r == 27u8 && g == 144u8 && b == 255u8
+    let (r2, g2, b2) = hex_rgb("nope")
+    assert r2 == 0u8 && g2 == 0u8 && b2 == 0u8
+    // SetStyle by catalog index re-resolves the state theme.
+    let s = new_state()
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    send(mut w, mut s, .SetStyle(7, true))
+    assert s.style_id == "neon" && s.theme.primary_hex == "#FF28D2"
+    send(mut w, mut s, .SetStyle(7, false))
+    assert s.theme.style_id == "classic"
+}
+
+test "bigpicture ui: fake shell click, enter and tab drive the state" {
+    let s = new_state()
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    let tile_id = ui.key("root").child("body").child("sections-scroll")
+        .child("horizon").child("section-Recent").child("section-tiles")
+        .child("tile-Recent-1")
+    w.input_with(mut s, .Activate { id: tile_id }, draw, on)
+    assert s.zone == .Recent && s.focus_recent.index == 1
+    w.input_with(mut s, .Key { key: ui.KeyIn.Enter }, draw, on)
+    assert s.last_effect == .Launched("Portal 2")
+    w.input_with(mut s, .Key { key: ui.KeyIn.Tab }, draw, on)
+    assert s.zone == .Installed
+    w.input_with(mut s, .Key { key: ui.KeyIn.Escape }, draw, on)
+    assert s.overlay == .PowerMenu
+    w.input_with(mut s, .Key { key: ui.KeyIn.Escape }, draw, on)
+    assert s.overlay == .None
+}
+
+test "bigpicture ui: physical gamepad events map to messages" {
+    // Every conceptual button round-trips from the physical layer.
+    assert pad_button(.A) == .Some(.A)
+    assert pad_button(.LeftShoulder) == .Some(.Lb)
+    assert pad_button(.DPadDown) == .Some(.DpadDown)
+    // Triggers and Guide have no direct UI action.
+    assert pad_button(.LeftTrigger) == .None
+    assert pad_button(.Guide) == .None
+    assert msg_for_event(.Pressed { button: .Y, repeat: false }) == .Some(.Pad(.Y))
+    assert msg_for_event(.Pressed { button: .DPadRight, repeat: true })
+        == .Some(.Pad(.DpadRight))
+    assert msg_for_event(.Pressed { button: .RightTrigger, repeat: false }) == .None
+    assert msg_for_event(.Released { button: .A }) == .Some(.PadReleased(.A))
+    assert msg_for_event(.Activity) == .Some(.SetInputMode(.Gamepad))
+    assert msg_for_event(.ConnectionChanged { connected: true })
+        == .Some(.SetInputMode(.Gamepad))
+    assert msg_for_event(.ConnectionChanged { connected: false })
+        == .Some(.SetInputMode(.Keyboard))
+    assert msg_for_event(.HoldProgress { progress: 0.5 }) == .None
+    assert msg_for_event(.HoldCompleted) == .Some(.OpenOverlay(.PowerMenu))
+    // End to end: a physical Start press opens the power menu and a
+    // physical A release is what drains an armed shutdown hold.
+    let s = new_state()
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    match msg_for_event(.Pressed { button: .Start, repeat: false }) {
+        .Some(msg) => send(mut w, mut s, msg)
+        .None => assert false
+    }
+    assert s.overlay == .PowerMenu && s.input_mode == .Gamepad
+}

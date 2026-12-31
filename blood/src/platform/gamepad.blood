@@ -1,0 +1,1803 @@
+/// Physical gamepad layer: the Blood counterpart of the .NET
+/// `IGamepadInputService` contract and `GamepadInputService` behavior.
+///
+/// Three layers, deliberately separable so each is testable on its own:
+///
+/// 1. A pure state machine (`StateMachine`) fed with merged `RawState`
+///    snapshots and a millisecond clock. It reproduces the .NET numbers
+///    exactly: stick engage deadzone 18000 with release hysteresis at
+///    12500, trigger threshold 140/255, key repeat only for d-pad and
+///    triggers (first repeat after 310 ms, then every 155 ms), input
+///    activity throttled to one event per 120 ms, and the Back/Guide
+///    hold-to-open-BigPicture gesture (1000 ms charge, 320 ms drain,
+///    progress reported in steps of at least 0.015). Disconnecting
+///    releases every held button.
+/// 2. Linux evdev: enumeration from sysfs (`/sys/class/input/event*/`)
+///    plus non-blocking reads from `/dev/input/event*`, with hotplug
+///    (`EvdevHub.refresh` / `EvdevHub.poll`). The .NET service is a
+///    no-op on Linux; this is the new Linux path. Several pads merge
+///    into one snapshot exactly like the .NET XInput merge (button
+///    masks OR-ed, the axis with the largest magnitude wins, triggers
+///    take the maximum).
+/// 3. Windows XInput over FFI (`poll_xinput`, slots 0..3 merged the
+///    same way). On non-Windows targets it reports `supported: false`
+///    and never touches the symbol.
+///
+/// Honest verification status: everything here is verified by fixture
+/// tests in this file (byte-exact `input_event` records, capability
+/// bitmaps, a fake sysfs tree over `MemFs`, state-machine timelines).
+/// There is no real gamepad in the build VM, so the following remain
+/// unverified until hardware is attached: a real evdev device node
+/// (including `/dev/input` permissions, usually the `input` group),
+/// real axis ranges from `EVIOCGABS` (this layer normalizes with
+/// caller-supplied ranges and the common defaults instead of issuing
+/// the ioctl), and the Windows XInput link/delay-load at runtime.
+/// WinMM (the .NET PlayStation/Nintendo fallback on Windows) is NOT
+/// ported: on Windows only XInput pads are seen, so a DualSense or
+/// Pro Controller without an XInput wrapper stays invisible there.
+/// Vibration, LED and battery are outside the .NET contract and are
+/// not implemented.
+namespace bluestar.platform.gamepad
+
+/// Buttons of the .NET contract, in contract order. `A` is the south
+/// face button, `B` east, `X` west, `Y` north (positional, so a
+/// Nintendo pad's labelled A/B land on `B`/`A` here, matching how the
+/// .NET WinMM mapping treats positions).
+@derive(Copy, Eq, Show)
+pub enum Button {
+    DPadUp
+    DPadDown
+    DPadLeft
+    DPadRight
+    A
+    B
+    X
+    Y
+    LeftShoulder
+    RightShoulder
+    Start
+    Back
+    LeftTrigger
+    RightTrigger
+    Guide
+}
+
+/// Every button, in contract order. Release-all and diagnostics walk
+/// this order so event sequences are deterministic (the .NET service
+/// releases in dictionary order).
+pub fn all_buttons() -> Vec<Button> {
+    [
+        .DPadUp, .DPadDown, .DPadLeft, .DPadRight, .A, .B, .X, .Y,
+        .LeftShoulder, .RightShoulder, .Start, .Back, .LeftTrigger,
+        .RightTrigger, .Guide,
+    ]
+}
+
+/// Position of a button in contract order (0..14); also its bit index
+/// in `RawState.buttons` and in the machine's held mask.
+pub fn Button.index(button: Button) -> u64 {
+    match button {
+        .DPadUp => 0
+        .DPadDown => 1
+        .DPadLeft => 2
+        .DPadRight => 3
+        .A => 4
+        .B => 5
+        .X => 6
+        .Y => 7
+        .LeftShoulder => 8
+        .RightShoulder => 9
+        .Start => 10
+        .Back => 11
+        .LeftTrigger => 12
+        .RightTrigger => 13
+        .Guide => 14
+    }
+}
+
+/// The button's bit in a button mask.
+pub fn Button.bit(button: Button) -> u32 {
+    1u32 << button.index().to_u32()
+}
+
+/// Only the d-pad and the triggers auto-repeat, as in .NET.
+pub fn Button.is_repeatable(button: Button) -> bool {
+    button is .DPadUp | .DPadDown | .DPadLeft | .DPadRight | .LeftTrigger | .RightTrigger
+}
+
+/// BigPicture raw input for this button, when it has one. `X`, `Y`,
+/// `Start`, `Back`, `Guide` and the triggers have no navigation
+/// input: they stay visible as `Button`s for the on-screen keyboard,
+/// power menu and the hold gesture instead.
+pub fn Button.input(button: Button) -> Option<bluestar.core.bigpicture.Input> {
+    match button {
+        .DPadUp => .Some(.DpadUp)
+        .DPadDown => .Some(.DpadDown)
+        .DPadLeft => .Some(.DpadLeft)
+        .DPadRight => .Some(.DpadRight)
+        .A => .Some(.ButtonSouth)
+        .B => .Some(.ButtonEast)
+        .LeftShoulder => .Some(.BumperLeft)
+        .RightShoulder => .Some(.BumperRight)
+        _ => .None
+    }
+}
+
+/// Navigation action for this button: d-pad moves, south confirms,
+/// east goes back, shoulders jump between zones. Everything else is
+/// `NavAction.None` (still delivered as a `Button` event).
+pub fn Button.nav_action(button: Button) -> bluestar.core.bigpicture.NavAction {
+    match button.input() {
+        .Some(input) => input.action()
+        .None => .None
+    }
+}
+
+/// Controller family, for button-hint artwork (`GamepadControllerType`).
+@derive(Copy, Eq, Show)
+pub enum ControllerType {
+    Generic
+    Xbox
+    PlayStation
+    Nintendo
+}
+
+/// Classifies a pad by USB vendor id, then by product name, mirroring
+/// the .NET `ClassifyController` name hints.
+pub fn classify_controller(vendor_id: u32, product_id: u32, name: str) -> ControllerType {
+    let _ = product_id
+    if vendor_id == 0x054c {
+        return .PlayStation
+    }
+    if vendor_id == 0x057e {
+        return .Nintendo
+    }
+    if vendor_id == 0x045e {
+        return .Xbox
+    }
+    let lower = std.text.ascii_lower_str(name)
+    for hint in ["dualsense", "dualshock", "wireless controller", "playstation", "ps5", "ps4"] {
+        if lower.contains(hint) {
+            return .PlayStation
+        }
+    }
+    for hint in ["pro controller", "joy-con", "nintendo"] {
+        if lower.contains(hint) {
+            return .Nintendo
+        }
+    }
+    for hint in ["xbox", "xinput"] {
+        if lower.contains(hint) {
+            return .Xbox
+        }
+    }
+    .Generic
+}
+
+/// One event from the state machine, mirroring the .NET events:
+/// `ButtonPressed` (with `repeat`), `ButtonReleased`,
+/// `InputActivityDetected`, `ConnectionChanged`,
+/// `ControllerTypeChanged`, `BigPictureHoldProgressChanged` (0..1)
+/// and `BigPictureHoldCompleted`.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    Pressed { button: Button, repeat: bool }
+    Released { button: Button }
+    Activity
+    ConnectionChanged { connected: bool }
+    ControllerTypeChanged { controller_type: ControllerType }
+    HoldProgress { progress: f64 }
+    HoldCompleted
+}
+
+/// A merged snapshot of every connected pad, in XInput units: stick
+/// axes -32768..32767 with Y up-positive, triggers 0..255. `buttons`
+/// is a mask of `Button.bit` for the digital buttons only; trigger
+/// and stick-direction buttons are derived by the state machine from
+/// the analog values, exactly as .NET derives them.
+@derive(Copy, Eq, Show)
+pub struct RawState {
+    pub buttons: u32
+    pub thumb_lx: i32
+    pub thumb_ly: i32
+    pub thumb_rx: i32
+    pub thumb_ry: i32
+    pub left_trigger: u32
+    pub right_trigger: u32
+}
+
+/// The idle snapshot: nothing pressed, sticks centred.
+pub fn RawState.empty() -> RawState {
+    RawState {
+        buttons: 0,
+        thumb_lx: 0,
+        thumb_ly: 0,
+        thumb_rx: 0,
+        thumb_ry: 0,
+        left_trigger: 0,
+        right_trigger: 0,
+    }
+}
+
+/// Whether a digital button bit is set in the snapshot. Trigger and
+/// stick-derived buttons are not in the mask; ask the machine
+/// (`StateMachine.is_down`) for those.
+pub fn RawState.is_down(raw: RawState, button: Button) -> bool {
+    raw.buttons & button.bit() != 0
+}
+
+/// A copy with one digital button set or cleared.
+pub fn RawState.with_button(raw: RawState, button: Button, down: bool) -> RawState {
+    let buttons = if down {
+        raw.buttons | button.bit()
+    } else {
+        raw.buttons & ~button.bit()
+    }
+    RawState { buttons: buttons, ..raw }
+}
+
+priv fn merge_axis(a: i32, b: i32) -> i32 {
+    let abs_a = if a < 0 { -a } else { a }
+    let abs_b = if b < 0 { -b } else { b }
+    if abs_b > abs_a { b } else { a }
+}
+
+/// Merges two pads the way .NET merges XInput slots: masks OR, each
+/// axis keeps the value with the larger magnitude, triggers keep the
+/// larger value.
+pub fn RawState.merge(a: RawState, b: RawState) -> RawState {
+    RawState {
+        buttons: a.buttons | b.buttons,
+        thumb_lx: merge_axis(a.thumb_lx, b.thumb_lx),
+        thumb_ly: merge_axis(a.thumb_ly, b.thumb_ly),
+        thumb_rx: merge_axis(a.thumb_rx, b.thumb_rx),
+        thumb_ry: merge_axis(a.thumb_ry, b.thumb_ry),
+        left_trigger: if b.left_trigger > a.left_trigger { b.left_trigger } else { a.left_trigger },
+        right_trigger: if b.right_trigger > a.right_trigger { b.right_trigger } else { a.right_trigger },
+    }
+}
+
+/// Merges any number of pads; an empty list is the idle snapshot.
+pub fn merge_raw_states(states: Vec<RawState>) -> RawState {
+    let merged = RawState.empty()
+    for state in states {
+        merged = merged.merge(state)
+    }
+    merged
+}
+
+/// Stick magnitude that engages a direction (`.NET ThumbEngageDeadzone`).
+pub const STICK_ENGAGE: i32 = 18000
+/// Stick magnitude below which an engaged direction releases
+/// (`.NET ThumbReleaseDeadzone`); the gap is the hysteresis.
+pub const STICK_RELEASE: i32 = 12500
+/// Trigger value that counts as pressed (`.NET TriggerThreshold`).
+pub const TRIGGER_THRESHOLD: u32 = 140
+/// Delay before the first repeat; .NET uses `RepeatDelayMs * 2`.
+pub const REPEAT_INITIAL_MS: i64 = 310
+/// Delay between repeats (`.NET RepeatDelayMs`).
+pub const REPEAT_MS: i64 = 155
+/// Minimum gap between `Activity` events (`.NET ActivityThrottleMs`).
+pub const ACTIVITY_THROTTLE_MS: i64 = 120
+/// Back/Guide hold time that completes the gesture
+/// (`.NET BigPictureHoldMs`).
+pub const HOLD_MS: i64 = 1000
+/// Time for hold progress to drain back to zero
+/// (`.NET BigPictureDrainMs`).
+pub const HOLD_DRAIN_MS: i64 = 320
+
+/// The pure .NET-equivalent state machine. Feed it merged snapshots
+/// at poll cadence (~60 Hz in .NET) with a monotonic millisecond
+/// clock; it answers with the events that snapshot produced. It owns
+/// no device and no thread, so timelines are fixture-testable.
+pub struct StateMachine {
+    priv held: u32
+    priv next_repeat_ms: [i64; 15]
+    priv connected: bool
+    priv controller_type: ControllerType
+    priv last_activity_ms: i64
+    priv was_hold_down: bool
+    priv hold_fired: bool
+    priv hold_progress: f64
+    priv last_hold_tick_ms: i64
+    priv last_reported_hold: f64
+}
+
+/// A fresh machine: disconnected, generic, nothing held.
+pub fn StateMachine.new() -> StateMachine {
+    StateMachine {
+        held: 0,
+        next_repeat_ms: [-1i64; 15],
+        connected: false,
+        controller_type: .Generic,
+        last_activity_ms: -1000000,
+        was_hold_down: false,
+        hold_fired: false,
+        hold_progress: 0.0,
+        last_hold_tick_ms: 0,
+        last_reported_hold: 0.0,
+    }
+}
+
+/// Whether at least one pad is connected, as last fed.
+pub fn StateMachine.is_connected(machine: StateMachine) -> bool {
+    machine.connected
+}
+
+/// The active controller family.
+pub fn StateMachine.controller_type(machine: StateMachine) -> ControllerType {
+    machine.controller_type
+}
+
+/// Whether a button is currently down, including stick-direction and
+/// trigger buttons (`.NET IsButtonDown`).
+pub fn StateMachine.is_down(machine: StateMachine, button: Button) -> bool {
+    machine.held & button.bit() != 0
+}
+
+/// Current hold charge, 0..1.
+pub fn StateMachine.hold_progress(machine: StateMachine) -> f64 {
+    machine.hold_progress
+}
+
+priv fn StateMachine.report_hold(mut machine: StateMachine, mut events: Vec<Event>) {
+    let progress = machine.hold_progress
+    let delta = progress - machine.last_reported_hold
+    let magnitude = if delta < 0.0 { -delta } else { delta }
+    if magnitude < 0.015 && progress > 0.0 && progress < 1.0 {
+        return
+    }
+    machine.last_reported_hold = progress
+    events.push(.HoldProgress { progress: progress })
+}
+
+priv fn StateMachine.process_hold(mut machine: StateMachine, hold_down: bool, now_ms: i64, mut events: Vec<Event>) {
+    if hold_down {
+        if !machine.was_hold_down {
+            machine.was_hold_down = true
+            machine.hold_fired = false
+            machine.last_hold_tick_ms = now_ms
+            if machine.hold_progress <= 0.0 {
+                machine.hold_progress = 0.02
+                machine.report_hold(mut events)
+            }
+            return
+        }
+        let dt = if now_ms > machine.last_hold_tick_ms { now_ms - machine.last_hold_tick_ms } else { 0 }
+        machine.last_hold_tick_ms = now_ms
+        let charged = machine.hold_progress + dt.to_f64() / HOLD_MS.to_f64()
+        machine.hold_progress = if charged > 1.0 { 1.0 } else { charged }
+        machine.report_hold(mut events)
+        if machine.hold_progress >= 1.0 && !machine.hold_fired {
+            machine.hold_fired = true
+            events.push(.HoldCompleted)
+        }
+        return
+    }
+    let dt = if now_ms > machine.last_hold_tick_ms { now_ms - machine.last_hold_tick_ms } else { 0 }
+    machine.last_hold_tick_ms = now_ms
+    if machine.was_hold_down {
+        machine.was_hold_down = false
+        machine.hold_fired = false
+    }
+    if machine.hold_progress > 0.0 {
+        let drained = machine.hold_progress - dt.to_f64() / HOLD_DRAIN_MS.to_f64()
+        machine.hold_progress = if drained < 0.0 { 0.0 } else { drained }
+        machine.report_hold(mut events)
+    } else if machine.last_reported_hold > 0.0 {
+        machine.hold_progress = 0.0
+        machine.report_hold(mut events)
+    }
+}
+
+priv fn StateMachine.release_all(mut machine: StateMachine, mut events: Vec<Event>) {
+    for button in all_buttons() {
+        if machine.is_down(button) {
+            events.push(.Released { button: button })
+        }
+    }
+    machine.held = 0
+    machine.next_repeat_ms = [-1i64; 15]
+}
+
+priv fn StateMachine.check_button(
+    mut machine: StateMachine,
+    button: Button,
+    down: bool,
+    now_ms: i64,
+    mut events: Vec<Event>,
+) {
+    let was_down = machine.is_down(button)
+    if down && !was_down {
+        machine.held = machine.held | button.bit()
+        machine.next_repeat_ms[button.index()] = now_ms + REPEAT_INITIAL_MS
+        events.push(.Pressed { button: button, repeat: false })
+    } else if down && button.is_repeatable() {
+        let next_at = machine.next_repeat_ms[button.index()]
+        if next_at >= 0 && now_ms >= next_at {
+            machine.next_repeat_ms[button.index()] = now_ms + REPEAT_MS
+            events.push(.Pressed { button: button, repeat: true })
+        }
+    } else if !down && was_down {
+        machine.held = machine.held & ~button.bit()
+        machine.next_repeat_ms[button.index()] = -1
+        events.push(.Released { button: button })
+    }
+}
+
+priv fn StateMachine.stick_direction(machine: StateMachine, axis: i32, positive: bool, button: Button) -> bool {
+    let threshold = if machine.is_down(button) { STICK_RELEASE } else { STICK_ENGAGE }
+    if positive { axis > threshold } else { axis < -threshold }
+}
+
+/// Feeds one merged snapshot from a connected pad set. The first feed
+/// after construction or disconnect emits `ConnectionChanged(true)`
+/// first, then `Activity` (throttled), button edges in .NET check
+/// order (d-pad, Start, Back, shoulders, Guide, face buttons,
+/// triggers) and finally hold progress.
+pub fn StateMachine.feed(mut machine: StateMachine, raw: RawState, now_ms: i64) -> Vec<Event> {
+    let events: Vec<Event> = []
+    if !machine.connected {
+        machine.connected = true
+        events.push(.ConnectionChanged { connected: true })
+    }
+    let stick_up = machine.stick_direction(raw.thumb_ly, true, .DPadUp)
+    let stick_down = machine.stick_direction(raw.thumb_ly, false, .DPadDown)
+    let stick_left = machine.stick_direction(raw.thumb_lx, false, .DPadLeft)
+    let stick_right = machine.stick_direction(raw.thumb_lx, true, .DPadRight)
+    let right_stick_active = raw.thumb_rx > STICK_ENGAGE || raw.thumb_rx < -STICK_ENGAGE
+        || raw.thumb_ry > STICK_ENGAGE || raw.thumb_ry < -STICK_ENGAGE
+    let stick_active = stick_up || stick_down || stick_left || stick_right || right_stick_active
+    let trigger_active = raw.left_trigger >= TRIGGER_THRESHOLD || raw.right_trigger >= TRIGGER_THRESHOLD
+    if (raw.buttons != 0 || stick_active || trigger_active)
+        && now_ms - machine.last_activity_ms >= ACTIVITY_THROTTLE_MS {
+        machine.last_activity_ms = now_ms
+        events.push(.Activity)
+    }
+    machine.check_button(.DPadUp, raw.is_down(.DPadUp) || stick_up, now_ms, mut events)
+    machine.check_button(.DPadDown, raw.is_down(.DPadDown) || stick_down, now_ms, mut events)
+    machine.check_button(.DPadLeft, raw.is_down(.DPadLeft) || stick_left, now_ms, mut events)
+    machine.check_button(.DPadRight, raw.is_down(.DPadRight) || stick_right, now_ms, mut events)
+    machine.check_button(.Start, raw.is_down(.Start), now_ms, mut events)
+    machine.check_button(.Back, raw.is_down(.Back), now_ms, mut events)
+    machine.check_button(.LeftShoulder, raw.is_down(.LeftShoulder), now_ms, mut events)
+    machine.check_button(.RightShoulder, raw.is_down(.RightShoulder), now_ms, mut events)
+    machine.check_button(.Guide, raw.is_down(.Guide), now_ms, mut events)
+    machine.check_button(.A, raw.is_down(.A), now_ms, mut events)
+    machine.check_button(.B, raw.is_down(.B), now_ms, mut events)
+    machine.check_button(.X, raw.is_down(.X), now_ms, mut events)
+    machine.check_button(.Y, raw.is_down(.Y), now_ms, mut events)
+    machine.check_button(.LeftTrigger, raw.left_trigger >= TRIGGER_THRESHOLD, now_ms, mut events)
+    machine.check_button(.RightTrigger, raw.right_trigger >= TRIGGER_THRESHOLD, now_ms, mut events)
+    machine.process_hold(raw.is_down(.Back) || raw.is_down(.Guide), now_ms, mut events)
+    events
+}
+
+/// Feeds "no pad connected": releases every held button, emits
+/// `ConnectionChanged(false)` on the transition, and steps the hold
+/// drain (call at poll cadence while disconnected so progress visibly
+/// drains, as the .NET loop does).
+pub fn StateMachine.feed_disconnected(mut machine: StateMachine, now_ms: i64) -> Vec<Event> {
+    let events: Vec<Event> = []
+    machine.release_all(mut events)
+    if machine.connected {
+        machine.connected = false
+        events.push(.ConnectionChanged { connected: false })
+    }
+    machine.process_hold(false, now_ms, mut events)
+    events
+}
+
+/// Updates the active controller family; emits
+/// `ControllerTypeChanged` only on an actual change.
+pub fn StateMachine.set_controller_type(mut machine: StateMachine, controller_type: ControllerType) -> Vec<Event> {
+    let events: Vec<Event> = []
+    if machine.controller_type != controller_type {
+        machine.controller_type = controller_type
+        events.push(.ControllerTypeChanged { controller_type: controller_type })
+    }
+    events
+}
+
+/// Stops the machine like .NET `Stop()`: releases held buttons and
+/// resets the hold charge (reporting 0 if progress was shown). It
+/// does not emit `ConnectionChanged`; the next `feed` still counts
+/// as connected unless `feed_disconnected` ran.
+pub fn StateMachine.stop(mut machine: StateMachine) -> Vec<Event> {
+    let events: Vec<Event> = []
+    machine.release_all(mut events)
+    machine.was_hold_down = false
+    machine.hold_fired = false
+    machine.hold_progress = 0.0
+    machine.last_hold_tick_ms = 0
+    if machine.last_reported_hold > 0.0 {
+        machine.last_reported_hold = 0.0
+        events.push(.HoldProgress { progress: 0.0 })
+    }
+    events
+}
+
+/// Why a device could not be used; surfaced as data, never a crash.
+/// Permission errors on `/dev/input/event*` (the usual case when the
+/// user is not in the `input` group) land here so the UI can explain
+/// them instead of silently showing no pad.
+@derive(Copy, Eq, Show)
+pub enum DiagnosticKind {
+    Denied
+    NotFound
+    Unreadable
+}
+
+/// One enumeration/open/read problem, with the path that caused it.
+@derive(Eq, Show)
+pub struct Diagnostic {
+    pub path: str
+    pub kind: DiagnosticKind
+    pub message: str
+}
+
+priv fn diagnostic_kind(error: std.sys.IoError) -> DiagnosticKind {
+    match error.kind {
+        .Denied | .NotPermitted => .Denied
+        .NotFound => .NotFound
+        _ => .Unreadable
+    }
+}
+
+/// Parses a sysfs capability bitmap: space-separated hex words, most
+/// significant word first (kernel `bitmap_print_to_pagebuf` order).
+/// Unparseable words are skipped rather than failing the device.
+pub fn parse_capability_words(text: str) -> Vec<u64> {
+    let words: Vec<u64> = []
+    let current = ""
+    let flush = false
+    for i in 0..=text.len() {
+        let byte = if i < text.len() { text.byte(i) } else { 32u8 }
+        if byte == 32 || byte == 10 || byte == 9 || byte == 13 {
+            if current.len() > 0 {
+                flush = true
+            }
+        } else {
+            current.push(std.text.from_scalar(byte.to_u32()))
+        }
+        if flush {
+            if parse_hex_u64(current) is .Some(word) {
+                words.push(word)
+            }
+            current = ""
+            flush = false
+        }
+    }
+    words
+}
+
+/// Parses a hex integer (`054c`, `0x054c`, surrounding whitespace ok).
+pub fn parse_hex_u64(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    let digits = if trimmed.starts_with("0x") || trimmed.starts_with("0X") {
+        trimmed[2..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    if digits.len() == 0 || digits.len() > 16 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..digits.len() {
+        let byte = digits.byte(i)
+        let nibble = if byte >= 48 && byte <= 57 {
+            (byte - 48).to_u64()
+        } else if byte >= 97 && byte <= 102 {
+            (byte - 97 + 10).to_u64()
+        } else if byte >= 65 && byte <= 70 {
+            (byte - 65 + 10).to_u64()
+        } else {
+            return .None
+        }
+        value = value * 16 + nibble
+    }
+    .Some(value)
+}
+
+/// Whether bit `bit` is set in a kernel-order capability bitmap:
+/// word 0 of the text is the most significant, so the word holding
+/// the bit counts back from the end.
+pub fn capability_has_bit(words: Vec<u64>, bit: u64) -> bool {
+    let from_end = bit / 64
+    if from_end >= words.len() {
+        return false
+    }
+    let word = words[words.len() - 1 - from_end]
+    word & (1u64 << (bit % 64)) != 0
+}
+
+/// evdev event types used here (`linux/input-event-codes.h`).
+pub const EV_SYN: u16 = 0
+pub const EV_KEY: u16 = 1
+pub const EV_ABS: u16 = 3
+/// `SYN_REPORT`: end of one atomic report.
+pub const SYN_REPORT: u16 = 0
+/// `BTN_SOUTH` (also `BTN_GAMEPAD`/`BTN_A`), the classification anchor.
+pub const BTN_SOUTH: u16 = 0x130
+pub const BTN_EAST: u16 = 0x131
+pub const BTN_NORTH: u16 = 0x133
+pub const BTN_WEST: u16 = 0x134
+pub const BTN_TL: u16 = 0x136
+pub const BTN_TR: u16 = 0x137
+pub const BTN_TL2: u16 = 0x138
+pub const BTN_TR2: u16 = 0x139
+pub const BTN_SELECT: u16 = 0x13a
+pub const BTN_START: u16 = 0x13b
+pub const BTN_MODE: u16 = 0x13c
+pub const BTN_THUMBL: u16 = 0x13d
+pub const BTN_THUMBR: u16 = 0x13e
+pub const BTN_DPAD_UP: u16 = 0x220
+pub const BTN_DPAD_DOWN: u16 = 0x221
+pub const BTN_DPAD_LEFT: u16 = 0x222
+pub const BTN_DPAD_RIGHT: u16 = 0x223
+pub const ABS_X: u16 = 0
+pub const ABS_Y: u16 = 1
+pub const ABS_Z: u16 = 2
+pub const ABS_RX: u16 = 3
+pub const ABS_RY: u16 = 4
+pub const ABS_RZ: u16 = 5
+pub const ABS_HAT0X: u16 = 0x10
+pub const ABS_HAT0Y: u16 = 0x11
+
+/// Decides whether an evdev node is a gamepad, from its name, vendor
+/// and capability bitmaps. Keyboards, mice, touchpads, consumer/
+/// system-control nodes and the ACPI power button are excluded even
+/// when they share a vendor with a pad; a pad must report the south
+/// face button plus an analog axis or hat (or a known pad name plus
+/// the south button, for pads with broken capability reporting).
+pub fn is_gamepad(name: str, vendor_id: u32, key_words: Vec<u64>, abs_words: Vec<u64>) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    for excluded in [
+        "power button", "keyboard", "mouse", "touchpad", "consumer control",
+        "system control", "video bus", "sleep button", "lid switch",
+    ] {
+        if lower.contains(excluded) {
+            return false
+        }
+    }
+    if !capability_has_bit(key_words, BTN_SOUTH.to_u64()) {
+        return false
+    }
+    let has_stick = capability_has_bit(abs_words, ABS_X.to_u64())
+        && capability_has_bit(abs_words, ABS_Y.to_u64())
+    let has_hat = capability_has_bit(abs_words, ABS_HAT0X.to_u64())
+        || capability_has_bit(abs_words, ABS_HAT0Y.to_u64())
+    if has_stick || has_hat {
+        return true
+    }
+    if vendor_id == 0x054c || vendor_id == 0x057e || vendor_id == 0x045e {
+        return true
+    }
+    for hint in [
+        "gamepad", "controller", "dualsense", "dualshock", "xbox", "x-box",
+        "joy-con", "8bitdo", "wireless controller",
+    ] {
+        if lower.contains(hint) {
+            return true
+        }
+    }
+    false
+}
+
+/// One gamepad found in sysfs, before opening its device node.
+@derive(Eq, Show)
+pub struct DeviceInfo {
+    pub event_name: str
+    pub sys_path: str
+    pub dev_path: str
+    pub name: str
+    pub bustype: u32
+    pub vendor_id: u32
+    pub product_id: u32
+    pub version: u32
+    pub controller_type: ControllerType
+    pub key_words: Vec<u64>
+    pub abs_words: Vec<u64>
+    pub ev_words: Vec<u64>
+}
+
+/// Whether the device reports an `EV_KEY` code.
+pub fn DeviceInfo.has_key(info: DeviceInfo, code: u16) -> bool {
+    capability_has_bit(info.key_words, code.to_u64())
+}
+
+/// Whether the device reports an `EV_ABS` axis.
+pub fn DeviceInfo.has_abs(info: DeviceInfo, code: u16) -> bool {
+    capability_has_bit(info.abs_words, code.to_u64())
+}
+
+/// Result of one sysfs scan: the gamepads found, how many non-pad
+/// input nodes were skipped, and any read problems worth showing.
+pub struct Enumeration {
+    pub devices: Vec<DeviceInfo>
+    pub skipped: u64
+    pub diagnostics: Vec<Diagnostic>
+}
+
+priv fn join_path(root: str, leaf: str) -> str {
+    if root.ends_with("/") {
+        "${root}${leaf}"
+    } else {
+        "${root}/${leaf}"
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try { std.sys.Fs.read_text(path)? }
+    text
+}
+
+priv fn read_hex_file(path: str) -> u32 needs { std.sys.Fs } {
+    match read_text_opt(path) {
+        .Some(text) => (parse_hex_u64(text) ?? 0).to_u32()
+        .None => 0
+    }
+}
+
+priv fn event_index(name: str) -> u64 {
+    if !name.starts_with("event") {
+        return 999999
+    }
+    let value: u64 = 0
+    let seen = false
+    for i in 5..name.len() {
+        let byte = name.byte(i)
+        if byte < 48 || byte > 57 {
+            return 999999
+        }
+        value = value * 10 + (byte - 48).to_u64()
+        seen = true
+    }
+    if seen { value } else { 999999 }
+}
+
+/// Scans `sys_root` (normally `/sys/class/input`) for gamepads,
+/// reading `event*/device/name`, `device/id/{bustype,vendor,product,
+/// version}` and `device/capabilities/{ev,key,abs}`. `dev_root`
+/// (normally `/dev/input`) only shapes `DeviceInfo.dev_path`; the
+/// node is opened later by the hub. Roots are parameters so tests
+/// can point at a fixture tree. A missing/unreadable root is a
+/// diagnostic, not an error.
+pub fn enumerate_evdev(sys_root: str, dev_root: str) -> Enumeration needs { std.sys.Fs } {
+    let devices: Vec<DeviceInfo> = []
+    let diagnostics: Vec<Diagnostic> = []
+    let skipped: u64 = 0
+    let entries = match (try std.sys.Fs.list(sys_root)) {
+        .Ok(value) => value
+        .Err(error) => {
+            diagnostics.push(Diagnostic {
+                path: sys_root.clone(),
+                kind: diagnostic_kind(error),
+                message: "cannot list input devices: ${error}",
+            })
+            return Enumeration { devices: devices, skipped: 0, diagnostics: diagnostics }
+        }
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.name.starts_with("event") && event_index(entry.name) != 999999 {
+            names.push(entry.name.clone())
+        }
+    }
+    names.sort_by { a, b =>
+        let ia = event_index(a)
+        let ib = event_index(b)
+        if ia < ib { .Less } else if ia > ib { .Greater } else { .Equal }
+    }
+    for event_name in names {
+        let sys_path = join_path(sys_root, event_name)
+        let device_dir = "${sys_path}/device"
+        let name = match read_text_opt("${device_dir}/name") {
+            .Some(text) => text.trim().clone()
+            .None => {
+                diagnostics.push(Diagnostic {
+                    path: "${device_dir}/name",
+                    kind: .Unreadable,
+                    message: "cannot read device name",
+                })
+                continue
+            }
+        }
+        let vendor_id = read_hex_file("${device_dir}/id/vendor")
+        let key_words = parse_capability_words(read_text_opt("${device_dir}/capabilities/key") ?? "")
+        let abs_words = parse_capability_words(read_text_opt("${device_dir}/capabilities/abs") ?? "")
+        if !is_gamepad(name, vendor_id, key_words, abs_words) {
+            skipped += 1
+            continue
+        }
+        devices.push(DeviceInfo {
+            event_name: event_name.clone(),
+            sys_path: sys_path,
+            dev_path: join_path(dev_root, event_name),
+            name: name.clone(),
+            bustype: read_hex_file("${device_dir}/id/bustype"),
+            vendor_id: vendor_id,
+            product_id: read_hex_file("${device_dir}/id/product"),
+            version: read_hex_file("${device_dir}/id/version"),
+            controller_type: classify_controller(vendor_id, read_hex_file("${device_dir}/id/product"), name),
+            key_words: key_words,
+            abs_words: abs_words,
+            ev_words: parse_capability_words(read_text_opt("${device_dir}/capabilities/ev") ?? ""),
+        })
+    }
+    Enumeration { devices: devices, skipped: skipped, diagnostics: diagnostics }
+}
+
+/// Inclusive raw range of one evdev axis, as `EVIOCGABS` would report
+/// it. This layer does not issue the ioctl (no verified path in the
+/// VM), so callers supply ranges or accept the common defaults:
+/// sticks -32768..32767, triggers 0..255.
+@derive(Copy, Eq, Show)
+pub struct AxisRange {
+    pub min: i32
+    pub max: i32
+}
+
+/// Ranges for the six analog axes the decoder understands.
+@derive(Copy, Eq, Show)
+pub struct AxisRanges {
+    pub x: AxisRange
+    pub y: AxisRange
+    pub rx: AxisRange
+    pub ry: AxisRange
+    pub z: AxisRange
+    pub rz: AxisRange
+}
+
+/// Common defaults: full-range sticks, byte triggers.
+pub fn AxisRanges.defaults() -> AxisRanges {
+    let stick = AxisRange { min: -32768, max: 32767 }
+    let trigger = AxisRange { min: 0, max: 255 }
+    AxisRanges { x: stick, y: stick, rx: stick, ry: stick, z: trigger, rz: trigger }
+}
+
+priv fn normalize_axis(value: i32, range: AxisRange, invert: bool) -> i32 {
+    if range.max <= range.min {
+        return 0
+    }
+    let clamped = if value < range.min { range.min } else if value > range.max { range.max } else { value }
+    let span = (range.max - range.min).to_i64()
+    let offset = (clamped - range.min).to_i64()
+    let scaled = offset * 65534 / span - 32767
+    let result = if invert { -scaled } else { scaled }
+    result.to_i32()
+}
+
+priv fn normalize_trigger(value: i32, range: AxisRange) -> u32 {
+    if range.max <= range.min {
+        return 0
+    }
+    let clamped = if value < range.min { range.min } else if value > range.max { range.max } else { value }
+    let span = (range.max - range.min).to_i64()
+    let offset = (clamped - range.min).to_i64()
+    (offset * 255 / span).to_u32()
+}
+
+/// Accumulated state of one evdev pad between reads. Digital buttons
+/// and normalized analog values live in `raw`; the hat is kept apart
+/// so releasing the hat does not clear a physically held d-pad
+/// button (and vice versa). Stick clicks have no contract button;
+/// they are tracked here for visibility only.
+@derive(Copy, Eq, Show)
+pub struct EvdevState {
+    pub raw: RawState
+    pub hat_x: i32
+    pub hat_y: i32
+    pub thumb_left_click: bool
+    pub thumb_right_click: bool
+    pub syn_reports: u64
+}
+
+/// Idle evdev state.
+pub fn EvdevState.empty() -> EvdevState {
+    EvdevState {
+        raw: RawState.empty(),
+        hat_x: 0,
+        hat_y: 0,
+        thumb_left_click: false,
+        thumb_right_click: false,
+        syn_reports: 0,
+    }
+}
+
+/// The snapshot to merge/feed: physical buttons plus hat-derived
+/// d-pad bits.
+pub fn EvdevState.raw_state(state: EvdevState) -> RawState {
+    let raw = state.raw
+    if state.hat_x < 0 {
+        raw = raw.with_button(.DPadLeft, true)
+    }
+    if state.hat_x > 0 {
+        raw = raw.with_button(.DPadRight, true)
+    }
+    if state.hat_y < 0 {
+        raw = raw.with_button(.DPadUp, true)
+    }
+    if state.hat_y > 0 {
+        raw = raw.with_button(.DPadDown, true)
+    }
+    raw
+}
+
+priv fn key_button(code: u16) -> Option<Button> {
+    match code {
+        0x130 => .Some(.A)
+        0x131 => .Some(.B)
+        0x133 => .Some(.Y)
+        0x134 => .Some(.X)
+        0x136 => .Some(.LeftShoulder)
+        0x137 => .Some(.RightShoulder)
+        0x13a => .Some(.Back)
+        0x13b => .Some(.Start)
+        0x13c => .Some(.Guide)
+        0x220 => .Some(.DPadUp)
+        0x221 => .Some(.DPadDown)
+        0x222 => .Some(.DPadLeft)
+        0x223 => .Some(.DPadRight)
+        _ => .None
+    }
+}
+
+/// Applies one decoded `input_event` to the state. `EV_KEY` value 1
+/// presses, 0 releases, 2 (kernel autorepeat) is ignored because the
+/// state machine generates repeats itself. Digital triggers
+/// (`BTN_TL2`/`BTN_TR2`) drive the analog trigger to 255/0. Unknown
+/// types and codes are ignored, never an error.
+pub fn EvdevState.apply(state: EvdevState, ranges: AxisRanges, event_type: u16, code: u16, value: i32) -> EvdevState {
+    let next = state
+    if event_type == EV_SYN {
+        if code == SYN_REPORT {
+            next.syn_reports += 1
+        }
+        return next
+    }
+    if event_type == EV_KEY {
+        if value == 2 {
+            return next
+        }
+        let down = value != 0
+        if code == BTN_THUMBL {
+            next.thumb_left_click = down
+            return next
+        }
+        if code == BTN_THUMBR {
+            next.thumb_right_click = down
+            return next
+        }
+        if code == BTN_TL2 {
+            next.raw = RawState { left_trigger: if down { 255 } else { 0 }, ..next.raw }
+            return next
+        }
+        if code == BTN_TR2 {
+            next.raw = RawState { right_trigger: if down { 255 } else { 0 }, ..next.raw }
+            return next
+        }
+        if key_button(code) is .Some(button) {
+            next.raw = next.raw.with_button(button, down)
+        }
+        return next
+    }
+    if event_type == EV_ABS {
+        match code {
+            0 => next.raw = RawState { thumb_lx: normalize_axis(value, ranges.x, false), ..next.raw }
+            1 => next.raw = RawState { thumb_ly: normalize_axis(value, ranges.y, true), ..next.raw }
+            2 => next.raw = RawState { left_trigger: normalize_trigger(value, ranges.z), ..next.raw }
+            3 => next.raw = RawState { thumb_rx: normalize_axis(value, ranges.rx, false), ..next.raw }
+            4 => next.raw = RawState { thumb_ry: normalize_axis(value, ranges.ry, true), ..next.raw }
+            5 => next.raw = RawState { right_trigger: normalize_trigger(value, ranges.rz), ..next.raw }
+            0x10 => next.hat_x = if value < 0 { -1 } else if value > 0 { 1 } else { 0 }
+            0x11 => next.hat_y = if value < 0 { -1 } else if value > 0 { 1 } else { 0 }
+            _ => {}
+        }
+        return next
+    }
+    next
+}
+
+/// Byte size of one 64-bit `struct input_event`:
+/// `timeval` (2 x i64) + type u16 + code u16 + value i32.
+pub const INPUT_EVENT_BYTES: u64 = 24
+
+/// Streaming decoder for evdev bytes. Partial records are buffered
+/// across `feed` calls; a truncated tail simply stays pending
+/// (`pending_bytes`) and garbage records decode to ignored
+/// type/code pairs — there is no resynchronization, because a real
+/// evdev stream is record-aligned by construction.
+pub struct EvdevDecoder {
+    priv buffer: Vec<u8>
+    priv state: EvdevState
+    priv ranges: AxisRanges
+}
+
+/// A decoder with default axis ranges.
+pub fn EvdevDecoder.new() -> EvdevDecoder {
+    EvdevDecoder.with_ranges(AxisRanges.defaults())
+}
+
+/// A decoder with caller-supplied axis ranges.
+pub fn EvdevDecoder.with_ranges(ranges: AxisRanges) -> EvdevDecoder {
+    EvdevDecoder { buffer: [], state: EvdevState.empty(), ranges: ranges }
+}
+
+/// Current accumulated state.
+pub fn EvdevDecoder.state(decoder: EvdevDecoder) -> EvdevState {
+    decoder.state
+}
+
+/// Bytes of a partial record waiting for the rest.
+pub fn EvdevDecoder.pending_bytes(decoder: EvdevDecoder) -> u64 {
+    decoder.buffer.len()
+}
+
+/// Drops buffered partial bytes and resets state (device reopened).
+pub fn EvdevDecoder.reset(mut decoder: EvdevDecoder) {
+    decoder.buffer.clear()
+    decoder.state = EvdevState.empty()
+}
+
+priv fn read_u16_le(bytes: Vec<u8>, at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+}
+
+priv fn read_i32_le(bytes: Vec<u8>, at: u64) -> i32 {
+    let bits = bytes[at].to_u32()
+        | (bytes[at + 1].to_u32() << 8)
+        | (bytes[at + 2].to_u32() << 16)
+        | (bytes[at + 3].to_u32() << 24)
+    if bits >= 0x80000000 {
+        (bits.to_i64() - 4294967296).to_i32()
+    } else {
+        bits.to_i32()
+    }
+}
+
+/// Feeds raw bytes; returns how many complete records were applied.
+/// Timestamps are skipped: the state machine runs on the caller's
+/// poll clock, like .NET.
+pub fn EvdevDecoder.feed(mut decoder: EvdevDecoder, bytes: [u8]) -> u64 {
+    decoder.buffer.push_bytes(bytes)
+    let applied: u64 = 0
+    while decoder.buffer.len() >= INPUT_EVENT_BYTES {
+        let event_type = read_u16_le(decoder.buffer, 16)
+        let code = read_u16_le(decoder.buffer, 18)
+        let value = read_i32_le(decoder.buffer, 20)
+        decoder.state = decoder.state.apply(decoder.ranges, event_type, code, value)
+        decoder.buffer.consume(INPUT_EVENT_BYTES)
+        applied += 1
+    }
+    applied
+}
+
+/// One open evdev pad. Linear because it owns the device descriptor;
+/// the hub closes it on hot-unplug, read failure or shutdown.
+pub linear struct EvdevDevice {
+    pub info: DeviceInfo
+    priv fd: std.os.Fd
+    priv decoder: EvdevDecoder
+}
+
+/// Linux evdev hub with hotplug: owns the open pads, merges them
+/// into one snapshot per poll and drives a `StateMachine`. Linear:
+/// finish with `shutdown` (or `close`) so descriptors are released.
+/// Call `refresh` periodically (hotplug scan) and `poll` at frame
+/// cadence; both return the events to dispatch.
+pub linear struct EvdevHub {
+    priv sys_root: str
+    priv dev_root: str
+    priv devices: Vec<EvdevDevice>
+    priv machine: StateMachine
+    priv diagnostics: Vec<Diagnostic>
+    priv ranges: AxisRanges
+}
+
+/// A hub over the real sysfs/dev roots.
+pub fn EvdevHub.new() -> EvdevHub {
+    EvdevHub.with_roots("/sys/class/input", "/dev/input")
+}
+
+/// A hub over fixture roots (tests, containers with a bind-mounted
+/// input tree).
+pub fn EvdevHub.with_roots(sys_root: str, dev_root: str) -> EvdevHub {
+    EvdevHub {
+        sys_root: sys_root.clone(),
+        dev_root: dev_root.clone(),
+        devices: Vec.new_linear(),
+        machine: StateMachine.new(),
+        diagnostics: [],
+        ranges: AxisRanges.defaults(),
+    }
+}
+
+/// Overrides the axis ranges used for newly opened pads.
+pub fn EvdevHub.set_axis_ranges(mut hub: EvdevHub, ranges: AxisRanges) {
+    hub.ranges = ranges
+}
+
+/// How many pads are currently open.
+pub fn EvdevHub.device_count(hub: EvdevHub) -> u64 {
+    hub.devices.len_linear()
+}
+
+/// Problems from the last refresh/poll (permission denied, vanished
+/// node, ...). Replaced on every refresh.
+pub fn EvdevHub.diagnostics(hub: EvdevHub) -> Vec<Diagnostic> {
+    hub.diagnostics.clone()
+}
+
+/// Whether the machine currently sees a connected pad.
+pub fn EvdevHub.is_connected(hub: EvdevHub) -> bool {
+    hub.machine.is_connected()
+}
+
+/// Whether a button is down in the merged state.
+pub fn EvdevHub.is_down(hub: EvdevHub, button: Button) -> bool {
+    hub.machine.is_down(button)
+}
+
+/// Active controller family (lowest event node wins when several
+/// pads of different families are attached).
+pub fn EvdevHub.controller_type(hub: EvdevHub) -> ControllerType {
+    hub.machine.controller_type()
+}
+
+/// The merged snapshot of the currently open pads, without feeding
+/// the machine.
+pub fn EvdevHub.current_raw(hub: EvdevHub) -> RawState {
+    let states: Vec<RawState> = []
+    for device in hub.devices.view_linear() {
+        states.push(device.decoder.state().raw_state())
+    }
+    merge_raw_states(states)
+}
+
+priv fn EvdevHub.feed_current(mut hub: EvdevHub, now_ms: i64, mut events: Vec<Event>) {
+    if hub.devices.len_linear() == 0 {
+        for event in hub.machine.feed_disconnected(now_ms) {
+            events.push(event)
+        }
+        return
+    }
+    let active_type = hub.devices[0].info.controller_type
+    for event in hub.machine.set_controller_type(active_type) {
+        events.push(event)
+    }
+    for event in hub.machine.feed(hub.current_raw(), now_ms) {
+        events.push(event)
+    }
+}
+
+/// Hotplug scan: closes pads that disappeared (emitting releases and,
+/// when the last one goes, `ConnectionChanged(false)`), opens new
+/// pads non-blocking without following symlinks, and records open
+/// failures as diagnostics instead of failing. A pad that cannot be
+/// opened (permission) is retried on the next refresh. Returns the
+/// events produced by removals/additions at `now_ms`.
+pub fn EvdevHub.refresh(mut hub: EvdevHub, now_ms: i64) -> Vec<Event> needs { std.sys.Fs } {
+    let events: Vec<Event> = []
+    let enumeration = enumerate_evdev(hub.sys_root, hub.dev_root)
+    hub.diagnostics = enumeration.diagnostics.clone()
+    let changed = false
+    let index = hub.devices.len_linear()
+    while index > 0 {
+        index -= 1
+        let dev_path = hub.devices[index].info.dev_path.clone()
+        let still_present = false
+        for info in enumeration.devices {
+            if info.dev_path == dev_path {
+                still_present = true
+            }
+        }
+        if !still_present {
+            if hub.devices.try_remove(index) is .Some(device) {
+                let EvdevDevice { fd, .. } = move device
+                std.sys.Fs.close_quiet(move fd)
+            }
+            changed = true
+        }
+    }
+    for info in enumeration.devices {
+        let already_open = false
+        for device in hub.devices.view_linear() {
+            if device.info.dev_path == info.dev_path {
+                already_open = true
+            }
+        }
+        if already_open {
+            continue
+        }
+        match (try std.sys.Fs.open(info.dev_path, std.sys.OpenHow.ReadNonBlockNoFollow)) {
+            .Ok(fd) => {
+                hub.devices.push_linear(EvdevDevice {
+                    info: info.clone(),
+                    fd: fd,
+                    decoder: EvdevDecoder.with_ranges(hub.ranges),
+                })
+                changed = true
+            }
+            .Err(error) => {
+                hub.diagnostics.push(Diagnostic {
+                    path: info.dev_path.clone(),
+                    kind: diagnostic_kind(error),
+                    message: "cannot open gamepad: ${error}",
+                })
+            }
+        }
+    }
+    if changed {
+        hub.feed_current(now_ms, mut events)
+    }
+    events
+}
+
+/// One non-blocking read pass over every open pad, then one machine
+/// feed with the merged snapshot. `WouldBlock` simply means no new
+/// records; EOF or any other read error closes that pad (unplug) and
+/// the feed that follows emits the resulting releases/connection
+/// change. With no pads open this still steps the hold drain.
+pub fn EvdevHub.poll(mut hub: EvdevHub, now_ms: i64) -> Vec<Event> needs { std.sys.Fs } {
+    let events: Vec<Event> = []
+    let dead: Vec<u64> = []
+    for index in 0..hub.devices.len_linear() {
+        let buffer = std.bytes.Bytes.new()
+        buffer.reserve(8192)
+        let failed = false
+        for _round in 0..64 {
+            buffer.clear()
+            match (try std.sys.Fs.read_some(hub.devices[index].fd, mut buffer)) {
+                .Ok(count) => {
+                    if count == 0 {
+                        failed = true
+                        break
+                    }
+                    hub.devices[index].decoder.feed(buffer.view_of())
+                    if count < 4096 {
+                        break
+                    }
+                }
+                .Err(error) => {
+                    if !(error.kind is .WouldBlock) {
+                        failed = true
+                        hub.diagnostics.push(Diagnostic {
+                            path: hub.devices[index].info.dev_path.clone(),
+                            kind: diagnostic_kind(error),
+                            message: "gamepad read failed, closing: ${error}",
+                        })
+                    }
+                    break
+                }
+            }
+        }
+        if failed {
+            dead.push(index)
+        }
+    }
+    let position = dead.len()
+    while position > 0 {
+        position -= 1
+        if hub.devices.try_remove(dead[position]) is .Some(device) {
+            let EvdevDevice { fd, .. } = move device
+            std.sys.Fs.close_quiet(move fd)
+        }
+    }
+    hub.feed_current(now_ms, mut events)
+    events
+}
+
+/// Stops the machine (releasing held buttons) and closes every pad.
+/// Returns the final events to dispatch.
+pub fn EvdevHub.shutdown(move hub: EvdevHub) -> Vec<Event> needs { std.sys.Fs } {
+    let EvdevHub { devices, machine, .. } = move hub
+    let events = machine.stop()
+    devices.drain_with { move device =>
+        let EvdevDevice { fd, .. } = move device
+        std.sys.Fs.close_quiet(move fd)
+    }
+    events
+}
+
+/// Closes every pad without emitting events.
+pub fn EvdevHub.close(move hub: EvdevHub) needs { std.sys.Fs } {
+    let _ = hub.shutdown()
+}
+
+/// `XINPUT_GAMEPAD` layout. `buttons` uses the `XINPUT_GAMEPAD_*`
+/// bit assignments; thumbs are signed with Y up-positive, matching
+/// `RawState` units directly.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct XInputGamepad {
+    pub buttons: u16
+    pub left_trigger: u8
+    pub right_trigger: u8
+    pub thumb_lx: i16
+    pub thumb_ly: i16
+    pub thumb_rx: i16
+    pub thumb_ry: i16
+}
+
+/// `XINPUT_STATE`: packet number plus the gamepad snapshot.
+@repr(C)
+@derive(Copy, Eq, Show)
+pub struct XInputState {
+    pub packet: u32
+    pub gamepad: XInputGamepad
+}
+
+/// Zeroed XInput state, as passed to `XInputGetState`.
+pub fn XInputState.zero() -> XInputState {
+    XInputState {
+        packet: 0,
+        gamepad: XInputGamepad {
+            buttons: 0,
+            left_trigger: 0,
+            right_trigger: 0,
+            thumb_lx: 0,
+            thumb_ly: 0,
+            thumb_rx: 0,
+            thumb_ry: 0,
+        },
+    }
+}
+
+/// The one XInput entry point used, from `xinput1_4.dll` (delay
+/// loaded; see `package.blood`). The .NET service also falls back to
+/// `xinput9_1_0.dll` and to WinMM for PlayStation/Nintendo pads;
+/// neither fallback is ported, so Windows coverage is XInput-only.
+/// The symbol is only called on Windows targets.
+pub extern service XInputSys {
+    @target(os: "windows")
+    priv fn get_state(index: u32, mut state: XInputState) -> u32 = "XInputGetState";
+}
+
+/// Converts one XInput snapshot to `RawState`. Thumb clicks
+/// (0x0040/0x0080) have no contract button and are dropped, as in
+/// .NET.
+pub fn xinput_to_raw(state: XInputState) -> RawState {
+    let bits = state.gamepad.buttons.to_u32()
+    let raw = RawState {
+        buttons: 0,
+        thumb_lx: state.gamepad.thumb_lx.to_i32(),
+        thumb_ly: state.gamepad.thumb_ly.to_i32(),
+        thumb_rx: state.gamepad.thumb_rx.to_i32(),
+        thumb_ry: state.gamepad.thumb_ry.to_i32(),
+        left_trigger: state.gamepad.left_trigger.to_u32(),
+        right_trigger: state.gamepad.right_trigger.to_u32(),
+    }
+    if bits & 0x0001 != 0 { raw = raw.with_button(.DPadUp, true) }
+    if bits & 0x0002 != 0 { raw = raw.with_button(.DPadDown, true) }
+    if bits & 0x0004 != 0 { raw = raw.with_button(.DPadLeft, true) }
+    if bits & 0x0008 != 0 { raw = raw.with_button(.DPadRight, true) }
+    if bits & 0x0010 != 0 { raw = raw.with_button(.Start, true) }
+    if bits & 0x0020 != 0 { raw = raw.with_button(.Back, true) }
+    if bits & 0x0100 != 0 { raw = raw.with_button(.LeftShoulder, true) }
+    if bits & 0x0200 != 0 { raw = raw.with_button(.RightShoulder, true) }
+    if bits & 0x0400 != 0 { raw = raw.with_button(.Guide, true) }
+    if bits & 0x1000 != 0 { raw = raw.with_button(.A, true) }
+    if bits & 0x2000 != 0 { raw = raw.with_button(.B, true) }
+    if bits & 0x4000 != 0 { raw = raw.with_button(.X, true) }
+    if bits & 0x8000 != 0 { raw = raw.with_button(.Y, true) }
+    raw
+}
+
+/// Result of one XInput poll over slots 0..3.
+@derive(Copy, Eq, Show)
+pub struct XInputPoll {
+    /// False on non-Windows targets, where nothing was called.
+    pub supported: bool
+    /// At least one slot answered.
+    pub connected: bool
+    /// Bitmask of answering slots (bit = slot index).
+    pub slots: u32
+    /// Merged snapshot of the answering slots.
+    pub raw: RawState
+}
+
+/// Polls XInput slots 0..3 and merges them like .NET. On
+/// non-Windows targets returns `supported: false` without calling
+/// the symbol, so the same call site works everywhere; the caller
+/// feeds `raw` to a `StateMachine` when `connected`, or
+/// `feed_disconnected` when not.
+pub fn poll_xinput() -> XInputPoll needs { XInputSys } {
+    if std.os.target_os() != 2u8 {
+        return XInputPoll { supported: false, connected: false, slots: 0, raw: RawState.empty() }
+    }
+    let merged = RawState.empty()
+    let slots: u32 = 0
+    for index in 0..4 {
+        let state = XInputState.zero()
+        let result = XInputSys.get_state(index.to_u32(), mut state)
+        if result == 0 {
+            slots = slots | (1u32 << index.to_u32())
+            merged = merged.merge(xinput_to_raw(state))
+        }
+    }
+    XInputPoll { supported: true, connected: slots != 0, slots: slots, raw: merged }
+}
+
+priv fn pressed_count(events: Vec<Event>, button: Button, repeat: bool) -> u64 {
+    let count: u64 = 0
+    for event in events {
+        if event is .Pressed { button: pressed, repeat: is_repeat }
+            && pressed == button && is_repeat == repeat {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn has_event(events: Vec<Event>, wanted: Event) -> bool {
+    for event in events {
+        if event == wanted {
+            return true
+        }
+    }
+    false
+}
+
+priv fn record_bytes(event_type: u16, code: u16, value: i32) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    bytes.push_u64_le(1700000000)
+    bytes.push_u64_le(123456)
+    bytes.push_u16_le(event_type)
+    bytes.push_u16_le(code)
+    let bits = if value >= 0 { value.to_u32() } else { (value.to_i64() + 4294967296).to_u32() }
+    bytes.push_u32_le(bits)
+    bytes
+}
+
+test "buttons map to bigpicture inputs and nav actions" {
+    assert all_buttons().len() == 15
+    assert Button.A.input() == .Some(.ButtonSouth)
+    assert Button.B.input() == .Some(.ButtonEast)
+    assert Button.DPadUp.nav_action() == .MoveUp
+    assert Button.A.nav_action() == .Confirm
+    assert Button.B.nav_action() == .Back
+    assert Button.LeftShoulder.nav_action() == .JumpBack
+    assert Button.RightShoulder.nav_action() == .JumpForward
+    for button in [Button.X, Button.Y, Button.Start, Button.Back, Button.Guide, Button.LeftTrigger, Button.RightTrigger] {
+        assert button.input() == .None
+        assert button.nav_action() == .None
+    }
+    assert Button.DPadUp.is_repeatable() && Button.LeftTrigger.is_repeatable()
+    assert !Button.A.is_repeatable() && !Button.Back.is_repeatable()
+}
+
+test "controller classification by vendor then name" {
+    assert classify_controller(0x054c, 0x0ce6, "whatever") == .PlayStation
+    assert classify_controller(0x057e, 0x2009, "whatever") == .Nintendo
+    assert classify_controller(0x045e, 0x02ea, "whatever") == .Xbox
+    assert classify_controller(0x1234, 1, "Sony DualSense Wireless Controller") == .PlayStation
+    assert classify_controller(0x1234, 1, "Nintendo Switch Pro Controller") == .Nintendo
+    assert classify_controller(0x1234, 1, "Microsoft Xbox Pad") == .Xbox
+    assert classify_controller(0x1234, 1, "Generic USB Joystick") == .Generic
+}
+
+test "machine press release activity throttle and connection" {
+    let machine = StateMachine.new()
+    let first = machine.feed(RawState.empty().with_button(.A, true), 1000)
+    assert first[0] == .ConnectionChanged { connected: true }
+    assert has_event(first, .Activity)
+    assert pressed_count(first, .A, false) == 1
+    assert machine.is_connected() && machine.is_down(.A)
+    let held = machine.feed(RawState.empty().with_button(.A, true), 1050)
+    assert held.len() == 0
+    let still = machine.feed(RawState.empty().with_button(.A, true), 1130)
+    assert has_event(still, .Activity)
+    assert pressed_count(still, .A, true) == 0
+    let released = machine.feed(RawState.empty(), 1200)
+    assert has_event(released, .Released { button: .A })
+    assert !machine.is_down(.A)
+}
+
+test "machine stick hysteresis and trigger threshold" {
+    let machine = StateMachine.new()
+    let at_engage = RawState { thumb_ly: 18000, ..RawState.empty() }
+    assert pressed_count(machine.feed(at_engage, 0), .DPadUp, false) == 0
+    let past_engage = RawState { thumb_ly: 18001, ..RawState.empty() }
+    assert pressed_count(machine.feed(past_engage, 16), .DPadUp, false) == 1
+    let inside_hysteresis = RawState { thumb_ly: 13000, ..RawState.empty() }
+    let held = machine.feed(inside_hysteresis, 32)
+    assert !has_event(held, .Released { button: .DPadUp })
+    assert machine.is_down(.DPadUp)
+    let at_release = RawState { thumb_ly: 12500, ..RawState.empty() }
+    assert has_event(machine.feed(at_release, 48), .Released { button: .DPadUp })
+    let trigger_low = RawState { left_trigger: 139, ..RawState.empty() }
+    assert pressed_count(machine.feed(trigger_low, 64), .LeftTrigger, false) == 0
+    let trigger_on = RawState { left_trigger: 140, ..RawState.empty() }
+    assert pressed_count(machine.feed(trigger_on, 80), .LeftTrigger, false) == 1
+    assert machine.is_down(.LeftTrigger)
+}
+
+test "machine repeats dpad and triggers after 310 then every 155" {
+    let machine = StateMachine.new()
+    let down = RawState.empty().with_button(.DPadUp, true)
+    assert pressed_count(machine.feed(down, 1000), .DPadUp, false) == 1
+    assert pressed_count(machine.feed(down, 1309), .DPadUp, true) == 0
+    assert pressed_count(machine.feed(down, 1310), .DPadUp, true) == 1
+    assert pressed_count(machine.feed(down, 1464), .DPadUp, true) == 0
+    assert pressed_count(machine.feed(down, 1465), .DPadUp, true) == 1
+    let trigger = RawState { right_trigger: 255, ..RawState.empty() }
+    assert pressed_count(machine.feed(trigger, 2000), .RightTrigger, false) == 1
+    assert pressed_count(machine.feed(trigger, 2310), .RightTrigger, true) == 1
+    let face = RawState.empty().with_button(.A, true)
+    assert pressed_count(machine.feed(face, 3000), .A, false) == 1
+    assert pressed_count(machine.feed(face, 4000), .A, true) == 0
+}
+
+test "machine hold charges drains and completes once" {
+    let machine = StateMachine.new()
+    let back = RawState.empty().with_button(.Back, true)
+    let start = machine.feed(back, 0)
+    assert has_event(start, .HoldProgress { progress: 0.02 })
+    machine.feed(back, 500)
+    assert machine.hold_progress() > 0.51 && machine.hold_progress() < 0.53
+    let done = machine.feed(back, 1000)
+    assert has_event(done, .HoldProgress { progress: 1.0 })
+    assert has_event(done, .HoldCompleted)
+    let still = machine.feed(back, 1500)
+    assert !has_event(still, .HoldCompleted)
+    machine.feed(RawState.empty(), 1600)
+    assert machine.hold_progress() > 0.68 && machine.hold_progress() < 0.69
+    let drained = machine.feed(RawState.empty(), 1920)
+    assert machine.hold_progress() == 0.0
+    assert has_event(drained, .HoldProgress { progress: 0.0 })
+    let guide = RawState.empty().with_button(.Guide, true)
+    machine.feed(guide, 2000)
+    assert machine.hold_progress() == 0.02
+    let stopped = machine.stop()
+    assert has_event(stopped, .Released { button: .Guide })
+    assert has_event(stopped, .HoldProgress { progress: 0.0 })
+    assert machine.hold_progress() == 0.0
+}
+
+test "machine disconnect releases everything held" {
+    let machine = StateMachine.new()
+    let raw = RawState { left_trigger: 255, thumb_lx: 30000, ..RawState.empty() }
+        .with_button(.A, true)
+        .with_button(.LeftShoulder, true)
+    machine.feed(raw, 0)
+    assert machine.is_down(.A) && machine.is_down(.DPadRight) && machine.is_down(.LeftTrigger)
+    let gone = machine.feed_disconnected(100)
+    assert has_event(gone, .Released { button: .A })
+    assert has_event(gone, .Released { button: .DPadRight })
+    assert has_event(gone, .Released { button: .LeftTrigger })
+    assert has_event(gone, .ConnectionChanged { connected: false })
+    assert !machine.is_connected() && !machine.is_down(.A)
+    let again = machine.feed_disconnected(200)
+    assert !has_event(again, .ConnectionChanged { connected: false })
+    let typed = machine.set_controller_type(.PlayStation)
+    assert has_event(typed, .ControllerTypeChanged { controller_type: .PlayStation })
+    assert machine.set_controller_type(.PlayStation).len() == 0
+}
+
+test "raw merge keeps largest magnitude axis and max trigger" {
+    let a = RawState { thumb_lx: -20000, thumb_ly: 5000, left_trigger: 100, ..RawState.empty() }
+        .with_button(.A, true)
+    let b = RawState { thumb_lx: 15000, thumb_ly: -9000, left_trigger: 200, ..RawState.empty() }
+        .with_button(.B, true)
+    let merged = merge_raw_states([a, b])
+    assert merged.thumb_lx == -20000 && merged.thumb_ly == -9000
+    assert merged.left_trigger == 200
+    assert merged.is_down(.A) && merged.is_down(.B)
+    assert merge_raw_states([]) == RawState.empty()
+}
+
+test "capability bitmap parsing uses kernel word order" {
+    let key_words = parse_capability_words("0 0 0 3000000000000 0 0 0 0")
+    assert key_words.len() == 8
+    assert capability_has_bit(key_words, BTN_SOUTH.to_u64())
+    assert capability_has_bit(key_words, BTN_EAST.to_u64())
+    assert !capability_has_bit(key_words, BTN_WEST.to_u64())
+    let abs_words = parse_capability_words("30003")
+    assert capability_has_bit(abs_words, ABS_X.to_u64())
+    assert capability_has_bit(abs_words, ABS_HAT0X.to_u64())
+    assert !capability_has_bit(abs_words, ABS_Z.to_u64())
+    assert parse_capability_words("").len() == 0
+    assert parse_capability_words("zz 10").len() == 1
+    assert parse_hex_u64("054c") == .Some(0x054c)
+    assert parse_hex_u64("0x057e\n") == .Some(0x057e)
+    assert parse_hex_u64("nope") == .None
+}
+
+test "gamepad classification excludes power keyboard mouse touchpad" {
+    let pad_keys = parse_capability_words("0 0 0 3000000000000 0 0 0 0")
+    let pad_abs = parse_capability_words("30003")
+    assert is_gamepad("Sony Interactive Entertainment DualSense Wireless Controller", 0x054c, pad_keys, pad_abs)
+    assert is_gamepad("Microsoft X-Box 360 pad", 0x045e, pad_keys, pad_abs)
+    assert !is_gamepad("Power Button", 0, parse_capability_words("0 10000000000000 0"), parse_capability_words("0"))
+    assert !is_gamepad("AT Translated Set 2 keyboard", 0, parse_capability_words("0"), parse_capability_words("0"))
+    assert !is_gamepad("Logitech USB Optical Mouse", 0x046d, pad_keys, pad_abs)
+    assert !is_gamepad("Sony Interactive Entertainment DualSense Wireless Controller Touchpad", 0x054c, pad_keys, pad_abs)
+    assert !is_gamepad("Some Joystick", 0x1234, parse_capability_words("0"), pad_abs)
+}
+
+test "decoder press release hat stick trigger and syn" {
+    let decoder = EvdevDecoder.new()
+    assert decoder.feed(record_bytes(EV_KEY, BTN_SOUTH, 1).view_of()) == 1
+    assert decoder.state().raw.is_down(.A)
+    assert decoder.feed(record_bytes(EV_KEY, BTN_SOUTH, 2).view_of()) == 1
+    assert decoder.state().raw.is_down(.A)
+    decoder.feed(record_bytes(EV_KEY, BTN_SOUTH, 0).view_of())
+    assert !decoder.state().raw.is_down(.A)
+    decoder.feed(record_bytes(EV_ABS, ABS_HAT0X, -1).view_of())
+    assert decoder.state().raw_state().is_down(.DPadLeft)
+    assert !decoder.state().raw.is_down(.DPadLeft)
+    decoder.feed(record_bytes(EV_ABS, ABS_HAT0X, 0).view_of())
+    assert !decoder.state().raw_state().is_down(.DPadLeft)
+    decoder.feed(record_bytes(EV_ABS, ABS_Y, -32768).view_of())
+    assert decoder.state().raw.thumb_ly == 32767
+    decoder.feed(record_bytes(EV_ABS, ABS_Y, 32767).view_of())
+    assert decoder.state().raw.thumb_ly == -32767
+    decoder.feed(record_bytes(EV_ABS, ABS_X, 32767).view_of())
+    assert decoder.state().raw.thumb_lx == 32767
+    decoder.feed(record_bytes(EV_ABS, ABS_Z, 128).view_of())
+    assert decoder.state().raw.left_trigger == 128
+    decoder.feed(record_bytes(EV_KEY, BTN_TR2, 1).view_of())
+    assert decoder.state().raw.right_trigger == 255
+    decoder.feed(record_bytes(EV_KEY, BTN_THUMBL, 1).view_of())
+    assert decoder.state().thumb_left_click
+    decoder.feed(record_bytes(EV_SYN, SYN_REPORT, 0).view_of())
+    assert decoder.state().syn_reports == 1
+}
+
+test "decoder custom ranges normalize and clamp" {
+    let ranges = AxisRanges {
+        x: AxisRange { min: 0, max: 255 },
+        ..AxisRanges.defaults()
+    }
+    let decoder = EvdevDecoder.with_ranges(ranges)
+    decoder.feed(record_bytes(EV_ABS, ABS_X, 255).view_of())
+    assert decoder.state().raw.thumb_lx == 32767
+    decoder.feed(record_bytes(EV_ABS, ABS_X, 9999).view_of())
+    assert decoder.state().raw.thumb_lx == 32767
+    decoder.feed(record_bytes(EV_ABS, ABS_X, 0).view_of())
+    assert decoder.state().raw.thumb_lx == -32767
+}
+
+test "decoder buffers split records and survives garbage" {
+    let decoder = EvdevDecoder.new()
+    let record = record_bytes(EV_KEY, BTN_EAST, 1)
+    assert decoder.feed(record.view_range(0, 10)) == 0
+    assert decoder.pending_bytes() == 10
+    assert !decoder.state().raw.is_down(.B)
+    assert decoder.feed(record.view_range(10, 24)) == 1
+    assert decoder.pending_bytes() == 0
+    assert decoder.state().raw.is_down(.B)
+    let garbage: Vec<u8> = []
+    for _i in 0..24 {
+        garbage.push(255u8)
+    }
+    assert decoder.feed(garbage.view_of()) == 1
+    assert decoder.state().raw.is_down(.B)
+    assert decoder.feed(record.view_range(0, 5)) == 0
+    assert decoder.pending_bytes() == 5
+    decoder.reset()
+    assert decoder.pending_bytes() == 0
+    assert !decoder.state().raw.is_down(.B)
+}
+
+priv fn write_fixture(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cut = path.len()
+    while cut > 0 && path.byte(cut - 1) != 47 {
+        cut -= 1
+    }
+    std.sys.Fs.make_dir_all(path[0..cut - 1].clone())?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn write_pad_fixture(sys_root: str, event_name: str, name: str, vendor: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = "${sys_root}/${event_name}/device"
+    write_fixture("${base}/name", "${name}\n")?
+    write_fixture("${base}/id/bustype", "0003\n")?
+    write_fixture("${base}/id/vendor", "${vendor}\n")?
+    write_fixture("${base}/id/product", "0ce6\n")?
+    write_fixture("${base}/id/version", "8111\n")?
+    write_fixture("${base}/capabilities/ev", "b\n")?
+    write_fixture("${base}/capabilities/key", "0 0 0 3000000000000 0 0 0 0\n")?
+    write_fixture("${base}/capabilities/abs", "30003\n")?
+}
+
+test "enumeration over fixture sysfs skips non-gamepads" {
+    provide { std.sys.MemFs } {
+        write_fixture("/sys/class/input/event0/device/name", "Power Button\n")?
+        write_fixture("/sys/class/input/event0/device/id/vendor", "0000\n")?
+        write_fixture("/sys/class/input/event0/device/capabilities/key", "0 10000000000000 0\n")?
+        write_fixture("/sys/class/input/event0/device/capabilities/abs", "0\n")?
+        write_pad_fixture("/sys/class/input", "event5", "Sony Interactive Entertainment DualSense Wireless Controller", "054c")?
+        write_fixture("/sys/class/input/event2/device/name", "AT Translated Set 2 keyboard\n")?
+        write_fixture("/sys/class/input/event2/device/id/vendor", "0001\n")?
+        write_fixture("/sys/class/input/event2/device/capabilities/key", "0\n")?
+        write_fixture("/sys/class/input/event2/device/capabilities/abs", "0\n")?
+        let enumeration = enumerate_evdev("/sys/class/input", "/dev/input")
+        assert enumeration.devices.len() == 1
+        assert enumeration.skipped == 2
+        let info = enumeration.devices[0]
+        assert info.event_name == "event5"
+        assert info.dev_path == "/dev/input/event5"
+        assert info.vendor_id == 0x054c
+        assert info.controller_type == .PlayStation
+        assert info.has_key(BTN_SOUTH) && info.has_abs(ABS_X)
+        let missing = enumerate_evdev("/no/such/root", "/dev/input")
+        assert missing.devices.len() == 0
+        assert missing.diagnostics.len() == 1
+        assert missing.diagnostics[0].kind == .NotFound
+    }
+}
+
+test "hub over fixture tree opens polls hot-unplugs and shuts down" {
+    provide { std.sys.MemFs } {
+        write_pad_fixture("/sys/class/input", "event5", "Sony Interactive Entertainment DualSense Wireless Controller", "054c")?
+        std.sys.Fs.make_dir_all("/dev/input")?
+        std.sys.Fs.write("/dev/input/event5", record_bytes(EV_KEY, BTN_SOUTH, 1))?
+        let hub = EvdevHub.with_roots("/sys/class/input", "/dev/input")
+        let refreshed = hub.refresh(1000)
+        assert hub.device_count() == 1
+        assert hub.is_connected()
+        assert hub.controller_type() == .PlayStation
+        assert has_event(refreshed, .ConnectionChanged { connected: true })
+        let polled = hub.poll(1016)
+        assert pressed_count(polled, .A, false) == 1
+        assert hub.is_down(.A)
+        let _removed: Option<()> = try { std.sys.Fs.remove_tree("/sys/class/input/event5")? }
+        let unplugged = hub.refresh(1032)
+        assert has_event(unplugged, .Released { button: .A })
+        assert has_event(unplugged, .ConnectionChanged { connected: false })
+        assert hub.device_count() == 0
+        assert !hub.is_connected()
+        let final = hub.shutdown()
+        assert final.len() == 0
+    }
+}
+
+test "hub reports open failure as diagnostic not crash" {
+    provide { std.sys.MemFs } {
+        write_pad_fixture("/sys/class/input", "event5", "Sony Interactive Entertainment DualSense Wireless Controller", "054c")?
+        let hub = EvdevHub.with_roots("/sys/class/input", "/dev/input")
+        let events = hub.refresh(0)
+        assert events.len() == 0
+        assert hub.device_count() == 0
+        assert hub.diagnostics().len() == 1
+        assert hub.diagnostics()[0].kind == .NotFound
+        assert hub.diagnostics()[0].path == "/dev/input/event5"
+        let _ = hub.shutdown()
+    }
+}
+
+test "xinput conversion maps bits triggers and thumbs" {
+    let state = XInputState {
+        packet: 7,
+        gamepad: XInputGamepad {
+            buttons: 0x1531,
+            left_trigger: 200,
+            right_trigger: 30,
+            thumb_lx: -12345,
+            thumb_ly: 23456,
+            thumb_rx: 111,
+            thumb_ry: -222,
+        },
+    }
+    let raw = xinput_to_raw(state)
+    assert raw.is_down(.DPadUp) && raw.is_down(.Start) && raw.is_down(.Back)
+    assert raw.is_down(.LeftShoulder) && raw.is_down(.Guide) && raw.is_down(.A)
+    assert !raw.is_down(.B) && !raw.is_down(.DPadDown)
+    assert raw.left_trigger == 200 && raw.right_trigger == 30
+    assert raw.thumb_lx == -12345 && raw.thumb_ly == 23456
+    assert raw.thumb_rx == 111 && raw.thumb_ry == -222
+}
+
+test "xinput poll is unsupported off windows without calling symbol" {
+    provide { XInputSys } {
+        let poll = poll_xinput()
+        assert poll.supported == (std.os.target_os() == 2u8)
+        if std.os.target_os() != 2u8 {
+            assert !poll.connected
+            assert poll.slots == 0
+            assert poll.raw == RawState.empty()
+        }
+    }
+}

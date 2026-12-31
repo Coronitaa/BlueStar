@@ -14,6 +14,13 @@ Package {
         Dep { name: "zip", source: .Blood, caps: [] }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
     ]
+    ffi: Ffi {
+        symbols: ["XInputGetState"]
+        windows: Link {
+            libs: ["xinput"]
+            ld_flags: ["-Wl,/DELAYLOAD:xinput1_4.dll"]
+        }
+    }
     grants: [
         Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
         Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
