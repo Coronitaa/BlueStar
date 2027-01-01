@@ -1348,8 +1348,10 @@ pub fn XInputState.zero() -> XInputState {
 /// loaded; see `package.blood`). The .NET service also falls back to
 /// `xinput9_1_0.dll` and to WinMM for PlayStation/Nintendo pads;
 /// neither fallback is ported, so Windows coverage is XInput-only.
-/// The symbol is only called on Windows targets.
-pub extern service XInputSys {
+/// The symbol is only called on Windows targets. `shareable`:
+/// `XInputGetState` is documented thread-safe and the GUI gamepad
+/// coordinator polls it from its own task (vía AC).
+pub shareable extern service XInputSys {
     @target(os: "windows")
     priv fn get_state(index: u32, mut state: XInputState) -> u32 = "XInputGetState";
 }

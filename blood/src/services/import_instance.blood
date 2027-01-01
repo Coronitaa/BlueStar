@@ -1,0 +1,1534 @@
+/// Instance import execution (vía AC): Steam/Epic/Microsoft scans,
+/// folder import and ZIP import that actually create persisted
+/// `instance.json` records. The GUI surfaces only collect the source
+/// and path; every filesystem decision lives here so Home/host stay
+/// thin and the behavior is MemFs-testable.
+///
+/// Duplicate rule: an existing instance with the same normalized
+/// install path, the same source archive, or the same
+/// origin+platform id (Steam app id when no platform id is stored)
+/// is skipped, never overwritten. New ids are deterministic
+/// GUID-shaped hashes of origin/platform/path, so re-importing the
+/// same title is idempotent and a collision with a different record
+/// is reported as a duplicate/conflict instead of clobbering it.
+///
+/// ZIP import is confined and validated before inflation (zip-slip,
+/// absolute paths and case-insensitive duplicates refused), unwraps
+/// a single wrapper folder, and extracts to a temporary sibling
+/// under `<appData>/imports` that is renamed into place only after
+/// every entry lands. The `zip` dependency is in-memory, so archive
+/// and inflated sizes are capped (see constants); a larger game ZIP
+/// fails honestly with `too_large` instead of exhausting RAM.
+namespace bluestar.services.import_instance
+
+pub const MAX_IMPORT_ZIP_BYTES: u64 = 1073741824
+pub const MAX_IMPORT_ZIP_ENTRIES: u64 = 20000
+pub const MAX_IMPORT_ZIP_ENTRY_BYTES: u64 = 1073741824
+pub const MAX_IMPORT_ZIP_INFLATED_BYTES: u64 = 4294967296
+
+/// One importable title found by a scan or a picked path.
+pub struct ImportCandidate {
+    pub name: str = ""
+    pub app_id: u64 = 0
+    pub install_path: str = ""
+    /// InstanceOrigin code: DepotBox 0, Steam 1, ImportedFolder 2,
+    /// EpicGames 3, MicrosoftStore 4.
+    pub origin_code: i64 = 2
+    pub platform_app_id: str = ""
+    pub executable_path: str = ""
+    pub source_archive_path: str = ""
+}
+
+/// Structured import result. `code` is stable for the host:
+/// `imported`, `no_new_instances`, `steam_not_found`,
+/// `epic_not_found`, `microsoft_not_found`, `not_found`,
+/// `invalid_archive`, `unsafe_path`, `duplicate_entry`,
+/// `too_large`, `dest_exists`, `io_error`, `invalid_argument`.
+pub struct ImportOutcome {
+    pub created: Vec<bluestar.storage.GameInstanceRecord> = []
+    pub skipped_duplicates: u64 = 0
+    pub scanned: u64 = 0
+    pub code: str = "no_new_instances"
+    pub notice: str = ""
+}
+
+priv fn outcome(
+    move created: Vec<bluestar.storage.GameInstanceRecord>,
+    skipped: u64,
+    scanned: u64,
+    code: str,
+    notice: str,
+) -> ImportOutcome {
+    ImportOutcome {
+        created: created,
+        skipped_duplicates: skipped,
+        scanned: scanned,
+        code: code.clone(),
+        notice: notice.clone(),
+    }
+}
+
+priv fn lower(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+priv fn join(separator: str, root: str, leaf: str) -> str {
+    if root.len() == 0 {
+        return leaf.clone()
+    }
+    if root.ends_with(separator) {
+        return "${root}${leaf}"
+    }
+    "${root}${separator}${leaf}"
+}
+
+priv fn join_parts(separator: str, parts: Vec<str>) -> str {
+    let path = ""
+    for part in parts {
+        if part.len() == 0 {
+            continue
+        }
+        path = if path.len() == 0 {
+            part.clone()
+        } else {
+            join(separator, path, part)
+        }
+    }
+    move path
+}
+
+priv fn join_relative(separator: str, root: str, relative: str) -> str {
+    let path = root.clone()
+    for segment in relative.split("/") {
+        if segment.len() > 0 {
+            path = join(separator, path, segment)
+        }
+    }
+    move path
+}
+
+priv fn trim_trailing_separators(path: str) -> str {
+    let trimmed = path.trim()
+    loop {
+        if trimmed.len() > 1
+            && (trimmed.ends_with("/") || trimmed.ends_with("\\")) {
+            trimmed = trimmed[0..trimmed.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    move trimmed
+}
+
+priv fn base_name(path: str) -> str {
+    let trimmed = trim_trailing_separators(path)
+    let name = trimmed.clone()
+    for separator in ["/", "\\"] {
+        let parts = name.split(separator)
+        if parts.len() > 1 {
+            name = parts[parts.len() - 1].clone()
+        }
+    }
+    move name
+}
+
+priv fn stem_of(name: str) -> str {
+    let dot: i64 = -1
+    for i in 0..name.len() {
+        if name.byte(i) == 46 {
+            dot = i.to_i64()
+        }
+    }
+    if dot > 0 {
+        return name[0..dot.to_u64()].clone()
+    }
+    name.clone()
+}
+
+priv fn path_key(path: str) -> str {
+    lower(trim_trailing_separators(path).replace("\\", "/"))
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(found) => found
+        .Err(_) => false
+    }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => stat.kind is .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => stat.kind is .File
+        .Err(_) => false
+    }
+}
+
+priv fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try { std.sys.Fs.read_text(path)? }
+    text
+}
+
+priv fn env_get(env: Vec<(str, str)>, name: str) -> str {
+    for pair in env {
+        if lower(pair.0) == lower(name) {
+            return pair.1.clone()
+        }
+    }
+    ""
+}
+
+/// Deterministic GUID-shaped id for a candidate. Two FNV-1a passes
+/// with different seeds give the 128 bits; version/variant nibbles
+/// are stamped so the value also looks like a UUID to other tools.
+pub fn deterministic_id(candidate: ImportCandidate) -> str {
+    let seed = "${candidate.origin_code}|${candidate.app_id}|${lower(candidate.platform_app_id.trim())}|${path_key(candidate.install_path)}|${path_key(candidate.source_archive_path)}"
+    let hex = hash_hex(seed)
+    let variant = match hex.byte(16) % 4 {
+        0 => "8"
+        1 => "9"
+        2 => "a"
+        _ => "b"
+    }
+    "${hex[0..8]}-${hex[8..12]}-5${hex[13..16]}-${variant}${hex[17..20]}-${hex[20..32]}"
+}
+
+priv fn hash_hex(seed: str) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for pass in 0..2 {
+        let hash: u64 = if pass == 0 {
+            1469598103934665603
+        } else {
+            1099511628211
+        }
+        for i in 0..seed.len() {
+            hash = (hash ^ seed.byte(i).to_u64()).wrapping_mul(1099511628211)
+            hash = hash ^ (hash >> 29)
+        }
+        // SplitMix64 finalizer per pass for avalanche.
+        let z = hash.wrapping_add(11400714819323198485)
+        z = (z ^ (z >> 30)).wrapping_mul(13787848793156543929)
+        z = (z ^ (z >> 27)).wrapping_mul(10723151780598845931)
+        z = z ^ (z >> 31)
+        let shift: u64 = 60
+        loop {
+            let nibble = (z >> shift) & 15
+            out = "${out}${digits[nibble..nibble + 1]}"
+            if shift == 0 {
+                break
+            }
+            shift -= 4
+        }
+    }
+    move out
+}
+
+priv fn slugify(name: str) -> str {
+    let out = ""
+    let last_dash = true
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        let ch = if byte >= 65 && byte <= 90 {
+            name[i..i + 1].clone()
+        } else {
+            lower(name[i..i + 1].clone())
+        }
+        let ok = (byte >= 48 && byte <= 57)
+            || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122)
+        if ok {
+            out = "${out}${lower(ch)}"
+            last_dash = false
+        } else if !last_dash && out.len() > 0 {
+            out = "${out}-"
+            last_dash = true
+        }
+        if out.len() >= 48 {
+            break
+        }
+    }
+    loop {
+        if out.ends_with("-") {
+            out = out[0..out.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    if out.len() == 0 { "game" } else { out }
+}
+
+priv fn is_executable_name(name: str) -> bool {
+    let lowered = lower(name)
+    lowered.ends_with(".exe") || lowered.ends_with(".appimage")
+        || lowered.ends_with(".x86_64")
+}
+
+priv fn executable_score(name: str, folder_name: str) -> u64 {
+    let stem = lower(stem_of(name))
+    let folder = lower(folder_name)
+    let score: u64 = 100
+    if stem == folder {
+        score -= 60
+    } else if folder.len() > 0 && stem.contains(folder) {
+        score -= 30
+    } else if stem.contains("game") {
+        score -= 10
+    }
+    for marker in [
+        "uninstall", "unins", "setup", "crash", "redist", "vcredist",
+        "dxsetup", "launcher", "updater", "helper",
+    ] {
+        if stem.contains(marker) {
+            score += 80
+        }
+    }
+    score + name.len()
+}
+
+/// Best top-level executable in `install_path`, deterministic:
+/// folder-name match wins, installer/uninstaller names lose.
+/// Empty when the folder has no recognizable executable.
+pub fn detect_executable(
+    separator: str,
+    install_path: str,
+) -> str needs { std.sys.Fs } {
+    let entries = match (try std.sys.Fs.list(install_path)) {
+        .Ok(value) => value
+        .Err(_) => return ""
+    }
+    let folder = base_name(install_path)
+    let best = ""
+    let best_score: u64 = 1000000
+    for entry in entries {
+        if !(entry.kind is .File) || !is_executable_name(entry.name) {
+            continue
+        }
+        let score = executable_score(entry.name, folder)
+        if score < best_score
+            || (score == best_score && lower(entry.name) < lower(best)) {
+            best = entry.name.clone()
+            best_score = score
+        }
+    }
+    if best.len() == 0 {
+        return ""
+    }
+    join(separator, install_path, best)
+}
+
+priv fn platform_key(
+    origin_code: i64,
+    app_id: u64,
+    platform_app_id: str,
+) -> str {
+    let platform = lower(platform_app_id.trim())
+    if platform.len() > 0 {
+        return "${origin_code}:platform:${platform}"
+    }
+    if app_id > 0 {
+        return "${origin_code}:app:${app_id}"
+    }
+    ""
+}
+
+priv fn is_duplicate(
+    existing: Vec<bluestar.storage.GameInstanceRecord>,
+    candidate: ImportCandidate,
+) -> bool {
+    let wanted_path = path_key(candidate.install_path)
+    let wanted_archive = path_key(candidate.source_archive_path)
+    let wanted_platform = platform_key(
+        candidate.origin_code,
+        candidate.app_id,
+        candidate.platform_app_id,
+    )
+    for record in existing {
+        if wanted_path.len() > 0
+            && path_key(record.install_path) == wanted_path {
+            return true
+        }
+        if wanted_archive.len() > 0 {
+            if record.source_archive_path is .Some(archive)
+                && path_key(archive) == wanted_archive {
+                return true
+            }
+        }
+        if wanted_platform.len() > 0 {
+            let existing_platform = platform_key(
+                record.origin_code,
+                record.app_id,
+                record.platform_app_id.clone() ?? "",
+            )
+            if existing_platform == wanted_platform {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn record_for_candidate(
+    candidate: ImportCandidate,
+    now_unix: i64,
+) -> bluestar.storage.GameInstanceRecord {
+    let record = bluestar.storage.empty_instance()
+    let stamp = bluestar.storage.timestamp_from_unix_utc(now_unix)
+    record.id = deterministic_id(candidate)
+    record.name = candidate.name.trim().clone()
+    record.app_id = candidate.app_id
+    record.install_path = trim_trailing_separators(candidate.install_path)
+    record.created_at = stamp.clone()
+    record.updated_at = stamp
+    record.status_code = 2
+    record.origin_code = if candidate.origin_code >= 0
+        && candidate.origin_code <= 4 {
+        candidate.origin_code
+    } else {
+        2
+    }
+    if candidate.platform_app_id.trim().len() > 0 {
+        record.platform_app_id = .Some(candidate.platform_app_id.trim().clone())
+    }
+    if candidate.executable_path.trim().len() > 0 {
+        record.executable_path = .Some(candidate.executable_path.trim().clone())
+    }
+    if candidate.source_archive_path.trim().len() > 0 {
+        record.source_archive_path =
+            .Some(candidate.source_archive_path.trim().clone())
+    }
+    move record
+}
+
+priv fn opt_json(value: Option<str>) -> str {
+    match value {
+        .Some(text) => std.json.encode<str>(text)
+        .None => "null"
+    }
+}
+
+priv fn instance_json(record: bluestar.storage.GameInstanceRecord) -> str {
+    let lines: Vec<str> = [
+        "{",
+        "  \"id\": ${std.json.encode<str>(record.id)},",
+        "  \"name\": ${std.json.encode<str>(record.name)},",
+        "  \"appId\": ${record.app_id},",
+        "  \"installPath\": ${std.json.encode<str>(record.install_path)},",
+        "  \"schemaVersion\": 1,",
+        "  \"createdAt\": ${std.json.encode<str>(record.created_at)},",
+        "  \"updatedAt\": ${std.json.encode<str>(record.updated_at)},",
+        "  \"status\": 2,",
+        "  \"origin\": ${record.origin_code},",
+        "  \"platformAppId\": ${opt_json(record.platform_app_id)},",
+        "  \"executablePath\": ${opt_json(record.executable_path)},",
+        "  \"sourceArchivePath\": ${opt_json(record.source_archive_path)},",
+        "  \"dlcUnlockerMethod\": \"SmokeAPI\"",
+        "}",
+    ]
+    "${std.text.join(lines, "\n")}\n"
+}
+
+priv fn load_existing(
+    app_data: str,
+    separator: str,
+) -> Vec<bluestar.storage.GameInstanceRecord> needs { std.sys.Fs } {
+    let root = join(separator, app_data, "instances")
+    match (try bluestar.storage.load_instances(root, separator)) {
+        .Ok(load) => load.instances
+        .Err(_) => []
+    }
+}
+
+/// Persists every non-duplicate candidate as
+/// `<appData>/instances/<id>/instance.json` (atomic tmp+rename,
+/// never overwriting an existing file or directory).
+pub fn import_candidates(
+    app_data: str,
+    separator: str,
+    candidates: Vec<ImportCandidate>,
+    now_unix: i64,
+) -> ImportOutcome needs { std.sys.Fs } {
+    if app_data.trim().len() == 0 {
+        return outcome(
+            [], 0, candidates.len(), "invalid_argument",
+            "Import unavailable: no app data directory.",
+        )
+    }
+    let existing = load_existing(app_data, separator)
+    let created: Vec<bluestar.storage.GameInstanceRecord> = []
+    let skipped: u64 = 0
+    for candidate in candidates {
+        if candidate.name.trim().len() == 0
+            || candidate.install_path.trim().len() == 0 {
+            skipped += 1
+            continue
+        }
+        if is_duplicate(existing, candidate) {
+            skipped += 1
+            continue
+        }
+        let record = record_for_candidate(candidate, now_unix)
+        let dir = join_parts(separator, [app_data.clone(), "instances", record.id.clone()])
+        let file = join(separator, dir, "instance.json")
+        if exists(file) || exists(dir) {
+            skipped += 1
+            continue
+        }
+        match (try std.sys.Fs.make_dir_all(dir)) {
+            .Ok(_) => {}
+            .Err(error) => {
+                return outcome(
+                    move created, skipped, candidates.len(), "io_error",
+                    "Could not create instance folder for ${record.name}: ${error}",
+                )
+            }
+        }
+        let tmp = "${file}.tmp"
+        match (try std.sys.Fs.write(
+            tmp,
+            std.bytes.of_str(instance_json(record)),
+        )) {
+            .Ok(_) => {}
+            .Err(error) => {
+                let _ = try std.sys.Fs.remove(tmp)
+                return outcome(
+                    move created, skipped, candidates.len(), "io_error",
+                    "Could not write instance.json for ${record.name}: ${error}",
+                )
+            }
+        }
+        match (try std.sys.Fs.rename(tmp, file)) {
+            .Ok(_) => {}
+            .Err(error) => {
+                let _ = try std.sys.Fs.remove(tmp)
+                return outcome(
+                    move created, skipped, candidates.len(), "io_error",
+                    "Could not finish importing ${record.name}: ${error}",
+                )
+            }
+        }
+        existing.push(record.clone())
+        created.push(record)
+    }
+    if created.len() > 0 {
+        let notice = if created.len() == 1 {
+            "Imported ${created[0].name}."
+        } else {
+            "Imported ${created.len()} games."
+        }
+        let full_notice = if skipped > 0 {
+            "${notice} ${skipped} already in library."
+        } else {
+            notice
+        }
+        return outcome(
+            move created, skipped, candidates.len(), "imported", full_notice,
+        )
+    }
+    outcome(
+        move created,
+        skipped,
+        candidates.len(),
+        "no_new_instances",
+        if candidates.len() == 0 {
+            "No games found to import."
+        } else {
+            "Everything found is already in your library."
+        },
+    )
+}
+
+/// Steam scan: libraryfolders from both known locations, every
+/// `appmanifest_*.acf`, excluded redistributables dropped, install
+/// folders must exist. Candidates carry the real Steam app id.
+pub fn scan_steam(
+    separator: str,
+    steam_root: str,
+) -> Vec<ImportCandidate> needs { std.sys.Fs } {
+    let candidates: Vec<ImportCandidate> = []
+    if steam_root.trim().len() == 0 || !is_dir(steam_root) {
+        return candidates
+    }
+    let folders_text: Option<str> = .None
+    for relative in ["steamapps/libraryfolders.vdf", "config/libraryfolders.vdf"] {
+        if folders_text is .None {
+            folders_text = read_text(join_relative(separator, steam_root, relative))
+        }
+    }
+    let existing_dirs: Vec<str> = [steam_root.clone()]
+    if folders_text is .Some(text) {
+        for path in bluestar.launcher.steam_local.library_folder_paths(text) {
+            if is_dir(path) {
+                existing_dirs.push(path.clone())
+            }
+        }
+    }
+    let libraries = bluestar.launcher.steam_local.library_folders(
+        steam_root,
+        folders_text,
+        existing_dirs,
+    )
+    for library in libraries {
+        let steamapps = join(separator, library, "steamapps")
+        let common = join(separator, steamapps, "common")
+        let entries = match (try std.sys.Fs.list(steamapps)) {
+            .Ok(value) => value
+            .Err(_) => continue
+        }
+        for entry in entries {
+            let lowered = lower(entry.name)
+            if !(entry.kind is .File)
+                || !lowered.starts_with("appmanifest_")
+                || !lowered.ends_with(".acf") {
+                continue
+            }
+            let text = match read_text(join(separator, steamapps, entry.name)) {
+                .Some(value) => value
+                .None => continue
+            }
+            let game = match bluestar.launcher.steam_local.parse_app_manifest(
+                text,
+                common,
+            ) {
+                .Some(value) => value
+                .None => continue
+            }
+            if bluestar.launcher.steam_local.is_excluded_app_id(game.app_id) {
+                continue
+            }
+            let install_path = join(separator, common, game.install_dir)
+            if !is_dir(install_path) {
+                continue
+            }
+            let seen = false
+            for candidate in candidates {
+                if candidate.app_id == game.app_id {
+                    seen = true
+                }
+            }
+            if seen {
+                continue
+            }
+            candidates.push(ImportCandidate {
+                name: game.name.clone(),
+                app_id: game.app_id,
+                install_path: install_path.clone(),
+                origin_code: 1,
+                platform_app_id: "${game.app_id}",
+                executable_path: detect_executable(separator, install_path),
+                source_archive_path: "",
+            })
+        }
+    }
+    candidates.sort_by(compare_candidates)
+    move candidates
+}
+
+priv fn compare_candidates(a: ImportCandidate, b: ImportCandidate) -> Ordering {
+    let x = lower(a.name)
+    let y = lower(b.name)
+    if x < y {
+        return .Less
+    }
+    if x > y {
+        return .Greater
+    }
+    .Equal
+}
+
+/// Extracts one JSON string field (`"Key": "value"`) with escape
+/// handling. Deliberately small: Epic `.item` manifests are flat
+/// for the fields import needs, and a full JSON walk would still
+/// have to decide what to do with nested duplicates.
+pub fn json_string_field(text: str, key: str) -> Option<str> {
+    let needle = "\"${key}\""
+    let at: i64 = -1
+    let i: u64 = 0
+    loop {
+        if i + needle.len() > text.len() {
+            break
+        }
+        if text[i..i + needle.len()] == needle {
+            at = i.to_i64()
+            break
+        }
+        i += 1
+    }
+    if at < 0 {
+        return .None
+    }
+    let pos = at.to_u64() + needle.len()
+    loop {
+        if pos >= text.len() {
+            return .None
+        }
+        let byte = text.byte(pos)
+        if byte == 58 {
+            pos += 1
+            break
+        }
+        if byte != 32 && byte != 9 && byte != 10 && byte != 13 {
+            return .None
+        }
+        pos += 1
+    }
+    loop {
+        if pos >= text.len() {
+            return .None
+        }
+        let byte = text.byte(pos)
+        if byte == 34 {
+            pos += 1
+            break
+        }
+        if byte != 32 && byte != 9 && byte != 10 && byte != 13 {
+            return .None
+        }
+        pos += 1
+    }
+    let out = ""
+    loop {
+        if pos >= text.len() {
+            return .None
+        }
+        let byte = text.byte(pos)
+        if byte == 34 {
+            return .Some(out)
+        }
+        if byte == 92 && pos + 1 < text.len() {
+            let escaped = text.byte(pos + 1)
+            match escaped {
+                34 => out = "${out}\""
+                92 => out = "${out}\\"
+                47 => out = "${out}/"
+                98 => out = "${out}\u{0008}"
+                102 => out = "${out}\u{000c}"
+                110 => out = "${out}\n"
+                114 => out = "${out}\r"
+                116 => out = "${out}\t"
+                117 => {
+                    if pos + 5 < text.len() {
+                        let code = hex4(text[pos + 2..pos + 6])
+                        if code is .Some(value) && value < 128 && value > 0 {
+                            out = "${out}${byte_string(value.to_u8())}"
+                        }
+                        pos += 4
+                    }
+                }
+                _ => out = "${out}${text[pos + 1..pos + 2]}"
+            }
+            pos += 2
+            continue
+        }
+        out = "${out}${text[pos..pos + 1]}"
+        pos += 1
+    }
+}
+
+priv fn hex4(text: str) -> Option<u64> {
+    if text.len() != 4 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..4 {
+        let byte = text.byte(i)
+        let digit = if byte >= 48 && byte <= 57 {
+            (byte - 48).to_u64()
+        } else if byte >= 65 && byte <= 70 {
+            (byte - 55).to_u64()
+        } else if byte >= 97 && byte <= 102 {
+            (byte - 87).to_u64()
+        } else {
+            return .None
+        }
+        value = value * 16 + digit
+    }
+    .Some(value)
+}
+
+priv fn byte_string(byte: u8) -> str {
+    let bytes: Vec<u8> = [byte]
+    match (try std.text.from_utf8(bytes)) {
+        .Ok(text) => text
+        .Err(_) => ""
+    }
+}
+
+/// One Epic `.item` manifest as a candidate (existence of the
+/// install folder is the scanner's check, not the parser's).
+pub fn parse_epic_manifest(text: str) -> Option<ImportCandidate> {
+    let install = json_string_field(text, "InstallLocation") ?? ""
+    if install.trim().len() == 0 {
+        return .None
+    }
+    let app_name = json_string_field(text, "AppName") ?? ""
+    let display = json_string_field(text, "DisplayName") ?? ""
+    let name = if display.trim().len() > 0 {
+        display.trim().clone()
+    } else if app_name.trim().len() > 0 {
+        app_name.trim().clone()
+    } else {
+        base_name(install)
+    }
+    .Some(ImportCandidate {
+        name: name,
+        app_id: 0,
+        install_path: trim_trailing_separators(install),
+        origin_code: 3,
+        platform_app_id: app_name.trim().clone(),
+        executable_path: json_string_field(text, "LaunchExecutable") ?? "",
+        source_archive_path: "",
+    })
+}
+
+/// Epic scan over `%ProgramData%\Epic\EpicGamesLauncher\Data\Manifests`.
+/// No ProgramData (Linux without a known Epic install) means no
+/// candidates, reported honestly by the caller.
+pub fn scan_epic(
+    separator: str,
+    env: Vec<(str, str)>,
+) -> Vec<ImportCandidate> needs { std.sys.Fs } {
+    let candidates: Vec<ImportCandidate> = []
+    let program_data = env_get(env, "ProgramData")
+    if program_data.trim().len() == 0 {
+        return candidates
+    }
+    let manifests = join_parts(separator, [
+        program_data.clone(),
+        "Epic",
+        "EpicGamesLauncher",
+        "Data",
+        "Manifests",
+    ])
+    let entries = match (try std.sys.Fs.list(manifests)) {
+        .Ok(value) => value
+        .Err(_) => return candidates
+    }
+    for entry in entries {
+        if !(entry.kind is .File)
+            || !lower(entry.name).ends_with(".item") {
+            continue
+        }
+        let text = match read_text(join(separator, manifests, entry.name)) {
+            .Some(value) => value
+            .None => continue
+        }
+        let candidate = match parse_epic_manifest(text) {
+            .Some(value) => value
+            .None => continue
+        }
+        if !is_dir(candidate.install_path) {
+            continue
+        }
+        if candidate.executable_path.trim().len() > 0
+            && !is_file(candidate.executable_path)
+            && !candidate.executable_path.contains(":") {
+            candidate.executable_path = join_relative(
+                separator,
+                candidate.install_path,
+                candidate.executable_path.replace("\\", "/"),
+            )
+        }
+        if candidate.executable_path.trim().len() == 0
+            || !is_file(candidate.executable_path) {
+            candidate.executable_path =
+                detect_executable(separator, candidate.install_path)
+        }
+        candidates.push(candidate)
+    }
+    candidates.sort_by(compare_candidates)
+    move candidates
+}
+
+/// Microsoft/Xbox scan: `<drive>\XboxGames\<Game>\Content` roots
+/// derived from the environment snapshot. `WindowsApps` is
+/// ACL-protected and intentionally not walked; when nothing
+/// readable is found the caller says so instead of faking success.
+pub fn scan_microsoft(
+    separator: str,
+    env: Vec<(str, str)>,
+) -> Vec<ImportCandidate> needs { std.sys.Fs } {
+    let roots: Vec<str> = []
+    let system_drive = env_get(env, "SystemDrive").trim()
+    if system_drive.len() > 0 {
+        let drive = if system_drive.ends_with(separator)
+            || system_drive.ends_with("/") {
+            trim_trailing_separators(system_drive)
+        } else {
+            system_drive.clone()
+        }
+        roots.push(join(separator, drive, "XboxGames"))
+    }
+    for name in ["ProgramFiles", "ProgramFiles(x86)"] {
+        let base = env_get(env, name).trim()
+        if base.len() > 0 {
+            roots.push(join(separator, base, "XboxGames"))
+        }
+    }
+    let candidates: Vec<ImportCandidate> = []
+    for root in roots {
+        let entries = match (try std.sys.Fs.list(root)) {
+            .Ok(value) => value
+            .Err(_) => continue
+        }
+        for entry in entries {
+            if !(entry.kind is .Dir) {
+                continue
+            }
+            let game_dir = join(separator, root, entry.name)
+            let content = join(separator, game_dir, "Content")
+            let install_path = if is_dir(content) {
+                content
+            } else {
+                game_dir.clone()
+            }
+            let executable = detect_executable(separator, install_path)
+            if executable.len() == 0 {
+                continue
+            }
+            let seen = false
+            for candidate in candidates {
+                if path_key(candidate.install_path) == path_key(install_path) {
+                    seen = true
+                }
+            }
+            if seen {
+                continue
+            }
+            candidates.push(ImportCandidate {
+                name: entry.name.clone(),
+                app_id: 0,
+                install_path: install_path,
+                origin_code: 4,
+                platform_app_id: entry.name.clone(),
+                executable_path: executable,
+                source_archive_path: "",
+            })
+        }
+    }
+    candidates.sort_by(compare_candidates)
+    move candidates
+}
+
+/// Scan + import for `steam` / `epic` / `microsoft`.
+pub fn scan_and_import(
+    source: str,
+    app_data: str,
+    separator: str,
+    steam_root: str,
+    env: Vec<(str, str)>,
+    now_unix: i64,
+) -> ImportOutcome needs { std.sys.Fs } {
+    let candidates = match lower(source.trim()) {
+        "steam" => scan_steam(separator, steam_root)
+        "epic" => scan_epic(separator, env)
+        "microsoft" => scan_microsoft(separator, env)
+        _ => {
+            return outcome(
+                [], 0, 0, "invalid_argument",
+                "Unknown import source: ${source}",
+            )
+        }
+    }
+    if candidates.len() == 0 {
+        let (code, notice) = match lower(source.trim()) {
+            "steam" => (
+                "steam_not_found",
+                "No installed Steam games were found. Check that Steam is installed and its library folders exist.",
+            )
+            "epic" => (
+                "epic_not_found",
+                "No installed Epic Games titles were found on this system.",
+            )
+            _ => (
+                "microsoft_not_found",
+                "No readable Microsoft Store / Xbox games were found (XboxGames folders). WindowsApps is protected and cannot be scanned.",
+            )
+        }
+        return outcome([], 0, 0, code, notice)
+    }
+    import_candidates(app_data, separator, candidates, now_unix)
+}
+
+priv fn candidate_from_record(
+    record: bluestar.storage.GameInstanceRecord,
+    install_path: str,
+    source_archive_path: str,
+    separator: str,
+) -> ImportCandidate needs { std.sys.Fs } {
+    let executable = ""
+    if record.executable_path is .Some(exe) && exe.trim().len() > 0 {
+        let leaf = base_name(exe)
+        let in_place = join(separator, install_path, leaf)
+        executable = if is_file(in_place) {
+            in_place
+        } else if is_file(exe) {
+            exe.clone()
+        } else {
+            ""
+        }
+    }
+    if executable.len() == 0 {
+        executable = detect_executable(separator, install_path)
+    }
+    ImportCandidate {
+        name: if record.name.trim().len() > 0 {
+            record.name.trim().clone()
+        } else {
+            base_name(install_path)
+        },
+        app_id: record.app_id,
+        install_path: install_path.clone(),
+        origin_code: if record.origin_code >= 1 && record.origin_code <= 4 {
+            record.origin_code
+        } else {
+            2
+        },
+        platform_app_id: record.platform_app_id.clone() ?? "",
+        executable_path: executable,
+        source_archive_path: source_archive_path.clone(),
+    }
+}
+
+/// Folder import: an `instance.json` inside supplies metadata,
+/// otherwise the folder name is the title. The folder itself is
+/// never moved or modified.
+pub fn import_folder(
+    app_data: str,
+    separator: str,
+    folder: str,
+    now_unix: i64,
+) -> ImportOutcome needs { std.sys.Fs } {
+    let path = trim_trailing_separators(folder)
+    if path.len() == 0 || !is_dir(path) {
+        return outcome(
+            [], 0, 0, "not_found",
+            "Import folder not found: ${folder}",
+        )
+    }
+    let candidate = ImportCandidate {
+        name: base_name(path),
+        app_id: 0,
+        install_path: path.clone(),
+        origin_code: 2,
+        platform_app_id: "",
+        executable_path: detect_executable(separator, path),
+        source_archive_path: "",
+    }
+    let manifest = join(separator, path, "instance.json")
+    if read_text(manifest) is .Some(text) {
+        match (try bluestar.storage.parse_instance(text, .None)) {
+            .Ok(record) => {
+                candidate = candidate_from_record(record, path, "", separator)
+            }
+            .Err(_) => {}
+        }
+    }
+    import_candidates(app_data, separator, [candidate], now_unix)
+}
+
+priv fn zip_options() -> zip.Options {
+    zip.Options {
+        max_entries: MAX_IMPORT_ZIP_ENTRIES,
+        max_archive_bytes: MAX_IMPORT_ZIP_BYTES,
+        max_entry_bytes: MAX_IMPORT_ZIP_ENTRY_BYTES,
+        max_inflated_bytes: MAX_IMPORT_ZIP_INFLATED_BYTES,
+        max_inflate_bytes: MAX_IMPORT_ZIP_ENTRY_BYTES,
+    }
+}
+
+priv struct ZipEntryPlan {
+    index: u64 = 0
+    relative: str = ""
+    is_dir: bool = false
+}
+
+/// ZIP import: validate every name before inflating anything,
+/// unwrap a single wrapper folder, extract confined under
+/// `<appData>/imports/<slug>-<hash>` via a temporary sibling, then
+/// persist the instance. An existing destination or an already
+/// imported archive is a duplicate, never an overwrite.
+pub fn import_zip(
+    app_data: str,
+    separator: str,
+    zip_path: str,
+    now_unix: i64,
+) -> ImportOutcome needs { std.sys.Fs } {
+    if app_data.trim().len() == 0 {
+        return outcome(
+            [], 0, 0, "invalid_argument",
+            "Import unavailable: no app data directory.",
+        )
+    }
+    let stat = match (try std.sys.Fs.stat(zip_path)) {
+        .Ok(value) => value
+        .Err(_) => {
+            return outcome(
+                [], 0, 0, "not_found",
+                "Import ZIP not found: ${zip_path}",
+            )
+        }
+    }
+    if stat.kind is .Dir {
+        return outcome(
+            [], 0, 0, "not_found",
+            "Import ZIP not found: ${zip_path}",
+        )
+    }
+    if stat.len > MAX_IMPORT_ZIP_BYTES {
+        return outcome(
+            [], 0, 0, "too_large",
+            "ZIP is larger than the in-memory import limit (${MAX_IMPORT_ZIP_BYTES} bytes); extract it and import the folder instead.",
+        )
+    }
+    // Already imported from this archive: no re-extraction.
+    for record in load_existing(app_data, separator) {
+        if record.source_archive_path is .Some(archive)
+            && path_key(archive) == path_key(zip_path) {
+            return outcome(
+                [], 1, 1, "no_new_instances",
+                "${record.name} was already imported from this ZIP.",
+            )
+        }
+    }
+    let bytes = match (try std.sys.Fs.read(zip_path)) {
+        .Ok(value) => value
+        .Err(error) => {
+            return outcome(
+                [], 0, 0, "io_error",
+                "Could not read ZIP: ${error}",
+            )
+        }
+    }
+    let options = zip_options()
+    let archive = match (try zip.Archive.from_bytes_with(
+        bytes.view_of(),
+        options,
+    )) {
+        .Ok(value) => value
+        .Err(error) => {
+            return outcome(
+                [], 0, 0, "invalid_archive",
+                "Not a valid ZIP archive: ${error}",
+            )
+        }
+    }
+    let entries = archive.entries()
+    if entries.len() > MAX_IMPORT_ZIP_ENTRIES {
+        return outcome(
+            [], 0, entries.len(), "too_large",
+            "ZIP has more than ${MAX_IMPORT_ZIP_ENTRIES} entries.",
+        )
+    }
+    // Validate all names first; nothing inflates before this loop.
+    let plans: Vec<ZipEntryPlan> = []
+    let seen: Map<str, u64> = Map.new()
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        let entry_is_dir = entry.path.ends_with("/")
+            || entry.path.ends_with("\\")
+        if !bluestar.downloads.runner.entry_path_is_safe(entry.path) {
+            return outcome(
+                [], 0, entries.len(), "unsafe_path",
+                "Blocked unsafe ZIP entry path: ${entry.path}",
+            )
+        }
+        let normalized = match bluestar.services.emulator_dlc.normalize_relative(
+            entry.path,
+        ) {
+            .Some(path) => path
+            .None => {
+                return outcome(
+                    [], 0, entries.len(), "unsafe_path",
+                    "Blocked unsafe ZIP entry path: ${entry.path}",
+                )
+            }
+        }
+        if seen.lookup(lower(normalized)) is .Some(_) {
+            return outcome(
+                [], 0, entries.len(), "duplicate_entry",
+                "ZIP contains '${normalized}' twice.",
+            )
+        }
+        seen.insert_str_view(lower(normalized), i)
+        plans.push(ZipEntryPlan {
+            index: i,
+            relative: normalized,
+            is_dir: entry_is_dir,
+        })
+    }
+    if plans.len() == 0 {
+        return outcome(
+            [], 0, 0, "invalid_archive",
+            "ZIP archive is empty.",
+        )
+    }
+    // Single wrapper folder: every entry under one top segment.
+    let wrapper = ""
+    let first_segment = plans[0].relative.split("/")[0].clone()
+    let all_wrapped = plans.len() > 1
+    for plan in plans {
+        let parts = plan.relative.split("/")
+        if parts.len() < 2 || parts[0] != first_segment {
+            all_wrapped = false
+        }
+    }
+    if all_wrapped {
+        wrapper = "${first_segment}/"
+    }
+    let stripped: Vec<ZipEntryPlan> = []
+    for plan in plans {
+        let relative = if wrapper.len() > 0
+            && plan.relative.starts_with(wrapper) {
+            plan.relative[wrapper.len()..plan.relative.len()].clone()
+        } else {
+            plan.relative.clone()
+        }
+        if relative.len() == 0 {
+            continue
+        }
+        stripped.push(ZipEntryPlan {
+            index: plan.index,
+            relative: relative,
+            is_dir: plan.is_dir,
+        })
+    }
+    // Metadata first (still before extraction): instance.json at
+    // the stripped root supplies name/app/origin when present.
+    let zip_name = stem_of(base_name(zip_path))
+    let candidate = ImportCandidate {
+        name: zip_name.clone(),
+        app_id: 0,
+        install_path: "",
+        origin_code: 2,
+        platform_app_id: "",
+        executable_path: "",
+        source_archive_path: zip_path.clone(),
+    }
+    let metadata_record: Option<bluestar.storage.GameInstanceRecord> = .None
+    for plan in stripped {
+        if !plan.is_dir && lower(plan.relative) == "instance.json" {
+            let data = match (try archive.bytes_at(plan.index, options)) {
+                .Ok(value) => value
+                .Err(error) => {
+                    return outcome(
+                        [], 0, entries.len(), "invalid_archive",
+                        "Cannot extract instance.json: ${error}",
+                    )
+                }
+            }
+            let text = match (try std.text.from_utf8(data)) {
+                .Ok(value) => value
+                .Err(_) => {
+                    return outcome(
+                        [], 0, entries.len(), "invalid_archive",
+                        "instance.json in the ZIP is not valid UTF-8.",
+                    )
+                }
+            }
+            match (try bluestar.storage.parse_instance(text, .None)) {
+                .Ok(record) => metadata_record = .Some(record)
+                .Err(error) => {
+                    return outcome(
+                        [], 0, entries.len(), "invalid_archive",
+                        "instance.json in the ZIP is invalid: ${error.message}",
+                    )
+                }
+            }
+        }
+    }
+    if metadata_record is .Some(record) && record.name.trim().len() > 0 {
+        candidate.name = record.name.trim().clone()
+    }
+    let dest_name = "${slugify(candidate.name)}-${hash_hex(path_key(zip_path))[0..8]}"
+    let imports_root = join(separator, app_data, "imports")
+    let dest = join(separator, imports_root, dest_name)
+    if exists(dest) {
+        return outcome(
+            [], 1, 1, "dest_exists",
+            "Import destination already exists and was not overwritten: ${dest}",
+        )
+    }
+    let tmp_dest = "${dest}.tmp-${hash_hex(dest)[0..8]}"
+    if exists(tmp_dest) {
+        let _ = try std.sys.Fs.remove_tree(tmp_dest)
+    }
+    match (try std.sys.Fs.make_dir_all(tmp_dest)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            return outcome(
+                [], 0, entries.len(), "io_error",
+                "Could not create import folder: ${error}",
+            )
+        }
+    }
+    let inflated: u64 = 0
+    for plan in stripped {
+        let target = join_relative(separator, tmp_dest, plan.relative)
+        if plan.is_dir {
+            match (try std.sys.Fs.make_dir_all(target)) {
+                .Ok(_) => continue
+                .Err(error) => {
+                    let _ = try std.sys.Fs.remove_tree(tmp_dest)
+                    return outcome(
+                        [], 0, entries.len(), "io_error",
+                        "Could not create folder '${plan.relative}': ${error}",
+                    )
+                }
+            }
+        }
+        let data = match (try archive.bytes_at(plan.index, options)) {
+            .Ok(value) => value
+            .Err(error) => {
+                let _ = try std.sys.Fs.remove_tree(tmp_dest)
+                return outcome(
+                    [], 0, entries.len(), "invalid_archive",
+                    "Cannot extract '${plan.relative}': ${error}",
+                )
+            }
+        }
+        inflated += data.len()
+        if inflated > MAX_IMPORT_ZIP_INFLATED_BYTES {
+            let _ = try std.sys.Fs.remove_tree(tmp_dest)
+            return outcome(
+                [], 0, entries.len(), "too_large",
+                "ZIP inflates past the import limit (${MAX_IMPORT_ZIP_INFLATED_BYTES} bytes).",
+            )
+        }
+        let parent = parent_dir(separator, target)
+        if parent.len() > 0 {
+            match (try std.sys.Fs.make_dir_all(parent)) {
+                .Ok(_) => {}
+                .Err(error) => {
+                    let _ = try std.sys.Fs.remove_tree(tmp_dest)
+                    return outcome(
+                        [], 0, entries.len(), "io_error",
+                        "Could not create folder for '${plan.relative}': ${error}",
+                    )
+                }
+            }
+        }
+        match (try std.sys.Fs.write(target, data)) {
+            .Ok(_) => {}
+            .Err(error) => {
+                let _ = try std.sys.Fs.remove_tree(tmp_dest)
+                return outcome(
+                    [], 0, entries.len(), "io_error",
+                    "Could not write '${plan.relative}': ${error}",
+                )
+            }
+        }
+    }
+    match (try std.sys.Fs.rename(tmp_dest, dest)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            let _ = try std.sys.Fs.remove_tree(tmp_dest)
+            return outcome(
+                [], 0, entries.len(), "io_error",
+                "Could not finish ZIP import: ${error}",
+            )
+        }
+    }
+    candidate.install_path = dest.clone()
+    if metadata_record is .Some(record) {
+        candidate = candidate_from_record(record, dest, zip_path, separator)
+    } else {
+        candidate.executable_path = detect_executable(separator, dest)
+    }
+    import_candidates(app_data, separator, [candidate], now_unix)
+}
+
+priv fn parent_dir(separator: str, path: str) -> str {
+    let cut: i64 = -1
+    for i in 0..path.len() {
+        let byte = path.byte(i)
+        if byte == 47 || byte == 92 {
+            cut = i.to_i64()
+        }
+    }
+    if cut <= 0 {
+        return ""
+    }
+    path[0..cut.to_u64()].clone()
+}
+
+/// Picked-path import for `zip` / `folder`.
+pub fn import_path(
+    source: str,
+    app_data: str,
+    separator: str,
+    path: str,
+    now_unix: i64,
+) -> ImportOutcome needs { std.sys.Fs } {
+    match lower(source.trim()) {
+        "zip" => import_zip(app_data, separator, path, now_unix)
+        "folder" => import_folder(app_data, separator, path, now_unix)
+        _ => outcome(
+            [], 0, 0, "invalid_argument",
+            "Unknown import source: ${source}",
+        )
+    }
+}
+
+test "import candidates persist once and skip duplicates" {
+    provide { std.sys.MemFs } {
+        let candidate = ImportCandidate {
+            name: "Fixture Game",
+            app_id: 480,
+            install_path: "/games/fixture",
+            origin_code: 1,
+            platform_app_id: "480",
+            executable_path: "/games/fixture/game.exe",
+            source_archive_path: "",
+        }
+        assert bluestar.storage.normalize_guid(deterministic_id(candidate))
+            is .Some(_)
+        let first = import_candidates(
+            "/data/BlueStar", "/", [candidate.clone()], 1700000000,
+        )
+        assert first.code == "imported"
+        assert first.created.len() == 1
+        assert first.created[0].status_code == 2
+        assert first.created[0].origin_code == 1
+        let loaded = load_existing("/data/BlueStar", "/")
+        assert loaded.len() == 1
+        assert loaded[0].name == "Fixture Game"
+        assert loaded[0].executable_path == .Some("/games/fixture/game.exe")
+        let second = import_candidates(
+            "/data/BlueStar", "/", [candidate], 1700000100,
+        )
+        assert second.created.len() == 0
+        assert second.skipped_duplicates == 1
+        assert load_existing("/data/BlueStar", "/").len() == 1
+    }
+}
+
+test "steam scan reads manifests and drops excluded or missing games" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/steam/steamapps/common/Spacewar")?
+        std.sys.Fs.make_dir_all("/steam/steamapps/common/Redist")?
+        std.sys.write_text(
+            "/steam/steamapps/appmanifest_480.acf",
+            "\"AppState\"\n{\n \"appid\" \"480\"\n \"name\" \"Spacewar\"\n \"installdir\" \"Spacewar\"\n}\n",
+        )?
+        std.sys.write_text(
+            "/steam/steamapps/appmanifest_228980.acf",
+            "\"AppState\"\n{\n \"appid\" \"228980\"\n \"name\" \"Steamworks Common Redistributables\"\n \"installdir\" \"Redist\"\n}\n",
+        )?
+        std.sys.write_text(
+            "/steam/steamapps/appmanifest_999.acf",
+            "\"AppState\"\n{\n \"appid\" \"999\"\n \"name\" \"Missing Game\"\n \"installdir\" \"Missing\"\n}\n",
+        )?
+        std.sys.write_text("/steam/steamapps/common/Spacewar/game.exe", "EXE")?
+        let found = scan_steam("/", "/steam")
+        assert found.len() == 1
+        assert found[0].app_id == 480
+        assert found[0].install_path == "/steam/steamapps/common/Spacewar"
+        assert found[0].executable_path
+            == "/steam/steamapps/common/Spacewar/game.exe"
+        let imported = scan_and_import(
+            "steam", "/data/BlueStar", "/", "/steam", [], 1700000000,
+        )
+        assert imported.created.len() == 1
+        assert imported.created[0].origin_code == 1
+    }
+}
+
+test "epic and microsoft scans find readable installs only" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(
+            "/ProgramData/Epic/EpicGamesLauncher/Data/Manifests",
+        )?
+        std.sys.Fs.make_dir_all("/games/EpicGame")?
+        std.sys.write_text("/games/EpicGame/EpicGame.exe", "EXE")?
+        std.sys.write_text(
+            "/ProgramData/Epic/EpicGamesLauncher/Data/Manifests/game.item",
+            "{\"DisplayName\":\"Epic Game\",\"AppName\":\"epic-game\",\"InstallLocation\":\"/games/EpicGame\",\"LaunchExecutable\":\"EpicGame.exe\"}",
+        )?
+        let epic = scan_epic("/", [("ProgramData", "/ProgramData")])
+        assert epic.len() == 1
+        assert epic[0].name == "Epic Game"
+        assert epic[0].platform_app_id == "epic-game"
+        assert epic[0].executable_path == "/games/EpicGame/EpicGame.exe"
+        assert scan_epic("/", []).len() == 0
+
+        std.sys.Fs.make_dir_all("/XboxGames/Xbox Game/Content")?
+        std.sys.write_text("/XboxGames/Xbox Game/Content/xbox.exe", "EXE")?
+        let microsoft = scan_microsoft("/", [("SystemDrive", "/")])
+        assert microsoft.len() == 1
+        assert microsoft[0].origin_code == 4
+        assert microsoft[0].install_path == "/XboxGames/Xbox Game/Content"
+        let missing = scan_and_import(
+            "microsoft", "/data/BlueStar", "/", "", [], 1700000000,
+        )
+        assert missing.code == "microsoft_not_found"
+    }
+}
+
+test "folder and zip import create instances without overwriting" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/games/Folder Game")?
+        std.sys.write_text("/games/Folder Game/Folder Game.exe", "EXE")?
+        let folder = import_path(
+            "folder", "/data/BlueStar", "/", "/games/Folder Game", 1700000000,
+        )
+        assert folder.created.len() == 1
+        assert folder.created[0].origin_code == 2
+        assert folder.created[0].executable_path
+            == .Some("/games/Folder Game/Folder Game.exe")
+
+        let archive = zip.Archive.new()
+        archive.put(
+            "Wrapped Game/instance.json",
+            std.bytes.of_str(
+                "{\"id\":\"11111111-2222-3333-4444-555555555555\",\"name\":\"Wrapped Game\",\"appId\":730,\"installPath\":\"/old\",\"status\":2,\"origin\":2}",
+            ),
+            .Stored,
+        )?
+        archive.put("Wrapped Game/Wrapped Game.exe", b"EXE", .Stored)?
+        archive.put("Wrapped Game/data/level.txt", b"level", .Stored)?
+        std.sys.Fs.make_dir_all("/downloads")?
+        std.sys.Fs.write("/downloads/wrapped.zip", zip.Archive.to_bytes(archive))?
+        let zipped = import_path(
+            "zip", "/data/BlueStar", "/", "/downloads/wrapped.zip", 1700000000,
+        )
+        assert zipped.code == "imported"
+        assert zipped.created.len() == 1
+        assert zipped.created[0].name == "Wrapped Game"
+        assert zipped.created[0].app_id == 730
+        assert zipped.created[0].install_path.contains("/imports/wrapped-game-")
+        assert zipped.created[0].source_archive_path
+            == .Some("/downloads/wrapped.zip")
+        assert std.sys.Fs.exists(
+            "${zipped.created[0].install_path}/data/level.txt",
+        )?
+        let again = import_path(
+            "zip", "/data/BlueStar", "/", "/downloads/wrapped.zip", 1700000100,
+        )
+        assert again.created.len() == 0
+        assert again.skipped_duplicates == 1
+    }
+}
+
+test "zip import refuses zip-slip before extraction" {
+    provide { std.sys.MemFs } {
+        let archive = zip.Archive.new()
+        archive.put("../evil.exe", b"EXE", .Stored)?
+        archive.put("game.exe", b"EXE", .Stored)?
+        std.sys.Fs.make_dir_all("/downloads")?
+        std.sys.Fs.write("/downloads/evil.zip", zip.Archive.to_bytes(archive))?
+        let refused = import_zip(
+            "/data/BlueStar", "/", "/downloads/evil.zip", 1700000000,
+        )
+        assert refused.code == "unsafe_path"
+        assert refused.created.len() == 0
+        assert load_existing("/data/BlueStar", "/").len() == 0
+        assert !std.sys.Fs.exists("/data/BlueStar/imports")?
+    }
+}

@@ -435,6 +435,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             bluestar.platform.webview.Sys, bluestar.platform.webview.Live,
             bluestar.services.secrets.DpapiSys,
             bluestar.services.secrets.LiveDpapi,
+            bluestar.platform.gamepad.XInputSys,
             http.Client.Reactor(http.ClientReactorConfig {
                 allow_http: false,
                 allow_private_ips: false,

@@ -137,6 +137,9 @@ pub enum Msg {
     UninstallEmulator
     ToggleEmulator
     ScanPrerequisites
+    SetPrerequisites {
+        items: Vec<bluestar.launcher.prerequisites.PrerequisiteItem>
+    }
     ToggleSetting(str)
     ClearLogs
     CopyLogs
@@ -188,6 +191,10 @@ pub struct State {
     pub disclaimer_accepted: bool = false
     pub disclaimer_checked: bool = false
     pub mod_query: str = ""
+    /// Last prerequisites scan result, filled by the GUI host
+    /// (`prerequisites_scan`); empty until the user scans.
+    pub prerequisites: Vec<bluestar.launcher.prerequisites.PrerequisiteItem> = []
+    pub prerequisites_scanned: bool = false
     pub logs: Vec<str> = []
     pub effects: Vec<Effect> = []
     pub notice: str = ""
@@ -498,6 +505,38 @@ priv fn host_required(mut s: State, kind: str, what: str) {
         path: s.record.install_path.clone(),
         checked: false,
         selected: [],
+    })
+    record_effect(
+        mut s,
+        kind,
+        false,
+        "host_required",
+        "${what}: ${t_or(s, "String_NotPortedYet", "not executed by the GUI yet; host step required")}",
+    )
+}
+
+/// `host_required` with a payload for the host executor: `value`
+/// carries the option id / method / log text and `selected` the
+/// `dlc:<id>` selection, so routing never has to parse the
+/// localized `what` label back apart.
+priv fn host_required_value(
+    mut s: State,
+    kind: str,
+    what: str,
+    value: str,
+    selected: Vec<str>,
+) {
+    s.host_effects.push(bluestar.gui.dialogs.Effect {
+        kind: kind.clone(),
+        target: s.record.id.clone(),
+        confirmed: true,
+        ok: false,
+        code: "host_required",
+        message: what.clone(),
+        value: value.clone(),
+        path: s.record.install_path.clone(),
+        checked: false,
+        selected: selected.clone(),
     })
     record_effect(
         mut s,
@@ -1332,10 +1371,16 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
                     bluestar.core.dlc.disclaimer(bluestar.core.dlc.Locale.parse(s.language)),
                 )
             } else {
-                host_required(
+                let selected: Vec<str> = []
+                for id in s.selected_dlcs {
+                    selected.push("dlc:${id}")
+                }
+                host_required_value(
                     mut s,
                     "import_dlcs",
                     "${bluestar.core.dlc.feature_name(bluestar.core.dlc.Locale.parse(s.language))} (${s.selected_dlcs.len()})",
+                    s.record.dlc_unlocker_method.clone(),
+                    selected,
                 )
             }
         }
@@ -1397,7 +1442,13 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
         .DeployEmulator(id) => {
             let option = bluestar.core.emulator.EmulatorOption.parse(id)
             if option is .Some(found) {
-                host_required(mut s, "emulator_deploy", found.display_name())
+                host_required_value(
+                    mut s,
+                    "emulator_deploy",
+                    found.display_name(),
+                    found.id(),
+                    [],
+                )
             } else {
                 record_effect(
                     mut s,
@@ -1423,11 +1474,30 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
                 "${t(s, "String_RailEmulator")}: ${s.record.emulator_enabled}",
             )
         }
-        .ScanPrerequisites => host_required(
+        .ScanPrerequisites => host_required_value(
             mut s,
             "prerequisites_scan",
             t(s, "String_PrerequisitesInstallerTitle"),
+            s.language.clone(),
+            [],
         )
+        .SetPrerequisites { items } => {
+            s.prerequisites = items.clone()
+            s.prerequisites_scanned = true
+            let missing: u64 = 0
+            for item in s.prerequisites {
+                if bluestar.launcher.prerequisites.is_missing_essential(item) {
+                    missing += 1
+                }
+            }
+            record_effect(
+                mut s,
+                "prerequisites_scan",
+                true,
+                "scanned",
+                "${t(s, "String_PrerequisitesInstallerTitle")}: ${s.prerequisites.len()} (${missing} missing essential)",
+            )
+        }
         .ToggleSetting(key) => {
             let known = true
             match key {
@@ -1459,7 +1529,13 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
             s.logs = []
             record_effect(mut s, "logs_clear", true, "cleared", t(s, "String_ClearLogsBtn"))
         }
-        .CopyLogs => host_required(mut s, "logs_copy", t(s, "String_CopyLogsBtn"))
+        .CopyLogs => host_required_value(
+            mut s,
+            "logs_copy",
+            t(s, "String_CopyLogsBtn"),
+            std.text.join(s.logs, "\n"),
+            [],
+        )
         .ExportInstance => apply_surfaces(mut s, .OpenExport)
         .UninstallGameFiles => {
             open_dialog(
@@ -2029,6 +2105,48 @@ priv fn prerequisites_tab(mut v: ui.View<Msg>, s: State) {
             fact_row(mut v, "Engine", engine.name.clone())
         }
         v.button("prereq-scan", t(s, "String_ReScanBtn"), .ScanPrerequisites)
+        if s.prerequisites_scanned {
+            if s.prerequisites.len() == 0 {
+                v.text(
+                    "prereq-empty",
+                    t_or(s, "String_NoResultsFound", "No prerequisites found"),
+                    v.style(ui.Style {}),
+                )
+            }
+            for i in 0..s.prerequisites.len() {
+                let item = s.prerequisites[i]
+                let missing = bluestar.launcher.prerequisites
+                    .is_missing_essential(item)
+                let mark = if missing { "⚠" } else { "✓" }
+                v.col("prereq-${i}", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text(
+                        "prereq-name",
+                        "${mark} ${item.name}",
+                        v.style(ui.Style {
+                            font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD),
+                        }),
+                    )
+                    v.text(
+                        "prereq-status",
+                        "${item.category} · ${item.status}",
+                        v.style(ui.Style {}),
+                    )
+                    if item.local_installer_path is .Some(path) {
+                        v.text(
+                            "prereq-installer",
+                            path,
+                            v.style(ui.Style {}),
+                        )
+                    } else if item.download_url is .Some(url) {
+                        v.text(
+                            "prereq-download",
+                            url,
+                            v.style(ui.Style {}),
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 

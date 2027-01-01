@@ -458,6 +458,14 @@ pub struct ExecutorBox {
         bluestar.services.blu_activation.RefreshState {}
     pub blu_renew_pending: bool = false
     pub blu_last_verify: i64 = 0
+    /// Gamepad coordinator mailbox (vía AC): the gamepad task
+    /// publishes Big Picture messages here; the Elm loop drains
+    /// them around `GamepadTick`. `bigpicture_active/enabled` are
+    /// published by the Elm loop so the task only polls (and only
+    /// opens Big Picture on hold) when appropriate.
+    pub gamepad_queue: Vec<bluestar.gui.bigpicture.Msg> = []
+    pub bigpicture_active: bool = false
+    pub bigpicture_enabled: bool = true
 }
 
 /// One Detail surface request plus the record snapshot the host
@@ -510,6 +518,15 @@ pub struct HostResult {
         bluestar.core.blu.BluMembership.none()
     pub has_membership: bool = false
     pub blu_result: str = ""
+    /// Import outcomes (vía AC): records actually created and
+    /// persisted by the import service, to fold into cards/records.
+    pub imported: Vec<bluestar.storage.GameInstanceRecord> = []
+    /// Record after a Detail host action (DLC/emulator) persisted
+    /// its flags; folded back without touching unrelated state.
+    pub updated_record: Option<bluestar.storage.GameInstanceRecord> = .None
+    /// Prerequisites scan result for the Detail tab.
+    pub prerequisites: Vec<bluestar.launcher.prerequisites.PrerequisiteItem> = []
+    pub has_prerequisites: bool = false
 }
 
 /// Creates the executor mailbox seeded with the launch facts; 0
@@ -770,7 +787,8 @@ pub fn queue_host_work(mut state: bluestar.gui.home.State, box_id: u64) {
         }
         jobs.push(HostJob { effect: effect, record: record })
         if state.host_effects[i].kind == "blu_activation"
-            || state.host_effects[i].kind == "personal_api_key_save" {
+            || state.host_effects[i].kind == "personal_api_key_save"
+            || state.host_effects[i].kind == "logs_copy" {
             // The secret lives only in the queued job now.
             state.host_effects[i].value = ""
         }
@@ -880,6 +898,209 @@ priv fn run_picker(kind: str, filter: str) -> Option<str>
     )
 }
 
+
+priv fn is_dir_path(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => stat.kind is .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn first_existing_dir(paths: Vec<str>) -> str needs { std.sys.Fs } {
+    for path in paths {
+        if path.len() > 0 && is_dir_path(path) {
+            return path.clone()
+        }
+    }
+    ""
+}
+
+/// Payload roots, same resolution as the CLI entry: ReFix suite
+/// under `tools/ReFix_deploy`, Import DLCs payloads under
+/// `tools/dlc` or the Smoke/Cream caches. Empty = not present;
+/// callers report `payload_unavailable` instead of faking success
+/// (fresh-install provisioning is vía AB).
+priv fn emulator_payload_root(app_data: str, separator: str) -> str
+    needs { std.sys.Fs }
+{
+    if app_data.len() == 0 {
+        return ""
+    }
+    first_existing_dir([
+        "${app_data}${separator}tools${separator}ReFix_deploy",
+    ])
+}
+
+priv fn dlc_payload_root(app_data: str, separator: str) -> str
+    needs { std.sys.Fs }
+{
+    if app_data.len() == 0 {
+        return ""
+    }
+    let found = first_existing_dir([
+        "${app_data}${separator}tools${separator}dlc",
+        "${app_data}${separator}cache${separator}smokeapi",
+        "${app_data}${separator}cache${separator}creamapi",
+    ])
+    if found.len() > 0 {
+        return found
+    }
+    "${app_data}${separator}tools${separator}dlc"
+}
+
+priv fn parse_u64_text(text: str) -> Option<u64> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 {
+        return .None
+    }
+    let value: u64 = 0
+    for i in 0..trimmed.len() {
+        let byte = trimmed.byte(i)
+        if byte < 48 || byte > 57 {
+            return .None
+        }
+        value = value * 10 + (byte - 48).to_u64()
+    }
+    .Some(value)
+}
+
+priv fn selected_dlc_ids(selected: Vec<str>) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for entry in selected {
+        let text = if entry.starts_with("dlc:") {
+            entry[4..entry.len()].clone()
+        } else {
+            entry.clone()
+        }
+        if parse_u64_text(text) is .Some(id) && !ids.contains(id) {
+            ids.push(id)
+        }
+    }
+    move ids
+}
+
+priv fn ids_json(ids: Vec<u64>) -> str {
+    let text = "["
+    for i in 0..ids.len() {
+        if i > 0 {
+            text = "${text},"
+        }
+        text = "${text}${ids[i]}"
+    }
+    "${text}]"
+}
+
+/// Bounded installer walk for the prerequisites scan: `.exe`/`.msi`
+/// full paths, depth- and count-capped so a huge install tree
+/// cannot stall the executor.
+priv fn collect_installer_files(
+    separator: str,
+    root: str,
+    depth: u64,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth > 4 || out.len() >= 2000 {
+        return
+    }
+    match (try std.sys.Fs.list(root)) {
+        .Ok(entries) => {
+            for entry in entries {
+                if out.len() >= 2000 {
+                    return
+                }
+                let path = "${root}${separator}${entry.name}"
+                if entry.kind is .Dir {
+                    collect_installer_files(separator, path, depth + 1, mut out)
+                } else if entry.kind is .File {
+                    let lower = std.text.ascii_lower_str(entry.name)
+                    if lower.ends_with(".exe") || lower.ends_with(".msi") {
+                        out.push(path.clone())
+                    }
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+/// Runs a desktop helper (folder opener) and reports spawn/exit
+/// honestly. Explorer exits 1 even when it opens the folder, so
+/// Windows treats 0/1 as opened; other openers must exit 0.
+priv fn run_opener(program: str, args: Vec<str>) -> bool
+    needs { std.sys.Process }
+{
+    let command = std.sys.Command {
+        program: program.clone(),
+        args: args.clone(),
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0,
+    }
+    match (try std.sys.Process.run_status(command)) {
+        .Ok(output) => match output.status {
+            .Code { code } => code == 0
+                || (bluestar.platform.current_os() is .Windows && code == 1)
+            _ => false
+        }
+        .Err(_) => false
+    }
+}
+
+/// Clipboard via the platform tool with the text on stdin, never
+/// argv: `clip.exe` (Windows), `pbcopy` (macOS), then
+/// `wl-copy`/`xclip`/`xsel` (Linux). False when no tool answers.
+priv fn copy_to_clipboard(text: str) -> bool needs { std.sys.Process } {
+    let candidates: Vec<(str, Vec<str>)> = match bluestar.platform.current_os() {
+        .Windows => [("clip.exe", [])]
+        .MacOs => [("pbcopy", [])]
+        _ => [
+            ("wl-copy", []),
+            ("xclip", ["-selection", "clipboard"]),
+            ("xsel", ["--clipboard", "--input"]),
+        ]
+    }
+    for candidate in candidates {
+        let command = std.sys.Command {
+            program: candidate.0.clone(),
+            args: candidate.1.clone(),
+            cwd: "",
+            env: .None,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: 0,
+        }
+        let child = match (try std.sys.spawn_io(command, std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Pipe,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            own_group: true,
+            reset_sigpipe: false,
+        })) {
+            .Ok(value) => value
+            .Err(_) => continue
+        }
+        match (try child.write_all(std.bytes.of_str(text).view_of())) {
+            .Ok(_) => {}
+            .Err(_) => {
+                std.sys.IoChild.abort(move child)
+                continue
+            }
+        }
+        match (try std.sys.IoChild.close(move child)) {
+            .Ok(output) => match output.status {
+                .Code { code } => if code == 0 {
+                    return true
+                }
+                _ => {}
+            }
+            .Err(_) => {}
+        }
+    }
+    false
+}
+
 /// Executor-side host jobs (vía O): delete/uninstall/cache/wipe,
 /// mod/modpack removal through their services, install
 /// preparation, BLU format gate, native picker, and Detail
@@ -892,7 +1113,7 @@ pub fn host_pump(box_id: u64) -> u64
     }
 {
     if box_id == 0 { return 0 }
-    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostJob>, Vec<bluestar.gui.home.DetailMutation>, str, str, bluestar.core.blu.BluMembership, Vec<str>, bluestar.services.blu_activation.BluConfig, bluestar.services.blu_activation.RefreshState, bool, i64, bluestar.services.secrets.SecretStore)>(box_id, { mut box =>
+    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostJob>, Vec<bluestar.gui.home.DetailMutation>, str, str, bluestar.core.blu.BluMembership, Vec<str>, bluestar.services.blu_activation.BluConfig, bluestar.services.blu_activation.RefreshState, bool, i64, bluestar.services.secrets.SecretStore, Vec<(str, str)>, str)>(box_id, { mut box =>
         let jobs = std.mem.take(mut box.host_queue)
         let mutations = std.mem.take(mut box.mutation_queue)
         let renew = box.blu_renew_pending
@@ -900,14 +1121,15 @@ pub fn host_pump(box_id: u64) -> u64
         (jobs, mutations, box.app_data.clone(), box.separator.clone(),
          box.membership.clone(), box.running.clone(),
          box.blu_config.clone(), box.blu_state, renew,
-         box.blu_last_verify, box.secret_store.clone())
+         box.blu_last_verify, box.secret_store.clone(),
+         box.env_snapshot.clone(), box.facts.steam_root.clone())
     }) {
         .Some(values) => values
         .None => return 0
     }
     let (jobs, mutations, app_data, separator, membership, running,
         blu_config, blu_state, blu_renew, blu_last_verify,
-        secret_store) = job
+        secret_store, env_snapshot, steam_root) = job
     if jobs.len() == 0 && mutations.len() == 0 && !blu_renew { return 0 }
     let blu_now = std.sys.Clock.wall().ns / 1000000000
     let blu_membership = membership.clone()
@@ -1208,6 +1430,391 @@ pub fn host_pump(box_id: u64) -> u64
                     }
                 }
             }
+
+            "import_scan" => {
+                let outcome = bluestar.services.import_instance.scan_and_import(
+                    effect.target,
+                    app_data,
+                    separator,
+                    steam_root,
+                    env_snapshot,
+                    blu_now,
+                )
+                result.ok = outcome.created.len() > 0
+                    || outcome.code == "no_new_instances"
+                result.imported = outcome.created.clone()
+                result.notice = outcome.notice.clone()
+            }
+            "import_path" => {
+                let outcome = bluestar.services.import_instance.import_path(
+                    effect.target,
+                    app_data,
+                    separator,
+                    effect.path,
+                    blu_now,
+                )
+                result.ok = outcome.created.len() > 0
+                    || outcome.code == "no_new_instances"
+                result.imported = outcome.created.clone()
+                result.notice = outcome.notice.clone()
+            }
+            "open_folder" => {
+                let path = if effect.path.trim().len() > 0 {
+                    effect.path.clone()
+                } else {
+                    record.install_path.clone()
+                }
+                if path.trim().len() == 0 || !is_dir_path(path) {
+                    result.notice = "Install folder not found for ${record.name}."
+                } else {
+                    let opened = match bluestar.platform.current_os() {
+                        .Windows => run_opener("explorer.exe", [path.clone()])
+                        .MacOs => run_opener("open", [path.clone()])
+                        _ => run_opener("xdg-open", [path.clone()])
+                    }
+                    result.ok = opened
+                    result.notice = if opened {
+                        "Opened install folder for ${record.name}."
+                    } else {
+                        "Could not open the install folder for ${record.name}."
+                    }
+                }
+            }
+            "logs_copy" => {
+                // Log text arrived in `value` and was scrubbed from
+                // Home's log at queue time; it goes to the clipboard
+                // tool on stdin and is never echoed in the notice.
+                result.ok = copy_to_clipboard(effect.value)
+                result.notice = if result.ok {
+                    "Logs copied to the clipboard."
+                } else {
+                    "No clipboard tool found (wl-copy/xclip/xsel/clip.exe)."
+                }
+            }
+            "shutdown_pc" => {
+                // Big Picture hold-to-confirm reached the host.
+                // BlueStar never shuts the PC down from here without
+                // an explicit product decision; say so honestly.
+                result.notice =
+                    "Shutdown is not executed by BlueStar; use the system power menu."
+            }
+            "import_dlcs" => {
+                let selected = selected_dlc_ids(effect.selected)
+                let request = bluestar.services.emulator_dlc
+                    .dlc_request_for_record(
+                        separator,
+                        dlc_payload_root(app_data, separator),
+                        record,
+                        .Some(selected.clone()),
+                        effect.value,
+                        if separator == "\\" { "\r\n" } else { "\n" },
+                    )
+                let status_before = bluestar.services.emulator_dlc.status(
+                    separator,
+                    record.install_path,
+                    record.emulator_id.clone(),
+                )
+                let ini_route = request.method is .Smoke
+                    && status_before.refix_ini_paths.len() > 0
+                if !ini_route && request.payload64 is .None
+                    && request.payload32 is .None {
+                    result.notice =
+                        "No Smoke/Cream payload DLL is available for ${record.name} (looked under app-data tools/dlc and the SmokeAPI cache); nothing was installed."
+                } else {
+                    match (try bluestar.services.emulator_dlc.install_dlc(
+                        separator, record.install_path, request, false)) {
+                        .Ok(_) => {
+                            let updated = record.clone()
+                            updated.dlc_unlocker_installed = true
+                            updated.dlc_unlocker_method =
+                                request.method.stored_name()
+                            updated.unlocked_dlc_ids = selected.clone()
+                            updated.updated_at =
+                                bluestar.storage.timestamp_from_unix_utc(blu_now)
+                            let saved = persist_record_fields(
+                                app_data, separator, updated, [
+                                    ("dlcUnlockerInstalled", "true"),
+                                    ("dlcUnlockerMethod",
+                                        std.json.encode<str>(updated.dlc_unlocker_method)),
+                                    ("unlockedDlcIds", ids_json(selected)),
+                                    ("updatedAt",
+                                        std.json.encode<str>(updated.updated_at)),
+                                ])
+                            result.ok = saved
+                            result.updated_record = .Some(updated)
+                            result.notice = if saved {
+                                "DLCs imported for ${record.name}."
+                            } else {
+                                "DLCs installed for ${record.name}, but the instance record could not be saved."
+                            }
+                        }
+                        .Err(error) => {
+                            result.notice =
+                                "DLC import failed for ${record.name}: ${error.message}"
+                        }
+                    }
+                }
+            }
+            "uninstall_dlc_unlocker" => {
+                match (try bluestar.services.emulator_dlc.uninstall_dlc(
+                    separator, record.install_path, false)) {
+                    .Ok(_) => {
+                        let updated = record.clone()
+                        updated.dlc_unlocker_installed = false
+                        updated.unlocked_dlc_ids = []
+                        updated.updated_at =
+                            bluestar.storage.timestamp_from_unix_utc(blu_now)
+                        let saved = persist_record_fields(
+                            app_data, separator, updated, [
+                                ("dlcUnlockerInstalled", "false"),
+                                ("unlockedDlcIds", "[]"),
+                                ("updatedAt",
+                                    std.json.encode<str>(updated.updated_at)),
+                            ])
+                        result.ok = saved
+                        result.updated_record = .Some(updated)
+                        result.notice = if saved {
+                            "DLC unlocker removed for ${record.name}."
+                        } else {
+                            "DLC unlocker removed for ${record.name}, but the instance record could not be saved."
+                        }
+                    }
+                    .Err(error) => {
+                        result.notice =
+                            "DLC unlocker removal failed for ${record.name}: ${error.message}"
+                    }
+                }
+            }
+            "emulator_deploy" => {
+                let option = bluestar.core.emulator.EmulatorOption
+                    .parse(effect.value)
+                if option is .None {
+                    result.notice = "Unknown emulator option: ${effect.value}"
+                } else {
+                    let found = option ?? .Valve
+                    let payload = bluestar.services.emulator_dlc
+                        .payload_for_option(
+                            separator,
+                            emulator_payload_root(app_data, separator),
+                            found,
+                        )
+                    if payload is .None {
+                        result.notice =
+                            "No ReFix suite payload tree for '${found.id()}' is available (looked under app-data tools/ReFix_deploy/bin/${found.payload_dir()}); nothing was deployed."
+                    } else {
+                        let user_name = env_from(env_snapshot, "USERNAME")
+                            ?? env_from(env_snapshot, "USER") ?? ""
+                        let request = bluestar.services.emulator_dlc
+                            .emulator_deploy_request_for_record(
+                                record,
+                                found,
+                                payload ?? [],
+                                user_name,
+                                separator == "\\",
+                            )
+                        let status_before =
+                            bluestar.services.emulator_dlc.status(
+                                separator,
+                                record.install_path,
+                                record.emulator_id.clone(),
+                            )
+                        let switching = status_before.emulator_installed
+                            || status_before.dlc_installed
+                        let dlc_request: Option<bluestar.services.emulator_dlc.DlcInstallRequest> = if status_before.dlc_installed {
+                            .Some(bluestar.services.emulator_dlc
+                                .dlc_request_for_record(
+                                    separator,
+                                    dlc_payload_root(app_data, separator),
+                                    record,
+                                    .None,
+                                    "",
+                                    if separator == "\\" { "\r\n" } else { "\n" },
+                                ))
+                        } else {
+                            .None
+                        }
+                        let cream_restore_missing = switching
+                            && dlc_request is .Some(dlc)
+                            && dlc.method is .Cream
+                            && dlc.payload64 is .None
+                            && dlc.payload32 is .None
+                            && status_before.refix_ini_paths.len() == 0
+                        if cream_restore_missing {
+                            result.notice =
+                                "No Cream payload DLL is available to restore DLCs for ${record.name}; nothing was changed."
+                        } else {
+                            let outcome = if switching {
+                                try bluestar.services.emulator_dlc
+                                    .switch_emulator(
+                                        separator,
+                                        record.install_path,
+                                        request,
+                                        dlc_request,
+                                        false,
+                                    )
+                            } else {
+                                try bluestar.services.emulator_dlc
+                                    .deploy_emulator(
+                                        separator,
+                                        record.install_path,
+                                        request,
+                                        false,
+                                    )
+                            }
+                            match outcome {
+                                .Ok(_) => {
+                                    let updated = record.clone()
+                                    updated.emulator_enabled = true
+                                    updated.emulator_id = .Some(found.id())
+                                    updated.dlc_unlocker_installed =
+                                        status_before.dlc_installed
+                                    updated.updated_at = bluestar.storage
+                                        .timestamp_from_unix_utc(blu_now)
+                                    let saved = persist_record_fields(
+                                        app_data, separator, updated, [
+                                            ("emulatorEnabled", "true"),
+                                            ("emulatorId",
+                                                std.json.encode<str>(found.id())),
+                                            ("dlcUnlockerInstalled",
+                                                json_bool(status_before.dlc_installed)),
+                                            ("updatedAt",
+                                                std.json.encode<str>(updated.updated_at)),
+                                        ])
+                                    result.ok = saved
+                                    result.updated_record = .Some(updated)
+                                    result.notice = if saved {
+                                        "${found.display_name()} deployed for ${record.name}."
+                                    } else {
+                                        "${found.display_name()} deployed for ${record.name}, but the instance record could not be saved."
+                                    }
+                                }
+                                .Err(error) => {
+                                    result.notice =
+                                        "Emulator deploy failed for ${record.name}: ${error.message}"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "emulator_uninstall" => {
+                let status_before = bluestar.services.emulator_dlc.status(
+                    separator,
+                    record.install_path,
+                    record.emulator_id.clone(),
+                )
+                let dlc_request: Option<bluestar.services.emulator_dlc.DlcInstallRequest> = if status_before.dlc_installed {
+                    .Some(bluestar.services.emulator_dlc
+                        .dlc_request_for_record(
+                            separator,
+                            dlc_payload_root(app_data, separator),
+                            record,
+                            .None,
+                            "",
+                            if separator == "\\" { "\r\n" } else { "\n" },
+                        ))
+                } else {
+                    .None
+                }
+                let restore_missing = dlc_request is .Some(dlc)
+                    && dlc.payload64 is .None
+                    && dlc.payload32 is .None
+                    && !(dlc.method is .Smoke
+                        && status_before.refix_ini_paths.len() > 0)
+                if restore_missing {
+                    result.notice =
+                        "No Smoke/Cream payload DLL is available to restore DLCs for ${record.name}; nothing was changed."
+                } else {
+                    let failed = ""
+                    if status_before.dlc_installed {
+                        match (try bluestar.services.emulator_dlc
+                            .uninstall_dlc(separator, record.install_path, false)) {
+                            .Ok(_) => {}
+                            .Err(error) => failed = error.message.clone()
+                        }
+                    }
+                    if failed.len() == 0 {
+                        match (try bluestar.services.emulator_dlc
+                            .uninstall_emulator(
+                                separator, record.install_path, false)) {
+                            .Ok(_) => {}
+                            .Err(error) => failed = error.message.clone()
+                        }
+                    }
+                    if failed.len() == 0 && dlc_request is .Some(dlc) {
+                        match (try bluestar.services.emulator_dlc
+                            .install_dlc(
+                                separator, record.install_path, dlc, false)) {
+                            .Ok(_) => {}
+                            .Err(error) => failed = error.message.clone()
+                        }
+                    }
+                    if failed.len() > 0 {
+                        result.notice =
+                            "Emulator uninstall failed for ${record.name}: ${failed}"
+                    } else {
+                        let updated = record.clone()
+                        updated.emulator_enabled = false
+                        updated.emulator_id = .None
+                        updated.installed_emulator_version = .None
+                        updated.dlc_unlocker_installed =
+                            status_before.dlc_installed
+                        updated.updated_at =
+                            bluestar.storage.timestamp_from_unix_utc(blu_now)
+                        let saved = persist_record_fields(
+                            app_data, separator, updated, [
+                                ("emulatorEnabled", "false"),
+                                ("emulatorId", "null"),
+                                ("installedEmulatorVersion", "null"),
+                                ("dlcUnlockerInstalled",
+                                    json_bool(status_before.dlc_installed)),
+                                ("updatedAt",
+                                    std.json.encode<str>(updated.updated_at)),
+                            ])
+                        result.ok = saved
+                        result.updated_record = .Some(updated)
+                        result.notice = if saved {
+                            "Emulator removed for ${record.name}."
+                        } else {
+                            "Emulator removed for ${record.name}, but the instance record could not be saved."
+                        }
+                    }
+                }
+            }
+            "prerequisites_scan" => {
+                let files: Vec<str> = []
+                if record.install_path.trim().len() > 0
+                    && is_dir_path(record.install_path) {
+                    collect_installer_files(
+                        separator, record.install_path, 0, mut files)
+                }
+                let engine_name = match record.engine {
+                    .Some(engine) => engine.name.clone()
+                    .None => ""
+                }
+                let items = bluestar.launcher.prerequisites
+                    .detect_for_instance(
+                        bluestar.platform.current_arch() == "Arm64",
+                        effect.value == "es",
+                        bluestar.launcher.prerequisites
+                            .empty_installed_facts(),
+                        engine_name,
+                        record.install_path,
+                        files,
+                    )
+                let missing: u64 = 0
+                for item in items {
+                    if bluestar.launcher.prerequisites
+                        .is_missing_essential(item) {
+                        missing += 1
+                    }
+                }
+                result.ok = true
+                result.prerequisites = items.clone()
+                result.has_prerequisites = true
+                result.notice =
+                    "Prerequisites scanned for ${record.name}: ${items.len()} (${missing} missing essential)."
+            }
             _ => {
                 result.notice = "${effect.kind}: not executed by the GUI host yet."
             }
@@ -1335,7 +1942,83 @@ pub fn apply_host_results(mut state: bluestar.gui.home.State, box_id: u64) {
                 },
             )
         }
-        if result.kind == "file_picker" && result.picked_path.len() > 0 {
+        if result.imported.len() > 0 {
+            // Fold imported records in exactly once: append the
+            // record, its card and an empty mod ledger, intern the
+            // cover, and refresh Big Picture when it is open.
+            for record in result.imported {
+                let present = false
+                for existing in state.records {
+                    if existing.id == record.id {
+                        present = true
+                    }
+                }
+                if present {
+                    continue
+                }
+                state.records.push(record.clone())
+                let cards = bluestar.gui.library.cards_from_instances(
+                    [record.clone()],
+                    state.catalog_apps,
+                )
+                for card in cards {
+                    state.cards.push(card.clone())
+                    let _ = state.covers.intern(
+                        card,
+                        state.cache_dir,
+                        state.separator,
+                    )
+                }
+                state.mod_ledgers.push(bluestar.gui.home.InstanceMods {
+                    instance_id: record.id.clone(),
+                    mods: [],
+                })
+            }
+            if state.screen is .BigPicture {
+                let _ = bluestar.gui.home.open_bigpicture(mut state)
+            }
+        }
+        if result.updated_record is .Some(updated) {
+            for i in 0..state.records.len() {
+                if state.records[i].id == updated.id {
+                    state.records[i] = updated.clone()
+                }
+            }
+            if state.detail.present
+                && state.detail.record.id == updated.id {
+                state.detail.record = updated.clone()
+            }
+            for i in 0..state.cards.len() {
+                if state.cards[i].id == updated.id {
+                    state.cards[i].emulator_enabled =
+                        updated.emulator_enabled
+                }
+            }
+        }
+        if result.has_prerequisites && state.detail.present
+            && state.detail.record.id == result.target {
+            let _ = bluestar.gui.detail.on(
+                mut state.detail,
+                .SetPrerequisites { items: result.prerequisites.clone() },
+            )
+            state.notice = state.detail.notice.clone()
+        }
+        if result.kind == "file_picker"
+            && result.target == "settings_download_directory" {
+            if result.picked_path.len() > 0 {
+                let effects = bluestar.gui.settings.on(
+                    mut state.settings_state,
+                    .SetDownloadDirectory { path: result.picked_path.clone() },
+                )
+                for effect in effects {
+                    state.settings_effects.push(effect.clone())
+                }
+                state.notice = result.picked_path.clone()
+            } else {
+                state.notice = state.strings.text_or(
+                    state.language, "String_Cancel", "Cancel")
+            }
+        } else if result.kind == "file_picker" && result.picked_path.len() > 0 {
             if bluestar.gui.dialogs.is_open(state.dialog) {
                 let _ = bluestar.gui.dialogs.on(
                     mut state.dialog, .PickerPicked { value: result.picked_path.clone() })
@@ -1345,6 +2028,16 @@ pub fn apply_host_results(mut state: bluestar.gui.home.State, box_id: u64) {
                     mut state.detail,
                     .Dialog(.PickerPicked { value: result.picked_path.clone() }))
             }
+        } else if result.kind == "file_picker"
+            && result.picked_path.len() == 0
+            && bluestar.gui.dialogs.is_open(state.dialog) {
+            // Cancelled picker (import ZIP/folder included): the
+            // dialog answers with its cancelled effect instead of
+            // hanging open.
+            let _ = bluestar.gui.dialogs.on(
+                mut state.dialog, .PickerPicked { value: "" })
+            state.notice = state.strings.text_or(
+                state.language, "String_Cancel", "Cancel")
         }
     }
 }
@@ -2417,6 +3110,12 @@ pub fn screen_pump(
         for app in adds {
             let id = "explore-${app.app_id}"
             let dir = "${app_data}${separator}instances${separator}${id}"
+            if fs_exists("${dir}${separator}instance.json") {
+                // Already in the library: never overwrite the
+                // existing record (vía AC duplicate guard).
+                notices.push("${app.name} is already in your library.")
+                continue
+            }
             let _ = try std.sys.Fs.make_dir_all(dir)
             let json = "{\"id\":\"${id}\",\"name\":${std.json.encode<str>(app.name)},\"appId\":${app.app_id},\"status\":0}"
             match (try std.sys.write_text("${dir}${separator}instance.json", json)) {
@@ -3414,6 +4113,121 @@ pub fn webview_pump_once(
     handled
 }
 
+
+/// Drains gamepad messages the coordinator task queued (vía AC).
+/// Inside Big Picture they route through Home's BigPicture arm;
+/// a completed Back/Guide hold outside Big Picture opens it when
+/// enabled (the .NET gesture); anything else outside is dropped,
+/// never applied to the wrong screen.
+pub fn drain_gamepad(mut state: bluestar.gui.home.State, box_id: u64) -> u64 {
+    if box_id == 0 {
+        return 0
+    }
+    let queued: Vec<bluestar.gui.bigpicture.Msg> =
+        match std.hot.try_with_box_mut<ExecutorBox, Vec<bluestar.gui.bigpicture.Msg>>(
+            box_id,
+            { mut box => std.mem.take(mut box.gamepad_queue) },
+        ) {
+            .Some(values) => values
+            .None => []
+        }
+    let applied: u64 = 0
+    for msg in queued {
+        if state.screen is .BigPicture {
+            let _ = bluestar.gui.home.on(
+                mut state, .BigPicture(msg), ui.Cmds.new())
+            applied += 1
+        } else if msg == .OpenOverlay(.PowerMenu)
+            && state.big_picture_enabled {
+            let _ = bluestar.gui.home.on(
+                mut state, .ShowBigPicture, ui.Cmds.new())
+            applied += 1
+        }
+    }
+    // Publish screen facts for the coordinator task.
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        box.bigpicture_active = state.screen is .BigPicture
+        box.bigpicture_enabled = state.big_picture_enabled
+        true
+    })
+    applied
+}
+
+/// Gamepad coordinator loop body (vía AC): evdev on Linux, XInput
+/// on Windows, both through the pure `StateMachine` contract and
+/// `bigpicture.msg_for_event`. Runs on its own forked task; the
+/// Elm loop only drains the mailbox. Polls slower outside Big
+/// Picture (hold-to-open still works), faster inside. No pad is
+/// a quiet state, never an error.
+pub fn gamepad_task(box_id: u64) -> bool
+    needs { std.sys.Fs, std.sys.Clock, bluestar.platform.gamepad.XInputSys }
+{
+    let hub = bluestar.platform.gamepad.EvdevHub.new()
+    let xinput_machine = bluestar.platform.gamepad.StateMachine.new()
+    let polls_since_refresh: u64 = 1000
+    loop {
+        let facts = match std.hot.try_with_box_mut<ExecutorBox, (bool, bool, bool)>(
+            box_id,
+            { mut box => (box.stop, box.bigpicture_active, box.bigpicture_enabled) },
+        ) {
+            .Some(values) => values
+            .None => (true, false, false)
+        }
+        if facts.0 {
+            break
+        }
+        let now_ms = std.sys.Clock.wall().ns / 1000000
+        let events: Vec<bluestar.platform.gamepad.Event> = []
+        if bluestar.platform.current_os() is .Windows {
+            let poll = bluestar.platform.gamepad.poll_xinput()
+            let produced = if poll.connected {
+                xinput_machine.feed(poll.raw, now_ms)
+            } else {
+                xinput_machine.feed_disconnected(now_ms)
+            }
+            for event in produced {
+                events.push(event)
+            }
+        } else if bluestar.platform.current_os() is .Linux {
+            // Hotplug scan about once a second; poll every cycle.
+            polls_since_refresh += 1
+            if polls_since_refresh >= 20 {
+                polls_since_refresh = 0
+                for event in hub.refresh(now_ms) {
+                    events.push(event)
+                }
+            }
+            for event in hub.poll(now_ms) {
+                events.push(event)
+            }
+        }
+        if events.len() > 0 {
+            let msgs: Vec<bluestar.gui.bigpicture.Msg> = []
+            for event in events {
+                if bluestar.gui.bigpicture.msg_for_event(event)
+                    is .Some(msg) {
+                    msgs.push(msg)
+                }
+            }
+            if msgs.len() > 0 {
+                let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(
+                    box_id,
+                    { mut box =>
+                        for msg in msgs {
+                            box.gamepad_queue.push(msg)
+                        }
+                        true
+                    },
+                )
+            }
+        }
+        std.sys.Clock.sleep(std.time.nanos(
+            if facts.1 { 16000000 } else { 50000000 }))
+    }
+    hub.close()
+    true
+}
+
 /// Elm `on` wrapper: apply finished executor outcomes, run Home's
 /// update, then queue any launch intent it recorded. Named (not a
 /// closure body) because the mailbox closures cannot expand inside
@@ -3425,6 +4239,7 @@ pub fn on_with_executor(
     box_id: u64,
 ) -> ui.Cmds<bluestar.gui.home.Msg> needs { ui.WindowHost } {
     let _ = apply_outcomes(mut state, box_id)
+    let _ = drain_gamepad(mut state, box_id)
     let next = bluestar.gui.home.on(mut state, move msg, move cmds)
     queue_screen_effects(mut state, box_id)
     apply_screen_results(mut state, box_id)
@@ -3446,6 +4261,7 @@ pub fn on_with_executor(
         },
     )
     service_webview(mut state, box_id)
+    let _ = drain_gamepad(mut state, box_id)
     move next
 }
 
@@ -3457,7 +4273,7 @@ pub fn run(
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random,
     std.tasks.Tasks,
     ui.WindowHost, bluestar.platform.webview.WebViewHost, http.Client,
-    bluestar.services.secrets.Dpapi,
+    bluestar.services.secrets.Dpapi, bluestar.platform.gamepad.XInputSys,
 } {
     let use_fixtures = host.use_fixtures
     let blu_config = host.blu_config.clone()
@@ -3520,10 +4336,15 @@ pub fn run(
         box.secret_store = secret_store.clone()
         box.bundled_curseforge_key = bundled.0.clone()
         box.bundled_nexus_key = bundled.1.clone()
+        box.bigpicture_enabled = state.big_picture_enabled
+        box.bigpicture_active = state.screen is .BigPicture
         for name in [
             "BLUESTAR_CURSEFORGE_API_KEY", "BLUESTAR_NEXUSMODS_API_KEY",
             "BLUESTAR_STEAM_API_KEY",
             "HOME", "USERPROFILE", "APPDATA",
+            "ProgramData", "SystemDrive", "ProgramFiles",
+            "ProgramFiles(x86)", "LOCALAPPDATA", "XDG_DATA_HOME",
+            "USER", "USERNAME",
         ] {
             if env_value(name) is .Some(value) {
                 box.env_snapshot.push((name.clone(), value.clone()))
@@ -3669,6 +4490,11 @@ pub fn run(
                 webview_shutdown(box_id)
                 true
             }
+            // Gamepad task (vía AC): evdev/XInput polling into the
+            // mailbox; Elm drains it around GamepadTick.
+            let gamepad = fork {
+                gamepad_task(box_id)
+            }
             window.run_with(
                 mut scene,
                 mut state,
@@ -3679,6 +4505,7 @@ pub fn run(
                 },
             )
             executor_request_stop(box_id)
+            let _ = std.tasks.Task.join_ok(move gamepad)
             let _ = std.tasks.Task.join_ok(move webview_task)
             let _ = std.tasks.Task.join_ok(move executor_task)
         }
@@ -3759,6 +4586,7 @@ pub fn main() -> u8 needs {
         bluestar.platform.webview.Sys, bluestar.platform.webview.Live,
         bluestar.services.secrets.DpapiSys,
         bluestar.services.secrets.LiveDpapi,
+        bluestar.platform.gamepad.XInputSys,
         http.Client.Reactor(http.ClientReactorConfig {
             allow_http: false,
             allow_private_ips: false,
@@ -4510,5 +5338,122 @@ test "gui personal api key save delete through settings and host pump" {
             store, .None, .None,
         )
         assert steam_after.steam_api_key == .Some("fixture-steam-env-key")
+    }
+}
+
+test "gui host import prerequisites dlc emulator routing and gamepad drain" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()), bluestar.downloads.depot_sidecar.NoProcess, bluestar.services.secrets.NoDpapi } {
+        let id = "11111111-2222-3333-4444-555555555555"
+        let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances/${id}")
+        let _ = try std.sys.Fs.make_dir_all("/games/Fixture Ready Game")
+        let _ = try std.sys.Fs.make_dir_all("/games/Imported Folder Game")
+        let _ = try std.sys.write_text(
+            "/games/Imported Folder Game/Imported Folder Game.exe", "exe")
+        let _ = try std.sys.write_text(
+            "/games/Fixture Ready Game/vc_redist.x64.exe", "installer")
+        let _ = try std.sys.write_text(
+            "/data/BlueStar/instances/${id}/instance.json",
+            bluestar.storage.fixtures.READY_INSTANCE_JSON,
+        )
+        let _ = try std.sys.write_text(
+            "/data/BlueStar/settings.json",
+            bluestar.storage.fixtures.SETTINGS_JSON,
+        )
+        let state = initial_state_host(HostFacts {
+            app_data: .Some("/data/BlueStar"),
+            open_detail: true,
+        })
+        assert state.cards.len() == 1
+        assert state.detail.present
+        // Point the record at the MemFs install tree.
+        state.records[0].install_path = "/games/Fixture Ready Game"
+        state.records[0].dlc_unlocker_installed = false
+        state.detail.record.install_path = "/games/Fixture Ready Game"
+        state.detail.record.dlc_unlocker_installed = false
+        let box_id = executor_box_new(state.facts)
+        assert box_id != 0
+        let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+            box.app_data = "/data/BlueStar"
+            box.separator = "/"
+            box.env_snapshot = [("USER", "tester")]
+            true
+        })
+        // Folder import creates a persisted record + card once.
+        state.host_effects.push(bluestar.gui.dialogs.Effect {
+            kind: "import_path", target: "folder",
+            confirmed: true, ok: false, code: "host_required",
+            message: "", value: "folder",
+            path: "/games/Imported Folder Game",
+            checked: false, selected: [],
+        })
+        queue_host_work(mut state, box_id)
+        assert host_pump(box_id) == 1
+        apply_host_results(mut state, box_id)
+        assert state.records.len() == 2
+        assert state.cards.len() == 2
+        assert state.notice.contains("Imported")
+        // Prerequisites scan fills the Detail tab.
+        state.host_effects.push(bluestar.gui.dialogs.Effect {
+            kind: "prerequisites_scan", target: id.clone(),
+            confirmed: true, ok: false, code: "host_required",
+            message: "", value: "en",
+            path: "/games/Fixture Ready Game",
+            checked: false, selected: [],
+        })
+        queue_host_work(mut state, box_id)
+        assert host_pump(box_id) == 1
+        apply_host_results(mut state, box_id)
+        assert state.detail.prerequisites_scanned
+        assert state.detail.prerequisites.len() > 0
+        // DLC import without payloads refuses honestly.
+        state.host_effects.push(bluestar.gui.dialogs.Effect {
+            kind: "import_dlcs", target: id.clone(),
+            confirmed: true, ok: false, code: "host_required",
+            message: "", value: "SmokeAPI",
+            path: "/games/Fixture Ready Game",
+            checked: false, selected: ["dlc:111"],
+        })
+        queue_host_work(mut state, box_id)
+        assert host_pump(box_id) == 1
+        apply_host_results(mut state, box_id)
+        assert state.notice.contains("No Smoke/Cream payload")
+        assert !state.detail.record.dlc_unlocker_installed
+        // Emulator deploy without payload tree refuses honestly.
+        state.host_effects.push(bluestar.gui.dialogs.Effect {
+            kind: "emulator_deploy", target: id.clone(),
+            confirmed: true, ok: false, code: "host_required",
+            message: "", value: "refix_goldberg",
+            path: "/games/Fixture Ready Game",
+            checked: false, selected: [],
+        })
+        queue_host_work(mut state, box_id)
+        assert host_pump(box_id) == 1
+        apply_host_results(mut state, box_id)
+        assert state.notice.contains("No ReFix suite payload")
+        // Settings download-dir picker result persists via settings.
+        let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+            box.host_results.push(HostResult {
+                kind: "file_picker",
+                target: "settings_download_directory",
+                ok: true,
+                notice: "/games",
+                picked_path: "/games",
+                deleted: false,
+            })
+            true
+        })
+        apply_host_results(mut state, box_id)
+        assert state.settings_state.settings.default_download_directory
+            == .Some("/games")
+        assert state.settings_effects.len() > 0
+        // Gamepad hold outside Big Picture opens it; pad A inside
+        // routes through Home.
+        let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+            box.gamepad_queue.push(.OpenOverlay(.PowerMenu))
+            true
+        })
+        assert drain_gamepad(mut state, box_id) == 1
+        assert state.screen == .BigPicture
+        assert state.bigpicture_state.real_data
     }
 }

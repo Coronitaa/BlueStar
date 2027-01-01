@@ -4,13 +4,16 @@
 /// `bluestar.core.bigpicture` (layouts/capabilities, `move_zone`,
 /// `Input.action`, `GridFocus`).
 ///
-/// Honest scope: the catalogue is typed fixture data (no instance store,
-/// catalog service or artwork yet — covers are colour rects derived from
-/// a hue), and every outward action is an `Effect` value left in the
-/// state for the host to execute: nothing here launches a game, opens
-/// settings, exits or shuts the PC down. The physical gamepad is not
-/// read here either; the coordinator feeds `Msg.Pad` / `Msg.Button`
-/// from whatever device layer lands. Rendering is verified headless
+/// The catalogue is real data when the host calls `set_items`
+/// (vía AC: Home projects its cards + catalog rows into zones);
+/// the typed fixtures remain the standalone/demo default. Covers
+/// are still colour rects derived from a hue (no artwork upload
+/// in this screen yet), and every outward action is an `Effect`
+/// value left in the state for the host to execute: nothing here
+/// launches a game, opens settings, exits or shuts the PC down.
+/// The physical gamepad is fed by the GUI host coordinator
+/// (`gui/main` polls evdev/XInput and maps events through
+/// `msg_for_event`). Rendering is verified headless
 /// with `ui.FakeShell` in the tests below; the real wgpu window
 /// (Linux Vulkan, Windows Win32/D3D12 experimental) is not verified
 /// from this module, and `main` is a standalone entry the coordinator
@@ -101,6 +104,11 @@ pub struct Fixture {
     pub status: bluestar.core.instances.InstanceStatus
     pub hue: u8
     pub in_library: bool
+    /// Instance id for owned items (empty for catalog rows and
+    /// fixtures); effects carry it so the host can launch/kill
+    /// the exact instance instead of matching by name.
+    pub id: str = ""
+    pub app_id: u64 = 0
 }
 
 /// Fixture catalogue for the four zones. Replace with the instance
@@ -180,6 +188,74 @@ pub fn item_at(zone: bluestar.core.bigpicture.FocusZone, index: u64) -> Fixture 
         }
     }
     FIXTURES[0]
+}
+
+/// Fixture catalogue as a Vec (the standalone default item set).
+pub fn fixture_items() -> Vec<Fixture> {
+    let items: Vec<Fixture> = []
+    for i in 0..26u64 {
+        items.push(FIXTURES[i].clone())
+    }
+    move items
+}
+
+/// Items the state actually shows: host-supplied real data once
+/// `set_items` ran (even when empty — an empty library is empty,
+/// not fixtures), fixtures before that.
+pub fn items_of(s: State) -> Vec<Fixture> {
+    if s.real_data {
+        return s.items.clone()
+    }
+    fixture_items()
+}
+
+pub fn count_in(s: State, zone: bluestar.core.bigpicture.FocusZone) -> u64 {
+    let count: u64 = 0
+    for item in items_of(s) {
+        if item.zone == zone {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn counts_of(s: State) -> Vec<u64> {
+    [
+        count_in(s, .Recent),
+        count_in(s, .Installed),
+        count_in(s, .PopularNew),
+        count_in(s, .Catalog),
+    ]
+}
+
+pub fn item_in(
+    s: State,
+    zone: bluestar.core.bigpicture.FocusZone,
+    index: u64,
+) -> Fixture {
+    let seen: u64 = 0
+    for item in items_of(s) {
+        if item.zone == zone {
+            if seen == index {
+                return item.clone()
+            }
+            seen += 1
+        }
+    }
+    // Empty zone: a neutral placeholder so hero/overlay rendering
+    // never traps; activation on it is refused by `has_selection`.
+    Fixture {
+        zone: zone,
+        name: "",
+        status: .NotInstalled,
+        hue: 0u8,
+        in_library: false,
+    }
+}
+
+/// True when the active zone has a real item under focus.
+pub fn has_selection(s: State) -> bool {
+    count_in(s, s.zone) > 0
 }
 
 /// Colours resolved from a BLU appearance style: the four hexes as
@@ -307,6 +383,10 @@ pub struct State {
         bluestar.i18n.localization.StringTable { keys: [], en: [], es: [] }
     pub input_mode: InputMode = .Keyboard
     pub last_effect: Effect = .None
+    /// Host-supplied real items (vía AC); `real_data` distinguishes
+    /// "host gave an empty library" from "standalone fixtures".
+    pub items: Vec<Fixture> = []
+    pub real_data: bool = false
 }
 
 /// Fresh state with the real string tables loaded. `State {}` alone
@@ -335,6 +415,50 @@ pub fn state_with(
         theme: resolve_theme(style_id, member),
         strings: bluestar.i18n.localization.load(),
         input_mode: input_mode,
+    }
+}
+
+/// Replaces the catalogue with host data (Home cards + catalog
+/// rows projected into zones), recomputing focus counts, clamping
+/// indexes and landing on the first non-empty zone when the
+/// current one emptied. Overlay/search state survives a refresh.
+pub fn set_items(mut s: State, items: Vec<Fixture>) {
+    s.items = items.clone()
+    s.real_data = true
+    for zone in [
+        bluestar.core.bigpicture.FocusZone.Recent,
+        bluestar.core.bigpicture.FocusZone.Installed,
+        bluestar.core.bigpicture.FocusZone.PopularNew,
+        bluestar.core.bigpicture.FocusZone.Catalog,
+    ] {
+        let count = count_in(s, zone)
+        let focus = focus_of(s, zone)
+        let index = if count == 0 {
+            0
+        } else if focus.index >= count {
+            count - 1
+        } else {
+            focus.index
+        }
+        set_focus(mut s, zone, bluestar.core.bigpicture.GridFocus {
+            index: index,
+            columns: zone_columns(zone),
+            count: count,
+            wrap: true,
+        })
+    }
+    if count_in(s, s.zone) == 0 {
+        for zone in [
+            bluestar.core.bigpicture.FocusZone.Recent,
+            bluestar.core.bigpicture.FocusZone.Installed,
+            bluestar.core.bigpicture.FocusZone.PopularNew,
+            bluestar.core.bigpicture.FocusZone.Catalog,
+        ] {
+            if count_in(s, zone) > 0 {
+                s.zone = zone
+                break
+            }
+        }
     }
 }
 
@@ -441,7 +565,13 @@ priv fn set_focus(
 
 /// Currently focused fixture of the active zone.
 pub fn selected(s: State) -> Fixture {
-    item_at(s.zone, focus_of(s, s.zone).index)
+    item_in(s, s.zone, focus_of(s, s.zone).index)
+}
+
+/// Effect identity for an item: instance id when known, else name
+/// (fixtures/catalog rows have no instance to launch).
+priv fn item_key(game: Fixture) -> str {
+    if game.id.len() > 0 { game.id.clone() } else { game.name.clone() }
 }
 
 priv fn zone_title_key(zone: bluestar.core.bigpicture.FocusZone) -> str {
@@ -493,7 +623,10 @@ pub fn hints_key(s: State) -> str {
         .CatalogSheet => "String_BigPictureHintsSheet"
         .PowerMenu => "String_BigPictureHintsPower"
         .None => {
-            if s.zone.is_catalog() {
+            if !has_selection(s) {
+                // Empty library/catalog: confirm does nothing
+                // instead of opening a sheet over the placeholder.
+            } else if s.zone.is_catalog() {
                 return "String_BigPictureHintsCatalog"
             }
             "String_BigPictureHints"
@@ -703,11 +836,14 @@ priv fn open_context_drawer(mut s: State) {
 /// running, install when missing; downloading/updating do nothing
 /// (the view model would only re-enter its launch path).
 priv fn activate_owned(mut s: State) {
+    if !has_selection(s) {
+        return
+    }
     let game = selected(s)
     match game.status {
-        .Ready | .Error => { s.last_effect = .Launched(game.name.clone()) }
-        .Running => { s.last_effect = .Stopped(game.name.clone()) }
-        .NotInstalled => { s.last_effect = .InstallRequested(game.name.clone()) }
+        .Ready | .Error => { s.last_effect = .Launched(item_key(game)) }
+        .Running => { s.last_effect = .Stopped(item_key(game)) }
+        .NotInstalled => { s.last_effect = .InstallRequested(item_key(game)) }
         .Downloading | .Updating => {}
     }
 }
@@ -736,12 +872,16 @@ priv fn execute_sheet_action(mut s: State, index: u64) {
     close_overlay(mut s)
     if id == "view_in_library" {
         // Jump focus to the same game in the owned zones when present.
-        for i in 0..26u64 {
-            if FIXTURES[i].zone.is_owned() && FIXTURES[i].name == game.name {
-                let zone = FIXTURES[i].zone
+        let items = items_of(s)
+        for i in 0..items.len() {
+            if items[i].zone.is_owned()
+                && ((game.id.len() > 0 && items[i].id == game.id)
+                    || (game.app_id > 0 && items[i].app_id == game.app_id)
+                    || items[i].name == game.name) {
+                let zone = items[i].zone
                 let seen: u64 = 0
                 for j in 0..i {
-                    if FIXTURES[j].zone == zone {
+                    if items[j].zone == zone {
                         seen += 1
                     }
                 }
@@ -749,7 +889,7 @@ priv fn execute_sheet_action(mut s: State, index: u64) {
                 set_focus(mut s, zone, bluestar.core.bigpicture.GridFocus {
                     index: seen,
                     columns: zone_columns(zone),
-                    count: zone_count(zone),
+                    count: count_in(s, zone),
                     wrap: true,
                 })
                 break
@@ -814,7 +954,10 @@ priv fn activate_primary(mut s: State) {
             }
         }
         .None => {
-            if s.zone.is_catalog() {
+            if !has_selection(s) {
+                // Empty library/catalog: confirm does nothing
+                // instead of opening a sheet over the placeholder.
+            } else if s.zone.is_catalog() {
                 s.sheet_index = 0
                 s.activity_open = false
                 s.overlay = .CatalogSheet
@@ -900,7 +1043,7 @@ priv fn jump_zone(mut s: State, forward: bool) {
         return
     }
     close_overlay(mut s)
-    s.zone = bluestar.core.bigpicture.move_zone(s.zone, zone_counts(), forward)
+    s.zone = bluestar.core.bigpicture.move_zone(s.zone, counts_of(s), forward)
 }
 
 priv fn handle_nav(mut s: State, action: bluestar.core.bigpicture.NavAction) {
@@ -920,14 +1063,14 @@ priv fn handle_nav(mut s: State, action: bluestar.core.bigpicture.NavAction) {
             // core GridFocus step with row/column wrap.
             let focus = focus_of(s, s.zone)
             let cols = zone_columns(s.zone)
-            let count = zone_count(s.zone)
+            let count = count_in(s, s.zone)
             let last_row = if count == 0 { 0 } else { (count - 1) / cols }
             if action == .MoveDown && focus.row() >= last_row && s.zone != .Catalog {
-                s.zone = bluestar.core.bigpicture.move_zone(s.zone, zone_counts(), true)
+                s.zone = bluestar.core.bigpicture.move_zone(s.zone, counts_of(s), true)
                 return
             }
             if action == .MoveUp && focus.row() == 0 && s.zone != .Recent {
-                s.zone = bluestar.core.bigpicture.move_zone(s.zone, zone_counts(), false)
+                s.zone = bluestar.core.bigpicture.move_zone(s.zone, counts_of(s), false)
                 return
             }
             set_focus(mut s, s.zone, focus.apply(action))
@@ -1032,13 +1175,13 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .HoldReleased => { s.hold_active = false }
         .StepHold(delta_ms) => step_hold(mut s, delta_ms)
         .Select(zone, index) => {
-            if s.overlay == .None && index < zone_count(zone) {
+            if s.overlay == .None && index < count_in(s, zone) {
                 s.input_mode = .Keyboard
                 s.zone = zone
                 set_focus(mut s, zone, bluestar.core.bigpicture.GridFocus {
                     index: index,
                     columns: zone_columns(zone),
-                    count: zone_count(zone),
+                    count: count_in(s, zone),
                     wrap: true,
                 })
             }
@@ -1155,7 +1298,7 @@ priv fn tile(
     show_name: bool,
 ) {
     let t = ui.Theme.dark()
-    let game = item_at(zone, index)
+    let game = item_in(s, zone, index)
     let focused = s.zone == zone && focus_of(s, zone).index == index
     let style = v.style(ui.Style {
         radius: card_radius(s), bg: .Some(s.theme.surface)
@@ -1193,10 +1336,10 @@ priv fn section_block(
                     color: .Some(if active { s.theme.primary } else { t.muted })
                 }),
             )
-            v.text("section-count", "${zone_count(zone)}", v.style(ui.Style { color: .Some(t.muted) }))
+            v.text("section-count", "${count_in(s, zone)}", v.style(ui.Style { color: .Some(t.muted) }))
         }
         v.row("section-tiles", ui.Box { gap: 10.0 }) { mut v =>
-            for i in 0..zone_count(zone) {
+            for i in 0..count_in(s, zone) {
                 tile(mut v, s, zone, i, tile_w, tile_h, active)
             }
         }
@@ -1387,8 +1530,8 @@ priv fn layout_body(mut v: ui.View<Msg>, s: State) {
                     v.text("steam-section", text(s, zone_title_key(s.zone)), v.style(ui.Style { font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD), color: .Some(s.theme.primary) }))
                 }
                 v.col("ring", ui.Box { w: .Fixed { pt: 320.0 }, gap: 8.0 }) { mut v =>
-                    for i in 0..zone_count(s.zone) {
-                        let game = item_at(s.zone, i)
+                    for i in 0..count_in(s, s.zone) {
+                        let game = item_in(s, s.zone, i)
                         let focused = focus_of(s, s.zone).index == i
                         let style = v.style(ui.Style {
                             radius: card_radius(s), bg: .Some(s.theme.surface)
@@ -1427,7 +1570,7 @@ priv fn layout_body(mut v: ui.View<Msg>, s: State) {
                 v.text("spotlight-section", text(s, zone_title_key(s.zone)), v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(t.muted) }))
                 hero(mut v, s, 240.0)
                 v.row("spotlight-ring", ui.Box { gap: 12.0 }) { mut v =>
-                    for i in 0..zone_count(s.zone) {
+                    for i in 0..count_in(s, s.zone) {
                         tile(mut v, s, s.zone, i, 110.0, 66.0, false)
                     }
                 }
@@ -1454,7 +1597,7 @@ priv fn layout_body(mut v: ui.View<Msg>, s: State) {
                     pad: ui.Insets.all(14.0)
                 })
                 v.row("dock", ui.Box { gap: 12.0, style: dock_style }) { mut v =>
-                    for i in 0..zone_count(s.zone) {
+                    for i in 0..count_in(s, s.zone) {
                         tile(mut v, s, s.zone, i, 120.0, 72.0, true)
                     }
                 }
@@ -1936,4 +2079,37 @@ test "bigpicture ui: physical gamepad events map to messages" {
         .None => assert false
     }
     assert s.overlay == .PowerMenu && s.input_mode == .Gamepad
+}
+
+test "bigpicture ui: host items replace fixtures, empty stays empty" {
+    let s = new_state()
+    assert count_in(s, .Recent) == 4
+    set_items(mut s, [
+        Fixture {
+            zone: .Installed, name: "Real Game", status: .Ready,
+            hue: 42u8, in_library: true, id: "inst-1", app_id: 480,
+        },
+        Fixture {
+            zone: .Catalog, name: "Catalog Game", status: .NotInstalled,
+            hue: 7u8, in_library: false, app_id: 730,
+        },
+    ])
+    assert s.real_data
+    assert count_in(s, .Recent) == 0
+    assert count_in(s, .Installed) == 1
+    // Current zone emptied: landed on the first non-empty zone.
+    assert s.zone == .Installed
+    assert selected(s).id == "inst-1"
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    send(mut w, mut s, .Pad(.A))
+    // Effect carries the instance id, not the display name.
+    assert s.last_effect == .Launched("inst-1")
+    // An empty host library renders empty and confirm is inert.
+    set_items(mut s, [])
+    assert !has_selection(s)
+    assert count_in(s, .Installed) == 0
+    send(mut w, mut s, .Pad(.A))
+    assert s.last_effect == .None
+    assert s.overlay == .None
 }
