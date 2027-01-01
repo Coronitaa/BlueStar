@@ -585,6 +585,17 @@ pub fn github_latest_release_request(
     )
 }
 
+/// Release list request (`refix releases`): first page, newest
+/// first as GitHub returns it.
+pub fn github_releases_request(
+    repo: str,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    get_spec(
+        "https://api.github.com/repos/${repo}/releases?per_page=30",
+        "BlueStar-Updater/1.9.1",
+    )
+}
+
 /// Normalizes a release tag to a three-component version (`v1.9` ->
 /// `1.9.0`); `None` for tags that are not numeric versions.
 pub fn normalize_version(tag: str) -> Option<str> {
@@ -666,6 +677,19 @@ priv fn parse_release_object(item: JsonValue) -> Option<Release> {
 /// Parses `releases/latest`; `None` when there is no usable tag.
 pub fn parse_latest_release(json: str) -> Option<Release> {
     parse_release_object(parse_json(json))
+}
+
+/// Every release in a list payload, drafts dropped, prereleases
+/// kept and flagged (`refix releases`).
+pub fn parse_release_list_all(json: str) -> Vec<Release> {
+    let releases: Vec<Release> = []
+    for item in array_items(parse_json(json)) {
+        let release = parse_release_object(item)
+        if release is .Some(value) && !value.draft {
+            releases.push(value.clone())
+        }
+    }
+    move releases
 }
 
 /// Fallback list parse: first non-prerelease, non-draft release.

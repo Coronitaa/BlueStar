@@ -972,6 +972,29 @@ pub fn tag_counts(
     move counts
 }
 
+/// Every tag id present in the catalog with its app count,
+/// most-used first (the `catalog tags` surface; names live in
+/// Steam's tag dictionary, not in the local schema).
+pub fn all_tag_counts(
+    path: str,
+) -> Vec<TagCount> needs { std.sys.Fs } fails { CatalogError } {
+    let db = open_reader(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = run_query(
+        mut db,
+        "SELECT tag_id, COUNT(*) AS n FROM app_tags GROUP BY tag_id ORDER BY n DESC, tag_id ASC",
+        [],
+    )?
+    let counts: Vec<TagCount> = []
+    for row in rows.rows {
+        counts.push(TagCount {
+            tag_id: cell_int(row, 0) ?? 0,
+            count: cell_int(row, 1) ?? 0,
+        })
+    }
+    move counts
+}
+
 test "catalog path joins with the platform separator" {
     assert catalog_path("/home/valen/.config/BlueStar", "/")
         == "/home/valen/.config/BlueStar/catalog.db"

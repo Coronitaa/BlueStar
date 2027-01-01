@@ -7,8 +7,11 @@
 /// The catalogue is real data when the host calls `set_items`
 /// (vía AC: Home projects its cards + catalog rows into zones);
 /// the typed fixtures remain the standalone/demo default. Covers
-/// are still colour rects derived from a hue (no artwork upload
-/// in this screen yet), and every outward action is an `Effect`
+/// are the real artwork Home already uploaded through the cover
+/// cache/decoder (`Fixture.cover_image`, vía AF-3): tiles and the
+/// hero render that `ui.ImageId` when present and keep the hue
+/// rect with initials only as the no-artwork fallback. Every
+/// outward action is an `Effect`
 /// value left in the state for the host to execute: nothing here
 /// launches a game, opens settings, exits or shuts the PC down.
 /// The physical gamepad is fed by the GUI host coordinator
@@ -109,6 +112,13 @@ pub struct Fixture {
     /// the exact instance instead of matching by name.
     pub id: str = ""
     pub app_id: u64 = 0
+    /// Real cover artwork already uploaded by the host (Home cover
+    /// cache for owned cards, Explore `AppMeta` for catalog rows);
+    /// `none` renders the hue/initials fallback. The id is a slot:
+    /// when the host later replaces its pixels in place (remote
+    /// cover landing), the tile/hero pick the new art up without a
+    /// re-projection.
+    pub cover_image: ui.ImageId = ui.ImageId.none()
 }
 
 /// Fixture catalogue for the four zones. Replace with the instance
@@ -1279,8 +1289,39 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
 }
 
 priv fn cover_color(hue: u8) -> ui.Color {
-    // Fixture cover: full colour derived from the hue, no assets yet.
+    // Fallback cover colour derived from the hue, for items whose
+    // real artwork has not been uploaded (fixtures, cache misses).
     ui.Color.srgb(hue, hue.wrapping_add(85u8), hue.wrapping_add(170u8), 1.0)
+}
+
+/// Cover leaf shared by tiles and hero: the uploaded artwork when
+/// the host supplied one, else the hue rect with the game's
+/// initials (the same fallback Home/Explore draw). `id` keeps the
+/// leaf key stable across the two branches.
+priv fn cover_leaf(
+    mut v: ui.View<Msg>,
+    game: Fixture,
+    id: str,
+    w: f32,
+    h: f32,
+    radius: f32,
+) {
+    if !game.cover_image.is_none() {
+        v.image(id, ui.Size { w: w, h: h }, game.cover_image)
+        return
+    }
+    let cover = v.style(ui.Style {
+        radius: radius, bg: .Some(cover_color(game.hue))
+        pad: ui.Insets.all(10.0)
+    })
+    v.col(id, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: cover }) { mut v =>
+        v.text(
+            "initials",
+            bluestar.gui.library.cover_initials(game.name),
+            v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD) }),
+        )
+        v.space()
+    }
 }
 
 priv fn card_radius(s: State) -> f32 {
@@ -1308,8 +1349,7 @@ priv fn tile(
     })
     v.col("tile-${zone.name()}-${index}", ui.Box { w: .Fixed { pt: w }, gap: 6.0, style: style }) { mut v =>
         v.on_click(.Select(zone, index))
-        let cover = v.style(ui.Style { radius: card_radius(s) * 0.66, bg: .Some(cover_color(game.hue)) })
-        v.rect("cover", ui.Box { h: .Fixed { pt: h }, style: cover })
+        cover_leaf(mut v, game, "cover", w - 16.0, h, card_radius(s) * 0.66)
         if show_name {
             v.text("name", game.name.clone(), v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD) }))
             ui.kit.badge(mut v, "status", text(s, status_key(game.status)), status_tone(game.status), .Dark)
@@ -1349,8 +1389,7 @@ priv fn section_block(
 priv fn hero(mut v: ui.View<Msg>, s: State, height: f32) {
     let game = selected(s)
     v.col("hero", ui.Box { gap: 12.0 }) { mut v =>
-        let cover = v.style(ui.Style { radius: card_radius(s) * 1.33, bg: .Some(cover_color(game.hue)) })
-        v.rect("hero-cover", ui.Box { h: .Fixed { pt: height }, style: cover })
+        cover_leaf(mut v, game, "hero-cover", height * 1.78, height, card_radius(s) * 1.33)
         v.row("hero-meta", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
             v.text("hero-name", game.name.clone(), v.style(ui.Style { font: ui.Font.sized(30.0, ui.FACE_SEMIBOLD) }))
             ui.kit.badge(mut v, "hero-status", text(s, status_key(game.status)), status_tone(game.status), .Dark)
@@ -2112,4 +2151,26 @@ test "bigpicture ui: host items replace fixtures, empty stays empty" {
     send(mut w, mut s, .Pad(.A))
     assert s.last_effect == .None
     assert s.overlay == .None
+}
+
+test "bigpicture ui: uploaded cover artwork renders, hue fallback otherwise" {
+    let s = new_state()
+    set_items(mut s, [
+        Fixture {
+            zone: .Recent, name: "Real Game", status: .Ready,
+            hue: 42u8, in_library: true, id: "inst-1", app_id: 480,
+        },
+    ])
+    let shell = ui.Window.headless(.Dark)
+    let w = ui.Scene.open<Msg>(512, 1280.0, 800.0)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    // No artwork uploaded yet: hue/initials fallback, no image leaf.
+    assert shell.core.fb.images.len() == 0
+    assert selected(s).cover_image.is_none()
+    // Host artwork (cover cache slot) reaches tile and hero.
+    s.items[0].cover_image = ui.ImageId { raw: 7u32 }
+    w.invalidate()
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert shell.core.fb.images.len() >= 1
+    assert !selected(s).cover_image.is_none()
 }

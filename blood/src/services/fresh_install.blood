@@ -896,7 +896,7 @@ priv fn download_verified(
     .None
 }
 
-priv fn fetch_latest_release(
+pub fn fetch_latest_release(
     repo: str,
 ) -> Option<bluestar.downloads.ingest_http.Release>
 needs { http.Client } {
@@ -917,6 +917,49 @@ needs { http.Client } {
         .Err(_) => return .None
     }
     bluestar.downloads.ingest_http.parse_latest_release(text)
+}
+
+/// Every published release of `repo`, newest first as GitHub
+/// returns them (drafts dropped; prereleases kept and flagged so
+/// `refix releases` can show them). Empty on any failure: callers
+/// report `offline`, never an invented list.
+pub fn fetch_releases(
+    repo: str,
+) -> Vec<bluestar.downloads.ingest_http.Release> needs { http.Client } {
+    let spec = bluestar.downloads.ingest_http.github_releases_request(repo)
+    let fetched = match (try bluestar.downloads.transport.execute_spec_limited(
+        spec,
+        8388608,
+        30000,
+    )) {
+        .Ok(value) => value
+        .Err(_) => return []
+    }
+    if fetched.status != 200 {
+        return []
+    }
+    let text = match (try fetched.text()) {
+        .Ok(value) => value
+        .Err(_) => return []
+    }
+    bluestar.downloads.ingest_http.parse_release_list_all(text)
+}
+
+/// Tag stamped in `tools/ReFix_deploy/refix_version.json` when the
+/// suite was provisioned by Blood; `None` when the tree predates
+/// the stamp (e.g. installed by the .NET app) or is absent.
+pub fn installed_refix_version(
+    app_data: str,
+    separator: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let root = refix_root(app_data, separator)
+    if !suite_present(root, separator) {
+        return .None
+    }
+    let text: Option<str> = try {
+        std.sys.Fs.read_text(join(separator, root, "refix_version.json"))?
+    }
+    child_str(parse_json(text ?? ""), "version")
 }
 
 /// Swaps a staged tree over `dest`, preserving the previous tree
@@ -970,8 +1013,27 @@ pub fn ensure_refix(
     separator: str,
     now_unix: i64,
 ) -> FreshOutcome needs { http.Client, std.sys.Fs } {
+    ensure_refix_inner(app_data, separator, now_unix, false)
+}
+
+/// Like `ensure_refix` but always downloads the latest release,
+/// replacing the cached suite (`refix update-outdated`).
+pub fn refresh_refix(
+    app_data: str,
+    separator: str,
+    now_unix: i64,
+) -> FreshOutcome needs { http.Client, std.sys.Fs } {
+    ensure_refix_inner(app_data, separator, now_unix, true)
+}
+
+priv fn ensure_refix_inner(
+    app_data: str,
+    separator: str,
+    now_unix: i64,
+    force: bool,
+) -> FreshOutcome needs { http.Client, std.sys.Fs } {
     let root = refix_root(app_data, separator)
-    if suite_present(root, separator) {
+    if !force && suite_present(root, separator) {
         let result = outcome_ok("cached", "ReFix suite already present.")
         result.root = root
         return result

@@ -104,12 +104,14 @@ starts.
 
 | Command | Description |
 |---|---|
-| `catalog search <query...> [--limit <n>]` | Search the Steam store. `search <query...>` works as a shortcut. |
-| `catalog suggest <term...>` | Title suggestions for a partial term. |
-| `catalog metadata <appId>` | Store metadata for an app. |
-| `catalog dlc <appId>` | DLC list for an app. |
-| `catalog events` | Current Steam store events. |
-| `catalog tags [--group <key>]` | Tag catalog, optionally one group. |
+| `catalog search <query...> [--limit <n>]` | Search the local catalog (`catalog.db`, offline). `search <query...>` works as a shortcut. |
+| `catalog show <appId>` | Full local catalog detail for an app. |
+| `catalog explore [query...] [--sort <sort>] [--limit <n>] [--offset <n>] [--type games\|software\|all]` | Browse the local catalog with filters (`--tag`, `--min-rating`, `--max-price-cents`, `--discounted`, `--windows`/`--mac`/`--linux`, and more). |
+| `catalog suggest <term...>` | Title suggestions for a partial term, from the local catalog. |
+| `catalog metadata <appId>` | Store metadata for an app: live Steam appdetails enriched with the local catalog record (`source` says which answered). |
+| `catalog dlc <appId>` | DLC list for an app, from Steam appdetails with local names. |
+| `catalog events` | Current featured Steam store sections (specials, new releases, top sellers, coming soon). |
+| `catalog tags [--group <text>]` | Tag catalog: local app counts joined with Steam's tag dictionary. `--group` filters tag names containing the text. |
 
 ### Emulator and ReFix
 
@@ -137,20 +139,35 @@ responsible for misuse of this tool.
 
 ### Mods and workshop
 
-Mods require BLU. Local mod files can be installed directly; Thunderstore
-can be searched, but installing a package from search results (with its
-dependencies and mod loader) is not implemented yet.
+Mods require BLU, same as the GUI. Local mod files install directly, and
+the unified browser surface is available too: search and install/update
+across Thunderstore, CurseForge, Nexus and Workshop, plus modpack
+management. Provider API keys resolve personal (secure storage) >
+environment (`BLUESTAR_CURSEFORGE_API_KEY`, `BLUESTAR_NEXUSMODS_API_KEY`,
+`BLUESTAR_STEAM_API_KEY`) > bundled; keys travel as headers only and are
+never printed. A Nexus `nxm://` link carries a token, so `mods manual`
+reads it from stdin or `BLUESTAR_NXM_LINK`, never as an argument.
 
 | Command | Description |
 |---|---|
 | `mods list <ref>` | Installed mods. |
-| `mods install <ref> <file> [--dry-run]` | Install a local mod file. |
+| `mods install <ref> <file> [--dry-run] [--allow-low-confidence]` | Install a local mod file. |
 | `mods uninstall <ref> <modId> --yes [--dry-run]` | Remove a mod. |
 | `mods toggle <ref> <modId> --on\|--off` | Enable or disable a mod. |
 | `mods search <ref\|community> [query...] [--limit <n>]` | Search Thunderstore. The first argument is an instance reference or a community id. |
+| `mods search <ref> [query...] --provider thunderstore\|curseforge\|nexus\|workshop [--page <n>] [--sort <s>] [--tag <t>] [--category <c>] [--limit <n>]` | Unified browser search, same providers and paging as the GUI. |
+| `mods install-online <ref> --provider <id> --ref <installRef> [--file-id <id>] [--name <n>] [--version <v>] [--dry-run] [--allow-low-confidence]` | Install or update a browser result (`installRef` is the `id` from search). |
+| `mods manual <ref> --provider nexus\|workshop [id-or-url]` | Manual download. Nexus links come from stdin/`BLUESTAR_NXM_LINK`; Workshop takes a published file id or URL. |
 | `mods communities [--search <text>] [--limit <n>]` | List Thunderstore communities. |
-| `workshop info <publishedFileId>` | Workshop item details. |
-| `workshop support <appId>` | Whether the app has workshop support. |
+| `modpack list <ref>` | Modpacks of the instance, with the active one marked. |
+| `modpack create <ref> --name <n> [--mods id,id] [--dry-run]` | Create a modpack. Without `--mods` it captures the currently enabled mods. |
+| `modpack apply <ref> <name> [--dry-run]` | Apply a modpack: enable its mods, disable other managed mods, report missing ones. |
+| `modpack default <ref> [--dry-run]` | Clear the active modpack marker (does not re-enable anything). |
+| `modpack delete <ref> <name> --yes [--dry-run]` | Delete a modpack. |
+| `modpack import <ref> <zip> [--dry-run]` | Import a modpack ZIP. |
+| `modpack export <ref> <name> --out <zip> [--overwrite] [--dry-run]` | Export a modpack ZIP. |
+| `workshop info <publishedFileId>` | Workshop item details. No BLU required. |
+| `workshop support <appId>` | Whether the app has workshop support. No BLU required. |
 
 ### BLU membership
 
@@ -170,8 +187,10 @@ echo "YOUR-CODE" | BlueStar cli blu activate --json
 |---|---|
 | `shortcuts add <ref> [--steam] [--desktop] [--start-menu] [--dry-run]` | Create shortcuts. Steam is the default. Steam shortcuts launch through BlueStar so playtime is tracked on the shortcut. |
 | `settings show` | Current settings, secrets redacted. |
-| `settings set <key> <value>` | Set one of: `language`, `download-dir`, `delete-depots-after-install`, `show-nsfw`, `show-drm`, `explore-grid-view`. Booleans accept `true/on/yes/1` and `false/off/no/0`. |
-| `updates check` | Check for a BlueStar update. Downloading and applying it stays in the GUI. |
+| `settings get <key>` | One setting, secrets redacted. |
+| `settings set <key> <value> [--dry-run]` | Set one of: `language`, `download-dir`, `delete-depots-after-install`, `show-nsfw`, `show-drm`, `explore-grid-view`. Booleans accept `true/on/yes/1` and `false/off/no/0`. |
+| `updates check` | Check for a BlueStar update. |
+| `updates install --yes [--dry-run]` | Download the update, verify its SHA-256, and apply it for the detected channel (Setup, portable, AppImage; packaged installs are refused). |
 | `engine detect <ref>` | Detect the game engine and primary executable. |
 | `prerequisites check [<ref>]` | System prerequisites (Steam, Proton, Vulkan, and so on). With a reference, also the game's own prerequisites on Windows. |
 
@@ -207,7 +226,12 @@ BlueStar cli instances delete "Old Game" --delete-files --dry-run --json
   `no_depots` until the depots are resolved.
 - Per-DLC enable/disable toggles are not exposed; `dlc install` and
   `dlc uninstall` cover the whole Import DLCs deployment.
-- Thunderstore packages cannot be installed from search results yet, and
-  mod loader / modpack management is GUI-only.
+- Mod loader release management is GUI-only.
 - ReFix profile selection at launch is not exposed.
-- `updates check` only checks; it does not download or apply the update.
+- `catalog search`/`suggest`/`explore` answer from the local catalog
+  (offline); `metadata`/`dlc`/`events`/`tags` query Steam live.
+- Depot downloads need the Rust engine sidecar beside the executable
+  (or `BLUESTAR_DEPOT_ENGINE`, or `BLUESTAR_DEPOT_FFI=1`); without it
+  they answer `not_ported`. Account auth (login/QR) is not ported.
+- Aliases: `instance`/`games` for `instances list|show|launch`,
+  `instances remove` for `delete`, `shortcut add`, `--help`, `--version`.

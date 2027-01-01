@@ -42,6 +42,11 @@ Package {
     // `native/dpapi/` — CryptProtectData/CryptUnprotectData
     // CurrentUser on Windows (crypt32), honest null stub elsewhere.
     // Plaintext UTF-8 / blob hex strings only across the boundary.
+    // Prerequisite probes (src/services/prereq_host.blood, vía
+    // AF-1): our own C shim in `native/prereq/` — registry
+    // DWORD/string reads (64-bit view) and the WinVerifyTrust
+    // Authenticode verdict on Windows (wintrust), honest null
+    // stub elsewhere. One encoded string in, one string out.
     ffi: Ffi {
         symbols: [
             "ddm_version",
@@ -71,6 +76,10 @@ Package {
             "bs_dpapi_protect_hex",
             "bs_dpapi_unprotect_hex",
             "bs_dpapi_unprotect_to_hex",
+            // Prerequisite probes (src/services/prereq_host.blood, vía AF-1).
+            "bs_prereq_reg_dword",
+            "bs_prereq_reg_string",
+            "bs_prereq_signature_trusted",
         ]
         common: Link {
             libs: ["depotdownloader_mod"]
@@ -81,8 +90,9 @@ Package {
                 "native/webview/bs_webview_linux.c",
                 "native/machineid/bs_machine_id_stub.c",
                 "native/dpapi/bs_dpapi_stub.c",
+                "native/prereq/bs_prereq_stub.c",
             ]
-            include_dirs: ["native/webview", "native/machineid", "native/dpapi"]
+            include_dirs: ["native/webview", "native/machineid", "native/dpapi", "native/prereq"]
             c_flags: [
                 "-std=c11",
                 "-I/usr/include/webkitgtk-6.0",
@@ -117,10 +127,11 @@ Package {
                 "native/webview/bs_webview_windows.c",
                 "native/machineid/bs_machine_id_windows.c",
                 "native/dpapi/bs_dpapi_windows.c",
+                "native/prereq/bs_prereq_windows.c",
             ]
             include_dirs: [
                 "native/webview", "native/webview/vendor/include",
-                "native/machineid", "native/dpapi",
+                "native/machineid", "native/dpapi", "native/prereq",
             ]
             c_flags: [
                 "-std=c11",
@@ -132,7 +143,7 @@ Package {
             ]
             libs: [
                 "ws2_32", "advapi32", "bcrypt", "userenv", "xinput",
-                "ole32", "user32", "shell32", "shlwapi", "crypt32",
+                "ole32", "user32", "shell32", "shlwapi", "crypt32", "wintrust",
             ]
             ld_flags: ["-Wl,/DELAYLOAD:xinput1_4.dll"]
         }
@@ -141,8 +152,9 @@ Package {
                 "native/webview/bs_webview_stub.c",
                 "native/machineid/bs_machine_id_stub.c",
                 "native/dpapi/bs_dpapi_stub.c",
+                "native/prereq/bs_prereq_stub.c",
             ]
-            include_dirs: ["native/webview", "native/machineid", "native/dpapi"]
+            include_dirs: ["native/webview", "native/machineid", "native/dpapi", "native/prereq"]
             c_flags: ["-std=c11", "-DBS_WEBVIEW_STUB_STANDALONE"]
         }
     }

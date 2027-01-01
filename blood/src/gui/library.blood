@@ -714,6 +714,10 @@ pub struct LaunchFacts {
     pub separator: str = "/"
     pub compat: bluestar.storage.CompatRecord = bluestar.storage.default_compat()
     pub umu_run: str = ""
+    /// Real umu health from the entry point (vía AE): see
+    /// `cli.Context.umu_usable`.
+    pub umu_usable: bool = false
+    pub umu_fallback_reason: str = "umu-run was not found"
     pub proton_script: str = ""
     pub steam_root: str = ""
     pub wineserver: Option<str> = .None
@@ -813,7 +817,7 @@ priv fn build_request(
         steam_root: facts.steam_root.clone(),
         umu_run: facts.umu_run.clone(),
         umu_usable: umu_usable,
-        umu_fallback_reason: "umu-run was not found",
+        umu_fallback_reason: facts.umu_fallback_reason.clone(),
         proton_script: facts.proton_script.clone(),
         wineserver: facts.wineserver.clone(),
         detected_dll_overrides: detected_dll_overrides.clone(),
@@ -836,7 +840,7 @@ pub fn launch_intent(card: GameCard, facts: LaunchFacts) -> Option<LaunchIntent>
         facts,
         true,
         card.executable_path is .Some(_),
-        facts.umu_run.trim().len() > 0,
+        facts.umu_usable && facts.umu_run.trim().len() > 0,
         prefix,
         prefix,
         [],
@@ -1142,7 +1146,8 @@ pub fn execute_launch_with_kill(
         facts,
         fs_is_dir(card.install_path),
         exe_path.len() > 0 && fs_exists(exe_path),
-        facts.umu_run.trim().len() > 0 && fs_exists(facts.umu_run),
+        facts.umu_usable && facts.umu_run.trim().len() > 0
+            && fs_exists(facts.umu_run),
         prefix.0,
         prefix.1,
         executor_dll_overrides(exe_path, facts.separator),

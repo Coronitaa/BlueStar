@@ -5,13 +5,26 @@
 /// it operates on files inside one install path, with payloads handed
 /// in as data by the caller. It never downloads anything and never
 /// invokes a script or process in this stage — suite orchestration
-/// (detect_game, deploy_helper/AutoDeploy, firewall, SteamStub,
-/// Unity IL patching, EOS/EAC shims, mods, DirectX portable,
+/// (deploy_helper/AutoDeploy, firewall, SteamStub unpacking, Unity
+/// IL patching, EOS/EAC shims, mods, DirectX portable,
 /// restore_saves, XStore/Scream tools) is a declared gap for the
 /// coordinator, so there is no child exit code here to swallow; when
 /// process invocation lands it must propagate exit != 0 as a
 /// structured error, unlike the .NET deploy which logs and returns
-/// true.
+/// true. The read-only half of the suite layer is wired in:
+/// `status`, `deploy_emulator`, `uninstall_emulator` and (through
+/// them) `switch_emulator` run
+/// `bluestar.services.refix_suite.gather_snapshot` + `detect` over
+/// the install tree and report the result as `SuiteDetection`, plus
+/// honest `warnings` when detection contradicts the request (AppID
+/// mismatch, no executable, suspected SteamStub whose unpack step
+/// this layer does not execute). Detection never gates or replaces
+/// the reduced deploy below, and no suite plan is built or claimed
+/// executed here. A legacy `.refix_installed` marker, when present,
+/// is parsed and validated through
+/// `refix_suite.parse_refix_installed` and reported; removal stays
+/// limited to the known artifacts, so legacy entries are never
+/// deleted on the marker's say-so.
 ///
 /// Safety contract, stricter than .NET on purpose:
 /// - every path written or deleted is built from the install path plus
@@ -62,16 +75,46 @@ pub struct PayloadFile {
     pub bytes: Vec<u8>
 }
 
+/// Read-only suite detection of an install tree, flattened from
+/// `bluestar.services.refix_suite.Detection` to stable id strings
+/// (`Engine.id` / `StoreKind.id` / `Arch.id` / `TopologyKind.id`) so
+/// CLI/GUI callers can render it without depending on the suite
+/// enums. `app_id` is whatever `steam_appid.txt` / `ReFix.ini`
+/// declared before the operation ran — after a Valve deploy that is
+/// the Spacewar mask (480), not the real AppID. `None` as a whole
+/// when the install path does not exist.
+@derive(Eq, Show)
+pub struct SuiteDetection {
+    pub engine: str
+    pub store: str
+    pub arch: str
+    pub topology: str
+    pub exe_path: Option<str>
+    pub game_name: str
+    pub app_id: Option<u64>
+    pub has_steam: bool
+    pub has_eos: bool
+    pub eac_present: bool
+    pub steam_stub_suspected: bool
+}
+
 /// What one operation did (or, in dry-run, would do). `actions` are
 /// stable, human-readable lines in execution order; `excluded` lists
 /// payload entries refused by the shortcut/elevation rules;
 /// `sanitized` lists payload text files whose elevation lines were
-/// commented out.
+/// commented out. `suite` is the pre-operation suite detection
+/// (`None` for the Import DLCs operations, which do not detect, and
+/// when the install path is missing); `warnings` are stable
+/// `suite-detection:` / `legacy-refix-installed:` lines for facts
+/// the caller should surface — the operation still ran, nothing was
+/// silently skipped or faked.
 pub struct OperationOutcome {
     pub dry_run: bool
     pub actions: Vec<str>
     pub excluded: Vec<str>
     pub sanitized: Vec<str>
+    pub suite: Option<SuiteDetection>
+    pub warnings: Vec<str>
 }
 
 priv fn outcome(dry_run: bool, move actions: Vec<str>) -> OperationOutcome {
@@ -80,6 +123,8 @@ priv fn outcome(dry_run: bool, move actions: Vec<str>) -> OperationOutcome {
         actions: actions,
         excluded: [],
         sanitized: [],
+        suite: .None,
+        warnings: [],
     }
 }
 
@@ -169,6 +214,16 @@ pub struct EmulatorDlcStatus {
     pub refix_ini_paths: Vec<str>
     /// Relative paths of every file found (depth <= 6), scan order.
     pub files: Vec<str>
+    /// Suite detection (`refix_suite.gather_snapshot` + `detect`)
+    /// over the same tree; `None` when the install path is missing.
+    pub suite: Option<SuiteDetection>
+    /// Validated entries of a legacy `.refix_installed` marker, in
+    /// file order; empty when there is no marker or it was refused.
+    pub legacy_installed: Vec<str>
+    /// `"<code>: <message>"` when a `.refix_installed` marker exists
+    /// but `refix_suite.parse_refix_installed` refused it (or it is
+    /// not readable UTF-8); `None` otherwise.
+    pub legacy_installed_error: Option<str>
 }
 
 // ── Path guards ──────────────────────────────────────────────────────
@@ -651,21 +706,91 @@ priv fn refix_ini_paths(files: Vec<str>) -> Vec<str> {
     move paths
 }
 
+// ── Suite detection (read-only caller of refix_suite) ────────────────
+
+/// Runs the suite layer's snapshot + pure detection over the install
+/// tree and flattens it to `SuiteDetection`. Read-only: gathers file
+/// names/sizes plus `steam_appid.txt`, `ReFix.ini` and the detected
+/// executable's PE head; executes nothing, reads no profiles or
+/// saves. `None` when the install path is empty or not a directory.
+priv fn suite_detection(
+    separator: str,
+    install_path: str,
+) -> Option<SuiteDetection> needs { std.sys.Fs } {
+    if install_path.trim().len() == 0 || !is_dir(install_path) {
+        return .None
+    }
+    let detection = bluestar.services.refix_suite.detect(
+        bluestar.services.refix_suite.gather_snapshot(separator, install_path),
+    )
+    .Some(SuiteDetection {
+        engine: detection.engine.id(),
+        store: detection.store.id(),
+        arch: detection.arch.id(),
+        topology: detection.topology.kind.id(),
+        exe_path: detection.exe_path.clone(),
+        game_name: detection.game_name.clone(),
+        app_id: detection.app_id,
+        has_steam: detection.has_steam,
+        has_eos: detection.has_eos,
+        eac_present: detection.eac_present,
+        steam_stub_suspected: detection.steam_stub_suspected,
+    })
+}
+
+/// Parses a legacy `.refix_installed` marker (first one in scan
+/// order) through `refix_suite.parse_refix_installed`, which refuses
+/// the whole import on any entry escaping the tree. Returns the
+/// validated entries and, when a marker exists but was refused or
+/// unreadable, a `"<code>: <message>"` error. No marker is
+/// `([], .None)`, not an error.
+priv fn legacy_installed_entries(
+    separator: str,
+    install_path: str,
+    files: Vec<str>,
+) -> (Vec<str>, Option<str>) needs { std.sys.Fs } {
+    for file in files {
+        if eq_ci(leaf_of(file), ".refix_installed") {
+            match read_text(under(separator, install_path, file)) {
+                .Some(text) => {
+                    let parsed = try bluestar.services.refix_suite
+                        .parse_refix_installed(text)
+                    match parsed {
+                        .Ok(entries) => return (entries, .None)
+                        .Err(error) => {
+                            return ([], .Some("${error.code}: ${error.message}"))
+                        }
+                    }
+                }
+                .None => {
+                    return (
+                        [],
+                        .Some("unreadable: '${file}' is not readable UTF-8"),
+                    )
+                }
+            }
+        }
+    }
+    ([], .None)
+}
+
 // ── Status ───────────────────────────────────────────────────────────
 
 /// Emulator + Import DLCs status of an install tree, using the pure
-/// heuristics of `bluestar.core.emulator` over a fresh scan. A missing
-/// install path reports "not installed" rather than failing, like
-/// `IsEmulatorInstalled` / `IsDlcInstalledAsync`.
+/// heuristics of `bluestar.core.emulator` over a fresh scan, enriched
+/// with the suite detection and any legacy `.refix_installed`
+/// entries. A missing install path reports "not installed" rather
+/// than failing, like `IsEmulatorInstalled` / `IsDlcInstalledAsync`.
 pub fn status(
     separator: str,
     install_path: str,
     stored_option_id: Option<str>,
 ) -> EmulatorDlcStatus needs { std.sys.Fs } {
-    let files = if install_path.trim().len() == 0 || !is_dir(install_path) {
-        []
-    } else {
+    let present = install_path.trim().len() > 0 && is_dir(install_path)
+    let files = if present {
         scan_files(separator, install_path)
+    } else {
+        []
     }
     let ini_paths = refix_ini_paths(files)
     let ini_texts: Vec<str> = []
@@ -675,6 +800,12 @@ pub fn status(
         }
     }
     let detected = bluestar.core.emulator.installed_mode_from_files(files, ini_texts)
+    let legacy_pair: (Vec<str>, Option<str>) = if present {
+        legacy_installed_entries(separator, install_path, files)
+    } else {
+        ([], .None)
+    }
+    let (legacy, legacy_error) = legacy_pair
     EmulatorDlcStatus {
         emulator_installed: bluestar.core.emulator.emulator_installed_from_files(files),
         detected_mode: detected.clone(),
@@ -685,6 +816,9 @@ pub fn status(
         dlc_installed: bluestar.core.emulator.dlc_installed_from_files(files, ini_texts),
         refix_ini_paths: ini_paths,
         files: files,
+        suite: suite_detection(separator, install_path),
+        legacy_installed: legacy,
+        legacy_installed_error: legacy_error,
     }
 }
 
@@ -1250,6 +1384,36 @@ pub fn deploy_emulator(
         }
     }
     let files = scan_files(separator, install_path)
+    // Suite detection of the tree as found, before anything is
+    // written. It only enriches/validates: contradictions become
+    // warnings, the reduced deploy still runs, and no suite plan
+    // step (external tools, firewall, profiles/saves) is executed
+    // or claimed here.
+    let suite = suite_detection(separator, install_path)
+    let warnings: Vec<str> = []
+    if suite is .Some(detected) {
+        if detected.app_id is .Some(found_app_id) {
+            // 480 is the Spacewar mask a previous Valve deploy left
+            // in steam_appid.txt, not evidence of a different game.
+            if request.real_app_id > 0
+                && found_app_id != request.real_app_id
+                && found_app_id != 480
+                && found_app_id
+                    != request.option.mask_app_id(request.real_app_id) {
+                warnings.push(
+                    "suite-detection:app-id-mismatch detected=${found_app_id} requested=${request.real_app_id}",
+                )
+            }
+        }
+        if detected.exe_path is .None {
+            warnings.push("suite-detection:no-executable-detected")
+        }
+        if detected.steam_stub_suspected {
+            warnings.push(
+                "suite-detection:steam-stub-suspected external unpack step not executed by this layer",
+            )
+        }
+    }
     let actions: Vec<str> = []
     let sanitized: Vec<str> = []
     // Back up live steam_api DLLs the payload will replace.
@@ -1334,6 +1498,8 @@ pub fn deploy_emulator(
         actions: actions,
         excluded: excluded,
         sanitized: sanitized,
+        suite: suite,
+        warnings: warnings,
     }
 }
 
@@ -1386,6 +1552,22 @@ pub fn uninstall_emulator(
         return outcome(dry_run, actions)
     }
     let files = scan_files(separator, install_path)
+    // Suite detection + legacy marker of the tree as found, before
+    // anything is removed. Legacy entries are validated and
+    // reported, never deleted on the marker's say-so: removal below
+    // stays limited to the known artifacts and backup restores.
+    let suite = suite_detection(separator, install_path)
+    let warnings: Vec<str> = []
+    let (legacy, legacy_error) =
+        legacy_installed_entries(separator, install_path, files)
+    if legacy.len() > 0 {
+        warnings.push(
+            "legacy-refix-installed:${legacy.len()} validated entries not removed by known-artifact uninstall: ${std.text.join(legacy, ",")}",
+        )
+    }
+    if legacy_error is .Some(error) {
+        warnings.push("legacy-refix-installed:refused ${error}")
+    }
     // Restore steam_api originals: _original wins, _valve is legacy.
     let restored_dirs: Vec<str> = []
     for suffix in ["_original", "_valve"] {
@@ -1456,7 +1638,14 @@ pub fn uninstall_emulator(
             }
         }
     }
-    outcome(dry_run, actions)
+    OperationOutcome {
+        dry_run: dry_run,
+        actions: actions,
+        excluded: [],
+        sanitized: [],
+        suite: suite,
+        warnings: warnings,
+    }
 }
 
 priv fn contains_ci(names: Vec<str>, leaf: str) -> bool {
@@ -1493,6 +1682,7 @@ pub fn switch_emulator(
     let actions: Vec<str> = []
     let excluded: Vec<str> = []
     let sanitized: Vec<str> = []
+    let warnings: Vec<str> = []
     if preserve_dlc {
         let removed = uninstall_dlc(separator, install_path, dry_run)?
         for action in removed.actions {
@@ -1503,6 +1693,9 @@ pub fn switch_emulator(
     for action in undeployed.actions {
         actions.push(action.clone())
     }
+    for warning in undeployed.warnings {
+        warnings.push(warning.clone())
+    }
     let deployed = deploy_emulator(separator, install_path, request, dry_run)?
     for action in deployed.actions {
         actions.push(action.clone())
@@ -1512,6 +1705,11 @@ pub fn switch_emulator(
     }
     for entry in deployed.sanitized {
         sanitized.push(entry.clone())
+    }
+    for warning in deployed.warnings {
+        if !warnings.contains(warning) {
+            warnings.push(warning.clone())
+        }
     }
     if preserve_dlc {
         if dlc_request is .Some(dlc) {
@@ -1526,6 +1724,17 @@ pub fn switch_emulator(
         actions: actions,
         excluded: excluded,
         sanitized: sanitized,
+        // Pre-switch detection from the undeploy half (the deploy
+        // half detects the already-undeployed tree); fall back to
+        // the deploy detection, then to the status snapshot.
+        suite: match undeployed.suite {
+            .Some(_) => undeployed.suite.clone()
+            .None => match deployed.suite {
+                .Some(_) => deployed.suite.clone()
+                .None => before.suite.clone()
+            }
+        },
+        warnings: warnings,
     }
 }
 
@@ -2118,5 +2327,181 @@ test "redeploy merges ini and preserves user tuning and identity" {
         assert ini.contains("[Debug]\nDevMode = true\n")
         // Backup still holds the pristine DLL after redeploy.
         assert read("/games/fixture/steam_api64_original.dll") == "ORIGINAL64"
+    }
+}
+
+/// Unity Mono tree the suite detection recognizes end to end.
+priv fn seed_unity_game() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/games/unity/CoolGame_Data/Managed")?
+    std.sys.write_text("/games/unity/CoolGame.exe", "MZ-fake")?
+    std.sys.write_text("/games/unity/UnityPlayer.dll", "unity")?
+    std.sys.write_text(
+        "/games/unity/CoolGame_Data/Managed/Assembly-CSharp.dll",
+        "il",
+    )?
+    std.sys.write_text("/games/unity/steam_api64.dll", "ORIGINAL64")?
+    std.sys.write_text("/games/unity/steam_appid.txt", "1234560\n")?
+    std.sys.write_text(
+        "/games/unity/ReFix.ini",
+        "[Steam]\nRealAppId = 1234560\n",
+    )?
+}
+
+test "status enriches with suite detection and legacy marker" {
+    provide { std.sys.MemFs } {
+        seed_unity_game()?
+        std.sys.write_text(
+            "/games/unity/.refix_installed",
+            "winmm.dll\nsteam_api64.dll\n",
+        )?
+        let snapshot = status("/", "/games/unity", .None)
+        assert snapshot.suite is .Some(_)
+        if snapshot.suite is .Some(suite) {
+            assert suite.engine == "unity-mono"
+            assert suite.store == "steam"
+            assert suite.arch == "x64"
+            assert suite.exe_path == .Some("CoolGame.exe")
+            assert suite.game_name == "CoolGame"
+            assert suite.app_id == .Some(1234560)
+            assert suite.has_steam
+            assert !suite.steam_stub_suspected
+        }
+        assert snapshot.legacy_installed == ["winmm.dll", "steam_api64.dll"]
+        assert snapshot.legacy_installed_error == .None
+        // Missing path: no detection, no legacy, no failure.
+        let missing = status("/", "/games/absent", .None)
+        assert missing.suite == .None
+        assert missing.legacy_installed.len() == 0
+        assert missing.legacy_installed_error == .None
+    }
+}
+
+test "status refuses unsafe legacy marker without failing" {
+    provide { std.sys.MemFs } {
+        seed_unity_game()?
+        std.sys.write_text(
+            "/games/unity/.refix_installed",
+            "winmm.dll\n../evil.dll\n",
+        )?
+        let snapshot = status("/", "/games/unity", .None)
+        assert snapshot.legacy_installed.len() == 0
+        assert snapshot.legacy_installed_error is .Some(_)
+        if snapshot.legacy_installed_error is .Some(error) {
+            assert error.contains("unsafe_path")
+        }
+        // Detection itself is unaffected by the refused marker.
+        assert snapshot.suite is .Some(_)
+    }
+}
+
+test "deploy reports suite detection and appid mismatch warning" {
+    provide { std.sys.MemFs } {
+        seed_unity_game()?
+        // Tree declares 1234560, request says 999000: warn, still plan.
+        let planned = deploy_emulator(
+            "/",
+            "/games/unity",
+            fixture_deploy(.Valve),
+            true,
+        )?
+        assert planned.suite is .Some(_)
+        if planned.suite is .Some(suite) {
+            assert suite.engine == "unity-mono"
+            assert suite.app_id == .Some(1234560)
+        }
+        let joined = std.text.join(planned.warnings, "\n")
+        assert joined.contains(
+            "suite-detection:app-id-mismatch detected=1234560 requested=999000",
+        )
+        assert planned.actions.len() > 0
+        // Matching AppID: no mismatch warning.
+        let matching = fixture_deploy(.Valve)
+        matching.real_app_id = 1234560
+        let clean = deploy_emulator("/", "/games/unity", matching, true)?
+        assert !std.text.join(clean.warnings, "\n")
+            .contains("app-id-mismatch")
+        // After a real Valve deploy, steam_appid.txt holds the 480
+        // mask; redeploying must not warn about it.
+        deploy_emulator("/", "/games/unity", fixture_deploy(.Valve), false)?
+        assert read("/games/unity/steam_appid.txt") == "480\n"
+        let again = deploy_emulator(
+            "/",
+            "/games/unity",
+            fixture_deploy(.Valve),
+            true,
+        )?
+        assert !std.text.join(again.warnings, "\n")
+            .contains("app-id-mismatch")
+    }
+}
+
+test "deploy warns on missing exe and suspected steam stub" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/games/bare")?
+        std.sys.write_text("/games/bare/steam_api64.dll", "ORIGINAL64")?
+        std.sys.write_text("/games/bare/Game.exe.steamstub", "stub")?
+        let planned = deploy_emulator(
+            "/",
+            "/games/bare",
+            fixture_deploy(.Goldberg),
+            true,
+        )?
+        let joined = std.text.join(planned.warnings, "\n")
+        assert joined.contains("suite-detection:no-executable-detected")
+        assert joined.contains("suite-detection:steam-stub-suspected")
+        if planned.suite is .Some(suite) {
+            assert suite.steam_stub_suspected
+            assert suite.exe_path == .None
+        }
+    }
+}
+
+test "uninstall reports legacy entries and removes only known artifacts" {
+    provide { std.sys.MemFs } {
+        seed_game()?
+        std.sys.write_text("/games/fixture/ReFix.ini", "[Steam]\n")?
+        std.sys.write_text("/games/fixture/winmm.dll", "REFIX-WINMM")?
+        std.sys.write_text(
+            "/games/fixture/.refix_installed",
+            "winmm.dll\ncustom_hook.dll\n",
+        )?
+        std.sys.write_text("/games/fixture/custom_hook.dll", "USER-OR-LEGACY")?
+        let planned = uninstall_emulator("/", "/games/fixture", true)?
+        assert planned.suite is .Some(_)
+        assert std.text.join(planned.warnings, "\n").contains(
+            "legacy-refix-installed:2 validated entries not removed",
+        )
+        // Dry-run touched nothing.
+        assert read("/games/fixture/ReFix.ini") == "[Steam]\n"
+        let done = uninstall_emulator("/", "/games/fixture", false)?
+        assert done.warnings.len() == 1
+        // Known artifact gone; legacy-only file and marker stay,
+        // exactly as the warning said.
+        assert read("/games/fixture/ReFix.ini") == "<missing>"
+        assert read("/games/fixture/custom_hook.dll") == "USER-OR-LEGACY"
+        assert read("/games/fixture/.refix_installed")
+            == "winmm.dll\ncustom_hook.dll\n"
+        assert read("/games/fixture/saves/profile.sav") == "USER-SAVE"
+    }
+}
+
+test "switch propagates suite detection and warnings" {
+    provide { std.sys.MemFs } {
+        seed_unity_game()?
+        let switched = switch_emulator(
+            "/",
+            "/games/unity",
+            fixture_deploy(.Goldberg),
+            .None,
+            true,
+        )?
+        assert switched.suite is .Some(_)
+        if switched.suite is .Some(suite) {
+            assert suite.engine == "unity-mono"
+            assert suite.app_id == .Some(1234560)
+        }
+        assert std.text.join(switched.warnings, "\n").contains(
+            "suite-detection:app-id-mismatch detected=1234560 requested=999000",
+        )
     }
 }

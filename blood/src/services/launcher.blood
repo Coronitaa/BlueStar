@@ -196,61 +196,160 @@ pub struct LaunchPlan {
     pub compat_prefix: Option<str>
 }
 
-/// `CompatSettings.WithOverride`: the instance override wins field by
+/// Storage record -> pure compat settings (strategy code mapped
+/// through `CompatStrategy`, unknown codes already fall back to
+/// Umu there).
+priv fn compat_settings(
+    record: bluestar.storage.CompatRecord,
+) -> bluestar.launcher.compat.CompatSettings {
+    let env: Vec<bluestar.launcher.compat.EnvPair> = []
+    for pair in record.extra_environment {
+        env.push(bluestar.launcher.compat.EnvPair {
+            key: pair.key.clone(),
+            value: pair.value.clone(),
+        })
+    }
+    bluestar.launcher.compat.CompatSettings {
+        strategy: match CompatStrategy.from_code(record.strategy_code) {
+            .Umu => .Umu
+            .ProtonDirect => .ProtonDirect
+            .ThroughSteam => .ThroughSteam
+        },
+        runner: record.runner.clone(),
+        extra_env: env,
+        extra_dll_overrides: record.extra_dll_overrides.clone(),
+    }
+}
+
+priv fn compat_record(
+    settings: bluestar.launcher.compat.CompatSettings,
+) -> bluestar.storage.CompatRecord {
+    let env: Vec<bluestar.storage.StrPair> = []
+    for pair in settings.extra_env {
+        env.push(bluestar.storage.StrPair {
+            key: pair.key.clone(),
+            value: pair.value.clone(),
+        })
+    }
+    bluestar.storage.CompatRecord {
+        strategy_code: match settings.strategy {
+            .Umu => 0
+            .ProtonDirect => 1
+            .ThroughSteam => 2
+        },
+        runner: settings.runner.clone(),
+        extra_environment: env,
+        extra_dll_overrides: settings.extra_dll_overrides.clone(),
+    }
+}
+
+/// `CompatSettings.WithOverride`, decided by
+/// `compat.with_override`: the instance override wins field by
 /// field (runner when set, environment merged with instance keys
 /// winning, DLL overrides concatenated), strategy stays global.
 pub fn merge_compat(
     global: bluestar.storage.CompatRecord,
     instance_override: Option<bluestar.storage.CompatRecord>,
 ) -> bluestar.storage.CompatRecord {
-    if instance_override is .None {
-        return global.clone()
-    }
+    // No override: the global record verbatim (an unknown stored
+    // strategy code survives until a launch maps it to Umu).
     let over = match instance_override {
-        .Some(value) => value.clone()
-        .None => bluestar.storage.default_compat()
+        .Some(record) => compat_settings(record)
+        .None => return global.clone()
     }
-    let merged = global.clone()
-    if over.runner is .Some(runner) {
-        if runner.trim().len() > 0 {
-            merged.runner = .Some(runner.clone())
-        }
-    }
-    for pair in over.extra_environment {
-        set_env_pair(mut merged.extra_environment, pair.key, pair.value)
-    }
-    let parts: Vec<str> = []
-    if merged.extra_dll_overrides is .Some(existing) {
-        if existing.trim().len() > 0 {
-            parts.push(existing.clone())
-        }
-    }
-    if over.extra_dll_overrides is .Some(extra) {
-        if extra.trim().len() > 0 {
-            parts.push(extra.clone())
-        }
-    }
-    merged.extra_dll_overrides = if parts.len() == 0 {
-        .None
-    } else {
-        .Some(std.text.join(parts, ";"))
-    }
-    move merged
+    compat_record(bluestar.launcher.compat.with_override(
+        compat_settings(global),
+        .Some(over),
+    ))
 }
 
-priv fn set_env_pair(mut pairs: Vec<bluestar.storage.StrPair>, key: str, value: str) {
-    let i: u64 = 0
-    loop {
-        if i >= pairs.len() {
-            break
-        }
-        if pairs[i].key == key {
-            pairs[i].value = value.clone()
-            return
-        }
-        i += 1
+/// Whether umu can really run, and the exact fallback reason when
+/// it cannot, decided by `compat.can_use_umu` /
+/// `compat.fallback_reason` over a health the entry point gathered
+/// (`bluestar.umu_health`: python3 on PATH, user-namespace
+/// sysctls). Replaces the exists-only derivation
+/// (`umu_run.len() > 0 && fs_exists(umu_run)`, reason always
+/// "umu-run was not found") at the CLI/GUI request builders.
+pub fn umu_usable_reason(
+    health: bluestar.launcher.compat.Health,
+) -> (bool, str) {
+    let usable = bluestar.launcher.compat.can_use_umu(health.clone())
+    let reason = match bluestar.launcher.compat.fallback_reason(health) {
+        .Some(text) => text
+        .None => ""
     }
-    pairs.push(bluestar.storage.StrPair { key: key.clone(), value: value.clone() })
+    (usable, reason)
+}
+
+/// Stamp a request with real umu health: `umu_usable` and
+/// `umu_fallback_reason` come from `compat` health, so a blocked
+/// user namespace or a missing python3 falls back to ProtonDirect
+/// with the true notice instead of spawning a doomed umu.
+pub fn apply_umu_health(
+    request: LaunchRequest,
+    health: bluestar.launcher.compat.Health,
+) -> LaunchRequest {
+    let (usable, reason) = umu_usable_reason(health)
+    let stamped = request.clone()
+    stamped.umu_usable = usable
+    stamped.umu_fallback_reason = reason
+    move stamped
+}
+
+/// `plan_launch` with real umu health applied first. This is the
+/// consumption point for `bluestar.umu_health(umu_run)`:
+/// `cli.blood`'s `launch_request`/`plan_launch(request)` call and
+/// `gui/library.blood`'s `build_request`/`launch_intent` (plus its
+/// executor revalidation) should route through here (or
+/// `apply_umu_health`) instead of deriving usability from
+/// existence.
+pub fn plan_launch_with_health(
+    request: LaunchRequest,
+    health: bluestar.launcher.compat.Health,
+) -> LaunchPlan fails { LaunchError } {
+    plan_launch(apply_umu_health(request, health))?
+}
+
+/// Wine prefix for an instance, decided by `compat.prefix_for`:
+/// custom path wins, Steam-owned games keep Steam's
+/// `compatdata/<appid>` from the first library that has it
+/// (`libraries` from `bluestar.steam_library_folders`,
+/// `existing_dirs` the compatdata dirs actually on disk), anything
+/// else gets the flat BlueStar prefix under the data home. The
+/// CLI's `compat_prefix_paths` and the GUI's `flat_prefix` are the
+/// consumption points; they currently check only the Steam root.
+pub fn compat_prefix_for(
+    origin_is_steam: bool,
+    app_id: u64,
+    instance_id: str,
+    custom_path: Option<str>,
+    home: str,
+    xdg_data_home: Option<str>,
+    steam_root: Option<str>,
+    libraries: Vec<str>,
+    existing_dirs: Vec<str>,
+) -> bluestar.launcher.compat.Prefix {
+    bluestar.launcher.compat.prefix_for(
+        origin_is_steam,
+        app_id,
+        instance_id,
+        custom_path,
+        home,
+        xdg_data_home,
+        steam_root,
+        libraries,
+        existing_dirs,
+    )
+}
+
+/// Creation steps for a flat prefix (`mkdir:` / `symlink:` plan
+/// lines), decided by `compat.prefix_creation_plan`; executing
+/// them stays with the caller that owns the disk.
+pub fn compat_prefix_creation_plan(
+    prefix: bluestar.launcher.compat.Prefix,
+    existing: Vec<str>,
+) -> Vec<str> {
+    bluestar.launcher.compat.prefix_creation_plan(prefix, existing)
 }
 
 priv fn set_plan_env(mut pairs: Vec<EnvPair>, key: str, value: str) {
@@ -304,35 +403,29 @@ pub fn split_arguments(arguments: Option<str>) -> Vec<str> {
     move out
 }
 
-/// `WINEDLLOVERRIDES` value: detected proxy DLLs as `n,b`, then the
-/// user's own entries. `None` when neither exists.
+/// Proxy DLL override names for the files sitting next to an exe,
+/// decided by `compat.detect_dll_overrides` (winhttp/winmm/
+/// version/dinput8, case-insensitive). Consumption points: the
+/// CLI's and GUI's own `detected_dll_overrides` gatherers, which
+/// list the exe directory and can hand the names straight here.
+pub fn proxy_dll_overrides_for_files(exe_dir_files: Vec<str>) -> Vec<str> {
+    bluestar.launcher.compat.detect_dll_overrides(exe_dir_files)
+}
+
+/// `WINEDLLOVERRIDES` value, decided by `compat.dll_overrides`:
+/// detected proxy DLLs as `n,b`, then the user's own entries.
+/// `None` when neither exists. A separators-only extra (`;;;`)
+/// is normalized to `None` first, preserving this wrapper's
+/// long-standing contract.
 pub fn dll_overrides_value(detected: Vec<str>, extra: Option<str>) -> Option<str> {
-    let names: Vec<str> = []
-    for name in detected {
-        let seen = false
-        for existing in names {
-            if std.text.ascii_lower_str(existing) == std.text.ascii_lower_str(name) {
-                seen = true
-            }
+    let normalized: Option<str> = match extra {
+        .Some(value) => {
+            let trimmed = trim_semicolons(value.trim())
+            if trimmed.len() == 0 { .None } else { .Some(trimmed) }
         }
-        if !seen {
-            names.push(name.clone())
-        }
+        .None => .None
     }
-    let parts: Vec<str> = []
-    if names.len() > 0 {
-        parts.push("${std.text.join(names, ",")}=n,b")
-    }
-    if extra is .Some(value) {
-        let trimmed = trim_semicolons(value.trim())
-        if trimmed.len() > 0 {
-            parts.push(trimmed)
-        }
-    }
-    if parts.len() == 0 {
-        return .None
-    }
-    .Some(std.text.join(parts, ";"))
+    bluestar.launcher.compat.dll_overrides(detected, normalized)
 }
 
 priv fn trim_semicolons(text: str) -> str {
@@ -498,19 +591,18 @@ priv fn plan_linux_compat(request: LaunchRequest) -> LaunchPlan fails { LaunchEr
         plan.cwd = cwd
         plan.wineserver = request.wineserver.clone()
         plan.compat_prefix = .Some(request.compat_prefix.clone())
-        set_plan_env(mut plan.env_set, "WINEPREFIX", request.compat_prefix)
-        set_plan_env(
-            mut plan.env_set,
-            "GAMEID",
-            if request.app_id > 0 { "umu-${request.app_id}" } else { "umu-default" },
+        // Environment decided by `compat.env_for_umu` (WINEPREFIX,
+        // GAMEID, STORE, PROTONPATH unless auto, DLL overrides,
+        // user env winning) instead of a second copy here.
+        apply_compat_env(
+            mut plan,
+            bluestar.launcher.compat.env_for_umu(
+                compat_launch_settings(request.clone()),
+                request.app_id,
+                compat_prefix(request.clone()),
+                overrides,
+            ),
         )
-        set_plan_env(mut plan.env_set, "STORE", "none")
-        if request.compat.runner is .Some(runner) {
-            if runner.trim().len() > 0 && runner != "UMU-Proton" {
-                set_plan_env(mut plan.env_set, "PROTONPATH", runner)
-            }
-        }
-        finish_compat_env(mut plan, request, overrides)
         return move plan
     }
 
@@ -538,30 +630,54 @@ priv fn plan_linux_compat(request: LaunchRequest) -> LaunchPlan fails { LaunchEr
         )
         .ProtonDirect => .None
     }
-    let app_id_text = if request.app_id > 0 { "${request.app_id}" } else { "0" }
-    set_plan_env(mut plan.env_set, "STEAM_COMPAT_DATA_PATH", request.compat_data_path)
-    set_plan_env(mut plan.env_set, "STEAM_COMPAT_CLIENT_INSTALL_PATH", request.steam_root)
-    set_plan_env(mut plan.env_set, "WINEPREFIX", request.compat_prefix)
-    set_plan_env(mut plan.env_set, "SteamAppId", app_id_text)
-    set_plan_env(mut plan.env_set, "SteamGameId", app_id_text)
-    finish_compat_env(mut plan, request, overrides)
+    // Environment decided by `compat.env_for_proton` (compat data
+    // path, Steam client path, WINEPREFIX, SteamAppId/GameId, DLL
+    // overrides, user env winning).
+    apply_compat_env(
+        mut plan,
+        bluestar.launcher.compat.env_for_proton(
+            compat_launch_settings(request.clone()),
+            request.app_id,
+            compat_prefix(request.clone()),
+            request.steam_root.clone(),
+            overrides,
+        ),
+    )
     move plan
 }
 
-priv fn finish_compat_env(
-    mut plan: LaunchPlan,
+/// Request compat settings for the pure env builders, with the
+/// anti-loop marker stripped from the user environment: the child
+/// must never inherit it, even when the user set it explicitly.
+priv fn compat_launch_settings(
     request: LaunchRequest,
-    overrides: Option<str>,
-) {
-    if overrides is .Some(value) {
-        set_plan_env(mut plan.env_set, "WINEDLLOVERRIDES", value)
-    }
-    // The user's own environment wins, even over BlueStar's -- except
-    // the anti-loop marker, which the child must never inherit.
-    for pair in request.compat.extra_environment {
+) -> bluestar.launcher.compat.CompatSettings {
+    let settings = compat_settings(request.compat)
+    let env: Vec<bluestar.launcher.compat.EnvPair> = []
+    for pair in settings.extra_env {
         if pair.key != VIA_STEAM_SHORTCUT_ENV {
-            set_plan_env(mut plan.env_set, pair.key, pair.value)
+            env.push(pair.clone())
         }
+    }
+    settings.extra_env = env
+    move settings
+}
+
+priv fn compat_prefix(
+    request: LaunchRequest,
+) -> bluestar.launcher.compat.Prefix {
+    bluestar.launcher.compat.Prefix {
+        wine_prefix: request.compat_prefix.clone(),
+        compat_data_path: request.compat_data_path.clone(),
+    }
+}
+
+priv fn apply_compat_env(
+    mut plan: LaunchPlan,
+    env: Vec<bluestar.launcher.compat.EnvPair>,
+) {
+    for pair in env {
+        set_plan_env(mut plan.env_set, pair.key, pair.value)
     }
 }
 
@@ -2336,4 +2452,82 @@ test "real session: pre-existing process is baseline, never adopted" {
         assert result.adopted_pids.len() == 0
         assert result.elapsed_ms < 2500
     }
+}
+
+test "umu health drives the plan: blocked userns falls back with reason" {
+    // Exists-only said usable; real health (userns blocked) must
+    // flip the plan to ProtonDirect with the true notice.
+    let request = base_request()
+    assert request.umu_usable
+    let blocked = bluestar.launcher.compat.Health {
+        umu_found: true,
+        userns_blocked: true,
+        python3_found: true,
+    }
+    let plan = plan_launch_with_health(request.clone(), blocked)?
+    assert plan.kind == .ProtonDirect
+    assert plan.notice is .Some(notice)
+        && notice.contains("user namespaces")
+    let stamped = apply_umu_health(request.clone(), blocked)
+    assert !stamped.umu_usable
+    assert stamped.umu_fallback_reason.contains("user namespaces")
+    // Missing python3: its own reason, not "not found".
+    let no_python = bluestar.launcher.compat.Health {
+        umu_found: true,
+        userns_blocked: false,
+        python3_found: false,
+    }
+    let python_plan = plan_launch_with_health(request.clone(), no_python)?
+    assert python_plan.kind == .ProtonDirect
+    assert python_plan.notice
+        == .Some(
+            "Started with Proton directly because python3 is missing (umu-launcher needs it).",
+        )
+    // Healthy: umu, env from compat.env_for_umu.
+    let healthy = bluestar.launcher.compat.Health {
+        umu_found: true,
+        userns_blocked: false,
+        python3_found: true,
+    }
+    let umu_plan = plan_launch_with_health(request, healthy)?
+    assert umu_plan.kind == .Umu
+    assert plan_env_value(umu_plan, "GAMEID") == .Some("umu-480")
+    assert umu_usable_reason(healthy) == (true, "")
+    // Separators-only DLL extra stays None through the delegation.
+    assert dll_overrides_value([], .Some(";;;")) == .None
+    assert dll_overrides_value(["winmm"], .Some(";;;"))
+        == .Some("winmm=n,b")
+}
+
+test "compat prefix: steam compatdata from libraries, flat otherwise" {
+    let steam = compat_prefix_for(
+        true,
+        480,
+        "abc",
+        .None,
+        "/home/v",
+        .None,
+        .Some("/steam"),
+        ["/steam", "/lib2"],
+        ["/lib2/steamapps/compatdata/480"],
+    )
+    assert steam.compat_data_path == "/lib2/steamapps/compatdata/480"
+    assert steam.wine_prefix == "/lib2/steamapps/compatdata/480/pfx"
+    let flat = compat_prefix_for(
+        false, 0, "abc", .None, "/home/v", .None, .None, [], [],
+    )
+    assert flat.wine_prefix == "/home/v/.local/share/BlueStar/prefixes/abc"
+    assert flat.compat_data_path == flat.wine_prefix
+    let custom = compat_prefix_for(
+        true, 480, "abc", .Some("/custom/pfx"), "/home/v", .None,
+        .Some("/steam"), ["/steam"], ["/steam/steamapps/compatdata/480"],
+    )
+    assert custom.wine_prefix == "/custom/pfx"
+    let steps = compat_prefix_creation_plan(flat, [])
+    assert steps.len() == 2
+    assert steps[0].starts_with("mkdir:")
+    assert steps[1].starts_with("symlink:")
+    assert proxy_dll_overrides_for_files(
+        ["game.exe", "WINMM.dll", "version.dll", "readme.txt"],
+    ) == ["winmm", "version"]
 }

@@ -37,10 +37,10 @@
 ///
 /// Strings EN/ES de las tablas portadas (`String_DownloadsTitle`,
 /// `String_NavDownloads`, estados y acciones existentes) con
-/// fallback bilingüe `label(...)` como Explore; las claves que las
-/// tablas no tienen están declaradas como datos en
-/// `missing_i18n_keys()` para que el coordinador las agregue a
-/// `Strings.en/es.xaml` sin tocar este módulo. Colores desde
+/// fallback bilingüe `label(...)` como Explore; las 16 claves
+/// nuevas de esta pantalla viven en `Strings.en/es.xaml` y en las
+/// tablas generadas (sincronizadas en AF-3) y quedan declaradas
+/// como datos en `missing_i18n_keys()` como ancla de regresión. Colores desde
 /// `GuiTheme` (tema BLU resuelto por el host con `resolve_theme`)
 /// sobre los tokens oscuros clásicos, mismo split que Home/Explore.
 /// Brecha nombrada: `ui.kit.progress_bar` toma ancho fijo en pt, así
@@ -243,8 +243,8 @@ pub enum Effect {
     Back
 }
 
-/// Clave i18n que las tablas EN/ES no tienen todavía, con los textos
-/// que este módulo usa como fallback bilingüe mientras tanto.
+/// Clave i18n de esta pantalla con sus textos EN/ES, usados como
+/// fallback bilingüe y como ancla contra las tablas generadas.
 @derive(Eq)
 pub struct I18nGap {
     pub key: str = ""
@@ -252,9 +252,12 @@ pub struct I18nGap {
     pub es: str = ""
 }
 
-/// Claves faltantes usadas por esta pantalla, como datos para que el
-/// coordinador las agregue a `Strings.en.xaml`/`Strings.es.xaml` y
-/// regenere las tablas; al existir, `label(...)` las toma solas.
+/// Las 16 claves de Downloads agregadas por la vía AA: están en
+/// `Strings.en.xaml`/`Strings.es.xaml` (sección DOWNLOADS VIEW) y
+/// en las tablas que `blood/tools/generate_i18n.py` genera desde
+/// ahí, así que regenerar ya no las pierde. La lista queda como
+/// fallback y el test de abajo verifica clave y textos exactos
+/// contra la tabla cargada.
 pub fn missing_i18n_keys() -> Vec<I18nGap> {
     [
         I18nGap {
@@ -1813,11 +1816,15 @@ test "downloads conversions and status codes round trip" {
     assert entry.id == "inst-old" && entry.status is .Failed
     let merged = snapshot_from_queue_and_history(queue, [record])
     assert merged.history.len() == 1 && merged.history[0].name == "Old Game"
-    // Missing i18n keys are data with both languages filled.
+    // The 16 Downloads keys are in the generated tables (and in
+    // the source XAML they are generated from) with these texts.
     let gaps = missing_i18n_keys()
-    assert gaps.len() >= 10
+    assert gaps.len() == 16
+    let table = bluestar.i18n.localization.load()
     for gap in gaps {
         assert gap.key.starts_with("String_Downloads")
         assert gap.en.len() > 0 && gap.es.len() > 0
+        assert table.text("en", gap.key) == gap.en
+        assert table.text("es", gap.key) == gap.es
     }
 }

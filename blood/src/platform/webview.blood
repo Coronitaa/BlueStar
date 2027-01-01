@@ -35,12 +35,13 @@
 ///   and z-order parity with .NET are not claimed.
 /// - Sessions persist in `profile_dir` (cookies and storage live
 ///   there, like the .NET user-data folder), so a Nexus/Steam login
-///   survives restarts once done in this profile. Importing the
-///   existing .NET/WebView2 cookies is a gap: those cookies are
-///   DPAPI-protected on Windows and nothing here decrypts or
-///   migrates them. `SetCookie`/`CookieHas` only let the caller
-///   plant or probe cookies it already holds in plain form;
-///   otherwise the user logs in once in the new profile.
+///   survives restarts once done in this profile. The Steam
+///   session is also imported from Steam CEF/Edge/Brave/Chrome
+///   by `services/steam_cookie_import` (vía AF-2): the GUI probes
+///   with `CookieHas` after `ready` and plants the decrypted
+///   cookies with `SetCookie` only when no session exists yet.
+///   v20 app-bound cookies and non-Windows DPAPI remain gaps
+///   there; those users log in once in this profile.
 /// - Navigation policy is pure Blood: the shim/GUI must ask
 ///   `decide_navigation` (or mirror it) for every navigation and
 ///   honour Allow/Cancel/Rewrite/CaptureNxm/External. Tracker

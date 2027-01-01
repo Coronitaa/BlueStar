@@ -19,11 +19,15 @@
 ///    reutilizando servicios existentes: deploy de emulador
 ///    (`emulator_dlc.deploy_emulator`/`switch_emulator`), Import
 ///    DLCs con disclaimer/gate (`emulator_dlc.install_dlc`), online
-///    fix y fixes extra como efecto host tipado (no hay servicio),
+///    fix y fixes extra con el servicio real de fixes
+///    (`game_fixes.deploy_fix_by_id`: catálogo DepotBox/OnlineFix,
+///    descarga, deploy con backup/rollback y capa registrada),
 ///    shortcuts desktop/start-menu (`host_desktop.create_shortcut`)
 ///    y Steam (`shortcuts.add_steam_shortcuts`), prerrequisitos
-///    (decisión pura de `launcher.prerequisites.install_plan`; la
-///    ejecución del instalador es efecto host) y persistencia final
+///    con scan real de sistema e instaladores ejecutados
+///    (`prereq_host.scan_instance` + `install_all_prerequisites`;
+///    fuera de Windows el scan de sistema no es verificable y el
+///    paso lo dice en vez de fingir) y persistencia final
 ///    de flags. Cada paso reporta su propio resultado: un fallo no
 ///    frena los pasos independientes ni se disfraza de éxito, y
 ///    `PostStepsOutcome.ok` solo es true si todo lo pedido quedó
@@ -1022,9 +1026,12 @@ pub struct HostEffect {
 
 /// Todo lo que `run_post_steps` necesita del host como datos:
 /// payloads (vía AB los consigue), carpetas de shortcuts, raíz
-/// Steam, ejecutable detectado tras la descarga y prerrequisitos
-/// detectados. Vacío/`None` = no disponible, y el paso
-/// correspondiente falla o queda host_required, sin fingir.
+/// Steam, ejecutable detectado tras la descarga, raíces del
+/// sistema para el scan de prerrequisitos y el contexto de
+/// fixes (endpoint/clave DepotBox en memoria). `prerequisites`
+/// pre-escaneado por el host manda si viene; vacío = scan real
+/// acá. Vacío/`None` en el resto = no disponible, y el paso
+/// correspondiente falla honesto, sin fingir.
 pub struct PostStepsContext {
     pub separator: str
     pub os: bluestar.platform.TargetOs
@@ -1042,6 +1049,10 @@ pub struct PostStepsContext {
     pub prerequisites: Vec<bluestar.launcher.prerequisites.PrerequisiteItem>
     pub prereq_installer_paths: Vec<(str, str)>
     pub prereq_consent_given: bool
+    pub system_roots: bluestar.services.prereq_host.SystemRoots
+    pub spanish: bool
+    pub engine_type: str
+    pub fix_context: bluestar.services.game_fixes.FixHostContext
     pub dry_run: bool
 }
 
@@ -1070,6 +1081,17 @@ pub fn default_post_context(
         prerequisites: [],
         prereq_installer_paths: [],
         prereq_consent_given: false,
+        system_roots: bluestar.services.prereq_host.SystemRoots {},
+        spanish: false,
+        engine_type: "",
+        fix_context: bluestar.services.game_fixes.FixHostContext {
+            separator: separator.clone(),
+            app_data: app_data.clone(),
+            depotbox_base_url: "https://depotbox.lol",
+            depotbox_api_key: .None,
+            exe_path: .None,
+            now_unix: 0,
+        },
         dry_run: false,
     }
 }
@@ -1486,82 +1508,197 @@ priv fn steam_shortcut_step(
 priv fn prerequisites_step(
     prepared: PreparedInstall,
     context: PostStepsContext,
-    mut host_effects: Vec<HostEffect>,
-) -> PostStepResult {
+) -> PostStepResult needs {
+    std.sys.Fs, std.sys.Process, http.Client,
+    bluestar.services.prereq_host.PrereqProbe,
+} {
     if !prepared.plan.install_prereqs {
         return step_skipped(.Prerequisites, "Prerequisites not requested.")
     }
-    if context.prerequisites.len() == 0 {
+    if context.dry_run {
         return step_result(
             .Prerequisites,
-            "host_required",
-            "prereq_scan_required",
-            "Prerequisites were requested but no detection results were supplied; the host must scan the install path first.",
+            "done",
+            "dry_run",
+            "[dry-run] Would scan the system and install missing prerequisites.",
             [],
         )
     }
-    let actions: Vec<str> = []
-    let pending: u64 = 0
-    let blocked: u64 = 0
-    for item in context.prerequisites {
-        let installer_path: Option<str> = .None
-        for pair in context.prereq_installer_paths {
-            if pair.0 == item.id {
-                installer_path = .Some(pair.1.clone())
-            }
+    // Scan real de sistema (registro/archivos en Windows) salvo
+    // que el host ya traiga el resultado de su propio scan.
+    let scan = if context.prerequisites.len() > 0 {
+        bluestar.services.prereq_host.PrereqScan {
+            items: context.prerequisites.clone(),
+            system_scan_available: true,
+            missing_essential: 0,
         }
-        let decision = bluestar.launcher.prerequisites.install_plan(
-            item,
-            installer_path,
-            context.prereq_consent_given,
+    } else {
+        bluestar.services.prereq_host.scan_instance(
+            context.os,
+            bluestar.platform.current_arch() == "Arm64",
+            context.spanish,
+            context.system_roots,
+            context.separator,
+            prepared.download.install_path,
+            context.engine_type,
         )
-        actions.push("${item.id}:${decision.action}")
-        match decision.action {
-            "already_installed" => {}
-            "blocked_no_consent" => blocked += 1
-            "run_installer" | "run_interactive" => {
-                pending += 1
-                host_effects.push(HostEffect {
-                    kind: "install_prerequisite",
-                    target: prepared.record.id.clone(),
-                    value: item.id.clone(),
-                    message: "Run '${decision.exe_name}' ${decision.arguments} for prerequisite '${item.name}', then report the exit code (success codes per launcher.prerequisites.install_exit_is_success).",
-                })
-            }
-            _ => {
-                pending += 1
-                host_effects.push(HostEffect {
-                    kind: "install_prerequisite",
-                    target: prepared.record.id.clone(),
-                    value: item.id.clone(),
-                    message: "Prerequisite '${item.name}' is ${decision.action}; the host must obtain its installer before it can run.",
-                })
-            }
-        }
     }
-    if blocked > 0 {
+    if !scan.system_scan_available {
+        // Fuera de Windows no hay registro/Authenticode que
+        // verificar: se reportan los instaladores bundleados
+        // detectados y el paso queda parcial honesto, nunca
+        // "instalado" ni efecto host sin servicio.
+        let actions: Vec<str> = []
+        for item in scan.items {
+            actions.push("${item.id}:${item.status}")
+        }
         return step_result(
             .Prerequisites,
             "partial",
-            "blocked_no_consent",
-            "${blocked} prerequisite(s) need explicit consent before their installer can run; ${pending} more are pending host execution.",
+            "prereq_system_scan_unavailable",
+            "Windows prerequisite state cannot be verified on this platform; ${scan.items.len()} bundled installer(s) were detected in the game folder and none was run natively.",
             actions,
         )
     }
-    if pending > 0 {
+    // Rutas de instalador aportadas por el host pisan la
+    // resolución interna (bundleado/descarga oficial).
+    let items = scan.items.clone()
+    for i in 0..items.len() {
+        for pair in context.prereq_installer_paths {
+            if pair.0 == items[i].id {
+                items[i].local_installer_path = .Some(pair.1.clone())
+                if items[i].status == "NeedsDownload" {
+                    items[i].status = "AvailableInGame"
+                    items[i].download_url = .None
+                }
+            }
+        }
+    }
+    // Install-all como .NET: reconocidos corren (con firma
+    // verificada), no verificados se saltean sin consentimiento
+    // individual; el checkbox del plan no es ese consentimiento.
+    let outcomes = bluestar.services.prereq_host
+        .install_all_prerequisites(
+            context.os, items, context.system_roots,
+            context.app_data, context.separator)
+    let actions: Vec<str> = []
+    let done: u64 = 0
+    let pending: u64 = 0
+    let skipped: u64 = 0
+    let messages: Vec<str> = []
+    for outcome in outcomes {
+        actions.push("${outcome.item_id}:${outcome.code}")
+        if outcome.ok {
+            done += 1
+        } else {
+            pending += 1
+            if outcome.code == "skipped_unverified"
+                || outcome.code == "blocked_no_consent" {
+                skipped += 1
+            }
+            messages.push(outcome.message.clone())
+        }
+    }
+    if pending == 0 {
         return step_result(
             .Prerequisites,
-            "host_required",
-            "prereq_installer_host_required",
-            "${pending} prerequisite installer(s) must be run by the host; none was executed here.",
+            "done",
+            "ok",
+            "All detected prerequisites are installed (${done} checked).",
             actions,
         )
     }
     step_result(
         .Prerequisites,
-        "done",
-        "ok",
-        "All detected prerequisites are already installed.",
+        // Solo salteados sin consentimiento = parcial honesto,
+        // no fallo del instalador.
+        if done > 0 || skipped == pending { "partial" } else { "failed" },
+        "prereq_install_incomplete",
+        std.text.join(messages, " "),
+        actions,
+    )
+}
+
+priv fn fix_step(
+    prepared: PreparedInstall,
+    context: PostStepsContext,
+    kind: PostStepKind,
+    fix_ids: Vec<str>,
+    mut layers: Vec<bluestar.storage.FixLayerRecord>,
+) -> PostStepResult needs { std.sys.Fs, http.Client } {
+    if fix_ids.len() == 0 {
+        return step_skipped(kind, if kind is .OnlineFix {
+            "No online fix chosen."
+        } else {
+            "No extra fixes chosen."
+        })
+    }
+    if context.dry_run {
+        return step_result(
+            kind,
+            "done",
+            "dry_run",
+            "[dry-run] Would deploy ${fix_ids.len()} fix(es): ${std.text.join(fix_ids, ", ")}.",
+            [],
+        )
+    }
+    let fix_context = context.fix_context
+    if fix_context.app_data.trim().len() == 0 {
+        fix_context.app_data = context.app_data.clone()
+    }
+    if fix_context.exe_path is .None {
+        fix_context.exe_path = context.game_exe_path.clone()
+    }
+    fix_context.separator = context.separator.clone()
+    let actions: Vec<str> = []
+    let done: u64 = 0
+    let pending: u64 = 0
+    let messages: Vec<str> = []
+    for fix_id in fix_ids {
+        let outcome = bluestar.services.game_fixes.deploy_fix_by_id(
+            fix_context,
+            prepared.record.id,
+            prepared.record.app_id,
+            prepared.record.name,
+            prepared.download.install_path,
+            fix_id,
+        )
+        for action in outcome.actions {
+            actions.push("${fix_id}:${action}")
+        }
+        if outcome.ok {
+            done += 1
+            if outcome.layer is .Some(layer) {
+                // Una capa por fix: re-desplegar reemplaza la
+                // anterior, como .NET.
+                let kept: Vec<bluestar.storage.FixLayerRecord> = []
+                for existing in layers {
+                    if existing.fix_id != .Some(fix_id.clone()) {
+                        kept.push(existing.clone())
+                    }
+                }
+                kept.push(layer.clone())
+                layers = kept
+            }
+        } else {
+            pending += 1
+            messages.push(outcome.message.clone())
+        }
+    }
+    if pending == 0 {
+        return step_result(
+            kind,
+            "done",
+            "ok",
+            "${done} fix(es) deployed.",
+            actions,
+        )
+    }
+    step_result(
+        kind,
+        if done > 0 { "partial" } else { "failed" },
+        "fix_deploy_incomplete",
+        std.text.join(messages, " "),
         actions,
     )
 }
@@ -1593,8 +1730,12 @@ priv fn step_status(steps: Vec<PostStepResult>, kind: PostStepKind) -> str {
 pub fn record_after_post_steps(
     prepared: PreparedInstall,
     steps: Vec<PostStepResult>,
+    fix_layers: Vec<bluestar.storage.FixLayerRecord>,
 ) -> bluestar.storage.GameInstanceRecord {
     let record = prepared.record.clone()
+    if fix_layers.len() > 0 {
+        record.installed_fix_layers = fix_layers.clone()
+    }
     if step_done(steps, .DlcImport) {
         record.dlc_unlocker_installed = true
     }
@@ -1664,6 +1805,10 @@ priv fn finalize_fields(
             "pendingRedeployGameFixId",
             json_opt_str(record.pending_redeploy_game_fix_id),
         ),
+        (
+            "installedFixLayers",
+            json_fix_layers(record.installed_fix_layers),
+        ),
     ]
     if updated_at is .Some(timestamp) {
         if timestamp.trim().len() > 0 {
@@ -1673,12 +1818,27 @@ priv fn finalize_fields(
     move fields
 }
 
+/// `installedFixLayers` en el formato que lee el parser de
+/// storage (y .NET): objetos camelCase, tags/deployedFiles como
+/// listas de strings.
+priv fn json_fix_layers(
+    layers: Vec<bluestar.storage.FixLayerRecord>,
+) -> str {
+    let items: Vec<str> = []
+    for layer in layers {
+        items.push(
+            "{\"layerId\":${std.json.encode<str>(layer.layer_id)},\"fixId\":${json_opt_str(layer.fix_id)},\"sourceType\":${std.json.encode<str>(layer.source_type)},\"displayName\":${std.json.encode<str>(layer.display_name)},\"tags\":${json_str_list(layer.tags)},\"deployedFiles\":${json_str_list(layer.deployed_files)},\"backupDirectory\":${json_opt_str(layer.backup_directory)},\"version\":${json_opt_str(layer.version)},\"installedAt\":${std.json.encode<str>(layer.installed_at)}}")
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
 priv fn finalize_step(
     prepared: PreparedInstall,
     context: PostStepsContext,
     steps_so_far: Vec<PostStepResult>,
+    fix_layers: Vec<bluestar.storage.FixLayerRecord>,
 ) -> (PostStepResult, bluestar.storage.GameInstanceRecord) needs { std.sys.Fs } {
-    let record = record_after_post_steps(prepared, steps_so_far)
+    let record = record_after_post_steps(prepared, steps_so_far, fix_layers)
     if context.dry_run {
         return (
             step_result(
@@ -1760,51 +1920,29 @@ priv fn finalize_step(
 pub fn run_post_steps(
     prepared: PreparedInstall,
     context: PostStepsContext,
-) -> PostStepsOutcome needs { std.sys.Fs } {
+) -> PostStepsOutcome needs {
+    std.sys.Fs, std.sys.Process, http.Client,
+    bluestar.services.prereq_host.PrereqProbe,
+} {
     let steps: Vec<PostStepResult> = []
+    // Ya no quedan efectos host sin servicio en los post-pasos:
+    // el campo se conserva vacío para el host que lo lee.
     let host_effects: Vec<HostEffect> = []
     let dlc_request = dlc_request_for(prepared, context)
+    let fix_layers = prepared.record.installed_fix_layers.clone()
 
     steps.push(emulator_step(prepared, context, dlc_request))
     steps.push(dlc_step(prepared, context, dlc_request))
 
+    let online_ids: Vec<str> = []
     if prepared.plan.online_fix_id.trim().len() > 0 {
-        host_effects.push(HostEffect {
-            kind: "apply_online_fix",
-            target: prepared.record.id.clone(),
-            value: prepared.plan.online_fix_id.trim().clone(),
-            message: "Apply the game-specific online fix '${prepared.plan.online_fix_id.trim()}' to '${prepared.download.install_path}'; no Blood service deploys it yet.",
-        })
-        steps.push(step_result(
-            .OnlineFix,
-            "host_required",
-            "online_fix_host_required",
-            "Online fix '${prepared.plan.online_fix_id.trim()}' must be applied by the host; it was not applied here.",
-            [],
-        ))
-    } else {
-        steps.push(step_skipped(.OnlineFix, "No online fix chosen."))
+        online_ids.push(prepared.plan.online_fix_id.trim().clone())
     }
-
-    if prepared.plan.extra_fix_ids.len() > 0 {
-        for fix_id in prepared.plan.extra_fix_ids {
-            host_effects.push(HostEffect {
-                kind: "apply_extra_fix",
-                target: prepared.record.id.clone(),
-                value: fix_id.clone(),
-                message: "Apply extra fix '${fix_id}' to '${prepared.download.install_path}'; no Blood service deploys fix layers yet.",
-            })
-        }
-        steps.push(step_result(
-            .ExtraFixes,
-            "host_required",
-            "extra_fixes_host_required",
-            "${prepared.plan.extra_fix_ids.len()} extra fix(es) must be applied by the host; none was applied here.",
-            [],
-        ))
-    } else {
-        steps.push(step_skipped(.ExtraFixes, "No extra fixes chosen."))
-    }
+    steps.push(fix_step(
+        prepared, context, .OnlineFix, online_ids, mut fix_layers))
+    steps.push(fix_step(
+        prepared, context, .ExtraFixes,
+        prepared.plan.extra_fix_ids.clone(), mut fix_layers))
 
     steps.push(desktop_shortcut_step(
         prepared,
@@ -1821,9 +1959,10 @@ pub fn run_post_steps(
         "start_menu",
     ))
     steps.push(steam_shortcut_step(prepared, context))
-    steps.push(prerequisites_step(prepared, context, mut host_effects))
+    steps.push(prerequisites_step(prepared, context))
 
-    let (finalize, record) = finalize_step(prepared, context, steps)
+    let (finalize, record) = finalize_step(
+        prepared, context, steps, fix_layers)
     steps.push(finalize)
 
     let ok = true
@@ -2096,7 +2235,11 @@ test "persist patches instance.json byte-preserving" {
 }
 
 test "post steps deploy emulator, import dlcs, shortcuts and finalize" {
-    provide { std.sys.MemFs } {
+    provide {
+        std.sys.MemFs, http.Client.Stub(.empty()),
+        bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.services.prereq_host.NoPrereqProbe,
+    } {
         let prepared = prepare_install(fixture_record(), fixture_plan(), false)?
         let dir = "/appdata/instances/${prepared.record.id}"
         std.sys.Fs.make_dir_all(dir)?
@@ -2194,7 +2337,11 @@ test "post steps deploy emulator, import dlcs, shortcuts and finalize" {
 }
 
 test "post steps report partial failure honestly" {
-    provide { std.sys.MemFs } {
+    provide {
+        std.sys.MemFs, http.Client.Stub(.empty()),
+        bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.services.prereq_host.NoPrereqProbe,
+    } {
         let plan = fixture_plan()
         plan.dlc_method = "cream"
         plan.online_fix_id = "online_fix_x"
@@ -2210,7 +2357,7 @@ test "post steps report partial failure honestly" {
         std.sys.write_text("/games/fixture/Game.exe", "GAME")?
         std.sys.write_text("/games/fixture/steam_api64.dll", "ORIGINAL64")?
 
-        // Sin payloads, sin raíz Steam, prerrequisito sin consentimiento.
+        // Sin payloads, sin raíz Steam, prerrequisito no verificado.
         let context = default_post_context("/", .Linux, "/appdata")
         context.shortcut_dirs = bluestar.services.host_desktop.ShortcutDirs {
             desktop: "/home/fixture/Desktop",
@@ -2236,8 +2383,10 @@ test "post steps report partial failure honestly" {
         assert !outcome.ok
         assert status_of(outcome, .EmulatorDeploy) == "failed"
         assert status_of(outcome, .DlcImport) == "failed"
-        assert status_of(outcome, .OnlineFix) == "host_required"
-        assert status_of(outcome, .ExtraFixes) == "host_required"
+        // Fixes con servicio real: sin catálogo alcanzable
+        // fallan honesto, ya no son efecto host.
+        assert status_of(outcome, .OnlineFix) == "failed"
+        assert status_of(outcome, .ExtraFixes) == "failed"
         assert status_of(outcome, .ShortcutDesktop) == "done"
         assert status_of(outcome, .ShortcutStartMenu) == "failed"
         assert status_of(outcome, .ShortcutSteam) == "failed"
@@ -2250,12 +2399,7 @@ test "post steps report partial failure honestly" {
         assert !outcome.record.pending_create_desktop_shortcut
         assert read_or_missing("/games/fixture/steam_api64.dll") == "ORIGINAL64"
         assert read_or_missing("/games/fixture/cream_api.ini") == "<missing>"
-        let effect_kinds: Vec<str> = []
-        for effect in outcome.host_effects {
-            effect_kinds.push(effect.kind.clone())
-        }
-        assert effect_kinds.contains("apply_online_fix")
-        assert effect_kinds.contains("apply_extra_fix")
+        assert outcome.host_effects.len() == 0
         assert outcome_summary(outcome).contains("partial")
         assert outcome.disclaimer.contains("Import DLCs")
     }

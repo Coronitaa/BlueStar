@@ -115,6 +115,53 @@ pub fn host_mods_config(cache_root: str) -> HostModsConfig {
     HostModsConfig { cache_root: cache_root.clone() }
 }
 
+/// Releases de loader (BepInEx/UE4SS) para la superficie de mods:
+/// el caller host de los parsers de `mods_online` (vía AE). La
+/// lista sale de GitHub con fallback builtin dentro del servicio;
+/// instalar el loader sigue siendo el flujo de mods existente,
+/// esto solo lista versiones reales para elegir.
+pub struct LoaderReleasesOutcome {
+    pub ok: bool = false
+    pub code: str = ""
+    pub message: str = ""
+    pub backend: str = ""
+    pub releases: Vec<bluestar.services.mods_online.LoaderRelease> = []
+}
+
+pub fn loader_releases(
+    membership: bluestar.core.blu.BluMembership,
+    backend: str,
+    include_prereleases: bool,
+) -> LoaderReleasesOutcome needs { http.Client } {
+    let normalized = std.text.ascii_lower_str(backend.trim())
+    let releases = match normalized {
+        "bepinex" => try bluestar.services.mods_online.bepinex_releases(
+            membership, include_prereleases)
+        "ue4ss" => try bluestar.services.mods_online.ue4ss_releases(
+            membership)
+        _ => return LoaderReleasesOutcome {
+            ok: false,
+            code: "unsupported_loader",
+            message: "That mod loader is not supported.",
+            backend: normalized.clone(),
+        }
+    }
+    match releases {
+        .Ok(list) => LoaderReleasesOutcome {
+            ok: true,
+            code: "ok",
+            backend: normalized.clone(),
+            releases: list,
+        }
+        .Err(error) => LoaderReleasesOutcome {
+            ok: false,
+            code: error.code.clone(),
+            message: error.message.clone(),
+            backend: normalized.clone(),
+        }
+    }
+}
+
 /// Un resultado normalizado del navegador. `id` == `install_ref`
 /// (opaco, ver cabecera): Thunderstore
 /// `community:owner:name`, CurseForge `game_id:mod_id:file_id`,
@@ -2338,4 +2385,19 @@ test "host mods redact: nxm and api keys never survive" {
     assert !redacted.contains("1893456000")
     assert redacted.contains("nxm://skyrim/mods/1/files/2")
     assert redact_sensitive("sin secretos") == "sin secretos"
+}
+
+test "loader releases list through host with builtin fallback and BLU gate" {
+    provide { http.Client.Stub(.empty()) } {
+        // Sin rutas stub: GitHub falla y el servicio cae al builtin.
+        let bepinex = loader_releases(active_member(), "bepinex", false)
+        assert bepinex.ok && bepinex.releases.len() > 0
+        assert bepinex.releases[0].download_url.contains("BepInEx")
+        let ue4ss = loader_releases(active_member(), "UE4SS", false)
+        assert ue4ss.ok && ue4ss.releases.len() > 0
+        let refused = loader_releases(free_member(), "bepinex", false)
+        assert !refused.ok
+        let unknown = loader_releases(active_member(), "melonloader", false)
+        assert !unknown.ok && unknown.code == "unsupported_loader"
+    }
 }

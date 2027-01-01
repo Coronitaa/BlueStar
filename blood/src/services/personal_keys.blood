@@ -292,19 +292,20 @@ pub fn resolve_provider_key(
     )
 }
 
-/// Claves bundled de CurseForge y Nexus desde `bluestar.dat`
+/// Claves bundled de CurseForge, Nexus y DepotBox
+/// (`defaultApiKey`, vía AF-1 para game fixes) desde `bluestar.dat`
 /// junto al ejecutable (con la clave de build en base64, hoy
 /// `BLUESTAR_SECRETS_KEY`) o el fallback de desarrollo
 /// (`modkeys.json` hacia arriba), reusando el loader de
-/// `secrets`. `(None, None)` si no hay nada; los valores solo
+/// `secrets`. `(None, None, None)` si no hay nada; los valores solo
 /// viven en memoria del host.
 pub fn bundled_keys(
     exe_dir: str,
     os: bluestar.platform.TargetOs,
     build_key_base64: Option<str>,
-) -> (Option<str>, Option<str>) needs { std.sys.Fs } {
+) -> (Option<str>, Option<str>, Option<str>) needs { std.sys.Fs } {
     if exe_dir.trim().len() == 0 {
-        return (.None, .None)
+        return (.None, .None, .None)
     }
     let build_key: Option<Vec<u8>> = match build_key_base64 {
         .Some(text) => bluestar.services.secrets.decode_bundled_key(text)
@@ -316,8 +317,8 @@ pub fn bundled_keys(
         build_key,
     )
     match loaded {
-        .Some(secrets) => (secrets.curse_forge.clone(), secrets.nexus_mods.clone())
-        .None => (.None, .None)
+        .Some(secrets) => (secrets.curse_forge.clone(), secrets.nexus_mods.clone(), secrets.default_api_key.clone())
+        .None => (.None, .None, .None)
     }
 }
 
@@ -536,12 +537,13 @@ test "personal keys bundled fallback reads modkeys without logging values" {
         std.sys.Fs.make_dir_all("/build/release")?
         std.sys.write_text(
             "/build/modkeys.json",
-            "{\"curseForge\":\"fixture-bundled-curseforge\",\"nexusMods\":\"fixture-bundled-nexus\"}",
+            "{\"curseForge\":\"fixture-bundled-curseforge\",\"nexusMods\":\"fixture-bundled-nexus\",\"defaultApiKey\":\"fixture-bundled-depotbox\"}",
         )?
         let keys = bundled_keys("/build/release", .Linux, .None)
         assert keys.0 == .Some("fixture-bundled-curseforge")
         assert keys.1 == .Some("fixture-bundled-nexus")
+        assert keys.2 == .Some("fixture-bundled-depotbox")
         let none_keys = bundled_keys("", .Linux, .None)
-        assert none_keys.0 is .None && none_keys.1 is .None
+        assert none_keys.0 is .None && none_keys.1 is .None && none_keys.2 is .None
     }
 }

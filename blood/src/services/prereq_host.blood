@@ -1,0 +1,1270 @@
+/// Real system scan + installer execution for prerequisites
+/// (vía AF-1): the host half `launcher.prerequisites` deliberately
+/// left pure. Ported from `PrerequisiteService.cs`
+/// (`DetectInstalled`, `InstallPrerequisiteAsync`,
+/// `InstallAllPrerequisitesAsync`, installer directories) and
+/// `Platform/LinuxRequirements.cs` + `Compat/CompatHealth.cs`.
+///
+/// Windows scan: registry probes through the `bs_prereq_*` C shim
+/// (`blood/native/prereq/`, 64-bit view so explicit WOW6432Node
+/// subkeys mean what .NET means) plus the file-system fallbacks
+/// .NET keeps because MSIX containers and malformed registry
+/// values lied before: System32/SysWOW64 listings, app-local and
+/// portable `vcruntime\x86` DLLs, the `dotnet\shared\
+/// Microsoft.WindowsDesktop.App\8.*` directory and versioned
+/// `msedgewebview2.exe` folders. The decision logic itself stays
+/// in `launcher.prerequisites` (`is_system_installed`,
+/// `detect_system`, `detect_for_instance`, `install_plan`); this
+/// module only gathers the facts those functions consume.
+///
+/// Non-Windows: there is no Windows registry/Authenticode to
+/// probe, so `system_scan_available` is false and only installers
+/// bundled inside the game folder are reported (never a catalog
+/// item claiming `NeedsDownload` from empty facts). Linux hosts
+/// get the real `LinuxFacts` instead (`gather_linux_facts`):
+/// glibc from the libc banner, python3 on PATH, user-namespace
+/// sysctls under /proc, Vulkan loader and 32-bit loader paths.
+///
+/// Installer execution mirrors .NET: official download URL first
+/// (cached in the internal prerequisites folder, HTTPS only),
+/// bundled/local installer otherwise; Authenticode signature
+/// required on Windows before a recognized installer runs
+/// silently (WinVerifyTrust via the shim); unrecognized bundled
+/// installers run interactively only with explicit consent and
+/// are skipped by install-all; success is the .NET exit-code set
+/// or a re-scan showing the runtime present. Divergence: Blood's
+/// process API has no `runas` verb, so elevation relies on the
+/// installer's own manifest/UAC instead of .NET's forced verb.
+namespace bluestar.services.prereq_host
+
+/// The `bs_prereq_*` C shim: registry DWORD/string reads and the
+/// Authenticode verdict. One encoded string in
+/// (`"<hive>\n<subkey>\n<value name>"`), one string out, like the
+/// machineid/dpapi shims. The stub TU answers null off Windows.
+pub shareable extern service PrereqSys {
+    fn reg_dword(query: std.ffi.CStr) -> Option<std.ffi.CStr> = "bs_prereq_reg_dword"
+    fn reg_string(query: std.ffi.CStr) -> Option<std.ffi.CStr> = "bs_prereq_reg_string"
+    fn signature_trusted(path: std.ffi.CStr) -> Option<std.ffi.CStr> = "bs_prereq_signature_trusted"
+}
+
+/// The seam entry points depend on (extern `provide` is
+/// root-only): `LivePrereqProbe` calls the shim on Windows
+/// targets, `NoPrereqProbe` never does (tests, non-Windows
+/// hosts). Absence is `None`/false, never a guessed value.
+pub service PrereqProbe {
+    fn reg_dword(hive: str, subkey: str, name: str) -> Option<u64>
+    fn reg_string(hive: str, subkey: str, name: str) -> Option<str>
+    fn reg_key_exists(hive: str, subkey: str) -> bool
+    fn signature_trusted(path: str) -> bool
+}
+
+priv fn shim_call(
+    which: str,
+    argument: str,
+) -> Option<str> needs { PrereqSys } {
+    if std.os.target_os() != 2u8 {
+        return .None
+    }
+    provide { std.mem.Arena } {
+        let cstr = match (try std.ffi.CStr.from_str(argument)) {
+            .Ok(text) => text
+            .Err(_) => return .None
+        }
+        let answer = match which {
+            "dword" => PrereqSys.reg_dword(cstr)
+            "string" => PrereqSys.reg_string(cstr)
+            _ => PrereqSys.signature_trusted(cstr)
+        }
+        match answer {
+            .Some(text) => match (try text.to_str()) {
+                .Ok(value) => if value.len() > 0 {
+                    .Some(value)
+                } else {
+                    .None
+                }
+                .Err(_) => .None
+            }
+            .None => .None
+        }
+    }
+}
+
+pub layer LivePrereqProbe: PrereqProbe needs { PrereqSys } {
+    fn reg_dword(hive: str, subkey: str, name: str) -> Option<u64> {
+        match shim_call("dword", "${hive}\n${subkey}\n${name}") {
+            .Some(text) => bluestar.storage.parse_decimal_u64(text.trim())
+            .None => .None
+        }
+    }
+
+    fn reg_string(hive: str, subkey: str, name: str) -> Option<str> {
+        shim_call("string", "${hive}\n${subkey}\n${name}")
+    }
+
+    fn reg_key_exists(hive: str, subkey: str) -> bool {
+        shim_call("dword", "${hive}\n${subkey}\n") is .Some(_)
+    }
+
+    fn signature_trusted(path: str) -> bool {
+        shim_call("signature", path) is .Some(_)
+    }
+}
+
+pub layer NoPrereqProbe: PrereqProbe {
+    fn reg_dword(hive: str, subkey: str, name: str) -> Option<u64> {
+        let _ = hive
+        let _ = subkey
+        let _ = name
+        .None
+    }
+
+    fn reg_string(hive: str, subkey: str, name: str) -> Option<str> {
+        let _ = hive
+        let _ = subkey
+        let _ = name
+        .None
+    }
+
+    fn reg_key_exists(hive: str, subkey: str) -> bool {
+        let _ = hive
+        let _ = subkey
+        false
+    }
+
+    fn signature_trusted(path: str) -> bool {
+        let _ = path
+        false
+    }
+}
+
+// ---------------------------------------------------------------------
+// Small path/fs helpers (same shapes as fresh_install)
+// ---------------------------------------------------------------------
+
+priv fn join(separator: str, root: str, leaf: str) -> str {
+    if root.len() == 0 {
+        return leaf.clone()
+    }
+    if root.ends_with(separator) {
+        return "${root}${leaf}"
+    }
+    "${root}${separator}${leaf}"
+}
+
+priv fn join3(separator: str, root: str, mid: str, leaf: str) -> str {
+    join(separator, join(separator, root, mid), leaf)
+}
+
+priv fn lower(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0 {
+        return false
+    }
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(found) => found
+        .Err(_) => false
+    }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => stat.kind is .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn file_len(path: str) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => if stat.kind is .File { stat.len } else { 0 }
+        .Err(_) => 0
+    }
+}
+
+priv fn make_dirs(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.make_dir_all(path)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove_tree(path)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+/// File names directly inside `dir` (empty when unreadable).
+priv fn list_file_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    if dir.len() == 0 {
+        return names
+    }
+    match (try std.sys.Fs.list(dir)) {
+        .Ok(entries) => {
+            for entry in entries {
+                if entry.kind is .File {
+                    names.push(entry.name.clone())
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    move names
+}
+
+/// Subdirectory names directly inside `dir`.
+priv fn list_dir_names(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    if dir.len() == 0 {
+        return names
+    }
+    match (try std.sys.Fs.list(dir)) {
+        .Ok(entries) => {
+            for entry in entries {
+                if entry.kind is .Dir {
+                    names.push(entry.name.clone())
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    move names
+}
+
+// ---------------------------------------------------------------------
+// Windows system scan
+// ---------------------------------------------------------------------
+
+/// Where the scan looks, resolved from environment values passed
+/// in as data (the executor never reads Env itself). Empty =
+/// unknown; that probe simply misses, like a missing registry
+/// value in .NET.
+pub struct SystemRoots {
+    pub windows_dir: str = ""
+    pub program_files: str = ""
+    pub program_files_x86: str = ""
+    pub local_app_data: str = ""
+    pub exe_dir: str = ""
+}
+
+priv fn env_pair(env: Vec<(str, str)>, name: str) -> str {
+    for pair in env {
+        if lower(pair.0) == lower(name) && pair.1.trim().len() > 0 {
+            return pair.1.trim().clone()
+        }
+    }
+    ""
+}
+
+/// Roots from an environment snapshot (`SystemRoot`/`WINDIR`/
+/// `SystemDrive`, `ProgramFiles`, `ProgramFiles(x86)`,
+/// `LOCALAPPDATA`) plus the executable directory the caller
+/// resolved (`AppContext.BaseDirectory` in .NET).
+pub fn roots_from_env(env: Vec<(str, str)>, exe_dir: str) -> SystemRoots {
+    let windows_dir = env_pair(env, "SystemRoot")
+    if windows_dir.len() == 0 {
+        windows_dir = env_pair(env, "WINDIR")
+    }
+    if windows_dir.len() == 0 {
+        let drive = env_pair(env, "SystemDrive")
+        if drive.len() > 0 {
+            windows_dir = "${drive}\\Windows"
+        }
+    }
+    SystemRoots {
+        windows_dir: windows_dir,
+        program_files: env_pair(env, "ProgramFiles"),
+        program_files_x86: env_pair(env, "ProgramFiles(x86)"),
+        local_app_data: env_pair(env, "LOCALAPPDATA"),
+        exe_dir: exe_dir.clone(),
+    }
+}
+
+/// Same, from `KEY=VALUE` launch-environment lines (CLI context).
+pub fn roots_from_launch_env(env: Vec<str>, exe_dir: str) -> SystemRoots {
+    let pairs: Vec<(str, str)> = []
+    for line in env {
+        let cut: Option<u64> = try { .Some(line.find("=")?) } catch {
+            std.NotFound { .. } => .None
+        }
+        if cut is .Some(index) && index > 0 {
+            pairs.push((
+                line[0..index].clone(),
+                line[index + 1..line.len()].clone(),
+            ))
+        }
+    }
+    roots_from_env(pairs, exe_dir)
+}
+
+priv fn vc_registered(subkeys: Vec<str>) -> bool needs { PrereqProbe } {
+    for subkey in subkeys {
+        let installed = PrereqProbe.reg_dword("HKLM", subkey, "Installed")
+        let major = PrereqProbe.reg_dword("HKLM", subkey, "Major")
+        let bld = PrereqProbe.reg_dword("HKLM", subkey, "Bld")
+        if bluestar.launcher.prerequisites.vc_runtime_registered(
+            installed, major, bld,
+        ) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_versioned_executable(
+    separator: str,
+    root: str,
+    exe_name: str,
+) -> bool needs { std.sys.Fs } {
+    if root.len() == 0 || !is_dir(root) {
+        return false
+    }
+    for name in list_dir_names(root) {
+        if exists(join3(separator, root, name, exe_name)) {
+            return true
+        }
+    }
+    false
+}
+
+priv const WEBVIEW2_CLIENT_GUID: str =
+    "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}"
+
+/// Gathers `InstalledFacts` from the real machine: every registry
+/// probe and file fallback of `DetectInstalled`, in .NET order.
+/// Callers on non-Windows get empty facts (the shim stub answers
+/// null and the Windows directories do not exist); use
+/// `scan_system`/`scan_instance`, which say so honestly.
+pub fn gather_installed_facts(
+    roots: SystemRoots,
+    separator: str,
+) -> bluestar.launcher.prerequisites.InstalledFacts
+    needs { std.sys.Fs, PrereqProbe }
+{
+    let facts = bluestar.launcher.prerequisites.empty_installed_facts()
+    facts.vc_arm64_registered = vc_registered([
+        "SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\ARM64",
+        "SOFTWARE\\WOW6432Node\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\ARM64",
+    ])
+    facts.vc_x64_registered = vc_registered([
+        "SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\X64",
+        "SOFTWARE\\WOW6432Node\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\X64",
+    ])
+    facts.vc_x86_registered = vc_registered([
+        "SOFTWARE\\WOW6432Node\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\X86",
+        "SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\X86",
+    ])
+    if roots.windows_dir.len() > 0 {
+        facts.system_files = list_file_names(
+            join(separator, roots.windows_dir, "System32"))
+        facts.system_x86_files = list_file_names(
+            join(separator, roots.windows_dir, "SysWOW64"))
+    }
+    if roots.exe_dir.len() > 0 {
+        facts.app_files = list_file_names(roots.exe_dir)
+        facts.portable_x86_files = list_file_names(
+            join3(separator, roots.exe_dir, "vcruntime", "x86"))
+    }
+    let directx_version = PrereqProbe.reg_string(
+        "HKLM", "SOFTWARE\\Microsoft\\DirectX", "Version")
+    facts.directx_version_present = match directx_version {
+        .Some(value) => value.trim().len() > 0
+        .None => false
+    }
+    facts.directx_key_present = PrereqProbe.reg_key_exists(
+        "HKLM", "SOFTWARE\\Microsoft\\DirectX")
+    let dotnet_version = PrereqProbe.reg_string(
+        "HKLM",
+        "SOFTWARE\\dotnet\\Setup\\InstalledVersions\\x64\\sharedfx\\Microsoft.WindowsDesktop.App",
+        "Version",
+    )
+    facts.dotnet_desktop_8_registered = match dotnet_version {
+        .Some(value) => value.trim().starts_with("8.")
+        .None => false
+    }
+    if roots.program_files.len() > 0 {
+        let shared = join(
+            separator,
+            join3(separator, roots.program_files, "dotnet", "shared"),
+            "Microsoft.WindowsDesktop.App",
+        )
+        for name in list_dir_names(shared) {
+            if name.starts_with("8.") {
+                facts.dotnet_desktop_8_dir_present = true
+            }
+        }
+    }
+    for probe in [
+        ("HKLM", "SOFTWARE\\WOW6432Node\\Microsoft\\EdgeUpdate\\Clients\\${WEBVIEW2_CLIENT_GUID}"),
+        ("HKLM", "SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\${WEBVIEW2_CLIENT_GUID}"),
+        ("HKCU", "SOFTWARE\\Microsoft\\EdgeUpdate\\Clients\\${WEBVIEW2_CLIENT_GUID}"),
+    ] {
+        match PrereqProbe.reg_string(probe.0, probe.1, "pv") {
+            .Some(value) => {
+                if value.trim().len() > 0 && value.trim() != "0.0.0.0" {
+                    facts.webview2_pv_ok = true
+                }
+            }
+            .None => {}
+        }
+    }
+    let webview_roots: Vec<str> = []
+    if roots.program_files_x86.len() > 0 {
+        webview_roots.push(join(
+            separator,
+            join3(separator, roots.program_files_x86, "Microsoft", "EdgeWebView"),
+            "Application",
+        ))
+    }
+    if roots.local_app_data.len() > 0 {
+        webview_roots.push(join(
+            separator,
+            join3(separator, roots.local_app_data, "Microsoft", "EdgeWebView"),
+            "Application",
+        ))
+    }
+    for root in webview_roots {
+        if has_versioned_executable(separator, root, "msedgewebview2.exe") {
+            facts.webview2_exe_present = true
+        }
+    }
+    facts.ue_prereqs_registered = PrereqProbe.reg_key_exists(
+        "HKLM", "SOFTWARE\\Epic Games\\Unreal Engine Prerequisites (x64)")
+        || PrereqProbe.reg_key_exists(
+            "HKLM",
+            "SOFTWARE\\WOW6432Node\\Epic Games\\Unreal Engine Prerequisites (x64)")
+    move facts
+}
+
+/// One scan result. `system_scan_available` is false off Windows:
+/// `items` then holds only installers bundled in the game folder
+/// (instance scan) or nothing (system scan), and
+/// `missing_essential` counts only what was actually detected.
+pub struct PrereqScan {
+    pub items: Vec<bluestar.launcher.prerequisites.PrerequisiteItem> = []
+    pub system_scan_available: bool = false
+    pub missing_essential: u64 = 0
+}
+
+priv fn scan_of(
+    items: Vec<bluestar.launcher.prerequisites.PrerequisiteItem>,
+    available: bool,
+) -> PrereqScan {
+    let missing: u64 = 0
+    for item in items {
+        if bluestar.launcher.prerequisites.is_missing_essential(item) {
+            missing += 1
+        }
+    }
+    PrereqScan {
+        items: items.clone(),
+        system_scan_available: available,
+        missing_essential: missing,
+    }
+}
+
+/// `DetectSystemPrerequisitesAsync` over real facts.
+pub fn scan_system(
+    os: bluestar.platform.TargetOs,
+    os_arch_arm64: bool,
+    spanish: bool,
+    roots: SystemRoots,
+    separator: str,
+) -> PrereqScan needs { std.sys.Fs, PrereqProbe } {
+    if !(os is .Windows) {
+        return scan_of([], false)
+    }
+    let facts = gather_installed_facts(roots, separator)
+    scan_of(
+        bluestar.launcher.prerequisites.detect_system(
+            os_arch_arm64, spanish, facts),
+        true,
+    )
+}
+
+/// Installer files (`.exe`/`.msi`) under the install root,
+/// depth- and count-bounded like the GUI walk it replaces.
+pub fn collect_installer_files(
+    separator: str,
+    root: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if root.trim().len() > 0 && is_dir(root) {
+        collect_installers_into(separator, root, 0, mut out)
+    }
+    move out
+}
+
+priv fn collect_installers_into(
+    separator: str,
+    root: str,
+    depth: u64,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth > 4 || out.len() >= 2000 {
+        return
+    }
+    match (try std.sys.Fs.list(root)) {
+        .Ok(entries) => {
+            for entry in entries {
+                if out.len() >= 2000 {
+                    return
+                }
+                let path = "${root}${separator}${entry.name}"
+                if entry.kind is .Dir {
+                    collect_installers_into(
+                        separator, path, depth + 1, mut out)
+                } else if entry.kind is .File {
+                    let name = lower(entry.name)
+                    if name.ends_with(".exe") || name.ends_with(".msi") {
+                        out.push(path.clone())
+                    }
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+}
+
+/// `DetectPrerequisitesAsync` over real facts: system catalog,
+/// Unreal item, then bundled installers classified from the real
+/// install-folder walk. Off Windows only the bundled/discovered
+/// items survive (catalog `NeedsDownload` claims from empty
+/// facts would be invented), and the scan says so.
+pub fn scan_instance(
+    os: bluestar.platform.TargetOs,
+    os_arch_arm64: bool,
+    spanish: bool,
+    roots: SystemRoots,
+    separator: str,
+    install_path: str,
+    engine_type: str,
+) -> PrereqScan needs { std.sys.Fs, PrereqProbe } {
+    let files = collect_installer_files(separator, install_path)
+    if os is .Windows {
+        let facts = gather_installed_facts(roots, separator)
+        return scan_of(
+            bluestar.launcher.prerequisites.detect_for_instance(
+                os_arch_arm64, spanish, facts, engine_type,
+                install_path, files),
+            true,
+        )
+    }
+    let detected = bluestar.launcher.prerequisites.detect_for_instance(
+        os_arch_arm64, spanish,
+        bluestar.launcher.prerequisites.empty_installed_facts(),
+        engine_type, install_path, files)
+    let bundled: Vec<bluestar.launcher.prerequisites.PrerequisiteItem> = []
+    for item in detected {
+        if item.status == "AvailableInGame" {
+            bundled.push(item.clone())
+        }
+    }
+    scan_of(bundled, false)
+}
+
+// ---------------------------------------------------------------------
+// Linux requirements facts (real gather)
+// ---------------------------------------------------------------------
+
+/// Host facts the entry point already resolved (Steam root, umu,
+/// Proton names, PATH); the rest is probed from the filesystem.
+pub struct LinuxScanInput {
+    pub steam_root: Option<str> = .None
+    pub umu_run: Option<str> = .None
+    pub proton_names: Vec<str> = []
+    pub path_env: str = ""
+}
+
+/// glibc version from a libc banner ("GNU C Library ... release
+/// version 2.39" / "stable release version 2.39"), the file
+/// equivalent of `gnu_get_libc_version()`. Pure over bytes so it
+/// is testable without a real libc; `None` on musl/unknown.
+pub fn parse_glibc_banner(bytes: Vec<u8>) -> Option<str> {
+    let marker = std.bytes.of_str("release version ")
+    let start = find_bytes(bytes, marker)
+    if start is .None {
+        return .None
+    }
+    let at = (start ?? 0) + marker.len()
+    let version = ""
+    let i = at
+    loop {
+        if i >= bytes.len() || version.len() >= 16 {
+            break
+        }
+        let byte = bytes[i]
+        if (byte >= 48 && byte <= 57) || byte == 46 {
+            version.push_char(std.text.Char(byte.to_u32()))
+            i += 1
+        } else {
+            break
+        }
+    }
+    let trimmed = version.trim()
+    // El banner termina "version 2.39.": el punto final no es
+    // parte de la versión.
+    if trimmed.ends_with(".") {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    if trimmed.len() == 0 {
+        return .None
+    }
+    .Some(trimmed.clone())
+}
+
+priv fn find_bytes(haystack: Vec<u8>, needle: Vec<u8>) -> Option<u64> {
+    if needle.len() == 0 || haystack.len() < needle.len() {
+        return .None
+    }
+    let limit = haystack.len() - needle.len()
+    let i: u64 = 0
+    loop {
+        if i > limit {
+            return .None
+        }
+        let matched = true
+        for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return .Some(i)
+        }
+        i += 1
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: Option<str> = try { std.sys.Fs.read_text(path)? }
+    text
+}
+
+priv fn glibc_raw() -> Option<str> needs { std.sys.Fs } {
+    for path in [
+        "/lib/x86_64-linux-gnu/libc.so.6",
+        "/lib/aarch64-linux-gnu/libc.so.6",
+        "/usr/lib/libc.so.6",
+        "/lib64/libc.so.6",
+        "/lib/libc.so.6",
+    ] {
+        match (try std.sys.Fs.read(path)) {
+            .Ok(bytes) => {
+                let version = parse_glibc_banner(bytes)
+                if version is .Some(_) {
+                    return version
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    .None
+}
+
+/// Real `LinuxFacts`: glibc banner, python3 on PATH, user
+/// namespace sysctls (`CompatHealth.Check`), Vulkan loader and
+/// the .NET 32-bit loader list. Steam/umu/Proton arrive as data.
+pub fn gather_linux_facts(
+    input: LinuxScanInput,
+) -> bluestar.launcher.prerequisites.LinuxFacts needs { std.sys.Fs } {
+    let python3_found = false
+    for dir in input.path_env.split(":") {
+        if dir.len() > 0 && exists("${dir}/python3") {
+            python3_found = true
+        }
+    }
+    if !python3_found {
+        python3_found = exists("/usr/bin/python3")
+            || exists("/usr/local/bin/python3")
+    }
+    let apparmor = read_text_opt(
+        "/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+    let clone = read_text_opt(
+        "/proc/sys/kernel/unprivileged_userns_clone")
+    let apparmor_blocked = match apparmor {
+        .Some(text) => text.trim() == "1"
+        .None => false
+    }
+    let clone_blocked = match clone {
+        .Some(text) => text.trim() == "0"
+        .None => false
+    }
+    let userns_blocked = apparmor_blocked || clone_blocked
+    let vulkan_present = false
+    for path in [
+        "/usr/lib/x86_64-linux-gnu/libvulkan.so.1",
+        "/usr/lib/aarch64-linux-gnu/libvulkan.so.1",
+        "/usr/lib64/libvulkan.so.1",
+        "/usr/lib/libvulkan.so.1",
+    ] {
+        if exists(path) {
+            vulkan_present = true
+        }
+    }
+    let loader32_present = false
+    for path in [
+        "/lib/ld-linux.so.2",
+        "/usr/lib/ld-linux.so.2",
+        "/usr/lib32/ld-linux.so.2",
+    ] {
+        if exists(path) {
+            loader32_present = true
+        }
+    }
+    bluestar.launcher.prerequisites.LinuxFacts {
+        glibc_raw: glibc_raw(),
+        steam_root: input.steam_root.clone(),
+        umu_run: input.umu_run.clone(),
+        python3_found: python3_found,
+        userns_blocked: userns_blocked,
+        can_use_umu: !(input.umu_run is .None) && python3_found
+            && !userns_blocked,
+        proton_names: input.proton_names.clone(),
+        vulkan_present: vulkan_present,
+        loader32_present: loader32_present,
+    }
+}
+
+// ---------------------------------------------------------------------
+// Installer resolution + execution
+// ---------------------------------------------------------------------
+
+priv const MAX_INSTALLER_BYTES: u64 = 536870912
+priv const USER_AGENT: str = "BlueStar/1.9.1"
+
+/// Canonical installer file name per catalog id
+/// (`PrerequisiteFileNames`); `None` for discovered items.
+pub fn installer_file_name(id: str) -> Option<str> {
+    match id {
+        "vcredist_2015_2022_arm64" => .Some("vc_redist.arm64.exe")
+        "vcredist_2015_2022_x64" => .Some("vc_redist.x64.exe")
+        "vcredist_2015_2022_x86" => .Some("vc_redist.x86.exe")
+        "directx_enduser" => .Some("dxwebsetup.exe")
+        "dotnet_desktop_8" => .Some("windowsdesktop-runtime-8.0-win-x64.exe")
+        "webview2_runtime" => .Some("MicrosoftEdgeWebview2Setup.exe")
+        _ => .None
+    }
+}
+
+/// Internal prerequisites folders in .NET search order:
+/// `{exe}/prerequisites` (portable/bundled), then
+/// `{appData}/prerequisites` (download cache).
+pub fn prerequisite_search_dirs(
+    exe_dir: str,
+    app_data: str,
+    separator: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    if exe_dir.len() > 0 {
+        let local = join(separator, exe_dir, "prerequisites")
+        if is_dir(local) {
+            dirs.push(local)
+        }
+    }
+    if app_data.len() > 0 {
+        let cached = join(separator, app_data, "prerequisites")
+        if is_dir(cached) {
+            dirs.push(cached)
+        }
+    }
+    move dirs
+}
+
+/// Existing complete installer in the internal folders
+/// (`FindExistingInstaller`): canonical name, then `{id}.exe`.
+pub fn find_existing_installer(
+    id: str,
+    exe_dir: str,
+    app_data: str,
+    separator: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let file_name = installer_file_name(id) ?? "${id}.exe"
+    for dir in prerequisite_search_dirs(exe_dir, app_data, separator) {
+        let path = join(separator, dir, file_name)
+        if file_len(path) > 0 {
+            return .Some(path)
+        }
+        let alternate = join(separator, dir, "${id}.exe")
+        if file_len(alternate) > 0 {
+            return .Some(alternate)
+        }
+    }
+    .None
+}
+
+/// Where downloads land (`GetPrimaryPrerequisitesDirectory`):
+/// app-local when portable (`.portable` marker) or already
+/// present and writable, else `{appData}/prerequisites`.
+/// Creates the directory; empty when neither root is usable.
+pub fn primary_prerequisites_dir(
+    exe_dir: str,
+    app_data: str,
+    separator: str,
+) -> str needs { std.sys.Fs } {
+    if exe_dir.len() > 0 {
+        let local = join(separator, exe_dir, "prerequisites")
+        if exists(join(separator, exe_dir, ".portable")) || is_dir(local) {
+            if make_dirs(local) {
+                let probe = join(separator, local, ".probe")
+                match (try std.sys.write_text(probe, "1")) {
+                    .Ok(_) => {
+                        remove_quiet(probe)
+                        return local
+                    }
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+    if app_data.len() > 0 {
+        let cached = join(separator, app_data, "prerequisites")
+        if make_dirs(cached) {
+            return cached
+        }
+    }
+    ""
+}
+
+/// One installer outcome. `code`: `installed`,
+/// `already_installed`, `blocked_no_consent`,
+/// `skipped_unverified`, `download_failed`, `installer_missing`,
+/// `unsigned_installer`, `spawn_failed`, `install_failed`,
+/// `unsupported_platform`.
+pub struct PrereqInstallOutcome {
+    pub item_id: str = ""
+    pub ok: bool = false
+    pub code: str = ""
+    pub message: str = ""
+    pub exit_code: i64 = -1
+}
+
+priv fn install_outcome(
+    item: bluestar.launcher.prerequisites.PrerequisiteItem,
+    ok: bool,
+    code: str,
+    message: str,
+    exit_code: i64,
+) -> PrereqInstallOutcome {
+    PrereqInstallOutcome {
+        item_id: item.id.clone(),
+        ok: ok,
+        code: code.clone(),
+        message: message.clone(),
+        exit_code: exit_code,
+    }
+}
+
+/// Splits silent arguments on spaces. Catalog arguments carry no
+/// quoted segments (`/install /quiet /norestart`, `/Q`, `/s`);
+/// the MSI path travels as its own argv entry, never inside a
+/// quoted string, so no shell quoting is involved anywhere.
+pub fn split_arguments(arguments: str) -> Vec<str> {
+    let args: Vec<str> = []
+    for part in arguments.split(" ") {
+        if part.trim().len() > 0 {
+            args.push(part.trim().clone())
+        }
+    }
+    move args
+}
+
+priv fn download_installer(
+    item: bluestar.launcher.prerequisites.PrerequisiteItem,
+    exe_dir: str,
+    app_data: str,
+    separator: str,
+) -> Option<str> needs { std.sys.Fs, http.Client } {
+    let url = match item.download_url {
+        .Some(value) => value.trim().clone()
+        .None => return .None
+    }
+    // Official catalog URLs are HTTPS; anything else is refused
+    // rather than fetched (installable content).
+    if !lower(url).starts_with("https://") {
+        return .None
+    }
+    let dir = primary_prerequisites_dir(exe_dir, app_data, separator)
+    if dir.len() == 0 {
+        return .None
+    }
+    let file_name = installer_file_name(item.id) ?? "${item.id}.exe"
+    let target = join(separator, dir, file_name)
+    let spec = bluestar.downloads.manifests.HttpRequestSpec {
+        method: "GET",
+        url: url,
+        headers: [("User-Agent", USER_AGENT)],
+        body: .None,
+    }
+    match (try bluestar.downloads.transport.download_to_file(
+        spec, target, MAX_INSTALLER_BYTES,
+    )) {
+        .Ok(downloaded) => {
+            if downloaded.status >= 200 && downloaded.status < 300
+                && file_len(target) > 0 {
+                return .Some(target)
+            }
+            remove_quiet(target)
+            .None
+        }
+        .Err(_) => {
+            remove_quiet(target)
+            .None
+        }
+    }
+}
+
+/// Runs one prerequisite installer (`InstallPrerequisiteAsync`).
+/// `consent_given` is the explicit per-item confirmation for
+/// unrecognized bundled installers; without it they never run.
+/// Off Windows this refuses honestly: Windows redistributables
+/// have no native install path here (Proton prefixes are the
+/// compat layer's business, not silently faked).
+pub fn install_prerequisite(
+    os: bluestar.platform.TargetOs,
+    item: bluestar.launcher.prerequisites.PrerequisiteItem,
+    roots: SystemRoots,
+    app_data: str,
+    separator: str,
+    consent_given: bool,
+) -> PrereqInstallOutcome needs {
+    std.sys.Fs, std.sys.Process, http.Client, PrereqProbe,
+} {
+    if item.status == "InstalledInSystem"
+        || item.status == "InstalledSuccess" {
+        return install_outcome(item, true, "already_installed",
+            "${item.name} is already installed.", 0)
+    }
+    if !(os is .Windows) {
+        return install_outcome(item, false, "unsupported_platform",
+            "${item.name} is a Windows runtime; it cannot be installed natively on this platform.", -1)
+    }
+    if item.requires_explicit_consent && !item.is_recognized
+        && !consent_given {
+        return install_outcome(item, false, "blocked_no_consent",
+            "${item.name} is an unverified bundled installer and needs explicit confirmation before it runs.", -1)
+    }
+    let installer_path: Option<str> = .None
+    if item.download_url is .Some(_) {
+        installer_path = find_existing_installer(
+            item.id, roots.exe_dir, app_data, separator)
+        if installer_path is .None {
+            installer_path = download_installer(
+                item, roots.exe_dir, app_data, separator)
+            if installer_path is .None {
+                return install_outcome(item, false, "download_failed",
+                    "Could not download ${item.name} from the official server.", -1)
+            }
+        }
+    } else {
+        if item.local_installer_path is .Some(local) {
+            if file_len(local) > 0 {
+                installer_path = .Some(local.clone())
+            }
+        }
+        if installer_path is .None {
+            installer_path = find_existing_installer(
+                item.id, roots.exe_dir, app_data, separator)
+        }
+    }
+    let path = match installer_path {
+        .Some(value) => value
+        .None => return install_outcome(item, false, "installer_missing",
+            "No installer or official URL found for ${item.name}.", -1)
+    }
+    if !item.requires_explicit_consent
+        && !PrereqProbe.signature_trusted(path) {
+        return install_outcome(item, false, "unsigned_installer",
+            "Skipped ${item.name}: installer is not digitally signed by a trusted publisher.", -1)
+    }
+    let plan = bluestar.launcher.prerequisites.install_plan(
+        item, .Some(path.clone()), consent_given)
+    if plan.action != "run_installer" && plan.action != "run_interactive" {
+        return install_outcome(item, false, plan.action,
+            "${item.name} cannot be installed (${plan.action}).", -1)
+    }
+    let is_msi = lower(path).ends_with(".msi")
+    let program = if is_msi { "msiexec.exe" } else { path.clone() }
+    let args: Vec<str> = []
+    if is_msi {
+        args.push("/i")
+        args.push(path.clone())
+    }
+    if plan.action == "run_installer" {
+        for arg in split_arguments(item.silent_arguments) {
+            args.push(arg.clone())
+        }
+        if is_msi && item.silent_arguments.trim().len() == 0 {
+            args.push("/qn")
+            args.push("/norestart")
+        }
+    }
+    let command = std.sys.Command {
+        program: program,
+        args: args,
+        cwd: "",
+        env: .None,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0,
+    }
+    let output = match (try std.sys.Process.run_status(command)) {
+        .Ok(value) => value
+        .Err(error) => return install_outcome(item, false, "spawn_failed",
+            "Could not start the ${item.name} installer: ${error}", -1)
+    }
+    let exit_code: i64 = match output.status {
+        .Code { code } => code.to_i64()
+        _ => -1
+    }
+    let success_code = exit_code >= 0
+        && bluestar.launcher.prerequisites.install_exit_is_success(
+            exit_code.to_u64())
+    let now_installed = false
+    if installer_file_name(item.id) is .Some(_) {
+        let facts = gather_installed_facts(roots, separator)
+        now_installed = bluestar.launcher.prerequisites.is_system_installed(
+            item.id, facts)
+    }
+    if success_code || now_installed {
+        let reboot = if exit_code == 3010 {
+            " (reboot required)"
+        } else {
+            ""
+        }
+        return install_outcome(item, true, "installed",
+            "${item.name} installed successfully${reboot} (exit code ${exit_code}).",
+            exit_code)
+    }
+    install_outcome(item, false, "install_failed",
+        "The ${item.name} installer finished with exit code ${exit_code}.",
+        exit_code)
+}
+
+/// Install-all (`InstallAllPrerequisitesAsync`): every missing
+/// recognized item runs; unrecognized consent items are skipped
+/// with their own outcome, never run in bulk.
+pub fn install_all_prerequisites(
+    os: bluestar.platform.TargetOs,
+    items: Vec<bluestar.launcher.prerequisites.PrerequisiteItem>,
+    roots: SystemRoots,
+    app_data: str,
+    separator: str,
+) -> Vec<PrereqInstallOutcome> needs {
+    std.sys.Fs, std.sys.Process, http.Client, PrereqProbe,
+} {
+    let outcomes: Vec<PrereqInstallOutcome> = []
+    for item in items {
+        if item.requires_explicit_consent && !item.is_recognized {
+            outcomes.push(install_outcome(item, false,
+                "skipped_unverified",
+                "Skipped unverified third-party package ${item.name}; run it individually with manual confirmation.", -1))
+            continue
+        }
+        if item.status == "InstalledInSystem"
+            || item.status == "InstalledSuccess" {
+            outcomes.push(install_outcome(item, true, "already_installed",
+                "${item.name} is already installed.", 0))
+            continue
+        }
+        outcomes.push(install_prerequisite(
+            os, item, roots, app_data, separator, false))
+    }
+    move outcomes
+}
+
+// ---------------------------------------------------------------------
+// Tests (MemFs fixtures; registry via NoPrereqProbe, file fallbacks real)
+// ---------------------------------------------------------------------
+
+priv fn fixture_roots() -> SystemRoots {
+    SystemRoots {
+        windows_dir: "/win/Windows",
+        program_files: "/win/Program Files",
+        program_files_x86: "/win/Program Files (x86)",
+        local_app_data: "/win/Users/v/AppData/Local",
+        exe_dir: "/app",
+    }
+}
+
+priv fn write_fixture(path: str, text: str) needs { std.sys.Fs } {
+    let parent = bluestar.services.shortcuts.parent_dir(path)
+    if parent.len() > 0 {
+        let _ = try std.sys.Fs.make_dir_all(parent)
+    }
+    let _ = try std.sys.write_text(path, text)
+}
+
+test "roots resolve from env snapshot and launch env" {
+    let roots = roots_from_env([
+        ("SystemDrive", "C:"),
+        ("ProgramFiles", "C:\\Program Files"),
+        ("ProgramFiles(x86)", "C:\\Program Files (x86)"),
+        ("LOCALAPPDATA", "C:\\Users\\v\\AppData\\Local"),
+    ], "C:\\BlueStar")
+    assert roots.windows_dir == "C:\\Windows"
+    assert roots.program_files_x86 == "C:\\Program Files (x86)"
+    let launch = roots_from_launch_env([
+        "SystemRoot=D:\\Windows",
+        "ProgramFiles=D:\\Program Files",
+        "PATH=C:\\Windows",
+    ], "D:\\BlueStar")
+    assert launch.windows_dir == "D:\\Windows"
+    assert launch.exe_dir == "D:\\BlueStar"
+}
+
+test "gather facts from real file fallbacks" {
+    provide { std.sys.MemFs, NoPrereqProbe } {
+        write_fixture("/win/Windows/System32/vcruntime140.dll", "x")
+        write_fixture("/win/Windows/System32/vcruntime140_1.dll", "x")
+        write_fixture("/win/Windows/System32/msvcp140.dll", "x")
+        write_fixture("/win/Windows/System32/d3dx9_43.dll", "x")
+        write_fixture("/win/Windows/System32/d3dcompiler_43.dll", "x")
+        write_fixture("/win/Windows/System32/d3dcompiler_47.dll", "x")
+        write_fixture("/app/vcruntime/x86/vcruntime140.dll", "x")
+        write_fixture("/app/vcruntime/x86/msvcp140.dll", "x")
+        write_fixture(
+            "/win/Program Files/dotnet/shared/Microsoft.WindowsDesktop.App/8.0.11/Microsoft.WindowsDesktop.App.deps.json",
+            "{}")
+        write_fixture(
+            "/win/Users/v/AppData/Local/Microsoft/EdgeWebView/Application/141.0.3537.71/msedgewebview2.exe",
+            "x")
+        let facts = gather_installed_facts(fixture_roots(), "/")
+        // No registry in the fixture: file fallbacks alone decide.
+        assert !facts.vc_x64_registered
+        assert bluestar.launcher.prerequisites.is_system_installed(
+            "vcredist_2015_2022_x64", facts.clone())
+        assert bluestar.launcher.prerequisites.is_system_installed(
+            "vcredist_2015_2022_x86", facts.clone())
+        // DirectX still needs its registry key/version (.NET rule).
+        assert !bluestar.launcher.prerequisites.is_system_installed(
+            "directx_enduser", facts.clone())
+        assert facts.dotnet_desktop_8_dir_present
+        assert facts.webview2_exe_present
+        assert bluestar.launcher.prerequisites.is_system_installed(
+            "ue_prereqs_x64", facts)
+        let scan = scan_system(.Windows, false, false, fixture_roots(), "/")
+        assert scan.system_scan_available
+        assert scan.items.len() == 5
+        assert scan.items[0].status == "InstalledInSystem"
+        assert scan.missing_essential == 0
+    }
+}
+
+test "instance scan claims bundled and linux scan stays honest" {
+    provide { std.sys.MemFs, NoPrereqProbe } {
+        write_fixture(
+            "/games/ue/_CommonRedist/vcredist/2019/VC_redist.x64.exe", "x")
+        write_fixture("/games/ue/_CommonRedist/mystery/tool.exe", "x")
+        write_fixture("/games/ue/game.exe", "x")
+        let windows = scan_instance(
+            .Windows, false, false, fixture_roots(), "/",
+            "/games/ue", "UnrealEngine")
+        assert windows.system_scan_available
+        assert windows.items[0].status == "AvailableInGame"
+        assert windows.items[0].local_installer_path
+            == .Some("/games/ue/_CommonRedist/vcredist/2019/VC_redist.x64.exe")
+        let linux = scan_instance(
+            .Linux, false, false, fixture_roots(), "/",
+            "/games/ue", "UnrealEngine")
+        assert !linux.system_scan_available
+        // Only bundled/discovered items; no invented catalog claims.
+        for item in linux.items {
+            assert item.status == "AvailableInGame"
+        }
+        assert linux.items.len() >= 2
+        let system = scan_system(.Linux, false, false, fixture_roots(), "/")
+        assert !system.system_scan_available && system.items.len() == 0
+    }
+}
+
+test "linux facts gather glibc python userns vulkan loader" {
+    provide { std.sys.MemFs } {
+        write_fixture("/usr/bin/python3", "x")
+        write_fixture(
+            "/proc/sys/kernel/apparmor_restrict_unprivileged_userns", "1\n")
+        write_fixture("/usr/lib/x86_64-linux-gnu/libvulkan.so.1", "x")
+        write_fixture("/lib/ld-linux.so.2", "x")
+        let banner = std.bytes.of_str(
+            "GNU C Library (Ubuntu GLIBC 2.39-0ubuntu8) stable release version 2.39.\n")
+        assert parse_glibc_banner(banner) == .Some("2.39")
+        assert parse_glibc_banner(std.bytes.of_str("musl libc")) is .None
+        write_fixture("/lib/x86_64-linux-gnu/libc.so.6",
+            "GNU C Library stable release version 2.35.")
+        let facts = gather_linux_facts(LinuxScanInput {
+            steam_root: .Some("/home/v/.steam/steam"),
+            umu_run: .Some("/usr/bin/umu-run"),
+            proton_names: ["Proton 9.0"],
+            path_env: "/usr/bin:/bin",
+        })
+        assert facts.glibc_raw == .Some("2.35")
+        assert facts.python3_found
+        assert facts.userns_blocked
+        assert !facts.can_use_umu
+        assert facts.vulkan_present && facts.loader32_present
+        let rows = bluestar.launcher.prerequisites.linux_requirements(facts)
+        assert rows[0].ok && rows[0].detail == "2.35"
+        assert !rows[4].ok
+    }
+}
+
+test "installer resolution and consent gates" {
+    provide {
+        std.sys.MemFs, NoPrereqProbe, http.Client.Stub(.empty()),
+        bluestar.downloads.depot_sidecar.NoProcess,
+    } {
+        write_fixture("/app/prerequisites/vc_redist.x64.exe", "installer")
+        write_fixture("/data/BlueStar/prerequisites/dxwebsetup.exe", "x")
+        assert find_existing_installer(
+            "vcredist_2015_2022_x64", "/app", "/data/BlueStar", "/")
+            == .Some("/app/prerequisites/vc_redist.x64.exe")
+        assert find_existing_installer(
+            "directx_enduser", "/app", "/data/BlueStar", "/")
+            == .Some("/data/BlueStar/prerequisites/dxwebsetup.exe")
+        assert find_existing_installer(
+            "webview2_runtime", "/app", "/data/BlueStar", "/") is .None
+        assert split_arguments("/install /quiet /norestart")
+            == ["/install", "/quiet", "/norestart"]
+        let items = bluestar.launcher.prerequisites.detect_system(
+            false, false,
+            bluestar.launcher.prerequisites.empty_installed_facts())
+        // Recognized but unsigned (NoPrereqProbe): never runs.
+        let unsigned = install_prerequisite(
+            .Windows, items[0].clone(), fixture_roots(),
+            "/data/BlueStar", "/", false)
+        assert !unsigned.ok && unsigned.code == "unsigned_installer"
+        // Off Windows: honest refusal, no fake install.
+        let linux = install_prerequisite(
+            .Linux, items[0].clone(), fixture_roots(),
+            "/data/BlueStar", "/", false)
+        assert !linux.ok && linux.code == "unsupported_platform"
+        // Unrecognized bundled installer without consent: blocked;
+        // install-all skips it instead of running it in bulk.
+        let unknown = bluestar.launcher.prerequisites.PrerequisiteItem {
+            id: "pkg_mystery",
+            name: "Mystery (mystery)",
+            category: "Unverified Package",
+            description: .None,
+            status: "AvailableInGame",
+            local_installer_path: .Some("/games/ue/_CommonRedist/mystery/tool.exe"),
+            download_url: .None,
+            silent_arguments: "",
+            is_essential: false,
+            is_recognized: false,
+            requires_explicit_consent: true,
+        }
+        let blocked = install_prerequisite(
+            .Windows, unknown.clone(), fixture_roots(),
+            "/data/BlueStar", "/", false)
+        assert !blocked.ok && blocked.code == "blocked_no_consent"
+        let outcomes = install_all_prerequisites(
+            .Windows, [unknown], fixture_roots(), "/data/BlueStar", "/")
+        assert outcomes.len() == 1
+        assert outcomes[0].code == "skipped_unverified"
+    }
+}

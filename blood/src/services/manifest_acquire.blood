@@ -1,0 +1,478 @@
+/// Manifest provider orchestration (vía AE): the caller the pure
+/// `downloads.manifests` parsers never had. Acquisition walks the
+/// registry order — local cache, ManifestHub, DepotBox, Hubcap —
+/// skipping providers whose circuit breaker is open, executes each
+/// provider's request specs through `downloads.transport`, and only
+/// caches bytes that pass `validate_manifest_bytes`. DepotBox and
+/// Hubcap supply whole archives, so the wanted
+/// `{depot}_{manifest}.manifest` entry is extracted from the ZIP
+/// (bounded, name-validated) before validation; ManifestHub serves
+/// the individual file. Discovery documents are parsed for depot
+/// keys, which travel back in memory only.
+///
+/// Secrets: provider API keys arrive in `AcquireConfig` (the host
+/// resolves them from secure storage / environment) and only ever
+/// leave in request headers built by `downloads.manifests`. They
+/// are never logged, never put in URLs, and error messages name
+/// providers and statuses only.
+namespace bluestar.services.manifest_acquire
+
+pub struct AcquireConfig {
+    pub cache_root: str = ""
+    pub separator: str = "/"
+    pub depotbox_base: str = "https://depotbox.lol"
+    pub depotbox_api_key: Option<str> = .None
+    pub hubcap_api_key: Option<str> = .None
+    /// Injected clock for the circuit breakers (epoch ms).
+    pub now_ms: u64 = 0
+}
+
+pub struct AcquiredManifest {
+    pub path: str
+    /// Provider id (`ProviderKind.id`) that supplied the bytes.
+    pub provider: str
+    pub from_cache: bool
+    /// Depot key recovered from discovery, memory only.
+    pub depot_key_hex: Option<str> = .None
+}
+
+pub struct AcquireError {
+    pub code: str
+    pub message: str
+}
+
+priv fn fail_with(code: str, message: str) -> AcquireError {
+    AcquireError { code: code.clone(), message: message.clone() }
+}
+
+priv fn read_valid(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    match (try std.sys.Fs.read(path)) {
+        .Ok(bytes) => if bluestar.downloads.manifests
+            .validate_manifest_bytes(bytes) {
+            .Some(bytes)
+        } else {
+            .None
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn parent_dir(path: str, separator: str) -> str {
+    let parts = path.split(separator)
+    if parts.len() <= 1 {
+        return ""
+    }
+    std.text.join(parts.slice(0, parts.len() - 1), separator)
+}
+
+/// Atomic cache write: sibling temp + rename, like the other
+/// services. The cache layout is `manifests.cache_manifest_path`.
+priv fn write_cache(
+    config: AcquireConfig,
+    depot_id: u64,
+    manifest_id: u64,
+    bytes: Vec<u8>,
+) -> Option<str> needs { std.sys.Fs } {
+    let path = bluestar.downloads.manifests.cache_manifest_path(
+        config.cache_root, config.separator, depot_id, manifest_id)
+    let dir = parent_dir(path, config.separator)
+    if dir.len() > 0 {
+        match (try std.sys.Fs.make_dir_all(dir)) {
+            .Ok(_) => {}
+            .Err(_) => return .None
+        }
+    }
+    let tmp = "${path}.tmp"
+    match (try std.sys.Fs.write(tmp, bytes)) {
+        .Ok(_) => {}
+        .Err(_) => return .None
+    }
+    match (try std.sys.Fs.rename(tmp, path)) {
+        .Ok(_) => .Some(path)
+        .Err(_) => {
+            let _ = try std.sys.Fs.remove(path)
+            match (try std.sys.Fs.rename(tmp, path)) {
+                .Ok(_) => .Some(path)
+                .Err(_) => {
+                    let _ = try std.sys.Fs.remove(tmp)
+                    .None
+                }
+            }
+        }
+    }
+}
+
+priv fn cached(
+    config: AcquireConfig,
+    depot_id: u64,
+    manifest_id: u64,
+) -> Option<str> needs { std.sys.Fs } {
+    let nested = bluestar.downloads.manifests.cache_manifest_path(
+        config.cache_root, config.separator, depot_id, manifest_id)
+    if read_valid(nested) is .Some(_) {
+        return .Some(nested)
+    }
+    let flat = bluestar.downloads.manifests.cache_flat_path(
+        config.cache_root, config.separator, depot_id, manifest_id)
+    if read_valid(flat) is .Some(_) {
+        return .Some(flat)
+    }
+    .None
+}
+
+/// Extracts the canonical manifest entry from a provider archive.
+/// Entry names are validated before inflation; only the wanted
+/// entry is inflated, bounded by the zip options.
+priv fn extract_manifest(
+    archive_bytes: Vec<u8>,
+    depot_id: u64,
+    manifest_id: u64,
+) -> Option<Vec<u8>> {
+    let wanted = bluestar.downloads.manifests.canonical_file_name(
+        depot_id, manifest_id)
+    let options = zip.Options {
+        max_entries: 8192,
+        max_archive_bytes: 512 * 1024 * 1024,
+        max_entry_bytes: 64 * 1024 * 1024,
+        max_inflated_bytes: 64 * 1024 * 1024,
+        max_inflate_bytes: 64 * 1024 * 1024,
+    }
+    let archive = match (try zip.Archive.from_bytes_with(
+        archive_bytes.view_of(), options)) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    let entries = archive.entries()
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        let normalized = entry.path.replace("\\", "/")
+        let parts = normalized.split("/")
+        let leaf = parts[parts.len() - 1].clone()
+        if leaf == wanted {
+            match (try archive.bytes_at(i, options)) {
+                .Ok(bytes) => return .Some(bytes)
+                .Err(_) => return .None
+            }
+        }
+    }
+    .None
+}
+
+priv struct Attempt {
+    bytes: Option<Vec<u8>> = .None
+    depot_key_hex: Option<str> = .None
+    failure: Option<bluestar.downloads.manifests.HttpErrorKind> = .None
+}
+
+priv fn fetch(
+    spec: bluestar.downloads.manifests.HttpRequestSpec,
+    max_bytes: u64,
+) -> bluestar.downloads.transport.FetchResult
+    needs { http.Client }
+    fails { bluestar.downloads.transport.TransportError } {
+    bluestar.downloads.transport.execute_spec_limited(spec, max_bytes, 60000)?
+}
+
+priv fn attempt_manifesthub(
+    app_id: u64,
+    depot_id: u64,
+    manifest_id: u64,
+) -> Attempt needs { http.Client } {
+    let attempt = Attempt {}
+    // Discovery first for the depot key; a discovery miss does not
+    // block the individual manifest candidates.
+    if app_id > 0 {
+        match (try fetch(
+            bluestar.downloads.manifests.manifesthub_discovery_request(app_id),
+            4 * 1024 * 1024)) {
+            .Ok(result) => {
+                if bluestar.downloads.manifests.classify_status(
+                    .ManifestHub, result.status) is .None {
+                    match (try result.text()) {
+                        .Ok(body) => {
+                            let discovery = bluestar.downloads.manifests
+                                .parse_manifesthub_discovery(body)
+                            for entry in discovery.keys {
+                                if entry.depot_id == depot_id {
+                                    attempt.depot_key_hex = entry.key.clone()
+                                }
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    for spec in bluestar.downloads.manifests.manifesthub_manifest_requests(
+        app_id, depot_id, manifest_id) {
+        match (try fetch(spec, 64 * 1024 * 1024)) {
+            .Ok(result) => {
+                let kind = bluestar.downloads.manifests.classify_status(
+                    .ManifestHub, result.status)
+                if kind is .None {
+                    if bluestar.downloads.manifests.validate_manifest_bytes(
+                        result.body) {
+                        attempt.bytes = .Some(result.body.clone())
+                        attempt.failure = .None
+                        return attempt
+                    }
+                    attempt.failure = .Some(.Http)
+                } else {
+                    attempt.failure = kind
+                }
+            }
+            .Err(_) => attempt.failure = .Some(.Transport)
+        }
+    }
+    move attempt
+}
+
+priv fn attempt_archive_provider(
+    config: AcquireConfig,
+    provider: bluestar.downloads.manifests.ProviderKind,
+    app_id: u64,
+    depot_id: u64,
+    manifest_id: u64,
+) -> Attempt needs { http.Client } {
+    let attempt = Attempt {}
+    // Discovery/contents first: never spend an archive download
+    // (Hubcap quota) on a manifest the listing does not prove.
+    let listing_spec = match provider {
+        .DepotBox => bluestar.downloads.manifests.depotbox_manifests_request(
+            config.depotbox_base, app_id, config.depotbox_api_key.clone())
+        .Hubcap => match config.hubcap_api_key.clone() {
+            .Some(key) => bluestar.downloads.manifests.hubcap_contents_request(
+                app_id, key)
+            .None => return attempt
+        }
+        _ => return attempt
+    }
+    let listing = match (try fetch(listing_spec, 16 * 1024 * 1024)) {
+        .Ok(result) => result
+        .Err(_) => {
+            attempt.failure = .Some(.Transport)
+            return attempt
+        }
+    }
+    let listing_kind = bluestar.downloads.manifests.classify_status(
+        provider, listing.status)
+    if listing_kind is .Some(kind) {
+        attempt.failure = .Some(kind)
+        return attempt
+    }
+    let listing_text = match (try listing.text()) {
+        .Ok(body) => body
+        .Err(_) => {
+            attempt.failure = .Some(.Http)
+            return attempt
+        }
+    }
+    let artifacts = bluestar.downloads.manifests.parse_contents_manifests(
+        listing_text)
+    let present = false
+    for artifact in artifacts {
+        if artifact.depot_id == depot_id
+            && artifact.manifest_id == manifest_id {
+            present = true
+        }
+    }
+    if !present {
+        attempt.failure = .Some(.NotFound)
+        return attempt
+    }
+    let archive_spec = match provider {
+        .DepotBox => bluestar.downloads.manifests.depotbox_archive_request(
+            config.depotbox_base, app_id, config.depotbox_api_key.clone())
+        .Hubcap => match config.hubcap_api_key.clone() {
+            .Some(key) => bluestar.downloads.manifests.hubcap_archive_request(
+                app_id, key)
+            .None => return attempt
+        }
+        _ => return attempt
+    }
+    match (try fetch(archive_spec, 512 * 1024 * 1024)) {
+        .Ok(result) => {
+            let kind = bluestar.downloads.manifests.classify_status(
+                provider, result.status)
+            if kind is .Some(failure) {
+                attempt.failure = .Some(failure)
+                return attempt
+            }
+            match extract_manifest(result.body, depot_id, manifest_id) {
+                .Some(bytes) => {
+                    if bluestar.downloads.manifests.validate_manifest_bytes(
+                        bytes) {
+                        attempt.bytes = .Some(bytes)
+                    } else {
+                        attempt.failure = .Some(.Http)
+                    }
+                }
+                .None => attempt.failure = .Some(.NotFound)
+            }
+        }
+        .Err(_) => attempt.failure = .Some(.Transport)
+    }
+    move attempt
+}
+
+/// Acquires one pinned manifest: validated cache first, then the
+/// providers in registry order with circuit breaking. Bytes are
+/// cached atomically only after validation; a provider that
+/// answers garbage counts as a failure and the walk continues.
+/// `registry` is mutated in place so breakers persist across
+/// depots of the same job.
+pub fn acquire_manifest(
+    mut registry: bluestar.downloads.manifests.RegistryState,
+    config: AcquireConfig,
+    app_id: u64,
+    depot_id: u64,
+    manifest_id: u64,
+) -> AcquiredManifest needs { http.Client, std.sys.Fs }
+    fails { AcquireError } {
+    if depot_id == 0 || manifest_id == 0 {
+        fail fail_with("usage",
+            "Manifest acquisition needs a depot and a pinned manifest id.")
+    }
+    if config.cache_root.trim().len() > 0 {
+        if cached(config, depot_id, manifest_id) is .Some(path) {
+            return AcquiredManifest {
+                path: path,
+                provider: bluestar.downloads.manifests.ProviderKind.id(.LocalCache),
+                from_cache: true,
+            }
+        }
+    }
+    let tried: Vec<str> = []
+    for provider in registry.acquire_order(.None, config.now_ms) {
+        if provider is .LocalCache {
+            continue
+        }
+        if provider is .Hubcap && config.hubcap_api_key is .None {
+            continue
+        }
+        tried.push(bluestar.downloads.manifests.ProviderKind.id(provider))
+        let attempt = match provider {
+            .ManifestHub => attempt_manifesthub(app_id, depot_id, manifest_id)
+            _ => attempt_archive_provider(
+                config, provider, app_id, depot_id, manifest_id)
+        }
+        if attempt.bytes is .Some(bytes) {
+            registry.record_success(provider)
+            let path = if config.cache_root.trim().len() > 0 {
+                match write_cache(config, depot_id, manifest_id, bytes) {
+                    .Some(written) => written
+                    .None => fail fail_with("cache_write_failed",
+                        "Manifest ${depot_id}_${manifest_id} was acquired from ${bluestar.downloads.manifests.ProviderKind.id(provider)} but could not be written to the manifest cache.")
+                }
+            } else {
+                fail fail_with("cache_unavailable",
+                    "Manifest acquisition needs a cache directory.")
+            }
+            return AcquiredManifest {
+                path: path,
+                provider: bluestar.downloads.manifests.ProviderKind.id(provider),
+                from_cache: false,
+                depot_key_hex: attempt.depot_key_hex.clone(),
+            }
+        }
+        if attempt.failure is .Some(kind) {
+            registry.record_failure(provider, config.now_ms, kind)
+        }
+    }
+    fail fail_with("manifest_unavailable",
+        "No manifest provider could supply ${depot_id}_${manifest_id} (tried: ${std.text.join(tried, ", ")}).")
+}
+
+priv fn manifest_bytes() -> Vec<u8> {
+    let bytes: Vec<u8> = [208, 23, 246, 113]
+    for _ in 0..60 {
+        bytes.push(0)
+    }
+    move bytes
+}
+
+priv fn stub_route(url: str, status: u16, body: Vec<u8>)
+    needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(
+        http.Method.Get,
+        http.StubMatch.Url { url: url.clone() },
+        status,
+        http.ClientHeaders.new(),
+        body.clone(),
+    ))
+}
+
+test "cache hit needs no network and invalid cache is ignored" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        let config = AcquireConfig { cache_root: "/cache" }
+        let registry = bluestar.downloads.manifests.RegistryState.new()
+        let path = bluestar.downloads.manifests.cache_manifest_path(
+            "/cache", "/", 731, 999)
+        std.sys.Fs.make_dir_all("/cache/731")?
+        std.sys.Fs.write(path, manifest_bytes())?
+        let hit = acquire_manifest(mut registry, config, 730, 731, 999)?
+        assert hit.from_cache && hit.provider == "local_cache"
+        assert http.ClientStubCtrl.request_count() == 0
+        // Corrupt cache bytes are not served; with no provider
+        // coverage the acquisition fails honestly instead.
+        std.sys.Fs.write(path, std.bytes.of_str("not a manifest at all........"))?
+        match (try acquire_manifest(mut registry, config, 730, 731, 999)) {
+            .Ok(_) => assert false
+            .Err(error) => assert error.code == "manifest_unavailable"
+        }
+    }
+}
+
+test "manifesthub supplies and caches a pinned manifest" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        let config = AcquireConfig { cache_root: "/cache" }
+        let registry = bluestar.downloads.manifests.RegistryState.new()
+        let requests = bluestar.downloads.manifests
+            .manifesthub_manifest_requests(730, 731, 999)
+        stub_route(requests[0].url, 200, manifest_bytes())
+        let got = acquire_manifest(mut registry, config, 730, 731, 999)?
+        assert !got.from_cache && got.provider == "manifesthub"
+        let cached_bytes = std.sys.Fs.read(got.path)?
+        assert bluestar.downloads.manifests.validate_manifest_bytes(cached_bytes)
+    }
+}
+
+test "hubcap archive is the fallback and garbage is never cached" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        let config = AcquireConfig {
+            cache_root: "/cache",
+            hubcap_api_key: .Some("test-key"),
+        }
+        let registry = bluestar.downloads.manifests.RegistryState.new()
+        // ManifestHub answers garbage on every candidate.
+        for spec in bluestar.downloads.manifests.manifesthub_manifest_requests(
+            730, 731, 999) {
+            stub_route(spec.url, 200,
+                std.bytes.of_str("<html>error page, not a manifest......</html>"))
+        }
+        // DepotBox listing proves nothing.
+        stub_route(
+            bluestar.downloads.manifests.depotbox_manifests_request(
+                config.depotbox_base, 730, .None).url,
+            200, std.bytes.of_str("[]"))
+        // Hubcap contents proves it, archive carries it.
+        stub_route(
+            bluestar.downloads.manifests.hubcap_contents_request(
+                730, "test-key").url,
+            200,
+            std.bytes.of_str(
+                "[{\"depotId\":731,\"manifestId\":\"999\",\"sizeBytes\":64}]"))
+        let archive = zip.Archive.new()
+        archive.put("731_999.manifest", manifest_bytes(), .Stored)?
+        stub_route(
+            bluestar.downloads.manifests.hubcap_archive_request(
+                730, "test-key").url,
+            200, zip.Archive.to_bytes(archive))
+        let got = acquire_manifest(mut registry, config, 730, 731, 999)?
+        assert got.provider == "hubcap"
+        let cached_bytes = std.sys.Fs.read(got.path)?
+        assert bluestar.downloads.manifests.validate_manifest_bytes(cached_bytes)
+    }
+}

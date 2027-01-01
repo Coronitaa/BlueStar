@@ -4,40 +4,26 @@
 /// details}}` with errors on stderr, and exit codes 0 success, 1 error,
 /// 2 usage or confirmation required, 3 not found or ambiguous.
 ///
-/// `help`, `version`, `doctor`, the storage reading commands
-/// (`instances list`, `instances show`, `depots list`, `dlc list`,
-/// `settings show`), the local catalog commands (`catalog search`,
-/// `catalog show`, `catalog explore`, over `catalog.db` through
-/// `bluestar.catalog`), the slice-10 service surface (`emulator
-/// options|deploy|uninstall`, `dlc status|install|uninstall`, `mods
-/// list|install|uninstall|toggle` and Thunderstore
-/// `mods search|communities` behind the BLU gate, public
-/// `workshop info|support` without it, `blu status`, `shortcuts add`, `instances
-/// launch|kill`) and the download surface that does not need the
-/// depot engine (`downloads list`, `downloads history`,
-/// `downloads clear-completed`, pause/resume/retry/cancel no-op
-/// parity, and `downloads start` for direct-archive instances) are
-/// ported. Steam depot downloads run through the bounded Rust
-/// sidecar when an engine program is configured (see `Context`):
-/// public depots resolve over the engine's anonymous Steam CM
-/// session, with a local manifest / CDN base / depot key as
-/// optional overrides. Without an engine program they still answer
-/// `not_ported`; account auth (login/QR) is not ported yet, and
-/// Workshop depot (pubfile) downloads answer `not_ported` after the
-/// gate in the service. Every
-/// other known command answers a
-/// structured `not_ported` error with a non-zero exit code: a command
-/// that does not exist yet in Blood never reports false success.
+/// Every grouped command is ported (vía AD closed the last 14):
+/// instances lifecycle (list/show/launch/kill/clone/delete/import/
+/// create/update), downloads, depots, catalog (local
+/// search/show/explore/suggest over `catalog.db`; live Steam
+/// metadata/dlc/events/tags), emulator/ReFix, DLCs, mods (local,
+/// Thunderstore, unified browser search/install-online/manual and
+/// modpacks, all behind the BLU gate), workshop, BLU, shortcuts,
+/// settings, updates check/install, engine detect and
+/// prerequisites. The REPL (`BlueStar cli`, see `repl`) and the
+/// hosted `--depotdownloader` passthrough to the Rust engine
+/// program are wired in the entry point / dispatch.
 ///
-/// Catalog divergence, deliberate and temporary: in the .NET CLI the
-/// `catalog *` commands query Steam online and never touch the local
-/// database. The Blood `catalog search` keeps the same arguments,
-/// envelope, result shape and exit codes but answers from the local
-/// catalog (offline-first), and `catalog show`/`catalog explore` are
-/// new local surfaces with no .NET counterpart. The online commands
-/// (`suggest`, `metadata`, `dlc`, `events`, `tags`) stay `not_ported`
-/// until the HTTP/Steam slice reconciles the two surfaces; nothing
-/// here pretends a local answer came from Steam.
+/// Honest remainders, never fake success: Steam depot downloads
+/// need an engine program (sidecar beside the exe,
+/// `BLUESTAR_DEPOT_ENGINE`, or FFI opt-in) and otherwise answer
+/// `not_ported`; account auth (login/QR) and Workshop depot
+/// downloads are not ported in the engine. Catalog divergence,
+/// deliberate: `catalog search|suggest|explore` answer from the
+/// local catalog (offline-first) where the .NET CLI queried Steam
+/// online; the live commands say so in their `source` field.
 namespace bluestar.cli
 
 /// Product version, kept in step with `Directory.Build.props` and
@@ -213,6 +199,12 @@ pub struct Context {
     /// found: the plan then falls back or fails `proton_not_found`
     /// honestly instead of inventing a runner.
     pub umu_run: Option<str> = .None
+    /// Real umu health from the entry point (`bluestar.umu_health`
+    /// + `launcher.umu_usable_reason`, vía AE): usable only when
+    /// python3 and user namespaces allow it, with the true
+    /// fallback reason for the launch plan notice.
+    pub umu_usable: bool = false
+    pub umu_fallback_reason: str = "umu-run was not found"
     pub proton_script: Option<str> = .None
     pub wineserver: Option<str> = .None
     /// Root for per-instance Wine prefixes
@@ -222,6 +214,15 @@ pub struct Context {
     /// `settings.json` path for `settings set` writes, `None` without
     /// an app-data directory.
     pub settings_path: Option<str> = .None
+    /// Mod provider API keys resolved by the entry point (personal
+    /// secure storage > environment > bundled, vía W rules).
+    /// Secrets: headers only, never printed or logged.
+    pub curseforge_api_key: Option<str> = .None
+    pub nexus_api_key: Option<str> = .None
+    pub steam_api_key: Option<str> = .None
+    /// `BLUESTAR_NXM_LINK` when set. A secret (the link carries a
+    /// token): only `mods manual` reads it, never printed.
+    pub nxm_link_env: Option<str> = .None
 }
 
 /// Result of one invocation: exit code plus exactly what goes to stdout
@@ -262,7 +263,7 @@ pub fn usage_lines() -> Vec<str> {
         "  downloads pause|resume|retry|cancel <ref> [--dry-run]",
         "  downloads clear-completed [--dry-run]",
         "",
-        "Catalog (local catalog.db; online Steam commands not ported yet):",
+        "Catalog (local catalog.db + online Steam metadata/tags/events):",
         "  catalog search <query...> [--limit <n>] | catalog show <appId>",
         "  catalog explore [query...] [--sort <sort>] [--limit <n>] [--offset <n>] [--type games|software|all]",
         "  catalog suggest <term...> | catalog metadata <appId> | catalog dlc <appId> | catalog events | catalog tags [--group <key>]",
@@ -282,6 +283,10 @@ pub fn usage_lines() -> Vec<str> {
         "  blu status | blu activate (code via stdin or BLUESTAR_BLU_CODE) | blu verify",
         "  depots list <ref>   (choose with downloads start --depots <id,id>)",
         "  mods search <ref|community> [query...] [--limit <n>] | mods communities [--search <text>]",
+        "  mods search <ref> [query...] --provider thunderstore|curseforge|nexus|workshop [--page <n>]",
+        "  mods install-online <ref> --provider <id> --ref <installRef> [--dry-run]",
+        "  mods manual <ref> --provider nexus|workshop [id-or-url]  (nxm link via stdin/env)",
+        "  modpack list|create|apply|default|delete|import|export <ref> ...  (BLU)",
         "",
         "App / shortcuts / settings:",
         "  updates check                          BlueStar update check",
@@ -315,7 +320,11 @@ pub fn known_commands() -> Vec<str> {
         "refix show", "refix check-update", "refix releases", "refix update-outdated",
         "dlc list", "dlc status", "dlc install", "dlc uninstall",
         "mods list", "mods install", "mods uninstall", "mods toggle",
-        "mods search", "mods communities",
+        "mods search", "mods communities", "mods install-online",
+        "mods manual",
+        "modpack list", "modpack create", "modpack apply",
+        "modpack default", "modpack delete", "modpack import",
+        "modpack export",
         "workshop info", "workshop support",
         "blu status", "blu activate", "blu verify",
         "shortcuts add", "settings show", "settings get", "settings set",
@@ -539,7 +548,9 @@ priv fn flag_takes_value(name: str) -> bool {
         "search" | "status" | "name" | "limit" | "app-id" | "exe" | "launch-args"
         | "option" | "group" | "depots" | "install-dir" | "sort" | "offset"
         | "type" | "min-rating" | "max-rating" | "max-price-cents"
-        | "max-size-mb" | "tag" | "exclude-tag" | "released" => true
+        | "max-size-mb" | "tag" | "exclude-tag" | "released"
+        | "provider" | "ref" | "file-id" | "page" | "out" | "mods"
+        | "category" | "version" | "page-url" | "author" => true
         _ => false
     }
 }
@@ -995,17 +1006,19 @@ priv fn engine_detect_outcome(
     )
 }
 
-/// `prerequisites check`: on Linux the pure LinuxRequirements
-/// evaluation over facts gathered from the filesystem (Steam root,
-/// python3, Vulkan loader, 32-bit loader). glibc version and
-/// userns/AppArmor state are not gathered yet, so those rows report
-/// from absent facts instead of inventing values. The Windows
-/// redistributable detection is not ported yet.
+/// `prerequisites check` (vía AF-1): en Linux, LinuxRequirements
+/// sobre hechos reales del sistema (glibc desde el banner de
+/// libc, python3 en PATH, userns por sysctls de /proc, Vulkan y
+/// loader 32-bit en disco). En Windows, scan real del catálogo
+/// (registro + archivos, `prereq_host.scan_system`/`scan_instance`
+/// si hay instancia). Otra plataforma: `not_ported` honesto.
 priv fn prerequisites_check_outcome(
     json: bool,
     tail: Vec<str>,
     context: Context,
-) -> Outcome needs { std.sys.Fs } {
+) -> Outcome needs {
+    std.sys.Fs, bluestar.services.prereq_host.PrereqProbe,
+} {
     let command = "prerequisites check"
     let options = parse_options(tail)
     let instance: Option<bluestar.storage.GameInstanceRecord> = .None
@@ -1020,13 +1033,67 @@ priv fn prerequisites_check_outcome(
         }
         instance = resolved.record
     }
+    let instance_json = match instance {
+        .Some(record) => instance_summary_json(record)
+        .None => "null"
+    }
+    if context.os_name == "Windows" {
+        let spanish = match context.settings {
+            .Some(settings) =>
+                bluestar.storage.settings_language(settings) == "es"
+            .None => false
+        }
+        let exe_dir = match context.self_path {
+            .Some(path) => bluestar.services.shortcuts.parent_dir(path)
+            .None => ""
+        }
+        let roots = bluestar.services.prereq_host
+            .roots_from_launch_env(context.launch_env, exe_dir)
+        let scan = match instance {
+            .Some(record) => bluestar.services.prereq_host
+                .scan_instance(
+                    .Windows,
+                    context.architecture == "Arm64",
+                    spanish,
+                    roots,
+                    context.separator,
+                    record.install_path,
+                    match record.engine {
+                        .Some(engine) => engine.name.clone()
+                        .None => ""
+                    },
+                )
+            .None => bluestar.services.prereq_host.scan_system(
+                .Windows,
+                context.architecture == "Arm64",
+                spanish,
+                roots,
+                context.separator,
+            )
+        }
+        let items: Vec<str> = []
+        let lines: Vec<str> = []
+        for item in scan.items {
+            let installed =
+                item.status == "InstalledInSystem"
+                || item.status == "InstalledInGame"
+            items.push(
+                "{\"name\":${json_string(item.name)},\"installed\":${installed}}",
+            )
+            let mark = if installed { "OK " } else { "MISS" }
+            lines.push("${mark}  ${item.name}")
+        }
+        return success(
+            json,
+            command,
+            "{\"platform\":\"windows\",\"instance\":${instance_json},\"requirements\":[${std.text.join(items, ",")}]}",
+            std.text.join(lines, "\n"),
+        )
+    }
     if context.os_name != "Linux" {
         return not_ported(json, command)
     }
     let home = context.home ?? ""
-    // Entry-point facts first (discovered Steam root, located
-    // umu-run/Proton); the home candidates only fill a missing
-    // Steam root, e.g. under a test context.
     let steam_root: Option<str> = context.steam_root.clone()
     if steam_root is .None {
         for candidate in ["${home}/.steam/steam", "${home}/.local/share/Steam"] {
@@ -1036,8 +1103,6 @@ priv fn prerequisites_check_outcome(
             }
         }
     }
-    let python3_found = fs_exists("/usr/bin/python3")
-        || fs_exists("/usr/local/bin/python3")
     let proton_names: Vec<str> = []
     if context.proton_script is .Some(script) {
         let proton_dir = bluestar.services.shortcuts.parent_dir(script)
@@ -1046,20 +1111,20 @@ priv fn prerequisites_check_outcome(
             proton_names.push(proton_name)
         }
     }
-    let facts = bluestar.launcher.prerequisites.LinuxFacts {
-        glibc_raw: .None,
-        steam_root: steam_root,
-        umu_run: context.umu_run.clone(),
-        python3_found: python3_found,
-        userns_blocked: false,
-        can_use_umu: !(context.umu_run is .None) && python3_found,
-        proton_names: proton_names,
-        vulkan_present: fs_exists("/usr/lib/x86_64-linux-gnu/libvulkan.so.1")
-            || fs_exists("/usr/lib64/libvulkan.so.1")
-            || fs_exists("/usr/lib/libvulkan.so.1"),
-        loader32_present: fs_exists("/lib/ld-linux.so.2")
-            || fs_exists("/usr/lib32/ld-linux.so.2"),
+    let path_env = ""
+    for entry in context.launch_env {
+        if entry.starts_with("PATH=") {
+            path_env = entry[5..entry.len()].clone()
+        }
     }
+    let facts = bluestar.services.prereq_host.gather_linux_facts(
+        bluestar.services.prereq_host.LinuxScanInput {
+            steam_root: steam_root,
+            umu_run: context.umu_run.clone(),
+            proton_names: proton_names,
+            path_env: path_env,
+        },
+    )
     let results = bluestar.launcher.prerequisites.linux_requirements(facts)
     let items: Vec<str> = []
     let lines: Vec<str> = []
@@ -1073,10 +1138,6 @@ priv fn prerequisites_check_outcome(
         )
         let mark = if result.ok { "OK " } else { "MISS" }
         lines.push("${mark}  ${result.name} — ${result.detail}")
-    }
-    let instance_json = match instance {
-        .Some(record) => instance_summary_json(record)
-        .None => "null"
     }
     success(
         json,
@@ -3749,8 +3810,12 @@ priv fn mods_search_outcome(
     json: bool,
     tail: Vec<str>,
     context: Context,
-) -> Outcome needs { http.Client } {
+) -> Outcome needs { http.Client, std.sys.Fs } {
     let command = "mods search"
+    let early_options = parse_options(tail)
+    if option_value(early_options, "provider") is .Some(provider) {
+        return mods_search_provider_outcome(json, tail, context, provider)
+    }
     match (try bluestar.services.mods.authorize(
         context.blu_membership,
         .Search,
@@ -4220,8 +4285,9 @@ priv fn launch_request(
         compat_data_path: prefix.1,
         steam_root: context.steam_root.clone() ?? "",
         umu_run: umu_run.clone(),
-        umu_usable: umu_run.len() > 0 && fs_exists(umu_run),
-        umu_fallback_reason: "umu-run was not found",
+        umu_usable: context.umu_usable && umu_run.len() > 0
+            && fs_exists(umu_run),
+        umu_fallback_reason: context.umu_fallback_reason.clone(),
         proton_script: context.proton_script.clone() ?? "",
         wineserver: context.wineserver.clone(),
         detected_dll_overrides: detected_dll_overrides(context, exe_path),
@@ -4635,9 +4701,1846 @@ priv fn instances_kill_outcome(
     )
 }
 
+
+// ---------------------------------------------------------------------
+// Vía AD: the remaining grouped commands (instances
+// clone/delete/import/create/update, catalog
+// suggest/metadata/dlc/events/tags, refix
+// show/check-update/releases/update-outdated), modpack management
+// and online mods parity with the GUI browser. Every mutation
+// honours --dry-run; destructive ones require --yes; mods stay
+// behind the BLU gate in the service layer.
+// ---------------------------------------------------------------------
+
+priv fn app_data_or_none(context: Context) -> Option<str> {
+    match context.app_data {
+        .Some(dir) => if dir.trim().len() > 0 { .Some(dir.clone()) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn write_new_instance_json(
+    context: Context,
+    instance_id: str,
+    text: str,
+) -> PersistResult needs { std.sys.Fs } {
+    let path = match instance_json_path(context, instance_id) {
+        .Some(value) => value.clone()
+        .None => return PersistResult {
+            persisted: false,
+            note: "no app data directory is available",
+        }
+    }
+    if fs_exists(path) {
+        return PersistResult {
+            persisted: false,
+            note: "an instance with id ${instance_id} already exists",
+        }
+    }
+    let dir = bluestar.services.shortcuts.parent_dir(path)
+    match (try std.sys.Fs.make_dir_all(dir)) {
+        .Ok(_) => {}
+        .Err(error) => return PersistResult {
+            persisted: false,
+            note: "instance folder could not be created: ${error}",
+        }
+    }
+    let tmp_path = "${path}.tmp"
+    match (try std.sys.Fs.write(tmp_path, std.bytes.of_str(text))) {
+        .Ok(_) => {}
+        .Err(error) => return PersistResult {
+            persisted: false,
+            note: "instance.json could not be written: ${error}",
+        }
+    }
+    match (try std.sys.Fs.rename(tmp_path, path)) {
+        .Ok(_) => PersistResult { persisted: true, note: "" }
+        .Err(error) => PersistResult {
+            persisted: false,
+            note: "instance.json could not be finished: ${error}",
+        }
+    }
+}
+
+/// Fresh GUID-shaped id for a CLI-created/cloned entry, derived
+/// from the entry facts plus the context clock so two clones of
+/// the same game in different seconds differ; a same-second
+/// collision is reported by the writer, never overwritten.
+priv fn fresh_instance_id(seed: str, now_unix: i64) -> str {
+    bluestar.services.import_instance.deterministic_id(
+        bluestar.services.import_instance.ImportCandidate {
+            name: seed.clone(),
+            install_path: "cli://${seed}/${now_unix}",
+            origin_code: 2,
+        },
+    )
+}
+
+/// `instances clone <ref> --name <new name> [--dry-run]`: copies
+/// the stored record under a new id and name (same install path,
+/// depots and settings; playtime and last-played reset). The game
+/// files are shared, not duplicated, like the .NET entry clone.
+priv fn instances_clone_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "instances clone"
+    let options = parse_options(tail)
+    let new_name = match option_value(options, "name") {
+        .Some(value) => value.trim().clone()
+        .None => ""
+    }
+    if new_name.len() == 0 {
+        return failure(
+            json, command, "missing_option",
+            "instances clone needs --name <new name>.", "null",
+        )
+    }
+    let resolved = resolve_or_failure(
+        json, command, available_instances(context) ?? [], options)
+    if resolved.record is .None {
+        if available_instances(context) is .None {
+            return instances_unavailable(json, command, context)
+        }
+        return resolved_failure(json, command, resolved)
+    }
+    let source = resolved.record ?? bluestar.storage.empty_instance()
+    let dry_run = has_flag(options, "dry-run")
+    let clone = source.clone()
+    clone.id = fresh_instance_id(
+        "clone|${source.id}|${new_name}", context.now_unix)
+    clone.name = new_name.clone()
+    let stamp = bluestar.storage.timestamp_from_unix_utc(context.now_unix)
+    clone.created_at = stamp.clone()
+    clone.updated_at = stamp.clone()
+    clone.last_played_at = .None
+    clone.total_play_time.total_seconds = 0
+    if dry_run {
+        let data = "{\"dryRun\":true,\"cloned\":false,\"source\":${instance_summary_json(source)},\"instance\":${instance_summary_json(clone)}}"
+        return success(
+            json, command, data,
+            "Dry run: would clone ${source.name} as ${new_name}.",
+        )
+    }
+    // Patch the stored JSON when it exists so depots/dlcs/metadata
+    // survive byte for byte; otherwise write a fresh record.
+    let text = ""
+    if instance_json_path(context, source.id) is .Some(path) {
+        let read: Option<str> = try { std.sys.Fs.read_text(path)? }
+        if read is .Some(stored) {
+            text = stored.clone()
+            for field in [
+                ("id", json_string(clone.id)),
+                ("name", json_string(clone.name)),
+                ("createdAt", json_string(stamp.clone())),
+                ("updatedAt", json_string(stamp.clone())),
+                ("lastPlayedAt", "null"),
+                ("totalPlayTime", json_string("00:00:00")),
+            ] {
+                match (try bluestar.storage.replace_instance_field(
+                    text, field.0, field.1)) {
+                    .Ok(patched) => text = patched
+                    .Err(_) => {}
+                }
+            }
+        }
+    }
+    if text.len() == 0 {
+        let outcome = bluestar.services.import_instance.import_candidates(
+            app_data_or_none(context) ?? "",
+            context.separator,
+            [bluestar.services.import_instance.ImportCandidate {
+                name: clone.name.clone(),
+                app_id: clone.app_id,
+                install_path: clone.install_path.clone(),
+                origin_code: clone.origin_code,
+                executable_path: clone.executable_path ?? "",
+                status_code: clone.status_code,
+            }],
+            context.now_unix,
+        )
+        if outcome.created.len() == 0 {
+            return failure(
+                json, command, outcome.code, outcome.notice, "null")
+        }
+        let created = outcome.created[0].clone()
+        let data = "{\"dryRun\":false,\"cloned\":true,\"source\":${instance_summary_json(source)},\"instance\":${instance_summary_json(created)}}"
+        return success(
+            json, command, data,
+            "Cloned ${source.name} as ${created.name} (${created.id}).",
+        )
+    }
+    let written = write_new_instance_json(context, clone.id, text)
+    if !written.persisted {
+        return failure(json, command, "error", written.note, "null")
+    }
+    let data = "{\"dryRun\":false,\"cloned\":true,\"source\":${instance_summary_json(source)},\"instance\":${instance_summary_json(clone)}}"
+    success(
+        json, command, data,
+        "Cloned ${source.name} as ${new_name} (${clone.id}).",
+    )
+}
+
+/// True when `path` is a filesystem root or the user's home: the
+/// two trees `instances delete --delete-files` must never remove.
+priv fn is_protected_delete_path(context: Context, path: str) -> bool {
+    let trimmed = path.trim()
+    if trimmed.len() == 0 || trimmed == "/" || trimmed == "\\" {
+        return true
+    }
+    if trimmed.len() == 3 && trimmed.byte(1) == 58 {
+        return true
+    }
+    match context.home {
+        .Some(home) => {
+            let a = std.text.ascii_lower_str(
+                trimmed.replace("\\", "/"))
+            let b = std.text.ascii_lower_str(
+                home.trim().replace("\\", "/"))
+            a == b || a == "${b}/"
+        }
+        .None => false
+    }
+}
+
+/// `instances delete <ref> --yes [--delete-files] [--dry-run]`:
+/// removes the library entry; game files only with
+/// `--delete-files`, refusing home/root install paths.
+priv fn instances_delete_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "instances delete"
+    let options = parse_options(tail)
+    let resolved = resolve_or_failure(
+        json, command, available_instances(context) ?? [], options)
+    if resolved.record is .None {
+        if available_instances(context) is .None {
+            return instances_unavailable(json, command, context)
+        }
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let dry_run = has_flag(options, "dry-run")
+    let delete_files = has_flag(options, "delete-files")
+    if delete_files && is_protected_delete_path(context, instance.install_path) {
+        return failure(
+            json, command, "unsafe_path",
+            "Refusing to delete '${instance.install_path}': it is a home directory or filesystem root.",
+            "null",
+        )
+    }
+    if !dry_run && !has_flag(options, "yes") {
+        return confirmation_failure(
+            json, command, "delete ${instance.name}")
+    }
+    if dry_run {
+        let data = "{\"dryRun\":true,\"deleted\":false,\"deleteFiles\":${delete_files},\"instance\":${instance_summary_json(instance)}}"
+        return success(
+            json, command, data,
+            "Dry run: would delete ${instance.name}${if delete_files { " and its files" } else { "" }}.",
+        )
+    }
+    if instance_json_path(context, instance.id) is .Some(path) {
+        let dir = bluestar.services.shortcuts.parent_dir(path)
+        match (try std.sys.Fs.remove_tree(dir)) {
+            .Ok(_) => {}
+            .Err(error) => return failure(
+                json, command, "error",
+                "Could not remove the library entry: ${error}", "null",
+            )
+        }
+    }
+    let files_deleted = false
+    if delete_files && fs_exists(instance.install_path) {
+        match (try std.sys.Fs.remove_tree(instance.install_path)) {
+            .Ok(_) => files_deleted = true
+            .Err(error) => return failure(
+                json, command, "error",
+                "Library entry removed, but game files could not be deleted: ${error}",
+                "null",
+            )
+        }
+    }
+    let data = "{\"dryRun\":false,\"deleted\":true,\"deleteFiles\":${delete_files},\"filesDeleted\":${files_deleted},\"instance\":${instance_summary_json(instance)}}"
+    success(json, command, data, "Deleted ${instance.name}.")
+}
+
+/// `instances import <folder> [--name] [--app-id] [--exe]
+/// [--dry-run]`: folder (or ZIP) import through the same service
+/// the GUI uses, with CLI overrides applied to the candidate.
+priv fn instances_import_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "instances import"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(
+            json, command, "missing_argument",
+            "instances import needs a folder (or ZIP) path.", "null",
+        )
+    }
+    let path = std.text.join(options.positional, " ")
+    let app_data = match app_data_or_none(context) {
+        .Some(dir) => dir.clone()
+        .None => return instances_unavailable(json, command, context)
+    }
+    if !fs_exists(path) {
+        return failure(
+            json, command, "file_not_found",
+            "'${path}' does not exist.", "null",
+        )
+    }
+    let dry_run = has_flag(options, "dry-run")
+    if dry_run {
+        let data = "{\"dryRun\":true,\"imported\":false,\"path\":${json_string(path)}}"
+        return success(
+            json, command, data,
+            "Dry run: would import '${path}'.",
+        )
+    }
+    let source_kind = if std.text.ascii_lower_str(path).ends_with(".zip") {
+        "zip"
+    } else {
+        "folder"
+    }
+    let outcome = bluestar.services.import_instance.import_path(
+        source_kind, app_data, context.separator, path, context.now_unix)
+    if outcome.created.len() == 0 {
+        let code = if outcome.code == "no_new_instances" {
+            "already_exists"
+        } else {
+            outcome.code.clone()
+        }
+        return failure(json, command, code, outcome.notice, "null")
+    }
+    let created = outcome.created[0].clone()
+    // CLI overrides patch the fresh record in place.
+    let fields: Vec<(str, str)> = []
+    if option_value(options, "name") is .Some(name) {
+        if name.trim().len() > 0 {
+            fields.push(("name", json_string(name.trim())))
+            created.name = name.trim().clone()
+        }
+    }
+    if option_value(options, "app-id") is .Some(text) {
+        match parse_i64_text(text) {
+            .Some(n) => if n > 0 {
+                fields.push(("appId", "${n}"))
+                created.app_id = n.to_u64()
+            }
+            .None => return failure(
+                json, command, "invalid_argument",
+                "'${text}' is not a valid appId.", "null",
+            )
+        }
+    }
+    if option_value(options, "exe") is .Some(exe) {
+        fields.push(("executablePath", json_string(exe.trim())))
+        created.executable_path = .Some(exe.trim().clone())
+    }
+    if fields.len() > 0 {
+        fields.push(updated_at_field(context))
+        let _ = persist_instance_fields(context, created, fields)
+    }
+    let data = "{\"dryRun\":false,\"imported\":true,\"instance\":${instance_summary_json(created)},\"skippedDuplicates\":${outcome.skipped_duplicates}}"
+    success(
+        json, command, data,
+        "Imported ${created.name} (${created.id}).",
+    )
+}
+
+/// `instances create --app-id <id> [--name] [--install-dir]
+/// [--dry-run]`: NotInstalled entry for a Steam app; an app
+/// already in the library returns the existing instance.
+priv fn instances_create_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "instances create"
+    let options = parse_options(tail)
+    let app_id_text = match option_value(options, "app-id") {
+        .Some(value) => value.clone()
+        .None => return failure(
+            json, command, "missing_option",
+            "instances create needs --app-id <id>.", "null",
+        )
+    }
+    let app_id = match parse_i64_text(app_id_text) {
+        .Some(n) => if n > 0 { n.to_u64() } else { 0 }
+        .None => 0
+    }
+    if app_id == 0 {
+        return failure(
+            json, command, "invalid_argument",
+            "'${app_id_text}' is not a valid appId.", "null",
+        )
+    }
+    let available = available_instances(context)
+    if available is .None {
+        return instances_unavailable(json, command, context)
+    }
+    for instance in available ?? [] {
+        if instance.app_id == app_id {
+            let data = "{\"dryRun\":${has_flag(options, "dry-run")},\"created\":false,\"existing\":true,\"instance\":${instance_summary_json(instance)}}"
+            return success(
+                json, command, data,
+                "${instance.name} is already in the library (${instance.id}).",
+            )
+        }
+    }
+    let name = match option_value(options, "name") {
+        .Some(value) => value.trim().clone()
+        .None => ""
+    }
+    if name.len() == 0 && context.catalog_path is .Some(path) {
+        match (try bluestar.catalog.get_by_app_id(path, app_id)) {
+            .Ok(.Some(app)) => name = app.name.clone()
+            _ => {}
+        }
+    }
+    if name.len() == 0 {
+        name = "App ${app_id}"
+    }
+    let install_dir = match option_value(options, "install-dir") {
+        .Some(value) => value.trim().clone()
+        .None => ""
+    }
+    if install_dir.len() == 0 {
+        let base: str = ""
+        if context.settings is .Some(settings) {
+            base = settings.default_download_directory.clone() ?? ""
+        }
+        if base.trim().len() == 0 {
+            base = match app_data_or_none(context) {
+                .Some(dir) => join_sep(context, dir, "games")
+                .None => "games"
+            }
+        }
+        install_dir = join_sep(context, base, name)
+    }
+    let dry_run = has_flag(options, "dry-run")
+    if dry_run {
+        let data = "{\"dryRun\":true,\"created\":false,\"appId\":${app_id},\"name\":${json_string(name)},\"installPath\":${json_string(install_dir)}}"
+        return success(
+            json, command, data,
+            "Dry run: would create ${name} (app ${app_id}) at ${install_dir}.",
+        )
+    }
+    let app_data = match app_data_or_none(context) {
+        .Some(dir) => dir.clone()
+        .None => return instances_unavailable(json, command, context)
+    }
+    let outcome = bluestar.services.import_instance.import_candidates(
+        app_data,
+        context.separator,
+        [bluestar.services.import_instance.ImportCandidate {
+            name: name.clone(),
+            app_id: app_id,
+            install_path: install_dir.clone(),
+            origin_code: 0,
+            status_code: 0,
+        }],
+        context.now_unix,
+    )
+    if outcome.created.len() == 0 {
+        return failure(json, command, outcome.code, outcome.notice, "null")
+    }
+    let created = outcome.created[0].clone()
+    let data = "{\"dryRun\":false,\"created\":true,\"existing\":false,\"instance\":${instance_summary_json(created)}}"
+    success(
+        json, command, data,
+        "Created ${created.name} (${created.id}). Download it from the GUI catalog flow or 'downloads start' once depots are resolved.",
+    )
+}
+
+/// `instances update <ref> [--name] [--launch-args] [--exe]
+/// [--dry-run]`: byte-preserving field patches on instance.json.
+priv fn instances_update_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "instances update"
+    let options = parse_options(tail)
+    let resolved = resolve_or_failure(
+        json, command, available_instances(context) ?? [], options)
+    if resolved.record is .None {
+        if available_instances(context) is .None {
+            return instances_unavailable(json, command, context)
+        }
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let fields: Vec<(str, str)> = []
+    let changed: Vec<str> = []
+    if option_value(options, "name") is .Some(name) {
+        if name.trim().len() == 0 {
+            return failure(
+                json, command, "invalid_argument",
+                "--name must not be empty.", "null",
+            )
+        }
+        fields.push(("name", json_string(name.trim())))
+        changed.push("name")
+        instance.name = name.trim().clone()
+    }
+    if option_value(options, "launch-args") is .Some(args) {
+        fields.push(("launchArguments", json_string(args)))
+        changed.push("launchArguments")
+        instance.launch_arguments = .Some(args.clone())
+    }
+    if option_value(options, "exe") is .Some(exe) {
+        fields.push(("executablePath", json_string(exe.trim())))
+        changed.push("executablePath")
+        instance.executable_path = .Some(exe.trim().clone())
+    }
+    if fields.len() == 0 {
+        return failure(
+            json, command, "missing_option",
+            "instances update needs --name, --launch-args or --exe.",
+            "null",
+        )
+    }
+    let dry_run = has_flag(options, "dry-run")
+    if dry_run {
+        let data = "{\"dryRun\":true,\"updated\":false,\"changed\":${json_string_array(changed)},\"instance\":${instance_summary_json(instance)}}"
+        return success(
+            json, command, data,
+            "Dry run: would update ${std.text.join(changed, ", ")} on ${instance.name}.",
+        )
+    }
+    fields.push(updated_at_field(context))
+    let persisted = persist_instance_fields(context, instance, fields)
+    if !persisted.persisted {
+        return failure(json, command, "error", persisted.note, "null")
+    }
+    let data = "{\"dryRun\":false,\"updated\":true,\"changed\":${json_string_array(changed)},\"instance\":${instance_detail_json(instance)}}"
+    success(json, command, data, "Updated ${instance.name}.")
+}
+
+// ---------------------------------------------------------------------
+// Catalog online/local remainder
+// ---------------------------------------------------------------------
+
+priv fn catalog_app_id_arg(
+    json: bool,
+    command: str,
+    options: ParsedOptions,
+) -> Option<u64> {
+    if options.positional.len() == 0 {
+        return .None
+    }
+    let text = std.text.join(options.positional, " ")
+    match parse_i64_text(text.trim()) {
+        .Some(n) => if n > 0 { .Some(n.to_u64()) } else { .None }
+        .None => .None
+    }
+}
+
+/// `catalog suggest <term...>`: title suggestions from the local
+/// catalog (same offline divergence as `catalog search`).
+priv fn catalog_suggest_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "catalog suggest"
+    let options = parse_options(tail)
+    let term = std.text.join(options.positional, " ")
+    if term.trim().len() == 0 {
+        return failure(
+            json, command, "missing_argument",
+            "catalog suggest needs a term.", "null",
+        )
+    }
+    let path = match catalog_path_or_failure(json, command, context) {
+        .Some(value) => value.clone()
+        .None => return catalog_unavailable(json, command)
+    }
+    match (try bluestar.catalog.search_candidates(path, term, 10)) {
+        .Err(error) => catalog_error_outcome(json, command, error)
+        .Ok(apps) => {
+            let items: Vec<str> = []
+            let lines: Vec<str> = []
+            for app in apps {
+                items.push(
+                    "{\"appId\":${app.app_id},\"name\":${json_string(app.name)}}")
+                lines.push("${app.app_id}  ${app.name}")
+            }
+            let data = "{\"term\":${json_string(term)},\"count\":${apps.len()},\"suggestions\":[${std.text.join(items, ",")}]}"
+            let human = if lines.len() == 0 {
+                "No suggestions for '${term}'."
+            } else {
+                std.text.join(lines, "\n")
+            }
+            success(json, command, data, human)
+        }
+    }
+}
+
+/// `catalog metadata <appId>`: local catalog detail enriched with
+/// live Steam appdetails when reachable; `source` says which.
+priv fn catalog_metadata_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs, http.Client } {
+    let command = "catalog metadata"
+    let options = parse_options(tail)
+    let app_id = match catalog_app_id_arg(json, command, options) {
+        .Some(value) => value
+        .None => return failure(
+            json, command, "invalid_argument",
+            "catalog metadata needs a numeric appId.", "null",
+        )
+    }
+    let local: Option<bluestar.catalog.CatalogApp> = .None
+    if context.catalog_path is .Some(path) {
+        match (try bluestar.catalog.get_by_app_id(path, app_id)) {
+            .Ok(found) => local = found
+            .Err(_) => {}
+        }
+    }
+    let load = bluestar.services.explore_online.fetch_app_details(app_id)
+    let details = load.details ?? bluestar.downloads.ingest_http.AppDetails {
+        app_id: app_id, success: false, name: "", developers: [],
+        publishers: [], short_description: "", header_image: "",
+        dlc_ids: [], categories: [], genres: [],
+    }
+    if local is .None && load.error.len() > 0 {
+        return failure(
+            json, command, "not_found",
+            "No catalog app ${app_id} and Steam appdetails failed: ${load.error}",
+            "null",
+        )
+    }
+    let name = if details.name.len() > 0 {
+        details.name.clone()
+    } else if local is .Some(app) {
+        app.name.clone()
+    } else {
+        "App ${app_id}"
+    }
+    let local_json = match local {
+        .Some(app) => catalog_detail_json(app)
+        .None => "null"
+    }
+    let data = "{\"appId\":${app_id},\"name\":${json_string(name)},\"source\":${json_string(if load.error.len() == 0 { "steam+local" } else { "local" })},\"developers\":${json_string_array(details.developers)},\"publishers\":${json_string_array(details.publishers)},\"shortDescription\":${json_string(details.short_description)},\"headerImage\":${json_string(details.header_image)},\"genres\":${json_string_array(details.genres)},\"categories\":${json_string_array(details.categories)},\"dlcCount\":${details.dlc_ids.len()},\"local\":${local_json}}"
+    success(
+        json, command, data,
+        "${name} (${app_id})${if details.developers.len() > 0 { " by ${std.text.join(details.developers, ", ")}" } else { "" }}",
+    )
+}
+
+/// `catalog dlc <appId>`: DLC ids from Steam appdetails, names
+/// resolved from the local catalog when present.
+priv fn catalog_dlc_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs, http.Client } {
+    let command = "catalog dlc"
+    let options = parse_options(tail)
+    let app_id = match catalog_app_id_arg(json, command, options) {
+        .Some(value) => value
+        .None => return failure(
+            json, command, "invalid_argument",
+            "catalog dlc needs a numeric appId.", "null",
+        )
+    }
+    let load = bluestar.services.explore_online.fetch_app_details(app_id)
+    if load.error.len() > 0 || load.details is .None {
+        return failure(
+            json, command, "offline",
+            if load.error.len() > 0 { load.error } else { "Steam appdetails unavailable." },
+            "null",
+        )
+    }
+    let details = load.details ?? bluestar.downloads.ingest_http.AppDetails {
+        app_id: app_id, success: false, name: "", developers: [],
+        publishers: [], short_description: "", header_image: "",
+        dlc_ids: [], categories: [], genres: [],
+    }
+    let items: Vec<str> = []
+    let lines: Vec<str> = []
+    for dlc_id in details.dlc_ids {
+        let name: Option<str> = .None
+        if context.catalog_path is .Some(path) {
+            match (try bluestar.catalog.get_by_app_id(path, dlc_id)) {
+                .Ok(.Some(app)) => name = .Some(app.name.clone())
+                _ => {}
+            }
+        }
+        items.push(
+            "{\"appId\":${dlc_id},\"name\":${opt_json_string(name)}}")
+        lines.push("${dlc_id}  ${name ?? ""}")
+    }
+    let data = "{\"appId\":${app_id},\"count\":${items.len()},\"dlcs\":[${std.text.join(items, ",")}]}"
+    let human = if lines.len() == 0 {
+        "No DLCs for app ${app_id}."
+    } else {
+        std.text.join(lines, "\n")
+    }
+    success(json, command, data, human)
+}
+
+/// `catalog events`: current featured Steam store sections.
+priv fn catalog_events_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { http.Client } {
+    let command = "catalog events"
+    let _ = tail
+    let _ = context
+    let sections = bluestar.services.catalog_online.fetch_store_events()
+    if sections.len() == 0 {
+        return failure(
+            json, command, "offline",
+            "Steam store events could not be fetched.", "null",
+        )
+    }
+    let section_items: Vec<str> = []
+    let lines: Vec<str> = []
+    for section in sections {
+        let items: Vec<str> = []
+        for item in section.items {
+            items.push(
+                "{\"appId\":${item.app_id},\"name\":${json_string(item.name)},\"discountPercent\":${item.discount_percent},\"finalPriceCents\":${item.final_price_cents},\"currency\":${json_string(item.currency)}}")
+        }
+        section_items.push(
+            "{\"id\":${json_string(section.id)},\"name\":${json_string(section.name)},\"count\":${section.items.len()},\"items\":[${std.text.join(items, ",")}]}")
+        lines.push("${section.name}: ${section.items.len()} item(s)")
+    }
+    let data = "{\"count\":${sections.len()},\"sections\":[${std.text.join(section_items, ",")}]}"
+    success(json, command, data, std.text.join(lines, "\n"))
+}
+
+/// `catalog tags [--group <text>]`: local tag counts joined with
+/// Steam's tag dictionary; `--group` filters names containing the
+/// text (the local schema stores no group taxonomy).
+priv fn catalog_tags_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs, http.Client } {
+    let command = "catalog tags"
+    let options = parse_options(tail)
+    let path = match catalog_path_or_failure(json, command, context) {
+        .Some(value) => value.clone()
+        .None => return catalog_unavailable(json, command)
+    }
+    let counts = match (try bluestar.catalog.all_tag_counts(path)) {
+        .Ok(value) => value
+        .Err(error) => return catalog_error_outcome(json, command, error)
+    }
+    let names = bluestar.services.catalog_online.fetch_tag_names()
+    let group = option_value(options, "group") ?? ""
+    let items: Vec<str> = []
+    let lines: Vec<str> = []
+    for count in counts {
+        let name: Option<str> = .None
+        for tag in names {
+            if tag.tag_id == count.tag_id {
+                name = .Some(tag.name.clone())
+                break
+            }
+        }
+        if group.len() > 0 {
+            let haystack = std.text.ascii_lower_str(name ?? "")
+            if !haystack.contains(std.text.ascii_lower_str(group)) {
+                continue
+            }
+        }
+        items.push(
+            "{\"tagId\":${count.tag_id},\"name\":${opt_json_string(name)},\"count\":${count.count}}")
+        lines.push("${count.tag_id}  ${name ?? "(unknown)"}  (${count.count})")
+        if items.len() >= 200 {
+            break
+        }
+    }
+    let data = "{\"count\":${items.len()},\"totalTags\":${counts.len()},\"namesResolved\":${names.len() > 0},\"tags\":[${std.text.join(items, ",")}]}"
+    let human = if lines.len() == 0 {
+        "No tags in the local catalog."
+    } else {
+        std.text.join(lines, "\n")
+    }
+    success(json, command, data, human)
+}
+
+// ---------------------------------------------------------------------
+// ReFix
+// ---------------------------------------------------------------------
+
+priv fn refix_release_json(
+    release: bluestar.downloads.ingest_http.Release,
+) -> str {
+    let assets: Vec<str> = []
+    for asset in release.assets {
+        assets.push(
+            "{\"name\":${json_string(asset.name)},\"sizeBytes\":${asset.size_bytes},\"downloadUrl\":${json_string(asset.download_url)}}")
+    }
+    "{\"tag\":${json_string(release.tag)},\"version\":${json_string(release.version)},\"prerelease\":${release.prerelease},\"assets\":[${std.text.join(assets, ",")}]}"
+}
+
+/// `refix show <ref>`: ReFix.ini configuration of the instance
+/// plus the recorded emulator version. Secret-looking values
+/// (SteamID) are reported as configured, never printed.
+priv fn refix_show_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "refix show"
+    let options = parse_options(tail)
+    let resolved = resolve_or_failure(
+        json, command, available_instances(context) ?? [], options)
+    if resolved.record is .None {
+        if available_instances(context) is .None {
+            return instances_unavailable(json, command, context)
+        }
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let ini_path = join_sep(context, instance.install_path, "ReFix.ini")
+    let read: Option<str> = try { std.sys.Fs.read_text(ini_path)? }
+    let entries: Vec<str> = []
+    let lines: Vec<str> = []
+    if read is .Some(text) {
+        let doc = bluestar.core.ini.parse(text)
+        let section = ""
+        for line in doc.lines {
+            let trimmed = line.trim()
+            if trimmed.starts_with("[") && trimmed.contains("]") {
+                let close = trimmed.find("]") ?? 0
+                if close > 1 {
+                    section = trimmed[1..close].trim().clone()
+                }
+                continue
+            }
+            if trimmed.len() == 0
+                || trimmed.starts_with(";")
+                || trimmed.starts_with("#") {
+                continue
+            }
+            let eq: Option<u64> = try { .Some(trimmed.find("=")?) } catch { std.NotFound { .. } => .None }
+            if eq is .None {
+                continue
+            }
+            let at = eq ?? 0
+            let key = trimmed[0..at].trim().clone()
+            let value = trimmed[at + 1..trimmed.len()].trim().clone()
+            if key.len() == 0 {
+                continue
+            }
+            let shown = if std.text.ascii_lower_str(key).contains("steamid")
+                && value.len() > 0 {
+                "(configured)"
+            } else {
+                value.clone()
+            }
+            entries.push(
+                "{\"section\":${json_string(section)},\"key\":${json_string(key)},\"value\":${json_string(shown)}}")
+            lines.push("[${section}] ${key} = ${shown}")
+        }
+    }
+    let data = "{\"instance\":${instance_summary_json(instance)},\"emulatorEnabled\":${instance.emulator_enabled},\"emulatorId\":${opt_json_string(instance.emulator_id)},\"installedEmulatorVersion\":${opt_json_string(instance.installed_emulator_version)},\"iniPath\":${json_string(ini_path)},\"iniPresent\":${read is .Some(_)},\"entries\":[${std.text.join(entries, ",")}]}"
+    let human = if read is .None {
+        "No ReFix.ini in ${instance.install_path}."
+    } else if lines.len() == 0 {
+        "ReFix.ini present but empty."
+    } else {
+        std.text.join(lines, "\n")
+    }
+    success(json, command, data, human)
+}
+
+/// `refix check-update`: provisioned suite version vs latest
+/// Coronitaa/ReFix release.
+priv fn refix_check_update_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs, http.Client } {
+    let command = "refix check-update"
+    let _ = tail
+    let installed: Option<str> = match app_data_or_none(context) {
+        .Some(dir) => bluestar.services.fresh_install.installed_refix_version(
+            dir, context.separator)
+        .None => .None
+    }
+    let latest = bluestar.services.fresh_install.fetch_latest_release(
+        "Coronitaa/ReFix")
+    if latest is .None {
+        return failure(
+            json, command, "offline",
+            "Latest ReFix release could not be fetched.", "null",
+        )
+    }
+    let release = latest ?? bluestar.downloads.ingest_http.Release {
+        tag: "", version: "", body: "", prerelease: false,
+        draft: false, assets: [],
+    }
+    let update_available = match installed {
+        .Some(version) => version != release.tag
+            && version != release.version
+        .None => true
+    }
+    let data = "{\"installedVersion\":${opt_json_string(installed)},\"latest\":${refix_release_json(release)},\"updateAvailable\":${update_available}}"
+    success(
+        json, command, data,
+        "ReFix installed: ${installed ?? "(not provisioned)"}; latest: ${release.tag}${if update_available { " (update available)" } else { "" }}",
+    )
+}
+
+/// `refix releases`: published Coronitaa/ReFix releases.
+priv fn refix_releases_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { http.Client } {
+    let command = "refix releases"
+    let _ = tail
+    let _ = context
+    let releases = bluestar.services.fresh_install.fetch_releases(
+        "Coronitaa/ReFix")
+    if releases.len() == 0 {
+        return failure(
+            json, command, "offline",
+            "ReFix releases could not be fetched.", "null",
+        )
+    }
+    let items: Vec<str> = []
+    let lines: Vec<str> = []
+    for release in releases {
+        items.push(refix_release_json(release))
+        lines.push(
+            "${release.tag}${if release.prerelease { " (prerelease)" } else { "" }}")
+    }
+    let data = "{\"count\":${releases.len()},\"releases\":[${std.text.join(items, ",")}]}"
+    success(json, command, data, std.text.join(lines, "\n"))
+}
+
+/// `refix update-outdated --yes [--dry-run]`: refreshes the suite
+/// payload, then redeploys every instance whose recorded emulator
+/// version differs from the latest release. Without `--yes` it
+/// lists them and stops (confirmation_required), like .NET.
+priv fn refix_update_outdated_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs, http.Client } {
+    let command = "refix update-outdated"
+    let options = parse_options(tail)
+    let dry_run = has_flag(options, "dry-run")
+    let latest = bluestar.services.fresh_install.fetch_latest_release(
+        "Coronitaa/ReFix")
+    if latest is .None {
+        return failure(
+            json, command, "offline",
+            "Latest ReFix release could not be fetched.", "null",
+        )
+    }
+    let release = latest ?? bluestar.downloads.ingest_http.Release {
+        tag: "", version: "", body: "", prerelease: false,
+        draft: false, assets: [],
+    }
+    let available = available_instances(context)
+    if available is .None {
+        return instances_unavailable(json, command, context)
+    }
+    let outdated: Vec<bluestar.storage.GameInstanceRecord> = []
+    for instance in available ?? [] {
+        if !instance.emulator_enabled {
+            continue
+        }
+        let version = instance.installed_emulator_version ?? ""
+        if version != release.tag && version != release.version {
+            outdated.push(instance.clone())
+        }
+    }
+    let items: Vec<str> = []
+    for instance in outdated {
+        items.push(instance_summary_json(instance))
+    }
+    if outdated.len() == 0 {
+        let data = "{\"dryRun\":${dry_run},\"latest\":${json_string(release.tag)},\"count\":0,\"updated\":[],\"outdated\":[]}"
+        return success(
+            json, command, data,
+            "Every ReFix instance is on ${release.tag}.",
+        )
+    }
+    if dry_run {
+        let data = "{\"dryRun\":true,\"latest\":${json_string(release.tag)},\"count\":${outdated.len()},\"updated\":[],\"outdated\":[${std.text.join(items, ",")}]}"
+        return success(
+            json, command, data,
+            "Dry run: ${outdated.len()} instance(s) would update to ${release.tag}.",
+        )
+    }
+    if !has_flag(options, "yes") {
+        return failure(
+            json, command, "confirmation_required",
+            "${outdated.len()} instance(s) run an old ReFix. Re-run with --yes to update them to ${release.tag}, or --dry-run to preview.",
+            "{\"count\":${outdated.len()},\"outdated\":[${std.text.join(items, ",")}]}",
+        )
+    }
+    let app_data = match app_data_or_none(context) {
+        .Some(dir) => dir.clone()
+        .None => return instances_unavailable(json, command, context)
+    }
+    let refreshed = bluestar.services.fresh_install.refresh_refix(
+        app_data, context.separator, context.now_unix)
+    if !refreshed.ok {
+        return failure(json, command, refreshed.code, refreshed.message, "null")
+    }
+    let deploy_context = context.clone()
+    deploy_context.emulator_payload_root = .Some(refreshed.root.clone())
+    let updated: Vec<str> = []
+    let failures: Vec<str> = []
+    for instance in outdated {
+        let option_id = instance.emulator_id ?? "refix_valve"
+        let outcome = emulator_deploy_outcome(
+            true,
+            [instance.id.clone(), "--option", option_id.clone()],
+            deploy_context,
+        )
+        if outcome.exit_code == 0 {
+            updated.push(instance_summary_json(instance))
+            let _ = persist_instance_fields(
+                context,
+                instance,
+                [
+                    ("installedEmulatorVersion", json_string(release.tag)),
+                    updated_at_field(context),
+                ],
+            )
+        } else {
+            failures.push(
+                "{\"instance\":${instance_summary_json(instance)},\"error\":${json_string(outcome.stderr)}}")
+        }
+    }
+    let data = "{\"dryRun\":false,\"latest\":${json_string(release.tag)},\"count\":${outdated.len()},\"updated\":[${std.text.join(updated, ",")}],\"failures\":[${std.text.join(failures, ",")}]}"
+    if failures.len() > 0 && updated.len() == 0 {
+        return failure(
+            json, command, "error",
+            "No instance could be updated to ${release.tag}.", data,
+        )
+    }
+    success(
+        json, command, data,
+        "Updated ${updated.len()} instance(s) to ReFix ${release.tag}${if failures.len() > 0 { "; ${failures.len()} failed" } else { "" }}.",
+    )
+}
+
+// ---------------------------------------------------------------------
+// Modpacks + online mods parity (GUI browser surface in CLI)
+// ---------------------------------------------------------------------
+
+priv fn host_mods_config_for(
+    context: Context,
+    options: ParsedOptions,
+) -> bluestar.services.host_mods.HostModsConfig {
+    let cache_root = match app_data_or_none(context) {
+        .Some(dir) => join_sep(context, dir, "cache")
+        .None => "cache"
+    }
+    let config = bluestar.services.host_mods.host_mods_config(cache_root)
+    config.curseforge_api_key = context.curseforge_api_key.clone()
+    config.nexus_api_key = context.nexus_api_key.clone()
+    config.steam_api_key = context.steam_api_key.clone()
+    config.allow_low_confidence = has_flag(options, "allow-low-confidence")
+    if option_value(options, "sort") is .Some(sort) {
+        config.sort_by = sort.clone()
+    }
+    config.tag = option_value(options, "tag")
+    config.category = option_value(options, "category")
+    if option_value(options, "limit") is .Some(text) {
+        match parse_i64_text(text) {
+            .Some(n) => if n > 0 && n <= 200 {
+                config.page_size = n.to_u64()
+            }
+            .None => {}
+        }
+    }
+    move config
+}
+
+priv fn browser_result_json(
+    result: bluestar.services.host_mods.BrowserResult,
+) -> str {
+    "{\"provider\":${json_string(result.provider)},\"id\":${json_string(result.id)},\"name\":${json_string(result.name)},\"author\":${json_string(result.author)},\"version\":${json_string(result.version)},\"downloads\":${result.downloads},\"description\":${json_string(truncate_text(result.description, 200))},\"pageUrl\":${json_string(result.page_url)}}"
+}
+
+priv fn browser_install_outcome(
+    json: bool,
+    command: str,
+    context: Context,
+    instance: bluestar.storage.GameInstanceRecord,
+    outcome: bluestar.services.host_mods.BrowserInstallOutcome,
+) -> Outcome {
+    if !outcome.ok {
+        if outcome.code == "blu_required" {
+            return blu_required_failure(json, command, context, outcome.message)
+        }
+        return failure(json, command, outcome.code, outcome.message, "null")
+    }
+    let data = "{\"installed\":true,\"provider\":${json_string(outcome.provider)},\"installRef\":${json_string(outcome.install_ref)},\"modId\":${json_string(outcome.mod_id)},\"modName\":${json_string(outcome.mod_name)},\"confidence\":${json_string(outcome.confidence)},\"updated\":${outcome.updated},\"instance\":${instance_summary_json(instance)}}"
+    success(
+        json, command, data,
+        "${if outcome.updated { "Updated" } else { "Installed" }} ${outcome.mod_name} on ${instance.name}.",
+    )
+}
+
+/// `mods search <ref> [query...] --provider <id> [--page <n>]
+/// [--sort] [--tag] [--category] [--limit]`: unified browser
+/// search (thunderstore|curseforge|nexus|workshop), the GUI
+/// surface. Without `--provider` the legacy Thunderstore shape
+/// above stays in charge.
+priv fn mods_search_provider_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+    provider: str,
+) -> Outcome needs { http.Client, std.sys.Fs } {
+    let command = "mods search"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(
+            json, command, "usage",
+            "mods search needs an instance ref.", "null",
+        )
+    }
+    let resolved = mods_gate_and_resolve(
+        json, command, context, options.positional[0].clone())
+    if resolved.record is .None {
+        return mods_resolved_failure(json, command, context, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let query_parts: Vec<str> = []
+    for i in 1..options.positional.len() {
+        query_parts.push(options.positional[i].clone())
+    }
+    let page: u64 = match option_value(options, "page") {
+        .Some(text) => match parse_i64_text(text) {
+            .Some(n) => if n > 0 { n.to_u64() } else { 1 }
+            .None => 1
+        }
+        .None => 1
+    }
+    let outcome = bluestar.services.host_mods.browser_search(
+        context.blu_membership,
+        provider,
+        std.text.join(query_parts, " "),
+        page,
+        instance.app_id,
+        instance.name,
+        host_mods_config_for(context, options),
+    )
+    if !outcome.ok {
+        if outcome.code == "blu_required" {
+            return blu_required_failure(json, command, context, outcome.message)
+        }
+        return failure(json, command, outcome.code, outcome.message, "null")
+    }
+    let items: Vec<str> = []
+    let lines: Vec<str> = []
+    for result in outcome.results {
+        items.push(browser_result_json(result))
+        lines.push("${result.id}  ${result.name}  (${result.downloads} downloads)")
+    }
+    let data = "{\"provider\":${json_string(provider)},\"instance\":${instance_summary_json(instance)},\"page\":${page},\"hasMore\":${outcome.has_more},\"total\":${outcome.total},\"count\":${outcome.results.len()},\"results\":[${std.text.join(items, ",")}]}"
+    let human = if lines.len() == 0 {
+        "No mods found."
+    } else {
+        std.text.join(lines, "\n")
+    }
+    success(json, command, data, human)
+}
+
+/// `mods install-online <ref> --provider <id> --ref <installRef>
+/// [--file-id] [--name] [--version] [--page-url] [--author]
+/// [--dry-run] [--allow-low-confidence]` (BLU): install/update a
+/// browser result, same service the GUI host runs.
+priv fn mods_install_online_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { http.Client, std.sys.Fs } {
+    let command = "mods install-online"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(
+            json, command, "missing_argument",
+            "mods install-online needs an instance ref.", "null",
+        )
+    }
+    let provider = option_value(options, "provider") ?? ""
+    let install_ref = option_value(options, "ref") ?? ""
+    if provider.len() == 0 || install_ref.len() == 0 {
+        return failure(
+            json, command, "missing_option",
+            "mods install-online needs --provider <id> and --ref <installRef> (see 'mods search --provider').",
+            "null",
+        )
+    }
+    let resolved = mods_gate_and_resolve(
+        json, command, context, std.text.join(options.positional, " "))
+    if resolved.record is .None {
+        return mods_resolved_failure(json, command, context, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    if has_flag(options, "dry-run") {
+        let data = "{\"dryRun\":true,\"installed\":false,\"provider\":${json_string(provider)},\"installRef\":${json_string(install_ref)},\"instance\":${instance_summary_json(instance)}}"
+        return success(
+            json, command, data,
+            "Dry run: would install ${install_ref} (${provider}) on ${instance.name}.",
+        )
+    }
+    let outcome = bluestar.services.host_mods.browser_install(
+        mods_context(context, instance),
+        host_mods_config_for(context, options),
+        bluestar.services.host_mods.BrowserInstallRequest {
+            provider: provider.clone(),
+            install_ref: install_ref.clone(),
+            file_id: option_value(options, "file-id") ?? "",
+            name: option_value(options, "name") ?? "",
+            version: option_value(options, "version") ?? "",
+            page_url: option_value(options, "page-url") ?? "",
+            author: option_value(options, "author") ?? "",
+            app_id: instance.app_id,
+            game_name: instance.name.clone(),
+        },
+    )
+    browser_install_outcome(json, command, context, instance, outcome)
+}
+
+/// `mods manual <ref> --provider nexus|workshop [id-or-url]`
+/// (BLU): manual download. A Nexus `nxm://` link carries a token,
+/// so it is read from stdin or `BLUESTAR_NXM_LINK`, never argv.
+priv fn mods_manual_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { http.Client, std.sys.Fs, std.sys.Stdio } {
+    let command = "mods manual"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(
+            json, command, "missing_argument",
+            "mods manual needs an instance ref.", "null",
+        )
+    }
+    let provider = option_value(options, "provider") ?? ""
+    if provider.len() == 0 {
+        return failure(
+            json, command, "missing_option",
+            "mods manual needs --provider nexus|workshop.", "null",
+        )
+    }
+    let resolved = mods_gate_and_resolve(
+        json, command, context, options.positional[0].clone())
+    if resolved.record is .None {
+        return mods_resolved_failure(json, command, context, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let input: str = ""
+    if options.positional.len() > 1 {
+        input = options.positional[1].clone()
+    }
+    if input.len() == 0 {
+        input = context.nxm_link_env.clone() ?? ""
+    }
+    if input.trim().len() == 0 && !std.sys.Stdio.is_tty(0) {
+        let bytes = match (try std.sys.Stdio.read_all_bytes(65536)) {
+            .Ok(value) => value
+            .Err(_) => std.bytes.Bytes.new()
+        }
+        input = (bytes.to_str() ?? "").trim().clone()
+    }
+    if input.trim().len() == 0 {
+        return failure(
+            json, command, "usage",
+            "Pipe the nxm link via stdin or set BLUESTAR_NXM_LINK (links carry a token and are never accepted as arguments); Workshop takes a published file id or URL argument.",
+            "null",
+        )
+    }
+    let outcome = bluestar.services.host_mods.manual_download(
+        mods_context(context, instance),
+        host_mods_config_for(context, options),
+        provider,
+        input.trim(),
+        instance.app_id,
+    )
+    browser_install_outcome(json, command, context, instance, outcome)
+}
+
+priv fn modpacks_root(
+    context: Context,
+    instance: bluestar.storage.GameInstanceRecord,
+) -> str {
+    path_join(context, [
+        app_data_or_none(context) ?? "",
+        "instances",
+        instance.id.clone(),
+        "modpacks",
+    ])
+}
+
+priv fn modpack_json(
+    pack: bluestar.services.mods_online.Modpack,
+    active: bool,
+) -> str {
+    let entries: Vec<str> = []
+    for entry in pack.mods {
+        entries.push(
+            "{\"id\":${json_string(entry.id)},\"name\":${json_string(entry.name)},\"version\":${opt_json_string(entry.version)}}")
+    }
+    "{\"name\":${json_string(pack.name)},\"createdAt\":${json_string(pack.created_at)},\"iconPath\":${opt_json_string(pack.icon_path)},\"active\":${active},\"modCount\":${pack.mods.len()},\"mods\":[${std.text.join(entries, ",")}]}"
+}
+
+/// Shared modpack gate+resolve: BLU first (service re-gates),
+/// then the instance ref (first positional).
+priv fn modpack_resolve(
+    json: bool,
+    command: str,
+    context: Context,
+    options: ParsedOptions,
+) -> ResolvedInstance {
+    if options.positional.len() == 0 {
+        let gated = mods_gate_and_resolve(json, command, context, "")
+        if gated.error_code == "blu_required" {
+            return gated
+        }
+        return ResolvedInstance {
+            record: .None,
+            error_code: "missing_argument",
+            error_message: "Missing instance ref.",
+            candidates: [],
+        }
+    }
+    mods_gate_and_resolve(json, command, context, options.positional[0].clone())
+}
+
+/// `modpack list <ref>` (BLU).
+priv fn modpack_list_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "modpack list"
+    let options = parse_options(tail)
+    let resolved = modpack_resolve(json, command, context, options)
+    if resolved.record is .None {
+        return mods_resolved_failure(json, command, context, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let root = modpacks_root(context, instance)
+    let names = match (try bluestar.services.mods_online.list_modpacks(
+        context.blu_membership, root)) {
+        .Ok(value) => value
+        .Err(error) => return mods_error_outcome(json, command, context, error)
+    }
+    let active = match (try bluestar.services.mods_online.active_modpack(
+        context.blu_membership, context.separator, root)) {
+        .Ok(value) => value
+        .Err(_) => Option<str>.None
+    }
+    let items: Vec<str> = []
+    let lines: Vec<str> = []
+    for name in names {
+        let is_active = active is .Some(current) && current == name
+        match (try bluestar.services.mods_online.load_modpack(
+            context.blu_membership, context.separator, root, name)) {
+            .Ok(pack) => items.push(modpack_json(pack, is_active))
+            .Err(_) => items.push(
+                "{\"name\":${json_string(name)},\"active\":${is_active},\"modCount\":0,\"mods\":[]}")
+        }
+        lines.push("${name}${if is_active { "  (active)" } else { "" }}")
+    }
+    let data = "{\"instance\":${instance_summary_json(instance)},\"active\":${opt_json_string(active)},\"count\":${names.len()},\"modpacks\":[${std.text.join(items, ",")}]}"
+    let human = if lines.len() == 0 {
+        "No modpacks for ${instance.name}."
+    } else {
+        std.text.join(lines, "\n")
+    }
+    success(json, command, data, human)
+}
+
+/// `modpack create <ref> --name <n> [--mods id,id] [--dry-run]`
+/// (BLU): without `--mods`, captures the currently enabled mods,
+/// like the GUI draft preselection.
+priv fn modpack_create_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "modpack create"
+    let options = parse_options(tail)
+    let name = match option_value(options, "name") {
+        .Some(value) => value.trim().clone()
+        .None => ""
+    }
+    if name.len() == 0 {
+        return failure(
+            json, command, "missing_option",
+            "modpack create needs --name <n>.", "null",
+        )
+    }
+    let resolved = modpack_resolve(json, command, context, options)
+    if resolved.record is .None {
+        return mods_resolved_failure(json, command, context, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let entries = match (try bluestar.services.mods.list_mods(
+        mods_context(context, instance))) {
+        .Ok(value) => value
+        .Err(error) => return mods_error_outcome(json, command, context, error)
+    }
+    let wanted: Vec<str> = []
+    if option_value(options, "mods") is .Some(text) {
+        for part in text.split(",") {
+            if part.trim().len() > 0 {
+                wanted.push(part.trim().clone())
+            }
+        }
+    }
+    let pack_mods: Vec<bluestar.services.mods_online.ModpackEntry> = []
+    for entry in entries {
+        let include = if wanted.len() > 0 {
+            wanted.contains(entry.id)
+        } else {
+            entry.is_enabled
+        }
+        if include {
+            pack_mods.push(bluestar.services.mods_online.ModpackEntry {
+                id: entry.id.clone(),
+                name: entry.name.clone(),
+                version: entry.version.clone(),
+                is_enabled: entry.is_enabled,
+            })
+        }
+    }
+    if wanted.len() > 0 && pack_mods.len() != wanted.len() {
+        return failure(
+            json, command, "not_found",
+            "Some --mods ids are not installed on ${instance.name}.",
+            "null",
+        )
+    }
+    if pack_mods.len() == 0 {
+        return failure(
+            json, command, "invalid_argument",
+            "A modpack needs at least one mod (enable mods first or pass --mods).",
+            "null",
+        )
+    }
+    let pack = bluestar.services.mods_online.Modpack {
+        name: name.clone(),
+        created_at: bluestar.storage.timestamp_from_unix_utc(context.now_unix),
+        icon_path: .None,
+        mods: pack_mods,
+    }
+    if has_flag(options, "dry-run") {
+        let data = "{\"dryRun\":true,\"created\":false,\"modpack\":${modpack_json(pack, false)},\"instance\":${instance_summary_json(instance)}}"
+        return success(
+            json, command, data,
+            "Dry run: would create modpack ${name} with ${pack.mods.len()} mod(s).",
+        )
+    }
+    match (try bluestar.services.mods_online.save_modpack(
+        context.blu_membership,
+        context.separator,
+        modpacks_root(context, instance),
+        pack,
+    )) {
+        .Ok(_) => {}
+        .Err(error) => return mods_error_outcome(json, command, context, error)
+    }
+    let data = "{\"dryRun\":false,\"created\":true,\"modpack\":${modpack_json(pack, false)},\"instance\":${instance_summary_json(instance)}}"
+    success(
+        json, command, data,
+        "Created modpack ${name} with ${pack.mods.len()} mod(s).",
+    )
+}
+
+priv fn name_parts(options: ParsedOptions) -> Vec<str> {
+    let parts: Vec<str> = []
+    for i in 1..options.positional.len() {
+        parts.push(options.positional[i].clone())
+    }
+    move parts
+}
+
+/// `modpack apply|default|delete <ref> [name] [--yes] [--dry-run]`
+/// (BLU): apply toggles managed mods to the pack; default only
+/// clears the active marker; delete needs --yes.
+priv fn modpack_action_outcome(
+    json: bool,
+    verb: str,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "modpack ${verb}"
+    let options = parse_options(tail)
+    let resolved = modpack_resolve(json, command, context, options)
+    if resolved.record is .None {
+        return mods_resolved_failure(json, command, context, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let root = modpacks_root(context, instance)
+    let dry_run = has_flag(options, "dry-run")
+    if verb == "default" {
+        if dry_run {
+            let data = "{\"dryRun\":true,\"active\":null,\"instance\":${instance_summary_json(instance)}}"
+            return success(
+                json, command, data,
+                "Dry run: would clear the active modpack on ${instance.name}.",
+            )
+        }
+        match (try bluestar.services.mods_online.set_active_modpack(
+            context.blu_membership, context.separator, root, .None)) {
+            .Ok(_) => {}
+            .Err(error) => return mods_error_outcome(
+                json, command, context, error)
+        }
+        let data = "{\"dryRun\":false,\"active\":null,\"instance\":${instance_summary_json(instance)}}"
+        return success(
+            json, command, data,
+            "Active modpack cleared on ${instance.name}.",
+        )
+    }
+    let name = if options.positional.len() > 1 {
+        std.text.join(name_parts(options), " ")
+    } else {
+        option_value(options, "name") ?? ""
+    }
+    if name.trim().len() == 0 {
+        return failure(
+            json, command, "missing_argument",
+            "modpack ${verb} needs a modpack name.", "null",
+        )
+    }
+    if verb == "delete" {
+        if !dry_run && !has_flag(options, "yes") {
+            return confirmation_failure(
+                json, command, "delete modpack ${name}")
+        }
+        if dry_run {
+            let data = "{\"dryRun\":true,\"deleted\":false,\"name\":${json_string(name)},\"instance\":${instance_summary_json(instance)}}"
+            return success(
+                json, command, data,
+                "Dry run: would delete modpack ${name}.",
+            )
+        }
+        match (try bluestar.services.mods_online.delete_modpack(
+            context.blu_membership, context.separator, root, name)) {
+            .Ok(_) => {}
+            .Err(error) => return mods_error_outcome(
+                json, command, context, error)
+        }
+        let data = "{\"dryRun\":false,\"deleted\":true,\"name\":${json_string(name)},\"instance\":${instance_summary_json(instance)}}"
+        return success(json, command, data, "Deleted modpack ${name}.")
+    }
+    // apply
+    if dry_run {
+        let pack = match (try bluestar.services.mods_online.load_modpack(
+            context.blu_membership, context.separator, root, name)) {
+            .Ok(value) => value
+            .Err(error) => return mods_error_outcome(
+                json, command, context, error)
+        }
+        let data = "{\"dryRun\":true,\"applied\":false,\"modpack\":${modpack_json(pack, false)},\"instance\":${instance_summary_json(instance)}}"
+        return success(
+            json, command, data,
+            "Dry run: would apply modpack ${name} on ${instance.name}.",
+        )
+    }
+    let outcome = match (try bluestar.services.mods_online.apply_modpack(
+        mods_context(context, instance), root, name)) {
+        .Ok(value) => value
+        .Err(error) => return mods_error_outcome(json, command, context, error)
+    }
+    let data = "{\"dryRun\":false,\"applied\":true,\"name\":${json_string(outcome.name)},\"enabled\":${outcome.enabled},\"disabled\":${outcome.disabled},\"missing\":${json_string_array(outcome.missing)},\"instance\":${instance_summary_json(instance)}}"
+    success(
+        json, command, data,
+        "Applied modpack ${outcome.name}: ${outcome.enabled} enabled, ${outcome.disabled} disabled${if outcome.missing.len() > 0 { ", ${outcome.missing.len()} missing" } else { "" }}.",
+    )
+}
+
+/// `modpack export <ref> <name> --out <zip> [--overwrite]
+/// [--dry-run]` and `modpack import <ref> <zip> [--dry-run]` (BLU).
+priv fn modpack_archive_outcome(
+    json: bool,
+    verb: str,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "modpack ${verb}"
+    let options = parse_options(tail)
+    let resolved = modpack_resolve(json, command, context, options)
+    if resolved.record is .None {
+        return mods_resolved_failure(json, command, context, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let root = modpacks_root(context, instance)
+    let dry_run = has_flag(options, "dry-run")
+    if verb == "import" {
+        if options.positional.len() < 2 {
+            return failure(
+                json, command, "missing_argument",
+                "modpack import needs a ZIP path.", "null",
+            )
+        }
+        let zip_path = options.positional[options.positional.len() - 1].clone()
+        if dry_run {
+            let data = "{\"dryRun\":true,\"imported\":false,\"path\":${json_string(zip_path)},\"instance\":${instance_summary_json(instance)}}"
+            return success(
+                json, command, data,
+                "Dry run: would import modpack from ${zip_path}.",
+            )
+        }
+        let pack = match (try bluestar.services.host_archive.import_modpack_zip(
+            context.blu_membership, context.separator, root, zip_path)) {
+            .Ok(value) => value
+            .Err(error) => return failure(
+                json, command, error.code, error.message, "null")
+        }
+        let data = "{\"dryRun\":false,\"imported\":true,\"modpack\":${modpack_json(pack, false)},\"instance\":${instance_summary_json(instance)}}"
+        return success(
+            json, command, data, "Imported modpack ${pack.name}.")
+    }
+    let name = if options.positional.len() > 1 {
+        options.positional[1].clone()
+    } else {
+        option_value(options, "name") ?? ""
+    }
+    let out = option_value(options, "out") ?? ""
+    if name.trim().len() == 0 || out.trim().len() == 0 {
+        return failure(
+            json, command, "missing_option",
+            "modpack export needs a modpack name and --out <zip>.", "null",
+        )
+    }
+    if dry_run {
+        let data = "{\"dryRun\":true,\"exported\":false,\"name\":${json_string(name)},\"path\":${json_string(out)},\"instance\":${instance_summary_json(instance)}}"
+        return success(
+            json, command, data,
+            "Dry run: would export modpack ${name} to ${out}.",
+        )
+    }
+    let outcome = match (try bluestar.services.host_archive.export_modpack_zip(
+        context.blu_membership,
+        context.separator,
+        root,
+        name,
+        out,
+        has_flag(options, "overwrite"),
+    )) {
+        .Ok(value) => value
+        .Err(error) => return failure(
+            json, command, error.code, error.message, "null")
+    }
+    let data = "{\"dryRun\":false,\"exported\":true,\"name\":${json_string(name)},\"path\":${json_string(outcome.path)},\"bytes\":${outcome.zip_bytes},\"instance\":${instance_summary_json(instance)}}"
+    success(json, command, data, "Exported modpack ${name} to ${outcome.path}.")
+}
+
+
+/// Splits one REPL line into arguments, shell-style: whitespace
+/// separates, single/double quotes group, backslash escapes the
+/// next character outside single quotes.
+pub fn tokenize_repl_line(line: str) -> Vec<str> {
+    let args: Vec<str> = []
+    let current = std.bytes.Bytes.new()
+    let in_single = false
+    let in_double = false
+    let escaped = false
+    let started = false
+    for i in 0..line.len() {
+        let byte = line.byte(i)
+        if escaped {
+            current.push_byte(byte)
+            escaped = false
+            started = true
+            continue
+        }
+        if byte == 92 && !in_single {
+            escaped = true
+            started = true
+            continue
+        }
+        if byte == 39 && !in_double {
+            in_single = !in_single
+            started = true
+            continue
+        }
+        if byte == 34 && !in_single {
+            in_double = !in_double
+            started = true
+            continue
+        }
+        if (byte == 32 || byte == 9) && !in_single && !in_double {
+            if started {
+                args.push(current.to_str() ?? "")
+                current = std.bytes.Bytes.new()
+                started = false
+            }
+            continue
+        }
+        current.push_byte(byte)
+        started = true
+    }
+    if started {
+        args.push(current.to_str() ?? "")
+    }
+    move args
+}
+
+/// Interactive REPL (`BlueStar cli` with no command): same
+/// commands as dispatch, without the `cli` prefix, plus
+/// `json on|off`, `exit`/`quit`. Reads stdin to EOF (piped
+/// sessions work), prints each outcome, and returns the last
+/// command's exit code. The context snapshot is the one from
+/// process start, like a fresh .NET REPL session's first load;
+/// mutations are visible to later commands only through disk
+/// reads the services themselves perform.
+pub fn repl(context: Context) -> u8
+needs {
+    std.sys.Fs,
+    http.Client,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Process,
+    bluestar.downloads.depot_ffi.DepotEngine,
+    bluestar.services.prereq_host.PrereqProbe,
+} {
+    let bytes = match (try std.sys.Stdio.read_all_bytes(1048576)) {
+        .Ok(value) => value
+        .Err(_) => std.bytes.Bytes.new()
+    }
+    let text = bytes.to_str() ?? ""
+    let json_mode = false
+    let last_exit: u8 = 0
+    if std.sys.Stdio.is_tty(0) {
+        std.sys.Stdio.eprintln(
+            "BlueStar CLI REPL. Type 'help' for commands, 'exit' to quit.")
+    }
+    for raw_line in text.split("\n") {
+        let line = raw_line.trim().clone()
+        if line.len() == 0 {
+            continue
+        }
+        let words = tokenize_repl_line(line)
+        if words.len() == 0 {
+            continue
+        }
+        let head = std.text.ascii_lower_str(words[0].clone())
+        if head == "exit" || head == "quit" {
+            break
+        }
+        if head == "json" && words.len() > 1 {
+            let mode = std.text.ascii_lower_str(words[1].clone())
+            if mode == "on" {
+                json_mode = true
+                continue
+            }
+            if mode == "off" {
+                json_mode = false
+                continue
+            }
+        }
+        let args = words.clone()
+        if json_mode && !args.contains("--json") {
+            args.push("--json")
+        }
+        let outcome = dispatch(args, context)
+        last_exit = outcome.exit_code
+        if outcome.stderr.len() > 0 {
+            std.sys.Stdio.eprintln(outcome.stderr)
+        }
+        if outcome.stdout.len() > 0 {
+            let _ = try std.sys.Stdio.write_out("${outcome.stdout}\n")
+        }
+    }
+    last_exit
+}
+
+/// Hosted `--depotdownloader <args>` mode: forwards the argument
+/// list verbatim to the Rust depot engine program (sidecar beside
+/// the exe or `BLUESTAR_DEPOT_ENGINE`), relaying its output and
+/// exit code. Without an engine program the answer stays the
+/// structured `not_ported`, never a fake download. Account auth
+/// flags reach the engine as-is; BlueStar itself never accepts
+/// or prints credentials.
+priv fn depotdownloader_outcome(
+    json: bool,
+    args: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Process } {
+    let command = bluestar.core.depotdownloader.HOST_SWITCH
+    let engine = match context.depot_engine_path {
+        .Some(path) => path.clone()
+        .None => return failure(
+            json,
+            command,
+            "not_ported",
+            "The DepotDownloader engine program was not found beside the executable (set BLUESTAR_DEPOT_ENGINE).",
+            "{\"command\":\"--depotdownloader\",\"ported\":false}",
+        )
+    }
+    let engine_args: Vec<str> = []
+    for i in 1..args.len() {
+        if args[i] != "--json" {
+            engine_args.push(args[i].clone())
+        }
+    }
+    let spawn = std.sys.Command {
+        program: engine.clone(),
+        args: engine_args,
+        cwd: context.home.clone() ?? "/",
+        env: if context.depot_env.len() > 0 {
+            .Some(context.depot_env.clone())
+        } else {
+            .None
+        },
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: 0,
+    }
+    match (try std.sys.Process.run_status(spawn)) {
+        .Ok(output) => {
+            let code: i64 = match output.status {
+                .Code { code } => code.to_i64()
+                _ => 1
+            }
+            Outcome {
+                exit_code: if code >= 0 && code <= 255 {
+                    code.to_u8()
+                } else {
+                    1
+                },
+                stdout: output.stdout.trim().clone(),
+                stderr: output.stderr.trim().clone(),
+            }
+        }
+        .Err(error) => failure(
+            json,
+            command,
+            "error",
+            "DepotDownloader engine could not be started: ${error}",
+            "null",
+        )
+    }
+}
+
 /// Runs one CLI invocation. A leading `cli`/`--cli` is accepted like the
 /// current executable, `--json` may appear anywhere, and the hosted
-/// `--depotdownloader` mode answers `not_ported` until the engine lands.
+/// `--depotdownloader` mode forwards to the engine program.
 pub fn dispatch(args: Vec<str>, context: Context) -> Outcome
 needs {
     std.sys.Fs,
@@ -4646,6 +6549,7 @@ needs {
     std.sys.Stdio,
     std.sys.Process,
     bluestar.downloads.depot_ffi.DepotEngine,
+    bluestar.services.prereq_host.PrereqProbe,
 } {
     let json: bool = false
     for arg in args {
@@ -4654,13 +6558,7 @@ needs {
         }
     }
     if args.len() > 0 && args[0] == bluestar.core.depotdownloader.HOST_SWITCH {
-        return failure(
-            json,
-            bluestar.core.depotdownloader.HOST_SWITCH,
-            "not_ported",
-            "The DepotDownloader engine is not ported to Blood yet.",
-            "{\"command\":\"--depotdownloader\",\"ported\":false}",
-        )
+        return depotdownloader_outcome(json, args, context)
     }
     let rest: Vec<str> = []
     for i in 0..args.len() {
@@ -4673,13 +6571,12 @@ needs {
         rest.push(args[i].clone())
     }
     if rest.len() == 0 {
-        return failure(
-            json,
-            "cli",
-            "not_ported",
-            "The interactive REPL is not ported to Blood yet. Run 'help' for the command list.",
-            "{\"command\":\"cli\",\"ported\":false}",
-        )
+        // No command: interactive REPL (reads stdin to EOF).
+        return Outcome {
+            exit_code: repl(context),
+            stdout: "",
+            stderr: "",
+        }
     }
     let group = std.text.ascii_lower_str(rest[0].clone())
     let verb = if rest.len() > 1 { std.text.ascii_lower_str(rest[1].clone()) } else { "" }
@@ -4737,6 +6634,29 @@ needs {
                     "catalog search" => return catalog_search_outcome(json, tail, context)
                     "catalog show" => return catalog_show_outcome(json, tail, context)
                     "catalog explore" => return catalog_explore_outcome(json, tail, context)
+                    "instances clone" => return instances_clone_outcome(json, tail, context)
+                    "instances delete" => return instances_delete_outcome(json, tail, context)
+                    "instances import" => return instances_import_outcome(json, tail, context)
+                    "instances create" => return instances_create_outcome(json, tail, context)
+                    "instances update" => return instances_update_outcome(json, tail, context)
+                    "catalog suggest" => return catalog_suggest_outcome(json, tail, context)
+                    "catalog metadata" => return catalog_metadata_outcome(json, tail, context)
+                    "catalog dlc" => return catalog_dlc_outcome(json, tail, context)
+                    "catalog events" => return catalog_events_outcome(json, tail, context)
+                    "catalog tags" => return catalog_tags_outcome(json, tail, context)
+                    "refix show" => return refix_show_outcome(json, tail, context)
+                    "refix check-update" => return refix_check_update_outcome(json, tail, context)
+                    "refix releases" => return refix_releases_outcome(json, tail, context)
+                    "refix update-outdated" => return refix_update_outdated_outcome(json, tail, context)
+                    "mods install-online" => return mods_install_online_outcome(json, tail, context)
+                    "mods manual" => return mods_manual_outcome(json, tail, context)
+                    "modpack list" => return modpack_list_outcome(json, tail, context)
+                    "modpack create" => return modpack_create_outcome(json, tail, context)
+                    "modpack apply" => return modpack_action_outcome(json, "apply", tail, context)
+                    "modpack default" => return modpack_action_outcome(json, "default", tail, context)
+                    "modpack delete" => return modpack_action_outcome(json, "delete", tail, context)
+                    "modpack import" => return modpack_archive_outcome(json, "import", tail, context)
+                    "modpack export" => return modpack_archive_outcome(json, "export", tail, context)
                     _ => {}
                 }
                 not_ported(json, command)
@@ -4807,7 +6727,7 @@ priv fn dispatch_test(args: Vec<str>, context: Context) -> Outcome {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         dispatch(args, context)
     }
@@ -4853,7 +6773,7 @@ test "help lists every group" {
     let json = dispatch_test(["--help", "--json"], test_context())
     assert json.exit_code == 0
     assert json.stdout.starts_with("{\"ok\":true,\"command\":\"help\",\"data\":{\"usage\":[")
-    assert known_commands().len() == 56
+    assert known_commands().len() == 65
 }
 
 test "updates install requires confirmation, dry-run stays honest" {
@@ -4909,7 +6829,10 @@ test "doctor reports real fields from the context" {
     assert no_home.exit_code == 0
 }
 
-test "known but unported commands fail structured, never false success" {
+test "formerly unported commands now answer structured, never not_ported" {
+    // Via AD: every grouped command is ported. With an empty
+    // context they fail on their own terms (usage / not found /
+    // unavailable), never `not_ported` and never false success.
     let groups: Vec<str> = [
         "instances clone", "instances delete", "catalog suggest", "catalog metadata",
         "refix show", "refix check-update",
@@ -4917,10 +6840,10 @@ test "known but unported commands fail structured, never false success" {
     for command in groups {
         let parts = command.split(" ")
         let outcome = dispatch_test([parts[0].clone(), parts[1].clone(), "--json"], test_context())
-        assert outcome.exit_code == 1
+        assert outcome.exit_code != 0
         assert outcome.stdout == ""
         assert outcome.stderr.contains("\"ok\":false")
-        assert outcome.stderr.contains("\"code\":\"not_ported\"")
+        assert !outcome.stderr.contains("\"code\":\"not_ported\"")
         assert outcome.stderr.contains("\"command\":\"${command}\"")
     }
     let human = dispatch_test(["settings", "set"], test_context())
@@ -4970,15 +6893,16 @@ test "blu activate rejects codes as arguments before anything else" {
     assert clean.stderr.contains("Pipe the BLU code via stdin")
 }
 
-test "repl and depotdownloader modes are honestly not ported" {
+test "repl runs and depotdownloader forwards, honest without engine" {
+    // Empty stdin (Null stdio): the REPL exits cleanly.
     let repl = dispatch_test([], test_context())
-    assert repl.exit_code == 1
-    assert repl.stderr.contains("not_ported")
+    assert repl.exit_code == 0
     let repl_json = dispatch_test(["cli", "--json"], test_context())
-    assert repl_json.stderr.contains("\"code\":\"not_ported\"")
+    assert repl_json.exit_code == 0
+    // No engine program configured in the test context.
     let engine = dispatch_test(["--depotdownloader", "-app", "730"], test_context())
     assert engine.exit_code == 1
-    assert engine.stderr.contains("DepotDownloader engine is not ported")
+    assert engine.stderr.contains("engine program was not found")
 }
 
 test "json escaping" {
@@ -5112,7 +7036,7 @@ test "reading commands without a snapshot fail honestly" {
     assert settings.stderr.contains("Settings are not available in this host.")
 }
 
-test "catalog commands without a catalog fail unavailable, online stay not_ported" {
+test "catalog commands without a catalog fail unavailable, online answer live" {
     let search = dispatch_test(["catalog", "search", "hades", "--json"], test_context())
     assert search.exit_code == 1
     assert search.stderr.contains("\"code\":\"unavailable\"")
@@ -5133,11 +7057,13 @@ test "catalog commands without a catalog fail unavailable, online stay not_porte
     let explore = dispatch_test(["catalog", "explore", "--sort", "bogus", "--json"], test_context())
     assert explore.exit_code == 2
     assert explore.stderr.contains("\"code\":\"invalid_option\"")
+    // Via AD these are ported: missing args are usage errors and
+    // the online ones hit the stubbed HTTP client, never not_ported.
     for command in ["catalog suggest", "catalog metadata", "catalog dlc", "catalog events", "catalog tags"] {
         let parts = command.split(" ")
         let outcome = dispatch_test([parts[0].clone(), parts[1].clone(), "--json"], test_context())
-        assert outcome.exit_code == 1
-        assert outcome.stderr.contains("\"code\":\"not_ported\"")
+        assert outcome.exit_code != 0
+        assert !outcome.stderr.contains("\"code\":\"not_ported\"")
     }
     let doctor = dispatch_test(["doctor", "--json"], test_context())
     assert doctor.stdout.contains("\"catalogCount\":null")
@@ -5291,7 +7217,7 @@ test "downloads start runs a direct archive end to end" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/data")?
         let instance_dir = "/home/valen/.config/BlueStar/instances/11111111-2222-3333-4444-555555555555"
@@ -5415,7 +7341,7 @@ test "blu activate via env and verify hit the service, code never echoed" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         http.ClientStubCtrl.on_post(
             "/activate", 200, "{\"token\":\"${token}\",\"slots_used\":1}")
@@ -5460,7 +7386,7 @@ test "emulator deploy previews without payload and refuses honestly" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5501,7 +7427,7 @@ test "emulator deploy and uninstall round-trip over MemFs" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5577,7 +7503,7 @@ test "dlc status install uninstall carry the disclaimer" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5634,7 +7560,7 @@ test "dlc native install needs a payload and uses it when present" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5675,7 +7601,7 @@ test "mods gate without BLU has zero effects, online works with BLU" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5744,7 +7670,7 @@ test "workshop info and support are public, no BLU gate" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         let context = slice10_context()
         // Known map answers without any HTTP route.
@@ -5790,7 +7716,7 @@ test "mods install toggle uninstall round-trip with BLU" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5883,7 +7809,7 @@ test "shortcuts add dry-run, steam write and partial destination failure" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5932,7 +7858,7 @@ test "shortcuts add without an executable is not found" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         let outcome = dispatch(["shortcuts", "add", "Slice Game", "--json"], context)
@@ -5954,7 +7880,7 @@ test "instances launch dry-run, kill and honest plan failures" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5992,7 +7918,7 @@ test "instances launch wait runs a real session and persists playtime" {
     provide {
         std.sys.Host,
         http.Client.Stub(.empty()),
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         let root = "/tmp/bluestar-cli-launch-${std.sys.Process.pid()}"
         let context = slice10_context()
@@ -6065,7 +7991,7 @@ test "engine detect and prerequisites check read fixtures" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/games/unity/UnityFixture_Data")?
         std.sys.write_text("/games/unity/UnityFixture.exe", "MZ")?
@@ -6078,6 +8004,23 @@ test "engine detect and prerequisites check read fixtures" {
         assert prereq.exit_code == 0
         assert prereq.stdout.contains("\"platform\":\"linux\"")
         assert prereq.stdout.contains("\"requirements\":[")
+        // Windows (vía AF-1): scan real sobre MemFs vacío +
+        // NoPrereqProbe = catálogo completo sin instalar, sin
+        // tocar el sistema anfitrión.
+        let win_context = test_context()
+        win_context.os_name = "Windows"
+        win_context.separator = "\\"
+        win_context.launch_env = [
+            "SystemRoot=C:\\Windows",
+            "ProgramFiles=C:\\Program Files",
+            "ProgramFiles(x86)=C:\\Program Files (x86)",
+            "LOCALAPPDATA=C:\\Users\\fixture\\AppData\\Local",
+        ]
+        let win = dispatch(
+            ["prerequisites", "check", "--json"], win_context)
+        assert win.exit_code == 0
+        assert win.stdout.contains("\"platform\":\"windows\"")
+        assert win.stdout.contains("\"installed\":false")
     }
 }
 
@@ -6088,7 +8031,7 @@ test "instances launch --wait runs a fixture game to exit" {
     provide {
         std.sys.Host,
         http.Client.Stub(.empty()),
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         let dir = "/tmp/bluestar-launch-test-${std.sys.Process.pid()}"
         std.sys.Fs.make_dir_all(dir)?
@@ -6118,4 +8061,128 @@ test "instances launch --wait runs a fixture game to exit" {
         )
         assert missing.exit_code == 3
     }
+}
+
+test "instances create update clone delete import lifecycle" {
+    let context = slice10_context()
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.services.prereq_host.NoPrereqProbe,
+    } {
+        let app_data = context.app_data ?? ""
+        let instance_dir = "${app_data}/instances/11111111-2222-3333-4444-555555555555"
+        std.sys.Fs.make_dir_all(instance_dir)?
+        std.sys.write_text(
+            "${instance_dir}/instance.json",
+            bluestar.storage.fixtures.READY_INSTANCE_JSON,
+        )?
+        // create: new NotInstalled entry, then existing wins.
+        let created = dispatch(
+            ["instances", "create", "--app-id", "424242", "--name", "New Game", "--json"],
+            context,
+        )
+        assert created.exit_code == 0
+        assert created.stdout.contains("\"created\":true")
+        assert created.stdout.contains("\"status\":\"NotInstalled\"")
+        let again = dispatch(
+            ["instances", "create", "--app-id", "999001", "--json"],
+            context,
+        )
+        assert again.exit_code == 0
+        assert again.stdout.contains("\"existing\":true")
+        // update patches fields byte-preservingly.
+        let updated = dispatch(
+            ["instances", "update", "Slice Game", "--launch-args", "-windowed", "--json"],
+            context,
+        )
+        assert updated.exit_code == 0
+        assert updated.stdout.contains("\"updated\":true")
+        let stored = std.sys.Fs.read_text("${instance_dir}/instance.json")?
+        assert stored.contains("-windowed")
+        // clone under a new id/name, playtime reset.
+        let cloned = dispatch(
+            ["instances", "clone", "Slice Game", "--name", "Slice Clone", "--json"],
+            context,
+        )
+        assert cloned.exit_code == 0
+        assert cloned.stdout.contains("\"cloned\":true")
+        assert cloned.stdout.contains("Slice Clone")
+        // import a folder with overrides.
+        std.sys.Fs.make_dir_all("/games/imported")?
+        std.sys.write_text("/games/imported/Game.exe", "exe")?
+        let imported = dispatch(
+            ["instances", "import", "/games/imported", "--name", "Imported One", "--app-id", "777", "--json"],
+            context,
+        )
+        assert imported.exit_code == 0
+        assert imported.stdout.contains("\"imported\":true")
+        assert imported.stdout.contains("Imported One")
+        // delete needs --yes; dry-run changes nothing.
+        let refused = dispatch(
+            ["instances", "delete", "Slice Game", "--json"], context)
+        assert refused.exit_code == 2
+        let dry = dispatch(
+            ["instances", "delete", "Slice Game", "--dry-run", "--json"],
+            context,
+        )
+        assert dry.exit_code == 0
+        assert std.sys.Fs.exists("${instance_dir}/instance.json")?
+        let deleted = dispatch(
+            ["instances", "delete", "Slice Game", "--yes", "--json"],
+            context,
+        )
+        assert deleted.exit_code == 0
+        assert deleted.stdout.contains("\"deleted\":true")
+        assert !(std.sys.Fs.exists(instance_dir)?)
+    }
+}
+
+test "refix show reads ini and redacts steam id, modpack gate" {
+    let context = slice10_context()
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.services.prereq_host.NoPrereqProbe,
+    } {
+        std.sys.Fs.make_dir_all("/games/slice")?
+        std.sys.write_text(
+            "/games/slice/ReFix.ini",
+            "[Online]\nMode = goldberg\nSteamId = 76561198000000000\n",
+        )?
+        let shown = dispatch(["refix", "show", "Slice Game", "--json"], context)
+        assert shown.exit_code == 0
+        assert shown.stdout.contains("\"iniPresent\":true")
+        assert shown.stdout.contains("goldberg")
+        assert !shown.stdout.contains("76561198000000000")
+        // Modpack surface is BLU-gated like the GUI.
+        let gated = dispatch(["modpack", "list", "Slice Game", "--json"], context)
+        assert gated.exit_code == 1
+        assert gated.stderr.contains("\"code\":\"blu_required\"")
+        let listed = dispatch(
+            ["modpack", "list", "Slice Game", "--json"],
+            active_blu_context(),
+        )
+        assert listed.exit_code == 0
+        assert listed.stdout.contains("\"count\":0")
+    }
+}
+
+test "repl tokenizer handles quotes and escapes" {
+    let words = tokenize_repl_line(
+        "instances show \"Slice Game\" --json 'a b' c\\ d",
+    )
+    assert words.len() == 6
+    assert words[2] == "Slice Game"
+    assert words[4] == "a b"
+    assert words[5] == "c d"
+    assert tokenize_repl_line("  ").len() == 0
 }

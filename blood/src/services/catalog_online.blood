@@ -1,0 +1,292 @@
+/// Online Steam store surfaces for the CLI catalog commands that
+/// have no local equivalent (vía AD): the tag dictionary
+/// (`catalog tags`) and the featured store sections
+/// (`catalog events`). Both are public, keyless GETs over the
+/// bounded transport; parsers are tolerant and pure so fixtures
+/// cover them without network. A failed fetch is an empty result
+/// with a message, never invented data.
+namespace bluestar.services.catalog_online
+
+pub struct TagName {
+    pub tag_id: i64 = 0
+    pub name: str = ""
+}
+
+pub struct StoreEventItem {
+    pub app_id: u64 = 0
+    pub name: str = ""
+    pub discount_percent: i64 = 0
+    pub final_price_cents: i64 = 0
+    pub currency: str = ""
+}
+
+pub struct StoreEventSection {
+    pub id: str = ""
+    pub name: str = ""
+    pub items: Vec<StoreEventItem> = []
+}
+
+priv fn get_spec(url: str) -> bluestar.downloads.manifests.HttpRequestSpec {
+    bluestar.downloads.manifests.HttpRequestSpec {
+        method: "GET",
+        url: url.clone(),
+        headers: [("User-Agent", "BlueStar/1.9.1")],
+        body: .None,
+    }
+}
+
+priv fn fetch_text(url: str, cap: u64) -> Option<str> needs { http.Client } {
+    let fetched = match (try bluestar.downloads.transport.execute_spec_limited(
+        get_spec(url),
+        cap,
+        30000,
+    )) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    if fetched.status != 200 {
+        return .None
+    }
+    match (try fetched.text()) {
+        .Ok(value) => .Some(value)
+        .Err(_) => .None
+    }
+}
+
+// ---------------------------------------------------------------------
+// Minimal tolerant JSON navigation (same shape as fresh_install)
+// ---------------------------------------------------------------------
+
+priv struct JsonPair {
+    pub key: str
+    pub value: JsonValue
+}
+
+priv enum JsonValue {
+    Null
+    Bool(bool)
+    Num(i64)
+    Str(str)
+    Arr(Vec<JsonValue>)
+    Obj(Vec<JsonPair>)
+}
+
+priv fn parse_json(text: str) -> JsonValue {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    parse_value(mut cursor)
+}
+
+priv fn parse_value(mut cursor: std.json.Cursor) -> JsonValue {
+    let kind = match (try cursor.kind()) {
+        .Ok(value) => value
+        .Err(_) => return .Null
+    }
+    match kind {
+        .Null => .Null
+        .Bool => match (try cursor.as_bool()) {
+            .Ok(flag) => .Bool(flag)
+            .Err(_) => .Null
+        }
+        .Number => match (try cursor.as_i64()) {
+            .Ok(n) => .Num(n)
+            .Err(_) => .Null
+        }
+        .Str => match (try cursor.as_str()) {
+            .Ok(text) => .Str(text)
+            .Err(_) => .Null
+        }
+        .Array => {
+            let items: Vec<JsonValue> = []
+            loop {
+                let elem = match (try cursor.next_elem()) {
+                    .Ok(value) => value
+                    .Err(_) => break
+                }
+                if elem is .None {
+                    break
+                }
+                if elem is .Some(found) {
+                    let item = found
+                    items.push(parse_value(mut item))
+                }
+            }
+            .Arr(items)
+        }
+        .Object => {
+            let fields: Vec<JsonPair> = []
+            loop {
+                let entry = match (try cursor.next_field()) {
+                    .Ok(value) => value
+                    .Err(_) => break
+                }
+                if entry is .None {
+                    break
+                }
+                if entry is .Some(pair) {
+                    let key = match (try pair.key_str()) {
+                        .Ok(value) => value
+                        .Err(_) => ""
+                    }
+                    let inner = pair.value
+                    fields.push(JsonPair {
+                        key: key,
+                        value: parse_value(mut inner),
+                    })
+                }
+            }
+            .Obj(fields)
+        }
+    }
+}
+
+priv fn child(value: JsonValue, key: str) -> Option<JsonValue> {
+    if value is .Obj(fields) {
+        for field in fields {
+            if field.key == key {
+                return .Some(field.value.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn child_str(value: JsonValue, key: str) -> Option<str> {
+    let found = child(value, key)
+    if found is .Some(.Str(text)) {
+        return .Some(text.clone())
+    }
+    .None
+}
+
+priv fn child_i64(value: JsonValue, key: str) -> Option<i64> {
+    let found = child(value, key)
+    if found is .Some(.Num(n)) {
+        return .Some(n)
+    }
+    if found is .Some(.Str(text)) {
+        return bluestar.storage.parse_decimal_i64(text.trim())
+    }
+    .None
+}
+
+priv fn child_arr(value: JsonValue, key: str) -> Vec<JsonValue> {
+    let found = child(value, key)
+    if found is .Some(.Arr(items)) {
+        return items.clone()
+    }
+    []
+}
+
+// ---------------------------------------------------------------------
+// Tag dictionary
+// ---------------------------------------------------------------------
+
+/// Parses Steam's `tagdata/populartags/<language>` payload:
+/// `[{"tagid": 19, "name": "Action"}, ...]`.
+pub fn parse_tag_names(json: str) -> Vec<TagName> {
+    let tags: Vec<TagName> = []
+    let root = parse_json(json)
+    if root is .Arr(items) {
+        for item in items {
+            let tag_id = child_i64(item, "tagid") ?? 0
+            let name = child_str(item, "name") ?? ""
+            if tag_id > 0 && name.len() > 0 {
+                tags.push(TagName { tag_id: tag_id, name: name })
+            }
+        }
+    }
+    move tags
+}
+
+/// Steam's popular-tags dictionary (English names, the same source
+/// the storefront uses). Empty on any failure.
+pub fn fetch_tag_names() -> Vec<TagName> needs { http.Client } {
+    match fetch_text(
+        "https://store.steampowered.com/tagdata/populartags/english",
+        1048576,
+    ) {
+        .Some(text) => parse_tag_names(text)
+        .None => []
+    }
+}
+
+// ---------------------------------------------------------------------
+// Featured store sections ("events")
+// ---------------------------------------------------------------------
+
+priv fn parse_event_items(items: Vec<JsonValue>) -> Vec<StoreEventItem> {
+    let parsed: Vec<StoreEventItem> = []
+    for item in items {
+        let app_id = child_i64(item, "id") ?? 0
+        let name = child_str(item, "name") ?? ""
+        if app_id <= 0 || name.len() == 0 {
+            continue
+        }
+        parsed.push(StoreEventItem {
+            app_id: app_id.to_u64(),
+            name: name,
+            discount_percent: child_i64(item, "discount_percent") ?? 0,
+            final_price_cents: child_i64(item, "final_price") ?? 0,
+            currency: child_str(item, "currency") ?? "",
+        })
+    }
+    move parsed
+}
+
+/// Parses `api/featuredcategories`: the store's current featured
+/// sections (specials, new releases, top sellers, coming soon),
+/// in that fixed order, empty sections dropped.
+pub fn parse_store_events(json: str) -> Vec<StoreEventSection> {
+    let root = parse_json(json)
+    let sections: Vec<StoreEventSection> = []
+    for (id, fallback) in [
+        ("specials", "Specials"),
+        ("new_releases", "New releases"),
+        ("top_sellers", "Top sellers"),
+        ("coming_soon", "Coming soon"),
+    ] {
+        let section = child(root, id)
+        if section is .None {
+            continue
+        }
+        let value = section ?? .Null
+        let items = parse_event_items(child_arr(value, "items"))
+        if items.len() == 0 {
+            continue
+        }
+        sections.push(StoreEventSection {
+            id: id.clone(),
+            name: child_str(value, "name") ?? fallback.clone(),
+            items: items,
+        })
+    }
+    move sections
+}
+
+/// Current featured store sections. Empty on any failure.
+pub fn fetch_store_events() -> Vec<StoreEventSection> needs { http.Client } {
+    match fetch_text(
+        "https://store.steampowered.com/api/featuredcategories/?cc=US&l=en",
+        4194304,
+    ) {
+        .Some(text) => parse_store_events(text)
+        .None => []
+    }
+}
+
+test "tag dictionary and store events parse tolerantly" {
+    let tags = parse_tag_names(
+        "[{\"tagid\":19,\"name\":\"Action\"},{\"tagid\":0,\"name\":\"\"},{\"name\":\"NoId\"}]",
+    )
+    assert tags.len() == 1
+    assert tags[0].tag_id == 19 && tags[0].name == "Action"
+    assert parse_tag_names("not json").len() == 0
+    let sections = parse_store_events(
+        "{\"specials\":{\"name\":\"Specials\",\"items\":[{\"id\":730,\"name\":\"CS2\",\"discount_percent\":50,\"final_price\":999,\"currency\":\"USD\"},{\"id\":0,\"name\":\"\"}]},\"coming_soon\":{\"items\":[]}}",
+    )
+    assert sections.len() == 1
+    assert sections[0].id == "specials"
+    assert sections[0].items.len() == 1
+    assert sections[0].items[0].app_id == 730
+    assert sections[0].items[0].discount_percent == 50
+}
