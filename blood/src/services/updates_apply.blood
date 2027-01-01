@@ -406,8 +406,14 @@ pub fn plan_apply(
     }
     let expected_prefix =
         "https://github.com/Coronitaa/BlueStar/releases/download/v${info.version}/"
+    let asset_confined = bluestar.services.archive_extract
+        .confined_path(info.asset_name)
     if !info.download_url.starts_with(expected_prefix)
-        || base_name(info.download_url) != info.asset_name {
+        || base_name(info.download_url) != info.asset_name
+        || info.asset_name.contains("/")
+        || info.asset_name.contains("\\")
+        || asset_confined is .None
+        || (asset_confined ?? "") != info.asset_name {
         fail err(
             "bad_url",
             "Update URL is not a BlueStar release asset URL.",
@@ -751,8 +757,14 @@ priv fn parse_sums(text: str) -> Map<str, str> {
             } else {
                 clean.clone()
             }
-            if clean.len() > 0 {
-                sums.insert_str_view(lower(clean), digest)
+            // A sums line naming a path outside the install
+            // tree (`../../x`, ADS, reserved) is discarded like
+            // any malformed line: it must never reach the swap
+            // managed set.
+            let confined = bluestar.services.archive_extract
+                .confined_path(clean)
+            if confined is .Some(normalized) {
+                sums.insert_str_view(lower(normalized), digest)
             }
         }
     }
@@ -986,13 +998,27 @@ priv fn swap_staged(
                 } else {
                     clean.clone()
                 }
-                if clean.len() > 0
-                    && old_sums.lookup(lower(clean)) is .Some(_)
-                    && seen.lookup(lower(clean)) is .None {
-                    seen.insert_str_view(lower(clean), true)
-                    managed.push(clean)
+                let confined = bluestar.services.archive_extract
+                    .confined_path(clean)
+                if confined is .Some(normalized)
+                    && old_sums.lookup(lower(normalized)) is .Some(_)
+                    && seen.lookup(lower(normalized)) is .None {
+                    seen.insert_str_view(lower(normalized), true)
+                    managed.push(normalized)
                 }
             }
+        }
+    }
+    for relative in managed {
+        let confined = bluestar.services.archive_extract
+            .confined_path(relative)
+        if confined is .None || (confined ?? "") != relative {
+            remove_quiet(backup)
+            remove_quiet(staging)
+            fail err(
+                "unsafe_path",
+                "Blocked unsafe managed path: ${relative}",
+            )
         }
     }
     // Journal entries: (relative, had_old, installed_new).
@@ -1867,8 +1893,12 @@ test "updates apply linux tarball swap sums dot-slash user files kept" {
         std.sys.Fs.make_dir_all("/apps/bluestar")?
         std.sys.write_text("/apps/bluestar/bluestar", "old-linux-exe")?
         std.sys.write_text("/apps/bluestar/VERSION", "1.9.1")?
+        std.sys.write_text("/apps/bluestar/old-only.txt", "retired")?
+        std.sys.write_text("/evil.txt", "sentinel")?
+        let zero_digest =
+            "0000000000000000000000000000000000000000000000000000000000000000"
         std.sys.write_text("/apps/bluestar/SHA256SUMS",
-            "${bluestar.catalog.sha256_hex(std.bytes.of_str("old-linux-exe"))}  ./bluestar\n")?
+            "${bluestar.catalog.sha256_hex(std.bytes.of_str("old-linux-exe"))}  ./bluestar\n${bluestar.catalog.sha256_hex(std.bytes.of_str("retired"))}  old-only.txt\n${zero_digest}  ../../evil.txt\n${zero_digest}  bluestar:stream\n${zero_digest}  con.txt\n")?
         std.sys.write_text("/apps/bluestar/my-settings.json", "mine")?
         let wire = linux_targz_bytes("2.0.0")
         let digest = bluestar.catalog.sha256_hex(wire.clone())
@@ -1898,5 +1928,11 @@ test "updates apply linux tarball swap sums dot-slash user files kept" {
             == "mine"
         assert std.sys.Fs.read_text("${outcome.backup_dir}/bluestar")?
             == "old-linux-exe"
+        // Retired legit file goes to backup; hostile sums lines
+        // never touch anything outside the install dir.
+        assert std.sys.Fs.read_text("${outcome.backup_dir}/old-only.txt")?
+            == "retired"
+        assert !(std.sys.Fs.exists("/apps/bluestar/old-only.txt")?)
+        assert std.sys.Fs.read_text("/evil.txt")? == "sentinel"
     }
 }

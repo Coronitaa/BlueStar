@@ -169,6 +169,11 @@ pub struct State {
     pub downloads_state: bluestar.gui.downloads.State =
         bluestar.gui.downloads.default_state()
     pub downloads_effects: Vec<bluestar.gui.downloads.Effect> = []
+    /// Locally detected hardware for the Detail requirements
+    /// card (vía AN3), gathered once by the host; unavailable
+    /// shape in fixture/pure states.
+    pub local_hardware: bluestar.services.hardware.LocalHardware =
+        bluestar.services.hardware.LocalHardware {}
     pub detail_download_seen: u64 = 0
     /// Seq del último snapshot del pump aplicado y cadena de tick.
     pub downloads_seq: u64 = 0
@@ -924,6 +929,9 @@ pub fn open_detail(mut s: State) -> bool {
             s.detail.facts = s.facts.clone()
             s.detail.membership = s.membership.clone()
             s.detail.separator = s.separator.clone()
+            s.detail.requirements_comparison_enabled =
+                s.settings_state.settings.enable_requirements_comparison
+            s.detail.local_hardware = s.local_hardware.clone()
             s.detail.disclaimer_accepted =
                 s.settings_state.settings.has_accepted_import_dlcs_disclaimer
             s.detail.install_base_dir = bluestar.storage.settings_download_directory(
@@ -1070,8 +1078,12 @@ pub fn apply_download_snapshot(
         history.push(bluestar.gui.downloads.history_snapshot_from_record(record))
     }
     sync_downloads_shell(mut s)
+    let screen_snapshot = bluestar.gui.downloads.make_snapshot(jobs, history)
+    screen_snapshot.power_action = snapshot.power_action.clone()
+    screen_snapshot.power_seconds_left = snapshot.power_seconds_left
+    screen_snapshot.power_error = snapshot.power_error.clone()
     let _ = bluestar.gui.downloads.on(mut s.downloads_state, .SetSnapshot {
-        snapshot: bluestar.gui.downloads.make_snapshot(jobs, history),
+        snapshot: screen_snapshot,
     })
     if snapshot.history_error is .Some(error) {
         s.notice = error.clone()
@@ -1143,6 +1155,7 @@ pub fn apply_download_snapshot(
         }
     }
     s.downloads_polling = any_active || s.screen == .Downloads
+        || snapshot.power_action is .Some(_)
     sync_tasks(mut s)
 }
 
@@ -1183,6 +1196,22 @@ priv fn apply_downloads(mut s: State, move msg: bluestar.gui.downloads.Msg) {
         }
         .PauseAll => {
             s.downloads_effects.push(.PauseAll)
+            s.downloads_polling = true
+        }
+        .ResumeAll => {
+            s.downloads_effects.push(.ResumeAll)
+            s.downloads_polling = true
+        }
+        .ClearCompleted => {
+            s.downloads_effects.push(.ClearCompleted)
+            s.downloads_polling = true
+        }
+        .ClearHistory => {
+            s.downloads_effects.push(.ClearHistory)
+            s.downloads_polling = true
+        }
+        .CancelPowerAction => {
+            s.downloads_effects.push(.CancelPowerAction)
             s.downloads_polling = true
         }
         .Notice { message } => {
@@ -3144,6 +3173,8 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                 match effect.clone() {
                     .PersistSettings { settings, changed: _ } => {
                         s.big_picture_enabled = settings.enable_big_picture
+                        s.detail.requirements_comparison_enabled =
+                            settings.enable_requirements_comparison
                         s.settings_effects.push(.PersistSettings { settings: settings.clone(), changed: "" })
                     }
                     .LanguageChanged { language, settings } => {
@@ -3201,6 +3232,23 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                                 checked: false,
                                 selected: [],
                             })
+                        } else if action == "debug_report"
+                            || action == "debug_log_folder" {
+                            s.settings_state.notice = ""
+                            let ready_count: u64 = 0
+                            for card in s.cards {
+                                if card.status_code == 2 {
+                                    ready_count += 1
+                                }
+                            }
+                            s.host_effects.push(host_effect(
+                                action.clone(),
+                                "",
+                                t(s, "String_DebugSystemLabel"),
+                                "${s.records.len()},${ready_count},${s.downloads_state.jobs.len()}",
+                                "",
+                            ))
+                            s.host_polling = true
                         } else if action == "clear_cache" {
                             s.settings_state.notice = ""
                             s.host_effects.push(host_effect(

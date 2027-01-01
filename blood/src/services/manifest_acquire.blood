@@ -193,6 +193,15 @@ priv fn fetch(
 ) -> bluestar.downloads.transport.FetchResult
     needs { http.Client }
     fails { bluestar.downloads.transport.TransportError } {
+    // Provider specs carry API keys in headers (vía AO): never
+    // send them over plain HTTP, whatever base URL settings hold.
+    // The CLI downloads path runs a permissive reactor for direct
+    // loopback archives, so this guard is the key's protection.
+    if !spec.url.starts_with("https://") {
+        fail bluestar.downloads.transport.TransportError {
+            message: "Manifest provider requests require HTTPS.",
+        }
+    }
     bluestar.downloads.transport.execute_spec_limited(spec, max_bytes, 60000)?
 }
 
@@ -408,6 +417,187 @@ pub fn acquire_manifest(
         "No manifest provider could supply ${depot_id}_${manifest_id} (tried: ${std.text.join(tried, ", ")}).")
 }
 
+/// Depots/DLCs discovered for a fresh catalog entry (vía AO).
+/// Depot keys from the Lua are dropped here and never persisted:
+/// acquisition re-discovers them in memory when a pin needs one.
+pub struct DiscoveredDepots {
+    pub depots: Vec<bluestar.storage.DepotRecord>
+    pub dlcs: Vec<bluestar.storage.DlcRecord>
+    pub provider: str
+    pub name: Option<str> = .None
+}
+
+priv fn discovered_depot(
+    depot_id: u64,
+    manifest_id: u64,
+    size_bytes: u64,
+    name: Option<str>,
+    category: str,
+    platform: str,
+    architecture: Option<str>,
+    host_os: str,
+) -> bluestar.storage.DepotRecord {
+    bluestar.storage.DepotRecord {
+        depot_id: depot_id,
+        manifest_id: manifest_id,
+        size_bytes: size_bytes.to_i64(),
+        download_size_bytes: 0,
+        depot_key_present: false,
+        name: name.clone(),
+        is_shared_depot: category == "Redistributable",
+        category: category.clone(),
+        platform: platform.clone(),
+        architecture: architecture.clone(),
+        is_downloaded: false,
+        is_recommended: category == "Base Game"
+            && (platform == "Universal" || platform == host_os),
+        steam_db_name: .None,
+    }
+}
+
+priv fn discovery_spec(
+    provider: bluestar.downloads.manifests.ProviderKind,
+    config: AcquireConfig,
+    app_id: u64,
+) -> Option<bluestar.downloads.manifests.HttpRequestSpec> {
+    match provider {
+        .ManifestHub => .Some(bluestar.downloads.manifests
+            .manifesthub_lua_request(app_id))
+        .DepotBox => .Some(bluestar.downloads.manifests
+            .depotbox_manifests_request(
+                config.depotbox_base, app_id,
+                config.depotbox_api_key.clone()))
+        .Hubcap => match config.hubcap_api_key.clone() {
+            .Some(key) => .Some(bluestar.downloads.manifests
+                .hubcap_contents_request(app_id, key))
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+/// Resolves the depot list for an app no record knows yet:
+/// ManifestHub Lua first (the only source with category,
+/// platform and DLC split), then DepotBox contents, then Hubcap
+/// contents (skipped without a key). Contents listings carry no
+/// metadata, so their depots are honestly not recommended.
+/// Circuit breakers in `registry` are honoured and updated.
+pub fn discover_depots(
+    mut registry: bluestar.downloads.manifests.RegistryState,
+    config: AcquireConfig,
+    app_id: u64,
+    host_os: str,
+) -> DiscoveredDepots needs { http.Client }
+    fails { AcquireError } {
+    if app_id == 0 {
+        fail fail_with("usage", "Depot discovery needs an app id.")
+    }
+    let tried: Vec<str> = []
+    for provider in registry.acquire_order(.None, config.now_ms) {
+        if provider is .LocalCache {
+            continue
+        }
+        if provider is .Hubcap && config.hubcap_api_key is .None {
+            continue
+        }
+        tried.push(bluestar.downloads.manifests.ProviderKind.id(provider))
+        let spec = match discovery_spec(provider, config, app_id) {
+            .Some(value) => value
+            .None => continue
+        }
+        let result = match (try fetch(spec, 16 * 1024 * 1024)) {
+            .Ok(value) => value
+            .Err(_) => {
+                registry.record_failure(provider, config.now_ms, .Transport)
+                continue
+            }
+        }
+        let kind = bluestar.downloads.manifests.classify_status(
+            provider, result.status)
+        if kind is .Some(failure) {
+            registry.record_failure(provider, config.now_ms, failure)
+            continue
+        }
+        let body = match (try result.text()) {
+            .Ok(text) => text
+            .Err(_) => {
+                registry.record_failure(provider, config.now_ms, .Http)
+                continue
+            }
+        }
+        if provider is .ManifestHub {
+            let archive = bluestar.downloads.manifests.parse_lua(body)
+            let depots: Vec<bluestar.storage.DepotRecord> = []
+            let dlcs: Vec<bluestar.storage.DlcRecord> = []
+            let name: Option<str> = .None
+            for game in archive.games {
+                if game.app_id == app_id && !game.is_dlc {
+                    name = game.name.clone()
+                    for depot in game.depots {
+                        depots.push(discovered_depot(
+                            depot.depot_id, depot.manifest_id,
+                            depot.size_bytes, .Some(depot.name.clone()),
+                            depot.category, depot.platform,
+                            depot.architecture, host_os))
+                    }
+                } else if game.is_dlc {
+                    let dlc_depots: Vec<bluestar.storage.DepotRecord> = []
+                    for depot in game.depots {
+                        dlc_depots.push(discovered_depot(
+                            depot.depot_id, depot.manifest_id,
+                            depot.size_bytes, .Some(depot.name.clone()),
+                            depot.category, depot.platform,
+                            depot.architecture, host_os))
+                    }
+                    dlcs.push(bluestar.storage.DlcRecord {
+                        app_id: game.app_id,
+                        name: game.name.clone() ?? "DLC ${game.app_id}",
+                        depots: dlc_depots,
+                        is_installed: false,
+                        category: "DLC",
+                        platform: "Universal",
+                        architecture: .None,
+                    })
+                }
+            }
+            if depots.len() == 0 {
+                registry.record_failure(provider, config.now_ms, .NotFound)
+                continue
+            }
+            registry.record_success(provider)
+            return DiscoveredDepots {
+                depots: depots,
+                dlcs: dlcs,
+                provider: bluestar.downloads.manifests.ProviderKind.id(provider),
+                name: name,
+            }
+        }
+        let artifacts = bluestar.downloads.manifests
+            .parse_contents_manifests(body)
+        if artifacts.len() == 0 {
+            registry.record_failure(provider, config.now_ms, .NotFound)
+            continue
+        }
+        let depots: Vec<bluestar.storage.DepotRecord> = []
+        for artifact in artifacts {
+            depots.push(discovered_depot(
+                artifact.depot_id, artifact.manifest_id,
+                artifact.size_bytes, .None, "Base Game", "Universal",
+                .None, host_os))
+            // No metadata: never preselect a contents depot.
+            depots[depots.len() - 1].is_recommended = false
+        }
+        registry.record_success(provider)
+        return DiscoveredDepots {
+            depots: depots,
+            dlcs: [],
+            provider: bluestar.downloads.manifests.ProviderKind.id(provider),
+        }
+    }
+    fail fail_with("depots_unavailable",
+        "No manifest provider could resolve depots for app ${app_id} (tried: ${std.text.join(tried, ", ")}).")
+}
+
 priv fn manifest_bytes() -> Vec<u8> {
     let bytes: Vec<u8> = [208, 23, 246, 113]
     for _ in 0..60 {
@@ -528,5 +718,34 @@ test "manifest acquire depotbox key resolution personal over env bundled" {
             store, .None, .Some("fixture-bundled-key"))
         assert bundled_wins.depotbox_api_key
             == .Some("fixture-bundled-key")
+    }
+}
+
+test "discover depots from lua drops keys and splits dlcs (vía AO)" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        let lua = "-- Fixture Game\naddappid(730, 1, \"fakefakefakefakefakefakefakefake\")\n-- Windows Depot win64\nsetManifestid(731, \"111\", 5000)\n-- Linux Depot\nsetManifestid(732, \"222\", 6000)\n-- Dlcname Fixture DLC\naddappid(740, 0, \"fakefakefakefakefakefakefakefakf\") -- DLC depot\nsetManifestid(741, \"333\", 700)\n"
+        stub_route(
+            "https://raw.githubusercontent.com/SSMGAlt/ManifestHub2/730/730.lua",
+            200, std.bytes.of_str(lua))
+        let registry = bluestar.downloads.manifests.RegistryState.new()
+        let found = discover_depots(
+            mut registry, AcquireConfig { cache_root: "/cache" },
+            730, "Linux")?
+        assert found.provider == "manifesthub"
+        assert found.depots.len() == 2
+        assert found.depots[0].depot_id == 731
+        assert !found.depots[0].is_recommended
+        assert found.depots[1].is_recommended
+        assert !found.depots[0].depot_key_present
+        assert found.dlcs.len() == 1
+        assert found.dlcs[0].app_id == 740
+        assert found.dlcs[0].depots[0].depot_id == 741
+        // No coverage anywhere: honest error naming providers.
+        match (try discover_depots(
+            mut registry, AcquireConfig { cache_root: "/cache" },
+            999999, "Linux")) {
+            .Ok(_) => assert false
+            .Err(error) => assert error.code == "depots_unavailable"
+        }
     }
 }

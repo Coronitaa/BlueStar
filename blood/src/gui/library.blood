@@ -1284,6 +1284,11 @@ pub fn execute_launch_with_kill(
             kill_box: kill_box,
         },
     )
+    if result.killed || result.timed_out {
+        // AN2: compat sessions also stop their wineserver, like
+        // .NET; the supervisor only kills the process group.
+        bluestar.services.launcher.stop_compat_wineserver(plan, facts.env)
+    }
     if result.error is .Some(message) {
         let outcome = failed_outcome(card, message)
         outcome.plan_kind = .Some(plan.kind.id())

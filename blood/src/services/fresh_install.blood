@@ -769,7 +769,7 @@ priv fn extract_zip_confined(
         if entry.path.ends_with("/") || entry.path.ends_with("\\") {
             continue
         }
-        let normalized = match bluestar.services.emulator_dlc.normalize_relative(
+        let normalized = match bluestar.services.archive_extract.confined_path(
             entry.path,
         ) {
             .Some(path) => path
@@ -1068,7 +1068,7 @@ priv fn ensure_refix_inner(
         }
     }
     let cache_dir = join3(separator, app_data, "cache", "payloads")
-    let zip_path = join(separator, cache_dir, "refix-${release.tag}.zip")
+    let zip_path = join(separator, cache_dir, "refix-${release.version}.zip")
     if download_verified(chosen, zip_path) is .Some(error) {
         return error
     }
@@ -1179,7 +1179,7 @@ pub fn ensure_smoke(
         }
     }
     let cache_dir = join3(separator, app_data, "cache", "payloads")
-    let zip_path = join(separator, cache_dir, "smoke-${release.tag}.zip")
+    let zip_path = join(separator, cache_dir, "smoke-${release.version}.zip")
     if download_verified(chosen, zip_path) is .Some(error) {
         return error
     }

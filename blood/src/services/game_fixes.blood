@@ -1068,8 +1068,18 @@ priv fn sanitize_identifier(id: str) -> str {
             out.push_char(std.text.Char(95))
         }
     }
+    loop {
+        if out.ends_with(".") || out.ends_with(" ") {
+            out = out[0..out.len() - 1].clone()
+        } else {
+            break
+        }
+    }
     if out.trim().len() == 0 {
         return "fix"
+    }
+    if bluestar.services.archive_extract.confined_path(out) is .None {
+        out = "_${out}"
     }
     move out
 }
@@ -1343,8 +1353,11 @@ pub fn uninstall_fix_layer(
     }
     let actions: Vec<str> = []
     for relative in layer.deployed_files {
-        let normalized = match bluestar.services.emulator_dlc
-            .normalize_relative(relative) {
+        // Deployed files were confined at deploy time; re-checking
+        // with confined_path keeps a tampered layer record from
+        // deleting/restoring through an ADS or reserved name.
+        let normalized = match bluestar.services.archive_extract
+            .confined_path(relative) {
             .Some(path) => path
             .None => continue
         }
@@ -1693,4 +1706,12 @@ test "game fixes depotbox key resolution personal over env bundled" {
             store, .None, .Some("fixture-bundled-key"),
         ).depotbox_api_key == .Some("fixture-bundled-key")
     }
+}
+
+test "sanitize_identifier sanitizes reserved trailing and dot ids" {
+    assert sanitize_identifier("fixture_online") == "fixture_online"
+    assert sanitize_identifier("..") == "fix"
+    assert sanitize_identifier("NUL.zip") == "_NUL.zip"
+    assert sanitize_identifier("foo.") == "foo"
+    assert sanitize_identifier("con") == "_con"
 }

@@ -567,6 +567,7 @@ pub fn record_with_plan(
     updated.pending_create_start_menu_shortcut = plan.shortcut_start_menu
     updated.pending_create_steam_shortcut = plan.shortcut_steam
     updated.awaiting_post_update_redeploy = true
+    updated.pending_install_prerequisites = plan.install_prereqs
     updated.pending_redeploy_emulator_id = if updated.emulator_enabled
         && bluestar.core.emulator.EmulatorOption.parse(emulator_id) is .Some(_) {
         .Some(emulator_id.clone())
@@ -607,6 +608,93 @@ pub fn prepare_install(
         warnings: warnings,
         disclaimer_accepted: plan.disclaimer_accepted
             || disclaimer_already_accepted,
+        dlc_method: parse_dlc_method(plan.dlc_method),
+        emulator: bluestar.core.emulator.EmulatorOption.parse(emulator_id),
+    }
+}
+
+/// True when the record carries install intention that only the
+/// post-steps settle (a GUI plan persisted before the download, or
+/// a redeploy pending after an update). A plain download with no
+/// intention must not run post-steps or rewrite flags.
+pub fn has_pending_post_steps(
+    record: bluestar.storage.GameInstanceRecord,
+) -> bool {
+    record.awaiting_post_update_redeploy
+        || record.pending_create_desktop_shortcut
+        || record.pending_create_start_menu_shortcut
+        || record.pending_create_steam_shortcut
+        || record.pending_redeploy_emulator_id is .Some(_)
+        || record.pending_redeploy_dlc_unlocker
+        || record.pending_redeploy_fix_layer_ids.len() > 0
+        || record.pending_redeploy_game_fix_id is .Some(_)
+        || record.pending_install_prerequisites
+}
+
+/// Rebuilds the prepared install from the intention persisted on
+/// the record (vía AO): the CLI has no InstallPlan, so a GUI plan
+/// completed from `downloads start` reconstructs it from the
+/// `pending_*` fields. Built directly, not via `prepare_install`:
+/// validation would reject direct archives with no depots, and
+/// the disclaimer gate belongs to the DLC step, not the download.
+/// Every plan field is set explicitly; the dialog defaults
+/// (shortcuts/prereqs true) must never leak in.
+pub fn prepared_from_record(
+    record: bluestar.storage.GameInstanceRecord,
+    depot_ids: Vec<u64>,
+    disclaimer_accepted: bool,
+) -> PreparedInstall {
+    let emulator_id = match record.pending_redeploy_emulator_id {
+        .Some(id) => id.clone()
+        .None => if record.emulator_enabled {
+            record.emulator_id.clone() ?? "none"
+        } else {
+            "none"
+        }
+    }
+    // Manifest pins are not plan intention here: the caller
+    // resolves installed-manifest pins through the providers.
+    let manifest_map: Vec<bluestar.gui.dialogs.ManifestInput> = []
+    let plan = bluestar.gui.dialogs.InstallPlan {
+        target: record.id.clone(),
+        game_name: record.name.clone(),
+        install_path: record.install_path.clone(),
+        emulator_id: emulator_id.clone(),
+        depot_ids: depot_ids.clone(),
+        dlc_ids: record.unlocked_dlc_ids.clone(),
+        dlc_method: if record.pending_redeploy_dlc_unlocker {
+            record.dlc_unlocker_method.clone()
+        } else {
+            ""
+        },
+        force_unlocker: record.force_install_all_dlcs
+            && record.pending_redeploy_dlc_unlocker,
+        disclaimer_accepted: disclaimer_accepted,
+        version_mode: if record.is_build_pinned {
+            "custom"
+        } else {
+            "latest"
+        },
+        branch: record.active_branch.clone() ?? "public",
+        build_id: record.active_build_id.clone() ?? "",
+        manifest_map: manifest_map,
+        username: record.custom_emulator_username.clone() ?? "",
+        steam_id: record.custom_emulator_steam_id.clone() ?? "",
+        shortcut_desktop: record.pending_create_desktop_shortcut,
+        shortcut_start_menu: record.pending_create_start_menu_shortcut,
+        shortcut_steam: record.pending_create_steam_shortcut,
+        install_prereqs: record.pending_install_prerequisites,
+        online_fix_id: record.pending_redeploy_game_fix_id.clone() ?? "",
+        extra_fix_ids: record.pending_redeploy_fix_layer_ids.clone(),
+        pin_build: record.is_build_pinned,
+        disable_update_checks: record.disable_update_checks,
+    }
+    PreparedInstall {
+        record: record.clone(),
+        plan: plan.clone(),
+        download: download_job_spec(record, plan),
+        warnings: [],
+        disclaimer_accepted: disclaimer_accepted,
         dlc_method: parse_dlc_method(plan.dlc_method),
         emulator: bluestar.core.emulator.EmulatorOption.parse(emulator_id),
     }
@@ -713,6 +801,10 @@ pub fn instance_fields_for_plan(
         (
             "pendingRedeployGameFixId",
             json_opt_str(record.pending_redeploy_game_fix_id),
+        ),
+        (
+            "pendingInstallPrerequisites",
+            json_bool(record.pending_install_prerequisites),
         ),
         (
             "customEmulatorUsername",
@@ -1763,6 +1855,9 @@ pub fn record_after_post_steps(
     if step_done(steps, .ExtraFixes) {
         record.pending_redeploy_fix_layer_ids = []
     }
+    if step_done(steps, .Prerequisites) {
+        record.pending_install_prerequisites = false
+    }
     move record
 }
 
@@ -1806,6 +1901,10 @@ priv fn finalize_fields(
             json_opt_str(record.pending_redeploy_game_fix_id),
         ),
         (
+            "pendingInstallPrerequisites",
+            json_bool(record.pending_install_prerequisites),
+        ),
+        (
             "installedFixLayers",
             json_fix_layers(record.installed_fix_layers),
         ),
@@ -1821,7 +1920,7 @@ priv fn finalize_fields(
 /// `installedFixLayers` en el formato que lee el parser de
 /// storage (y .NET): objetos camelCase, tags/deployedFiles como
 /// listas de strings.
-priv fn json_fix_layers(
+pub fn json_fix_layers(
     layers: Vec<bluestar.storage.FixLayerRecord>,
 ) -> str {
     let items: Vec<str> = []
@@ -2431,4 +2530,28 @@ test "engine configs carry branch and manifest only where supported" {
     assert ffi.branch == "beta"
     assert ffi.manifest_id == .Some(987654321)
     assert ffi.depot_id == 999001
+}
+
+test "prepared_from_record rebuilds pending intention (vía AO)" {
+    let record = fixture_record()
+    record.pending_create_desktop_shortcut = true
+    record.pending_install_prerequisites = true
+    record.awaiting_post_update_redeploy = true
+    record.pending_redeploy_emulator_id = .Some("refix_goldberg")
+    record.pending_redeploy_dlc_unlocker = true
+    record.dlc_unlocker_method = "SmokeAPI"
+    record.unlocked_dlc_ids = [999010]
+    record.pending_redeploy_game_fix_id = .Some("fix-1")
+    assert has_pending_post_steps(record)
+    let prepared = prepared_from_record(record, [999001], true)
+    assert prepared.plan.shortcut_desktop
+    assert !prepared.plan.shortcut_start_menu
+    assert prepared.plan.install_prereqs
+    assert prepared.plan.emulator_id == "refix_goldberg"
+    assert prepared.plan.dlc_method == "SmokeAPI"
+    assert prepared.plan.online_fix_id == "fix-1"
+    assert prepared.emulator is .Some(_)
+    assert prepared.dlc_method is .Some(_)
+    let clean = fixture_record()
+    assert !has_pending_post_steps(clean)
 }

@@ -1,0 +1,191 @@
+/// Community telemetry consumer for `enableCommunityTelemetry`
+/// (vía AN3). .NET semantics from the settings strings: opt-in,
+/// disabled by default; when enabled, a finished session of at
+/// least 3 minutes sends only AppID, game title and session
+/// duration to power the community most-played rankings. No
+/// account or personal data.
+///
+/// The .NET endpoint itself is not in this tree (the Worker
+/// lives outside it), so the post goes to `<workerBase>/telemetry`
+/// on the same community worker base the ratings vote uses
+/// (`community_ratings.resolve_worker_base_url`, env
+/// `BLUESTAR_RATINGS_URL` over the bundled `emulatorRatingsUrl`),
+/// with `BLUESTAR_TELEMETRY_URL` as an explicit override the host
+/// may pass instead. That path is a declared assumption, not a
+/// verified contract: a non-2xx answer is reported as `failed`,
+/// never as synced, and nothing is retried or queued — telemetry
+/// must never block or nag. The worker base is a bundled secret
+/// with the same handling as ratings: never logged or returned.
+namespace bluestar.services.community_telemetry
+
+/// Minimum session length that counts, per the .NET string
+/// ("session duration (3+ min)").
+pub const MIN_SESSION_SECONDS: u64 = 180
+
+priv const TIMEOUT_MS: u64 = 5000
+priv const MAX_REPLY_BYTES: u64 = 65536
+
+/// What one session-end report did. `code` is the stable word
+/// for logs/tests; no variant carries the endpoint.
+@derive(Copy, Eq, Show)
+pub enum TelemetryOutcome {
+    /// Setting off: nothing was built or sent.
+    Disabled
+    /// Session under 3 minutes (or no AppID): not counted.
+    TooShort
+    /// Enabled and countable, but no worker base configured.
+    NotConfigured
+    /// Worker answered 2xx.
+    Synced
+    /// Transport error or non-2xx answer.
+    Failed
+}
+
+pub fn TelemetryOutcome.code(outcome: TelemetryOutcome) -> str {
+    match outcome {
+        .Disabled => "disabled"
+        .TooShort => "too_short"
+        .NotConfigured => "not_configured"
+        .Synced => "synced"
+        .Failed => "failed"
+    }
+}
+
+/// The gate, pure: enabled, a real AppID, and at least
+/// `MIN_SESSION_SECONDS` played.
+pub fn should_report(
+    enabled: bool,
+    app_id: u64,
+    duration_seconds: u64,
+) -> bool {
+    enabled && app_id > 0 && duration_seconds >= MIN_SESSION_SECONDS
+}
+
+priv fn json_string(text: str) -> str {
+    let out = "\""
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        match byte {
+            34 => out.push("\\\"")
+            92 => out.push("\\\\")
+            10 => out.push("\\n")
+            13 => out.push("\\r")
+            9 => out.push("\\t")
+            _ => {
+                if byte < 32 {
+                    out.push("\\u00")
+                    let hi = byte / 16
+                    let lo = byte % 16
+                    out.push_byte((if hi < 10 { 48 + hi } else { 87 + hi }) & 127)
+                    out.push_byte((if lo < 10 { 48 + lo } else { 87 + lo }) & 127)
+                } else {
+                    out.push_byte(byte & 127)
+                }
+            }
+        }
+    }
+    out.push("\"")
+    move out
+}
+
+/// The exact payload: AppID, title, duration seconds. Nothing
+/// else — no instance id, no path, no account.
+pub fn telemetry_payload(
+    app_id: u64,
+    title: str,
+    duration_seconds: u64,
+) -> str {
+    "{\"appId\":${app_id},\"title\":${json_string(title)},\"durationSeconds\":${duration_seconds}}"
+}
+
+/// Reports one finished session. `worker_base_url` is the
+/// already-resolved community worker base (or the explicit
+/// telemetry override); `None` is the honest not-configured
+/// shape. Best-effort single post, redirects pinned to zero so
+/// the payload cannot be carried elsewhere, 5 s timeout like
+/// the ratings vote.
+pub fn report_session(
+    enabled: bool,
+    worker_base_url: Option<str>,
+    app_id: u64,
+    title: str,
+    duration_seconds: u64,
+) -> TelemetryOutcome needs { http.Client } {
+    if !enabled {
+        return .Disabled
+    }
+    if app_id == 0 || duration_seconds < MIN_SESSION_SECONDS {
+        return .TooShort
+    }
+    let base = match worker_base_url {
+        .Some(value) => value.trim()
+        .None => return .NotConfigured
+    }
+    if base.len() == 0 {
+        return .NotConfigured
+    }
+    while base.ends_with("/") && base.len() > 0 {
+        base = base[0..base.len() - 1].clone()
+    }
+    let spec = bluestar.downloads.manifests.HttpRequestSpec {
+        method: "POST",
+        url: "${base}/telemetry",
+        headers: [("User-Agent", "BlueStar")],
+        body: .Some(telemetry_payload(app_id, title, duration_seconds)),
+        body_kind: .Json,
+    }
+    let fetched = provide {
+        http.Client.Redirects(http.RedirectConfig { max_redirects: 0u32 }),
+    } {
+        try bluestar.downloads.transport.execute_spec_limited(
+            spec,
+            MAX_REPLY_BYTES,
+            TIMEOUT_MS,
+        )
+    }
+    match fetched {
+        .Ok(result) => if result.status >= 200 && result.status < 300 {
+            .Synced
+        } else {
+            .Failed
+        }
+        .Err(_) => .Failed
+    }
+}
+
+test "telemetry gate mirrors the opt-in 3 minute rule" {
+    assert !should_report(false, 730, 3600)
+    assert !should_report(true, 0, 3600)
+    assert !should_report(true, 730, 179)
+    assert should_report(true, 730, 180)
+    assert telemetry_payload(730, "Game \"X\"", 240)
+        == "{\"appId\":730,\"title\":\"Game \\\"X\\\"\",\"durationSeconds\":240}"
+}
+
+test "telemetry posts only appid title duration when enabled" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/telemetry", 200, "{}")
+        // Disabled and too-short never touch the network.
+        assert report_session(false, .Some("https://worker.invalid"),
+            730, "Game", 3600) is .Disabled
+        assert report_session(true, .Some("https://worker.invalid"),
+            730, "Game", 60) is .TooShort
+        assert http.ClientStubCtrl.request_count() == 0
+        // Enabled without a worker base: honest not-configured.
+        assert report_session(true, .None, 730, "Game", 3600)
+            is .NotConfigured
+        assert http.ClientStubCtrl.request_count() == 0
+        // Enabled and countable: one post, exact payload.
+        assert report_session(true, .Some("https://worker.invalid/"),
+            730, "Game", 240) is .Synced
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
+        assert requests[0].body == http.ClientBody.Json {
+            data: "{\"appId\":730,\"title\":\"Game\",\"durationSeconds\":240}",
+        }
+        // A worker refusal is failed, never synced.
+        http.ClientStubCtrl.on_post("/refused/telemetry", 404, "nope")
+        assert report_session(true, .Some("https://worker.invalid/refused"),
+            730, "Game", 240) is .Failed
+    }
+}

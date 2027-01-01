@@ -1268,3 +1268,96 @@ test "installer resolution and consent gates" {
         assert outcomes[0].code == "skipped_unverified"
     }
 }
+
+/// Startup system-requirements check, the consumer of
+/// `checkSystemRequirementsOnStartup` (vía AN3): Windows scans
+/// the runtime catalog for missing essentials, Linux evaluates
+/// the required LinuxRequirements rows over real facts, other
+/// platforms report unavailable instead of inventing a pass.
+/// `notice` is empty when everything required is present (the
+/// host stays silent, like .NET) and names the missing items
+/// otherwise. Nothing is installed here — detection only, the
+/// install path keeps its consent gates.
+pub struct StartupCheck {
+    pub available: bool = false
+    pub missing: Vec<str> = []
+    pub notice: str = ""
+}
+
+pub fn startup_check(
+    os: bluestar.platform.TargetOs,
+    os_arch_arm64: bool,
+    spanish: bool,
+    roots: SystemRoots,
+    separator: str,
+    linux_input: LinuxScanInput,
+) -> StartupCheck needs { std.sys.Fs, PrereqProbe } {
+    if os is .Windows {
+        let scan = scan_system(os, os_arch_arm64, spanish, roots, separator)
+        let missing: Vec<str> = []
+        for item in scan.items {
+            if bluestar.launcher.prerequisites
+                .is_missing_essential(item) {
+                missing.push(item.name.clone())
+            }
+        }
+        return StartupCheck {
+            available: scan.system_scan_available,
+            missing: missing.clone(),
+            notice: startup_notice(missing, spanish),
+        }
+    }
+    if os is .Linux {
+        let facts = gather_linux_facts(linux_input)
+        let results =
+            bluestar.launcher.prerequisites.linux_requirements(facts)
+        let missing: Vec<str> = []
+        for result in results {
+            if result.required && !result.ok {
+                missing.push(result.name.clone())
+            }
+        }
+        return StartupCheck {
+            available: true,
+            missing: missing.clone(),
+            notice: startup_notice(missing, spanish),
+        }
+    }
+    StartupCheck { available: false, missing: [], notice: "" }
+}
+
+priv fn startup_notice(missing: Vec<str>, spanish: bool) -> str {
+    if missing.len() == 0 {
+        return ""
+    }
+    let names = std.text.join(missing, ", ")
+    if spanish {
+        "Faltan requisitos del sistema: ${names}. Revisá Configuración → Requisitos del sistema."
+    } else {
+        "Missing system requirements: ${names}. Check Settings → System Requirements."
+    }
+}
+
+test "startup check names missing linux requirements only" {
+    provide { std.sys.MemFs, NoPrereqProbe } {
+        // Empty MemFs: no glibc banner, no Vulkan, no Proton.
+        let check = startup_check(
+            .Linux, false, false, SystemRoots {}, "/",
+            LinuxScanInput {})
+        assert check.available
+        assert check.missing.len() == 3
+        assert check.notice.contains("Missing system requirements")
+        assert check.notice.contains("Vulkan")
+        let spanish = startup_check(
+            .Linux, false, true, SystemRoots {}, "/",
+            LinuxScanInput {})
+        assert spanish.notice.contains("Faltan requisitos")
+        // Other platforms: unavailable, no invented pass/fail.
+        let other = startup_check(
+            .MacOs, false, false, SystemRoots {}, "/",
+            LinuxScanInput {})
+        assert !other.available
+        assert other.missing.len() == 0
+        assert other.notice == ""
+    }
+}

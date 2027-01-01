@@ -75,11 +75,11 @@ fails with the list of candidates.
 |---|---|
 | `instances list [--search <text>] [--status <status>]` | List instances, optionally filtered. |
 | `instances show <ref>` | Full instance details. |
-| `instances launch <ref> [--wait] [--allow-multiple] [--dry-run]` | Launch a game. Without `--wait` the command returns at once and playtime is only tracked while a BlueStar process waits; use `--wait` for scripts. `--allow-multiple` starts another copy of a running game. |
+| `instances launch <ref> [--profile <id>] [--wait] [--allow-multiple] [--dry-run]` | Launch a game. `--profile` activates that ReFix profile (save swap) after the launch plan validates and before spawn; an unknown profile fails before anything is touched. Without `--wait` the command returns at once and playtime is only tracked while a BlueStar process waits; use `--wait` for scripts. `--allow-multiple` starts another copy of a running game. |
 | `instances clone <ref> --name <new name> [--dry-run]` | Clone an instance entry. |
 | `instances delete <ref> --yes [--delete-files] [--dry-run]` | Remove from the library. Files stay unless `--delete-files` is set; that refuses to delete the home directory or a filesystem root. |
 | `instances import <folder> [--name <n>] [--app-id <id>] [--exe <path>] [--dry-run]` | Import an existing game folder. |
-| `instances create --app-id <id> [--name <n>] [--install-dir <path>] [--dry-run]` | Create an instance for a Steam app. If the app is already in the library, the existing instance is returned. Depot resolution still happens in the GUI catalog flow; see Limitations. |
+| `instances create --app-id <id> [--name <n>] [--install-dir <path>] [--dry-run]` | Create an instance for a Steam app and resolve its depots through the manifest providers (ManifestHub Lua, then DepotBox, then Hubcap), best-effort: offline it still creates with `depotsResolved:false`, and re-running create heals an existing entry that has no depots. If the app is already in the library, the existing instance is returned. |
 | `instances update <ref> [--name <n>] [--launch-args <args>] [--exe <path>] [--dry-run]` | Change name, launch arguments, or executable. |
 | `instances kill <ref>` | Stop a game this process launched. A game started by another BlueStar process cannot be killed from here. |
 
@@ -89,17 +89,19 @@ fails with the list of candidates.
 |---|---|
 | `downloads list` | Active and queued jobs, with phase, percentage, and bytes. |
 | `downloads history` | Finished jobs. |
-| `downloads start <ref> [--depots <id,id>] [--wait] [--progress] [--dry-run]` | Start a download. `--depots` downloads only the listed depots instead of all of them. `--progress` prints one line per second to stderr: `[Phase] pct% label downloaded/total`. `--wait` blocks until the job ends and fails if the job failed. |
+| `downloads start <ref> [--depots <id,id>] [--wait] [--progress] [--dry-run]` | Start a download. `--depots` downloads only the listed depots instead of all of them. `--progress` prints one line per second to stderr: `[Phase] pct% label downloaded/total`. `--wait` blocks until the job ends and fails if the job failed. Installed-manifest pins are acquired through the providers for the sidecar, a non-public branch needs the FFI engine, and a pending GUI install plan runs its post-steps (emulator, Import DLCs, fixes, shortcuts, prerequisites) on completion, reported in `postSteps`. |
 | `downloads pause\|resume\|retry\|cancel <ref> [--dry-run]` | Control a job. |
 | `downloads clear-completed [--dry-run]` | Drop finished jobs from the list. |
+| `downloads clear-history [--dry-run]` | Clear the persisted download history. |
 | `depots list <ref>` | Depots of the instance: id, manifest id, installed size, download size, and whether the GUI preselects it (`preselected`). |
 
 Download progress is reported per operation phase: `Preparing`,
 `Manifests`, `Downloading`, `Validating`, `Installing`. The percentage
 always belongs to the current phase, the same value the GUI bars show.
 Sizes come from the depot manifests themselves, so the total does not
-change mid-download. Missing manifests are fetched before the download
-starts.
+change mid-download. Pinned manifests (the installed-manifest map, or a single-depot
+override) are fetched through the providers before the download
+starts; latest/public downloads resolve over Steam CM in the engine.
 
 ### Catalog
 
@@ -130,6 +132,8 @@ starts.
 | `refix profile-activate <ref> <profileId> [--dry-run]` | Activate a profile with a transactional save swap. |
 | `refix profile-import <ref> <profileId> [--dry-run]` | Assign an existing profile to the instance. |
 | `refix profile-progress <ref> <profileId> [--spanish]` | Achievement/progress summary of one profile for the instance: `Profiles/<id>/Stats/<appid>/stats.ini` merged with the cached `Achievements/<appid>/` schema (Spanish first with `--spanish`), playtime, stat count and the profile's `sync.ini` metadata. Read-only, as in .NET (ReFix writes `stats.ini`/`sync.ini`); no Steam id is emitted. |
+| `refix suite-deploy <ref> --option <id> [--dry-run]` | Full SuitePlan executor over the provisioned suite tree: deploy, or switch when a previous suite deployment recorded its install manifest. Filesystem steps run transactionally with the recovery journal under the ReFix profile root (`suite-journal/`); a successful run records the install manifest there for later switch/uninstall. External Windows steps (SteamStub unpacking, Unity IL patching, firewall rules, Goldberg interface generation) are declarative only: fatal ones block before any mutation (`blocked_external`), warning ones are reported in `pendingExternal`, none are executed or claimed. The payload manifest is self-pinned by hashing the local tree at plan time (no publisher manifest exists; the JSON `warnings` say so). Shipped game mods (`refix_mods/`) deploy only with active BLU. A legacy/reduced deployment with no recorded manifest is refused (`suite_manifest_missing`) until `emulator uninstall` clears it. |
+| `refix suite-uninstall <ref> --yes [--dry-run]` | Manifest-driven uninstall of a recorded suite deployment: removes exactly the recorded files (hash-checked), restores the recorded backups, preserves `saves/`, `steam_settings/` and `BepInEx/`, and deletes the install manifest. Without a recorded manifest it refuses (`suite_manifest_missing`) and points at `emulator uninstall`. Firewall rule removal stays declarative (`pendingExternal`). |
 
 ### DLCs
 
@@ -140,7 +144,7 @@ responsible for misuse of this tool.
 |---|---|
 | `dlc list <ref>` | DLCs recorded for the instance. |
 | `dlc status <ref>` | Whether Import DLCs is installed, plus the disclaimer. |
-| `dlc install <ref> --yes [--dry-run]` | Install Import DLCs. |
+| `dlc install <ref> --yes [--dlcs all\|none\|<id,id>] [--dry-run]` | Install Import DLCs, optionally with an exact DLC selection (`none` uninstalls). `dlc list`/`status` report the effective selection. |
 | `dlc uninstall <ref> --yes [--dry-run]` | Remove it and restore the original Steam API library. |
 
 ### Mods and workshop
@@ -153,11 +157,20 @@ environment (`BLUESTAR_CURSEFORGE_API_KEY`, `BLUESTAR_NEXUSMODS_API_KEY`,
 `BLUESTAR_STEAM_API_KEY`) > bundled; keys travel as headers only and are
 never printed. A Nexus `nxm://` link carries a token, so `mods manual`
 reads it from stdin or `BLUESTAR_NXM_LINK`, never as an argument.
+That is CLI-only: `nxm://`/`bluestar://` links clicked in a browser are
+handled by the app entry point through the OS protocol registration
+(Windows Setup registers both schemes; the Linux `.desktop` declares
+`x-scheme-handler/nxm` and `x-scheme-handler/bluestar`), not by a CLI
+command.
 
 | Command | Description |
 |---|---|
 | `mods list <ref>` | Installed mods. |
 | `mods install <ref> <file> [--dry-run] [--allow-low-confidence]` | Install a local mod file. |
+| `mods update <ref> <file> [--dry-run] [--allow-low-confidence]` | Update an already-installed local mod from a new copy of its source; refuses when the mod is not installed. |
+| `mods validate-key --provider curseforge\|nexus\|steam` | Validate the configured API key (personal override or environment) against the provider. The key never appears in the output. |
+| `fixes list <ref>` | Installed fix layers on the instance. |
+| `fixes uninstall <ref> <layerId> --yes [--dry-run]` | Remove one fix layer: restores backed-up originals and deletes files the layer added. |
 | `mods uninstall <ref> <modId> --yes [--dry-run]` | Remove a mod. |
 | `mods toggle <ref> <modId> --on\|--off` | Enable or disable a mod. |
 | `mods search <ref\|community> [query...] [--limit <n>]` | Search Thunderstore. The first argument is an instance reference or a community id. |
@@ -170,7 +183,7 @@ reads it from stdin or `BLUESTAR_NXM_LINK`, never as an argument.
 | `modpack apply <ref> <name> [--dry-run]` | Apply a modpack: enable its mods, disable other managed mods, report missing ones. |
 | `modpack default <ref> [--dry-run]` | Clear the active modpack marker (does not re-enable anything). |
 | `modpack delete <ref> <name> --yes [--dry-run]` | Delete a modpack. |
-| `modpack import <ref> <zip> [--dry-run]` | Import a modpack ZIP. |
+| `modpack import <ref> <zip> [--dry-run]` | Import a modpack ZIP. `--dry-run` parses and validates the ZIP and reports the pack it would import. |
 | `modpack export <ref> <name> --out <zip> [--overwrite] [--dry-run]` | Export a modpack ZIP. |
 | `mods loader-releases <ref> --loader bepinex\|ue4ss [--prereleases]` | Loader releases installable for the instance (builtin fallback offline). |
 | `mods loader-install <ref> --loader bepinex\|ue4ss [--version <v>] [--prereleases] [--dry-run]` | Install/update the mod loader, preserving existing mods and config. SHA-256 is verified when GitHub publishes a digest; otherwise the result declares `digestVerified: false`. |
@@ -196,7 +209,7 @@ echo "YOUR-CODE" | BlueStar cli blu activate --json
 
 | Command | Description |
 |---|---|
-| `shortcuts add <ref> [--steam] [--desktop] [--start-menu] [--dry-run]` | Create shortcuts. Steam is the default. Steam shortcuts launch through BlueStar so playtime is tracked on the shortcut. `--desktop`/`--start-menu` are not wired in the CLI yet (`lnk_not_ported`); the GUI creates those. |
+| `shortcuts add <ref> [--steam] [--desktop] [--start-menu] [--dry-run]` | Create shortcuts. Steam is the default. Steam shortcuts launch through BlueStar so playtime is tracked on the shortcut, and already-local artwork (custom grid banner, banner and icon) is deployed into each Steam profile's grid folder; downloading artwork from Steam's CDN is not ported yet. `--desktop`/`--start-menu` are not wired in the CLI yet (`lnk_not_ported`); the GUI creates those. |
 | `settings show` | Current settings, secrets redacted. |
 | `settings get <key>` | One setting, secrets redacted. |
 | `settings set <key> <value> [--dry-run]` | Set one of: `language`, `download-dir`, `delete-depots-after-install`, `show-nsfw`, `show-drm`, `explore-grid-view`. Booleans accept `true/on/yes/1` and `false/off/no/0`. |
@@ -231,17 +244,18 @@ BlueStar cli instances delete "Old Game" --delete-files --dry-run --json
 
 ## Limitations
 
-- Creating an instance from the catalog with depot download still needs the
-  GUI: depot and manifest resolution for a fresh catalog entry happens
-  there. `instances create` makes the entry; `downloads start` then reports
-  `no_depots` until the depots are resolved.
-- Per-DLC enable/disable toggles are not exposed; `dlc install` and
-  `dlc uninstall` cover the whole Import DLCs deployment.
+- Depot resolution for a fresh entry goes through the manifest
+  providers; with no provider coverage or offline, `instances create`
+  still makes the entry with `depotsResolved:false` and
+  `downloads start` reports `no_depots` until a later create heals it.
+  Contents-only listings carry no platform metadata, so their depots
+  are not preselected.
 - Mod loader install/uninstall, status/version and enable/disable
   toggle are available in the CLI and the GUI Mods tab (BLU);
   release choice is newest stable or `--version`.
 - ReFix profiles can be listed/created/activated/imported from the
-  CLI; profile selection at launch is not exposed.
+  CLI and selected at launch with `instances launch --profile <id>`;
+  the GUI Detail tab has no profile section yet.
 - `catalog search`/`suggest`/`explore` answer from the local catalog
   (offline); `metadata`/`dlc`/`events`/`tags` query Steam live.
 - Depot downloads need the Rust engine sidecar beside the executable

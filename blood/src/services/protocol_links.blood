@@ -1,0 +1,516 @@
+/// Handler de protocolos del entry Blood (frente AM-1): parseo y
+/// ruteo puros de los enlaces que el sistema operativo entrega como
+/// argumento único al abrir un link `nxm://` / `vortex://` /
+/// `nxm-protocol://` (Nexus Mod Manager) o `bluestar://` (deep link
+/// del sitio), espejando el contrato .NET:
+///
+/// - `App.xaml.cs` (`IsProtocolArg`, cold start e IPC): reconoce
+///   `nxm://`, `vortex://`, `nxm-protocol://` y `bluestar://`
+///   (case-insensitive) como primer argumento de protocolo; el
+///   registro (`NexusModsService.RegisterProtocolHandler`) anota
+///   los cuatro schemes en Windows (`HKCU\Software\Classes\<scheme>`
+///   con `"<exe>" "%1"`) y en Linux vía `.desktop` + xdg-mime. El
+///   registro en sí y el IPC de instancia única (mutex + named pipe
+///   `BlueStar_Nxm_Ipc`) NO viven acá: este módulo solo decide qué
+///   hacer con el argumento en un arranque en frío; sin IPC, una
+///   segunda invocación con link corre su propio proceso (brecha
+///   declarada en el entry).
+/// - `HandleNxmUrlAsync` (MainViewModel): valida con la regex
+///   `^(?:nxm|vortex|nxm-protocol)://<game>/mods/<mod>/files/<file>
+///   ?...key=<token>...expires=<unix>[&user_id=<id>]`, busca la
+///   instancia instalada cuyo dominio Nexus coincide
+///   (`ResolveGameDomainAsync`: mapa AppId→dominio conocido, si no
+///   slug del nombre probado contra la API), gatea BLU
+///   (`RefreshMembership`, si no a Settings) y dispara la
+///   instalación. Acá el ruteo devuelve dominio/mod/file SIN el
+///   token: el enlace crudo nunca entra en la ruta, en mensajes ni
+///   en logs; el entry lo pasa tal cual a
+///   `host_mods.manual_download` (que gatea BLU en el servicio y
+///   tampoco ecoa el input), igual que el flujo manual por
+///   stdin/`BLUESTAR_NXM_LINK`.
+/// - `BlueStarUriParser.TryParse` + `HandleBlueStarUrlAsync`:
+///   `bluestar://explore|app|game|open/<appId>` (o `?appId=`/`?id=`)
+///   y `bluestar://<appId>` abren el detalle del juego en Explore;
+///   `bluestar://instance|library/<appId>` abre la instancia
+///   instalada de ese AppId si existe y si no cae a Explore. Un
+///   host desconocido o un AppId ausente/inválido en .NET se
+///   ignoran en silencio; acá son `Invalid` con exit claro, porque
+///   en el entry Blood el argumento único no tiene otra superficie
+///   y caer en `unknown_command` ecoaría el argumento.
+///
+/// Todo es puro y testeable sin red ni disco: el entry
+/// (`bluestar.main`) detecta la ruta antes del dispatch CLI y la
+/// GUI (`bluestar.gui.main`) consume `open_app_id` /
+/// `open_instance_app_id` de `HostFacts`.
+namespace bluestar.services.protocol_links
+
+/// Acción de un deep link `bluestar://`, espejo de
+/// `BlueStarLinkAction` (.NET).
+@derive(Copy, Eq, Show)
+pub enum BlueStarAction {
+    /// Abrir el detalle del juego en Explore.
+    ExploreGame
+    /// Abrir la instancia instalada del AppId; si no hay, Explore.
+    InstanceOrExploreGame
+}
+
+/// Ruta decidida para el argumento del proceso. Ninguna variante
+/// carga el enlace crudo ni el token `key=` de un `nxm`: solo los
+/// datos seguros de imprimir (dominio, ids, scheme).
+@derive(Eq)
+pub enum ProtocolRoute {
+    /// No es un enlace de protocolo: sigue el dispatch normal
+    /// (GUI sin argumentos, `--gui`, CLI, REPL `cli`/`--cli`).
+    NotProtocol
+    /// Enlace Nexus válido: instalar mod `mod_id` archivo
+    /// `file_id` del dominio `game_domain` en la instancia que
+    /// resuelva a ese dominio, vía la instalación manual existente.
+    Nxm { game_domain: str, mod_id: u64, file_id: u64 }
+    /// Deep link BlueStar válido: abrir la GUI en el destino.
+    BlueStar { action: BlueStarAction, app_id: u64 }
+    /// Scheme de protocolo pero enlace malformado u host
+    /// inesperado: exit claro sin ecoar el argumento. `reason` es
+    /// un código estable (`malformed`, `unknown_host`,
+    /// `extra_arguments`), nunca texto del usuario.
+    Invalid { scheme: str, reason: str }
+}
+
+/// Argumento tal como lo entrega el registro del SO: sin espacios
+/// extremos y sin las comillas envolventes de `"%1"` si el shell
+/// las dejó puestas (`.NET` recorta comillas en `IsBlueStarUri`).
+/// Es el único valor que el entry pasa a `manual_download`; no se
+/// imprime ni se persiste.
+pub fn clean_arg(arg: str) -> str {
+    let trimmed = arg.trim()
+    if trimmed.len() >= 2 && trimmed.starts_with("\"")
+        && trimmed.ends_with("\"") {
+        return trimmed[1..trimmed.len() - 1].trim().clone()
+    }
+    trimmed.clone()
+}
+
+priv fn lower(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+priv fn find_opt(text: str, needle: str) -> Option<u64> {
+    try { .Some(text.find(needle)?) } catch { std.NotFound { .. } => .None }
+}
+
+/// Scheme en minúsculas de un argumento `scheme:...`, o vacío si
+/// no hay `:` o el scheme no es `[a-z][a-z0-9+.-]*`. Solo mira el
+/// prefijo: nunca devuelve nada del resto del enlace.
+priv fn scheme_of(arg: str) -> str {
+    let text = clean_arg(arg)
+    let colon = find_opt(text, ":")
+    if colon is .None {
+        return ""
+    }
+    let at = colon ?? 0
+    if at == 0 {
+        return ""
+    }
+    let scheme = lower(text[0..at].clone())
+    for i in 0..scheme.len() {
+        let byte = scheme.byte(i)
+        let letter = byte >= 97 && byte <= 122
+        let digit = byte >= 48 && byte <= 57
+        if i == 0 && !letter {
+            return ""
+        }
+        if !letter && !digit && byte != 43 && byte != 45 && byte != 46 {
+            return ""
+        }
+    }
+    move scheme
+}
+
+/// Schemes que el .NET registra y reconoce en el entry
+/// (`IsProtocolArg` + `RegisterProtocolHandler`).
+pub fn is_protocol_scheme(scheme: str) -> bool {
+    scheme == "nxm" || scheme == "vortex" || scheme == "nxm-protocol"
+        || scheme == "bluestar"
+}
+
+/// True si el argumento es un enlace de protocolo (válido o no):
+/// el entry lo intercepta siempre, para que un enlace malformado
+/// nunca caiga en `unknown_command`, que ecoa el argumento y
+/// filtraría el token `key=`.
+pub fn is_protocol_arg(arg: str) -> bool {
+    is_protocol_scheme(scheme_of(arg))
+}
+
+/// Dominio Nexus plausible como host: slug `[a-z0-9_-]+` ya en
+/// minúsculas. Cualquier otra cosa (espacios, `@`, `:puerto`,
+/// `%`, unicode) es host inesperado, no un dominio a buscar.
+priv fn valid_game_domain(domain: str) -> bool {
+    if domain.len() == 0 {
+        return false
+    }
+    for i in 0..domain.len() {
+        let byte = domain.byte(i)
+        let ok = (byte >= 97 && byte <= 122)
+            || (byte >= 48 && byte <= 57) || byte == 95 || byte == 45
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_nxm_route(scheme: str, text: str) -> ProtocolRoute {
+    // La validación de forma es la del flujo manual existente
+    // (`mods_online.parse_nxm_link`, misma regex que .NET): acá
+    // solo se extrae lo seguro y se descarta key/expires/user_id.
+    let link = bluestar.services.mods_online.parse_nxm_link(text)
+    if link is .None {
+        return .Invalid { scheme: scheme.clone(), reason: "malformed" }
+    }
+    let parsed = link ?? bluestar.services.mods_online.NexusNxmLink {
+        game_domain: "",
+        mod_id: 0,
+        file_id: 0,
+        key: "",
+        expires: 0,
+        user_id: .None,
+    }
+    if !valid_game_domain(parsed.game_domain)
+        || parsed.mod_id == 0 || parsed.file_id == 0 {
+        return .Invalid { scheme: scheme.clone(), reason: "malformed" }
+    }
+    .Nxm {
+        game_domain: parsed.game_domain.clone(),
+        mod_id: parsed.mod_id,
+        file_id: parsed.file_id,
+    }
+}
+
+/// AppId positivo de 32 bits (`uint.TryParse` + `> 0` en .NET).
+priv fn parse_app_id(text: str) -> Option<u64> {
+    let value = bluestar.storage.parse_decimal_u64(text.trim())
+    match value {
+        .Some(id) => if id > 0 && id <= 4294967295 {
+            .Some(id)
+        } else {
+            .None
+        }
+        .None => .None
+    }
+}
+
+priv fn query_app_id(query: str) -> Option<u64> {
+    for pair in query.split("&") {
+        let eq = find_opt(pair, "=")
+        if eq is .Some(at) && at > 0 {
+            let key = lower(pair[0..at].clone())
+            if key == "appid" || key == "id" {
+                return parse_app_id(pair[at + 1..pair.len()].clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_bluestar_route(text: str) -> ProtocolRoute {
+    // Espejo de `BlueStarUriParser.TryParse`: host = acción o
+    // AppId directo, primer segmento del path o `?appId=`/`?id=`
+    // como AppId. Sin userinfo ni puerto: .NET los tolera vía
+    // `Uri.Host`, acá un host con `@`/`:` es inesperado y se
+    // rechaza en vez de adivinar.
+    let rest = text["bluestar://".len()..text.len()].clone()
+    let hash = find_opt(rest, "#") ?? rest.len()
+    let no_fragment = rest[0..hash].clone()
+    let query_at = find_opt(no_fragment, "?")
+    let authority_path = match query_at {
+        .Some(at) => no_fragment[0..at].clone()
+        .None => no_fragment.clone()
+    }
+    let query = match query_at {
+        .Some(at) => no_fragment[at + 1..no_fragment.len()].clone()
+        .None => ""
+    }
+    let slash = find_opt(authority_path, "/")
+    let host = lower(match slash {
+        .Some(at) => authority_path[0..at].clone()
+        .None => authority_path.clone()
+    })
+    let path = match slash {
+        .Some(at) => authority_path[at + 1..authority_path.len()].clone()
+        .None => ""
+    }
+    if host.len() == 0 || host.contains("@") || host.contains(":")
+        || host.contains("%") || host.contains(" ") {
+        return .Invalid { scheme: "bluestar", reason: "unknown_host" }
+    }
+    // Host numérico directo: bluestar://730
+    let direct = parse_app_id(host)
+    if direct is .Some(app_id) {
+        return .BlueStar { action: .ExploreGame, app_id: app_id }
+    }
+    let action: Option<BlueStarAction> = match host {
+        "explore" | "app" | "game" | "open" => .Some(.ExploreGame)
+        "instance" | "library" => .Some(.InstanceOrExploreGame)
+        _ => .None
+    }
+    if action is .None {
+        return .Invalid { scheme: "bluestar", reason: "unknown_host" }
+    }
+    let first_segment = path.split("/")[0].clone()
+    let app_id: Option<u64> = match parse_app_id(first_segment) {
+        .Some(id) => .Some(id)
+        .None => query_app_id(query)
+    }
+    match app_id {
+        .Some(id) => .BlueStar {
+            action: action ?? .ExploreGame,
+            app_id: id,
+        }
+        .None => .Invalid { scheme: "bluestar", reason: "malformed" }
+    }
+}
+
+/// Ruta para un argumento suelto. Un scheme de protocolo sin
+/// `://` (p. ej. `nxm:foo`) es `Invalid`, no `NotProtocol`: así
+/// el entry lo rechaza sin ecoarlo.
+pub fn parse_protocol_arg(arg: str) -> ProtocolRoute {
+    let scheme = scheme_of(arg)
+    if !is_protocol_scheme(scheme) {
+        return .NotProtocol
+    }
+    let text = clean_arg(arg)
+    if !lower(text).starts_with("${scheme}://") {
+        return .Invalid { scheme: scheme.clone(), reason: "malformed" }
+    }
+    if scheme == "bluestar" {
+        return parse_bluestar_route(text)
+    }
+    parse_nxm_route(scheme, text)
+}
+
+/// Ruta para la línea de comandos completa: el handler es de
+/// argumento único, como lo invoca el registro del SO
+/// (`"<exe>" "%1"`). Si el primer argumento es de protocolo y hay
+/// más argumentos, es `Invalid` (`extra_arguments`) en vez de
+/// caer al dispatch CLI, que ecoaría el enlace con su token en
+/// `unknown_command`. Sin argumentos o con otro primer argumento
+/// es `NotProtocol` y nada cambia (GUI / `--gui` / CLI / REPL).
+pub fn route_for_args(args: Vec<str>) -> ProtocolRoute {
+    if args.len() == 0 || !is_protocol_arg(args[0]) {
+        return .NotProtocol
+    }
+    if args.len() > 1 {
+        return .Invalid {
+            scheme: scheme_of(args[0]),
+            reason: "extra_arguments",
+        }
+    }
+    parse_protocol_arg(args[0])
+}
+
+/// Etiqueta segura de imprimir/loguear para una ruta: sin query,
+/// sin token, sin texto crudo del usuario.
+pub fn redacted_label(route: ProtocolRoute) -> str {
+    match route {
+        .NotProtocol => ""
+        .Nxm { game_domain, mod_id, file_id } =>
+            "nxm://${game_domain}/mods/${mod_id}/files/${file_id}"
+        .BlueStar { action, app_id } => match action {
+            .ExploreGame => "bluestar://explore/${app_id}"
+            .InstanceOrExploreGame => "bluestar://instance/${app_id}"
+        }
+        .Invalid { scheme, reason: _ } => "${scheme}://<redacted>"
+    }
+}
+
+/// Mensaje de error para una ruta `Invalid`, sin ecoar el
+/// argumento. Vacío para rutas válidas.
+pub fn error_message(route: ProtocolRoute) -> str {
+    match route {
+        .Invalid { scheme, reason } => match reason {
+            "unknown_host" =>
+                "Unknown ${scheme}:// link target. Expected bluestar://explore/<appId> or bluestar://instance/<appId>."
+            "extra_arguments" =>
+                "A ${scheme}:// link must be the only argument."
+            _ => if scheme == "bluestar" {
+                "That is not a valid bluestar:// link. Expected bluestar://explore/<appId> or bluestar://instance/<appId>."
+            } else {
+                "That is not a valid Nexus Mod Manager download link. Click Mod Manager Download on the Nexus page and open the fresh link."
+            }
+        }
+        _ => ""
+    }
+}
+
+/// Índice de la instancia que corresponde a un dominio Nexus,
+/// espejo de `HandleNxmUrlAsync` + `ResolveGameDomainAsync` sin
+/// red: primero el mapa AppId→dominio conocido
+/// (`mods_online.nexus_known_domain`), después el slug del nombre
+/// (`mods_online.nexus_slug`) igual al dominio. .NET además prueba
+/// el slug contra la API con la clave del usuario antes de
+/// aceptarlo; acá la igualdad exacta slug==dominio es el criterio
+/// y la instalación posterior valida contra Nexus de todos modos.
+/// `app_ids` y `names` van en paralelo (mismo orden que las
+/// instancias del entry); gana la primera coincidencia.
+pub fn nxm_instance_index(
+    game_domain: str,
+    app_ids: Vec<u64>,
+    names: Vec<str>,
+) -> Option<u64> {
+    let domain = lower(game_domain.trim())
+    for i in 0..app_ids.len() {
+        let known = bluestar.services.mods_online.nexus_known_domain(
+            app_ids[i],
+        )
+        if known is .Some(found) && found == domain {
+            return .Some(i)
+        }
+    }
+    for i in 0..names.len() {
+        if bluestar.services.mods_online.nexus_slug(names[i]) == domain
+            && domain.len() > 0 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// ── Tests ────────────────────────────────────────────────────────────
+
+test "protocol nxm: parseo válido sin token en la ruta" {
+    let route = parse_protocol_arg(
+        "nxm://skyrimspecialedition/mods/123/files/456?key=fixture-token&expires=1893456000&user_id=789",
+    )
+    assert route == .Nxm {
+        game_domain: "skyrimspecialedition",
+        mod_id: 123,
+        file_id: 456,
+    }
+    // La etiqueta imprimible no lleva query ni token.
+    assert redacted_label(route)
+        == "nxm://skyrimspecialedition/mods/123/files/456"
+    assert !redacted_label(route).contains("fixture-token")
+    assert error_message(route) == ""
+    // Schemes alias del registro .NET y case-insensitive.
+    assert parse_protocol_arg(
+        "VORTEX://Fallout4/mods/1/files/2?key=t&expires=1",
+    ) == .Nxm { game_domain: "fallout4", mod_id: 1, file_id: 2 }
+    assert parse_protocol_arg(
+        "nxm-protocol://skyrim/mods/3/files/4?expires=1&key=t",
+    ) == .Nxm { game_domain: "skyrim", mod_id: 3, file_id: 4 }
+    // Comillas envolventes del registro "%1".
+    assert parse_protocol_arg(
+        "\"nxm://skyrim/mods/3/files/4?key=t&expires=1\"",
+    ) == .Nxm { game_domain: "skyrim", mod_id: 3, file_id: 4 }
+    assert clean_arg("  \"nxm://x\"  ") == "nxm://x"
+}
+
+test "protocol nxm: malformados y host inesperado sin filtrar" {
+    for bad in [
+        "nxm://skyrim/mods/1/files/2",
+        "nxm://skyrim/mods/1/files/2?expires=1",
+        "nxm://skyrim/mods/x/files/2?key=fixture-token&expires=1",
+        "nxm://skyrim/mods/0/files/2?key=fixture-token&expires=1",
+        "nxm://sky rim/mods/1/files/2?key=fixture-token&expires=1",
+        "nxm://user@skyrim/mods/1/files/2?key=fixture-token&expires=1",
+        "nxm:skyrim/mods/1/files/2?key=fixture-token&expires=1",
+        "nxm://",
+    ] {
+        let route = parse_protocol_arg(bad)
+        assert route == .Invalid { scheme: "nxm", reason: "malformed" }
+        assert redacted_label(route) == "nxm://<redacted>"
+        assert !error_message(route).contains("fixture-token")
+        assert !error_message(route).contains("skyrim")
+    }
+}
+
+test "protocol bluestar: formas del parser .NET" {
+    for arg in [
+        "bluestar://explore/730",
+        "bluestar://app/730",
+        "bluestar://game/730",
+        "bluestar://open/730",
+        "bluestar://730",
+        "bluestar://explore?appId=730",
+        "bluestar://explore?id=730",
+        "BlueStar://EXPLORE/730",
+        "\"bluestar://explore/730\"",
+    ] {
+        let route = parse_protocol_arg(arg)
+        assert route == .BlueStar { action: .ExploreGame, app_id: 730 }
+        assert redacted_label(route) == "bluestar://explore/730"
+    }
+    for arg in ["bluestar://instance/730", "bluestar://library?appId=730"] {
+        let route = parse_protocol_arg(arg)
+        assert route == .BlueStar {
+            action: .InstanceOrExploreGame,
+            app_id: 730,
+        }
+        assert redacted_label(route) == "bluestar://instance/730"
+    }
+}
+
+test "protocol bluestar: host inesperado y malformados" {
+    assert parse_protocol_arg("bluestar://settings/730")
+        == .Invalid { scheme: "bluestar", reason: "unknown_host" }
+    assert parse_protocol_arg("bluestar://user@explore/730")
+        == .Invalid { scheme: "bluestar", reason: "unknown_host" }
+    assert parse_protocol_arg("bluestar://explore:8080/730")
+        == .Invalid { scheme: "bluestar", reason: "unknown_host" }
+    for bad in [
+        "bluestar://explore",
+        "bluestar://explore/0",
+        "bluestar://explore/abc",
+        "bluestar://explore?appId=abc",
+        "bluestar://4294967296",
+        "bluestar:explore/730",
+        "bluestar://",
+    ] {
+        let route = parse_protocol_arg(bad)
+        assert route is .Invalid { scheme: "bluestar", reason: _ }
+        assert redacted_label(route) == "bluestar://<redacted>"
+        assert error_message(route).len() > 0
+    }
+    assert error_message(parse_protocol_arg("bluestar://settings/1"))
+        .contains("unknown")
+        || error_message(parse_protocol_arg("bluestar://settings/1"))
+            .contains("Unknown")
+}
+
+test "protocol ruteo: argumento único y no-protocolo intacto" {
+    assert route_for_args([]) == .NotProtocol
+    assert route_for_args(["--gui"]) == .NotProtocol
+    assert route_for_args(["cli"]) == .NotProtocol
+    assert route_for_args(["--cli"]) == .NotProtocol
+    assert route_for_args(["mods", "manual", "ref"]) == .NotProtocol
+    assert route_for_args(["https://example.com/mods/1"]) == .NotProtocol
+    assert parse_protocol_arg("help") == .NotProtocol
+    // Protocolo con argumentos extra: Invalid, nunca dispatch CLI
+    // (unknown_command ecoaría el token).
+    let extra = route_for_args([
+        "nxm://skyrim/mods/1/files/2?key=fixture-token&expires=1",
+        "--json",
+    ])
+    assert extra == .Invalid { scheme: "nxm", reason: "extra_arguments" }
+    assert !error_message(extra).contains("fixture-token")
+    assert route_for_args(["bluestar://explore/730", "--gui"])
+        == .Invalid { scheme: "bluestar", reason: "extra_arguments" }
+    assert is_protocol_arg("nxm://x") && is_protocol_arg("bluestar://x")
+    assert !is_protocol_arg("mods") && !is_protocol_arg("--gui")
+}
+
+test "protocol nxm: instancia por dominio conocido y por slug" {
+    // Mapa conocido gana aunque el slug de otra instancia coincida.
+    assert nxm_instance_index(
+        "skyrimspecialedition",
+        [377160, 489830],
+        ["Skyrim Special Edition", "Whatever"],
+    ) == .Some(1)
+    // Sin mapa: slug exacto del nombre.
+    assert nxm_instance_index(
+        "somegame",
+        [1, 2],
+        ["Other Game", "Some Game!"],
+    ) == .Some(1)
+    assert nxm_instance_index("fallout4", [1], ["Nope"]) == .None
+    assert nxm_instance_index("", [489830], ["Skyrim"]) == .None
+}

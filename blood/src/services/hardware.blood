@@ -1,0 +1,302 @@
+/// Local hardware + requirements comparison consumer for
+/// `enableRequirementsComparison` (vía AN3): the .NET "Your PC
+/// vs Requirements" card (HwCard strings) over the catalog's
+/// parsed min/rec specs (`min_ram_mb`, `rec_gpu_score`, ...).
+///
+/// Honesty rules: a component only counts when both sides are
+/// known. Local RAM is gathered for real on Linux
+/// (`/proc/meminfo` MemTotal); there is no Windows/macOS probe
+/// in this build (no FFI for it), and no CPU/GPU benchmark
+/// score source, so those read as unknown instead of invented
+/// numbers. A verdict over a subset is flagged `partial`. With
+/// the setting off the comparison is `Disabled` and the Detail
+/// card does not render; with nothing comparable it is
+/// `Unknown`, never a pass.
+namespace bluestar.services.hardware
+
+/// Locally detected hardware. `None` = not detected on this
+/// platform/build, not zero.
+pub struct LocalHardware {
+    pub ram_mb: Option<i64> = .None
+    pub vram_mb: Option<i64> = .None
+    pub cpu_score: Option<i64> = .None
+    pub gpu_score: Option<i64> = .None
+    /// Where the facts came from (`linux-proc-meminfo`,
+    /// `unavailable`), for the card's detected-hardware line.
+    pub source: str = "unavailable"
+}
+
+/// Parses `MemTotal:       16384000 kB` from meminfo text into
+/// MiB. Pure over the text so it is testable without /proc.
+pub fn parse_meminfo_ram_mb(text: str) -> Option<i64> {
+    for line in text.split("\n") {
+        if line.starts_with("MemTotal:") {
+            let digits = ""
+            for i in 0..line.len() {
+                let byte = line.byte(i)
+                if byte >= 48 && byte <= 57 {
+                    digits.push_byte(byte & 127)
+                } else if digits.len() > 0 {
+                    break
+                }
+            }
+            if digits.len() == 0 {
+                return .None
+            }
+            let kb: i64 = 0
+            for i in 0..digits.len() {
+                kb = kb * 10 + (digits.byte(i) - 48).to_i64()
+            }
+            if kb <= 0 {
+                return .None
+            }
+            return .Some(kb / 1024)
+        }
+    }
+    .None
+}
+
+/// Real local facts for this platform. Linux reads
+/// `/proc/meminfo`; every other platform returns the honest
+/// unavailable shape until a probe exists.
+pub fn gather_local_hardware() -> LocalHardware needs { std.sys.Fs } {
+    if bluestar.platform.current_os() is .Linux {
+        let text_opt: Option<str> = try {
+            std.sys.Fs.read_text("/proc/meminfo")?
+        }
+        if text_opt is .Some(text) {
+            let ram = parse_meminfo_ram_mb(text)
+            if ram is .Some(_) {
+                return LocalHardware {
+                    ram_mb: ram,
+                    source: "linux-proc-meminfo",
+                }
+            }
+        }
+    }
+    LocalHardware {}
+}
+
+/// Comparison verdict, mirroring the HwVerdict strings.
+@derive(Copy, Eq, Show)
+pub enum RequirementsVerdict {
+    Disabled
+    Unknown
+    BelowMinimum
+    MeetsMinimum
+    MeetsRecommended
+}
+
+pub fn RequirementsVerdict.code(verdict: RequirementsVerdict) -> str {
+    match verdict {
+        .Disabled => "disabled"
+        .Unknown => "unknown"
+        .BelowMinimum => "below_minimum"
+        .MeetsMinimum => "meets_minimum"
+        .MeetsRecommended => "meets_recommended"
+    }
+}
+
+/// One compared component row for the card.
+pub struct ComponentRow {
+    pub component: str = ""
+    pub local: Option<i64> = .None
+    pub minimum: Option<i64> = .None
+    pub recommended: Option<i64> = .None
+    /// `None` when either side is unknown.
+    pub meets_minimum: Option<bool> = .None
+    pub meets_recommended: Option<bool> = .None
+}
+
+pub struct RequirementsComparison {
+    pub verdict: RequirementsVerdict = .Unknown
+    pub rows: Vec<ComponentRow> = []
+    /// True when some catalog component could not be compared
+    /// (local fact unknown), so the verdict covers a subset.
+    pub partial: bool = false
+    /// Components actually compared against minimum/recommended.
+    pub compared_minimum: u64 = 0
+    pub compared_recommended: u64 = 0
+}
+
+priv fn row(
+    component: str,
+    local: Option<i64>,
+    minimum: Option<i64>,
+    recommended: Option<i64>,
+) -> ComponentRow {
+    ComponentRow {
+        component: component.clone(),
+        local: local,
+        minimum: minimum,
+        recommended: recommended,
+        meets_minimum: match (local, minimum) {
+            (.Some(have), .Some(need)) => .Some(have >= need)
+            _ => .None
+        },
+        meets_recommended: match (local, recommended) {
+            (.Some(have), .Some(need)) => .Some(have >= need)
+            _ => .None
+        },
+    }
+}
+
+/// Compares one catalog app's specs against local hardware.
+/// Disabled short-circuits before any comparison; an app with
+/// no specs, or no comparable component, is Unknown.
+pub fn compare_requirements(
+    enabled: bool,
+    app: bluestar.catalog.CatalogApp,
+    local: LocalHardware,
+) -> RequirementsComparison {
+    if !enabled {
+        return RequirementsComparison { verdict: .Disabled }
+    }
+    let rows: Vec<ComponentRow> = [
+        row("RAM", local.ram_mb, app.min_ram_mb, app.rec_ram_mb),
+        row("VRAM", local.vram_mb, app.min_vram_mb, app.rec_vram_mb),
+        row("CPU", local.cpu_score, app.min_cpu_score, app.rec_cpu_score),
+        row("GPU", local.gpu_score, app.min_gpu_score, app.rec_gpu_score),
+    ]
+    let compared_minimum: u64 = 0
+    let compared_recommended: u64 = 0
+    let failed_minimum = false
+    let failed_recommended = false
+    let partial = false
+    for entry in rows {
+        if entry.minimum is .Some(_) || entry.recommended is .Some(_) {
+            if entry.local is .None {
+                partial = true
+            }
+        }
+        if entry.meets_minimum is .Some(pass) {
+            compared_minimum += 1
+            if !pass {
+                failed_minimum = true
+            }
+        }
+        if entry.meets_recommended is .Some(pass) {
+            compared_recommended += 1
+            if !pass {
+                failed_recommended = true
+            }
+        }
+    }
+    let verdict: RequirementsVerdict = if compared_minimum == 0
+        && compared_recommended == 0 {
+        .Unknown
+    } else if failed_minimum {
+        .BelowMinimum
+    } else if compared_recommended > 0 && !failed_recommended {
+        .MeetsRecommended
+    } else {
+        .MeetsMinimum
+    }
+    RequirementsComparison {
+        verdict: verdict,
+        rows: rows,
+        partial: partial,
+        compared_minimum: compared_minimum,
+        compared_recommended: compared_recommended,
+    }
+}
+
+priv fn fixture_app() -> bluestar.catalog.CatalogApp {
+    bluestar.catalog.CatalogApp {
+        app_id: 730,
+        name: "Fixture",
+        normalized_name: "fixture",
+        compact_name: "fixture",
+        app_type: "game",
+        last_modified: 0,
+        price_change_number: 0,
+        review_percent: .None,
+        review_count: .None,
+        positive_reviews: .None,
+        negative_reviews: .None,
+        rating_updated_at: .None,
+        header_image_url: .None,
+        price_text: .None,
+        price_cents: .None,
+        discount_percent: 0,
+        release_date_text: .None,
+        release_date_utc: .None,
+        has_windows: true,
+        has_mac: false,
+        has_linux: false,
+        is_nsfw: false,
+        has_drm: false,
+        drm_name: .None,
+        has_anticheat: false,
+        anticheat_name: .None,
+        has_external_launcher: false,
+        launcher_name: .None,
+        has_account: false,
+        account_name: .None,
+        has_eula: false,
+        eula_name: .None,
+        dlc_count: .None,
+        storage_mb: .None,
+        min_ram_mb: .Some(8192),
+        rec_ram_mb: .Some(16384),
+        min_vram_mb: .None,
+        rec_vram_mb: .None,
+        min_cpu_score: .None,
+        rec_cpu_score: .None,
+        min_gpu_score: .Some(5000),
+        rec_gpu_score: .Some(9000),
+        steam_deck_compat: 0,
+        is_enriched: false,
+        tag_ids: [],
+    }
+}
+
+test "hardware meminfo parse and comparison verdicts" {
+    assert parse_meminfo_ram_mb(
+        "MemTotal:       16384000 kB\nMemFree: 1 kB\n")
+        == .Some(16000)
+    assert parse_meminfo_ram_mb("nope\n") is .None
+    let app = fixture_app()
+    // Disabled: no comparison at all.
+    let off = compare_requirements(false, app, LocalHardware {
+        ram_mb: .Some(32768),
+    })
+    assert off.verdict is .Disabled
+    assert off.rows.len() == 0
+    // RAM-only local facts: partial verdict over the subset.
+    let rec = compare_requirements(true, app, LocalHardware {
+        ram_mb: .Some(32768),
+        source: "linux-proc-meminfo",
+    })
+    assert rec.verdict is .MeetsRecommended
+    assert rec.partial
+    assert rec.compared_minimum == 1
+    let min = compare_requirements(true, app, LocalHardware {
+        ram_mb: .Some(8192),
+    })
+    assert min.verdict is .MeetsMinimum
+    let below = compare_requirements(true, app, LocalHardware {
+        ram_mb: .Some(4096),
+    })
+    assert below.verdict is .BelowMinimum
+    // Nothing comparable: unknown, never a pass.
+    let unknown = compare_requirements(true, app, LocalHardware {})
+    assert unknown.verdict is .Unknown
+    assert unknown.partial
+    // Full local facts: not partial, GPU can fail it.
+    let full = compare_requirements(true, app, LocalHardware {
+        ram_mb: .Some(32768),
+        gpu_score: .Some(1000),
+    })
+    assert full.verdict is .BelowMinimum
+    assert !full.partial
+}
+
+test "hardware gather is honest on this platform" {
+    provide { std.sys.MemFs } {
+        // MemFs has no /proc/meminfo: unavailable, not invented.
+        let local = gather_local_hardware()
+        assert local.ram_mb is .None
+        assert local.source == "unavailable"
+    }
+}

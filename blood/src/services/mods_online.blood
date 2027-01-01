@@ -701,8 +701,21 @@ priv fn safe_file_name(name: str) -> str {
             || (byte >= 97 && byte <= 122) || byte == 45 || byte == 95 || byte == 46
         out.push_byte((if ok { byte } else { 95 }) & 127)
     }
-    if out.len() == 0 || out == "." || out == ".." {
+    // Trailing dots/spaces and reserved Windows stems never
+    // survive as a cache file name (Workshop `file_name` is
+    // remote-controlled): trim, then prefix reserved stems.
+    loop {
+        if out.ends_with(".") || out.ends_with(" ") {
+            out = out[0..out.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    if out.len() == 0 {
         return "mod.zip"
+    }
+    if bluestar.services.archive_extract.confined_path(out) is .None {
+        out = "_${out}"
     }
     move out
 }
@@ -5473,4 +5486,13 @@ test "workshop cdn download caches with marker and reuses" {
             assert error.code == "blu_required"
         }
     }
+}
+
+test "safe_file_name sanitizes reserved trailing and dot names" {
+    assert safe_file_name("cool-mod.zip") == "cool-mod.zip"
+    assert safe_file_name("CON") == "_CON"
+    assert safe_file_name("nul.txt") == "_nul.txt"
+    assert safe_file_name("foo.") == "foo"
+    assert safe_file_name("...") == "mod.zip"
+    assert safe_file_name("") == "mod.zip"
 }

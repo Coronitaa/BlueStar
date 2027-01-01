@@ -89,9 +89,17 @@ Flags GUI de captura: `--fixture --detail --settings --explore
   (import AF-2) o pide login manual en caso v20 app-bound. Nunca
   deben aparecer valores de cookie en logs/status.
 - [ ] `nxm://` dentro del panel Nexus: captura sin token y navega a
-  descarga manual. Click en link `nxm://`/`bluestar://` desde el
-  navegador: **falla conocida** (Inno registra los protocolos pero
-  el entry todavía no tiene handler; cae en `unknown_command`).
+  descarga manual.
+- [ ] Protocolos desde el navegador (vía AM): con BlueStar instalado
+  vía Setup (Inno registra `nxm://` y `bluestar://` en HKA →
+  `BlueStar.exe "%1"`), click en un link `nxm://` de Nexus y en uno
+  `bluestar://`. Pasa si la app abre y procesa el link (descarga
+  manual Nexus / acción bluestar) sin caer en `unknown_command` ni
+  mostrar el token en logs; falla si el navegador no ofrece
+  BlueStar, si abre sin procesar el link o si crashea. Repetir con
+  la app ya abierta y registrar si abre una segunda instancia (el
+  .NET reenviaba el link por named pipe a la instancia viva; en
+  Blood eso queda por verificar).
 - [ ] Sin runtime/loader (copia sin `WebView2Loader.dll`): fallback
   «WebView unavailable», sin crash. Fixed Runtime + ACL
   AppContainer: no aplicable al artefacto actual (no se bundlea).

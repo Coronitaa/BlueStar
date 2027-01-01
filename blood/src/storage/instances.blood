@@ -167,6 +167,11 @@ pub struct GameInstanceRecord {
     pub pending_admin_preset_id: Option<str>
     pub refix_mod_ids: Option<Vec<str>>
     pub pending_redeploy_game_fix_id: Option<str>
+    /// Blood-only (vía AO): the install plan asked for prerequisite
+    /// install; .NET does not know this field, byte-preserving
+    /// patches tolerate it. Lets a GUI plan completed by the CLI
+    /// (or vice versa) still run the prerequisites post-step.
+    pub pending_install_prerequisites: bool
     pub installed_fix_layers: Vec<FixLayerRecord>
     pub custom_banner_path: Option<str>
     pub custom_grid_banner_path: Option<str>
@@ -279,6 +284,7 @@ pub fn empty_instance() -> GameInstanceRecord {
         pending_admin_preset_id: .None,
         refix_mod_ids: .None,
         pending_redeploy_game_fix_id: .None,
+        pending_install_prerequisites: false,
         installed_fix_layers: [],
         custom_banner_path: .None,
         custom_grid_banner_path: .None,
@@ -784,6 +790,7 @@ pub fn parse_instance(text: str, fallback_id: Option<str>) -> GameInstanceRecord
                     }
                 }
                 "pendingRedeployGameFixId" => record.pending_redeploy_game_fix_id = as_opt_str(role, key, pair.value)?
+                "pendingInstallPrerequisites" => record.pending_install_prerequisites = as_bool(role, key, pair.value)?
                 "installedFixLayers" => record.installed_fix_layers = parse_fix_layers(role, key, pair.value)?
                 "customBannerPath" => record.custom_banner_path = as_opt_str(role, key, pair.value)?
                 "customGridBannerPath" => record.custom_grid_banner_path = as_opt_str(role, key, pair.value)?

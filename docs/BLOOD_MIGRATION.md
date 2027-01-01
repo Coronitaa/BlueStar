@@ -167,9 +167,7 @@ PE/Unity de disco; hay parser PE sin caller en `refix_suite`);
 playtime sin checkpoint de 60 s (`commit_playtime` sin caller
 productivo) y `lastPlayedAt` con hora de arranque
 (`now_unix` congelado al iniciar el proceso); `already_running:
-false` hardcodeado (`--allow-multiple` decorativo); supervisor sin
-`wineserver -k` al matar (la lógica vive en `run_session`, sin
-caller); shortcuts CLI `--desktop/--start-menu` siguen
+false` hardcodeado (`--allow-multiple` decorativo); shortcuts CLI `--desktop/--start-menu` siguen
 `lnk_not_ported` aunque la GUI ya crea `.desktop`/`.lnk` (el `.lnk`
 de GUI apunta al exe del juego, sin playtime); marker `.portable`
 no mueve los datos junto al exe (sigue `%APPDATA%`); smoke de
@@ -188,49 +186,79 @@ allá del GPL-3 del motor; headers de código obsoletos en
 
 ### Lista final honesta (auditoría vía AL, 2027-01-01)
 
-Lo que queda, sin maquillar, tras integrar AJ+AK+AL sobre
-`c48b0ec` (conteos de la auditoría AL sobre la base: 687
-definiciones `test`, 72 comandos CLI agrupados (+3 meta), 2.202
-claves i18n EN/ES; AK los llevó a 703 tests, 75 comandos y 2.207
-claves ×2, y AJ subió el toolchain a Blood 0.0.29).
+Lo que queda, sin maquillar, tras integrar AM+AN+AO sobre
+`ac8501d` (conteos del árbol integrado, entrada 56: 732 tests,
+82 comandos CLI agrupados (+3 meta), 2.207 claves i18n ×2,
+toolchain Blood 0.0.29).
 
 1. **Verificación real** (el bloque grande): build+run Windows x64
    y Linux arm64, WebView2/WebKitGTK real, gamepad en hardware,
    BLU/claves/búsquedas con claves reales, Inno compilado en
    Windows, DPAPI/cookies/`.lnk`/update apply en Windows, paridad
-   pixel. Checklist listo en `docs/WINDOWS_TEST_CHECKLIST.md`; CI
-   diseñada sin activar en `docs/ci/`.
-2. **Protocolos `nxm://`/`bluestar://` sin handler en el entry**:
-   Inno los registra y el click cae en `unknown_command`. La
-   captura `nxm` dentro del panel Nexus sí funciona. (El doble
-   clic sin argumentos ya abre la GUI desde esta vía; antes caía
-   en el REPL.)
+   pixel, click de protocolos `nxm://`/`bluestar://` desde el
+   navegador (con la app cerrada y abierta), power
+   action/telemetría/hardware en vivo, providers de manifests con
+   claves reales. Checklist listo en
+   `docs/WINDOWS_TEST_CHECKLIST.md`; CI diseñada sin activar en
+   `docs/ci/`.
+2. **Protocolos `nxm://`/`bluestar://`**: handler en el entry
+   cerrado en vía AM (entrada 55) junto con el registro completo:
+   Inno ya registraba ambos en HKA → `BlueStar.exe "%1"` (URL como
+   único argv[1]) y el `.desktop` de Linux suma
+   `x-scheme-handler/nxm` (solo tenía `bluestar`) con `Exec %u`.
+   Queda verificación real: click desde navegador en Windows y
+   Linux, y el comportamiento con la app ya abierta (el .NET
+   reenviaba el link por named pipe a la instancia viva con mutex
+   single-instance; Blood no tenía ese IPC en la base de la vía).
+   La captura `nxm` dentro del panel Nexus ya funcionaba.
 3. **Motor de depots**: auth con cuenta/QR/2FA, Workshop depot,
    branch protegida solo vía FFI, manifest v4/delta.
-4. **Executor SuitePlan inalcanzable**: deploy/switch/uninstall
-   real sigue siendo el reducido sobre archivos; pasos externos
-   Windows (SteamStub/IL/firewall/EOS/EAC/XStore/Scream) sin
-   ejecutar. El #7 de arriba se reabre como «módulos con caller,
-   funciones sueltas sin superficie»: `execute_suite_plan`,
-   `run_session`, `validate_api_key`, `uninstall_fix_layer`,
-   `pump_clear_completed/history`, artwork grid de Steam, entre
-   otras escritas y sin botón/comando que las llame.
-5. **Settings sin consumidor**: `pauseDownloadsWhilePlaying`,
-   `postDownloadPowerAction`, `deleteDepotsAfterInstall`,
-   `checkSystemRequirementsOnStartup`, `enableCommunityTelemetry`,
-   `enableDebugSystem`, `enableRequirementsComparison` existen en
-   storage + pantalla pero ningún servicio los lee.
-6. **CLI sin paridad total de instalación con la GUI**:
-   `downloads start` no corre post-pasos del plan ni orquesta
-   manifest providers (solo el pump GUI), `instances create` no
-   resuelve depots, sin toggles por-DLC ni selección de perfil
-   ReFix al lanzar, perfiles ReFix sin superficie GUI.
+4. **Executor SuitePlan y huérfanas** (cerrado en vía AN,
+   entrada 53): el executor es alcanzable por CLI
+   `refix suite-deploy`/`suite-uninstall` con journal AK e
+   install manifest registrado (externos Windows siguen
+   declarativos: fatales bloquean, warning quedan
+   `pendingExternal`, nada se ejecuta ni se reclama; manifest
+   self-pinned, no del publisher; host GUI sigue con el deploy
+   reducido). Superficie para `validate_api_key`,
+   `uninstall_fix_layer`, `pump_clear_completed/history` (+
+   resume-all), artwork grid local y demás nombradas;
+   `run_session` dado de baja como duplicado del supervisor
+   (rescatado `wineserver -k`). Quedan huérfanas menores sin
+   superficie (constructores de diálogos sin flujo, helpers
+   puros testeados, queue de `host_mods`, ratings) y la
+   descarga de artwork desde CDN Steam sin portar.
+5. **Settings sin consumidor** (cerrado en vía AN, entrada
+   53): los 7 settings tienen consumidor real (pump pausa al
+   jugar/power action con cuenta regresiva cancelable/cleanup
+   de depots, startup check de requisitos, telemetría opt-in,
+   debug system con log y reporte, comparación de hardware en
+   Detail). Brechas declaradas: endpoint de telemetría
+   supuesto sobre el worker de ratings, hardware solo RAM en
+   Linux (resto desconocido, nunca inventado), power sin
+   verificar en Windows real.
+6. ~~**CLI sin paridad total de instalación con la GUI**~~
+   cerrado en vía AO,
+   entrada 54: `downloads start` orquesta manifest
+   providers para pines instalados (sidecar), rechaza rama no
+   pública sin FFI, descarga depots de DLC del plan pendiente y
+   corre los post-pasos al completar (`postSteps` en la salida;
+   `pendingInstallPrerequisites` persiste la intención de
+   prerrequisitos entre procesos); `instances create` resuelve
+   depots por providers (Lua→DepotBox→Hubcap, best-effort,
+   sana existentes sin depots); `dlc install --dlcs
+   all|none|<ids>` con selección efectiva en list/status;
+   `instances launch --profile <id>` activa el perfil antes del
+   spawn. Queda: perfiles ReFix sin superficie GUI (sección en
+   tab Emulator no encajó en esta vía), contents sin metadata
+   no preselecciona, y verificación en vivo con claves reales.
 7. **Descargas directas**: sin camino segmentado (single-stream a
    cualquier tamaño) y extracción ZIP en memoria; cola activa solo
    en memoria (paridad .NET, divergencia aceptable si Valen lo
    confirma). RAR/7z depende de extractor del sistema.
 8. **Mods**: dependencias Thunderstore registradas, no instaladas;
-   Nexus manual `nxm`. Loader toggle/versión, progreso/logros por
+   Nexus manual `nxm` por stdin/env convive con el handler
+   `nxm://` del entry (vía AM). Loader toggle/versión, progreso/logros por
    perfil + `sync.ini` y clave DepotBox personal cerrados en vía
    AK (quedan: versión de loader preexistente desconocida por
    diseño, progreso sin superficie GUI, pump toma la clave al
@@ -1644,4 +1672,157 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     protocolos sin handler, motor, SuitePlan inalcanzable,
     settings sin consumidor, GUI del kit `ui`), pendientes
     de CI activada por Valen y su prueba física con
+    `docs/WINDOWS_TEST_CHECKLIST.md`.
+
+53. Vía AN huérfanos (2027-01-01, sobre `ac8501d`): fan-out
+    en 3 frentes. AN1 executor alcanzable: CLI
+    `refix suite-deploy <ref> --option <id>` (deploy o switch
+    si hay manifest registrado) y `refix suite-uninstall`,
+    vía `execute_suite_plan_for_instance` con journal AK bajo
+    el profile root e install manifest persistido para
+    switch/uninstall futuros; manifest self-pinned hasheando
+    el árbol provisionado (sin manifest del publisher, se
+    declara), mods shipped solo con BLU, legacy sin manifest
+    rechazado `suite_manifest_missing`, externos Windows
+    declarativos honestos. AN2 huérfanas: botones bulk en
+    Downloads (resume-all/clear-completed/clear-history con
+    host real), `uninstall_fix_layer` en Detail + CLI
+    `fixes list|uninstall`, `mods validate-key` con gate BLU,
+    deploy de artwork local a Steam grid en
+    `shortcuts add --steam` (descarga CDN sigue sin portar),
+    `mods update`, `modpack import --dry-run` real,
+    `downloads clear-history`; baja de `run_session` y su
+    cluster (−1.327 líneas, duplicado del supervisor)
+    rescatando `stop_compat_wineserver` en los kill paths
+    GUI/CLI. AN3 settings: los 7 sin consumidor cableados
+    (pause-while-playing con auto-pausa/reanuda solo
+    auto-pausados, power action 60 s cancelable argv-only por
+    plataforma con `power_error` honesto, cleanup de
+    `.bluestar_dl`/archivo fuente, startup check solo
+    detección, telemetría opt-in ≥180 s a endpoint supuesto
+    declarado, debug log acotado + reporte diagnóstico sin
+    secretos, card de hardware en Detail con desconocidos
+    declarados). Comandos CLI 75 → 82. Evidencia con
+    toolchain 0.0.29 sobre el árbol integrado:
+    `blood check` ok, suite completa 716/716 (primera corrida
+    OOM por vías hermanas en paralelo, re-corrida verde),
+    `blood lint` exit 0 con 573 advices y 0 warnings (3
+    `unused_closure_param` de AN3 cerrados), IR linux-arm64
+    y windows-x64 de 277 shards cada uno.
+    Brechas: manifest self-pinned, externos Windows sin
+    ejecutar, GUI con deploy reducido, huérfanas menores
+    restantes, telemetría/hardware/power sin verificar en
+    vivo, prueba Windows/arm64 real pendiente.
+
+54. Vía AO paridad CLI de instalación (2027-01-01, sobre
+    `ac8501d`, rama `feat/blood-track-cli-parity`): cierra el
+    ítem 6 de la lista final. `downloads start` orquesta
+    manifest providers para pines instalados en sidecar (un
+    registry por comando, clave DepotBox personal>env>bundled y
+    Hubcap env resueltas en el entry, guard HTTPS para claves),
+    rechaza rama no pública sin FFI en vez de bajar
+    public/latest en silencio, incluye depots de DLC del plan
+    pendiente y corre los post-pasos al completar
+    (`prepared_from_record` reconstruye la intención desde
+    `pending_*`, salida `postSteps`, parcial honesto con exit
+    0); `pendingInstallPrerequisites` (campo Blood) persiste el
+    checkbox de prerrequisitos entre GUI y CLI.
+    `instances create` resuelve depots vía
+    `manifest_acquire.discover_depots` (ManifestHub Lua →
+    DepotBox contents → Hubcap contents, claves Lua nunca
+    persistidas, contents sin preselección), best-effort offline
+    con `depotsResolved:false` y sanación de existentes sin
+    depots. `dlc install --dlcs all|none|<ids>` (none =
+    uninstall, subset persiste `unlockedDlcIds`, force-all
+    rechaza subset), selección efectiva en `dlc list|status`,
+    Detail inicializa `selected_dlcs` desde el subset guardado,
+    e `instances launch --profile <id>` activa el perfil tras
+    validar el plan y antes del spawn. Evidencia con toolchain
+    0.0.29: `blood check` ok, suite completa 709/709 (703 base
+    + 6 nuevos; un test previo actualizado al pin adquirido),
+    `blood lint` exit 0 con 567 advices y 0 warnings, IR
+    linux-arm64 y windows-x64 de 277 shards cada uno. Brechas:
+    perfiles ReFix sin sección GUI en tab Emulator, contents
+    sin metadata no preselecciona, Lua puede estar stale
+    (manifest ids informativos, no pin), re-descarga de archivo
+    completo por depot en DepotBox/Hubcap, y verificación en
+    vivo con claves reales/Windows pendiente.
+
+55. Vía AM protocolos + confined_path (2027-01-01, sobre
+    `ac8501d`): handler de protocolos en el entry para
+    `nxm://`/`bluestar://` (antes el click desde el navegador
+    caía en `unknown_command` pese a que Inno ya registraba
+    ambos esquemas en HKA → `BlueStar.exe "%1"`, con la URL como
+    único argv[1]) y endurecimiento ADS/reservados de
+    `confined_path` (segmentos con `:` de alternate data
+    streams/drive y nombres reservados Windows nunca despliegan,
+    en línea con el rechazo que la extracción confinada ya
+    hacía). Registro por plataforma: Windows sin cambio de
+    registro (verificado en `packaging/blood/installer-blood.iss`,
+    solo se documentó el contrato argv[1] en el comentario);
+    Linux suma `x-scheme-handler/nxm` al `.desktop` (solo
+    declaraba `bluestar`) y `Exec` pasa de `%U` a `%u` en
+    `packaging/linux/bluestar.desktop` y en el `sed` de
+    `packaging/blood/package-linux.sh` que lo copia al stage, de
+    modo que el link llega como una sola URL. El generador
+    `.desktop` de código (`services/host_desktop.blood`) es de
+    shortcuts por juego y correctamente no declara handlers de
+    esquema. Docs: ítem 2 de la lista final honesta actualizado,
+    checklist Windows pasa la fila de protocolos de falla
+    conocida a criterio pasa/falla (incluye repetir con la app
+    abierta), `docs/CLI.md` aclara que el link del navegador lo
+    atiende el entry y `mods manual` sigue por stdin/env, y
+    `docs/PACKAGING.md` documenta los handlers del `.desktop`.
+    Evidencia: `blood check` ok, suite 709/709 (703 base + 6
+    de parseo/ruteo de protocolos; una corrida murió por OOM con
+    vías paralelas y se re-corrió entera verde), `blood lint`
+    exit 0 sin warnings (564 advices), IR linux-arm64 y
+    windows-x64 de 278 shards cada uno, todo con toolchain
+    0.0.29. Brechas:
+    verificación real del click en navegador Windows/Linux
+    (registro efectivo en Linux depende de instalar el
+    `.desktop` en ruta XDG; el portable Windows no registra
+    protocolos, solo el Setup), e IPC single-instance: el .NET
+    tenía mutex + named pipe que reenviaba el link a la
+    instancia viva y Blood no lo tenía en la base de esta vía,
+    así que el comportamiento con la app ya abierta queda por
+    verificar/cerrar.
+
+56. Integración AM+AN+AO (2027-01-01, sobre `ac8501d`): merge
+    en orden AN (`30098d3`) → AO (`365f640`) → AM (`ff5e2d2`),
+    cronología renumerada AN=53, AO=54, AM=55. Conflictos:
+    `cli.blood` (tests appendeados AN/AO, ambos bloques
+    conservados íntegros) y este mapa (ítems 4-6 de la lista
+    final: 4-5 de AN + 6 de AO; triple reclamo de la entrada
+    53). El resto auto-mergeó (`gui/main`, `main`, `gui/detail`,
+    `install_plan_apply`, `docs/CLI.md`). Pegamento: conteos de
+    la lista final a 732 tests/82 comandos/2.207 claves, ítem 1
+    absorbe click de protocolos/power/telemetría/providers con
+    claves reales, párrafo `run_session`/`wineserver -k` de
+    gaps chicos retirado (cerrado en AN), matiz `nxm` del ítem
+    8. Residuales ADS/reservados de la auditoría AM cerrados en
+    la integración: `updates_apply` descarta líneas del
+    `SHA256SUMS` viejo no confinadas (`../../x`, ADS, reservados
+    ya no entran al managed set del swap; defensa antes del
+    journal; `asset_name` debe ser un segmento confinado),
+    `mods.safe_id`/`mods_online.safe_file_name`/
+    `game_fixes.sanitize_identifier` sanean reservados, trailing
+    y `.`/`..` (backup/caché nunca escapan un nivel),
+    `mods.join_relative` rechaza reservados/trailing/control,
+    `emulator_dlc.relative_path_is_safe` endurecido con las
+    reglas de segmento de `confined_path` (deploy hereda),
+    export de instancia rechaza nombres que no despliegan en
+    Windows (simetría export/import) y caché de payloads
+    `fresh_install` usa `release.version` validada en vez del
+    tag crudo. Tests nuevos: sanitizadores (3), export
+    reservado (1) y asserts en guards de `emulator_dlc` y en el
+    swap tarball con `SHA256SUMS` hostil + centinela fuera del
+    install dir. Evidencia con toolchain 0.0.29 sobre el árbol
+    final: `blood check` ok, suite completa 732/732, `blood
+    lint` exit 0 con 576 advices y 0 warnings, IR linux-arm64 y
+    windows-x64 de 278 shards cada uno. Brechas: las de la
+    lista final honesta (verificación real Windows/arm64/
+    WebView2/gamepad/claves/Inno/DPAPI/paridad pixel, IPC
+    single-instance de protocolos, motor, GUI del kit `ui`),
+    pendientes de CI activada por Valen y su prueba física con
     `docs/WINDOWS_TEST_CHECKLIST.md`.

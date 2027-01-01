@@ -192,6 +192,12 @@ pub struct Snapshot {
     pub jobs: Vec<JobSnapshot> = []
     pub history: Vec<HistorySnapshot> = []
     pub loaded: bool = false
+    /// Armed post-queue power action (`sleep`/`shutdown`, vía
+    /// AN3) with seconds left, and its failure report. The
+    /// banner offers cancel; the host/pump owns the countdown.
+    pub power_action: Option<str> = .None
+    pub power_seconds_left: u64 = 0
+    pub power_error: Option<str> = .None
 }
 
 /// Snapshot ya cargado desde listas del host/pump.
@@ -219,6 +225,10 @@ pub enum Msg {
     Cancel { id: str }
     Retry { id: str }
     PauseAll
+    ResumeAll
+    ClearCompleted
+    ClearHistory
+    CancelPowerAction
     CommandResult { id: str, ok: bool, message: str }
     TabFocus
     Back
@@ -239,6 +249,10 @@ pub enum Effect {
     Cancel { id: str }
     Retry { id: str }
     PauseAll
+    ResumeAll
+    ClearCompleted
+    ClearHistory
+    CancelPowerAction
     Notice { message: str }
     Back
 }
@@ -364,6 +378,9 @@ pub struct State {
     /// Ids con comando emitido y sin confirmar por snapshot.
     pub pending_ids: Vec<str> = []
     pub pending_pause_all: bool = false
+    pub power_action: Option<str> = .None
+    pub power_seconds_left: u64 = 0
+    pub power_error: Option<str> = .None
 }
 
 pub fn default_state() -> State {
@@ -399,6 +416,9 @@ pub fn with_shell(
         jobs: snapshot.jobs.clone(),
         history: snapshot.history.clone(),
         loaded: snapshot.loaded,
+        power_action: snapshot.power_action.clone(),
+        power_seconds_left: snapshot.power_seconds_left,
+        power_error: snapshot.power_error.clone(),
         strings: strings.clone(),
         language: bluestar.i18n.localization.normalize_language(language),
         theme: theme.clone(),
@@ -664,6 +684,44 @@ pub fn has_pausable(s: State) -> bool {
     pausable_ids(s).len() > 0
 }
 
+/// Hay algo que resume-all reanudaría (jobs pausados).
+pub fn has_resumable(s: State) -> bool {
+    for job in s.jobs {
+        if job.status.can_resume() && !job.is_canceling {
+            return true
+        }
+    }
+    false
+}
+
+/// Hay completados que clear-completed sacaría (cards o historial).
+pub fn has_completed(s: State) -> bool {
+    for job in s.jobs {
+        if job.status is .Completed {
+            return true
+        }
+    }
+    for entry in s.history {
+        if entry.status is .Completed {
+            return true
+        }
+    }
+    false
+}
+
+/// Hay historial o cards terminales que clear-history sacaría.
+pub fn has_clearable_history(s: State) -> bool {
+    if s.history.len() > 0 {
+        return true
+    }
+    for job in s.jobs {
+        if job.status.is_terminal() {
+            return true
+        }
+    }
+    false
+}
+
 /// Velocidad total de lo que está descargando ahora.
 pub fn total_speed_bytes_per_sec(s: State) -> u64 {
     let total: u64 = 0
@@ -910,6 +968,35 @@ priv fn pause_all(mut s: State) -> Effect {
     .PauseAll
 }
 
+/// Comando bulk (resume-all / clear-completed / clear-history):
+/// mismo pendiente que pause-all, rechazo honesto si el snapshot
+/// no tiene nada que el pump pueda hacer.
+priv fn bulk(mut s: State, move effect: Effect) -> Effect {
+    if s.pending_pause_all {
+        return notice_effect(mut s, gap_label(s, "String_DownloadsPending"))
+    }
+    let possible = match effect {
+        .ResumeAll => has_resumable(s)
+        .ClearCompleted => has_completed(s)
+        .ClearHistory => has_clearable_history(s)
+        _ => false
+    }
+    if !possible {
+        return notice_effect(
+            mut s,
+            t_or(s, "String_NoActiveDownloads", "No active downloads"),
+        )
+    }
+    s.pending_pause_all = true
+    s.notice = match effect {
+        .ResumeAll => t_or(s, "String_ResumeAllDownloadsBtn", "Resume all requested.")
+        .ClearCompleted => t_or(s, "String_ClearCompleted", "Clear completed")
+        .ClearHistory => t_or(s, "String_ClearHistoryBtn", "Clear history")
+        _ => ""
+    }
+    move effect
+}
+
 /// Salta a la primera fila de la sección siguiente/anterior con
 /// filas, con wrap entre las tres secciones.
 priv fn jump_section(mut s: State, forward: bool) {
@@ -1003,6 +1090,9 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
             s.jobs = snapshot.jobs.clone()
             s.history = snapshot.history.clone()
             s.loaded = true
+            s.power_action = snapshot.power_action.clone()
+            s.power_seconds_left = snapshot.power_seconds_left
+            s.power_error = snapshot.power_error.clone()
             // El pump ya respondió: los pendientes se confirman o
             // desaparecen con la foto nueva.
             s.pending_ids = []
@@ -1046,6 +1136,23 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
         .Cancel { id } => command(mut s, .Cancel, id)
         .Retry { id } => command(mut s, .Retry, id)
         .PauseAll => pause_all(mut s)
+        .ResumeAll => bulk(mut s, .ResumeAll)
+        .ClearCompleted => bulk(mut s, .ClearCompleted)
+        .ClearHistory => bulk(mut s, .ClearHistory)
+        .CancelPowerAction => {
+            if s.power_action is .None {
+                notice_effect(mut s, t_or(
+                    s, "String_NoActiveTasks",
+                    "No active operations in progress."))
+            } else {
+                s.notice = if s.language == "es" {
+                    "Cancelando la acción de energía…"
+                } else {
+                    "Canceling the power action…"
+                }
+                .CancelPowerAction
+            }
+        }
         .CommandResult { id, ok, message } => {
             if id.len() == 0 {
                 s.pending_pause_all = false
@@ -1439,6 +1546,27 @@ priv fn summary(mut v: ui.View<Msg>, s: State) {
                     .PauseAll,
                 )
             }
+            if has_resumable(s) {
+                v.button(
+                    "resume-all",
+                    t_or(s, "String_ResumeAllDownloadsBtn", "Resume all"),
+                    .ResumeAll,
+                )
+            }
+            if has_completed(s) {
+                v.button(
+                    "clear-completed",
+                    t_or(s, "String_ClearCompleted", "Clear completed"),
+                    .ClearCompleted,
+                )
+            }
+            if has_clearable_history(s) {
+                v.button(
+                    "clear-history",
+                    t_or(s, "String_ClearHistoryBtn", "Clear history"),
+                    .ClearHistory,
+                )
+            }
             if s.pending_pause_all {
                 v.text(
                     "pause-all-pending",
@@ -1511,6 +1639,38 @@ pub fn draw(mut v: ui.View<Msg>, s: State) {
                 "language",
                 bluestar.i18n.localization.display_name(s.language),
                 .ToggleLanguage,
+            )
+        }
+        if s.power_action is .Some(action) {
+            v.row("power-banner", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                v.text(
+                    "power-countdown",
+                    bluestar.i18n.localization.format(
+                        t_or(s, "String_AfterQueueCountdownFormat",
+                            "Action '{0}' in {1}s..."),
+                        [
+                            if action == "sleep" {
+                                t_or(s, "String_PowerActionSleepShort", "Sleep")
+                            } else {
+                                t_or(s, "String_PowerActionShutdownShort", "Shut down")
+                            },
+                            "${s.power_seconds_left}",
+                        ],
+                    ),
+                    v.style(ui.Style { color: .Some(p.warning) }),
+                )
+                v.button(
+                    "power-cancel",
+                    t_or(s, "String_Cancel", "Cancel"),
+                    .CancelPowerAction,
+                )
+            }
+        }
+        if s.power_error is .Some(power_error) {
+            v.text(
+                "power-error",
+                power_error,
+                v.style(ui.Style { color: .Some(p.warning) }),
             )
         }
         if is_empty(s) {
@@ -1826,5 +1986,55 @@ test "downloads conversions and status codes round trip" {
         assert gap.en.len() > 0 && gap.es.len() > 0
         assert table.text("en", gap.key) == gap.en
         assert table.text("es", gap.key) == gap.es
+    }
+}
+
+test "downloads bulk resume clear completed and clear history" {
+    let s = fixture_state("en")
+    // Fixture: Hades downloading, Ñandú paused, completados en historial.
+    assert has_resumable(s) && has_completed(s) && has_clearable_history(s)
+    assert on(mut s, .ResumeAll) == .ResumeAll
+    assert s.pending_pause_all
+    match on(mut s, .ClearCompleted) {
+        .Notice { .. } => {}
+        _ => assert false
+    }
+    let _ = on(mut s, .CommandResult { id: "", ok: true, message: "" })
+    assert !s.pending_pause_all
+    assert on(mut s, .ClearCompleted) == .ClearCompleted
+    let _ = on(mut s, .CommandResult { id: "", ok: true, message: "" })
+    assert on(mut s, .ClearHistory) == .ClearHistory
+    // Vacío: rechazo honesto, sin pendiente.
+    let empty = fixture_state("en")
+    let _ = on(mut empty, .SetSnapshot { snapshot: make_snapshot([], []) })
+    match on(mut empty, .ResumeAll) {
+        .Notice { .. } => {}
+        _ => assert false
+    }
+    match on(mut empty, .ClearCompleted) {
+        .Notice { .. } => {}
+        _ => assert false
+    }
+    match on(mut empty, .ClearHistory) {
+        .Notice { .. } => {}
+        _ => assert false
+    }
+    assert !empty.pending_pause_all
+}
+
+test "downloads power banner snapshot and cancel effect" {
+    let s = default_state()
+    let snapshot = make_snapshot([], [])
+    snapshot.power_action = .Some("sleep")
+    snapshot.power_seconds_left = 42
+    assert on(mut s, .SetSnapshot { snapshot: snapshot }) == .None
+    assert s.power_action == .Some("sleep")
+    assert s.power_seconds_left == 42
+    assert on(mut s, .CancelPowerAction) == .CancelPowerAction
+    // No armed action: honest notice, no effect.
+    let idle = default_state()
+    match on(mut idle, .CancelPowerAction) {
+        .Notice { .. } => {}
+        _ => assert false
     }
 }

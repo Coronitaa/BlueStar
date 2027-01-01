@@ -2,8 +2,8 @@
 Type=Application
 Name=BlueStar
 Comment=Game launcher with ReFix, Proton and mods
-Exec=BlueStar %U
+Exec=BlueStar %u
 Icon=bluestar
 Categories=Game;
 Terminal=false
-MimeType=x-scheme-handler/bluestar;
+MimeType=x-scheme-handler/nxm;x-scheme-handler/bluestar;

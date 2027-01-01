@@ -276,7 +276,10 @@ priv fn join_relative(
     let path = root.clone()
     for segment in relative.split("/") {
         if segment.len() == 0 || segment == "." || segment == ".."
-            || segment.contains("\\") || segment.contains(":") {
+            || segment.contains("\\") || segment.contains(":")
+            || segment.ends_with(".") || segment.ends_with(" ")
+            || bluestar.services.archive_extract.confined_path(segment)
+                is .None {
             fail mods_error(
                 "unsafe_path",
                 "Refusing mod path outside the install folder: '${relative}'.",
@@ -360,6 +363,22 @@ priv fn safe_id(mod_id: str) -> str {
         let ok = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90)
             || (byte >= 97 && byte <= 122) || byte == 45 || byte == 95 || byte == 46
         out.push_byte((if ok { byte } else { 95 }) & 127)
+    }
+    // `..`, `.`, trailing dots and reserved stems must not name
+    // the backup/disabled folder itself (escape one level or a
+    // Windows device name): trim, fall back, prefix reserved.
+    loop {
+        if out.ends_with(".") || out.ends_with(" ") {
+            out = out[0..out.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    if out.len() == 0 {
+        return "mod"
+    }
+    if bluestar.services.archive_extract.confined_path(out) is .None {
+        out = "_${out}"
     }
     move out
 }
@@ -2417,4 +2436,19 @@ test "steam workshop layout uses steam_settings when present, else low rules" {
             assert error.code == "needs_confirmation"
         }
     }
+}
+
+test "safe_id and join_relative refuse reserved and dot segments" {
+    assert safe_id("thunderstore:cool-mod") == "thunderstore_cool-mod"
+    assert safe_id("..") == "mod"
+    assert safe_id(".") == "mod"
+    assert safe_id("") == "mod"
+    assert safe_id("con") == "_con"
+    assert safe_id("foo.") == "foo"
+    let ok = try join_relative("/", "/games/x", "bin/cool.dll")
+    assert ok.is_ok()
+    let reserved = try join_relative("/", "/games/x", "con.txt")
+    assert reserved.is_err()
+    let trailing = try join_relative("/", "/games/x", "foo./bar.dll")
+    assert trailing.is_err()
 }
