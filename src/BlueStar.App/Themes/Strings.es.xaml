@@ -444,6 +444,22 @@
     <!-- ═══ DOWNLOADS VIEW ═══ -->
     <sys:String x:Key="String_DownloadsTitle">Descargas</sys:String>
     <sys:String x:Key="String_DownloadsSubtitle">Cola activa, velocidad y almacenamiento.</sys:String>
+    <sys:String x:Key="String_DownloadsActionRequestedFormat">{0} solicitado: {1} — lo aplica el servicio de descargas.</sys:String>
+    <sys:String x:Key="String_DownloadsCanceled">Cancelado</sys:String>
+    <sys:String x:Key="String_DownloadsHistoryEmpty">Todavía no hay descargas completadas ni fallidas.</sys:String>
+    <sys:String x:Key="String_DownloadsHistoryTitle">Historial</sys:String>
+    <sys:String x:Key="String_DownloadsInvalidAction">Esa acción no está disponible para esta descarga.</sys:String>
+    <sys:String x:Key="String_DownloadsNotLoaded">Descargas todavía no cargadas</sys:String>
+    <sys:String x:Key="String_DownloadsNotLoadedDesc">El host todavía no envió un snapshot de descargas.</sys:String>
+    <sys:String x:Key="String_DownloadsPauseAllRequested">Pausar todo solicitado — lo aplica el servicio de descargas.</sys:String>
+    <sys:String x:Key="String_DownloadsPending">Pendiente…</sys:String>
+    <sys:String x:Key="String_DownloadsPhaseExtracting">Extrayendo</sys:String>
+    <sys:String x:Key="String_DownloadsPhaseManifests">Obteniendo manifiestos</sys:String>
+    <sys:String x:Key="String_DownloadsQueueEmpty">No hay nada esperando en la cola.</sys:String>
+    <sys:String x:Key="String_DownloadsQueuePositionFormat">#{0} en la cola</sys:String>
+    <sys:String x:Key="String_DownloadsQueueTitle">En espera en la cola</sys:String>
+    <sys:String x:Key="String_DownloadsShortcutsHint">↑↓ fila · ←→ acción · Enter ejecutar · P pausar todo · Esc volver</sys:String>
+    <sys:String x:Key="String_DownloadsUnknownJob">Descarga desconocida</sys:String>
     <sys:String x:Key="String_InQueueCount">{0} en cola</sys:String>
     <sys:String x:Key="String_ClearCompleted">Limpiar Completadas</sys:String>
     <sys:String x:Key="String_ClearFailed">Limpiar Fallidas</sys:String>

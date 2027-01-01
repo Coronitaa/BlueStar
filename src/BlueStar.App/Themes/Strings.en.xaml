@@ -444,6 +444,22 @@
     <!-- ═══ DOWNLOADS VIEW ═══ -->
     <sys:String x:Key="String_DownloadsTitle">Downloads</sys:String>
     <sys:String x:Key="String_DownloadsSubtitle">Active queue, speed and storage.</sys:String>
+    <sys:String x:Key="String_DownloadsActionRequestedFormat">{0} requested: {1} — the download service applies it.</sys:String>
+    <sys:String x:Key="String_DownloadsCanceled">Canceled</sys:String>
+    <sys:String x:Key="String_DownloadsHistoryEmpty">No completed or failed downloads yet.</sys:String>
+    <sys:String x:Key="String_DownloadsHistoryTitle">History</sys:String>
+    <sys:String x:Key="String_DownloadsInvalidAction">That action is not available for this download.</sys:String>
+    <sys:String x:Key="String_DownloadsNotLoaded">Downloads not loaded yet</sys:String>
+    <sys:String x:Key="String_DownloadsNotLoadedDesc">The host has not sent a download snapshot yet.</sys:String>
+    <sys:String x:Key="String_DownloadsPauseAllRequested">Pause all requested — the download service applies it.</sys:String>
+    <sys:String x:Key="String_DownloadsPending">Pending…</sys:String>
+    <sys:String x:Key="String_DownloadsPhaseExtracting">Extracting</sys:String>
+    <sys:String x:Key="String_DownloadsPhaseManifests">Fetching manifests</sys:String>
+    <sys:String x:Key="String_DownloadsQueueEmpty">Nothing waiting in the queue.</sys:String>
+    <sys:String x:Key="String_DownloadsQueuePositionFormat">#{0} in queue</sys:String>
+    <sys:String x:Key="String_DownloadsQueueTitle">Waiting in queue</sys:String>
+    <sys:String x:Key="String_DownloadsShortcutsHint">↑↓ row · ←→ action · Enter run · P pause all · Esc back</sys:String>
+    <sys:String x:Key="String_DownloadsUnknownJob">Unknown download</sys:String>
     <sys:String x:Key="String_InQueueCount">{0} in queue</sys:String>
     <sys:String x:Key="String_ClearCompleted">Clear Completed</sys:String>
     <sys:String x:Key="String_ClearFailed">Clear Failed</sys:String>

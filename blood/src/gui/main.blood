@@ -474,6 +474,14 @@ pub struct ExecutorBox {
     pub webview_pending_config: Option<bluestar.platform.webview.Config> = .None
     pub webview_pending_command: str = ""
     pub webview_outcomes: Vec<bluestar.platform.webview.Event> = []
+    /// Steam cookie import (vía AF-2) orchestration state:
+    /// 0 pending, 1 probing for an existing `steamLoginSecure`
+    /// in the WebView profile, 2 done for this process (a
+    /// session the user made inside BlueStar is never clobbered
+    /// by a stale browser cookie, and the import runs at most
+    /// once). `webview_cookie_probe_pumps` bounds the probe.
+    pub webview_cookie_import_state: u64 = 0
+    pub webview_cookie_probe_pumps: u64 = 0
     /// Host dialog-effect jobs/results (vía O) and drain counts.
     pub host_queue: Vec<HostJob> = []
     pub host_results: Vec<HostResult> = []
@@ -508,6 +516,13 @@ pub struct ExecutorBox {
     /// after personal and environment. Memory only, never logged.
     pub bundled_curseforge_key: Option<str> = .None
     pub bundled_nexus_key: Option<str> = .None
+    /// Bundled DepotBox key + endpoint (settings `defaultApiUrl`)
+    /// for the game-fix service (vía AF-1). Memory only, never
+    /// logged; the personal settings value is not exposed by
+    /// storage (flag only), so bundled is the only key source.
+    pub bundled_depotbox_key: Option<str> = .None
+    pub depotbox_base_url: str = "https://depotbox.lol"
+    pub spanish: bool = false
     pub surface_results: Vec<SurfaceResult> = []
     /// One-shot update check (vía R): queued by the Elm loop,
     /// executed by screen_pump, applied as the surfaces banner.
@@ -1171,22 +1186,28 @@ priv fn dlc_payload_bytes_gui(
 /// deja el resultado para el Elm. Un job fallido/cancelado avisa y
 /// el pendiente queda para un retry que complete.
 pub fn download_post_pump(box_id: u64) -> u64
-    needs { std.sys.Fs, std.sys.Clock, http.Client }
+    needs {
+        std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client,
+        bluestar.services.prereq_host.PrereqProbe,
+    }
 {
     if box_id == 0 { return 0 }
-    let taken = match std.hot.try_with_box_mut<ExecutorBox, (Vec<PendingPost>, u64, str, str, Vec<(str, str)>, str, Option<str>)>(box_id, { mut box =>
+    let taken = match std.hot.try_with_box_mut<ExecutorBox, (Vec<PendingPost>, u64, str, str, Vec<(str, str)>, str, Option<str>, str, Option<str>, str, bool)>(box_id, { mut box =>
         (
             std.mem.take(mut box.pending_post), box.download_box,
             box.app_data.clone(), box.separator.clone(),
             box.env_snapshot.clone(), box.facts.steam_root.clone(),
-            box.launcher_path.clone(),
+            box.launcher_path.clone(), box.self_path.clone(),
+            box.bundled_depotbox_key.clone(),
+            box.depotbox_base_url.clone(), box.spanish,
         )
     }) {
         .Some(values) => values
         .None => return 0
     }
     let (pending, download_box, app_data, separator, env_snapshot,
-        steam_root, launcher_path) = taken
+        steam_root, launcher_path, self_path, bundled_depotbox_key,
+        depotbox_base_url, spanish) = taken
     if pending.len() == 0 { return 0 }
     let snapshot = bluestar.services.download_pump.pump_snapshot(download_box)
     let kept: Vec<PendingPost> = []
@@ -1287,7 +1308,26 @@ pub fn download_post_pump(box_id: u64) -> u64
                         ])
                 }
             }
-            context.prereq_consent_given = item.prepared.plan.install_prereqs
+            // Vía AF-1: scan real + fixes reales. El checkbox
+            // del plan NO es consentimiento para instaladores
+            // no verificados (install-all los saltea, como .NET).
+            context.prereq_consent_given = false
+            context.spanish = spanish
+            context.engine_type = match item.prepared.record.engine {
+                .Some(engine) => engine.name.clone()
+                .None => ""
+            }
+            context.system_roots = bluestar.services.prereq_host
+                .roots_from_env(
+                    env_snapshot,
+                    bluestar.services.shortcuts.parent_dir(self_path),
+                )
+            context.fix_context.depotbox_base_url =
+                depotbox_base_url.clone()
+            context.fix_context.depotbox_api_key =
+                bundled_depotbox_key.clone()
+            context.fix_context.exe_path = found.executable_path.clone()
+            context.fix_context.now_unix = now_unix
             let outcome = bluestar.services.install_plan_apply
                 .run_post_steps(item.prepared, context)
             let host_messages: Vec<str> = []
@@ -1864,10 +1904,11 @@ pub fn host_pump(box_id: u64) -> u64
     needs {
         std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
         http.Client, bluestar.services.secrets.Dpapi,
+        bluestar.services.prereq_host.PrereqProbe,
     }
 {
     if box_id == 0 { return 0 }
-    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostJob>, Vec<bluestar.gui.home.DetailMutation>, str, str, bluestar.core.blu.BluMembership, Vec<str>, bluestar.services.blu_activation.BluConfig, bluestar.services.blu_activation.RefreshState, bool, i64, bluestar.services.secrets.SecretStore, Vec<InstallJob>, u64, bluestar.services.download_pump.PumpHost, Option<str>, Option<str>, bool, Option<str>, Vec<(str, str)>, str)>(box_id, { mut box =>
+    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostJob>, Vec<bluestar.gui.home.DetailMutation>, str, str, bluestar.core.blu.BluMembership, Vec<str>, bluestar.services.blu_activation.BluConfig, bluestar.services.blu_activation.RefreshState, bool, i64, bluestar.services.secrets.SecretStore, Vec<InstallJob>, u64, bluestar.services.download_pump.PumpHost, Option<str>, Option<str>, bool, Option<str>, Vec<(str, str)>, str, str)>(box_id, { mut box =>
         let jobs = std.mem.take(mut box.host_queue)
         let mutations = std.mem.take(mut box.mutation_queue)
         let renew = box.blu_renew_pending
@@ -1882,7 +1923,7 @@ pub fn host_pump(box_id: u64) -> u64
          box.pump_host.clone(), box.depot_manifest_file.clone(),
          box.depot_key_hex.clone(), catalog_sync,
          box.catalog_manifest_url.clone(), box.env_snapshot.clone(),
-         box.facts.steam_root.clone())
+         box.facts.steam_root.clone(), box.self_path.clone())
     }) {
         .Some(values) => values
         .None => return 0
@@ -1891,7 +1932,8 @@ pub fn host_pump(box_id: u64) -> u64
         blu_config, blu_state, blu_renew, blu_last_verify,
         secret_store, install_jobs, download_box, pump_host,
         depot_manifest_file, depot_key_hex, catalog_sync,
-        catalog_manifest_url, env_snapshot, steam_root) = job
+        catalog_manifest_url, env_snapshot, steam_root,
+        host_self_path) = job
     if jobs.len() == 0 && mutations.len() == 0 && !blu_renew
         && install_jobs.len() == 0 && !catalog_sync { return 0 }
     let blu_now = std.sys.Clock.wall().ns / 1000000000
@@ -2590,38 +2632,37 @@ pub fn host_pump(box_id: u64) -> u64
                 }
             }
             "prerequisites_scan" => {
-                let files: Vec<str> = []
-                if record.install_path.trim().len() > 0
-                    && is_dir_path(record.install_path) {
-                    collect_installer_files(
-                        separator, record.install_path, 0, mut files)
-                }
+                // Vía AF-1: scan real de sistema (registro y
+                // archivos en Windows); fuera de Windows solo
+                // instaladores bundleados, sin inventar estados.
                 let engine_name = match record.engine {
                     .Some(engine) => engine.name.clone()
                     .None => ""
                 }
-                let items = bluestar.launcher.prerequisites
-                    .detect_for_instance(
-                        bluestar.platform.current_arch() == "Arm64",
-                        effect.value == "es",
-                        bluestar.launcher.prerequisites
-                            .empty_installed_facts(),
-                        engine_name,
-                        record.install_path,
-                        files,
+                let roots = bluestar.services.prereq_host
+                    .roots_from_env(
+                        env_snapshot,
+                        bluestar.services.shortcuts
+                            .parent_dir(host_self_path),
                     )
-                let missing: u64 = 0
-                for item in items {
-                    if bluestar.launcher.prerequisites
-                        .is_missing_essential(item) {
-                        missing += 1
-                    }
-                }
+                let scan = bluestar.services.prereq_host.scan_instance(
+                    bluestar.platform.current_os(),
+                    bluestar.platform.current_arch() == "Arm64",
+                    effect.value == "es",
+                    roots,
+                    separator,
+                    record.install_path,
+                    engine_name,
+                )
+                let items = scan.items.clone()
                 result.ok = true
                 result.prerequisites = items.clone()
                 result.has_prerequisites = true
-                result.notice =
-                    "Prerequisites scanned for ${record.name}: ${items.len()} (${missing} missing essential)."
+                result.notice = if scan.system_scan_available {
+                    "Prerequisites scanned for ${record.name}: ${items.len()} (${scan.missing_essential} missing essential)."
+                } else {
+                    "Prerequisites for ${record.name}: system state cannot be verified on this platform; ${items.len()} bundled installer(s) detected in the game folder."
+                }
             }
             _ => {
                 result.notice = "${effect.kind}: not executed by the GUI host yet."
@@ -4581,6 +4622,12 @@ pub fn apply_screen_results(
             mut state, window_host, cover_slots, screenshot_slots, found,
         )
     }
+    // Covers/rows that just landed (Explore enrichment, home cover
+    // uploads, details) reach an open Big Picture screen too.
+    if explore_result is .Some(_) || home_images.len() > 0
+        || details_result is .Some(_) {
+        bluestar.gui.home.refresh_bigpicture_items(mut state)
+    }
     for app in added {
         let exists = false
         for existing in state.records {
@@ -4678,6 +4725,15 @@ priv fn webview_destroy(
         box_state.surface = ""
         webview_box_set(box_id, box_state)
     }
+    // A probe that never answered retries on the next open;
+    // a finished import (state 2) stays done for the process.
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        if box.webview_cookie_import_state == 1 {
+            box.webview_cookie_import_state = 0
+            box.webview_cookie_probe_pumps = 0
+        }
+        true
+    })
 }
 
 /// Window-close cleanup: destroy the surface and drop the event
@@ -4820,9 +4876,23 @@ priv fn webview_apply_event(
             )
         }
         "cookie_result" | "cookie_has" => {
+            // The AF-2 session probe is internal orchestration;
+            // only its cookie_import outcome reaches the status.
+            if event.request_id != WEBVIEW_COOKIE_PROBE_ID {
+                webview_set_status(
+                    mut state,
+                    "cookie present: ${event.present}",
+                    state.detail.webview_loading,
+                    false,
+                )
+            }
+        }
+        "cookie_import" => {
+            // Summary only (source/profile/counts): cookie
+            // values never travel in events or logs.
             webview_set_status(
                 mut state,
-                "cookie present: ${event.present}",
+                event.message,
                 state.detail.webview_loading,
                 false,
             )
@@ -4930,6 +5000,133 @@ priv fn webview_push_outcome(box_id: u64, event: bluestar.platform.webview.Event
     })
 }
 
+/// Request id of the AF-2 `CookieHas` session probe, echoed by
+/// the shim in the `cookie_has` event.
+priv const WEBVIEW_COOKIE_PROBE_ID: u64 = 20270101
+
+/// Runs the Steam cookie import (vía AF-2) against the live
+/// surface: Steam CEF/Edge/Brave/Chrome candidates via
+/// `steam_cookie_import`, one `SetCookie` per imported cookie,
+/// then a reload so the already-navigated page picks the
+/// session up. Runs on the webview task after `ready` (and
+/// after the probe found no existing session); the outcome
+/// event carries only the value-free summary.
+priv fn webview_cookie_import_now(
+    box_id: u64,
+    handle: u64,
+) needs {
+    bluestar.platform.webview.WebViewHost, std.sys.Fs, std.sys.Clock,
+    bluestar.services.secrets.Dpapi,
+} {
+    let gathered: (Vec<(str, str)>, str, str) = match std.hot.try_with_box_mut<
+        ExecutorBox,
+        (Vec<(str, str)>, str, str),
+    >(
+        box_id,
+        { mut box => (
+            box.env_snapshot.clone(),
+            box.facts.steam_root.clone(),
+            box.app_data.clone(),
+        ) },
+    ) {
+        .Some(values) => values
+        .None => ([], "", "")
+    }
+    let env = bluestar.services.steam_cookie_import.EnvFacts {
+        local_app_data: env_from(gathered.0, "LOCALAPPDATA"),
+        steam_root: if gathered.1.trim().len() > 0 {
+            .Some(gathered.1.clone())
+        } else {
+            .None
+        },
+        program_files_x86: env_from(gathered.0, "ProgramFiles(x86)"),
+    }
+    let now_unix = std.sys.Clock.wall().ns / 1000000000
+    let report = bluestar.services.steam_cookie_import.import_steam_cookies(
+        bluestar.platform.current_os(), env, gathered.2, now_unix)
+    let planted: u64 = 0
+    for cookie in report.cookies {
+        let code = bluestar.platform.webview.WebViewHost.command(
+            handle,
+            bluestar.platform.webview.Command.SetCookie {
+                name: cookie.name.clone(),
+                value: cookie.value.clone(),
+                domain: cookie.domain.clone(),
+                path: cookie.path.clone(),
+                secure: cookie.secure,
+                http_only: cookie.http_only,
+                expires_unix: cookie.expires_unix,
+            },
+        )
+        if code == 0 {
+            planted += 1
+        }
+    }
+    if planted > 0 {
+        let _ = bluestar.platform.webview.WebViewHost.command(
+            handle, bluestar.platform.webview.Command.Reload)
+    }
+    let summary = bluestar.services.steam_cookie_import.summary(report)
+    webview_push_outcome(box_id, bluestar.platform.webview.Event {
+        kind: "cookie_import",
+        message: if report.cookies.len() > 0 && planted < report.cookies.len() {
+            "${summary} (${planted} planted)"
+        } else {
+            summary
+        },
+        success: planted > 0,
+    })
+}
+
+/// After a Store/Workshop surface reports ready, probes the
+/// WebView profile for an existing `steamLoginSecure`: present
+/// means the user already has a session here and the import is
+/// skipped for good; absent triggers the import when the
+/// `cookie_has` event drains in `webview_pump_once`. A shim
+/// that refuses the probe falls back to importing directly.
+priv fn webview_cookie_probe(
+    box_id: u64,
+    handle: u64,
+    surface: bluestar.platform.webview.Surface,
+) needs {
+    bluestar.platform.webview.WebViewHost, std.sys.Fs, std.sys.Clock,
+    bluestar.services.secrets.Dpapi,
+} {
+    if !(surface is .Store) && !(surface is .Workshop) {
+        return
+    }
+    let state = match std.hot.try_with_box_mut<ExecutorBox, u64>(
+        box_id,
+        { mut box => box.webview_cookie_import_state },
+    ) {
+        .Some(value) => value
+        .None => 2
+    }
+    if state != 0 {
+        return
+    }
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        box.webview_cookie_import_state = 1
+        box.webview_cookie_probe_pumps = 0
+        true
+    })
+    let code = bluestar.platform.webview.WebViewHost.command(
+        handle,
+        bluestar.platform.webview.Command.CookieHas {
+            uri: "https://store.steampowered.com/",
+            name: "steamLoginSecure",
+            request_id: WEBVIEW_COOKIE_PROBE_ID,
+        },
+    )
+    if code != 0 {
+        let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+            box.webview_cookie_import_state = 2
+            true
+        })
+        webview_cookie_import_now(box_id, handle)
+    }
+}
+
 /// Webview-task side of the mailbox: executes the pending open /
 /// command against the native host, pumps it and posts events as
 /// outcomes for Elm. Every native call for a surface happens on
@@ -4937,7 +5134,10 @@ priv fn webview_push_outcome(box_id: u64, event: bluestar.platform.webview.Event
 /// window lives on. Returns how many actions/events it handled.
 pub fn webview_pump_once(
     box_id: u64,
-) -> u64 needs { bluestar.platform.webview.WebViewHost } {
+) -> u64 needs {
+    bluestar.platform.webview.WebViewHost, std.sys.Fs, std.sys.Clock,
+    bluestar.services.secrets.Dpapi,
+} {
     if box_id == 0 {
         return 0
     }
@@ -4987,6 +5187,9 @@ pub fn webview_pump_once(
                     kind: "ready",
                     message: availability.version.clone(),
                 })
+                // AF-2: tras ready, probe/import de la sesión
+                // Steam (solo Store/Workshop, una vez por proceso).
+                webview_cookie_probe(box_id, created.handle, config.surface)
             }
         }
     }
@@ -5049,7 +5252,59 @@ pub fn webview_pump_once(
                 current.surface = ""
                 webview_box_set(box_id, current)
             }
+            if event.kind == "cookie_has"
+                && event.request_id == WEBVIEW_COOKIE_PROBE_ID {
+                // AF-2 probe answer: an existing session wins
+                // (skip forever); no session imports now.
+                let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(
+                    box_id, { mut box =>
+                        box.webview_cookie_import_state = 2
+                        true
+                    })
+                if event.present {
+                    webview_push_outcome(
+                        box_id, bluestar.platform.webview.Event {
+                            kind: "cookie_import",
+                            message: "Steam session already present in BlueStar profile; cookie import skipped",
+                            success: true,
+                        })
+                } else {
+                    let handle = webview_box_get(box_id).handle
+                    if handle != 0 {
+                        webview_cookie_import_now(box_id, handle)
+                    }
+                }
+            }
             webview_push_outcome(box_id, event)
+        }
+    }
+    // AF-2 probe timeout: a shim that never answers must not
+    // wedge the import forever; import directly after ~400
+    // pumps (the task sleeps 50 ms between idle pumps).
+    let probe_state: (u64, u64) = match std.hot.try_with_box_mut<
+        ExecutorBox, (u64, u64),
+    >(
+        box_id,
+        { mut box =>
+            if box.webview_cookie_import_state == 1 {
+                box.webview_cookie_probe_pumps += 1
+            }
+            (box.webview_cookie_import_state,
+                box.webview_cookie_probe_pumps)
+        },
+    ) {
+        .Some(values) => values
+        .None => (2u64, 0u64)
+    }
+    if probe_state.0 == 1 && probe_state.1 > 400 {
+        let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+            box.webview_cookie_import_state = 2
+            true
+        })
+        let handle = webview_box_get(box_id).handle
+        if handle != 0 {
+            handled += 1
+            webview_cookie_import_now(box_id, handle)
         }
     }
     handled
@@ -5220,6 +5475,7 @@ pub fn run(
     std.sys.Stdio, std.tasks.Tasks,
     ui.WindowHost, bluestar.platform.webview.WebViewHost, http.Client,
     bluestar.services.secrets.Dpapi,
+    bluestar.services.prereq_host.PrereqProbe,
     bluestar.downloads.depot_ffi.DepotEngine,
     bluestar.platform.gamepad.XInputSys,
 } {
@@ -5326,6 +5582,12 @@ pub fn run(
         box.secret_store = secret_store.clone()
         box.bundled_curseforge_key = bundled.0.clone()
         box.bundled_nexus_key = bundled.1.clone()
+        box.bundled_depotbox_key = bundled.2.clone()
+        box.depotbox_base_url =
+            state.settings_state.settings.default_api_url.clone()
+                ?? "https://depotbox.lol"
+        box.spanish = bluestar.storage.settings_language(
+            state.settings_state.settings) == "es"
         box.bigpicture_enabled = state.big_picture_enabled
         box.bigpicture_active = state.screen is .BigPicture
         for name in [
@@ -5334,6 +5596,7 @@ pub fn run(
             "HOME", "USERPROFILE", "APPDATA",
             "ProgramData", "SystemDrive", "ProgramFiles",
             "ProgramFiles(x86)", "LOCALAPPDATA", "XDG_DATA_HOME",
+            "SystemRoot", "WINDIR", "PATH",
             "USER", "USERNAME",
         ] {
             if env_value(name) is .Some(value) {
@@ -5642,6 +5905,8 @@ pub fn main() -> u8 needs {
             bluestar.platform.webview.Sys, bluestar.platform.webview.Live,
             bluestar.services.secrets.DpapiSys,
             bluestar.services.secrets.LiveDpapi,
+            bluestar.services.prereq_host.PrereqSys,
+            bluestar.services.prereq_host.LivePrereqProbe,
             bluestar.platform.gamepad.XInputSys,
             bluestar.downloads.depot_ffi.Engine,
             bluestar.downloads.depot_ffi.Live,
@@ -5660,6 +5925,8 @@ pub fn main() -> u8 needs {
             bluestar.platform.webview.Sys, bluestar.platform.webview.Live,
             bluestar.services.secrets.DpapiSys,
             bluestar.services.secrets.LiveDpapi,
+            bluestar.services.prereq_host.PrereqSys,
+            bluestar.services.prereq_host.LivePrereqProbe,
             bluestar.platform.gamepad.XInputSys,
             bluestar.downloads.depot_ffi.NoFfi,
             http.Client.Reactor(http.ClientReactorConfig {
@@ -5823,7 +6090,7 @@ test "gui screen effects persist settings and add explore instance" {
     provide {
         std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()),
         ui.WindowHost, bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.services.secrets.NoDpapi,
+        bluestar.services.secrets.NoDpapi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances")
         let _ = try std.sys.write_text(
@@ -5854,7 +6121,9 @@ test "gui screen effects persist settings and add explore instance" {
 
 test "gui webview host without a runtime reports unavailable and close settles" {
     provide {
-        std.sys.MemFs, bluestar.platform.webview.NoWebView, ui.WindowHost,
+        std.sys.MemFs, std.sys.Clock.Fixed,
+        bluestar.platform.webview.NoWebView, ui.WindowHost,
+        bluestar.services.secrets.NoDpapi,
     } {
         let state = initial_state_host(HostFacts {
             use_fixtures: true,
@@ -5899,8 +6168,177 @@ test "gui webview host without a runtime reports unavailable and close settles" 
     }
 }
 
+/// Fake WebView host for the AF-2 orchestration test: the
+/// handle is the event box id, `CookieHas` answers "absent"
+/// through it, and `SetCookie`/`Reload` record value-free
+/// marker events the test can assert on.
+priv layer FakeWebView: bluestar.platform.webview.WebViewHost {
+    fn available(
+        config: bluestar.platform.webview.Config,
+    ) -> bluestar.platform.webview.Availability {
+        let _ = config.surface
+        bluestar.platform.webview.Availability {
+            available: true,
+            version: "fake-1",
+        }
+    }
+
+    fn create(
+        config: bluestar.platform.webview.Config,
+        event_box: u64,
+    ) -> bluestar.platform.webview.CreateResult {
+        let _ = config.surface
+        bluestar.platform.webview.CreateResult { handle: event_box }
+    }
+
+    fn destroy(handle: u64) -> i32 {
+        let _ = handle
+        0
+    }
+
+    fn navigate(handle: u64, url: str) -> i32 {
+        let _ = handle
+        let _ = url.len()
+        0
+    }
+
+    fn command(
+        handle: u64,
+        command: bluestar.platform.webview.Command,
+    ) -> i32 {
+        let marker = match command {
+            .CookieHas { request_id: req_id, .. } => {
+                let _ = std.hot.try_with_box_mut<
+                    bluestar.platform.webview.EventBox, bool,
+                >(handle, { mut box =>
+                    box.events.push(bluestar.platform.webview.Event {
+                        kind: "cookie_has",
+                        request_id: req_id,
+                        present: false,
+                    })
+                    true
+                })
+                ""
+            }
+            .SetCookie { name: cookie_name, .. } =>
+                "fake_set_cookie:${cookie_name}"
+            .Reload => "fake_reload"
+            _ => ""
+        }
+        if marker.len() > 0 {
+            let _ = std.hot.try_with_box_mut<
+                bluestar.platform.webview.EventBox, bool,
+            >(handle, { mut box =>
+                box.events.push(bluestar.platform.webview.Event {
+                    kind: "fake_command",
+                    message: marker.clone(),
+                })
+                true
+            })
+        }
+        0
+    }
+
+    fn pump(handle: u64) -> i32 {
+        let _ = handle
+        0
+    }
+
+    fn last_error() -> str {
+        ""
+    }
+}
+
+/// Synthetic Edge profile for the AF-2 orchestration test:
+/// Local State without a key plus one legacy plain
+/// `steamLoginSecure` row. The writer closes on return so the
+/// import reads a published database file.
+priv fn fixture_edge_cookie_profile() needs { std.sys.Fs } fails {
+    bsqlite.Error, std.sys.IoError,
+} {
+    let user_data = "/local/Microsoft/Edge/User Data"
+    std.sys.Fs.make_dir_all("${user_data}/Default/Network")?
+    std.sys.Fs.write(
+        "${user_data}/Local State",
+        std.bytes.of_str("{\"os_crypt\":{}}"))?
+    let db = bsqlite.Database.open_rw(
+        "${user_data}/Default/Network/Cookies")?
+    defer bsqlite.Database.close(move db)
+    db.exec("CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, path TEXT, expires_utc INTEGER, is_secure INTEGER, is_httponly INTEGER, encrypted_value BLOB)")?
+    let _ = db.exec_params(
+        "INSERT INTO cookies VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(".steampowered.com"),
+            bsqlite.OwnedVal.text("steamLoginSecure"),
+            bsqlite.OwnedVal.text("fixture-plain-login"),
+            bsqlite.OwnedVal.text("/"),
+            bsqlite.OwnedVal.Int(0),
+            bsqlite.OwnedVal.Int(1),
+            bsqlite.OwnedVal.Int(1),
+            bsqlite.OwnedVal.Blob([]),
+        ],
+    )?
+}
+
+test "gui webview cookie import after ready plants session" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, FakeWebView, ui.WindowHost,
+        bluestar.services.secrets.NoDpapi,
+    } {
+        // Synthetic Edge profile with one legacy plain cookie
+        // (no DPAPI in this layer): enough to prove the
+        // ready -> probe -> import -> SetCookie -> Reload path.
+        fixture_edge_cookie_profile()?
+        let state = initial_state_host(HostFacts {
+            use_fixtures: true,
+            open_detail: true,
+        })
+        let box_id = executor_box_new(state.facts)
+        assert box_id != 0
+        let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(
+            box_id, { mut box =>
+                box.env_snapshot = [("LOCALAPPDATA", "/local")]
+                box.app_data = "/appdata"
+                true
+            })
+        let _ = on_with_executor(
+            mut state,
+            .Detail(.OpenStorePage),
+            ui.Cmds.new(),
+            box_id,
+        )
+        // Pump 1 creates the surface (ready) and probes; the
+        // fake answers absent, pump 2 drains it, imports and
+        // plants. Outcomes then settle into the panel status.
+        let _ = webview_pump_once(box_id)
+        let _ = webview_pump_once(box_id)
+        let _ = webview_pump_once(box_id)
+        let outcomes = match std.hot.try_with_box_mut<
+            ExecutorBox, Vec<bluestar.platform.webview.Event>,
+        >(box_id, { mut box => box.webview_outcomes.clone() }) {
+            .Some(values) => values
+            .None => []
+        }
+        let markers: Vec<str> = []
+        for event in outcomes {
+            markers.push("${event.kind}:${event.message}")
+        }
+        let joined = std.text.join(markers, "\n")
+        assert joined.contains("fake_command:fake_set_cookie:steamLoginSecure")
+        assert joined.contains("fake_command:fake_reload")
+        assert joined.contains("cookie_import:imported 1 Steam cookies from edge")
+        assert !joined.contains("fixture-plain-login")
+        let _ = on_with_executor(mut state, .WebViewTick, ui.Cmds.new(), box_id)
+        let logs = std.text.join(state.detail.logs, "\n")
+        assert logs.contains("cookie_import") || state.detail.webview_status.contains("imported")
+        assert state.detail.webview_status.contains("imported 1 Steam cookies from edge")
+        assert !logs.contains("fixture-plain-login")
+        assert !state.detail.webview_status.contains("fixture-plain-login")
+    }
+}
+
 test "gui host pump deletes instance, persists detail mutation, greeting" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()), bluestar.downloads.depot_sidecar.NoProcess, bluestar.services.secrets.NoDpapi } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()), bluestar.downloads.depot_sidecar.NoProcess, bluestar.services.secrets.NoDpapi, bluestar.services.prereq_host.NoPrereqProbe } {
         let id = "11111111-2222-3333-4444-555555555555"
         let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances/${id}")
         let _ = try std.sys.write_text(
@@ -6032,7 +6470,7 @@ test "gui explore online mailbox ranks covers details and cooldown" {
     provide {
         std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()),
         ui.WindowHost, bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.services.secrets.NoDpapi,
+        bluestar.services.secrets.NoDpapi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         let state = initial_state(.Some("/data/BlueStar"), false)
         state.explore_state.store_list = .Some("globaltopsellers")
@@ -6156,7 +6594,7 @@ test "gui surface host executes modpack export shortcuts and browser refusal" {
     provide {
         std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()),
         ui.WindowHost, bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.services.secrets.NoDpapi,
+        bluestar.services.secrets.NoDpapi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         let id = "11111111-2222-3333-4444-555555555555"
         let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances/${id}")
@@ -6253,7 +6691,7 @@ test "gui personal api key save delete through settings and host pump" {
         std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed,
         http.Client.Stub(.empty()),
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.services.secrets.NoDpapi,
+        bluestar.services.secrets.NoDpapi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances")
         let _ = try std.sys.write_text(
@@ -6406,7 +6844,7 @@ test "gui install plan enqueues pump, cancel retry reach it, Ready refreshes car
         std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed,
         http.Client.Stub(.empty()),
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.services.secrets.NoDpapi, ui.WindowHost,
+        bluestar.services.secrets.NoDpapi, bluestar.services.prereq_host.NoPrereqProbe, ui.WindowHost,
     } {
         let id = "11111111-2222-3333-4444-555555555555"
         let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances/${id}")
@@ -6521,7 +6959,7 @@ test "gui install plan enqueues pump, cancel retry reach it, Ready refreshes car
 }
 
 test "gui host import prerequisites dlc emulator routing and gamepad drain" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()), bluestar.downloads.depot_sidecar.NoProcess, bluestar.services.secrets.NoDpapi } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()), bluestar.downloads.depot_sidecar.NoProcess, bluestar.services.secrets.NoDpapi, bluestar.services.prereq_host.NoPrereqProbe } {
         let id = "11111111-2222-3333-4444-555555555555"
         let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances/${id}")
         let _ = try std.sys.Fs.make_dir_all("/games/Fixture Ready Game")

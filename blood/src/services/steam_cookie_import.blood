@@ -1,0 +1,1237 @@
+/// Steam session cookie import (vía AF-2): reads the Steam
+/// cookies a Chromium-family browser already holds (Steam's own
+/// CEF profile first, then Edge, Brave and Chrome) and hands them
+/// to the caller in plain form so the GUI WebView can plant them
+/// with `SetCookie` after its `ready` event, instead of asking
+/// the user to log in again inside BlueStar's profile.
+///
+/// How a Chromium profile stores them (Windows):
+/// - `<User Data>/Local State` (JSON) carries
+///   `os_crypt.encrypted_key`: base64 of `"DPAPI"` + a DPAPI
+///   CurrentUser blob. Unprotecting it (the vía X binary
+///   primitive, `bs_dpapi_unprotect_to_hex` through the
+///   `secrets.Dpapi` seam) yields the 32-byte AES key. Newer
+///   Chrome also writes `os_crypt.app_bound_encrypted_key`
+///   (v20 app-bound encryption); that scheme is NOT decrypted
+///   here and is reported honestly (`app_bound_only` /
+///   `skipped_app_bound`) instead of pretending.
+/// - `<Profile>/Network/Cookies` (legacy: `<Profile>/Cookies`)
+///   is a SQLite database; `encrypted_value` is
+///   `"v10"|"v11" + 12-byte nonce + AES-256-GCM ciphertext +
+///   16-byte tag`. Since Chrome 127 the plaintext may be
+///   prefixed with SHA-256(host_key) (domain binding); that
+///   prefix is stripped when it matches. Pre-v10 rows carry a
+///   raw DPAPI blob in `encrypted_value`, and the oldest rows a
+///   plain `value`; both are still read.
+/// - `expires_utc` is microseconds since 1601-01-01 (Chrome
+///   epoch); 0 means a session cookie.
+///
+/// Safety rules: cookie values and key material exist only in
+/// memory in the returned report; attempts/summaries carry
+/// source, profile and counts, never names-with-values or
+/// values. The Cookies database is copied to a private (0600)
+/// scratch file before opening (a running browser locks the
+/// original and keeps recent rows in `-wal`), and the copy is
+/// deleted right after the query. Only `steampowered.com` /
+/// `steamcommunity.com` hosts (and subdomains) are imported,
+/// expired cookies are dropped, and the first source holding a
+/// `steamLoginSecure` wins whole: sources are never merged, so
+/// a sessionid from one browser never pairs with a login from
+/// another account in a second browser.
+///
+/// Honest gaps: Windows-only in practice (off Windows the DPAPI
+/// seam answers `None`, so v10/v11 rows are undecryptable and
+/// only legacy plain rows could import; Linux Chromium v11
+/// keyring/"peanuts" keys are not ported). v20 app-bound
+/// cookies (Chrome 127+ default for some installs) cannot be
+/// imported by any external reader without the app-bound
+/// decryption service; those installs fall back to logging in
+/// once inside the WebView profile. Nothing here was verified
+/// against a real Windows browser profile yet.
+namespace bluestar.services.steam_cookie_import
+
+/// Environment facts the candidate builder needs, resolved by
+/// the caller on the main thread (Env does not travel into
+/// worker tasks): `%LOCALAPPDATA%`, the discovered Steam root
+/// and `%ProgramFiles(x86)%` as a Steam-root fallback.
+pub struct EnvFacts {
+    pub local_app_data: Option<str> = .None
+    pub steam_root: Option<str> = .None
+    pub program_files_x86: Option<str> = .None
+}
+
+/// One importable profile: where its `Local State` lives and
+/// the `Cookies` database paths to try, newest layout first.
+pub struct Candidate {
+    /// `steam_cef`, `edge`, `brave` or `chrome`.
+    pub source: str = ""
+    /// Profile directory name (`Default`, `Profile 1`, ...);
+    /// empty for the Steam CEF profile.
+    pub profile: str = ""
+    pub local_state: str = ""
+    pub cookies: Vec<str> = []
+}
+
+/// One decrypted cookie, ready for `webview.Command.SetCookie`.
+/// `value` is a secret: memory only, never logged.
+pub struct ImportedCookie {
+    pub name: str = ""
+    pub value: str = ""
+    pub domain: str = ""
+    pub path: str = "/"
+    pub secure: bool = false
+    pub http_only: bool = false
+    /// Unix seconds; 0 is a session cookie.
+    pub expires_unix: u64 = 0
+}
+
+/// What happened with one candidate, for diagnostics. Status
+/// codes: `ok`, `no_steam_login` (cookies found but no
+/// `steamLoginSecure`; kept only as fallback), `local_state_missing`,
+/// `local_state_invalid`, `app_bound_only`, `dpapi_failed`,
+/// `no_cookies_file`, `db_unreadable`, `no_steam_cookies`.
+pub struct Attempt {
+    pub source: str = ""
+    pub profile: str = ""
+    pub status: str = ""
+}
+
+/// The import outcome: the winning source's cookies (empty
+/// when nothing usable was found) plus per-candidate attempts
+/// and skip counters of the winning source.
+pub struct ImportReport {
+    pub source: str = ""
+    pub profile: str = ""
+    pub cookies: Vec<ImportedCookie> = []
+    pub skipped_expired: u64 = 0
+    pub skipped_undecryptable: u64 = 0
+    pub skipped_app_bound: u64 = 0
+    pub attempts: Vec<Attempt> = []
+}
+
+/// The `os_crypt` fields of a `Local State` document.
+pub struct LocalStateKey {
+    pub encrypted_key: Option<str> = .None
+    pub app_bound: bool = false
+}
+
+priv fn join(os: bluestar.platform.TargetOs, dir: str, parts: Vec<str>) -> str {
+    let out = dir.clone()
+    for part in parts {
+        out = bluestar.platform.join_path(os, out, part)
+    }
+    move out
+}
+
+priv fn candidate_for(
+    os: bluestar.platform.TargetOs,
+    source: str,
+    user_data: str,
+    profile: str,
+) -> Candidate {
+    let profile_dir = if profile.len() == 0 {
+        user_data.clone()
+    } else {
+        join(os, user_data, [profile.clone()])
+    }
+    Candidate {
+        source: source.clone(),
+        profile: profile.clone(),
+        local_state: join(os, user_data, ["Local State"]),
+        cookies: [
+            join(os, profile_dir, ["Network", "Cookies"]),
+            join(os, profile_dir, ["Cookies"]),
+        ],
+    }
+}
+
+priv fn browser_user_data(
+    os: bluestar.platform.TargetOs,
+    env: EnvFacts,
+    source: str,
+) -> Option<str> {
+    let local = match env.local_app_data.clone() {
+        .Some(dir) => dir
+        .None => return .None
+    }
+    if local.trim().len() == 0 {
+        return .None
+    }
+    match source {
+        "edge" => .Some(join(os, local, ["Microsoft", "Edge", "User Data"]))
+        "brave" => .Some(join(
+            os, local, ["BraveSoftware", "Brave-Browser", "User Data"]))
+        "chrome" => .Some(join(os, local, ["Google", "Chrome", "User Data"]))
+        _ => .None
+    }
+}
+
+/// Steam CEF candidates, in order: the discovered Steam root's
+/// `config/htmlcache`, `%LOCALAPPDATA%\Steam\htmlcache`, and the
+/// Program Files (x86) Steam root. Duplicates (same Local State
+/// path) collapse.
+priv fn steam_candidates(
+    os: bluestar.platform.TargetOs,
+    env: EnvFacts,
+) -> Vec<Candidate> {
+    let roots: Vec<str> = []
+    if env.steam_root.clone() is .Some(root) && root.trim().len() > 0 {
+        roots.push(join(os, root, ["config", "htmlcache"]))
+    }
+    if env.local_app_data.clone() is .Some(local) && local.trim().len() > 0 {
+        roots.push(join(os, local, ["Steam", "htmlcache"]))
+    }
+    if env.program_files_x86.clone() is .Some(pf) && pf.trim().len() > 0 {
+        roots.push(join(os, pf, ["Steam", "config", "htmlcache"]))
+    }
+    let out: Vec<Candidate> = []
+    for root in roots {
+        let candidate = candidate_for(os, "steam_cef", root, "")
+        let seen = false
+        for existing in out {
+            if existing.local_state == candidate.local_state {
+                seen = true
+            }
+        }
+        if !seen {
+            out.push(candidate)
+        }
+    }
+    move out
+}
+
+/// Pure candidate list with each browser's `Default` profile:
+/// Steam CEF, Edge, Brave, Chrome. `discover_candidates`
+/// expands the browser profiles that actually exist on disk.
+pub fn candidates(
+    os: bluestar.platform.TargetOs,
+    env: EnvFacts,
+) -> Vec<Candidate> {
+    let out = steam_candidates(os, env)
+    for source in ["edge", "brave", "chrome"] {
+        if browser_user_data(os, env, source) is .Some(user_data) {
+            out.push(candidate_for(os, source, user_data, "Default"))
+        }
+    }
+    move out
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(found) => found
+        .Err(_) => false
+    }
+}
+
+/// Candidate list with real browser profiles: `Default` plus
+/// every `Profile *` directory under each User Data folder
+/// (Default first, the rest by name). A browser whose User Data
+/// cannot be listed keeps its `Default` candidate, so the
+/// attempt log still explains the miss.
+pub fn discover_candidates(
+    os: bluestar.platform.TargetOs,
+    env: EnvFacts,
+) -> Vec<Candidate> needs { std.sys.Fs } {
+    let out = steam_candidates(os, env)
+    for source in ["edge", "brave", "chrome"] {
+        let user_data = match browser_user_data(os, env, source) {
+            .Some(dir) => dir
+            .None => continue
+        }
+        let profiles: Vec<str> = []
+        let entries = match (try std.sys.Fs.list(user_data)) {
+            .Ok(value) => value
+            .Err(_) => []
+        }
+        for entry in entries {
+            if entry.kind is .Dir
+                && (entry.name == "Default"
+                    || entry.name.starts_with("Profile ")) {
+                profiles.push(entry.name.clone())
+            }
+        }
+        if profiles.len() == 0 {
+            profiles.push("Default")
+        }
+        profiles.sort()
+        // Default first even though "Profile 1" sorts before it
+        // is false ("D" < "P"); sort is enough, this is a guard
+        // for locales/filesystems returning odd orders.
+        let ordered: Vec<str> = []
+        for profile in profiles {
+            if profile == "Default" {
+                ordered.push(profile.clone())
+            }
+        }
+        for profile in profiles {
+            if profile != "Default" {
+                ordered.push(profile.clone())
+            }
+        }
+        for profile in ordered {
+            out.push(candidate_for(os, source, user_data, profile))
+        }
+    }
+    move out
+}
+
+/// True for `steampowered.com` / `steamcommunity.com` and their
+/// subdomains, with or without Chromium's leading dot. A host
+/// that merely ends with the same letters (`evilsteampowered.com`)
+/// is not Steam.
+pub fn is_steam_host(host_key: str) -> bool {
+    let host = std.text.ascii_lower_str(host_key.trim().clone())
+    let bare = if host.starts_with(".") {
+        host[1..host.len()].clone()
+    } else {
+        host
+    }
+    bare == "steampowered.com" || bare.ends_with(".steampowered.com")
+        || bare == "steamcommunity.com"
+        || bare.ends_with(".steamcommunity.com")
+}
+
+/// Chrome-epoch microseconds to Unix seconds. 0 (or negative)
+/// is a session cookie and answers -1; a real expiry in the
+/// past answers its (past) Unix time so the caller drops it.
+pub fn chrome_expiry_unix(expires_utc: i64) -> i64 {
+    if expires_utc <= 0 {
+        return -1
+    }
+    expires_utc / 1000000 - 11644473600
+}
+
+/// Parses `os_crypt.encrypted_key` / `app_bound_encrypted_key`
+/// out of a `Local State` JSON document. Anything malformed
+/// answers empty fields; the caller reports the miss.
+pub fn parse_local_state(text: str) -> LocalStateKey {
+    let result = LocalStateKey {}
+    let trimmed = text.trim().clone()
+    if !trimmed.starts_with("{") {
+        return result
+    }
+    let role = "local state"
+    let object = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    let parsed: Option<LocalStateKey> = try {
+        bluestar.storage.expect_object(role, object)?
+        loop {
+            let entry = bluestar.storage.next_field(role, mut object)?
+            if entry is .None {
+                break
+            }
+            if entry is .Some(pair) {
+                let key = bluestar.storage.field_key(role, pair)?
+                if key == "os_crypt" {
+                    let inner = pair.value
+                    bluestar.storage.expect_object(role, inner)?
+                    loop {
+                        let field = bluestar.storage.next_field(role, mut inner)?
+                        if field is .None {
+                            break
+                        }
+                        if field is .Some(inner_pair) {
+                            let inner_key =
+                                bluestar.storage.field_key(role, inner_pair)?
+                            match inner_key {
+                                "encrypted_key" => {
+                                    let kind = bluestar.storage.value_kind(
+                                        role, inner_pair.value)?
+                                    if kind is .Str {
+                                        result.encrypted_key = .Some(
+                                            bluestar.storage.as_str(
+                                                role, inner_key,
+                                                inner_pair.value)?)
+                                    } else {
+                                        let skipped = inner_pair.value
+                                        bluestar.storage.skip_value(
+                                            role, mut skipped)?
+                                    }
+                                }
+                                "app_bound_encrypted_key" => {
+                                    result.app_bound = true
+                                    let skipped = inner_pair.value
+                                    bluestar.storage.skip_value(
+                                        role, mut skipped)?
+                                }
+                                _ => {
+                                    let skipped = inner_pair.value
+                                    bluestar.storage.skip_value(
+                                        role, mut skipped)?
+                                }
+                            }
+                        }
+                    }
+                    bluestar.storage.close_object(role, inner)?
+                } else {
+                    let skipped = pair.value
+                    bluestar.storage.skip_value(role, mut skipped)?
+                }
+            }
+        }
+        bluestar.storage.close_object(role, object)?
+        .Some(result)
+    } catch {
+        bluestar.storage.StorageError { .. } => .None
+    }
+    parsed ?? LocalStateKey {}
+}
+
+/// The DPAPI blob inside a base64 `encrypted_key`: the decoded
+/// bytes must carry Chromium's literal `DPAPI` prefix, which
+/// is stripped. `None` on bad base64 or a foreign prefix.
+pub fn dpapi_blob_from_encrypted_key(encrypted_key: str) -> Option<Vec<u8>> {
+    let decoded = match (try std.enc.base64_decode_vec(
+        std.bytes.of_str(encrypted_key.trim()).view_of(),
+        .Standard,
+    )) {
+        .Ok(bytes) => bytes
+        .Err(_) => return .None
+    }
+    if decoded.len() <= 5 {
+        return .None
+    }
+    for i in 0..5 {
+        if decoded[i] != "DPAPI".byte(i) {
+            return .None
+        }
+    }
+    let blob: Vec<u8> = []
+    for i in 5..decoded.len() {
+        blob.push(decoded[i])
+    }
+    .Some(blob)
+}
+
+/// Resolves the AES key for one candidate through the DPAPI
+/// seam (binary unprotect; the key is not UTF-8). `None` when
+/// Local State is missing/invalid, has no DPAPI key, or DPAPI
+/// refuses (every non-Windows host).
+priv fn aes_key_for(
+    candidate: Candidate,
+) -> Option<Vec<u8>> needs {
+    std.sys.Fs, bluestar.services.secrets.Dpapi,
+} {
+    let text: Option<str> = try std.sys.Fs.read_text(candidate.local_state)
+    let local_state = parse_local_state(text ?? return .None)
+    let encrypted_key = local_state.encrypted_key ?? return .None
+    let blob = dpapi_blob_from_encrypted_key(encrypted_key) ?? return .None
+    let key = bluestar.services.secrets.Dpapi.unprotect_bytes(blob)
+        ?? return .None
+    if key.len() != 32 && key.len() != 16 {
+        return .None
+    }
+    .Some(key)
+}
+
+priv fn valid_cookie_text(text: str, allow_semicolon: bool) -> bool {
+    if text.len() == 0 || text.len() > 8192 {
+        return false
+    }
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte < 32 || byte == 127 {
+            return false
+        }
+        if !allow_semicolon && byte == 59 {
+            return false
+        }
+    }
+    true
+}
+
+/// Decrypts one `v10`/`v11` `encrypted_value` with the profile
+/// AES key: prefix + 12-byte nonce + AES-GCM ciphertext+tag.
+/// Strips the Chrome 127+ SHA-256(host_key) plaintext prefix
+/// when present. `None` on any shape/tag/UTF-8 failure; the
+/// value never appears in an error.
+pub fn decrypt_v10_value(
+    key: Vec<u8>,
+    host_key: str,
+    encrypted: Vec<u8>,
+) -> Option<str> {
+    if encrypted.len() < 3 + 12 + 16 {
+        return .None
+    }
+    let prefix_ok = encrypted[0] == 118 && encrypted[1] == 49
+        && (encrypted[2] == 48 || encrypted[2] == 49)
+    if !prefix_ok {
+        return .None
+    }
+    let nonce: Vec<u8> = []
+    for i in 3..15 {
+        nonce.push(encrypted[i])
+    }
+    let sealed: Vec<u8> = []
+    for i in 15..encrypted.len() {
+        sealed.push(encrypted[i])
+    }
+    let empty_aad: Vec<u8> = []
+    let out = std.bytes.Bytes.new()
+    let opened: Option<bool> = try {
+        std.crypto.aes_gcm_open(
+            key.view_of(), nonce.view_of(), empty_aad.view_of(),
+            sealed.view_of(), mut out)?
+        .Some(true)
+    } catch {
+        _ => .None
+    }
+    if opened is .None {
+        return .None
+    }
+    let plain = std.bytes.Bytes.into_vec(move out)
+    // Chrome 127+ domain binding: SHA-256(host_key) prefix.
+    let body = plain.clone()
+    if plain.len() > 32 {
+        let digest = std.crypto.sha256(
+            std.bytes.of_str(host_key).view_of())
+        let matches = true
+        for i in 0..32 {
+            if plain[i] != digest[i] {
+                matches = false
+            }
+        }
+        if matches {
+            let stripped: Vec<u8> = []
+            for i in 32..plain.len() {
+                stripped.push(plain[i])
+            }
+            body = stripped
+        }
+    }
+    let text = std.bytes.Bytes.new()
+    for byte in body {
+        text.push_byte(byte)
+    }
+    match (try text.to_str()) {
+        .Ok(value) => if valid_cookie_text(value, true) {
+            .Some(value)
+        } else {
+            .None
+        }
+        .Err(_) => .None
+    }
+}
+
+/// One raw `cookies` row as read from SQLite.
+pub struct RawRow {
+    pub host_key: str = ""
+    pub name: str = ""
+    pub value: str = ""
+    pub path: str = "/"
+    pub expires_utc: i64 = 0
+    pub is_secure: bool = false
+    pub is_httponly: bool = false
+    pub encrypted_value: Vec<u8> = []
+}
+
+/// Row conversion outcome: the cookie when usable, else the
+/// skip status (`not_steam`, `expired`, `app_bound`,
+/// `undecryptable`, `invalid`).
+pub struct RowOutcome {
+    pub cookie: Option<ImportedCookie> = .None
+    pub status: str = "invalid"
+}
+
+/// Converts one row: Steam hosts only, expired dropped, value
+/// from v10/v11 AES-GCM when a key resolved, else a legacy raw
+/// DPAPI blob, else the plain `value` column. v20 app-bound
+/// rows are counted, never guessed at.
+pub fn convert_row(
+    key: Option<Vec<u8>>,
+    row: RawRow,
+    now_unix: i64,
+) -> RowOutcome needs { bluestar.services.secrets.Dpapi } {
+    if !is_steam_host(row.host_key) {
+        return RowOutcome { status: "not_steam" }
+    }
+    if !valid_cookie_text(row.name, false)
+        || row.name.contains("=")
+        || row.name.contains(" ") {
+        return RowOutcome { status: "invalid" }
+    }
+    let expiry = chrome_expiry_unix(row.expires_utc)
+    if expiry >= 0 && expiry <= now_unix {
+        return RowOutcome { status: "expired" }
+    }
+    let encrypted = row.encrypted_value
+    let value: Option<str> = .None
+    if encrypted.len() >= 3 && encrypted[0] == 118 && encrypted[1] == 50
+        && encrypted[2] == 48 {
+        return RowOutcome { status: "app_bound" }
+    }
+    if encrypted.len() >= 3 && encrypted[0] == 118 && encrypted[1] == 49
+        && (encrypted[2] == 48 || encrypted[2] == 49) {
+        if key.clone() is .Some(aes_key) {
+            value = decrypt_v10_value(aes_key, row.host_key, encrypted)
+        }
+    } else if encrypted.len() > 0 {
+        // Pre-v10 Chromium: the whole value is a DPAPI blob.
+        if bluestar.services.secrets.Dpapi.unprotect_bytes(encrypted)
+            is .Some(plain) {
+            let text = std.bytes.Bytes.new()
+            for byte in plain {
+                text.push_byte(byte)
+            }
+            value = match (try text.to_str()) {
+                .Ok(decoded) => if valid_cookie_text(decoded, true) {
+                    .Some(decoded)
+                } else {
+                    .None
+                }
+                .Err(_) => .None
+            }
+        }
+    }
+    if value is .None && valid_cookie_text(row.value, true) {
+        value = .Some(row.value.clone())
+    }
+    let final_value = match value {
+        .Some(found) => found
+        .None => return RowOutcome { status: "undecryptable" }
+    }
+    let path = if row.path.starts_with("/") && valid_cookie_text(row.path, false) {
+        row.path.clone()
+    } else {
+        "/"
+    }
+    RowOutcome {
+        cookie: .Some(ImportedCookie {
+            name: row.name.clone(),
+            value: final_value,
+            domain: row.host_key.clone(),
+            path: path,
+            secure: row.is_secure,
+            http_only: row.is_httponly,
+            expires_unix: if expiry > 0 { expiry.to_u64() } else { 0 },
+        }),
+        status: "ok",
+    }
+}
+
+priv fn cell_text(row: bsqlite.OutRow, index: u64) -> str {
+    if index >= row.vals.len() {
+        return ""
+    }
+    row.vals[index].clone().as_str() ?? ""
+}
+
+priv fn cell_int(row: bsqlite.OutRow, index: u64) -> i64 {
+    if index >= row.vals.len() {
+        return 0
+    }
+    row.vals[index].clone().as_i64() ?? 0
+}
+
+priv fn cell_bytes(row: bsqlite.OutRow, index: u64) -> Vec<u8> {
+    if index >= row.vals.len() {
+        return []
+    }
+    let out: Vec<u8> = []
+    match row.vals[index].clone() {
+        .Blob(bytes) => {
+            for byte in bytes {
+                out.push(byte)
+            }
+        }
+        .Text(bytes) => {
+            for byte in bytes {
+                out.push(byte)
+            }
+        }
+        _ => {}
+    }
+    move out
+}
+
+priv fn query_rows(path: str) -> Option<Vec<RawRow>> needs { std.sys.Fs } {
+    let db = match (try bsqlite.Database.open(path)) {
+        .Ok(opened) => opened
+        .Err(_) => return .None
+    }
+    defer bsqlite.Database.close(move db)
+    let sql = "SELECT host_key, name, value, path, expires_utc, is_secure, is_httponly, encrypted_value FROM cookies WHERE host_key LIKE '%steampowered.com' OR host_key LIKE '%steamcommunity.com'"
+    let rows = match (try db.query_params(sql, [])) {
+        .Ok(found) => found
+        .Err(_) => return .None
+    }
+    let out: Vec<RawRow> = []
+    for row in rows.rows {
+        out.push(RawRow {
+            host_key: cell_text(row, 0),
+            name: cell_text(row, 1),
+            value: cell_text(row, 2),
+            path: cell_text(row, 3),
+            expires_utc: cell_int(row, 4),
+            is_secure: cell_int(row, 5) != 0,
+            is_httponly: cell_int(row, 6) != 0,
+            encrypted_value: cell_bytes(row, 7),
+        })
+    }
+    .Some(out)
+}
+
+priv fn write_private(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let file = match (try std.sys.AtomicFile.create(path, 384u32)) {
+        .Ok(value) => value
+        .Err(_) => return false
+    }
+    match (try std.sys.AtomicFile.write_all(file, bytes.view_of())) {
+        .Ok(_) => {}
+        .Err(_) => {
+            std.sys.AtomicFile.abort(move file)
+            return false
+        }
+    }
+    match (try std.sys.AtomicFile.commit(move file)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+/// Reads the Steam rows of one Cookies database. The file (and
+/// its `-wal`, where a running browser keeps fresh rows) is
+/// first copied to a private scratch file and the copy queried
+/// and deleted; when the copy is impossible (locked original,
+/// no scratch dir) the original is opened read-only directly.
+/// `None` when neither route can read it.
+pub fn read_cookie_rows(
+    cookies_path: str,
+    scratch_path: str,
+) -> Option<Vec<RawRow>> needs { std.sys.Fs } {
+    if scratch_path.len() > 0 {
+        let bytes: Option<Vec<u8>> = try std.sys.Fs.read(cookies_path)
+        if bytes is .Some(data) && write_private(scratch_path, data) {
+            let wal_path = "${cookies_path}-wal"
+            let wal_bytes: Option<Vec<u8>> = try std.sys.Fs.read(wal_path)
+            if wal_bytes is .Some(wal) {
+                let _ = write_private("${scratch_path}-wal", wal)
+            }
+            let rows = query_rows(scratch_path)
+            remove_quiet(scratch_path)
+            remove_quiet("${scratch_path}-wal")
+            remove_quiet("${scratch_path}-shm")
+            if rows is .Some(_) {
+                return rows
+            }
+        }
+    }
+    query_rows(cookies_path)
+}
+
+priv fn scratch_name(candidate: Candidate) -> str {
+    let profile = if candidate.profile.len() == 0 {
+        "default"
+    } else {
+        std.text.ascii_lower_str(candidate.profile)
+            .replace(" ", "-")
+    }
+    "bluestar-cookie-import-${candidate.source}-${profile}.db"
+}
+
+priv fn finish_report(
+    report: ImportReport,
+    candidate: Candidate,
+    status: str,
+) -> ImportReport {
+    let out = report.clone()
+    out.attempts = [Attempt {
+        source: candidate.source.clone(),
+        profile: candidate.profile.clone(),
+        status: status.clone(),
+    }]
+    out
+}
+
+/// Imports from one candidate. The report's attempt status
+/// explains every miss; cookies are present only on `ok` /
+/// `no_steam_login`.
+pub fn import_candidate(
+    os: bluestar.platform.TargetOs,
+    candidate: Candidate,
+    scratch_dir: str,
+    now_unix: i64,
+) -> ImportReport needs {
+    std.sys.Fs, bluestar.services.secrets.Dpapi,
+} {
+    let report = ImportReport {
+        source: candidate.source.clone(),
+        profile: candidate.profile.clone(),
+    }
+    if scratch_dir.len() > 0 {
+        let _ = try std.sys.Fs.make_dir_all(scratch_dir)
+    }
+    let scratch_path = if scratch_dir.len() > 0 {
+        join(os, scratch_dir, [scratch_name(candidate)])
+    } else {
+        ""
+    }
+    let key = aes_key_for(candidate)
+    let saw_cookies_file = false
+    let saw_db = false
+    for cookies_path in candidate.cookies {
+        if !fs_exists(cookies_path) {
+            continue
+        }
+        saw_cookies_file = true
+        let rows = read_cookie_rows(cookies_path, scratch_path)
+        if rows is .None {
+            continue
+        }
+        saw_db = true
+        let cookies: Vec<ImportedCookie> = []
+        let expired: u64 = 0
+        let undecryptable: u64 = 0
+        let app_bound: u64 = 0
+        for row in rows ?? [] {
+            let outcome = convert_row(key, row, now_unix)
+            match outcome.status {
+                "ok" => {
+                    if outcome.cookie is .Some(cookie) {
+                        cookies.push(cookie)
+                    }
+                }
+                "expired" => expired += 1
+                "app_bound" => app_bound += 1
+                "undecryptable" => undecryptable += 1
+                _ => {}
+            }
+        }
+        if cookies.len() > 0 {
+            report.cookies = cookies
+            report.skipped_expired = expired
+            report.skipped_undecryptable = undecryptable
+            report.skipped_app_bound = app_bound
+            return finish_report(report, candidate, if has_login_cookie(report) {
+                "ok"
+            } else {
+                "no_steam_login"
+            })
+        }
+        report.skipped_expired = expired
+        report.skipped_undecryptable = undecryptable
+        report.skipped_app_bound = app_bound
+    }
+    if !saw_cookies_file {
+        // Distinguish "browser not installed / no profile" from
+        // a profile whose key we could not use.
+        if !fs_exists(candidate.local_state) {
+            return finish_report(report, candidate, "local_state_missing")
+        }
+        return finish_report(report, candidate, "no_cookies_file")
+    }
+    if !saw_db {
+        return finish_report(report, candidate, "db_unreadable")
+    }
+    if report.skipped_app_bound > 0
+        && report.skipped_undecryptable == 0 {
+        return finish_report(report, candidate, "app_bound_only")
+    }
+    if key is .None && report.skipped_undecryptable > 0 {
+        let text: Option<str> = try std.sys.Fs.read_text(
+            candidate.local_state)
+        if text is .None {
+            return finish_report(report, candidate, "local_state_missing")
+        }
+        let local_state = parse_local_state(text ?? "")
+        if local_state.encrypted_key is .None {
+            return finish_report(report, candidate, if local_state.app_bound {
+                "app_bound_only"
+            } else {
+                "local_state_invalid"
+            })
+        }
+        return finish_report(report, candidate, "dpapi_failed")
+    }
+    finish_report(report, candidate, "no_steam_cookies")
+}
+
+/// True when the report carries a `steamLoginSecure` cookie,
+/// the one that actually signs the WebView session in.
+pub fn has_login_cookie(report: ImportReport) -> bool {
+    for cookie in report.cookies {
+        if cookie.name == "steamLoginSecure" {
+            return true
+        }
+    }
+    false
+}
+
+/// Full import: Steam CEF, Edge, Brave, Chrome (each with its
+/// real profiles). The first source holding `steamLoginSecure`
+/// wins whole; otherwise the first source with any Steam
+/// cookies is the fallback; otherwise an empty report whose
+/// attempts explain every miss.
+pub fn import_steam_cookies(
+    os: bluestar.platform.TargetOs,
+    env: EnvFacts,
+    scratch_dir: str,
+    now_unix: i64,
+) -> ImportReport needs {
+    std.sys.Fs, bluestar.services.secrets.Dpapi,
+} {
+    let attempts: Vec<Attempt> = []
+    let fallback: Option<ImportReport> = .None
+    for candidate in discover_candidates(os, env) {
+        let report = import_candidate(os, candidate, scratch_dir, now_unix)
+        for attempt in report.attempts {
+            attempts.push(attempt.clone())
+        }
+        if report.cookies.len() > 0 {
+            if has_login_cookie(report) {
+                report.attempts = attempts
+                return report
+            }
+            if fallback is .None {
+                fallback = .Some(report)
+            }
+        }
+    }
+    if fallback is .Some(report) {
+        report.attempts = attempts
+        return report
+    }
+    ImportReport { attempts: attempts }
+}
+
+/// One-line, value-free summary for status/logs.
+pub fn summary(report: ImportReport) -> str {
+    if report.cookies.len() > 0 {
+        let profile = if report.profile.len() > 0 {
+            " (${report.profile})"
+        } else {
+            ""
+        }
+        return "imported ${report.cookies.len()} Steam cookies from ${report.source}${profile}"
+    }
+    let parts: Vec<str> = []
+    for attempt in report.attempts {
+        let profile = if attempt.profile.len() > 0 {
+            "/${attempt.profile}"
+        } else {
+            ""
+        }
+        parts.push("${attempt.source}${profile}: ${attempt.status}")
+    }
+    if parts.len() == 0 {
+        return "no Steam cookie sources to import from"
+    }
+    "no Steam session imported (${std.text.join(parts, ", ")})"
+}
+
+// ---------------------------------------------------------------------
+// Synthetic fixtures (no real cookies, keys or profiles)
+// ---------------------------------------------------------------------
+
+/// Fixture DPAPI: `unprotect_bytes` accepts blobs prefixed
+/// `FIXTURE` and XORs the rest with 0xA5, so tests can build a
+/// Local State whose key is known. Never a production layer.
+priv layer FixtureDpapi: bluestar.services.secrets.Dpapi {
+    fn protect(value: str) -> Option<Vec<u8>> {
+        let _ = value
+        .None
+    }
+
+    fn unprotect(bytes: Vec<u8>) -> Option<str> {
+        let _ = bytes
+        .None
+    }
+
+    fn unprotect_bytes(bytes: Vec<u8>) -> Option<Vec<u8>> {
+        if bytes.len() <= 7 {
+            return .None
+        }
+        for i in 0..7 {
+            if bytes[i] != "FIXTURE".byte(i) {
+                return .None
+            }
+        }
+        let out: Vec<u8> = []
+        for i in 7..bytes.len() {
+            out.push(bytes[i] ^ 0xa5u8)
+        }
+        .Some(out)
+    }
+}
+
+priv fn fixture_key() -> Vec<u8> {
+    let key: Vec<u8> = []
+    for i in 0..32 {
+        key.push((i * 7 + 3).to_u8())
+    }
+    move key
+}
+
+priv fn fixture_encrypted_key_b64() -> str {
+    // "DPAPI" + "FIXTURE" + (key XOR 0xA5), base64. Built by
+    // hand here so the fixture reads as data, not magic.
+    let raw: Vec<u8> = []
+    for i in 0..5 {
+        raw.push("DPAPI".byte(i))
+    }
+    for i in 0..7 {
+        raw.push("FIXTURE".byte(i))
+    }
+    for byte in fixture_key() {
+        raw.push(byte ^ 0xa5u8)
+    }
+    std.enc.base64_str(raw.view_of(), .Standard)
+}
+
+priv fn fixture_v10(
+    prefix: str,
+    host_key: str,
+    plain: str,
+    host_bound: bool,
+) -> Vec<u8> {
+    let nonce: Vec<u8> = []
+    for i in 0..12 {
+        nonce.push((i + 1).to_u8())
+    }
+    let body: Vec<u8> = []
+    if host_bound {
+        let digest = std.crypto.sha256(
+            std.bytes.of_str(host_key).view_of())
+        for i in 0..32 {
+            body.push(digest[i])
+        }
+    }
+    for byte in std.bytes.of_str(plain) {
+        body.push(byte)
+    }
+    let empty_aad: Vec<u8> = []
+    let sealed = std.bytes.Bytes.new()
+    let _ = try std.crypto.aes_gcm_seal(
+        fixture_key().view_of(), nonce.view_of(),
+        empty_aad.view_of(), body.view_of(), mut sealed)
+    let out: Vec<u8> = []
+    for i in 0..3 {
+        out.push(prefix.byte(i))
+    }
+    for byte in nonce {
+        out.push(byte)
+    }
+    for byte in std.bytes.Bytes.into_vec(move sealed) {
+        out.push(byte)
+    }
+    move out
+}
+
+test "steam cookie candidates order and paths" {
+    let env = EnvFacts {
+        local_app_data: .Some("C:\\Users\\fixture\\AppData\\Local"),
+        steam_root: .Some("C:\\Program Files (x86)\\Steam"),
+        program_files_x86: .Some("C:\\Program Files (x86)"),
+    }
+    let found = candidates(.Windows, env)
+    // Steam CEF (root + LocalAppData; Program Files dedupes
+    // against the root), then Edge, Brave, Chrome.
+    assert found.len() == 5
+    assert found[0].source == "steam_cef"
+    assert found[0].local_state ==
+        "C:\\Program Files (x86)\\Steam\\config\\htmlcache\\Local State"
+    assert found[0].cookies[0] ==
+        "C:\\Program Files (x86)\\Steam\\config\\htmlcache\\Network\\Cookies"
+    assert found[1].source == "steam_cef"
+    assert found[2].source == "edge"
+    assert found[2].local_state ==
+        "C:\\Users\\fixture\\AppData\\Local\\Microsoft\\Edge\\User Data\\Local State"
+    assert found[2].cookies[0].contains("Edge\\User Data\\Default\\Network\\Cookies")
+    assert found[3].source == "brave"
+    assert found[4].source == "chrome"
+    assert candidates(.Windows, EnvFacts {}).len() == 0
+}
+
+test "steam cookie local state parse and dpapi blob" {
+    let text = "{\"os_crypt\":{\"encrypted_key\":\"${fixture_encrypted_key_b64()}\",\"app_bound_encrypted_key\":\"QVBQ\"},\"profile\":{\"name\":\"fixture\"}}"
+    let parsed = parse_local_state(text)
+    assert parsed.app_bound
+    assert parsed.encrypted_key is .Some(_)
+    let blob = dpapi_blob_from_encrypted_key(parsed.encrypted_key ?? "")
+    assert blob is .Some(bytes) && bytes.len() == 7 + 32
+    assert dpapi_blob_from_encrypted_key("not-base64!!") is .None
+    assert dpapi_blob_from_encrypted_key(
+        std.enc.base64_str(std.bytes.of_str("XXXXXblob").view_of(), .Standard)) is .None
+    assert parse_local_state("not json").encrypted_key is .None
+    assert parse_local_state("{}").encrypted_key is .None
+    assert !parse_local_state("{}").app_bound
+}
+
+test "steam cookie v10 v11 decrypt synthetic" {
+    let key = fixture_key()
+    let v10 = fixture_v10(
+        "v10", ".steampowered.com", "fixture-login-value", false)
+    assert decrypt_v10_value(key, ".steampowered.com", v10) ==
+        .Some("fixture-login-value")
+    let v11 = fixture_v10(
+        "v11", "steamcommunity.com", "fixture-session", true)
+    assert decrypt_v10_value(key, "steamcommunity.com", v11) ==
+        .Some("fixture-session")
+    // Tampered tag and wrong key both refuse.
+    let tampered = v10.clone()
+    tampered[tampered.len() - 1] = tampered[tampered.len() - 1] ^ 1u8
+    assert decrypt_v10_value(key, ".steampowered.com", tampered) is .None
+    let wrong: Vec<u8> = []
+    for _i in 0..32 {
+        wrong.push(9u8)
+    }
+    assert decrypt_v10_value(wrong, ".steampowered.com", v10) is .None
+    assert decrypt_v10_value(key, ".steampowered.com", [118, 50, 48]) is .None
+}
+
+test "steam cookie host and expiry rules" {
+    assert is_steam_host(".steampowered.com")
+    assert is_steam_host("store.steampowered.com")
+    assert is_steam_host("steamcommunity.com")
+    assert !is_steam_host("evilsteampowered.com")
+    assert !is_steam_host("steampowered.com.evil.example")
+    assert !is_steam_host("example.com")
+    assert chrome_expiry_unix(0) == -1
+    // 2027-01-01T00:00:00Z in Chrome epoch microseconds.
+    assert chrome_expiry_unix(13443235200000000) == 1798761600
+}
+
+priv fn fixture_profile(
+    user_data: str,
+    profile: str,
+    rows: Vec<RawRow>,
+) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let profile_dir = if profile.len() == 0 {
+        user_data.clone()
+    } else {
+        "${user_data}/${profile}"
+    }
+    std.sys.Fs.make_dir_all("${profile_dir}/Network")?
+    let local_state = "{\"os_crypt\":{\"encrypted_key\":\"${fixture_encrypted_key_b64()}\"}}"
+    std.sys.Fs.write(
+        "${user_data}/Local State", std.bytes.of_str(local_state))?
+    let db = bsqlite.Database.open_rw("${profile_dir}/Network/Cookies")?
+    defer bsqlite.Database.close(move db)
+    db.exec("CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT, path TEXT, expires_utc INTEGER, is_secure INTEGER, is_httponly INTEGER, encrypted_value BLOB)")?
+    for row in rows {
+        db.exec_params(
+            "INSERT INTO cookies VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(row.host_key),
+                bsqlite.OwnedVal.text(row.name),
+                bsqlite.OwnedVal.text(row.value),
+                bsqlite.OwnedVal.text(row.path),
+                bsqlite.OwnedVal.Int(row.expires_utc),
+                bsqlite.OwnedVal.Int(if row.is_secure { 1 } else { 0 }),
+                bsqlite.OwnedVal.Int(if row.is_httponly { 1 } else { 0 }),
+                bsqlite.OwnedVal.Blob(row.encrypted_value.clone()),
+            ],
+        )?
+    }
+}
+
+test "steam cookie import over synthetic profiles" {
+    provide { std.sys.MemFs, FixtureDpapi } {
+        let future = 13443235200000000i64
+        let past = 13300000000000000i64
+        // Steam CEF holds only a sessionid: fallback material,
+        // never merged with Edge's login.
+        fixture_profile("/steam/config/htmlcache", "", [
+            RawRow {
+                host_key: "steamcommunity.com",
+                name: "sessionid",
+                path: "/",
+                expires_utc: 0,
+                encrypted_value: fixture_v10(
+                    "v10", "steamcommunity.com", "cef-session", false),
+            },
+        ])?
+        // Edge Default holds the real (synthetic) login plus
+        // rows that must be skipped or filtered.
+        fixture_profile(
+            "/local/Microsoft/Edge/User Data", "Default", [
+                RawRow {
+                    host_key: ".steampowered.com",
+                    name: "steamLoginSecure",
+                    path: "/",
+                    expires_utc: future,
+                    is_secure: true,
+                    is_httponly: true,
+                    encrypted_value: fixture_v10(
+                        "v10", ".steampowered.com",
+                        "fixture-login-value", true),
+                },
+                RawRow {
+                    host_key: "store.steampowered.com",
+                    name: "sessionid",
+                    value: "plain-legacy-session",
+                    path: "/",
+                    expires_utc: 0,
+                },
+                RawRow {
+                    host_key: ".steampowered.com",
+                    name: "steamCountry",
+                    path: "/",
+                    expires_utc: past,
+                    encrypted_value: fixture_v10(
+                        "v10", ".steampowered.com", "XX", false),
+                },
+                RawRow {
+                    host_key: ".steampowered.com",
+                    name: "appBound",
+                    path: "/",
+                    expires_utc: future,
+                    encrypted_value: std.bytes.of_str(
+                        "v20-not-decryptable-here"),
+                },
+                RawRow {
+                    host_key: "evilsteampowered.com",
+                    name: "steamLoginSecure",
+                    value: "evil-value",
+                    path: "/",
+                    expires_utc: future,
+                },
+            ])?
+        let env = EnvFacts {
+            local_app_data: .Some("/local"),
+            steam_root: .Some("/steam"),
+            program_files_x86: .None,
+        }
+        let report = import_steam_cookies(
+            .Linux, env, "/scratch", 1767225600)
+        assert report.source == "edge"
+        assert report.profile == "Default"
+        assert report.cookies.len() == 2
+        assert report.cookies[0].name == "steamLoginSecure"
+        assert report.cookies[0].value == "fixture-login-value"
+        assert report.cookies[0].expires_unix == 1798761600
+        assert report.cookies[0].secure && report.cookies[0].http_only
+        assert report.cookies[1].value == "plain-legacy-session"
+        assert report.cookies[1].expires_unix == 0
+        assert report.skipped_expired == 1
+        assert report.skipped_app_bound == 1
+        assert has_login_cookie(report)
+        assert summary(report).contains("edge")
+        assert !summary(report).contains("fixture-login-value")
+        // Scratch copy of the Cookies DB is gone afterwards.
+        assert !(std.sys.Fs.exists(
+            "/scratch/bluestar-cookie-import-edge-default.db") ?? true)
+        // Attempts explain the Steam CEF fallback and the
+        // missing Brave/Chrome profiles, value-free.
+        assert report.attempts[0].source == "steam_cef"
+        assert report.attempts[0].status == "no_steam_login"
+    }
+}
+
+test "steam cookie import without sources is honest" {
+    provide { std.sys.MemFs, FixtureDpapi } {
+        let env = EnvFacts {
+            local_app_data: .Some("/local"),
+            steam_root: .None,
+            program_files_x86: .None,
+        }
+        let report = import_steam_cookies(
+            .Linux, env, "/scratch", 1767225600)
+        assert report.cookies.len() == 0
+        assert report.attempts.len() >= 3
+        assert summary(report).contains("no Steam session imported")
+    }
+}

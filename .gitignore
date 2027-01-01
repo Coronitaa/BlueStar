@@ -103,7 +103,8 @@ worktrees/
 
 # Blood FFI: librería Rust del motor de depots, artefacto de build
 # por target (la produce el packaging; nunca se commitea). Las
-# fuentes de los shims WebView (vía N) y machine-id (vía S) sí se
+# fuentes de los shims WebView (vía N), machine-id (vía S), DPAPI
+# (vía X) y prereq (vía AF-1) sí se
 # versionan; su vendor
 # (header/loader WebView2 del packaging) y objetos, no.
 blood/native/*
@@ -113,6 +114,8 @@ blood/native/*
 !blood/native/machineid/**
 !blood/native/dpapi/
 !blood/native/dpapi/**
+!blood/native/prereq/
+!blood/native/prereq/**
 blood/native/webview/vendor/
 blood/native/webview/*.a
 blood/native/webview/*.o

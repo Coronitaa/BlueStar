@@ -995,17 +995,19 @@ priv fn engine_detect_outcome(
     )
 }
 
-/// `prerequisites check`: on Linux the pure LinuxRequirements
-/// evaluation over facts gathered from the filesystem (Steam root,
-/// python3, Vulkan loader, 32-bit loader). glibc version and
-/// userns/AppArmor state are not gathered yet, so those rows report
-/// from absent facts instead of inventing values. The Windows
-/// redistributable detection is not ported yet.
+/// `prerequisites check` (vía AF-1): en Linux, LinuxRequirements
+/// sobre hechos reales del sistema (glibc desde el banner de
+/// libc, python3 en PATH, userns por sysctls de /proc, Vulkan y
+/// loader 32-bit en disco). En Windows, scan real del catálogo
+/// (registro + archivos, `prereq_host.scan_system`/`scan_instance`
+/// si hay instancia). Otra plataforma: `not_ported` honesto.
 priv fn prerequisites_check_outcome(
     json: bool,
     tail: Vec<str>,
     context: Context,
-) -> Outcome needs { std.sys.Fs } {
+) -> Outcome needs {
+    std.sys.Fs, bluestar.services.prereq_host.PrereqProbe,
+} {
     let command = "prerequisites check"
     let options = parse_options(tail)
     let instance: Option<bluestar.storage.GameInstanceRecord> = .None
@@ -1020,13 +1022,67 @@ priv fn prerequisites_check_outcome(
         }
         instance = resolved.record
     }
+    let instance_json = match instance {
+        .Some(record) => instance_summary_json(record)
+        .None => "null"
+    }
+    if context.os_name == "Windows" {
+        let spanish = match context.settings {
+            .Some(settings) =>
+                bluestar.storage.settings_language(settings) == "es"
+            .None => false
+        }
+        let exe_dir = match context.self_path {
+            .Some(path) => bluestar.services.shortcuts.parent_dir(path)
+            .None => ""
+        }
+        let roots = bluestar.services.prereq_host
+            .roots_from_launch_env(context.launch_env, exe_dir)
+        let scan = match instance {
+            .Some(record) => bluestar.services.prereq_host
+                .scan_instance(
+                    .Windows,
+                    context.architecture == "Arm64",
+                    spanish,
+                    roots,
+                    context.separator,
+                    record.install_path,
+                    match record.engine {
+                        .Some(engine) => engine.name.clone()
+                        .None => ""
+                    },
+                )
+            .None => bluestar.services.prereq_host.scan_system(
+                .Windows,
+                context.architecture == "Arm64",
+                spanish,
+                roots,
+                context.separator,
+            )
+        }
+        let items: Vec<str> = []
+        let lines: Vec<str> = []
+        for item in scan.items {
+            let installed =
+                item.status == "InstalledInSystem"
+                || item.status == "InstalledInGame"
+            items.push(
+                "{\"name\":${json_string(item.name)},\"installed\":${installed}}",
+            )
+            let mark = if installed { "OK " } else { "MISS" }
+            lines.push("${mark}  ${item.name}")
+        }
+        return success(
+            json,
+            command,
+            "{\"platform\":\"windows\",\"instance\":${instance_json},\"requirements\":[${std.text.join(items, ",")}]}",
+            std.text.join(lines, "\n"),
+        )
+    }
     if context.os_name != "Linux" {
         return not_ported(json, command)
     }
     let home = context.home ?? ""
-    // Entry-point facts first (discovered Steam root, located
-    // umu-run/Proton); the home candidates only fill a missing
-    // Steam root, e.g. under a test context.
     let steam_root: Option<str> = context.steam_root.clone()
     if steam_root is .None {
         for candidate in ["${home}/.steam/steam", "${home}/.local/share/Steam"] {
@@ -1036,8 +1092,6 @@ priv fn prerequisites_check_outcome(
             }
         }
     }
-    let python3_found = fs_exists("/usr/bin/python3")
-        || fs_exists("/usr/local/bin/python3")
     let proton_names: Vec<str> = []
     if context.proton_script is .Some(script) {
         let proton_dir = bluestar.services.shortcuts.parent_dir(script)
@@ -1046,20 +1100,20 @@ priv fn prerequisites_check_outcome(
             proton_names.push(proton_name)
         }
     }
-    let facts = bluestar.launcher.prerequisites.LinuxFacts {
-        glibc_raw: .None,
-        steam_root: steam_root,
-        umu_run: context.umu_run.clone(),
-        python3_found: python3_found,
-        userns_blocked: false,
-        can_use_umu: !(context.umu_run is .None) && python3_found,
-        proton_names: proton_names,
-        vulkan_present: fs_exists("/usr/lib/x86_64-linux-gnu/libvulkan.so.1")
-            || fs_exists("/usr/lib64/libvulkan.so.1")
-            || fs_exists("/usr/lib/libvulkan.so.1"),
-        loader32_present: fs_exists("/lib/ld-linux.so.2")
-            || fs_exists("/usr/lib32/ld-linux.so.2"),
+    let path_env = ""
+    for entry in context.launch_env {
+        if entry.starts_with("PATH=") {
+            path_env = entry[5..entry.len()].clone()
+        }
     }
+    let facts = bluestar.services.prereq_host.gather_linux_facts(
+        bluestar.services.prereq_host.LinuxScanInput {
+            steam_root: steam_root,
+            umu_run: context.umu_run.clone(),
+            proton_names: proton_names,
+            path_env: path_env,
+        },
+    )
     let results = bluestar.launcher.prerequisites.linux_requirements(facts)
     let items: Vec<str> = []
     let lines: Vec<str> = []
@@ -1073,10 +1127,6 @@ priv fn prerequisites_check_outcome(
         )
         let mark = if result.ok { "OK " } else { "MISS" }
         lines.push("${mark}  ${result.name} — ${result.detail}")
-    }
-    let instance_json = match instance {
-        .Some(record) => instance_summary_json(record)
-        .None => "null"
     }
     success(
         json,
@@ -4646,6 +4696,7 @@ needs {
     std.sys.Stdio,
     std.sys.Process,
     bluestar.downloads.depot_ffi.DepotEngine,
+    bluestar.services.prereq_host.PrereqProbe,
 } {
     let json: bool = false
     for arg in args {
@@ -4807,7 +4858,7 @@ priv fn dispatch_test(args: Vec<str>, context: Context) -> Outcome {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         dispatch(args, context)
     }
@@ -5291,7 +5342,7 @@ test "downloads start runs a direct archive end to end" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/data")?
         let instance_dir = "/home/valen/.config/BlueStar/instances/11111111-2222-3333-4444-555555555555"
@@ -5415,7 +5466,7 @@ test "blu activate via env and verify hit the service, code never echoed" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         http.ClientStubCtrl.on_post(
             "/activate", 200, "{\"token\":\"${token}\",\"slots_used\":1}")
@@ -5460,7 +5511,7 @@ test "emulator deploy previews without payload and refuses honestly" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5501,7 +5552,7 @@ test "emulator deploy and uninstall round-trip over MemFs" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5577,7 +5628,7 @@ test "dlc status install uninstall carry the disclaimer" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5634,7 +5685,7 @@ test "dlc native install needs a payload and uses it when present" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5675,7 +5726,7 @@ test "mods gate without BLU has zero effects, online works with BLU" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5744,7 +5795,7 @@ test "workshop info and support are public, no BLU gate" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         let context = slice10_context()
         // Known map answers without any HTTP route.
@@ -5790,7 +5841,7 @@ test "mods install toggle uninstall round-trip with BLU" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5883,7 +5934,7 @@ test "shortcuts add dry-run, steam write and partial destination failure" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5932,7 +5983,7 @@ test "shortcuts add without an executable is not found" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         let outcome = dispatch(["shortcuts", "add", "Slice Game", "--json"], context)
@@ -5954,7 +6005,7 @@ test "instances launch dry-run, kill and honest plan failures" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/games/slice")?
         std.sys.write_text("/games/slice/SliceGame.exe", "exe")?
@@ -5992,7 +6043,7 @@ test "instances launch wait runs a real session and persists playtime" {
     provide {
         std.sys.Host,
         http.Client.Stub(.empty()),
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         let root = "/tmp/bluestar-cli-launch-${std.sys.Process.pid()}"
         let context = slice10_context()
@@ -6065,7 +6116,7 @@ test "engine detect and prerequisites check read fixtures" {
         std.sys.Stdio.Null,
         std.sys.Clock.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         std.sys.Fs.make_dir_all("/games/unity/UnityFixture_Data")?
         std.sys.write_text("/games/unity/UnityFixture.exe", "MZ")?
@@ -6078,6 +6129,23 @@ test "engine detect and prerequisites check read fixtures" {
         assert prereq.exit_code == 0
         assert prereq.stdout.contains("\"platform\":\"linux\"")
         assert prereq.stdout.contains("\"requirements\":[")
+        // Windows (vía AF-1): scan real sobre MemFs vacío +
+        // NoPrereqProbe = catálogo completo sin instalar, sin
+        // tocar el sistema anfitrión.
+        let win_context = test_context()
+        win_context.os_name = "Windows"
+        win_context.separator = "\\"
+        win_context.launch_env = [
+            "SystemRoot=C:\\Windows",
+            "ProgramFiles=C:\\Program Files",
+            "ProgramFiles(x86)=C:\\Program Files (x86)",
+            "LOCALAPPDATA=C:\\Users\\fixture\\AppData\\Local",
+        ]
+        let win = dispatch(
+            ["prerequisites", "check", "--json"], win_context)
+        assert win.exit_code == 0
+        assert win.stdout.contains("\"platform\":\"windows\"")
+        assert win.stdout.contains("\"installed\":false")
     }
 }
 
@@ -6088,7 +6156,7 @@ test "instances launch --wait runs a fixture game to exit" {
     provide {
         std.sys.Host,
         http.Client.Stub(.empty()),
-        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
     } {
         let dir = "/tmp/bluestar-launch-test-${std.sys.Process.pid()}"
         std.sys.Fs.make_dir_all(dir)?

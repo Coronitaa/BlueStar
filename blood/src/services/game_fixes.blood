@@ -1,0 +1,1527 @@
+/// Game-fix service (vía AF-1): online fix + extra fix layers,
+/// ported from `GameFixDeployService.cs`, `DepotBoxApiClient`
+/// game-fixes half (`GetGameFixesAsync`/`DownloadGameFixAsync`/
+/// `ParseGameFixes`/`CleanGameFixName`) and
+/// `Providers/Fixes/OnlineFixProvider.cs`. This is the service
+/// the InstallPlan post-steps were missing: they emitted a host
+/// effect because nothing in Blood could resolve, download or
+/// deploy a fix.
+///
+/// Catalog: DepotBox `GET /api/game-fixes?q=<appId|name>` (full
+/// catalog + local filter as fallback, like .NET) merged with
+/// the OnlineFix community catalog
+/// (`onlinefix.manifesthub.uk/api/games?search=<appId>`).
+/// The DepotBox key travels only in the `X-API-Key` header and
+/// is never logged or put in a URL/message.
+///
+/// Deploy mirrors .NET stages: download the archive into
+/// `{appData}/cache/game_fixes`, confined extraction (every
+/// entry validated before inflation, Zip-Slip and duplicates
+/// refused), single-top-folder unwrap, flat archives land next
+/// to the executable when it carries `steam_api64.dll`, original
+/// files backed up under `{appData}/fix_backups/{instance}/
+/// {layer}` before overwrite, and a `FixLayerRecord` registered
+/// for uninstall. A mid-copy failure rolls back (backups
+/// restored, new files removed) instead of leaving a half fix.
+/// Uninstall restores backups / deletes purely-new files and
+/// drops the backup tree, checking both the install root and
+/// the executable directory like .NET.
+///
+/// Honest gaps: only ZIP archives deploy (Blood has no RAR/7z
+/// extractor; .NET used SharpCompress) - a `.rar`/`.7z` fix
+/// fails `unsupported_archive` without touching the game. DLC
+/// unlocker snapshot/restore around deployment stays with the
+/// caller (`install_plan_apply` orders emulator -> Import DLCs
+/// -> fixes, so the unlocker is already in its final state when
+/// a fix lands; .NET removed and restored it around the copy).
+namespace bluestar.services.game_fixes
+
+priv const USER_AGENT: str = "BlueStar/1.9.1"
+priv const MAX_CATALOG_BYTES: u64 = 16777216
+priv const MAX_FIX_ARCHIVE_BYTES: u64 = 1073741824
+priv const MAX_FIX_ENTRIES: u64 = 8192
+priv const MAX_FIX_ENTRY_BYTES: u64 = 536870912
+priv const MAX_FIX_INFLATED_BYTES: u64 = 2147483648
+
+/// One catalog fix (`GameFixInfo`). `provider`: `depotbox` or
+/// `onlinefix`. `size_bytes` is -1 when the catalog omits it.
+pub struct GameFix {
+    pub id: str = ""
+    pub name: str = ""
+    pub download_name: str = ""
+    pub tags: Vec<str> = []
+    pub size_bytes: i64 = -1
+    pub description: str = ""
+    pub download_url: Option<str> = .None
+    pub provider: str = "depotbox"
+}
+
+/// `GameFixInfo.IsOnline`: online/onlinefix tag.
+pub fn is_online(fix: GameFix) -> bool {
+    for tag in fix.tags {
+        let lowered = lower(tag.trim())
+        if lowered == "online" || lowered == "onlinefix" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn lower(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+priv fn join(separator: str, root: str, leaf: str) -> str {
+    if root.len() == 0 {
+        return leaf.clone()
+    }
+    if root.ends_with(separator) {
+        return "${root}${leaf}"
+    }
+    "${root}${separator}${leaf}"
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.len() == 0 {
+        return false
+    }
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(found) => found
+        .Err(_) => false
+    }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => stat.kind is .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn file_len(path: str) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => if stat.kind is .File { stat.len } else { 0 }
+        .Err(_) => 0
+    }
+}
+
+priv fn make_dirs(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.make_dir_all(path)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove_tree(path)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn write_bytes(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.write(path, bytes)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn copy_file(source: str, target: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.read(source)) {
+        .Ok(bytes) => write_bytes(target, bytes)
+        .Err(_) => false
+    }
+}
+
+// ---------------------------------------------------------------------
+// Tolerant JSON navigation (catalog documents)
+// ---------------------------------------------------------------------
+
+priv struct JsonPair {
+    pub key: str
+    pub value: JsonValue
+}
+
+priv enum JsonValue {
+    Null
+    Bool(bool)
+    Num(i64)
+    Str(str)
+    Arr(Vec<JsonValue>)
+    Obj(Vec<JsonPair>)
+}
+
+priv fn parse_json(text: str) -> JsonValue {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    parse_value(mut cursor)
+}
+
+priv fn parse_value(mut cursor: std.json.Cursor) -> JsonValue {
+    let kind = match (try cursor.kind()) {
+        .Ok(value) => value
+        .Err(_) => return .Null
+    }
+    match kind {
+        .Null => .Null
+        .Bool => match (try cursor.as_bool()) {
+            .Ok(flag) => .Bool(flag)
+            .Err(_) => .Null
+        }
+        .Number => match (try cursor.as_i64()) {
+            .Ok(n) => .Num(n)
+            .Err(_) => .Null
+        }
+        .Str => match (try cursor.as_str()) {
+            .Ok(text) => .Str(text)
+            .Err(_) => .Null
+        }
+        .Array => {
+            let items: Vec<JsonValue> = []
+            loop {
+                let elem = match (try cursor.next_elem()) {
+                    .Ok(value) => value
+                    .Err(_) => break
+                }
+                if elem is .None {
+                    break
+                }
+                if elem is .Some(found) {
+                    let item = found
+                    items.push(parse_value(mut item))
+                }
+            }
+            .Arr(items)
+        }
+        .Object => {
+            let fields: Vec<JsonPair> = []
+            loop {
+                let entry = match (try cursor.next_field()) {
+                    .Ok(value) => value
+                    .Err(_) => break
+                }
+                if entry is .None {
+                    break
+                }
+                if entry is .Some(pair) {
+                    let key = match (try pair.key_str()) {
+                        .Ok(value) => value
+                        .Err(_) => ""
+                    }
+                    let inner = pair.value
+                    fields.push(JsonPair {
+                        key: key,
+                        value: parse_value(mut inner),
+                    })
+                }
+            }
+            .Obj(fields)
+        }
+    }
+}
+
+priv fn child(value: JsonValue, key: str) -> Option<JsonValue> {
+    if value is .Obj(fields) {
+        for field in fields {
+            if field.key == key {
+                return .Some(field.value.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn child_any(value: JsonValue, keys: Vec<str>) -> Option<JsonValue> {
+    for key in keys {
+        let found = child(value, key)
+        if found is .Some(_) {
+            return found
+        }
+    }
+    .None
+}
+
+priv fn as_str(value: Option<JsonValue>) -> Option<str> {
+    match value {
+        .Some(.Str(text)) => if text.trim().len() > 0 {
+            .Some(text.clone())
+        } else {
+            .None
+        }
+        .Some(.Num(n)) => .Some("${n}")
+        _ => .None
+    }
+}
+
+priv fn child_str(value: JsonValue, keys: Vec<str>) -> Option<str> {
+    as_str(child_any(value, keys))
+}
+
+priv fn array_items(value: Option<JsonValue>) -> Vec<JsonValue> {
+    match value {
+        .Some(.Arr(items)) => items.clone()
+        _ => []
+    }
+}
+
+priv fn dedupe_tags(tags: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for tag in tags {
+        let trimmed = tag.trim()
+        if trimmed.len() == 0 {
+            continue
+        }
+        let seen = false
+        for existing in out {
+            if lower(existing) == lower(trimmed) {
+                seen = true
+            }
+        }
+        if !seen {
+            out.push(trimmed.clone())
+        }
+    }
+    move out
+}
+
+/// `CleanGameFixName` without regex: strip a leading `[appId]`
+/// prefix, archive extensions, underscores and redundant
+/// category suffixes, collapse whitespace.
+pub fn clean_game_fix_name(raw: str, context_game_name: str) -> str {
+    let name = raw.trim()
+    if name.len() == 0 {
+        if context_game_name.trim().len() > 0 {
+            return context_game_name.trim().clone()
+        }
+        return "Game Fix"
+    }
+    if name.starts_with("[") {
+        let close: Option<u64> = try { .Some(name.find("]")?) } catch {
+            std.NotFound { .. } => .None
+        }
+        if close is .Some(index) && index > 1 {
+            let inside = name[1..index]
+            let digits = true
+            for i in 0..inside.len() {
+                let byte = inside.byte(i)
+                if byte < 48 || byte > 57 {
+                    digits = false
+                }
+            }
+            if digits {
+                name = name[index + 1..name.len()].trim()
+                if name.starts_with("_") {
+                    name = name[1..name.len()].trim()
+                }
+            }
+        }
+    }
+    for extension in [".rar", ".zip", ".7z", ".tar", ".gz"] {
+        if lower(name).ends_with(extension) {
+            name = name[0..name.len() - extension.len()].trim()
+        }
+    }
+    name = name.replace("_", " ")
+    for suffix in [
+        "(Online Fix)", "(Online)", "(Bypass)", "(Hypervisor)",
+        "[Online Fix]", "[Online]", "[Bypass]", "[Hypervisor]",
+    ] {
+        name = replace_case_insensitive(name, suffix, " ")
+    }
+    let words: Vec<str> = []
+    for word in name.split(" ") {
+        if word.trim().len() > 0 {
+            words.push(word.trim().clone())
+        }
+    }
+    let cleaned = std.text.join(words, " ")
+    if cleaned.len() == 0 {
+        if context_game_name.trim().len() > 0 {
+            return context_game_name.trim().clone()
+        }
+        return "Game Fix"
+    }
+    move cleaned
+}
+
+priv fn replace_case_insensitive(
+    text: str,
+    needle: str,
+    replacement: str,
+) -> str {
+    let haystack = lower(text)
+    let wanted = lower(needle)
+    let out = ""
+    let at: u64 = 0
+    loop {
+        if at >= text.len() {
+            break
+        }
+        let rest = haystack[at..haystack.len()]
+        let found: Option<u64> = try { .Some(rest.find(wanted)?) } catch {
+            std.NotFound { .. } => .None
+        }
+        match found {
+            .Some(index) => {
+                out = "${out}${text[at..at + index]}${replacement}"
+                at += index + needle.len()
+            }
+            .None => {
+                out = "${out}${text[at..text.len()]}"
+                break
+            }
+        }
+    }
+    move out
+}
+
+priv fn parse_size_bytes(element: JsonValue) -> i64 {
+    for key in ["sizeBytes", "size_bytes", "fileSize", "file_size", "size"] {
+        match child(element, key) {
+            .Some(.Num(n)) => return n
+            .Some(.Str(text)) => {
+                let parsed = parse_size_text(text)
+                if parsed >= 0 {
+                    return parsed
+                }
+            }
+            _ => {}
+        }
+    }
+    -1
+}
+
+priv fn parse_size_text(text: str) -> i64 {
+    let trimmed = text.trim()
+    for pair in [("GB", 1073741824i64), ("MB", 1048576), ("KB", 1024), ("B", 1)] {
+        if lower(trimmed).ends_with(lower(pair.0)) {
+            let number = trimmed[0..trimmed.len() - pair.0.len()].trim()
+            match bluestar.storage.parse_decimal_u64(number) {
+                .Some(value) => return value.to_i64() * pair.1
+                .None => return -1
+            }
+        }
+    }
+    match bluestar.storage.parse_decimal_u64(trimmed) {
+        .Some(value) => value.to_i64()
+        .None => -1
+    }
+}
+
+priv fn parse_fix_element(
+    element: JsonValue,
+    context_game_name: str,
+) -> Option<GameFix> {
+    if !(element is .Obj(_)) {
+        return .None
+    }
+    let id = child_str(element, [
+        "id", "fixId", "fix_id", "slug", "filename", "file", "downloadName",
+    ])
+    let download_name = child_str(element, [
+        "downloadName", "download_name", "filename", "file",
+        "downloadFilename",
+    ])
+    if id is .None && download_name is .None {
+        return .None
+    }
+    let fix_id = match id {
+        .Some(value) => value.clone()
+        .None => match download_name {
+            .Some(value) => value.clone()
+            .None => ""
+        }
+    }
+    let archive = match download_name {
+        .Some(value) => value.clone()
+        .None => "${fix_id}.zip"
+    }
+    let lowered = lower(archive)
+    if !lowered.ends_with(".zip") && !lowered.ends_with(".rar")
+        && !lowered.ends_with(".7z") {
+        archive = "${archive}.zip"
+    }
+    let tags: Vec<str> = []
+    for key in ["badges", "tags"] {
+        match child(element, key) {
+            .Some(.Arr(items)) => {
+                for item in items {
+                    if item is .Str(text) {
+                        tags.push(text.clone())
+                    }
+                }
+            }
+            .Some(.Str(text)) => {
+                for part in text.replace(";", ",").replace("|", ",")
+                    .replace(" ", ",").split(",") {
+                    tags.push(part.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    match child_str(element, ["type", "fixType", "fix_type", "category", "kind"]) {
+        .Some(kind) => tags.push(kind)
+        .None => {}
+    }
+    let description = child_str(element, [
+        "description", "notes", "summary", "info",
+    ]) ?? if context_game_name.len() > 0 {
+        "DepotBox specific fix for ${context_game_name}."
+    } else {
+        "DepotBox game fix archive."
+    }
+    let combined = lower(
+        "${fix_id} ${archive} ${description} ${context_game_name}")
+    if combined.contains("bypass") {
+        tags.push("Bypass")
+    }
+    if combined.contains("hypervisor") {
+        tags.push("Hypervisor")
+    }
+    if combined.contains("online") || combined.contains("onlinefix") {
+        tags.push("Online")
+    }
+    if combined.contains("refix") {
+        tags.push("ReFix")
+    }
+    if combined.contains("goldberg") {
+        tags.push("Goldberg")
+    }
+    if combined.contains("steamless") {
+        tags.push("Steamless")
+    }
+    let raw_name = child_str(element, [
+        "name", "gameName", "game_name", "title",
+    ]) ?? if context_game_name.len() > 0 {
+        context_game_name.clone()
+    } else {
+        archive.clone()
+    }
+    .Some(GameFix {
+        id: fix_id,
+        name: clean_game_fix_name(raw_name, context_game_name),
+        download_name: archive,
+        tags: dedupe_tags(tags),
+        size_bytes: parse_size_bytes(element),
+        description: description,
+        download_url: child_str(element, [
+            "url", "downloadUrl", "download_url", "link",
+        ]),
+        provider: "depotbox",
+    })
+}
+
+priv fn process_fix_entry(
+    element: JsonValue,
+    mut out: Vec<GameFix>,
+) {
+    if !(element is .Obj(_)) {
+        return
+    }
+    let fixes = child(element, "fixes")
+    if fixes is .Some(.Arr(_)) {
+        let game_name = child_str(element, [
+            "name", "gameName", "game_name", "title",
+        ]) ?? ""
+        for item in array_items(fixes) {
+            match parse_fix_element(item, game_name) {
+                .Some(fix) => out.push(fix)
+                .None => {}
+            }
+        }
+        return
+    }
+    match parse_fix_element(element, "") {
+        .Some(fix) => out.push(fix)
+        .None => {}
+    }
+}
+
+/// DepotBox `/api/game-fixes` document (`ParseGameFixes`):
+/// array root, `{games:[{fixes:[...]}]}`, `{fixes:[...]}`,
+/// `{data:[...]}` or a single fix object. Garbage parses empty.
+pub fn parse_depotbox_fixes(json: str) -> Vec<GameFix> {
+    let out: Vec<GameFix> = []
+    if json.trim().len() == 0 {
+        return out
+    }
+    let root = parse_json(json)
+    match root {
+        .Arr(items) => {
+            for item in items {
+                process_fix_entry(item, mut out)
+            }
+        }
+        .Obj(_) => {
+            let games = child(root, "games")
+            let fixes = child(root, "fixes")
+            let data = child(root, "data")
+            if games is .Some(.Arr(_)) {
+                for item in array_items(games) {
+                    process_fix_entry(item, mut out)
+                }
+            } else if fixes is .Some(.Arr(_)) {
+                for item in array_items(fixes) {
+                    match parse_fix_element(item, "") {
+                        .Some(fix) => out.push(fix)
+                        .None => {}
+                    }
+                }
+            } else if data is .Some(.Arr(_)) {
+                for item in array_items(data) {
+                    process_fix_entry(item, mut out)
+                }
+            } else {
+                process_fix_entry(root, mut out)
+            }
+        }
+        _ => {}
+    }
+    move out
+}
+
+/// OnlineFix catalog document (`OnlineFixProvider.GetFixesAsync`):
+/// `{data:[{id,title,downloads:[{url}]}]}` or flat/`games`
+/// arrays. Ids are namespaced `onlinefix_<id>` like .NET.
+pub fn parse_onlinefix_fixes(json: str) -> Vec<GameFix> {
+    let out: Vec<GameFix> = []
+    if json.trim().len() == 0 {
+        return out
+    }
+    let root = parse_json(json)
+    let items: Vec<JsonValue> = match root {
+        .Arr(found) => found
+        .Obj(_) => {
+            let data = child(root, "data")
+            if data is .Some(.Arr(_)) {
+                array_items(data)
+            } else {
+                array_items(child(root, "games"))
+            }
+        }
+        _ => []
+    }
+    for item in items {
+        let id = child_str(item, ["id"])
+        let title = child_str(item, ["title", "name"])
+        if id is .None || title is .None {
+            continue
+        }
+        let fix_id = id ?? ""
+        let download_url = child_str(item, ["downloadUrl", "url"])
+        if download_url is .None {
+            let downloads = array_items(child(item, "downloads"))
+            if downloads.len() > 0 {
+                download_url = child_str(downloads[0], ["url", "downloadUrl"])
+            }
+        }
+        out.push(GameFix {
+            id: "onlinefix_${fix_id}",
+            name: "${title ?? fix_id} (OnlineFix)",
+            download_name: "${fix_id}_onlinefix.rar",
+            tags: ["online", "onlinefix", "multiplayer"],
+            size_bytes: parse_size_bytes(item),
+            description:
+                "Multiplayer / Steamworks online emulation fix provided by OnlineFix community.",
+            download_url: download_url,
+            provider: "onlinefix",
+        })
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------
+// Catalog fetch + archive download
+// ---------------------------------------------------------------------
+
+priv fn trim_trailing_slashes(url: str) -> str {
+    let end = url.trim().len()
+    let trimmed = url.trim()
+    loop {
+        if end <= 1 || trimmed.byte(end - 1) != 47 {
+            break
+        }
+        end -= 1
+    }
+    trimmed[0..end].clone()
+}
+
+priv fn depotbox_headers(api_key: Option<str>) -> Vec<(str, str)> {
+    let headers: Vec<(str, str)> = [("User-Agent", USER_AGENT)]
+    if api_key is .Some(key) {
+        if key.trim().len() > 0 {
+            headers.push(("X-API-Key", key.clone()))
+        }
+    }
+    move headers
+}
+
+priv fn get_spec(
+    url: str,
+    headers: Vec<(str, str)>,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    bluestar.downloads.manifests.HttpRequestSpec {
+        method: "GET",
+        url: url.clone(),
+        headers: headers.clone(),
+        body: .None,
+    }
+}
+
+/// DepotBox fixes query (`GET /api/game-fixes?q=...`); empty
+/// query fetches the full catalog (the .NET fallback source).
+pub fn depotbox_fixes_request(
+    base_url: str,
+    query: str,
+    api_key: Option<str>,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    let base = trim_trailing_slashes(base_url)
+    let url = if query.trim().len() > 0 {
+        "${base}/api/game-fixes?q=${bluestar.downloads.ingest_http.url_encode(query.trim())}"
+    } else {
+        "${base}/api/game-fixes"
+    }
+    get_spec(url, depotbox_headers(api_key))
+}
+
+/// OnlineFix catalog query for one app.
+pub fn onlinefix_fixes_request(
+    app_id: u64,
+) -> bluestar.downloads.manifests.HttpRequestSpec {
+    get_spec(
+        "https://onlinefix.manifesthub.uk/api/games?search=${app_id}",
+        [("User-Agent", USER_AGENT)],
+    )
+}
+
+
+priv fn add_endpoint(endpoints: Vec<str>, endpoint: str) -> Vec<str> {
+    for existing in endpoints {
+        if lower(existing) == lower(endpoint) {
+            return endpoints.clone()
+        }
+    }
+    let out = endpoints.clone()
+    out.push(endpoint.clone())
+    move out
+}
+
+/// DepotBox archive download candidates in .NET order:
+/// download-name file, download-name id, fix-id file, fix-id id
+/// (deduplicated). A direct `download_url` on the fix is tried
+/// by the caller first, like the provider path in .NET.
+pub fn depotbox_download_requests(
+    base_url: str,
+    fix: GameFix,
+    api_key: Option<str>,
+) -> Vec<bluestar.downloads.manifests.HttpRequestSpec> {
+    let base = trim_trailing_slashes(base_url)
+    let endpoints: Vec<str> = []
+    let names: Vec<str> = []
+    if fix.download_name.trim().len() > 0 {
+        names.push(fix.download_name.trim().clone())
+    }
+    names.push(fix.id.clone())
+    for name in names {
+        let file = if lower(name).ends_with(".zip") {
+            name.clone()
+        } else {
+            "${name}.zip"
+        }
+        endpoints = add_endpoint(endpoints,
+            "${base}/api/game-fixes/download?file=${bluestar.downloads.ingest_http.url_encode(file)}")
+        let stem = if lower(name).ends_with(".zip") {
+            name[0..name.len() - 4].clone()
+        } else {
+            name.clone()
+        }
+        endpoints = add_endpoint(endpoints,
+            "${base}/api/game-fixes/download?id=${bluestar.downloads.ingest_http.url_encode(stem)}")
+    }
+    let specs: Vec<bluestar.downloads.manifests.HttpRequestSpec> = []
+    for endpoint in endpoints {
+        specs.push(get_spec(endpoint, depotbox_headers(api_key)))
+    }
+    move specs
+}
+
+/// Catalog fetch outcome. `code`: `ok`, `empty`, `offline`,
+/// `http_status`. Fixes from both providers merge, deduplicated
+/// by id (DepotBox first, OnlineFix fills the rest).
+pub struct FixCatalog {
+    pub fixes: Vec<GameFix> = []
+    pub code: str = "empty"
+    pub message: str = ""
+}
+
+priv fn fetch_text(
+    spec: bluestar.downloads.manifests.HttpRequestSpec,
+) -> Option<str> needs { http.Client } {
+    match (try bluestar.downloads.transport.execute_spec_limited(
+        spec, MAX_CATALOG_BYTES, 30000,
+    )) {
+        .Ok(result) => {
+            if result.status < 200 || result.status >= 300 {
+                return .None
+            }
+            match (try result.text()) {
+                .Ok(text) => .Some(text)
+                .Err(_) => .None
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn merge_fixes(
+    into: Vec<GameFix>,
+    from: Vec<GameFix>,
+) -> Vec<GameFix> {
+    let into = into.clone()
+    for fix in from {
+        let seen = false
+        for existing in into {
+            if lower(existing.id) == lower(fix.id) {
+                seen = true
+            }
+        }
+        if !seen {
+            into.push(fix.clone())
+        }
+    }
+    move into
+}
+
+priv fn filter_fixes(fixes: Vec<GameFix>, query: str) -> Vec<GameFix> {
+    let needle = lower(query.trim())
+    if needle.len() == 0 {
+        return fixes.clone()
+    }
+    let out: Vec<GameFix> = []
+    for fix in fixes {
+        if lower(fix.id).contains(needle)
+            || lower(fix.name).contains(needle)
+            || lower(fix.download_name).contains(needle)
+            || lower(fix.description).contains(needle) {
+            out.push(fix.clone())
+            continue
+        }
+        for tag in fix.tags {
+            if lower(tag).contains(needle) {
+                out.push(fix.clone())
+                break
+            }
+        }
+    }
+    move out
+}
+
+/// Fetches the fix catalog for a game: DepotBox by app id, then
+/// by name, then the full catalog filtered locally (the .NET
+/// fallback chain), merged with OnlineFix by app id. An empty
+/// catalog is a real answer (`empty`), not an error disguised
+/// as success; transport failure with nothing fetched is
+/// `offline`.
+pub fn fetch_fixes(
+    base_url: str,
+    api_key: Option<str>,
+    app_id: u64,
+    game_name: str,
+) -> FixCatalog needs { http.Client } {
+    let fixes: Vec<GameFix> = []
+    let answered = false
+    let queries: Vec<str> = []
+    if app_id > 0 {
+        queries.push("${app_id}")
+    }
+    if game_name.trim().len() > 0 {
+        queries.push(game_name.trim().clone())
+    }
+    for query in queries {
+        match fetch_text(depotbox_fixes_request(base_url, query, api_key)) {
+            .Some(text) => {
+                answered = true
+                fixes = merge_fixes(fixes, parse_depotbox_fixes(text))
+                if fixes.len() > 0 {
+                    break
+                }
+            }
+            .None => {}
+        }
+    }
+    if fixes.len() == 0 && queries.len() > 0 {
+        match fetch_text(depotbox_fixes_request(base_url, "", api_key)) {
+            .Some(text) => {
+                answered = true
+                let all = parse_depotbox_fixes(text)
+                for query in queries {
+                    fixes = merge_fixes(fixes, filter_fixes(all, query))
+                    if fixes.len() > 0 {
+                        break
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+    if app_id > 0 {
+        match fetch_text(onlinefix_fixes_request(app_id)) {
+            .Some(text) => {
+                answered = true
+                fixes = merge_fixes(fixes, parse_onlinefix_fixes(text))
+            }
+            .None => {}
+        }
+    }
+    if fixes.len() > 0 {
+        return FixCatalog {
+            fixes: fixes,
+            code: "ok",
+            message: "${fixes.len()} game fix(es) found.",
+        }
+    }
+    if answered {
+        return FixCatalog {
+            fixes: [],
+            code: "empty",
+            message: "No game fixes found for this game.",
+        }
+    }
+    FixCatalog {
+        fixes: [],
+        code: "offline",
+        message: "Could not reach the game-fix catalogs.",
+    }
+}
+
+/// Finds a fix by id (case-insensitive, like .NET).
+pub fn find_fix(fixes: Vec<GameFix>, fix_id: str) -> Option<GameFix> {
+    for fix in fixes {
+        if lower(fix.id) == lower(fix_id.trim()) {
+            return .Some(fix.clone())
+        }
+    }
+    .None
+}
+
+/// Host data for fix deployment: where app data lives, the
+/// DepotBox endpoint/key (memory only), the game executable for
+/// flat-archive placement and the clock for layer ids.
+pub struct FixHostContext {
+    pub separator: str = "/"
+    pub app_data: str = ""
+    pub depotbox_base_url: str = "https://depotbox.lol"
+    pub depotbox_api_key: Option<str> = .None
+    pub exe_path: Option<str> = .None
+    pub now_unix: i64 = 0
+}
+
+priv fn sanitize_identifier(id: str) -> str {
+    let out = ""
+    for i in 0..id.len() {
+        let byte = id.byte(i)
+        let ok = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122) || byte == 45 || byte == 95
+            || byte == 46
+        if ok {
+            out.push_char(std.text.Char(byte.to_u32()))
+        } else {
+            out.push_char(std.text.Char(95))
+        }
+    }
+    if out.trim().len() == 0 {
+        return "fix"
+    }
+    move out
+}
+
+/// Downloads a fix archive into `{appData}/cache/game_fixes`.
+/// Direct provider URL first (HTTPS only), then the DepotBox
+/// candidate endpoints. Returns the archive path or `None`;
+/// partial files never survive (`download_to_file` is atomic).
+pub fn download_fix_archive(
+    context: FixHostContext,
+    fix: GameFix,
+) -> Option<str> needs { std.sys.Fs, http.Client } {
+    if context.app_data.trim().len() == 0 {
+        return .None
+    }
+    let cache_dir = join(
+        context.separator,
+        join(context.separator, context.app_data, "cache"),
+        "game_fixes",
+    )
+    if !make_dirs(cache_dir) {
+        return .None
+    }
+    let file_name = sanitize_identifier(
+        bluestar.services.shortcuts.base_name(fix.download_name))
+    let target = join(context.separator, cache_dir, file_name)
+    let specs: Vec<bluestar.downloads.manifests.HttpRequestSpec> = []
+    if fix.download_url is .Some(url) {
+        if lower(url.trim()).starts_with("https://") {
+            specs.push(get_spec(url.trim(), [("User-Agent", USER_AGENT)]))
+        }
+    }
+    if fix.provider != "onlinefix" {
+        for spec in depotbox_download_requests(
+            context.depotbox_base_url, fix, context.depotbox_api_key,
+        ) {
+            specs.push(spec.clone())
+        }
+    }
+    for spec in specs {
+        match (try bluestar.downloads.transport.download_to_file(
+            spec, target, MAX_FIX_ARCHIVE_BYTES,
+        )) {
+            .Ok(downloaded) => {
+                if downloaded.status >= 200 && downloaded.status < 300
+                    && file_len(target) > 0 {
+                    return .Some(target)
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    remove_quiet(target)
+    .None
+}
+
+// ---------------------------------------------------------------------
+// Deploy / uninstall layers
+// ---------------------------------------------------------------------
+
+/// Deploy/uninstall outcome. `code`: `deployed`, `uninstalled`,
+/// `not_installed`, `unsupported_archive`, `invalid_archive`,
+/// `unsafe_path`, `empty_archive`, `io_error`, `fix_not_found`,
+/// `download_failed`, `offline`.
+pub struct FixDeployOutcome {
+    pub ok: bool = false
+    pub code: str = ""
+    pub message: str = ""
+    pub layer: Option<bluestar.storage.FixLayerRecord> = .None
+    pub actions: Vec<str> = []
+}
+
+priv fn deploy_outcome(
+    ok: bool,
+    code: str,
+    message: str,
+    actions: Vec<str>,
+) -> FixDeployOutcome {
+    FixDeployOutcome {
+        ok: ok,
+        code: code.clone(),
+        message: message.clone(),
+        layer: .None,
+        actions: actions.clone(),
+    }
+}
+
+priv fn fix_zip_options() -> zip.Options {
+    zip.Options {
+        max_entries: MAX_FIX_ENTRIES,
+        max_archive_bytes: MAX_FIX_ARCHIVE_BYTES,
+        max_entry_bytes: MAX_FIX_ENTRY_BYTES,
+        max_inflated_bytes: MAX_FIX_INFLATED_BYTES,
+        max_inflate_bytes: MAX_FIX_ENTRY_BYTES,
+    }
+}
+
+priv fn parent_of(path: str) -> str {
+    bluestar.services.shortcuts.parent_dir(path)
+}
+
+/// Deploys a downloaded ZIP fix archive over the install path
+/// with backup + rollback (see module docs). `backup_dir` is
+/// the layer's backup root; `layer_id`/`installed_at` are
+/// stamped by the caller so this stays deterministic in tests.
+pub fn deploy_fix_archive(
+    fix: GameFix,
+    archive_path: str,
+    install_path: str,
+    exe_path: Option<str>,
+    backup_dir: str,
+    layer_id: str,
+    installed_at: str,
+    separator: str,
+) -> FixDeployOutcome needs { std.sys.Fs } {
+    if install_path.trim().len() == 0 || !is_dir(install_path) {
+        return deploy_outcome(false, "not_installed",
+            "Game is not installed in the specified path. Please download or install it first.", [])
+    }
+    let archive_name = lower(
+        bluestar.services.shortcuts.base_name(archive_path))
+    if archive_name.ends_with(".rar") || archive_name.ends_with(".7z") {
+        return deploy_outcome(false, "unsupported_archive",
+            "Fix archive '${fix.download_name}' is not a ZIP; RAR/7z extraction is not available in this build, so nothing was deployed.", [])
+    }
+    let bytes = match (try std.sys.Fs.read(archive_path)) {
+        .Ok(value) => value
+        .Err(error) => return deploy_outcome(false, "io_error",
+            "Cannot read fix archive: ${error}", [])
+    }
+    let options = fix_zip_options()
+    let archive = match (try zip.Archive.from_bytes_with(
+        bytes.view_of(), options,
+    )) {
+        .Ok(value) => value
+        .Err(error) => return deploy_outcome(false, "invalid_archive",
+            "Failed to extract fix archive (${error}). The file may be corrupt or in an unsupported format.", [])
+    }
+    // Validate every entry before writing anything.
+    let entries = archive.entries()
+    let plan: Vec<(u64, str)> = []
+    let seen: Map<str, bool> = Map.new()
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        if entry.path.ends_with("/") || entry.path.ends_with("\\") {
+            continue
+        }
+        let normalized = match bluestar.services.emulator_dlc
+            .normalize_relative(entry.path) {
+            .Some(path) => path
+            .None => return deploy_outcome(false, "unsafe_path",
+                "Blocked unsafe fix entry path: ${entry.path}", [])
+        }
+        if seen.lookup(lower(normalized)) is .Some(_) {
+            return deploy_outcome(false, "invalid_archive",
+                "Fix archive contains '${normalized}' twice.", [])
+        }
+        seen.insert_str_view(lower(normalized), true)
+        plan.push((i, normalized))
+    }
+    if plan.len() == 0 {
+        return deploy_outcome(false, "empty_archive",
+            "The downloaded fix archive is empty.", [])
+    }
+    // Unwrap a single top-level folder (no root files), like .NET.
+    let top = plan[0].1.split("/")[0].clone()
+    let unwrap = true
+    for item in plan {
+        let parts = item.1.split("/")
+        if parts.len() < 2 || parts[0] != top {
+            unwrap = false
+        }
+    }
+    let relative_plan: Vec<(u64, str)> = []
+    let flat = true
+    for item in plan {
+        let relative = if unwrap {
+            item.1[top.len() + 1..item.1.len()].clone()
+        } else {
+            item.1.clone()
+        }
+        if relative.contains("/") {
+            flat = false
+        }
+        relative_plan.push((item.0, relative))
+    }
+    // Flat archive + exe in a subfolder carrying steam_api64.dll:
+    // deploy next to the executable, else at the install root.
+    let target_dir = install_path.clone()
+    if flat && exe_path is .Some(exe) {
+        let exe_dir = parent_of(exe)
+        if exe_dir.len() > 0 && lower(exe_dir) != lower(install_path)
+            && exists(join(separator, exe_dir, "steam_api64.dll")) {
+            target_dir = exe_dir
+        }
+    }
+    if !make_dirs(backup_dir) {
+        return deploy_outcome(false, "io_error",
+            "Cannot create the fix backup directory.", [])
+    }
+    let actions: Vec<str> = []
+    let deployed: Vec<str> = []
+    let backed_up: Vec<str> = []
+    let created: Vec<str> = []
+    for item in relative_plan {
+        let relative = item.1
+        let dest = join(
+            separator, target_dir, relative.replace("/", separator))
+        let parent = parent_of(dest)
+        if parent.len() > 0 && !make_dirs(parent) {
+            rollback(separator, target_dir, backup_dir, backed_up, created)
+            return deploy_outcome(false, "io_error",
+                "Cannot create fix directory for '${relative}'.", actions)
+        }
+        let data = match (try archive.bytes_at(item.0, options)) {
+            .Ok(value) => value
+            .Err(error) => {
+                rollback(separator, target_dir, backup_dir, backed_up, created)
+                return deploy_outcome(false, "invalid_archive",
+                    "Cannot extract '${relative}': ${error}", actions)
+            }
+        }
+        if exists(dest) {
+            let backup_file = join(
+                separator, backup_dir, relative.replace("/", separator))
+            let backup_parent = parent_of(backup_file)
+            if backup_parent.len() > 0 {
+                let _ = make_dirs(backup_parent)
+            }
+            if !copy_file(dest, backup_file) {
+                rollback(separator, target_dir, backup_dir, backed_up, created)
+                return deploy_outcome(false, "io_error",
+                    "Cannot back up '${relative}' before overwriting it.", actions)
+            }
+            backed_up.push(relative.clone())
+            actions.push("backup:${relative}")
+        } else {
+            created.push(relative.clone())
+        }
+        if !write_bytes(dest, data) {
+            rollback(separator, target_dir, backup_dir, backed_up, created)
+            return deploy_outcome(false, "io_error",
+                "Cannot write fix file '${relative}'.", actions)
+        }
+        deployed.push(relative.clone())
+        actions.push("deploy:${relative}")
+    }
+    let layer = bluestar.storage.FixLayerRecord {
+        layer_id: layer_id.clone(),
+        fix_id: .Some(fix.id.clone()),
+        source_type: if fix.provider == "onlinefix" {
+            "onlinefix"
+        } else {
+            "depotbox_gamefix"
+        },
+        display_name: fix.name.clone(),
+        tags: fix.tags.clone(),
+        deployed_files: deployed,
+        backup_directory: .Some(backup_dir.clone()),
+        version: .Some("1.0"),
+        installed_at: installed_at.clone(),
+    }
+    FixDeployOutcome {
+        ok: true,
+        code: "deployed",
+        message: "Successfully deployed fix '${fix.name}'!",
+        layer: .Some(layer),
+        actions: actions.clone(),
+    }
+}
+
+priv fn rollback(
+    separator: str,
+    target_dir: str,
+    backup_dir: str,
+    backed_up: Vec<str>,
+    created: Vec<str>,
+) needs { std.sys.Fs } {
+    for relative in backed_up {
+        let backup_file = join(
+            separator, backup_dir, relative.replace("/", separator))
+        let dest = join(
+            separator, target_dir, relative.replace("/", separator))
+        if exists(backup_file) {
+            let _ = copy_file(backup_file, dest)
+        }
+    }
+    for relative in created {
+        remove_quiet(join(
+            separator, target_dir, relative.replace("/", separator)))
+    }
+}
+
+/// Uninstalls one layer: restores backed-up originals, deletes
+/// purely-new files, drops the backup tree. A missing install
+/// path counts as already gone, like .NET.
+pub fn uninstall_fix_layer(
+    layer: bluestar.storage.FixLayerRecord,
+    install_path: str,
+    exe_path: Option<str>,
+    separator: str,
+) -> FixDeployOutcome needs { std.sys.Fs } {
+    if install_path.trim().len() == 0 || !is_dir(install_path) {
+        return deploy_outcome(true, "not_installed",
+            "Game is not installed; fix layer '${layer.display_name}' has nothing to remove.", [])
+    }
+    let exe_dir = match exe_path {
+        .Some(exe) => parent_of(exe)
+        .None => ""
+    }
+    let actions: Vec<str> = []
+    for relative in layer.deployed_files {
+        let normalized = match bluestar.services.emulator_dlc
+            .normalize_relative(relative) {
+            .Some(path) => path
+            .None => continue
+        }
+        let target = join(
+            separator, install_path, normalized.replace("/", separator))
+        if !exists(target) && exe_dir.len() > 0
+            && lower(exe_dir) != lower(install_path) {
+            target = join(
+                separator, exe_dir, normalized.replace("/", separator))
+        }
+        let backup_file: Option<str> = match layer.backup_directory {
+            .Some(dir) => .Some(join(
+                separator, dir, normalized.replace("/", separator)))
+            .None => .None
+        }
+        if backup_file is .Some(backup) && exists(backup) {
+            let parent = parent_of(target)
+            if parent.len() > 0 {
+                let _ = make_dirs(parent)
+            }
+            if copy_file(backup, target) {
+                actions.push("restore:${normalized}")
+            } else {
+                actions.push("restore-failed:${normalized}")
+            }
+        } else if exists(target) {
+            remove_quiet(target)
+            actions.push("delete:${normalized}")
+        }
+    }
+    if layer.backup_directory is .Some(dir) {
+        if dir.trim().len() > 0 && is_dir(dir) {
+            remove_quiet(dir)
+        }
+    }
+    deploy_outcome(true, "uninstalled",
+        "Successfully removed ${layer.display_name}.", actions)
+}
+
+/// Full by-id deployment (`DeployFixByIdAsync` + `DeployFixAsync`
+/// minus the DLC snapshot, which the caller owns): resolve in
+/// the catalogs, download, deploy with backup. The layer id and
+/// backup root follow .NET (`fix_<id>_<unix>`,
+/// `{appData}/fix_backups/{instance}/{layer}`).
+pub fn deploy_fix_by_id(
+    context: FixHostContext,
+    instance_id: str,
+    app_id: u64,
+    game_name: str,
+    install_path: str,
+    fix_id: str,
+) -> FixDeployOutcome needs { std.sys.Fs, http.Client } {
+    if fix_id.trim().len() == 0 {
+        return deploy_outcome(false, "fix_not_found",
+            "No game fix id was given.", [])
+    }
+    let catalog = fetch_fixes(
+        context.depotbox_base_url, context.depotbox_api_key,
+        app_id, game_name)
+    let fix = match find_fix(catalog.fixes, fix_id) {
+        .Some(found) => found
+        .None => return deploy_outcome(false,
+            if catalog.code == "offline" { "offline" } else { "fix_not_found" },
+            "Game fix ${fix_id} was not found in catalog.", [])
+    }
+    let archive_path = match download_fix_archive(context, fix) {
+        .Some(path) => path
+        .None => return deploy_outcome(false, "download_failed",
+            "Could not download fix '${fix.name}' (${fix.download_name}).", [])
+    }
+    let layer_id = "fix_${sanitize_identifier(fix.id)}_${context.now_unix}"
+    let backup_dir = join(
+        context.separator,
+        join(context.separator,
+            join(context.separator, context.app_data, "fix_backups"),
+            sanitize_identifier(instance_id)),
+        layer_id,
+    )
+    let installed_at = bluestar.storage.timestamp_from_unix_utc(
+        context.now_unix)
+    deploy_fix_archive(
+        fix, archive_path, install_path, context.exe_path,
+        backup_dir, layer_id, installed_at, context.separator)
+}
+
+// ---------------------------------------------------------------------
+// Tests (synthetic catalogs/archives; stub HTTP, MemFs)
+// ---------------------------------------------------------------------
+
+priv fn fixture_fix() -> GameFix {
+    GameFix {
+        id: "fixture_online",
+        name: "Fixture Game",
+        download_name: "fixture_online.zip",
+        tags: ["Online"],
+        size_bytes: -1,
+        description: "fixture",
+        download_url: .None,
+        provider: "depotbox",
+    }
+}
+
+priv fn write_fixture(path: str, text: str) needs { std.sys.Fs } {
+    let parent = parent_of(path)
+    if parent.len() > 0 {
+        let _ = try std.sys.Fs.make_dir_all(parent)
+    }
+    let _ = try std.sys.write_text(path, text)
+}
+
+priv fn read_fixture(path: str) -> str needs { std.sys.Fs } {
+    let text: Option<str> = try { std.sys.Fs.read_text(path)? }
+    text ?? "<missing>"
+}
+
+test "depotbox and onlinefix catalog parsing" {
+    let depotbox = parse_depotbox_fixes(
+        "{\"success\":true,\"games\":[{\"appid\":\"999000\",\"name\":\"Fixture Game\",\"fixes\":[{\"id\":\"fx1\",\"downloadName\":\"[999000]_Fixture_Game_(Online).zip\",\"badges\":[\"Online\"],\"size\":\"12 MB\"},{\"id\":\"fx2\",\"filename\":\"fixture_bypass\",\"tags\":\"bypass, hypervisor\"}]}]}")
+    assert depotbox.len() == 2
+    assert depotbox[0].id == "fx1"
+    assert depotbox[0].name == "Fixture Game"
+    assert is_online(depotbox[0])
+    assert depotbox[0].size_bytes == 12 * 1048576
+    assert depotbox[1].download_name == "fixture_bypass.zip"
+    assert depotbox[1].tags.len() >= 2
+    assert parse_depotbox_fixes("not json").len() == 0
+    assert clean_game_fix_name("[4704690]_Cool_Game_(Online Fix).zip", "")
+        == "Cool Game"
+    let online = parse_onlinefix_fixes(
+        "{\"data\":[{\"id\":\"abc\",\"title\":\"Fixture Game\",\"downloads\":[{\"url\":\"https://example.invalid/fix.rar\"}]}]}")
+    assert online.len() == 1
+    assert online[0].id == "onlinefix_abc"
+    assert online[0].provider == "onlinefix"
+    assert is_online(online[0])
+    assert online[0].download_url
+        == .Some("https://example.invalid/fix.rar")
+}
+
+test "download candidates keep key in header only" {
+    let specs = depotbox_download_requests(
+        "https://depotbox.example.invalid/", fixture_fix(),
+        .Some("fixture-key"))
+    assert specs.len() == 2
+    assert specs[0].url
+        == "https://depotbox.example.invalid/api/game-fixes/download?file=fixture_online.zip"
+    assert specs[1].url
+        == "https://depotbox.example.invalid/api/game-fixes/download?id=fixture_online"
+    for spec in specs {
+        assert !spec.url.contains("fixture-key")
+        let keyed = false
+        for header in spec.headers {
+            if header.0 == "X-API-Key" && header.1 == "fixture-key" {
+                keyed = true
+            }
+        }
+        assert keyed
+    }
+    let query = depotbox_fixes_request(
+        "https://depotbox.example.invalid", "999000", .None)
+    assert query.url
+        == "https://depotbox.example.invalid/api/game-fixes?q=999000"
+}
+
+test "deploy backs up, unwraps, uninstall restores" {
+    provide { std.sys.MemFs } {
+        write_fixture("/games/fixture/steam_api64.dll", "original")
+        write_fixture("/games/fixture/game.exe", "exe")
+        let archive = zip.Archive.new()
+        archive.put("wrapper/steam_api64.dll", b"fixed", .Stored)?
+        archive.put("wrapper/OnlineFix.ini", b"[main]", .Stored)?
+        std.sys.Fs.make_dir_all("/cache")?
+        write_bytes("/cache/fixture_online.zip",
+            zip.Archive.to_bytes(archive))
+        let outcome = deploy_fix_archive(
+            fixture_fix(), "/cache/fixture_online.zip",
+            "/games/fixture", .Some("/games/fixture/game.exe"),
+            "/data/fix_backups/inst/fix_fixture_online_1",
+            "fix_fixture_online_1", "2027-01-01T00:00:00+00:00", "/")
+        assert outcome.ok && outcome.code == "deployed"
+        assert read_fixture("/games/fixture/steam_api64.dll") == "fixed"
+        assert read_fixture("/games/fixture/OnlineFix.ini") == "[main]"
+        assert outcome.layer is .Some(_)
+        let layer = outcome.layer ?? bluestar.storage.FixLayerRecord {
+            layer_id: "", fix_id: .None, source_type: "",
+            display_name: "", tags: [], deployed_files: [],
+            backup_directory: .None, version: .None, installed_at: "",
+        }
+        assert layer.deployed_files.len() == 2
+        assert layer.source_type == "depotbox_gamefix"
+        let removed = uninstall_fix_layer(
+            layer, "/games/fixture", .Some("/games/fixture/game.exe"), "/")
+        assert removed.ok && removed.code == "uninstalled"
+        assert read_fixture("/games/fixture/steam_api64.dll") == "original"
+        assert read_fixture("/games/fixture/OnlineFix.ini") == "<missing>"
+    }
+}
+
+test "deploy refuses slip, rar and empty archives untouched" {
+    provide { std.sys.MemFs } {
+        write_fixture("/games/fixture/game.exe", "exe")
+        let evil = zip.Archive.new()
+        evil.put("../evil.dll", b"evil", .Stored)?
+        std.sys.Fs.make_dir_all("/cache")?
+        write_bytes("/cache/evil.zip", zip.Archive.to_bytes(evil))
+        let refused = deploy_fix_archive(
+            fixture_fix(), "/cache/evil.zip", "/games/fixture",
+            .None, "/data/backups/evil", "fix_evil_1",
+            "2027-01-01T00:00:00+00:00", "/")
+        assert !refused.ok && refused.code == "unsafe_path"
+        assert read_fixture("/games/evil.dll") == "<missing>"
+        write_fixture("/cache/fix.rar", "rar-bytes")
+        let rar = deploy_fix_archive(
+            fixture_fix(), "/cache/fix.rar", "/games/fixture",
+            .None, "/data/backups/rar", "fix_rar_1",
+            "2027-01-01T00:00:00+00:00", "/")
+        assert !rar.ok && rar.code == "unsupported_archive"
+        let missing = deploy_fix_archive(
+            fixture_fix(), "/cache/none.zip", "/games/absent",
+            .None, "/data/backups/none", "fix_none_1",
+            "2027-01-01T00:00:00+00:00", "/")
+        assert !missing.ok && missing.code == "not_installed"
+    }
+}
+
+test "flat archive lands next to exe with steam_api64" {
+    provide { std.sys.MemFs } {
+        write_fixture("/games/fixture/Binaries/Win64/game.exe", "exe")
+        write_fixture("/games/fixture/Binaries/Win64/steam_api64.dll",
+            "original")
+        let archive = zip.Archive.new()
+        archive.put("steam_api64.dll", b"fixed", .Stored)?
+        std.sys.Fs.make_dir_all("/cache")?
+        write_bytes("/cache/flat.zip", zip.Archive.to_bytes(archive))
+        let outcome = deploy_fix_archive(
+            fixture_fix(), "/cache/flat.zip", "/games/fixture",
+            .Some("/games/fixture/Binaries/Win64/game.exe"),
+            "/data/backups/flat", "fix_flat_1",
+            "2027-01-01T00:00:00+00:00", "/")
+        assert outcome.ok
+        assert read_fixture("/games/fixture/Binaries/Win64/steam_api64.dll")
+            == "fixed"
+        assert read_fixture("/games/fixture/steam_api64.dll") == "<missing>"
+    }
+}
+
+test "deploy by id resolves catalog and downloads via stub" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        write_fixture("/games/fixture/game.exe", "exe")
+        let archive = zip.Archive.new()
+        archive.put("fix.dll", b"payload", .Stored)?
+        let wire = zip.Archive.to_bytes(archive)
+        http.ClientStubCtrl.on_get(
+            "/api/game-fixes", 200,
+            "{\"games\":[{\"name\":\"Fixture Game\",\"fixes\":[{\"id\":\"fixture_online\",\"downloadName\":\"fixture_online.zip\",\"badges\":[\"Online\"]}]}]}")
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/api/game-fixes/download" },
+            200,
+            http.ClientHeaders.new(),
+            wire.clone(),
+        ))
+        let context = FixHostContext {
+            separator: "/",
+            app_data: "/data/BlueStar",
+            depotbox_base_url: "https://depotbox.example.invalid",
+            depotbox_api_key: .Some("fixture-key"),
+            exe_path: .Some("/games/fixture/game.exe"),
+            now_unix: 1798761600,
+        }
+        let outcome = deploy_fix_by_id(
+            context, "11111111-2222-3333-4444-555555555555",
+            999000, "Fixture Game", "/games/fixture", "fixture_online")
+        assert outcome.ok && outcome.code == "deployed"
+        assert read_fixture("/games/fixture/fix.dll") == "payload"
+        let unknown = deploy_fix_by_id(
+            context, "11111111-2222-3333-4444-555555555555",
+            999000, "Fixture Game", "/games/fixture", "nope")
+        assert !unknown.ok && unknown.code == "fix_not_found"
+    }
+}

@@ -482,6 +482,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
                 bluestar.platform.webview.Sys, bluestar.platform.webview.Live,
                 bluestar.services.secrets.DpapiSys,
                 bluestar.services.secrets.LiveDpapi,
+                bluestar.services.prereq_host.PrereqSys,
+                bluestar.services.prereq_host.LivePrereqProbe,
                 bluestar.platform.gamepad.XInputSys,
                 bluestar.downloads.depot_ffi.Engine,
                 bluestar.downloads.depot_ffi.Live,
@@ -500,6 +502,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             bluestar.platform.webview.Sys, bluestar.platform.webview.Live,
             bluestar.services.secrets.DpapiSys,
             bluestar.services.secrets.LiveDpapi,
+            bluestar.services.prereq_host.PrereqSys,
+            bluestar.services.prereq_host.LivePrereqProbe,
             bluestar.downloads.depot_ffi.NoFfi,
             bluestar.platform.gamepad.XInputSys,
             http.Client.Reactor(http.ClientReactorConfig {
@@ -626,6 +630,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         tls.awslc.Live,
         bluestar.downloads.depot_ffi.Engine,
         bluestar.downloads.depot_ffi.Live,
+        bluestar.services.prereq_host.PrereqSys,
+        bluestar.services.prereq_host.LivePrereqProbe,
         std.tasks.PoolTasks,
         http.Client.Reactor(http.ClientReactorConfig {
             allow_http: !blu_command,

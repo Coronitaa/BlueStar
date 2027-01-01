@@ -324,6 +324,7 @@ priv fn bigpicture_layout_id(
 }
 
 priv fn bigpicture_item_from_card(
+    s: State,
     zone: bluestar.core.bigpicture.FocusZone,
     card: bluestar.gui.library.GameCard,
 ) -> bluestar.gui.bigpicture.Fixture {
@@ -335,7 +336,21 @@ priv fn bigpicture_item_from_card(
         in_library: true,
         id: card.id.clone(),
         app_id: card.app_id,
+        // Real artwork from the same cover cache Home/Library and
+        // Detail render; `none` keeps the hue/initials fallback.
+        cover_image: cover_image_for(s, card),
     }
+}
+
+/// Uploaded Explore cover for a catalog row the library does not
+/// own, `none` when the host has not enriched/fetched it yet.
+priv fn explore_cover_image(s: State, app_id: u64) -> ui.ImageId {
+    for meta in s.explore_state.meta {
+        if meta.app_id == app_id && !meta.cover_image.is_none() {
+            return meta.cover_image
+        }
+    }
+    ui.ImageId.none()
 }
 
 /// Projects Home's real library + catalog rows into Big Picture
@@ -346,7 +361,7 @@ priv fn bigpicture_item_from_card(
 pub fn bigpicture_items(s: State) -> Vec<bluestar.gui.bigpicture.Fixture> {
     let items: Vec<bluestar.gui.bigpicture.Fixture> = []
     for card in recent_cards(s, 24) {
-        items.push(bigpicture_item_from_card(.Recent, card))
+        items.push(bigpicture_item_from_card(s, .Recent, card))
     }
     let installed: u64 = 0
     for card in s.cards {
@@ -356,7 +371,7 @@ pub fn bigpicture_items(s: State) -> Vec<bluestar.gui.bigpicture.Fixture> {
         if card.status == .Ready || card.status == .Running
             || card.status == .Downloading || card.status == .Updating
             || card.status == .Error {
-            items.push(bigpicture_item_from_card(.Installed, card))
+            items.push(bigpicture_item_from_card(s, .Installed, card))
             installed += 1
         }
     }
@@ -391,6 +406,10 @@ pub fn bigpicture_items(s: State) -> Vec<bluestar.gui.bigpicture.Fixture> {
                 .None => ""
             },
             app_id: app.app_id,
+            cover_image: match owned {
+                .Some(card) => cover_image_for(s, card)
+                .None => explore_cover_image(s, app.app_id)
+            },
         }
         if popular < 36 {
             let popular_item = item.clone()
@@ -423,6 +442,20 @@ pub fn open_bigpicture(mut s: State) -> bool {
     s.screen = .BigPicture
     s.zone = .Grid
     true
+}
+
+/// Re-projects Big Picture rows when artwork/rows land while the
+/// screen is open (host cover uploads, Explore enrichment, catalog
+/// sync). No-op on other screens; focus survives via `set_items`
+/// clamping. Slot pixel replacements need no refresh, only newly
+/// allocated cover ids do.
+pub fn refresh_bigpicture_items(mut s: State) {
+    if s.screen == .BigPicture {
+        bluestar.gui.bigpicture.set_items(
+            mut s.bigpicture_state,
+            bigpicture_items(s),
+        )
+    }
 }
 
 priv fn sync_bigpicture_shell(mut s: State) {
@@ -4121,6 +4154,35 @@ test "gui big picture opens with real rows and routes launch search exit" {
     // Power menu: back, settings, exit, shutdown. Exit is index 2.
     ui.dispatch_with(mut w, mut s, .BigPicture(.ActionClick(2)), draw, on)
     assert s.screen == .Home
+}
+
+test "gui big picture rows carry uploaded cover artwork" {
+    let s = fixture_state("en")
+    assert open_bigpicture(mut s)
+    // Nothing uploaded yet: every row keeps the hue fallback.
+    for item in s.bigpicture_state.items {
+        assert item.cover_image.is_none()
+    }
+    // A cover landing in the cache while Big Picture is open
+    // reaches its rows on refresh (same slot Home/Detail render).
+    let key = bluestar.gui.library.cover_key(s.cards[0])
+    s.covers.mark_uploaded(key, ui.ImageId { raw: 3u32 })
+    refresh_bigpicture_items(mut s)
+    let saw_art = false
+    for item in s.bigpicture_state.items {
+        if item.id == s.cards[0].id {
+            assert item.cover_image.raw == 3u32
+            saw_art = true
+        }
+    }
+    assert saw_art
+    // Catalog rows the library does not own take Explore's cover.
+    s.explore_state.meta.push(bluestar.gui.explore.AppMeta {
+        app_id: 999001,
+        cover_image: ui.ImageId { raw: 9u32 },
+    })
+    assert explore_cover_image(s, 999001).raw == 9u32
+    assert explore_cover_image(s, 424242).is_none()
 }
 
 test "gui import sources and settings actions route instead of raw ids" {
