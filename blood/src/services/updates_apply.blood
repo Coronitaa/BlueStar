@@ -1,0 +1,1725 @@
+/// Update download/apply (vía U): the half `services/updates`
+/// deliberately left unported. Mirrors `GitHubUpdateService`
+/// `DownloadUpdateAsync`/`ApplyUpdateAsync` (.NET) with the
+/// weaknesses named in the vía U survey fixed, not copied:
+///
+/// - The GitHub `digest` SHA-256 is mandatory: no digest, no
+///   size or no URL means apply refuses (`no_digest`/`no_asset`)
+///   instead of .NET's unverified download. The asset is
+///   re-hashed right before it is applied/launched, closing the
+///   cache TOCTOU window.
+/// - Download is capped at the exact asset size, streamed
+///   atomically by `downloads.transport.download_to_file`, and
+///   a size/hash mismatch deletes the file. A cached asset is
+///   reused only when size+SHA-256 still match. No resume:
+///   `download_to_file` has no Range support yet (declared gap;
+///   cancel therefore happens between phases, not mid-stream).
+/// - `pending_update.json` (same name/fields as .NET, plus
+///   `sha256`/`flavor`/`phase`) is written after verification
+///   and only cleared by `reconcile_pending` once the running
+///   version reaches the marker version — .NET deleted it
+///   before applying, losing the offer on failure.
+/// - Portable ZIP apply extracts to a fresh staging sibling,
+///   validates every entry name before inflating (zip-slip,
+///   duplicates, Windows reserved names), unwraps a single
+///   wrapper folder, requires the exe + `VERSION`, verifies
+///   `SHA256SUMS` when present, then swaps file by file with a
+///   backup journal: any failure rolls the journal back in
+///   reverse. The backup survives until the next boot confirms
+///   the new version (`reconcile_pending`). .NET overwrote
+///   in-place with `tar -xf` and no rollback.
+/// - AppImage apply renames old -> `.old`, new -> target, with
+///   rollback rename on failure. Setup (Inno) is downloaded,
+///   verified, re-hashed and spawned detached with
+///   `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+///   /CLOSEAPPLICATIONS`; relaunch depends on the installer
+///   (the .NET `[Run] skipifsilent` behaviour is a packaging
+///   gap, `docs/PACKAGING_WINDOWS.md`).
+/// - Linux tarball has no tar extractor in Blood yet: apply
+///   downloads+verifies and reports `manual_required` honestly
+///   instead of faking success. MSIX/packaged refuses with
+///   `packaged_store` (Store owns updates there).
+/// - Restart: there is no window-quit API in `ui` yet, so a
+///   successful portable/AppImage swap reports
+///   `restart_required` with the program to relaunch; the
+///   caller exits/restarts. Declared gap, never silent.
+namespace bluestar.services.updates_apply
+
+/// Structured apply failure: stable `code` for the head
+/// (`no_asset`, `no_digest`, `bad_url`, `kind_mismatch`,
+/// `arch_mismatch`, `packaged_store`, `dev_install`,
+/// `download_failed`, `size_mismatch`, `hash_mismatch`,
+/// `invalid_archive`, `unsafe_path`, `duplicate_entry`,
+/// `missing_exe`, `sums_mismatch`, `install_not_writable`,
+/// `swap_failed`, `cancelled`, `io_error`), human `message`.
+pub struct UpdateError {
+    pub code: str
+    pub message: str
+}
+
+priv fn err(code: str, message: str) -> UpdateError {
+    UpdateError { code: code.clone(), message: message.clone() }
+}
+
+priv fn lower(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+/// How this copy of BlueStar is installed, from facts on disk.
+@derive(Copy, Eq, Show)
+pub enum InstallKind {
+    WindowsSetup
+    WindowsPortable
+    LinuxAppImage
+    LinuxTarball
+    Packaged
+    DevOrUnknown
+}
+
+pub fn InstallKind.id(kind: InstallKind) -> str {
+    match kind {
+        .WindowsSetup => "windows_setup"
+        .WindowsPortable => "windows_portable"
+        .LinuxAppImage => "linux_appimage"
+        .LinuxTarball => "linux_tarball"
+        .Packaged => "packaged"
+        .DevOrUnknown => "dev_or_unknown"
+    }
+}
+
+/// Installation facts the apply plan is built from. Pure data:
+/// detection reads the filesystem once, planning never does.
+pub struct InstallFacts {
+    pub kind: InstallKind
+    pub os: bluestar.platform.TargetOs
+    pub arch: str
+    pub separator: str
+    pub self_path: str
+    pub install_dir: str
+    pub appimage_path: Option<str>
+    pub app_data: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ApplyPhase {
+    Checking
+    Downloading
+    Verifying
+    Staging
+    Swapping
+    LaunchingSetup
+    Done
+    Cancelled
+}
+
+pub struct ApplyProgress {
+    pub phase: ApplyPhase
+    pub bytes_done: u64
+    pub bytes_total: u64
+    pub files_done: u64
+    pub files_total: u64
+    pub current: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum ApplyControl {
+    Continue
+    Cancel
+}
+
+/// What a successful (or honestly partial) apply did.
+/// `code`: `applied_restart_required`, `setup_launched`,
+/// `manual_required`, `already_current`.
+pub struct ApplyOutcome {
+    pub code: str
+    pub version: str
+    pub asset_path: str
+    pub backup_dir: str
+    pub restart_program: str
+    pub message: str
+}
+
+/// The validated plan: which asset, where it lands, how it is
+/// applied. Built purely by `plan_apply`.
+pub struct ApplyPlan {
+    pub version: str
+    pub asset_name: str
+    pub download_url: str
+    pub file_size: u64
+    pub sha256: str
+    pub flavor: bluestar.services.updates.AssetFlavor
+    pub kind: InstallKind
+    pub download_path: str
+    pub marker_path: str
+}
+
+// ---------------------------------------------------------------------
+// Path helpers (same conventions as host_archive)
+// ---------------------------------------------------------------------
+
+priv fn join_path(separator: str, root: str, leaf: str) -> str {
+    if root.len() == 0 {
+        return leaf.clone()
+    }
+    if root.ends_with(separator) {
+        return "${root}${leaf}"
+    }
+    "${root}${separator}${leaf}"
+}
+
+priv fn join_relative(separator: str, root: str, relative: str) -> str {
+    let path = root.clone()
+    for segment in relative.split("/") {
+        path = join_path(separator, path, segment)
+    }
+    move path
+}
+
+priv fn parent_of(path: str) -> str {
+    let trimmed = path.clone()
+    loop {
+        if trimmed.len() > 1
+            && (trimmed.ends_with("/") || trimmed.ends_with("\\")) {
+            trimmed = trimmed[0..trimmed.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    let cut: i64 = -1
+    for i in 0..trimmed.len() {
+        let byte = trimmed.byte(i)
+        if byte == 47 || byte == 92 {
+            cut = i.to_i64()
+        }
+    }
+    if cut < 0 {
+        return ""
+    }
+    if cut == 0 {
+        return trimmed[0..1].clone()
+    }
+    trimmed[0..cut.to_u64()].clone()
+}
+
+priv fn base_name(path: str) -> str {
+    let name = path.clone()
+    for separator in ["/", "\\"] {
+        let parts = name.split(separator)
+        if parts.len() > 1 {
+            name = parts[parts.len() - 1].clone()
+        }
+    }
+    move name
+}
+
+priv fn stat_of(path: str) -> (bool, bool, u64) needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => (true, stat.kind is .Dir, stat.len)
+        .Err(_) => (false, false, 0)
+    }
+}
+
+priv fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(value) => value
+        .Err(_) => false
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove_tree(path)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn make_dirs(path: str) -> () needs { std.sys.Fs } fails { UpdateError } {
+    if path.len() == 0 {
+        return
+    }
+    match (try std.sys.Fs.make_dir_all(path)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            fail err("io_error", "Cannot create '${path}': ${error}")
+        }
+    }
+}
+
+priv fn rename_path(from: str, to: str) -> () needs { std.sys.Fs } fails { UpdateError } {
+    match (try std.sys.Fs.rename(from, to)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            fail err("io_error", "Cannot move '${from}' to '${to}': ${error}")
+        }
+    }
+}
+
+priv fn write_atomic_text(
+    dest: str,
+    text: str,
+) -> () needs { std.sys.Fs } fails { UpdateError } {
+    make_dirs(parent_of(dest))?
+    let tmp = "${dest}.tmp"
+    remove_quiet(tmp)
+    match (try std.sys.write_text(tmp, text.clone())) {
+        .Ok(_) => {}
+        .Err(error) => {
+            remove_quiet(tmp)
+            fail err("io_error", "Cannot write '${tmp}': ${error}")
+        }
+    }
+    match (try std.sys.Fs.rename(tmp, dest)) {
+        .Ok(_) => {}
+        .Err(_) => {
+            remove_quiet(dest)
+            rename_path(tmp, dest)?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Install detection
+// ---------------------------------------------------------------------
+
+/// Detects the install kind from on-disk facts, mirroring .NET:
+/// `unins000.exe` beside the exe means Inno-installed, a
+/// `WindowsApps` path means MSIX/packaged, `.portable` means
+/// portable. Linux: `$APPIMAGE` wins; a dir carrying
+/// `VERSION`+`SHA256SUMS` is a tarball install. Anything else
+/// is `DevOrUnknown` and apply refuses rather than guessing.
+pub fn detect_install(
+    os: bluestar.platform.TargetOs,
+    arch: str,
+    separator: str,
+    self_path: str,
+    appimage_path: Option<str>,
+    app_data: str,
+) -> InstallFacts needs { std.sys.Fs } {
+    let install_dir = parent_of(self_path)
+    let kind = match os {
+        .Windows => {
+            if lower(self_path.replace("\\", "/"))
+                .contains("/windowsapps/") {
+                InstallKind.Packaged
+            } else if install_dir.len() > 0
+                && path_exists(join_path(separator, install_dir, "unins000.exe")) {
+                InstallKind.WindowsSetup
+            } else if install_dir.len() > 0
+                && path_exists(join_path(separator, install_dir, ".portable")) {
+                InstallKind.WindowsPortable
+            } else {
+                InstallKind.DevOrUnknown
+            }
+        }
+        .Linux | .MacOs | .Other => {
+            let appimage = appimage_path ?? ""
+            if appimage.len() > 0 && path_exists(appimage) {
+                InstallKind.LinuxAppImage
+            } else if install_dir.len() > 0
+                && path_exists(join_path(separator, install_dir, "VERSION"))
+                && path_exists(join_path(separator, install_dir, "SHA256SUMS")) {
+                InstallKind.LinuxTarball
+            } else {
+                InstallKind.DevOrUnknown
+            }
+        }
+    }
+    InstallFacts {
+        kind: kind,
+        os: os,
+        arch: arch.clone(),
+        separator: separator.clone(),
+        self_path: self_path.clone(),
+        install_dir: install_dir,
+        appimage_path: appimage_path.clone(),
+        app_data: app_data.clone(),
+    }
+}
+
+/// The asset flavor a given install kind consumes.
+pub fn flavor_for_kind(
+    kind: InstallKind,
+) -> Option<bluestar.services.updates.AssetFlavor> {
+    match kind {
+        .WindowsSetup => .Some(.Setup)
+        .WindowsPortable => .Some(.Portable)
+        .LinuxAppImage => .Some(.LinuxAppImage)
+        .LinuxTarball => .Some(.LinuxTarGz)
+        .Packaged => .None
+        .DevOrUnknown => .None
+    }
+}
+
+// ---------------------------------------------------------------------
+// Planning (pure)
+// ---------------------------------------------------------------------
+
+priv fn flavor_id(flavor: bluestar.services.updates.AssetFlavor) -> str {
+    match flavor {
+        .Setup => "setup"
+        .Portable => "portable"
+        .LinuxAppImage => "linux_appimage"
+        .LinuxTarGz => "linux_tarball"
+    }
+}
+
+/// Validates an available update against the install facts and
+/// builds the plan. Refuses, in order: packaged/dev installs,
+/// flavor/kind mismatch, missing asset, missing digest (the
+/// .NET unverified-download hole), non-GitHub-release URLs,
+/// and Linux arch fallback (an x64 AppImage must never replace
+/// an arm64 one; Windows arm64->x64 stays allowed like .NET).
+pub fn plan_apply(
+    facts: InstallFacts,
+    info: bluestar.services.updates.UpdateInfo,
+) -> ApplyPlan fails { UpdateError } {
+    if facts.kind is .Packaged {
+        fail err(
+            "packaged_store",
+            "This copy is packaged (MSIX/Store); updates come from the Store.",
+        )
+    }
+    if facts.kind is .DevOrUnknown {
+        fail err(
+            "dev_install",
+            "Cannot tell how this copy is installed; download the update manually.",
+        )
+    }
+    let wanted = flavor_for_kind(facts.kind)
+    if wanted is .None || info.flavor != (wanted ?? .Portable) {
+        fail err(
+            "kind_mismatch",
+            "Update asset flavor does not match this installation.",
+        )
+    }
+    if info.download_url.len() == 0 || info.asset_name.len() == 0
+        || info.file_size == 0 {
+        fail err("no_asset", "The release has no asset for this installation.")
+    }
+    let digest = info.sha256 ?? ""
+    if digest.len() != 64 {
+        fail err(
+            "no_digest",
+            "The release asset has no SHA-256 digest; refusing unverified update.",
+        )
+    }
+    let expected_prefix =
+        "https://github.com/Coronitaa/BlueStar/releases/download/v${info.version}/"
+    if !info.download_url.starts_with(expected_prefix)
+        || base_name(info.download_url) != info.asset_name {
+        fail err(
+            "bad_url",
+            "Update URL is not a BlueStar release asset URL.",
+        )
+    }
+    if facts.os is .Linux {
+        let arch = lower(facts.arch)
+        let name = lower(info.asset_name)
+        if (arch.contains("arm") || arch.contains("aarch"))
+            && !name.contains("arm64") && !name.contains("aarch64") {
+            fail err(
+                "arch_mismatch",
+                "The release has no Linux arm64 asset; refusing x64 fallback.",
+            )
+        }
+        if (arch.contains("x64") || arch.contains("x86_64"))
+            && (name.contains("arm64") || name.contains("aarch64")) {
+            fail err(
+                "arch_mismatch",
+                "The release asset is for another architecture.",
+            )
+        }
+    }
+    let updates_dir = join_relative(
+        facts.separator,
+        facts.app_data,
+        "updates/${info.version}-${flavor_id(info.flavor)}",
+    )
+    ApplyPlan {
+        version: info.version.clone(),
+        asset_name: info.asset_name.clone(),
+        download_url: info.download_url.clone(),
+        file_size: info.file_size,
+        sha256: digest.clone(),
+        flavor: info.flavor,
+        kind: facts.kind,
+        download_path: join_path(
+            facts.separator,
+            updates_dir,
+            info.asset_name,
+        ),
+        marker_path: join_relative(
+            facts.separator,
+            facts.app_data,
+            "updates/pending_update.json",
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Pending marker
+// ---------------------------------------------------------------------
+
+/// The pending-update marker: .NET fields (`version`,
+/// `filePath`, `downloadedAt`) plus verification data so the
+/// next boot can re-verify before offering/applying.
+pub struct PendingUpdate {
+    pub version: str
+    pub file_path: str
+    pub sha256: str
+    pub flavor: str
+    pub phase: str
+    pub backup_dir: str
+}
+
+priv fn json_escape(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == 34 {
+            out = "${out}\\\""
+        } else if byte == 92 {
+            out = "${out}\\\\"
+        } else if byte < 32 {
+            out = "${out} "
+        } else {
+            out = "${out}${text[i..i + 1]}"
+        }
+    }
+    move out
+}
+
+pub fn pending_to_json(pending: PendingUpdate) -> str {
+    "{\"version\":\"${json_escape(pending.version)}\",\"filePath\":\"${json_escape(pending.file_path)}\",\"downloadedAt\":\"\",\"sha256\":\"${json_escape(pending.sha256)}\",\"flavor\":\"${json_escape(pending.flavor)}\",\"phase\":\"${json_escape(pending.phase)}\",\"backupDir\":\"${json_escape(pending.backup_dir)}\"}"
+}
+
+priv fn json_string_field(text: str, key: str) -> str {
+    let needle = "\"${key}\":\""
+    let at: Option<u64> = try { .Some(text.find(needle)?) } catch {
+        std.NotFound { .. } => .None
+    }
+    if at is .None {
+        return ""
+    }
+    let start = (at ?? 0) + needle.len()
+    let out = ""
+    let i = start
+    loop {
+        if i >= text.len() {
+            break
+        }
+        let byte = text.byte(i)
+        if byte == 92 && i + 1 < text.len() {
+            out = "${out}${text[i + 1..i + 2]}"
+            i += 2
+        } else if byte == 34 {
+            break
+        } else {
+            out = "${out}${text[i..i + 1]}"
+            i += 1
+        }
+    }
+    move out
+}
+
+pub fn parse_pending(text: str) -> Option<PendingUpdate> {
+    let version = json_string_field(text, "version")
+    let file_path = json_string_field(text, "filePath")
+    if version.len() == 0 || file_path.len() == 0 {
+        return .None
+    }
+    .Some(PendingUpdate {
+        version: version,
+        file_path: file_path,
+        sha256: json_string_field(text, "sha256"),
+        flavor: json_string_field(text, "flavor"),
+        phase: json_string_field(text, "phase"),
+        backup_dir: json_string_field(text, "backupDir"),
+    })
+}
+
+pub fn write_pending(
+    marker_path: str,
+    pending: PendingUpdate,
+) -> () needs { std.sys.Fs } fails { UpdateError } {
+    write_atomic_text(marker_path, pending_to_json(pending))?
+}
+
+pub fn read_pending(
+    marker_path: str,
+) -> Option<PendingUpdate> needs { std.sys.Fs } {
+    let text: Option<str> = try { std.sys.Fs.read_text(marker_path)? }
+    match text {
+        .Some(found) => parse_pending(found)
+        .None => .None
+    }
+}
+
+/// Boot reconciliation: when the running version has reached
+/// the marker version, the update landed — clear the marker
+/// and the rollback backup. Otherwise the marker is returned
+/// so the head can offer applying it (after re-verification).
+pub fn reconcile_pending(
+    marker_path: str,
+    current_version: str,
+) -> Option<PendingUpdate> needs { std.sys.Fs } {
+    let pending = read_pending(marker_path)
+    if pending is .None {
+        return .None
+    }
+    let found = pending ?? PendingUpdate {
+        version: "",
+        file_path: "",
+        sha256: "",
+        flavor: "",
+        phase: "",
+        backup_dir: "",
+    }
+    if !bluestar.services.updates.is_newer_version(
+        found.version,
+        current_version,
+    ) {
+        if found.backup_dir.len() > 0 {
+            remove_quiet(found.backup_dir)
+        }
+        remove_quiet(marker_path)
+        return .None
+    }
+    .Some(found)
+}
+
+// ---------------------------------------------------------------------
+// Verified download
+// ---------------------------------------------------------------------
+
+priv fn verify_file(
+    path: str,
+    expected_size: u64,
+    expected_sha256: str,
+) -> bool needs { std.sys.Fs } {
+    let (exists, is_dir, len) = stat_of(path)
+    if !exists || is_dir || len != expected_size {
+        return false
+    }
+    match (try bluestar.downloads.transport.file_sha256_hex(path)) {
+        .Ok(digest) => lower(digest) == lower(expected_sha256)
+        .Err(_) => false
+    }
+}
+
+/// Downloads the planned asset (or reuses a cache entry that
+/// still verifies) and proves size+SHA-256 before returning.
+/// Mismatch deletes the file: a bad asset is never left around
+/// for a later apply to pick up.
+pub fn download_verified(
+    plan: ApplyPlan,
+    on_progress: (ApplyProgress) -> ApplyControl,
+) -> str needs { http.Client, std.sys.Fs } fails { UpdateError } {
+    if verify_file(plan.download_path, plan.file_size, plan.sha256) {
+        let _ = on_progress(ApplyProgress {
+            phase: .Verifying,
+            bytes_done: plan.file_size,
+            bytes_total: plan.file_size,
+            files_done: 0,
+            files_total: 0,
+            current: plan.asset_name.clone(),
+        })
+        return plan.download_path.clone()
+    }
+    remove_quiet(plan.download_path)
+    if on_progress(ApplyProgress {
+        phase: .Downloading,
+        bytes_done: 0,
+        bytes_total: plan.file_size,
+        files_done: 0,
+        files_total: 0,
+        current: plan.asset_name.clone(),
+    }) is .Cancel {
+        fail err("cancelled", "Update download cancelled.")
+    }
+    make_dirs(parent_of(plan.download_path))?
+    let spec = bluestar.downloads.manifests.HttpRequestSpec {
+        method: "GET",
+        url: plan.download_url.clone(),
+        headers: [
+            ("User-Agent", bluestar.services.updates.USER_AGENT),
+            ("Accept", "application/octet-stream"),
+        ],
+        body: .None,
+    }
+    let downloaded = match (try bluestar.downloads.transport.download_to_file(
+        spec,
+        plan.download_path,
+        plan.file_size,
+    )) {
+        .Ok(value) => value
+        .Err(error) => {
+            fail err(
+                "download_failed",
+                "Update download failed: ${error.message}",
+            )
+        }
+    }
+    if downloaded.status < 200 || downloaded.status >= 300 {
+        remove_quiet(plan.download_path)
+        fail err(
+            "download_failed",
+            "Update download failed with HTTP ${downloaded.status}.",
+        )
+    }
+    if downloaded.bytes_written != plan.file_size {
+        remove_quiet(plan.download_path)
+        fail err(
+            "size_mismatch",
+            "Update asset size mismatch: got ${downloaded.bytes_written}, expected ${plan.file_size}.",
+        )
+    }
+    let _ = on_progress(ApplyProgress {
+        phase: .Verifying,
+        bytes_done: plan.file_size,
+        bytes_total: plan.file_size,
+        files_done: 0,
+        files_total: 0,
+        current: plan.asset_name.clone(),
+    })
+    if !verify_file(plan.download_path, plan.file_size, plan.sha256) {
+        remove_quiet(plan.download_path)
+        fail err(
+            "hash_mismatch",
+            "Update asset SHA-256 mismatch; the file was deleted.",
+        )
+    }
+    plan.download_path.clone()
+}
+
+// ---------------------------------------------------------------------
+// Portable ZIP apply (staging + journaled swap + rollback)
+// ---------------------------------------------------------------------
+
+priv const MAX_UPDATE_ENTRIES: u64 = 10000
+priv const MAX_UPDATE_INFLATED: u64 = 4294967296
+priv const MAX_UPDATE_ENTRY: u64 = 2147483648
+
+priv fn reserved_windows_name(segment: str) -> bool {
+    let stem = lower(segment)
+    let dot: Option<u64> = try { .Some(stem.find(".")?) } catch {
+        std.NotFound { .. } => .None
+    }
+    if dot is .Some(at) {
+        stem = stem[0..at].clone()
+    }
+    stem == "con" || stem == "prn" || stem == "aux" || stem == "nul"
+        || stem == "com1" || stem == "com2" || stem == "com3"
+        || stem == "com4" || stem == "com5" || stem == "com6"
+        || stem == "com7" || stem == "com8" || stem == "com9"
+        || stem == "lpt1" || stem == "lpt2" || stem == "lpt3"
+        || stem == "lpt4" || stem == "lpt5" || stem == "lpt6"
+        || stem == "lpt7" || stem == "lpt8" || stem == "lpt9"
+}
+
+priv fn entry_name_ok(normalized: str) -> bool {
+    for segment in normalized.split("/") {
+        if segment.len() == 0 || segment.contains(":")
+            || segment.ends_with(".") || segment.ends_with(" ")
+            || reserved_windows_name(segment) {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses `SHA256SUMS` (`<hex>  <relative/path>` lines, the
+/// packaging format) into path -> digest.
+priv fn parse_sums(text: str) -> Map<str, str> {
+    let sums: Map<str, str> = Map.new()
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.len() > 66 {
+            let digest = lower(trimmed[0..64].clone())
+            let path = trimmed[64..trimmed.len()].trim()
+                .replace("\\", "/")
+            let clean = if path.starts_with("*") {
+                path[1..path.len()].clone()
+            } else {
+                path.clone()
+            }
+            if clean.len() > 0 {
+                sums.insert_str_view(lower(clean), digest)
+            }
+        }
+    }
+    move sums
+}
+
+/// Extracts the verified portable ZIP into a fresh staging
+/// sibling of the install dir and validates the tree. Returns
+/// (staging_dir, relative file list). Nothing in the install
+/// dir is touched here.
+priv fn stage_portable_zip(
+    facts: InstallFacts,
+    plan: ApplyPlan,
+    zip_path: str,
+    on_progress: (ApplyProgress) -> ApplyControl,
+) -> (str, Vec<str>) needs { std.sys.Fs } fails { UpdateError } {
+    let bytes = match (try std.sys.Fs.read(zip_path)) {
+        .Ok(value) => value
+        .Err(error) => {
+            fail err("io_error", "Cannot read '${zip_path}': ${error}")
+        }
+    }
+    let options = zip.Options {
+        max_entries: MAX_UPDATE_ENTRIES,
+        max_archive_bytes: plan.file_size,
+        max_entry_bytes: MAX_UPDATE_ENTRY,
+        max_inflated_bytes: MAX_UPDATE_INFLATED,
+        max_inflate_bytes: MAX_UPDATE_ENTRY,
+    }
+    let archive = match (try zip.Archive.from_bytes_with(
+        bytes.view_of(),
+        options,
+    )) {
+        .Ok(value) => value
+        .Err(error) => {
+            fail err("invalid_archive", "Not a valid zip archive: ${error}")
+        }
+    }
+    let entries = archive.entries()
+    if entries.len() > MAX_UPDATE_ENTRIES {
+        fail err("invalid_archive", "Update ZIP has too many entries.")
+    }
+    // Validate every name before inflating anything.
+    let index_of: Map<str, u64> = Map.new()
+    let names: Vec<str> = []
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        if entry.path.ends_with("/") || entry.path.ends_with("\\") {
+            if !bluestar.downloads.runner.entry_path_is_safe(entry.path) {
+                fail err(
+                    "unsafe_path",
+                    "Blocked unsafe Zip-Slip entry path: ${entry.path}",
+                )
+            }
+            continue
+        }
+        let normalized = match bluestar.services.emulator_dlc.normalize_relative(
+            entry.path,
+        ) {
+            .Some(path) => path
+            .None => {
+                fail err(
+                    "unsafe_path",
+                    "Blocked unsafe Zip-Slip entry path: ${entry.path}",
+                )
+            }
+        }
+        if !entry_name_ok(normalized) {
+            fail err(
+                "unsafe_path",
+                "Blocked unsafe entry name: ${entry.path}",
+            )
+        }
+        if index_of.lookup(lower(normalized)) is .Some(_) {
+            fail err(
+                "duplicate_entry",
+                "Update ZIP contains '${normalized}' twice.",
+            )
+        }
+        index_of.insert_str_view(lower(normalized), i)
+        names.push(normalized)
+    }
+    if names.len() == 0 {
+        fail err("invalid_archive", "Update ZIP is empty.")
+    }
+    // Unwrap a single wrapper folder when every file lives in it.
+    let prefix = ""
+    let first_segment = names[0].split("/")[0].clone()
+    let all_wrapped = names.len() > 1
+    for name in names {
+        if !name.starts_with("${first_segment}/") {
+            all_wrapped = false
+        }
+    }
+    if all_wrapped {
+        prefix = "${first_segment}/"
+    }
+    let files: Vec<str> = []
+    for name in names {
+        files.push(name[prefix.len()..name.len()].clone())
+    }
+    let has_exe = false
+    let has_version = false
+    for file in files {
+        let leaf = lower(base_name(file))
+        if !file.contains("/")
+            && (leaf == "bluestar.exe" || leaf == "bluestar") {
+            has_exe = true
+        }
+        if lower(file) == "version" {
+            has_version = true
+        }
+    }
+    if !has_exe {
+        fail err(
+            "missing_exe",
+            "Update ZIP does not contain the BlueStar executable.",
+        )
+    }
+    if !has_version {
+        fail err(
+            "invalid_archive",
+            "Update ZIP does not contain a VERSION file.",
+        )
+    }
+    let parent = parent_of(facts.install_dir)
+    if parent.len() == 0 {
+        fail err(
+            "install_not_writable",
+            "Cannot stage the update beside the install folder.",
+        )
+    }
+    let staging = join_path(
+        facts.separator,
+        parent,
+        ".bluestar-update-staging-${plan.version}",
+    )
+    remove_quiet(staging)
+    make_dirs(staging)?
+    let done: u64 = 0
+    for file in files {
+        if on_progress(ApplyProgress {
+            phase: .Staging,
+            bytes_done: plan.file_size,
+            bytes_total: plan.file_size,
+            files_done: done,
+            files_total: files.len(),
+            current: file.clone(),
+        }) is .Cancel {
+            remove_quiet(staging)
+            fail err("cancelled", "Update staging cancelled.")
+        }
+        let index = index_of.lookup(lower("${prefix}${file}")) ?? 0
+        let data = match (try archive.bytes_at(index, options)) {
+            .Ok(value) => value
+            .Err(error) => {
+                remove_quiet(staging)
+                fail err(
+                    "invalid_archive",
+                    "Cannot extract '${file}': ${error}",
+                )
+            }
+        }
+        let dest = join_relative(facts.separator, staging, file)
+        make_dirs(parent_of(dest))?
+        match (try std.sys.Fs.write(dest, data.clone())) {
+            .Ok(_) => {}
+            .Err(error) => {
+                remove_quiet(staging)
+                fail err("io_error", "Cannot write '${dest}': ${error}")
+            }
+        }
+        done += 1
+    }
+    // Verify the staged tree against its own SHA256SUMS when
+    // the packaging step shipped one; a tampered tree never
+    // reaches the swap.
+    let sums_path = join_path(facts.separator, staging, "SHA256SUMS")
+    if path_exists(sums_path) {
+        let sums_found: Option<str> = try {
+            std.sys.Fs.read_text(sums_path)?
+        }
+        let sums_text = sums_found ?? ""
+        let sums = parse_sums(sums_text)
+        for file in files {
+            if lower(file) == "sha256sums" {
+                continue
+            }
+            let expected = sums.lookup(lower(file))
+            if expected is .None {
+                remove_quiet(staging)
+                fail err(
+                    "sums_mismatch",
+                    "Staged file '${file}' is not listed in SHA256SUMS.",
+                )
+            }
+            let staged = join_relative(facts.separator, staging, file)
+            let (exists, _dir, len) = stat_of(staged)
+            let digest = match (try bluestar.downloads.transport.file_sha256_hex(staged)) {
+                .Ok(value) => lower(value)
+                .Err(_) => ""
+            }
+            if !exists || digest != (expected ?? "") {
+                remove_quiet(staging)
+                fail err(
+                    "sums_mismatch",
+                    "Staged file '${file}' (${len} bytes) does not match SHA256SUMS.",
+                )
+            }
+        }
+    }
+    (staging, files)
+}
+
+/// Journaled file swap staging -> install dir. Each managed
+/// file moves dest -> backup, then staging -> dest; files the
+/// old tree managed but the new one dropped move to backup
+/// only. User files outside the managed set are untouched.
+/// Any failure rolls the journal back in reverse order.
+priv fn swap_staged(
+    facts: InstallFacts,
+    plan: ApplyPlan,
+    staging: str,
+    files: Vec<str>,
+    on_progress: (ApplyProgress) -> ApplyControl,
+) -> str needs { std.sys.Fs } fails { UpdateError } {
+    let parent = parent_of(facts.install_dir)
+    let backup = join_path(
+        facts.separator,
+        parent,
+        ".bluestar-update-backup-${plan.version}",
+    )
+    remove_quiet(backup)
+    make_dirs(backup)?
+    // Managed set: new files plus whatever the old SHA256SUMS
+    // listed (so dropped files are retired, not orphaned).
+    let managed: Vec<str> = []
+    let seen: Map<str, bool> = Map.new()
+    for file in files {
+        if seen.lookup(lower(file)) is .None {
+            seen.insert_str_view(lower(file), true)
+            managed.push(file.clone())
+        }
+    }
+    let old_sums_path = join_path(facts.separator, facts.install_dir, "SHA256SUMS")
+    if path_exists(old_sums_path) {
+        let old_found: Option<str> = try {
+            std.sys.Fs.read_text(old_sums_path)?
+        }
+        let old_text = old_found ?? ""
+        let old_sums = parse_sums(old_text)
+        for line in old_text.split("\n") {
+            let trimmed = line.trim()
+            if trimmed.len() > 66 {
+                let path = trimmed[64..trimmed.len()].trim()
+                    .replace("\\", "/")
+                let clean = if path.starts_with("*") {
+                    path[1..path.len()].clone()
+                } else {
+                    path.clone()
+                }
+                if clean.len() > 0
+                    && old_sums.lookup(lower(clean)) is .Some(_)
+                    && seen.lookup(lower(clean)) is .None {
+                    seen.insert_str_view(lower(clean), true)
+                    managed.push(clean)
+                }
+            }
+        }
+    }
+    // Journal entries: (relative, had_old, installed_new).
+    let journal: Vec<(str, bool, bool)> = []
+    let done: u64 = 0
+    for relative in managed {
+        let dest = join_relative(facts.separator, facts.install_dir, relative)
+        let staged = join_relative(facts.separator, staging, relative)
+        let backed = join_relative(facts.separator, backup, relative)
+        let (had_old, old_is_dir, _len) = stat_of(dest)
+        let step_failed = ""
+        if on_progress(ApplyProgress {
+            phase: .Swapping,
+            bytes_done: plan.file_size,
+            bytes_total: plan.file_size,
+            files_done: done,
+            files_total: managed.len(),
+            current: relative.clone(),
+        }) is .Cancel {
+            step_failed = "cancelled"
+        }
+        if step_failed.len() == 0 && old_is_dir {
+            step_failed = "swap_failed"
+        }
+        if step_failed.len() == 0 && had_old {
+            make_dirs(parent_of(backed))?
+            match (try std.sys.Fs.rename(dest, backed)) {
+                .Ok(_) => {}
+                .Err(_) => { step_failed = "swap_failed" }
+            }
+        }
+        let installed_new = false
+        if step_failed.len() == 0 && path_exists(staged) {
+            make_dirs(parent_of(dest))?
+            match (try std.sys.Fs.rename(staged, dest)) {
+                .Ok(_) => { installed_new = true }
+                .Err(_) => { step_failed = "swap_failed" }
+            }
+        }
+        journal.push((relative.clone(), had_old, installed_new))
+        if step_failed.len() > 0 {
+            // Roll back in reverse: drop new, restore old.
+            let i = journal.len()
+            loop {
+                if i == 0 {
+                    break
+                }
+                i -= 1
+                let (rel, had, installed) = journal[i]
+                let dest_r = join_relative(
+                    facts.separator,
+                    facts.install_dir,
+                    rel,
+                )
+                let backed_r = join_relative(
+                    facts.separator,
+                    backup,
+                    rel,
+                )
+                if installed {
+                    remove_quiet(dest_r)
+                }
+                if had && path_exists(backed_r) {
+                    make_dirs(parent_of(dest_r))?
+                    match (try std.sys.Fs.rename(backed_r, dest_r)) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                }
+            }
+            remove_quiet(backup)
+            remove_quiet(staging)
+            if step_failed == "cancelled" {
+                fail err("cancelled", "Update swap cancelled; rolled back.")
+            }
+            fail err(
+                "swap_failed",
+                "Update swap failed at '${relative}'; rolled back.",
+            )
+        }
+        done += 1
+    }
+    remove_quiet(staging)
+    backup.clone()
+}
+
+// ---------------------------------------------------------------------
+// AppImage + Setup apply
+// ---------------------------------------------------------------------
+
+/// AppImage swap: verified download lands beside the target,
+/// old renames to `.old`, new renames into place; a failed
+/// second rename restores the old file. `.old` is the backup
+/// `reconcile_pending` cleans after a confirmed boot.
+priv fn apply_appimage(
+    facts: InstallFacts,
+    plan: ApplyPlan,
+    asset_path: str,
+) -> str needs { std.sys.Fs } fails { UpdateError } {
+    let target = facts.appimage_path ?? ""
+    if target.len() == 0 {
+        fail err("dev_install", "No AppImage path to replace.")
+    }
+    let staged = "${target}.tmp-${plan.version}"
+    let old = "${target}.old"
+    remove_quiet(staged)
+    remove_quiet(old)
+    // Copy (download cache lives in app_data, maybe another fs).
+    let bytes = match (try std.sys.Fs.read(asset_path)) {
+        .Ok(value) => value
+        .Err(error) => {
+            fail err("io_error", "Cannot read '${asset_path}': ${error}")
+        }
+    }
+    match (try std.sys.Fs.write(staged, bytes.clone())) {
+        .Ok(_) => {}
+        .Err(error) => {
+            fail err(
+                "install_not_writable",
+                "Cannot stage AppImage beside '${target}': ${error}",
+            )
+        }
+    }
+    if !verify_file(staged, plan.file_size, plan.sha256) {
+        remove_quiet(staged)
+        fail err("hash_mismatch", "Staged AppImage failed verification.")
+    }
+    rename_path(target, old)?
+    match (try std.sys.Fs.rename(staged, target)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            match (try std.sys.Fs.rename(old, target)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            remove_quiet(staged)
+            fail err(
+                "swap_failed",
+                "AppImage swap failed and was rolled back: ${error}",
+            )
+        }
+    }
+    old.clone()
+}
+
+/// Inno silent-install command as data (pure, testable): the
+/// .NET flags plus `/NORESTART /CLOSEAPPLICATIONS` and a log
+/// under app_data, per `docs/PACKAGING_WINDOWS.md`.
+pub fn setup_command(
+    facts: InstallFacts,
+    setup_path: str,
+) -> std.sys.Command {
+    let log_path = join_relative(
+        facts.separator,
+        facts.app_data,
+        "updates/setup.log",
+    )
+    std.sys.Command {
+        program: setup_path.clone(),
+        args: [
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/CLOSEAPPLICATIONS",
+            "/LOG=${log_path}",
+        ],
+        cwd: parent_of(setup_path),
+        env: .None,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        timeout_ns: 0,
+    }
+}
+
+/// Spawns the verified Setup detached in its own group; the
+/// caller exits so Inno can replace files. Relaunch is the
+/// installer's job (packaging gap until `installer-blood.iss`
+/// drops `skipifsilent`).
+priv fn launch_setup(
+    facts: InstallFacts,
+    setup_path: str,
+) -> () needs { std.sys.Process } fails { UpdateError } {
+    let command = setup_command(facts, setup_path)
+    match (try std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: false,
+    })) {
+        .Ok(child) => {
+            // Detach, never abort: abort kills the child, and the
+            // Setup must outlive this process to replace files.
+            match std.sys.IoChild.detach(move child) {
+                .Ok(_) => {}
+                .Err(std.sys.IoDetachError { child: returned, error: _ }) => {
+                    std.sys.IoChild.abort(move returned)
+                    fail err(
+                        "swap_failed",
+                        "The update Setup could not be detached, so it was stopped.",
+                    )
+                }
+            }
+        }
+        .Err(error) => {
+            fail err(
+                "swap_failed",
+                "Cannot launch the update Setup: ${error}",
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Orchestrator
+// ---------------------------------------------------------------------
+
+/// Full apply: plan -> verified download -> pending marker ->
+/// kind-specific apply -> outcome. The asset is re-verified
+/// immediately before the swap/launch. Tarball installs stop
+/// at `manual_required` with the verified file in place.
+pub fn apply_update(
+    facts: InstallFacts,
+    info: bluestar.services.updates.UpdateInfo,
+    on_progress: (ApplyProgress) -> ApplyControl,
+) -> ApplyOutcome needs { http.Client, std.sys.Fs, std.sys.Process } fails { UpdateError } {
+    let plan = plan_apply(facts, info)?
+    let asset_path = download_verified(plan, on_progress)?
+    write_pending(plan.marker_path, PendingUpdate {
+        version: plan.version.clone(),
+        file_path: asset_path.clone(),
+        sha256: plan.sha256.clone(),
+        flavor: flavor_id(plan.flavor),
+        phase: "downloaded",
+        backup_dir: "",
+    })?
+    if on_progress(ApplyProgress {
+        phase: .Verifying,
+        bytes_done: plan.file_size,
+        bytes_total: plan.file_size,
+        files_done: 0,
+        files_total: 0,
+        current: plan.asset_name.clone(),
+    }) is .Cancel {
+        fail err("cancelled", "Update apply cancelled before swap.")
+    }
+    if !verify_file(asset_path, plan.file_size, plan.sha256) {
+        remove_quiet(asset_path)
+        fail err(
+            "hash_mismatch",
+            "Update asset changed after download; refusing to apply.",
+        )
+    }
+    match plan.kind {
+        .WindowsPortable => {
+            let (staging, files) = stage_portable_zip(
+                facts,
+                plan,
+                asset_path,
+                on_progress,
+            )?
+            let backup = swap_staged(
+                facts,
+                plan,
+                staging,
+                files,
+                on_progress,
+            )?
+            write_pending(plan.marker_path, PendingUpdate {
+                version: plan.version.clone(),
+                file_path: asset_path.clone(),
+                sha256: plan.sha256.clone(),
+                flavor: flavor_id(plan.flavor),
+                phase: "swapped",
+                backup_dir: backup.clone(),
+            })?
+            let _ = on_progress(ApplyProgress {
+                phase: .Done,
+                bytes_done: plan.file_size,
+                bytes_total: plan.file_size,
+                files_done: files.len(),
+                files_total: files.len(),
+                current: "",
+            })
+            ApplyOutcome {
+                code: "applied_restart_required",
+                version: plan.version.clone(),
+                asset_path: asset_path.clone(),
+                backup_dir: backup,
+                restart_program: facts.self_path.clone(),
+                message: "BlueStar ${plan.version} installed. Restart to finish updating.",
+            }
+        }
+        .LinuxAppImage => {
+            let backup = apply_appimage(facts, plan, asset_path)?
+            write_pending(plan.marker_path, PendingUpdate {
+                version: plan.version.clone(),
+                file_path: asset_path.clone(),
+                sha256: plan.sha256.clone(),
+                flavor: flavor_id(plan.flavor),
+                phase: "swapped",
+                backup_dir: backup.clone(),
+            })?
+            ApplyOutcome {
+                code: "applied_restart_required",
+                version: plan.version.clone(),
+                asset_path: asset_path.clone(),
+                backup_dir: backup,
+                restart_program: facts.appimage_path.clone() ?? "",
+                message: "BlueStar ${plan.version} installed. Restart to finish updating.",
+            }
+        }
+        .WindowsSetup => {
+            let _ = on_progress(ApplyProgress {
+                phase: .LaunchingSetup,
+                bytes_done: plan.file_size,
+                bytes_total: plan.file_size,
+                files_done: 0,
+                files_total: 0,
+                current: plan.asset_name.clone(),
+            })
+            launch_setup(facts, asset_path)?
+            ApplyOutcome {
+                code: "setup_launched",
+                version: plan.version.clone(),
+                asset_path: asset_path.clone(),
+                backup_dir: "",
+                restart_program: facts.self_path.clone(),
+                message: "BlueStar ${plan.version} Setup launched; the app will close to finish updating.",
+            }
+        }
+        .LinuxTarball => {
+            ApplyOutcome {
+                code: "manual_required",
+                version: plan.version.clone(),
+                asset_path: asset_path.clone(),
+                backup_dir: "",
+                restart_program: "",
+                message: "BlueStar ${plan.version} downloaded and verified at ${asset_path}; extract it over the install folder to finish (no tar extractor in Blood yet).",
+            }
+        }
+        .Packaged => {
+            fail err(
+                "packaged_store",
+                "This copy is packaged (MSIX/Store); updates come from the Store.",
+            )
+        }
+        .DevOrUnknown => {
+            fail err(
+                "dev_install",
+                "Cannot tell how this copy is installed; download the update manually.",
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Tests (MemFs + stub client fixtures)
+// ---------------------------------------------------------------------
+
+priv fn test_facts(kind: InstallKind) -> InstallFacts {
+    InstallFacts {
+        kind: kind,
+        os: if kind is .LinuxAppImage || kind is .LinuxTarball {
+            .Linux
+        } else {
+            .Windows
+        },
+        arch: "x64",
+        separator: "/",
+        self_path: "/apps/bluestar/BlueStar.exe",
+        install_dir: "/apps/bluestar",
+        appimage_path: .Some("/apps/BlueStar.AppImage"),
+        app_data: "/data/bluestar",
+    }
+}
+
+priv fn test_info(
+    flavor: bluestar.services.updates.AssetFlavor,
+    asset_name: str,
+    size: u64,
+    sha256: Option<str>,
+) -> bluestar.services.updates.UpdateInfo {
+    bluestar.services.updates.UpdateInfo {
+        version: "2.0.0",
+        release_notes: "Notes.",
+        download_url:
+            "https://github.com/Coronitaa/BlueStar/releases/download/v2.0.0/${asset_name}",
+        file_size: size,
+        sha256: sha256.clone(),
+        published_at: "2027-01-01T00:00:00Z",
+        asset_name: asset_name.clone(),
+        flavor: flavor,
+    }
+}
+
+priv fn continue_progress(progress: ApplyProgress) -> ApplyControl {
+    let _ = progress
+    .Continue
+}
+
+test "updates apply plan refuses packaged, dev, no digest, bad url" {
+    let digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let portable = test_info(
+        .Portable,
+        "BlueStar-v2.0.0-Portable-win-x64.zip",
+        100,
+        .Some(digest.clone()),
+    )
+    let plan = plan_apply(test_facts(.WindowsPortable), portable)?
+    assert plan.download_path
+        == "/data/bluestar/updates/2.0.0-portable/BlueStar-v2.0.0-Portable-win-x64.zip"
+    assert plan.marker_path == "/data/bluestar/updates/pending_update.json"
+
+    let packaged = try plan_apply(test_facts(.Packaged), portable)
+    assert packaged is .Err(error) && error.code == "packaged_store"
+    let dev = try plan_apply(test_facts(.DevOrUnknown), portable)
+    assert dev is .Err(error) && error.code == "dev_install"
+    let mismatch = try plan_apply(test_facts(.WindowsSetup), portable)
+    assert mismatch is .Err(error) && error.code == "kind_mismatch"
+    let no_digest = try plan_apply(
+        test_facts(.WindowsPortable),
+        test_info(.Portable, "BlueStar-v2.0.0-Portable-win-x64.zip", 100, .None),
+    )
+    assert no_digest is .Err(error) && error.code == "no_digest"
+    let bad = test_info(
+        .Portable,
+        "BlueStar-v2.0.0-Portable-win-x64.zip",
+        100,
+        .Some(digest.clone()),
+    )
+    bad.download_url = "https://evil.example/BlueStar-v2.0.0-Portable-win-x64.zip"
+    let bad_url = try plan_apply(test_facts(.WindowsPortable), bad)
+    assert bad_url is .Err(error) && error.code == "bad_url"
+
+    let arm = test_facts(.LinuxAppImage)
+    arm.arch = "arm64"
+    let arch = try plan_apply(
+        arm,
+        test_info(.LinuxAppImage, "BlueStar-v2.0.0-linux-x64.AppImage", 100, .Some(digest.clone())),
+    )
+    assert arch is .Err(error) && error.code == "arch_mismatch"
+}
+
+test "updates apply detects install kind from disk facts" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/apps/bluestar")?
+        std.sys.write_text("/apps/bluestar/.portable", "")?
+        let portable = detect_install(
+            .Windows,
+            "x64",
+            "/",
+            "/apps/bluestar/BlueStar.exe",
+            .None,
+            "/data",
+        )
+        assert portable.kind == .WindowsPortable
+        std.sys.write_text("/apps/bluestar/unins000.exe", "")?
+        let setup = detect_install(
+            .Windows,
+            "x64",
+            "/",
+            "/apps/bluestar/BlueStar.exe",
+            .None,
+            "/data",
+        )
+        assert setup.kind == .WindowsSetup
+        let packaged = detect_install(
+            .Windows,
+            "x64",
+            "/",
+            "C:/Program Files/WindowsApps/BlueStar/BlueStar.exe",
+            .None,
+            "/data",
+        )
+        assert packaged.kind == .Packaged
+        std.sys.write_text("/apps/BlueStar.AppImage", "old")?
+        let appimage = detect_install(
+            .Linux,
+            "x64",
+            "/",
+            "/tmp/.mount/bluestar",
+            .Some("/apps/BlueStar.AppImage"),
+            "/data",
+        )
+        assert appimage.kind == .LinuxAppImage
+        std.sys.Fs.make_dir_all("/opt/bluestar")?
+        std.sys.write_text("/opt/bluestar/VERSION", "1.9.1")?
+        std.sys.write_text("/opt/bluestar/SHA256SUMS", "")?
+        let tarball = detect_install(
+            .Linux,
+            "x64",
+            "/",
+            "/opt/bluestar/bluestar",
+            .None,
+            "/data",
+        )
+        assert tarball.kind == .LinuxTarball
+        let dev = detect_install(
+            .Linux,
+            "x64",
+            "/",
+            "/home/valen/dev/bluestar",
+            .None,
+            "/data",
+        )
+        assert dev.kind == .DevOrUnknown
+    }
+}
+
+priv fn portable_zip_bytes(version: str, exe_text: str) -> Vec<u8> {
+    let archive = zip.Archive.new()
+    let _ = try archive.put(
+        "BlueStar-v${version}-Portable/BlueStar.exe",
+        std.bytes.of_str(exe_text),
+        .Deflated,
+    )
+    let _ = try archive.put(
+        "BlueStar-v${version}-Portable/VERSION",
+        std.bytes.of_str(version),
+        .Deflated,
+    )
+    let _ = try archive.put(
+        "BlueStar-v${version}-Portable/.portable",
+        std.bytes.of_str(""),
+        .Deflated,
+    )
+    let _ = try archive.put(
+        "BlueStar-v${version}-Portable/lib/engine.dll",
+        std.bytes.of_str("engine-${version}"),
+        .Deflated,
+    )
+    zip.Archive.to_bytes(archive)
+}
+
+test "updates apply portable swap, backup, reconcile, user files kept" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
+        std.sys.Fs.make_dir_all("/apps/bluestar/lib")?
+        std.sys.write_text("/apps/bluestar/BlueStar.exe", "old-exe")?
+        std.sys.write_text("/apps/bluestar/VERSION", "1.9.1")?
+        std.sys.write_text("/apps/bluestar/.portable", "")?
+        std.sys.write_text("/apps/bluestar/lib/engine.dll", "engine-1.9.1")?
+        std.sys.write_text("/apps/bluestar/my-settings.json", "mine")?
+        let wire = portable_zip_bytes("2.0.0", "new-exe")
+        let digest = bluestar.catalog.sha256_hex(wire.clone())
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/Coronitaa/BlueStar/releases/download/v2.0.0/BlueStar-v2.0.0-Portable-win-x64.zip" },
+            200,
+            http.ClientHeaders.new(),
+            wire.clone(),
+        ))
+        let info = test_info(
+            .Portable,
+            "BlueStar-v2.0.0-Portable-win-x64.zip",
+            wire.len(),
+            .Some(digest.clone()),
+        )
+        let outcome = apply_update(
+            test_facts(.WindowsPortable),
+            info,
+            continue_progress,
+        )?
+        assert outcome.code == "applied_restart_required"
+        assert std.sys.Fs.read_text("/apps/bluestar/BlueStar.exe")? == "new-exe"
+        assert std.sys.Fs.read_text("/apps/bluestar/VERSION")? == "2.0.0"
+        assert std.sys.Fs.read_text("/apps/bluestar/lib/engine.dll")?
+            == "engine-2.0.0"
+        assert std.sys.Fs.read_text("/apps/bluestar/my-settings.json")? == "mine"
+        assert outcome.backup_dir.len() > 0
+        assert std.sys.Fs.read_text("${outcome.backup_dir}/BlueStar.exe")?
+            == "old-exe"
+        // Marker survives until the new version boots.
+        let pending = reconcile_pending(
+            "/data/bluestar/updates/pending_update.json",
+            "1.9.1",
+        )
+        assert pending is .Some(found) && found.version == "2.0.0"
+        let cleared = reconcile_pending(
+            "/data/bluestar/updates/pending_update.json",
+            "2.0.0",
+        )
+        assert cleared is .None
+        assert !path_exists(outcome.backup_dir)
+    }
+}
+
+test "updates apply hash mismatch deletes asset and never swaps" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
+        std.sys.Fs.make_dir_all("/apps/bluestar")?
+        std.sys.write_text("/apps/bluestar/BlueStar.exe", "old-exe")?
+        std.sys.write_text("/apps/bluestar/.portable", "")?
+        let wire = portable_zip_bytes("2.0.0", "new-exe")
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/Coronitaa/BlueStar/releases/download/v2.0.0/BlueStar-v2.0.0-Portable-win-x64.zip" },
+            200,
+            http.ClientHeaders.new(),
+            wire.clone(),
+        ))
+        let info = test_info(
+            .Portable,
+            "BlueStar-v2.0.0-Portable-win-x64.zip",
+            wire.len(),
+            .Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        )
+        let result = try apply_update(
+            test_facts(.WindowsPortable),
+            info,
+            continue_progress,
+        )
+        assert result is .Err(error) && error.code == "hash_mismatch"
+        assert std.sys.Fs.read_text("/apps/bluestar/BlueStar.exe")? == "old-exe"
+        assert !path_exists(
+            "/data/bluestar/updates/2.0.0-portable/BlueStar-v2.0.0-Portable-win-x64.zip",
+        )
+    }
+}
+
+test "updates apply swap failure rolls back journal" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
+        std.sys.Fs.make_dir_all("/apps/bluestar/lib")?
+        std.sys.write_text("/apps/bluestar/BlueStar.exe", "old-exe")?
+        std.sys.write_text("/apps/bluestar/VERSION", "1.9.1")?
+        std.sys.write_text("/apps/bluestar/.portable", "")?
+        // A directory where the new engine.dll must land forces
+        // the swap to fail after earlier files already moved.
+        std.sys.Fs.make_dir_all("/apps/bluestar/lib/engine.dll")?
+        let wire = portable_zip_bytes("2.0.0", "new-exe")
+        let digest = bluestar.catalog.sha256_hex(wire.clone())
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/Coronitaa/BlueStar/releases/download/v2.0.0/BlueStar-v2.0.0-Portable-win-x64.zip" },
+            200,
+            http.ClientHeaders.new(),
+            wire.clone(),
+        ))
+        let info = test_info(
+            .Portable,
+            "BlueStar-v2.0.0-Portable-win-x64.zip",
+            wire.len(),
+            .Some(digest.clone()),
+        )
+        let result = try apply_update(
+            test_facts(.WindowsPortable),
+            info,
+            continue_progress,
+        )
+        assert result is .Err(error) && error.code == "swap_failed"
+        assert std.sys.Fs.read_text("/apps/bluestar/BlueStar.exe")? == "old-exe"
+        assert std.sys.Fs.read_text("/apps/bluestar/VERSION")? == "1.9.1"
+    }
+}
+
+test "updates apply appimage swap and setup command spec" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
+        std.sys.Fs.make_dir_all("/apps")?
+        std.sys.write_text("/apps/BlueStar.AppImage", "old-appimage")?
+        let wire = std.bytes.of_str("new-appimage-bytes")
+        let digest = bluestar.catalog.sha256_hex(wire.clone())
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/Coronitaa/BlueStar/releases/download/v2.0.0/BlueStar-v2.0.0-linux-x64.AppImage" },
+            200,
+            http.ClientHeaders.new(),
+            wire.clone(),
+        ))
+        let info = test_info(
+            .LinuxAppImage,
+            "BlueStar-v2.0.0-linux-x64.AppImage",
+            wire.len(),
+            .Some(digest.clone()),
+        )
+        let outcome = apply_update(
+            test_facts(.LinuxAppImage),
+            info,
+            continue_progress,
+        )?
+        assert outcome.code == "applied_restart_required"
+        assert std.sys.Fs.read_text("/apps/BlueStar.AppImage")?
+            == "new-appimage-bytes"
+        assert std.sys.Fs.read_text("/apps/BlueStar.AppImage.old")?
+            == "old-appimage"
+
+        let command = setup_command(
+            test_facts(.WindowsSetup),
+            "/data/updates/BlueStar-v2.0.0-Setup-win-x64.exe",
+        )
+        assert command.args[0] == "/VERYSILENT"
+        assert command.args[1] == "/SUPPRESSMSGBOXES"
+        assert command.args[4].starts_with("/LOG=")
+    }
+}
+
+test "updates apply pending marker roundtrip" {
+    let pending = PendingUpdate {
+        version: "2.0.0",
+        file_path: "C:\\Users\\Valen\\updates\\setup.exe",
+        sha256: "abc",
+        flavor: "setup",
+        phase: "downloaded",
+        backup_dir: "",
+    }
+    let parsed = parse_pending(pending_to_json(pending))
+    assert parsed is .Some(found) && found.version == "2.0.0"
+    assert parsed is .Some(found)
+        && found.file_path == "C:\\Users\\Valen\\updates\\setup.exe"
+    assert parse_pending("not json") is .None
+    assert parse_pending("{}") is .None
+}

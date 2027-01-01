@@ -83,6 +83,10 @@ pub struct HostFacts {
     pub open_screen: str = ""
     /// Local hour 0-23 for the Home greeting (24 = unknown).
     pub greeting_hour: u64 = 24
+    /// Own exe path + `$APPIMAGE` (vía U): the update banner
+    /// detects the install channel from them.
+    pub self_path: Option<str> = .None
+    pub appimage_path: Option<str> = .None
 }
 
 /// Local hour from the host clock via `date +%H` (the same answer
@@ -425,6 +429,15 @@ pub struct ExecutorBox {
     pub update_check_queued: bool = false
     pub update_check_done: bool = false
     pub update_banner: Option<bluestar.services.host_desktop.UpdateBannerInfo> = .None
+    /// Vía U apply wiring: retained banner data (the Elm copy
+    /// drops URL/sha), install facts, and the banner buttons'
+    /// intents. `update_after_downloads` fires the install as
+    /// soon as no card is Downloading/Updating.
+    pub update_retained: Option<bluestar.services.host_desktop.UpdateBannerInfo> = .None
+    pub update_install_queued: bool = false
+    pub update_after_downloads: bool = false
+    pub self_path: str = ""
+    pub appimage_path: Option<str> = .None
     /// BLU activation config + refresh backoff/single-flight state,
     /// the startup-renewal queue flag, and the Settings verify
     /// cooldown stamp (30 min, like `BluCardViewModel`).
@@ -1365,18 +1378,34 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
     // Superficies vía P ejecutadas por el host (vía R): los
     // requests de Detail van como jobs al executor; de las
     // superficies del shell solo quedan como notice honesto los
-    // kinds sin ejecución (update apply, toast_action), porque
-    // cancel_task/pause ya corren en Home sobre la Queue real.
+    // kinds sin ejecución (toast_action), porque
+    // cancel_task/pause ya corren en Home sobre la Queue real
+    // y el banner de update ejecuta en screen_pump (vía U).
     let surface_notices: Vec<str> = []
+    let update_install_now = false
+    let update_after_downloads = false
     let k = surfaces_from
     loop {
         if k >= state.surfaces_effects.len() { break }
         let effect = state.surfaces_effects[k].clone()
-        if effect.code.starts_with("host_required")
+        if effect.kind == "update_install_now" {
+            update_install_now = true
+        } else if effect.kind == "update_after_downloads" {
+            update_after_downloads = true
+        } else if effect.kind == "update_later" {
+            // Dismissed in surfaces state; no snooze persisted
+            // yet (declared gap, same as .NET).
+        } else if effect.code.starts_with("host_required")
             && effect.kind != "cancel_task" {
             surface_notices.push("${effect.kind}: host_required ${effect.value}")
         }
         k += 1
+    }
+    let downloads_active = false
+    for card in state.cards {
+        if card.status is .Downloading || card.status is .Updating {
+            downloads_active = true
+        }
     }
     let surface_jobs: Vec<SurfaceJob> = []
     let m = detail_surfaces_from
@@ -1446,6 +1475,17 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
         for job in surface_jobs { box.surface_queue.push(job.clone()) }
         if !box.use_fixtures && !box.update_check_done {
             box.update_check_queued = true
+        }
+        if update_install_now {
+            box.update_install_queued = true
+            box.update_after_downloads = false
+        }
+        if update_after_downloads {
+            box.update_after_downloads = true
+        }
+        if box.update_after_downloads && !downloads_active {
+            box.update_after_downloads = false
+            box.update_install_queued = true
         }
         if !box.use_fixtures {
             for store_list in loads {
@@ -2168,7 +2208,7 @@ pub fn screen_pump(
     box_id: u64,
 ) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client } {
     if box_id == 0 { return 0 }
-    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<bluestar.storage.SettingsRecord>, Vec<bluestar.catalog.CatalogApp>, Vec<LoadJob>, Vec<DetailsJob>, Vec<bluestar.gui.library.GameCard>, str, str, str, bool, i64, Vec<SurfaceJob>, bool, bluestar.core.blu.BluMembership, str, Vec<(str, str)>)>(box_id, { mut box =>
+    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<bluestar.storage.SettingsRecord>, Vec<bluestar.catalog.CatalogApp>, Vec<LoadJob>, Vec<DetailsJob>, Vec<bluestar.gui.library.GameCard>, str, str, str, bool, i64, Vec<SurfaceJob>, bool, bluestar.core.blu.BluMembership, str, Vec<(str, str)>, bool, Option<bluestar.services.host_desktop.UpdateBannerInfo>, str, Option<str>)>(box_id, { mut box =>
         let records = std.mem.take(mut box.settings_queue)
         let adds = std.mem.take(mut box.add_queue)
         let loads = std.mem.take(mut box.load_queue)
@@ -2186,21 +2226,27 @@ pub fn screen_pump(
         let surface_jobs = std.mem.take(mut box.surface_queue)
         let update_queued = box.update_check_queued && !box.use_fixtures
         box.update_check_queued = false
+        let update_install = box.update_install_queued && !box.use_fixtures
+        box.update_install_queued = false
         (records, adds, loads, details, covers, box.app_data.clone(),
             box.cache_dir.clone(), box.separator.clone(), box.use_fixtures,
             box.details_cooldown_until, surface_jobs, update_queued,
-            box.membership.clone(), box.facts.steam_root.clone(), box.env_snapshot.clone())
+            box.membership.clone(), box.facts.steam_root.clone(), box.env_snapshot.clone(),
+            update_install, box.update_retained.clone(),
+            box.self_path.clone(), box.appimage_path.clone())
     }) {
         .Some(values) => values
         .None => return 0
     }
     let (records, adds, loads, details, covers, app_data, cache_dir,
         separator, fixtures, cooldown_until, surface_jobs, update_queued,
-        membership, steam_root, env_snapshot) = job
+        membership, steam_root, env_snapshot, update_install,
+        update_retained, self_path, appimage_path) = job
     let done = records.len() + adds.len()
         + (if loads.len() > 0 { 1 } else { 0 })
         + (if details.len() > 0 { 1 } else { 0 }) + covers.len()
         + surface_jobs.len() + (if update_queued { 1 } else { 0 })
+        + (if update_install { 1 } else { 0 })
     if done == 0 { return 0 }
     let notices: Vec<str> = []
     let added: Vec<bluestar.catalog.CatalogApp> = []
@@ -2330,22 +2376,86 @@ pub fn screen_pump(
             steam_root, env_snapshot,
         ))
     }
+    // Vía U: real install-channel detection drives the check
+    // flavor (Setup vs Portable vs AppImage, packaged inhibited)
+    // and the banner buttons execute the verified download +
+    // apply here, off the Elm thread. A successful swap/Setup
+    // launch reports through the notice; restarting is the
+    // user's close/reopen until `ui` exposes a window quit.
+    let update_facts = bluestar.services.updates_apply.detect_install(
+        bluestar.platform.current_os(),
+        bluestar.platform.current_arch(),
+        separator,
+        self_path,
+        appimage_path,
+        app_data,
+    )
+    if update_queued && app_data.len() > 0 {
+        let marker = "${app_data}${separator}updates${separator}pending_update.json"
+        let pending = bluestar.services.updates_apply.reconcile_pending(
+            marker, bluestar.cli.VERSION,
+        )
+        if pending is .Some(found) {
+            notices.push(
+                "Update v${found.version} is downloaded and waiting to be applied.",
+            )
+        }
+    }
     let update_banner: Option<bluestar.services.host_desktop.UpdateBannerInfo> =
         if update_queued {
             .Some(bluestar.services.host_desktop.check_update_banner(
                 bluestar.cli.VERSION,
                 bluestar.platform.current_os(),
                 bluestar.platform.current_arch(),
-                false, false,
+                update_facts.kind is .WindowsSetup,
+                update_facts.kind is .Packaged,
             ))
         } else {
             .None
         }
+    if update_install {
+        if update_retained is .Some(info) && info.available {
+            let flavor = bluestar.services.updates_apply.flavor_for_kind(
+                update_facts.kind,
+            ) ?? .Portable
+            let update_info = bluestar.services.updates.UpdateInfo {
+                version: info.version.clone(),
+                release_notes: "",
+                download_url: info.download_url.clone(),
+                file_size: info.file_size,
+                sha256: if info.sha256.len() == 64 {
+                    .Some(info.sha256.clone())
+                } else {
+                    .None
+                },
+                published_at: "",
+                asset_name: info.asset_name.clone(),
+                flavor: flavor,
+            }
+            match (try bluestar.services.updates_apply.apply_update(
+                update_facts,
+                update_info,
+                { _progress =>
+                    bluestar.services.updates_apply.ApplyControl.Continue
+                },
+            )) {
+                .Ok(outcome) => notices.push(outcome.message.clone())
+                .Err(error) => notices.push(
+                    "Update failed [${error.code}]: ${error.message}",
+                )
+            }
+        } else {
+            notices.push(
+                "Update install requested but no checked update is retained.",
+            )
+        }
+    }
     let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
         for notice in notices { box.screen_notices.push(notice.clone()) }
         for result in surface_results { box.surface_results.push(result.clone()) }
         if update_banner is .Some(info) {
             box.update_banner = .Some(info.clone())
+            box.update_retained = .Some(info.clone())
             box.update_check_done = true
         }
         for app in added { box.added_apps.push(app.clone()) }
@@ -3192,6 +3302,8 @@ pub fn run(
 } {
     let use_fixtures = host.use_fixtures
     let blu_config = host.blu_config.clone()
+    let host_self_path = host.self_path.clone()
+    let host_appimage = host.appimage_path.clone()
     let state = initial_state_host(host)
     let box_id = executor_box_new(state.facts)
     let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
@@ -3202,6 +3314,8 @@ pub fn run(
         box.blu_config = blu_config.clone()
         box.blu_renew_pending = !use_fixtures
         box.use_fixtures = use_fixtures
+        box.self_path = host_self_path.clone() ?? ""
+        box.appimage_path = host_appimage.clone()
         for name in [
             "BLUESTAR_CURSEFORGE_API_KEY", "BLUESTAR_NEXUSMODS_API_KEY",
             "HOME", "USERPROFILE", "APPDATA",
@@ -3458,6 +3572,8 @@ pub fn main() -> u8 needs {
             open_detail: open_detail,
             open_screen: open_screen,
             greeting_hour: local_hour(),
+            self_path: self_path.clone(),
+            appimage_path: env_value("APPIMAGE"),
         })
     }
 }
