@@ -3588,6 +3588,11 @@ pub struct LoaderRelease {
     pub published_at: str
     pub backend: str
     pub is_prerelease: bool
+    /// SHA-256 hex del asset según GitHub (`digest: "sha256:..."`),
+    /// vacío cuando la API no lo trae o la release es builtin: la
+    /// instalación verifica contra este valor solo si está presente
+    /// y declara `digest_verified=false` en caso contrario.
+    pub digest: str = ""
 }
 
 pub fn bepinex_releases_request() -> bluestar.downloads.manifests.HttpRequestSpec {
@@ -3644,6 +3649,19 @@ priv fn sort_releases_desc(releases: Vec<LoaderRelease>) -> Vec<LoaderRelease> {
         sorted = rebuilt
     }
     move sorted
+}
+
+/// Digest SHA-256 hex de un asset de GitHub (`"sha256:<hex>"`),
+/// vacío si la API no lo publica o no es SHA-256.
+priv fn asset_digest(asset: JsonValue) -> str {
+    let raw = lower(child_str_or(asset, "digest", "").trim())
+    if raw.starts_with("sha256:") {
+        let hex = raw[7..raw.len()].clone()
+        if hex.len() == 64 {
+            return move hex
+        }
+    }
+    ""
 }
 
 /// Parses BepInEx GitHub releases: drafts skipped, one asset per
@@ -3730,6 +3748,7 @@ pub fn parse_bepinex_releases(body: str) -> Vec<LoaderRelease> {
                 published_at: published.clone(),
                 backend: backend.clone(),
                 is_prerelease: prerelease,
+                digest: asset_digest(asset),
             })
         }
     }
@@ -3863,12 +3882,14 @@ pub fn parse_ue4ss_releases(body: str) -> Vec<LoaderRelease> {
         }
         let asset_url = ""
         let asset_size: i64 = 0
+        let asset_digest_value = ""
         for asset in child_array(release, "assets") {
             let name = child_str_or(asset, "name", "")
             if lower(name).starts_with("ue4ss_v")
                 && lower(name).ends_with(".zip") {
                 asset_url = child_str_or(asset, "browser_download_url", "")
                 asset_size = child_i64_or(asset, "size", 0)
+                asset_digest_value = asset_digest(asset)
                 break
             }
         }
@@ -3888,6 +3909,7 @@ pub fn parse_ue4ss_releases(body: str) -> Vec<LoaderRelease> {
             published_at: child_str_or(release, "published_at", ""),
             backend: "UE4SS",
             is_prerelease: experimental_tag,
+            digest: asset_digest_value,
         }
         if experimental_tag {
             if experimental is .None {

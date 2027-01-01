@@ -303,9 +303,9 @@ pub fn bundled_keys(
     exe_dir: str,
     os: bluestar.platform.TargetOs,
     build_key_base64: Option<str>,
-) -> (Option<str>, Option<str>, Option<str>) needs { std.sys.Fs } {
+) -> (Option<str>, Option<str>, Option<str>, Option<str>) needs { std.sys.Fs } {
     if exe_dir.trim().len() == 0 {
-        return (.None, .None, .None)
+        return (.None, .None, .None, .None)
     }
     let build_key: Option<Vec<u8>> = match build_key_base64 {
         .Some(text) => bluestar.services.secrets.decode_bundled_key(text)
@@ -317,8 +317,8 @@ pub fn bundled_keys(
         build_key,
     )
     match loaded {
-        .Some(secrets) => (secrets.curse_forge.clone(), secrets.nexus_mods.clone(), secrets.default_api_key.clone())
-        .None => (.None, .None, .None)
+        .Some(secrets) => (secrets.curse_forge.clone(), secrets.nexus_mods.clone(), secrets.default_api_key.clone(), secrets.emulator_ratings_url.clone())
+        .None => (.None, .None, .None, .None)
     }
 }
 

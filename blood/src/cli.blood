@@ -274,6 +274,8 @@ pub fn usage_lines() -> Vec<str> {
         "  emulator uninstall <ref> --yes [--dry-run]",
         "  refix show <ref> | refix check-update | refix releases",
         "  refix update-outdated --yes [--dry-run]",
+        "  refix profiles <ref> | refix profile-create --name <name>",
+        "  refix profile-activate|profile-import <ref> <profileId> [--dry-run]",
         "",
         "Mods / workshop / engine / dlc:",
         "  mods list <ref> | mods install <ref> <file> [--dry-run] [--allow-low-confidence]",
@@ -287,6 +289,9 @@ pub fn usage_lines() -> Vec<str> {
         "  mods install-online <ref> --provider <id> --ref <installRef> [--dry-run]",
         "  mods manual <ref> --provider nexus|workshop [id-or-url]  (nxm link via stdin/env)",
         "  modpack list|create|apply|default|delete|import|export <ref> ...  (BLU)",
+        "  mods loader-releases <ref> --loader bepinex|ue4ss  (BLU)",
+        "  mods loader-install <ref> --loader bepinex|ue4ss [--version <v>] [--dry-run]  (BLU)",
+        "  mods loader-uninstall <ref> --loader bepinex|ue4ss --yes [--delete-mods]  (BLU)",
         "",
         "App / shortcuts / settings:",
         "  updates check                          BlueStar update check",
@@ -318,10 +323,13 @@ pub fn known_commands() -> Vec<str> {
         "catalog events", "catalog tags", "catalog show", "catalog explore",
         "emulator options", "emulator deploy", "emulator uninstall",
         "refix show", "refix check-update", "refix releases", "refix update-outdated",
+        "refix profiles", "refix profile-create", "refix profile-activate",
+        "refix profile-import",
         "dlc list", "dlc status", "dlc install", "dlc uninstall",
         "mods list", "mods install", "mods uninstall", "mods toggle",
         "mods search", "mods communities", "mods install-online",
-        "mods manual",
+        "mods manual", "mods loader-releases",
+        "mods loader-install", "mods loader-uninstall",
         "modpack list", "modpack create", "modpack apply",
         "modpack default", "modpack delete", "modpack import",
         "modpack export",
@@ -550,7 +558,7 @@ priv fn flag_takes_value(name: str) -> bool {
         | "type" | "min-rating" | "max-rating" | "max-price-cents"
         | "max-size-mb" | "tag" | "exclude-tag" | "released"
         | "provider" | "ref" | "file-id" | "page" | "out" | "mods"
-        | "category" | "version" | "page-url" | "author" => true
+        | "category" | "version" | "page-url" | "author" | "loader" => true
         _ => false
     }
 }
@@ -2833,10 +2841,15 @@ priv fn blu_verify_outcome(
     )
 }
 
-/// `emulator options <ref>`: the three ReFix products with the
-/// active one marked from the stored option id. Community ratings
-/// are not ported yet, so votes/score report the zero-vote shape
-/// and `ratingsPorted` says so instead of inventing a ranking.
+/// `emulator options <ref>`: the three ReFix products ranked by
+/// community ratings (`community_ratings`, vía AI-1): local
+/// `emulator_ratings.json` merged with the cached weekly
+/// `community_stats.json` snapshot for the instance's app, score/
+/// recommended exactly like .NET (recommended only at 10+ total
+/// votes). Offline with neither file the ranking is the honest
+/// all-zero one and `ratingsAvailable` is false; `ratingsPorted`
+/// is true now that the service is ported. There is no vote
+/// command, matching .NET (voting is a GUI feedback prompt).
 priv fn emulator_options_outcome(
     json: bool,
     tail: Vec<str>,
@@ -2853,19 +2866,39 @@ priv fn emulator_options_outcome(
     }
     let instance = resolved.record ?? bluestar.storage.empty_instance()
     let status = emulator_status_of(context, instance)
-    let stored = std.text.ascii_lower_str(instance.emulator_id ?? "")
+    let ratings = bluestar.services.community_ratings.options_for_instance(
+        bluestar.services.community_ratings.RatingsConfig {
+            app_data: context.app_data.clone(),
+            separator: context.separator.clone(),
+            worker_base_url: .None,
+        },
+        instance.app_id,
+        instance.emulator_id.clone(),
+        instance.emulator_enabled,
+    )
     let items: Vec<str> = []
     let lines: Vec<str> = []
-    for option in bluestar.core.emulator.all_options() {
-        let is_active = stored == option.id()
-            || (stored == "refix" && instance.emulator_enabled && option is .Valve)
+    for ranked in ratings.options {
+        let option = ranked.option
+        let tenths = ranked.score_tenths()
+        let score = if tenths % 10 == 0 {
+            "${tenths / 10}"
+        } else {
+            "${tenths / 10}.${tenths % 10}"
+        }
         items.push(
-            "{\"id\":${json_string(option.id())},\"emulatorId\":\"refix\",\"name\":${json_string(option.name())},\"mode\":${json_string(option.windows_script_mode())},\"description\":${json_string(option.description())},\"isActive\":${is_active},\"isRecommended\":false,\"scorePercentage\":0,\"totalVotes\":0}",
+            "{\"id\":${json_string(option.id())},\"emulatorId\":\"refix\",\"name\":${json_string(option.name())},\"mode\":${json_string(option.windows_script_mode())},\"description\":${json_string(option.description())},\"isActive\":${ranked.is_active},\"isRecommended\":${ranked.is_recommended},\"scorePercentage\":${score},\"totalVotes\":${ranked.total()},\"positiveVotes\":${ranked.positive},\"negativeVotes\":${ranked.negative},\"lastWeekPositiveVotes\":${ranked.last_week_positive},\"lastWeekNegativeVotes\":${ranked.last_week_negative}}",
         )
-        let suffix = if is_active { "  (active)" } else { "" }
+        let suffix = ""
+        if ranked.is_active {
+            suffix = "${suffix}  (active)"
+        }
+        if ranked.is_recommended {
+            suffix = "${suffix}  (recommended)"
+        }
         lines.push("${option.id()}  ${option.name()}${suffix}")
     }
-    let data = "{\"instance\":${instance_summary_json(instance)},\"options\":[${std.text.join(items, ",")}],\"installed\":${status.emulator_installed},\"installedMode\":${json_string(status.described_mode)},\"ratingsPorted\":false}"
+    let data = "{\"instance\":${instance_summary_json(instance)},\"options\":[${std.text.join(items, ",")}],\"installed\":${status.emulator_installed},\"installedMode\":${json_string(status.described_mode)},\"ratingsPorted\":true,\"ratingsAvailable\":${ratings.ratings_available}}"
     success(json, command, data, std.text.join(lines, "\n"))
 }
 
@@ -5980,6 +6013,486 @@ priv fn mods_manual_outcome(
     browser_install_outcome(json, command, context, instance, outcome)
 }
 
+/// Loader backend from `--loader bepinex|ue4ss`, empty when absent.
+priv fn loader_backend(options: ParsedOptions) -> str {
+    std.text.ascii_lower_str((option_value(options, "loader") ?? "").trim())
+}
+
+priv fn loader_release_json(
+    release: bluestar.services.mods_online.LoaderRelease,
+) -> str {
+    "{\"tag\":${json_string(release.tag_name)},\"version\":${json_string(release.version)},\"architecture\":${json_string(release.architecture)},\"sizeBytes\":${release.size_bytes},\"publishedAt\":${json_string(release.published_at)},\"isPrerelease\":${release.is_prerelease},\"digestVerified\":${release.digest.len() == 64}}"
+}
+
+priv fn loader_outcome_json(
+    instance: bluestar.storage.GameInstanceRecord,
+    outcome: bluestar.services.host_mods.LoaderInstallOutcome,
+) -> str {
+    "{\"instance\":${instance_summary_json(instance)},\"backend\":${json_string(outcome.backend)},\"version\":${json_string(outcome.version)},\"targetDirectory\":${json_string(outcome.target_directory)},\"filesWritten\":${outcome.files_written},\"filesRemoved\":${outcome.files_removed},\"preservedFiles\":${json_string_array(outcome.preserved_files)},\"digestVerified\":${outcome.digest_verified},\"updated\":${outcome.updated}}"
+}
+
+priv fn loader_failure(
+    json: bool,
+    command: str,
+    context: Context,
+    code: str,
+    message: str,
+) -> Outcome {
+    if code == "blu_required" {
+        return blu_required_failure(json, command, context, message)
+    }
+    failure(json, command, code, message, "null")
+}
+
+/// Shared loader gate+resolve: BLU first, then the instance ref
+/// (first positional), like every mods command.
+priv fn loader_resolve(
+    json: bool,
+    command: str,
+    context: Context,
+    options: ParsedOptions,
+) -> ResolvedInstance {
+    if options.positional.len() == 0 {
+        let gated = mods_gate_and_resolve(json, command, context, "")
+        if gated.error_code == "blu_required" {
+            return gated
+        }
+        return ResolvedInstance {
+            record: .None,
+            error_code: "missing_argument",
+            error_message: "Missing instance ref.",
+            candidates: [],
+        }
+    }
+    mods_gate_and_resolve(json, command, context, options.positional[0].clone())
+}
+
+/// `mods loader-releases <ref> --loader bepinex|ue4ss [--prereleases]`
+/// (BLU): GitHub releases the loader install can pick from, with
+/// the builtin fallback when GitHub is unreachable.
+priv fn mods_loader_releases_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { http.Client } {
+    let command = "mods loader-releases"
+    let options = parse_options(tail)
+    let backend = loader_backend(options)
+    if backend.len() == 0 {
+        return failure(
+            json, command, "missing_option",
+            "mods loader-releases needs --loader bepinex|ue4ss.", "null",
+        )
+    }
+    let resolved = loader_resolve(json, command, context, options)
+    if resolved.record is .None {
+        return mods_resolved_failure(json, command, context, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let outcome = bluestar.services.host_mods.loader_releases(
+        context.blu_membership, backend, has_flag(options, "prereleases"))
+    if !outcome.ok {
+        return loader_failure(json, command, context, outcome.code, outcome.message)
+    }
+    let items: Vec<str> = []
+    let lines: Vec<str> = []
+    for release in outcome.releases {
+        items.push(loader_release_json(release))
+        lines.push("${release.version}  ${release.tag_name}  ${release.architecture}")
+    }
+    let data = "{\"instance\":${instance_summary_json(instance)},\"backend\":${json_string(outcome.backend)},\"releases\":[${std.text.join(items, ",")}] }"
+    success(json, command, data, std.text.join(lines, "\n"))
+}
+
+/// `mods loader-install <ref> --loader bepinex|ue4ss
+/// [--version <v>] [--prereleases] [--dry-run]` (BLU): installs
+/// the newest stable release (or the named version) into the
+/// game folder, preserving existing mods/config.
+priv fn mods_loader_install_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { http.Client, std.sys.Fs } {
+    let command = "mods loader-install"
+    let options = parse_options(tail)
+    let backend = loader_backend(options)
+    if backend.len() == 0 {
+        return failure(
+            json, command, "missing_option",
+            "mods loader-install needs --loader bepinex|ue4ss.", "null",
+        )
+    }
+    let resolved = loader_resolve(json, command, context, options)
+    if resolved.record is .None {
+        return mods_resolved_failure(json, command, context, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let listed = bluestar.services.host_mods.loader_releases(
+        context.blu_membership, backend, has_flag(options, "prereleases"))
+    if !listed.ok {
+        return loader_failure(json, command, context, listed.code, listed.message)
+    }
+    let wanted = (option_value(options, "version") ?? "").trim()
+    let picked: Option<bluestar.services.mods_online.LoaderRelease> = .None
+    for release in listed.releases {
+        if wanted.len() == 0 && !release.is_prerelease {
+            picked = .Some(release.clone())
+            break
+        }
+        if wanted.len() > 0
+            && (release.version == wanted || release.tag_name == wanted) {
+            picked = .Some(release.clone())
+            break
+        }
+    }
+    if picked is .None {
+        return failure(
+            json, command, "not_found",
+            "No ${backend} release matches '${wanted}'.", "null",
+        )
+    }
+    let release = picked ?? listed.releases[0].clone()
+    if has_flag(options, "dry-run") {
+        let data = "{\"dryRun\":true,\"installed\":false,\"instance\":${instance_summary_json(instance)},\"backend\":${json_string(backend)},\"release\":${loader_release_json(release)}}"
+        return success(
+            json, command, data,
+            "Dry run: would install ${backend} ${release.version} into ${instance.name}.",
+        )
+    }
+    let cache_root = match app_data_or_none(context) {
+        .Some(dir) => join_sep(context, dir, "cache")
+        .None => "cache"
+    }
+    let outcome = bluestar.services.host_mods.install_loader(
+        context.blu_membership,
+        bluestar.services.host_mods.LoaderInstallRequest {
+            backend: backend.clone(),
+            release: release.clone(),
+            install_path: instance.install_path.clone(),
+            separator: context.separator.clone(),
+            cache_root: cache_root,
+        },
+    )
+    if !outcome.ok {
+        return loader_failure(json, command, context, outcome.code, outcome.message)
+    }
+    success(
+        json, command, loader_outcome_json(instance, outcome),
+        outcome.message.clone(),
+    )
+}
+
+/// `mods loader-uninstall <ref> --loader bepinex|ue4ss --yes
+/// [--delete-mods] [--dry-run]` (BLU): removes exactly the
+/// loader manifest files; mods/config stay unless --delete-mods.
+priv fn mods_loader_uninstall_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "mods loader-uninstall"
+    let options = parse_options(tail)
+    let backend = loader_backend(options)
+    if backend.len() == 0 {
+        return failure(
+            json, command, "missing_option",
+            "mods loader-uninstall needs --loader bepinex|ue4ss.", "null",
+        )
+    }
+    let resolved = loader_resolve(json, command, context, options)
+    if resolved.record is .None {
+        return mods_resolved_failure(json, command, context, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    if has_flag(options, "dry-run") {
+        let data = "{\"dryRun\":true,\"uninstalled\":false,\"instance\":${instance_summary_json(instance)},\"backend\":${json_string(backend)}}"
+        return success(
+            json, command, data,
+            "Dry run: would uninstall ${backend} from ${instance.name}.",
+        )
+    }
+    if !has_flag(options, "yes") {
+        return confirmation_failure(
+            json, command,
+            "uninstall the ${backend} loader from '${instance.name}'",
+        )
+    }
+    let outcome = bluestar.services.host_mods.uninstall_loader(
+        context.blu_membership, backend, instance.install_path,
+        context.separator, !has_flag(options, "delete-mods"),
+    )
+    if !outcome.ok {
+        return loader_failure(json, command, context, outcome.code, outcome.message)
+    }
+    success(
+        json, command, loader_outcome_json(instance, outcome),
+        outcome.message.clone(),
+    )
+}
+
+/// ReFix profile root for this context: sibling `ReFix` of the
+/// BlueStar app-data dir, exactly where .NET puts it. Empty when
+/// there is no app-data directory to derive it from.
+priv fn refix_root_for_context(context: Context) -> str {
+    let os = if context.os_name == "Windows" {
+        bluestar.platform.TargetOs.Windows
+    } else if context.os_name == "MacOs" {
+        bluestar.platform.TargetOs.MacOs
+    } else {
+        bluestar.platform.TargetOs.Linux
+    }
+    bluestar.services.emulator_dlc.refix_profile_root(
+        os, app_data_or_none(context)) ?? ""
+}
+
+priv fn profile_json(
+    profile: bluestar.services.refix_suite.Profile,
+    active: bool,
+) -> str {
+    let steam = if profile.steam_id is .Some(id) && id.trim().len() > 0 {
+        "\"(configured)\""
+    } else {
+        "null"
+    }
+    "{\"id\":${json_string(profile.id)},\"name\":${json_string(profile.name)},\"active\":${active},\"steamId\":${steam},\"nativeSaves\":${profile.native_saves},\"importedFromSteam\":${profile.imported_from_steam},\"playtimeSeconds\":${profile.playtime_seconds},\"lastUsedUnix\":${profile.last_used_unix},\"assignedGames\":${json_string_array(profile.assigned_games)}}"
+}
+
+priv fn profile_error_outcome(
+    json: bool,
+    command: str,
+    error: bluestar.services.emulator_dlc.EmulatorDlcError,
+) -> Outcome {
+    failure(json, command, error.code, error.message, "null")
+}
+
+/// `refix profiles <ref>`: game/importable profile split, the
+/// active profile and the matching save entries. Steam ids are
+/// redacted like `refix show`.
+priv fn refix_profiles_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "refix profiles"
+    let options = parse_options(tail)
+    if options.positional.len() == 0 {
+        return failure(
+            json, command, "missing_argument",
+            "refix profiles needs an instance ref.", "null",
+        )
+    }
+    let resolved = resolve_ref_text(
+        context, std.text.join(options.positional, " "))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let root = refix_root_for_context(context)
+    if root.len() == 0 {
+        return failure(
+            json, command, "unavailable",
+            "No app data directory to derive the ReFix profile root from.",
+            "null",
+        )
+    }
+    let outcome = match (try bluestar.services.emulator_dlc.instance_profiles(
+        context.separator, root, instance)) {
+        .Ok(value) => value
+        .Err(error) => return profile_error_outcome(json, command, error)
+    }
+    let active_id = outcome.active_profile_id ?? ""
+    let game_items: Vec<str> = []
+    let lines: Vec<str> = []
+    for profile in outcome.game_profiles {
+        let active = profile.id == active_id
+        game_items.push(profile_json(profile, active))
+        lines.push("${profile.id}  ${profile.name}${if active { "  (active)" } else { "" }}")
+    }
+    let importable_items: Vec<str> = []
+    for profile in outcome.importable_profiles {
+        importable_items.push(profile_json(profile, false))
+    }
+    let save_items: Vec<str> = []
+    for entry in outcome.save_entries {
+        save_items.push(
+            "{\"label\":${json_string(entry.label)},\"livePath\":${opt_json_string(entry.live_path)},\"ownerProfileId\":${opt_json_string(entry.owner_profile_id)},\"liveSizeBytes\":${entry.live_size_bytes},\"snapshotProfileIds\":${json_string_array(entry.profile_ids_with_snapshot)},\"hasNativePcSnapshot\":${entry.has_native_pc_snapshot}}")
+    }
+    let data = "{\"instance\":${instance_summary_json(instance)},\"root\":${json_string(outcome.root)},\"activeProfileId\":${opt_json_string(outcome.active_profile_id)},\"gameProfiles\":[${std.text.join(game_items, ",")}],\"importableProfiles\":[${std.text.join(importable_items, ",")}],\"saveEntries\":[${std.text.join(save_items, ",")}] }"
+    success(
+        json, command, data,
+        if lines.len() > 0 {
+            std.text.join(lines, "\n")
+        } else {
+            "No ReFix profiles for ${instance.name}."
+        },
+    )
+}
+
+/// `refix profile-create --name <name> [--dry-run]`: creates a
+/// profile under the ReFix root. Entropy derives from the wall
+/// clock and name (the service re-derives on collision and never
+/// overwrites); the id is an identifier, not a secret.
+priv fn refix_profile_create_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs, std.sys.Clock } {
+    let command = "refix profile-create"
+    let options = parse_options(tail)
+    let name = (option_value(options, "name") ?? "").trim()
+    if name.len() == 0 {
+        return failure(
+            json, command, "missing_option",
+            "refix profile-create needs --name <name>.", "null",
+        )
+    }
+    let root = refix_root_for_context(context)
+    if root.len() == 0 {
+        return failure(
+            json, command, "unavailable",
+            "No app data directory to derive the ReFix profile root from.",
+            "null",
+        )
+    }
+    if has_flag(options, "dry-run") {
+        let data = "{\"dryRun\":true,\"created\":false,\"root\":${json_string(root)},\"name\":${json_string(name)}}"
+        return success(
+            json, command, data,
+            "Dry run: would create ReFix profile '${name}' under ${root}.",
+        )
+    }
+    let stamp = std.sys.Clock.wall().ns
+    let entropy: Vec<u8> = []
+    for i in 0..16 {
+        let shift = ((i % 8) * 8).to_i64()
+        let byte = ((stamp >> shift) & 255).to_u8()
+        let name_byte = if name.len() > 0 {
+            name.byte(i % name.len())
+        } else {
+            0
+        }
+        entropy.push(byte ^ name_byte ^ i.to_u8())
+    }
+    let now_unix = if context.now_unix > 0 {
+        context.now_unix.to_u64()
+    } else {
+        0
+    }
+    let profile = match (try bluestar.services.emulator_dlc.create_profile(
+        context.separator, root, name, .None, entropy, now_unix)) {
+        .Ok(value) => value
+        .Err(error) => return profile_error_outcome(json, command, error)
+    }
+    let data = "{\"created\":true,\"root\":${json_string(root)},\"profile\":${profile_json(profile, false)}}"
+    success(
+        json, command, data,
+        "Created ReFix profile '${profile.name}' (${profile.id}).",
+    )
+}
+
+/// `refix profile-activate <ref> <profileId> [--dry-run]`:
+/// transactional save swap to the target profile.
+priv fn refix_profile_activate_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "refix profile-activate"
+    let options = parse_options(tail)
+    if options.positional.len() < 2 {
+        return failure(
+            json, command, "missing_argument",
+            "refix profile-activate needs <ref> and a profile id.", "null",
+        )
+    }
+    let profile_id = options.positional[options.positional.len() - 1].clone()
+    let resolved = resolve_ref_text(context, mods_ref_text(options))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let root = refix_root_for_context(context)
+    if root.len() == 0 {
+        return failure(
+            json, command, "unavailable",
+            "No app data directory to derive the ReFix profile root from.",
+            "null",
+        )
+    }
+    if has_flag(options, "dry-run") {
+        let data = "{\"dryRun\":true,\"activated\":false,\"instance\":${instance_summary_json(instance)},\"profileId\":${json_string(profile_id)}}"
+        return success(
+            json, command, data,
+            "Dry run: would activate profile '${profile_id}' for ${instance.name}.",
+        )
+    }
+    let now_unix = if context.now_unix > 0 {
+        context.now_unix.to_u64()
+    } else {
+        0
+    }
+    let outcome = match (try bluestar.services.emulator_dlc
+        .activate_profile_for_instance(
+            context.separator, root, instance, profile_id, now_unix)) {
+        .Ok(value) => value
+        .Err(error) => return profile_error_outcome(json, command, error)
+    }
+    let data = "{\"activated\":true,\"instance\":${instance_summary_json(instance)},\"profileId\":${json_string(outcome.profile_id)},\"exeKeys\":${json_string_array(outcome.exe_keys)},\"swappedLabels\":${json_string_array(outcome.swapped_labels)},\"alreadyActiveLabels\":${json_string_array(outcome.already_active_labels)}}"
+    success(
+        json, command, data,
+        "Profile '${outcome.profile_id}' active for ${instance.name} (${outcome.swapped_labels.len()} save label(s) swapped).",
+    )
+}
+
+/// `refix profile-import <ref> <profileId> [--dry-run]`: assigns
+/// an existing profile to the instance's exe keys.
+priv fn refix_profile_import_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "refix profile-import"
+    let options = parse_options(tail)
+    if options.positional.len() < 2 {
+        return failure(
+            json, command, "missing_argument",
+            "refix profile-import needs <ref> and a profile id.", "null",
+        )
+    }
+    let profile_id = options.positional[options.positional.len() - 1].clone()
+    let resolved = resolve_ref_text(context, mods_ref_text(options))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let root = refix_root_for_context(context)
+    if root.len() == 0 {
+        return failure(
+            json, command, "unavailable",
+            "No app data directory to derive the ReFix profile root from.",
+            "null",
+        )
+    }
+    if has_flag(options, "dry-run") {
+        let data = "{\"dryRun\":true,\"imported\":false,\"instance\":${instance_summary_json(instance)},\"profileId\":${json_string(profile_id)}}"
+        return success(
+            json, command, data,
+            "Dry run: would import profile '${profile_id}' for ${instance.name}.",
+        )
+    }
+    let keys = match (try bluestar.services.emulator_dlc
+        .import_profile_for_instance(
+            context.separator, root, instance, profile_id)) {
+        .Ok(value) => value
+        .Err(error) => return profile_error_outcome(json, command, error)
+    }
+    let data = "{\"imported\":true,\"instance\":${instance_summary_json(instance)},\"profileId\":${json_string(profile_id)},\"exeKeys\":${json_string_array(keys)}}"
+    success(
+        json, command, data,
+        "Profile '${profile_id}' imported for ${instance.name}.",
+    )
+}
+
 priv fn modpacks_root(
     context: Context,
     instance: bluestar.storage.GameInstanceRecord,
@@ -6650,6 +7163,13 @@ needs {
                     "refix update-outdated" => return refix_update_outdated_outcome(json, tail, context)
                     "mods install-online" => return mods_install_online_outcome(json, tail, context)
                     "mods manual" => return mods_manual_outcome(json, tail, context)
+                    "mods loader-releases" => return mods_loader_releases_outcome(json, tail, context)
+                    "mods loader-install" => return mods_loader_install_outcome(json, tail, context)
+                    "mods loader-uninstall" => return mods_loader_uninstall_outcome(json, tail, context)
+                    "refix profiles" => return refix_profiles_outcome(json, tail, context)
+                    "refix profile-create" => return refix_profile_create_outcome(json, tail, context)
+                    "refix profile-activate" => return refix_profile_activate_outcome(json, tail, context)
+                    "refix profile-import" => return refix_profile_import_outcome(json, tail, context)
                     "modpack list" => return modpack_list_outcome(json, tail, context)
                     "modpack create" => return modpack_create_outcome(json, tail, context)
                     "modpack apply" => return modpack_action_outcome(json, "apply", tail, context)
@@ -6773,7 +7293,7 @@ test "help lists every group" {
     let json = dispatch_test(["--help", "--json"], test_context())
     assert json.exit_code == 0
     assert json.stdout.starts_with("{\"ok\":true,\"command\":\"help\",\"data\":{\"usage\":[")
-    assert known_commands().len() == 65
+    assert known_commands().len() == 72
 }
 
 test "updates install requires confirmation, dry-run stays honest" {
@@ -7370,12 +7890,60 @@ test "emulator options mark the stored option active" {
     // enabled, which is the valve product.
     assert json.stdout.contains("\"mode\":\"valve\"")
     assert json.stdout.contains("\"isActive\":true")
-    assert json.stdout.contains("\"ratingsPorted\":false")
+    assert json.stdout.contains("\"ratingsPorted\":true")
+    // No ratings files in the empty MemFs: honest all-zero
+    // ranking, Mixed first on the tie-break, none recommended.
+    assert json.stdout.contains("\"ratingsAvailable\":false")
+    assert json.stdout.contains("\"scorePercentage\":0,\"totalVotes\":0")
+    assert !json.stdout.contains("\"isRecommended\":true")
     let human = dispatch_test(["emulator", "options", "Fixture Ready"], context)
     assert human.stdout.contains("refix_valve  ReFix Online Legacy (Steam Spacewar)  (active)")
     let missing = dispatch_test(["emulator", "options", "Nope", "--json"], context)
     assert missing.exit_code == 3
     assert missing.stderr.contains("\"code\":\"instance_not_found\"")
+}
+
+test "emulator options rank from local ratings and snapshot" {
+    let context = fixture_context()?
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi, bluestar.services.prereq_host.NoPrereqProbe,
+    } {
+        std.sys.Fs.make_dir_all("/home/fixture/.config/BlueStar")?
+        std.sys.write_text(
+            "/home/fixture/.config/BlueStar/emulator_ratings.json",
+            "{\"999001_refix_goldberg\": {\"positive\": 8, \"negative\": 2}}",
+        )?
+        std.sys.write_text(
+            "/home/fixture/.config/BlueStar/community_stats.json",
+            "{\"generatedAtUtc\": \"2027-01-01T00:00:00Z\", \"emulatorRatings\": {\"999001_refix_goldberg\": {\"positive\": 18, \"negative\": 2, \"lastWeekPositive\": 3, \"lastWeekNegative\": 1}, \"999001_refix_valve\": {\"positive\": 9, \"negative\": 1}}}",
+        )?
+        let json = dispatch(
+            ["emulator", "options", "Fixture Ready", "--json"], context)
+        assert json.exit_code == 0
+        assert json.stdout.contains("\"ratingsPorted\":true")
+        assert json.stdout.contains("\"ratingsAvailable\":true")
+        // Snapshot merge wins the max: 18/20 = 90%, recommended.
+        assert json.stdout.contains(
+            "\"id\":\"refix_goldberg\"")
+        assert json.stdout.contains("\"isRecommended\":true")
+        assert json.stdout.contains(
+            "\"scorePercentage\":90,\"totalVotes\":20,\"positiveVotes\":18,\"negativeVotes\":2,\"lastWeekPositiveVotes\":3,\"lastWeekNegativeVotes\":1")
+        // Mixed ranks before Legacy (90% tie, more positives).
+        let goldberg_at = json.stdout.find("refix_goldberg") ?? 0
+        let valve_at = json.stdout.find("refix_valve") ?? 0
+        assert goldberg_at < valve_at
+        let human = dispatch(
+            ["emulator", "options", "Fixture Ready"], context)
+        assert human.stdout.contains(
+            "refix_goldberg  ReFix Mixed (LAN + Online)  (recommended)")
+        assert human.stdout.contains(
+            "refix_valve  ReFix Online Legacy (Steam Spacewar)  (active)")
+    }
 }
 
 test "emulator deploy previews without payload and refuses honestly" {
@@ -8185,4 +8753,59 @@ test "repl tokenizer handles quotes and escapes" {
     assert words[4] == "a b"
     assert words[5] == "c d"
     assert tokenize_repl_line("  ").len() == 0
+}
+
+test "loader and refix profile surfaces gate and round-trip" {
+    provide {
+        std.sys.MemFs,
+        http.Client.Stub(.empty()),
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi,
+        bluestar.services.prereq_host.NoPrereqProbe,
+    } {
+        std.sys.Fs.make_dir_all("/games/slice")?
+        // Loader surface is BLU-gated before anything else.
+        let gated = dispatch(
+            ["mods", "loader-install", "Slice Game", "--loader", "bepinex", "--json"],
+            slice10_context(),
+        )
+        assert gated.exit_code == 1
+        assert gated.stderr.contains("\"code\":\"blu_required\"")
+        // With BLU, releases fall back to the builtin list offline
+        // and install previews without touching the game folder.
+        let releases = dispatch(
+            ["mods", "loader-releases", "Slice Game", "--loader", "ue4ss", "--json"],
+            active_blu_context(),
+        )
+        assert releases.exit_code == 0
+        assert releases.stdout.contains("\"backend\":\"ue4ss\"")
+        let preview = dispatch(
+            ["mods", "loader-install", "Slice Game", "--loader", "bepinex",
+             "--dry-run", "--json"],
+            active_blu_context(),
+        )
+        assert preview.exit_code == 0
+        assert preview.stdout.contains("\"dryRun\":true")
+        let refused = dispatch(
+            ["mods", "loader-uninstall", "Slice Game", "--loader", "bepinex", "--json"],
+            active_blu_context(),
+        )
+        assert refused.exit_code == 2
+        // ReFix profiles: create, list, activate preview.
+        let created = dispatch(
+            ["refix", "profile-create", "--name", "AI Profile", "--json"],
+            slice10_context(),
+        )
+        assert created.exit_code == 0
+        assert created.stdout.contains("\"created\":true")
+        assert created.stdout.contains("AI Profile")
+        let listed = dispatch(
+            ["refix", "profiles", "Slice Game", "--json"],
+            slice10_context(),
+        )
+        assert listed.exit_code == 0
+        assert listed.stdout.contains("\"root\":\"/home/valen/.config/ReFix\"")
+    }
 }

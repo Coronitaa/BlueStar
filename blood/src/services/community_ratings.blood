@@ -1,0 +1,1630 @@
+/// Community emulator ratings, ported from
+/// `BlueStar.Infrastructure/Emulators/EmulatorRatingService.cs`
+/// (interface `IEmulatorRatingService.cs`, snapshot model
+/// `CommunityStatsSnapshot.cs`). This is the service behind the
+/// GUI's ranked ReFix options and its works/doesn't-work feedback
+/// prompt; the .NET CLI only reads it (`emulator options`) and has
+/// no vote command, so Blood adds none either.
+///
+/// Contract mirrored from .NET:
+/// - Three options (`refix_valve`, `refix_goldberg`,
+///   `refix_goldberg_offline`), keyed `"<appId>_<optionId>"` in
+///   `<appData>/emulator_ratings.json` as
+///   `{positive, negative, lastWeekPositive, lastWeekNegative,
+///   versions: {"<version>": {positive, negative}}}` and in the
+///   weekly snapshot `<appData>/community_stats.json` under
+///   `emulatorRatings` (same counts, no `versions`). Reading
+///   options merges the snapshot for that app over the local file:
+///   positive/negative take the max, last-week counts come from
+///   the snapshot, and `versions` are dropped by the merge (the
+///   .NET `AddOrUpdate` builds a fresh record without them). The
+///   snapshot file itself is maintained by the catalog snapshot
+///   sync (`fresh_install.ensure_community_stats`); this service
+///   never fetches ratings live, exactly like .NET, whose only
+///   ratings read path is that cached snapshot.
+/// - Ranking: score percentage descending, then positive votes,
+///   then total votes, then `refix_goldberg` wins ties (stable
+///   otherwise, so an all-zero app ranks Mixed, Legacy, Offline).
+///   The top option is `isRecommended` only with at least 10
+///   total votes. Score is `positive / total * 100`, 0 with no
+///   votes. Quirk kept: the valve option never carries last-week
+///   counts in .NET (only Mixed and LAN Offline are populated).
+/// - Voting records locally first (incrementing the aggregate and,
+///   when a version is given, the per-version counts; the version
+///   is trimmed and stripped of leading `v`/`V`), persists both
+///   JSON files, then best-effort POSTs
+///   `{"appId":N,"optionId":"...","isPositive":bool,
+///   "emulatorVersion":"..."|null}` to `<workerBase>/vote` with a
+///   5 s timeout. The base comes from `BLUESTAR_RATINGS_URL` when
+///   set, else the bundled `emulatorRatingsUrl`; a set-but-blank
+///   or invalid env value means no remote vote and no fallback
+///   (the `??` in .NET), resolved by the entry point through
+///   `resolve_worker_base_url`. Remote votes dedupe for 24 h per
+///   `(appId, optionId, version)` in memory, and a persisted
+///   circuit breaker (`worker_circuit_state.json`, scope
+///   `ratings`, shared with the other Worker scopes) stops posts
+///   after quota exhaustion (429, or 500/503 naming kv/quota/
+///   limit: `Retry-After` clamped to [5 min, 24 h], else until
+///   next UTC midnight + 5 min), other 5xx (30 min) or a
+///   transport failure (15 min). The local vote always counts,
+///   whatever the remote outcome.
+/// - `user_votes.json` flags `"<appId>_<gameVersion>_<optionId>
+///   _<emulatorVersion>"` once the feedback prompt was answered
+///   or dismissed; presence of the key is what counts.
+/// - The community verdict aggregates every key for the app:
+///   versioned counts for the (at most 5) recent versions when
+///   any versioned data or a recent-version list exists, else the
+///   aggregate; strict majority decides Works/DoesNotWork, ties
+///   and no data are Unknown. The three `ResetRatings*` methods
+///   are no-ops in .NET and stay no-ops here (not ported as
+///   functions: nothing calls them).
+///
+/// Deliberate Blood differences, all fail-closed: the worker base
+/// must be HTTPS (loopback HTTP allowed for a local dev worker)
+/// and is never printed, logged or put in argv — it is a bundled
+/// secret, so errors name no URL; redirects are pinned to zero
+/// hops so a redirect cannot carry the vote elsewhere; the quota
+/// backoff uses the minimum jitter (+5 min past midnight) instead
+/// of .NET's random 0-20 min, since the executor takes no RNG
+/// here; file writes are atomic (temp + rename) where .NET wrote
+/// in place. Offline honesty: with no local file and no snapshot
+/// the options still rank (all zero, none recommended) and
+/// `ratings_available` is false instead of inventing votes.
+namespace bluestar.services.community_ratings
+
+/// Vote counts for one `"<appId>_<optionId>"` key
+/// (`RatingData` in .NET; `versions` is empty for snapshot data).
+pub struct RatingCounts {
+    pub positive: i64 = 0
+    pub negative: i64 = 0
+    pub last_week_positive: i64 = 0
+    pub last_week_negative: i64 = 0
+    pub versions: Vec<VersionCounts> = []
+}
+
+/// Per-emulator-version counts (`VersionVoteData`).
+pub struct VersionCounts {
+    pub version: str
+    pub positive: i64 = 0
+    pub negative: i64 = 0
+}
+
+/// One stored ratings entry, key verbatim from the JSON file.
+pub struct RatingEntry {
+    pub key: str
+    pub counts: RatingCounts
+}
+
+/// In-memory ratings state: the local file plus the user-vote
+/// flags, with which sources actually loaded so callers can tell
+/// real zeros from no data at all.
+pub struct RatingsStore {
+    pub entries: Vec<RatingEntry> = []
+    pub user_votes: Vec<str> = []
+    pub local_loaded: bool = false
+    pub user_votes_loaded: bool = false
+    pub snapshot_loaded: bool = false
+}
+
+/// Everything the service needs, resolved by the entry point:
+/// `app_data` is `None` when there is no app-data directory (the
+/// honest offline shape: no cache, no persistence, no remote
+/// dedupe state file), `worker_base_url` the already-resolved
+/// endpoint (`resolve_worker_base_url`), a secret that only ever
+/// reaches the HTTP transport.
+pub struct RatingsConfig {
+    pub app_data: Option<str> = .None
+    pub separator: str = "/"
+    pub worker_base_url: Option<str> = .None
+}
+
+/// Remote-vote dedupe the host keeps across calls (the .NET
+/// singleton's `_remoteVoteTimestamps`, in memory only).
+pub struct RatingsState {
+    pub remote_vote_unix: Vec<(str, i64)> = []
+}
+
+/// Tri-state community verdict (`CommunityEmulatorVerdict`).
+@derive(Copy, Eq, Show)
+pub enum CommunityVerdict {
+    Unknown
+    Works
+    DoesNotWork
+}
+
+/// One ranked option with its community counts
+/// (`EmulatorOptionInfo` minus the static text, which lives on
+/// `bluestar.core.emulator.EmulatorOption`).
+pub struct RankedOption {
+    pub option: bluestar.core.emulator.EmulatorOption
+    pub positive: i64 = 0
+    pub negative: i64 = 0
+    pub last_week_positive: i64 = 0
+    pub last_week_negative: i64 = 0
+    pub is_active: bool = false
+    pub is_recommended: bool = false
+}
+
+/// Total votes (`TotalVotes`).
+pub fn RankedOption.total(ranked: RankedOption) -> i64 {
+    ranked.positive + ranked.negative
+}
+
+/// True at the 10-vote score threshold (`HasEnoughVotesForScore`,
+/// also the recommended gate).
+pub fn RankedOption.has_enough_votes(ranked: RankedOption) -> bool {
+    ranked.total() >= 10
+}
+
+/// Score percentage in tenths (667 = 66.7%), rounded half-to-even
+/// like .NET `Math.Round(score, 1)`; 0 with no votes.
+pub fn RankedOption.score_tenths(ranked: RankedOption) -> i64 {
+    let total = ranked.total()
+    if total <= 0 {
+        return 0
+    }
+    round_div(ranked.positive * 1000, total)
+}
+
+/// Last-week total (`LastWeekTotalVotes`).
+pub fn RankedOption.last_week_total(ranked: RankedOption) -> i64 {
+    ranked.last_week_positive + ranked.last_week_negative
+}
+
+/// True when a last-week trend exists (`HasLastWeekTrend`).
+pub fn RankedOption.has_last_week_trend(ranked: RankedOption) -> bool {
+    ranked.last_week_total() > 0
+}
+
+/// Majority side's last-week percentage, whole points rounded
+/// half-to-even (`LastWeekMajorityPercent`); ties count as
+/// positive-majority, like .NET.
+pub fn RankedOption.last_week_majority_percent(ranked: RankedOption) -> i64 {
+    let total = ranked.last_week_total()
+    if total <= 0 {
+        return 0
+    }
+    let majority = if ranked.last_week_positive >= ranked.last_week_negative {
+        ranked.last_week_positive
+    } else {
+        ranked.last_week_negative
+    }
+    round_div(majority * 100, total)
+}
+
+/// Ranked options plus source honesty: `ratings_available` is
+/// true only when the local file or the snapshot actually
+/// loaded, so an all-zero ranking offline is never dressed up
+/// as community data.
+pub struct OptionsResult {
+    pub options: Vec<RankedOption> = []
+    pub ratings_available: bool = false
+    pub local_loaded: bool = false
+    pub snapshot_loaded: bool = false
+}
+
+/// What happened to the remote half of a vote. The local half
+/// always records; .NET returns true regardless and only logs
+/// the remote outcome, Blood returns it for the caller/tests.
+@derive(Copy, Eq, Show)
+pub enum RemoteVote {
+    /// No worker base configured (or no app-data directory).
+    NotConfigured
+    /// Circuit breaker open; nothing was posted.
+    CircuitOpen
+    /// Same (app, option, version) already posted within 24 h.
+    Cooldown
+    /// Worker answered 2xx.
+    Synced
+    /// Quota exhaustion; circuit tripped until the backoff ends.
+    FailedQuota
+    /// Other 5xx; circuit tripped for 30 min.
+    FailedServer
+    /// Non-2xx below 500; no circuit trip, like .NET.
+    FailedRejected
+    /// Transport failure/timeout; circuit tripped for 15 min.
+    FailedOffline
+}
+
+/// Outcome of `submit_vote`: local counts after the vote plus
+/// the remote result.
+pub struct VoteOutcome {
+    pub positive: i64 = 0
+    pub negative: i64 = 0
+    pub remote: RemoteVote = .NotConfigured
+}
+
+/// Circuit-breaker scope for ratings votes, as in .NET.
+pub const CIRCUIT_SCOPE: str = "ratings"
+
+/// Remote vote timeout (5 s in .NET).
+pub const VOTE_TIMEOUT_MS: u64 = 5000
+
+/// Reply cap for the vote POST; .NET buffered unbounded, the
+/// worker reply is a small JSON object.
+pub const VOTE_MAX_REPLY_BYTES: u64 = 65536
+
+priv const REMOTE_COOLDOWN_SECONDS: i64 = 24 * 3600
+
+/// Resolves the worker base: env when set (even blank/invalid,
+/// which means no endpoint and no bundled fallback, mirroring
+/// the `??` chain), else bundled. Trims whitespace and trailing
+/// slashes like .NET, then requires HTTPS (loopback HTTP for a
+/// local dev worker) with no userinfo, whitespace or backslash:
+/// the base is a bundled secret and must never be downgraded or
+/// redirected. The value is never logged by this module.
+pub fn resolve_worker_base_url(
+    env_value: Option<str>,
+    bundled_value: Option<str>,
+) -> Option<str> {
+    let raw = match env_value {
+        .Some(value) => value.clone()
+        .None => match bundled_value {
+            .Some(value) => value.clone()
+            .None => return .None
+        }
+    }
+    let trimmed = raw.trim()
+    while trimmed.ends_with("/") && trimmed.len() > 0 {
+        trimmed = trimmed[0..trimmed.len() - 1].clone()
+    }
+    if trimmed.len() == 0
+        || !bluestar.downloads.transport.direct_url_allowed(trimmed) {
+        return .None
+    }
+    for i in 0..trimmed.len() {
+        let byte = trimmed.byte(i)
+        if byte <= 32 || byte == 127 || byte == 92 {
+            return .None
+        }
+    }
+    let scheme_end = if trimmed.starts_with("https://") { 8 } else { 7 }
+    let rest = trimmed[scheme_end..trimmed.len()]
+    let host_end = rest.len()
+    for i in 0..rest.len() {
+        let byte = rest.byte(i)
+        if byte == 47 || byte == 63 || byte == 35 {
+            host_end = i
+            break
+        }
+    }
+    let host = rest[0..host_end]
+    if host.len() == 0 || host.contains("@") {
+        return .None
+    }
+    .Some(trimmed.clone())
+}
+
+/// Normalizes an emulator version for keying: trimmed, leading
+/// `v`/`V` stripped (all of them, like `TrimStart('v', 'V')`);
+/// blank becomes `None`.
+pub fn normalize_version(version: Option<str>) -> Option<str> {
+    let text = match version {
+        .Some(value) => value.trim().clone()
+        .None => return .None
+    }
+    if text.len() == 0 {
+        return .None
+    }
+    let start: u64 = 0
+    while start < text.len()
+        && (text.byte(start) == 118 || text.byte(start) == 86) {
+        start += 1
+    }
+    .Some(text[start..text.len()].clone())
+}
+
+priv fn round_div(numerator: i64, denominator: i64) -> i64 {
+    // Half-to-even on non-negative inputs (counts are clamped
+    // non-negative at parse time).
+    let quotient = numerator / denominator
+    let remainder = numerator % denominator
+    let doubled = remainder * 2
+    if doubled > denominator
+        || (doubled == denominator && quotient % 2 != 0) {
+        return quotient + 1
+    }
+    quotient
+}
+
+priv fn join(separator: str, root: str, leaf: str) -> str {
+    if root.len() == 0 {
+        return leaf.clone()
+    }
+    if root.ends_with(separator) {
+        return "${root}${leaf}"
+    }
+    "${root}${separator}${leaf}"
+}
+
+priv fn config_path(config: RatingsConfig, leaf: str) -> Option<str> {
+    match config.app_data {
+        .Some(root) => .Some(join(config.separator, root, leaf))
+        .None => .None
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let read: Option<str> = try { std.sys.Fs.read_text(path)? }
+    read
+}
+
+priv fn write_text_atomic(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let tmp = "${path}.tmp"
+    let written = match (try std.sys.Fs.write(tmp, std.bytes.of_str(text))) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    if !written {
+        return false
+    }
+    match (try std.sys.Fs.rename(tmp, path)) {
+        .Ok(_) => true
+        .Err(_) => {
+            let _ = try std.sys.Fs.remove(path)
+            match (try std.sys.Fs.rename(tmp, path)) {
+                .Ok(_) => true
+                .Err(_) => {
+                    let _ = try std.sys.Fs.remove(tmp)
+                    false
+                }
+            }
+        }
+    }
+}
+
+priv fn json_escape(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == 34 {
+            out = "${out}\\\""
+        } else if byte == 92 {
+            out = "${out}\\\\"
+        } else if byte == 10 {
+            out = "${out}\\n"
+        } else if byte == 13 {
+            out = "${out}\\r"
+        } else if byte == 9 {
+            out = "${out}\\t"
+        } else if byte < 32 {
+            let hex = "0123456789abcdef"
+            out = "${out}\\u00${hex[(byte / 16).to_u64()..(byte / 16).to_u64() + 1]}${hex[(byte % 16).to_u64()..(byte % 16).to_u64() + 1]}"
+        } else if byte < 128 {
+            out.push_byte(byte & 127)
+        } else {
+            out = "${out}${text[i..i + 1]}"
+        }
+    }
+    move out
+}
+
+priv fn json_string(text: str) -> str {
+    "\"${json_escape(text)}\""
+}
+
+// ---------------------------------------------------------------------
+// Tolerant JSON navigation (ratings files are machine-written, but a
+// corrupt or hand-edited file must degrade to "no data", never crash
+// or invent counts)
+// ---------------------------------------------------------------------
+
+priv struct JsonPair {
+    pub key: str
+    pub value: JsonValue
+}
+
+priv enum JsonValue {
+    Null
+    Bool(bool)
+    Num(i64)
+    Str(str)
+    Arr(Vec<JsonValue>)
+    Obj(Vec<JsonPair>)
+}
+
+priv fn parse_json(text: str) -> JsonValue {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    parse_value(mut cursor)
+}
+
+priv fn parse_value(mut cursor: std.json.Cursor) -> JsonValue {
+    let kind = match (try cursor.kind()) {
+        .Ok(value) => value
+        .Err(_) => return .Null
+    }
+    match kind {
+        .Null => .Null
+        .Bool => match (try cursor.as_bool()) {
+            .Ok(flag) => .Bool(flag)
+            .Err(_) => .Null
+        }
+        .Number => match (try cursor.as_i64()) {
+            .Ok(n) => .Num(n)
+            .Err(_) => .Null
+        }
+        .Str => match (try cursor.as_str()) {
+            .Ok(text) => .Str(text)
+            .Err(_) => .Null
+        }
+        .Array => {
+            let items: Vec<JsonValue> = []
+            loop {
+                let elem = match (try cursor.next_elem()) {
+                    .Ok(value) => value
+                    .Err(_) => break
+                }
+                if elem is .None {
+                    break
+                }
+                if elem is .Some(found) {
+                    let item = found
+                    items.push(parse_value(mut item))
+                }
+            }
+            .Arr(items)
+        }
+        .Object => {
+            let fields: Vec<JsonPair> = []
+            loop {
+                let entry = match (try cursor.next_field()) {
+                    .Ok(value) => value
+                    .Err(_) => break
+                }
+                if entry is .None {
+                    break
+                }
+                if entry is .Some(pair) {
+                    let key = match (try pair.key_str()) {
+                        .Ok(value) => value
+                        .Err(_) => ""
+                    }
+                    let inner = pair.value
+                    fields.push(JsonPair {
+                        key: key,
+                        value: parse_value(mut inner),
+                    })
+                }
+            }
+            .Obj(fields)
+        }
+    }
+}
+
+priv fn child(value: JsonValue, key: str) -> Option<JsonValue> {
+    if value is .Obj(fields) {
+        for field in fields {
+            if field.key == key {
+                return .Some(field.value.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// One count field: JSON integer only, clamped to the .NET `int`
+/// range and never negative (a negative count in the file is
+/// corruption, and ranking math assumes non-negative).
+priv fn count_field(value: JsonValue, key: str) -> i64 {
+    let found = child(value, key)
+    if found is .Some(.Num(n)) {
+        if n < 0 {
+            return 0
+        }
+        if n > 2147483647 {
+            return 2147483647
+        }
+        return n
+    }
+    0
+}
+
+priv fn counts_of(value: JsonValue, with_versions: bool) -> RatingCounts {
+    let counts = RatingCounts {
+        positive: count_field(value, "positive"),
+        negative: count_field(value, "negative"),
+        last_week_positive: count_field(value, "lastWeekPositive"),
+        last_week_negative: count_field(value, "lastWeekNegative"),
+        versions: [],
+    }
+    if with_versions {
+        let versions = child(value, "versions")
+        if versions is .Some(.Obj(fields)) {
+            for field in fields {
+                counts.versions.push(VersionCounts {
+                    version: field.key.clone(),
+                    positive: count_field(field.value, "positive"),
+                    negative: count_field(field.value, "negative"),
+                })
+            }
+        }
+    }
+    move counts
+}
+
+/// Parses `emulator_ratings.json` content. `None` when the root
+/// is not an object (missing/corrupt file reads as no local
+/// data, like .NET's catch-and-continue load).
+pub fn parse_local_ratings(text: str) -> Option<Vec<RatingEntry>> {
+    let root = parse_json(text)
+    if root is .Obj(fields) {
+        let entries: Vec<RatingEntry> = []
+        for field in fields {
+            if field.value is .Obj(_) {
+                entries.push(RatingEntry {
+                    key: field.key.clone(),
+                    counts: counts_of(field.value, true),
+                })
+            }
+        }
+        return .Some(entries)
+    }
+    .None
+}
+
+/// Parses `user_votes.json` content: the keys, whatever boolean
+/// they carry (`.NET HasUserVoted` is a `ContainsKey` check).
+pub fn parse_user_votes(text: str) -> Option<Vec<str>> {
+    let root = parse_json(text)
+    if root is .Obj(fields) {
+        let keys: Vec<str> = []
+        for field in fields {
+            keys.push(field.key.clone())
+        }
+        return .Some(keys)
+    }
+    .None
+}
+
+/// Parses the snapshot's `emulatorRatings` object. `None` when
+/// the snapshot has no such object.
+pub fn parse_snapshot_ratings(text: str) -> Option<Vec<RatingEntry>> {
+    let root = parse_json(text)
+    let ratings = child(root, "emulatorRatings")
+    if ratings is .Some(.Obj(fields)) {
+        let entries: Vec<RatingEntry> = []
+        for field in fields {
+            if field.value is .Obj(_) {
+                entries.push(RatingEntry {
+                    key: field.key.clone(),
+                    counts: counts_of(field.value, false),
+                })
+            }
+        }
+        return .Some(entries)
+    }
+    .None
+}
+
+priv fn find_entry(store: RatingsStore, key: str) -> Option<RatingCounts> {
+    let wanted = std.text.ascii_lower_str(key)
+    for entry in store.entries {
+        if std.text.ascii_lower_str(entry.key) == wanted {
+            return .Some(entry.counts.clone())
+        }
+    }
+    .None
+}
+
+priv fn upsert_entry(mut store: RatingsStore, key: str, counts: RatingCounts) {
+    let wanted = std.text.ascii_lower_str(key)
+    for i in 0..store.entries.len() {
+        if std.text.ascii_lower_str(store.entries[i].key) == wanted {
+            let held = store.entries[i].clone()
+            held.counts = counts.clone()
+            store.entries[i] = held
+            return
+        }
+    }
+    store.entries.push(RatingEntry { key: key.clone(), counts: counts.clone() })
+}
+
+/// Loads the local ratings and user-vote flags from app-data.
+/// Missing or corrupt files load as empty with the matching
+/// `*_loaded` flag false; no app-data directory loads nothing.
+pub fn load_store(config: RatingsConfig) -> RatingsStore needs { std.sys.Fs } {
+    let store = RatingsStore {}
+    if config_path(config, "emulator_ratings.json") is .Some(path) {
+        if read_text_opt(path) is .Some(text) {
+            if parse_local_ratings(text) is .Some(entries) {
+                store.entries = entries
+                store.local_loaded = true
+            }
+        }
+    }
+    if config_path(config, "user_votes.json") is .Some(path) {
+        if read_text_opt(path) is .Some(text) {
+            if parse_user_votes(text) is .Some(keys) {
+                store.user_votes = keys
+                store.user_votes_loaded = true
+            }
+        }
+    }
+    move store
+}
+
+/// Merges the cached weekly snapshot into the store for one app
+/// (`FetchRemoteRatingsAsync`): keys are matched by the
+/// `"<appId>_"` prefix, counts take the max, last-week counts
+/// come from the snapshot and per-version counts are dropped,
+/// exactly as the .NET merge builds its replacement record.
+/// Returns true when a snapshot with ratings was read.
+pub fn apply_snapshot(
+    config: RatingsConfig,
+    mut store: RatingsStore,
+    app_id: u64,
+) -> bool needs { std.sys.Fs } {
+    if app_id == 0 {
+        return false
+    }
+    let path = match config_path(config, "community_stats.json") {
+        .Some(value) => value
+        .None => return false
+    }
+    let text = match read_text_opt(path) {
+        .Some(value) => value
+        .None => return false
+    }
+    let snapshot = match parse_snapshot_ratings(text) {
+        .Some(entries) => entries
+        .None => return false
+    }
+    store.snapshot_loaded = true
+    if snapshot.len() == 0 {
+        return true
+    }
+    let prefix = std.text.ascii_lower_str("${app_id}_")
+    for entry in snapshot {
+        if !std.text.ascii_lower_str(entry.key).starts_with(prefix) {
+            continue
+        }
+        let merged = match find_entry(store, entry.key) {
+            .Some(existing) => RatingCounts {
+                positive: if existing.positive > entry.counts.positive {
+                    existing.positive
+                } else {
+                    entry.counts.positive
+                },
+                negative: if existing.negative > entry.counts.negative {
+                    existing.negative
+                } else {
+                    entry.counts.negative
+                },
+                last_week_positive: entry.counts.last_week_positive,
+                last_week_negative: entry.counts.last_week_negative,
+                versions: [],
+            }
+            .None => entry.counts.clone()
+        }
+        upsert_entry(mut store, entry.key, merged)
+    }
+    true
+}
+
+priv fn counts_json(counts: RatingCounts) -> str {
+    let versions: Vec<str> = []
+    for version in counts.versions {
+        versions.push(
+            "${json_string(version.version)}: {\"positive\": ${version.positive}, \"negative\": ${version.negative}}",
+        )
+    }
+    let versions_json = if versions.len() == 0 {
+        "null"
+    } else {
+        "{${std.text.join(versions, ", ")}}"
+    }
+    "{\"positive\": ${counts.positive}, \"negative\": ${counts.negative}, \"lastWeekPositive\": ${counts.last_week_positive}, \"lastWeekNegative\": ${counts.last_week_negative}, \"versions\": ${versions_json}}"
+}
+
+/// Serializes the store back to the two .NET files' shapes
+/// (indented JSON objects; key order is insertion order).
+pub fn ratings_json(store: RatingsStore) -> str {
+    let parts: Vec<str> = []
+    for entry in store.entries {
+        parts.push("  ${json_string(entry.key)}: ${counts_json(entry.counts)}")
+    }
+    if parts.len() == 0 {
+        return "{}"
+    }
+    "{\n${std.text.join(parts, ",\n")}\n}"
+}
+
+/// Serializes the user-vote flags (`{"<key>": true, ...}`).
+pub fn user_votes_json(store: RatingsStore) -> str {
+    let parts: Vec<str> = []
+    for key in store.user_votes {
+        parts.push("  ${json_string(key)}: true")
+    }
+    if parts.len() == 0 {
+        return "{}"
+    }
+    "{\n${std.text.join(parts, ",\n")}\n}"
+}
+
+/// Persists both files atomically, best effort like .NET
+/// (`SaveDataAsync` logs and continues). False when there is no
+/// app-data directory or a write failed.
+pub fn save_store(config: RatingsConfig, store: RatingsStore) -> bool
+needs { std.sys.Fs } {
+    let ratings_path = match config_path(config, "emulator_ratings.json") {
+        .Some(value) => value
+        .None => return false
+    }
+    let votes_path = match config_path(config, "user_votes.json") {
+        .Some(value) => value
+        .None => return false
+    }
+    if config.app_data is .Some(root) {
+        let _ = try std.sys.Fs.make_dir_all(root)
+    }
+    let ratings_ok = write_text_atomic(ratings_path, ratings_json(store))
+    let votes_ok = write_text_atomic(votes_path, user_votes_json(store))
+    ratings_ok && votes_ok
+}
+
+/// Current counts for one option key (`GetRatings`); zeros when
+/// unknown or the option id is blank.
+pub fn get_ratings(
+    store: RatingsStore,
+    app_id: u64,
+    option_id: str,
+) -> (i64, i64) {
+    if option_id.trim().len() == 0 {
+        return (0, 0)
+    }
+    match find_entry(store, "${app_id}_${option_id}") {
+        .Some(counts) => (counts.positive, counts.negative)
+        .None => (0, 0)
+    }
+}
+
+priv fn is_active_option(
+    option: bluestar.core.emulator.EmulatorOption,
+    stored_id: Option<str>,
+    emulator_enabled: bool,
+) -> bool {
+    let stored = std.text.ascii_lower_str(stored_id ?? "")
+    match option {
+        .Valve => stored == "refix_valve"
+            || (stored == "refix" && emulator_enabled)
+        .Goldberg => stored == "refix_goldberg"
+        .GoldbergOffline => stored == "refix_goldberg_offline"
+    }
+}
+
+priv fn ranked_before(a: RankedOption, b: RankedOption) -> bool {
+    // Score descending without floats: a.pos/a.total > b.pos/b.total.
+    // A zero-total option scores 0, like .NET ScorePercentage.
+    let a_total = a.total()
+    let b_total = b.total()
+    let a_scaled = if a_total > 0 { a.positive * b_total } else { 0 }
+    let b_scaled = if b_total > 0 { b.positive * a_total } else { 0 }
+    if a_total == 0 && b_total > 0 {
+        if b.positive > 0 {
+            return false
+        }
+    }
+    if b_total == 0 && a_total > 0 {
+        if a.positive > 0 {
+            return true
+        }
+    }
+    if a_scaled != b_scaled {
+        return a_scaled > b_scaled
+    }
+    if a.positive != b.positive {
+        return a.positive > b.positive
+    }
+    if a_total != b_total {
+        return a_total > b_total
+    }
+    a.option is .Goldberg && !(b.option is .Goldberg)
+}
+
+/// Ranked options for an instance (`GetOptionsForInstanceAsync`
+/// over the already-loaded store; call `apply_snapshot` first
+/// for the snapshot merge). The valve option's last-week counts
+/// stay zero, as in .NET.
+pub fn ranked_options(
+    store: RatingsStore,
+    app_id: u64,
+    stored_emulator_id: Option<str>,
+    emulator_enabled: bool,
+) -> Vec<RankedOption> {
+    let ranked: Vec<RankedOption> = []
+    for option in bluestar.core.emulator.all_options() {
+        let counts = find_entry(store, "${app_id}_${option.id()}")
+            ?? RatingCounts {}
+        ranked.push(RankedOption {
+            option: option,
+            positive: counts.positive,
+            negative: counts.negative,
+            last_week_positive: if option is .Valve {
+                0
+            } else {
+                counts.last_week_positive
+            },
+            last_week_negative: if option is .Valve {
+                0
+            } else {
+                counts.last_week_negative
+            },
+            is_active: is_active_option(
+                option, stored_emulator_id, emulator_enabled),
+            is_recommended: false,
+        })
+    }
+    // Insertion sort, stable like LINQ's OrderBy chain.
+    for i in 1..ranked.len() {
+        let j = i
+        while j > 0 && ranked_before(ranked[j], ranked[j - 1]) {
+            let held = ranked[j].clone()
+            ranked[j] = ranked[j - 1].clone()
+            ranked[j - 1] = held
+            j -= 1
+        }
+    }
+    if ranked.len() > 0 && ranked[0].total() >= 10 {
+        let top = ranked[0].clone()
+        top.is_recommended = true
+        ranked[0] = top
+    }
+    move ranked
+}
+
+/// Full read path for one instance: local files plus the cached
+/// snapshot merge, ranked. Offline (no files) this is the
+/// all-zero ranking with `ratings_available` false.
+pub fn options_for_instance(
+    config: RatingsConfig,
+    app_id: u64,
+    stored_emulator_id: Option<str>,
+    emulator_enabled: bool,
+) -> OptionsResult needs { std.sys.Fs } {
+    let store = load_store(config)
+    let _ = apply_snapshot(config, mut store, app_id)
+    OptionsResult {
+        options: ranked_options(
+            store, app_id, stored_emulator_id, emulator_enabled),
+        ratings_available: store.local_loaded || store.snapshot_loaded,
+        local_loaded: store.local_loaded,
+        snapshot_loaded: store.snapshot_loaded,
+    }
+}
+
+/// Community verdict for an app over the loaded store
+/// (`GetCommunityVerdict`): versioned counts for the recent
+/// versions (at most 5, normalized) when any versioned data or
+/// a recent list exists, else the aggregate across every key
+/// for the app; strict majority decides.
+pub fn community_verdict(
+    store: RatingsStore,
+    app_id: u64,
+    recent_versions: Vec<str>,
+) -> CommunityVerdict {
+    if app_id == 0 {
+        return .Unknown
+    }
+    let recent: Vec<str> = []
+    for version in recent_versions {
+        if recent.len() >= 5 {
+            break
+        }
+        if normalize_version(.Some(version.clone())) is .Some(normalized) {
+            recent.push(std.text.ascii_lower_str(normalized))
+        }
+    }
+    let prefix = std.text.ascii_lower_str("${app_id}_")
+    let any_versioned = false
+    let versioned_positive: i64 = 0
+    let versioned_negative: i64 = 0
+    let aggregate_positive: i64 = 0
+    let aggregate_negative: i64 = 0
+    for entry in store.entries {
+        if !std.text.ascii_lower_str(entry.key).starts_with(prefix) {
+            continue
+        }
+        aggregate_positive += entry.counts.positive
+        aggregate_negative += entry.counts.negative
+        if entry.counts.versions.len() > 0 {
+            any_versioned = true
+            for version in entry.counts.versions {
+                let normalized = normalize_version(.Some(version.version.clone()))
+                    ?? ""
+                let wanted = std.text.ascii_lower_str(normalized)
+                let included = recent.len() == 0
+                for candidate in recent {
+                    if candidate == wanted {
+                        included = true
+                    }
+                }
+                if included {
+                    versioned_positive += version.positive
+                    versioned_negative += version.negative
+                }
+            }
+        }
+    }
+    if any_versioned || recent.len() > 0 {
+        if versioned_positive + versioned_negative == 0 {
+            return .Unknown
+        }
+        if versioned_positive > versioned_negative {
+            return .Works
+        }
+        if versioned_negative > versioned_positive {
+            return .DoesNotWork
+        }
+        return .Unknown
+    }
+    if aggregate_positive + aggregate_negative == 0 {
+        return .Unknown
+    }
+    if aggregate_positive > aggregate_negative {
+        return .Works
+    }
+    if aggregate_negative > aggregate_positive {
+        return .DoesNotWork
+    }
+    .Unknown
+}
+
+/// True only for a Works verdict (`IsCommunityTested`).
+pub fn is_community_tested(
+    store: RatingsStore,
+    app_id: u64,
+    recent_versions: Vec<str>,
+) -> bool {
+    community_verdict(store, app_id, recent_versions) is .Works
+}
+
+/// Game-version key component (`GetGameVersionString`): sorted
+/// positive manifest ids joined with `_`, else the updated-at
+/// Unix seconds, else created-at. The caller passes the facts
+/// so this stays pure.
+pub fn game_version_string(
+    manifest_ids: Vec<u64>,
+    updated_unix: i64,
+    created_unix: i64,
+) -> str {
+    let positive: Vec<u64> = []
+    for id in manifest_ids {
+        if id > 0 {
+            positive.push(id)
+        }
+    }
+    for i in 1..positive.len() {
+        let j = i
+        while j > 0 && positive[j] < positive[j - 1] {
+            let held = positive[j]
+            positive[j] = positive[j - 1]
+            positive[j - 1] = held
+            j -= 1
+        }
+    }
+    if positive.len() > 0 {
+        let parts: Vec<str> = []
+        for id in positive {
+            parts.push("${id}")
+        }
+        return std.text.join(parts, "_")
+    }
+    if updated_unix > 0 {
+        return "${updated_unix}"
+    }
+    "${created_unix}"
+}
+
+/// User-vote flag key: `"<appId>_<gameVersion>_<optionId>
+/// _<emulatorVersion>"` (emulator version defaults to the
+/// installed one, else `"1.0"`, at the call site like .NET).
+pub fn user_vote_key(
+    app_id: u64,
+    game_version: str,
+    option_id: str,
+    emulator_version: str,
+) -> str {
+    "${app_id}_${game_version}_${option_id}_${emulator_version}"
+}
+
+/// True when the feedback prompt was already answered or
+/// dismissed for this key (`HasUserVoted`).
+pub fn has_user_voted(store: RatingsStore, vote_key: str) -> bool {
+    for key in store.user_votes {
+        if key == vote_key {
+            return true
+        }
+    }
+    false
+}
+
+/// Records the user-vote flag and persists (`RecordUserVoteFlag
+/// Async`). Blank option ids are ignored, like .NET.
+pub fn record_user_vote(
+    config: RatingsConfig,
+    mut store: RatingsStore,
+    vote_key: str,
+    option_id: str,
+) -> bool needs { std.sys.Fs } {
+    if option_id.trim().len() == 0 {
+        return false
+    }
+    if !has_user_voted(store, vote_key) {
+        store.user_votes.push(vote_key.clone())
+    }
+    save_store(config, store)
+}
+
+// ---------------------------------------------------------------------
+// Vote submission + persisted circuit breaker (WorkerCircuitBreaker)
+// ---------------------------------------------------------------------
+
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y } else { y - 399 } / 400
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn timestamp_unix(text: str) -> Option<i64> {
+    let parts = match bluestar.storage.parse_timestamp(text) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let days = days_from_civil(parts.year, parts.month, parts.day)
+    .Some(days * 86400 + parts.hour * 3600 + parts.minute * 60
+        + parts.second - parts.offset_minutes * 60)
+}
+
+/// Circuit state file content: scope -> open-until Unix seconds.
+/// Unreadable or expired entries are dropped, like .NET's load.
+pub fn parse_circuit_state(text: str, now_unix: i64) -> Vec<(str, i64)> {
+    let root = parse_json(text)
+    let scopes: Vec<(str, i64)> = []
+    if root is .Obj(fields) {
+        for field in fields {
+            if field.value is .Str(stamp) {
+                if timestamp_unix(stamp) is .Some(until) {
+                    if field.key.trim().len() > 0 && until > now_unix {
+                        scopes.push((field.key.clone(), until))
+                    }
+                }
+            }
+        }
+    }
+    move scopes
+}
+
+priv fn circuit_state_json(scopes: Vec<(str, i64)>) -> str {
+    let parts: Vec<str> = []
+    for scope in scopes {
+        parts.push(
+            "${json_string(scope.0)}: ${json_string(bluestar.storage.timestamp_from_unix_utc(scope.1))}",
+        )
+    }
+    "{${std.text.join(parts, ", ")}}"
+}
+
+priv fn load_circuit(
+    config: RatingsConfig,
+    now_unix: i64,
+) -> Vec<(str, i64)> needs { std.sys.Fs } {
+    let path = match config_path(config, "worker_circuit_state.json") {
+        .Some(value) => value
+        .None => return []
+    }
+    match read_text_opt(path) {
+        .Some(text) => parse_circuit_state(text, now_unix)
+        .None => []
+    }
+}
+
+priv fn circuit_open_until(
+    scopes: Vec<(str, i64)>,
+    scope: str,
+    now_unix: i64,
+) -> Option<i64> {
+    let wanted = std.text.ascii_lower_str(scope)
+    for entry in scopes {
+        if std.text.ascii_lower_str(entry.0) == wanted
+            && entry.1 > now_unix {
+            return .Some(entry.1)
+        }
+    }
+    .None
+}
+
+/// Trips one scope, preserving the others and never shortening
+/// an existing longer backoff (`WorkerCircuitBreaker.Trip`).
+/// Best effort: a failed write never fails the vote.
+priv fn trip_circuit(
+    config: RatingsConfig,
+    scope: str,
+    until_unix: i64,
+    now_unix: i64,
+) needs { std.sys.Fs } {
+    let path = match config_path(config, "worker_circuit_state.json") {
+        .Some(value) => value
+        .None => return
+    }
+    let scopes = load_circuit(config, now_unix)
+    if circuit_open_until(scopes, scope, now_unix) is .Some(existing) {
+        if existing >= until_unix {
+            return
+        }
+    }
+    let wanted = std.text.ascii_lower_str(scope)
+    let kept: Vec<(str, i64)> = []
+    for entry in scopes {
+        if std.text.ascii_lower_str(entry.0) != wanted {
+            kept.push(entry.clone())
+        }
+    }
+    kept.push((scope.clone(), until_unix))
+    if config.app_data is .Some(root) {
+        let _ = try std.sys.Fs.make_dir_all(root)
+    }
+    let _ = write_text_atomic(path, circuit_state_json(kept))
+}
+
+/// Quota backoff end: `Retry-After` clamped to [5 min, 24 h]
+/// when usable, else next UTC midnight + 5 min (the minimum of
+/// .NET's midnight-plus-jitter window), also clamped.
+pub fn quota_backoff_until(
+    retry_after: Option<str>,
+    now_unix: i64,
+) -> i64 {
+    let duration = match bluestar.services.blu_activation
+        .retry_after_seconds(retry_after, now_unix) {
+        .Some(seconds) => seconds
+        .None => {
+            let day_start = now_unix - (now_unix % 86400)
+            day_start + 86400 + 300 - now_unix
+        }
+    }
+    let clamped = if duration < 300 {
+        300
+    } else if duration > 86400 {
+        86400
+    } else {
+        duration
+    }
+    now_unix + clamped
+}
+
+/// Vote request body, byte-shaped like the .NET anonymous-type
+/// serialization: `emulatorVersion` is null when unknown.
+pub fn vote_payload(
+    app_id: u64,
+    option_id: str,
+    is_positive: bool,
+    emulator_version: Option<str>,
+) -> str {
+    let version_json = match normalize_version(emulator_version) {
+        .Some(version) => json_string(version)
+        .None => "null"
+    }
+    "{\"appId\":${app_id},\"optionId\":${json_string(option_id)},\"isPositive\":${is_positive},\"emulatorVersion\":${version_json}}"
+}
+
+/// Records a vote locally, persists, then best-effort posts it
+/// to the worker (`SubmitVoteAsync`). The local increment drops
+/// last-week counts on an existing entry, as the .NET update
+/// builds a fresh record; per-version counts are kept and
+/// incremented when a version is given. Remote posting honors
+/// the 24 h dedupe and the persisted circuit breaker; the
+/// worker base never appears in the outcome or any error.
+pub fn submit_vote(
+    config: RatingsConfig,
+    mut state: RatingsState,
+    mut store: RatingsStore,
+    app_id: u64,
+    option_id: str,
+    is_positive: bool,
+    emulator_version: Option<str>,
+    now_unix: i64,
+) -> VoteOutcome needs { std.sys.Fs, http.Client } {
+    let key = "${app_id}_${option_id}"
+    let version = normalize_version(emulator_version)
+    let existing = find_entry(store, key) ?? RatingCounts {}
+    let versions: Vec<VersionCounts> = []
+    for entry in existing.versions {
+        versions.push(entry.clone())
+    }
+    if version is .Some(normalized) {
+        let wanted = std.text.ascii_lower_str(normalized)
+        let found = false
+        for i in 0..versions.len() {
+            if std.text.ascii_lower_str(versions[i].version) == wanted {
+                let held = versions[i].clone()
+                if is_positive {
+                    held.positive += 1
+                } else {
+                    held.negative += 1
+                }
+                versions[i] = held
+                found = true
+            }
+        }
+        if !found {
+            versions.push(VersionCounts {
+                version: normalized.clone(),
+                positive: if is_positive { 1 } else { 0 },
+                negative: if is_positive { 0 } else { 1 },
+            })
+        }
+    }
+    let updated = RatingCounts {
+        positive: existing.positive + if is_positive { 1 } else { 0 },
+        negative: existing.negative + if is_positive { 0 } else { 1 },
+        last_week_positive: 0,
+        last_week_negative: 0,
+        versions: versions,
+    }
+    upsert_entry(mut store, key, updated)
+    let _ = save_store(config, store)
+    let outcome = VoteOutcome {
+        positive: updated.positive,
+        negative: updated.negative,
+        remote: .NotConfigured,
+    }
+
+    let base = match config.worker_base_url {
+        .Some(value) => value.clone()
+        .None => return outcome
+    }
+    if config.app_data is .None {
+        return outcome
+    }
+    let scopes = load_circuit(config, now_unix)
+    if circuit_open_until(scopes, CIRCUIT_SCOPE, now_unix) is .Some(_) {
+        outcome.remote = .CircuitOpen
+        return outcome
+    }
+    let dedup_key = std.text.ascii_lower_str(
+        "${app_id}_${option_id}_${version ?? "default"}")
+    for entry in state.remote_vote_unix {
+        if entry.0 == dedup_key
+            && now_unix - entry.1 < REMOTE_COOLDOWN_SECONDS {
+            outcome.remote = .Cooldown
+            return outcome
+        }
+    }
+    // Stamp before posting, like .NET: a failed post still
+    // starts the 24 h dedupe window.
+    let stamped: Vec<(str, i64)> = []
+    for entry in state.remote_vote_unix {
+        if entry.0 != dedup_key {
+            stamped.push(entry.clone())
+        }
+    }
+    stamped.push((dedup_key, now_unix))
+    state.remote_vote_unix = stamped
+
+    let spec = bluestar.downloads.manifests.HttpRequestSpec {
+        method: "POST",
+        url: "${base}/vote",
+        headers: [("User-Agent", "BlueStar")],
+        body: .Some(vote_payload(
+            app_id, option_id, is_positive, emulator_version)),
+        body_kind: .Json,
+    }
+    let fetched = provide {
+        http.Client.Redirects(http.RedirectConfig { max_redirects: 0u32 }),
+    } {
+        try bluestar.downloads.transport.execute_spec_limited(
+            spec,
+            VOTE_MAX_REPLY_BYTES,
+            VOTE_TIMEOUT_MS,
+        )
+    }
+    let result = match fetched {
+        .Ok(value) => value
+        .Err(_) => {
+            trip_circuit(
+                config, CIRCUIT_SCOPE, now_unix + 15 * 60, now_unix)
+            outcome.remote = .FailedOffline
+            return outcome
+        }
+    }
+    if result.status >= 200 && result.status < 300 {
+        outcome.remote = .Synced
+        return outcome
+    }
+    // .NET only reads the body for 5xx quota detection.
+    let body = if result.status >= 500 {
+        match (try result.text()) {
+            .Ok(text) => text
+            .Err(_) => ""
+        }
+    } else {
+        ""
+    }
+    if bluestar.services.blu_activation.is_quota_exhaustion(
+        result.status, body) {
+        trip_circuit(
+            config,
+            CIRCUIT_SCOPE,
+            quota_backoff_until(result.retry_after, now_unix),
+            now_unix,
+        )
+        outcome.remote = .FailedQuota
+        return outcome
+    }
+    if result.status >= 500 {
+        trip_circuit(
+            config, CIRCUIT_SCOPE, now_unix + 30 * 60, now_unix)
+        outcome.remote = .FailedServer
+        return outcome
+    }
+    outcome.remote = .FailedRejected
+    move outcome
+}
+
+// ── Tests (synthetic fixtures; the worker base is a stub host) ───────
+
+priv fn fixture_config() -> RatingsConfig {
+    RatingsConfig {
+        app_data: .Some("/data/BlueStar"),
+        separator: "/",
+        worker_base_url: .Some("https://ratings.invalid"),
+    }
+}
+
+test "worker base resolution mirrors the env-over-bundled chain" {
+    assert resolve_worker_base_url(
+        .Some(" https://env.invalid/base/ "), .Some("https://bundled.invalid"))
+        == .Some("https://env.invalid/base")
+    assert resolve_worker_base_url(
+        .None, .Some("https://bundled.invalid/"))
+        == .Some("https://bundled.invalid")
+    // Set-but-blank env: no endpoint, no bundled fallback.
+    assert resolve_worker_base_url(
+        .Some("  "), .Some("https://bundled.invalid")) is .None
+    // Plain HTTP off loopback and userinfo are refused.
+    assert resolve_worker_base_url(.Some("http://worker.invalid"), .None)
+        is .None
+    assert resolve_worker_base_url(
+        .Some("https://user@worker.invalid"), .None) is .None
+    assert resolve_worker_base_url(
+        .Some("http://localhost:8787/"), .None)
+        == .Some("http://localhost:8787")
+    assert normalize_version(.Some(" v1.2.3 ")) == .Some("1.2.3")
+    assert normalize_version(.Some("VV2")) == .Some("2")
+    assert normalize_version(.Some("  ")) is .None
+    assert vote_payload(480, "refix_goldberg", true, .Some("v2.0"))
+        == "{\"appId\":480,\"optionId\":\"refix_goldberg\",\"isPositive\":true,\"emulatorVersion\":\"2.0\"}"
+    assert vote_payload(480, "refix_valve", false, .None)
+        == "{\"appId\":480,\"optionId\":\"refix_valve\",\"isPositive\":false,\"emulatorVersion\":null}"
+}
+
+test "options rank by score, votes, then Mixed; recommended needs 10" {
+    provide { std.sys.MemFs } {
+        let config = fixture_config()
+        std.sys.Fs.make_dir_all("/data/BlueStar")?
+        std.sys.write_text(
+            "/data/BlueStar/emulator_ratings.json",
+            "{\"999001_refix_valve\": {\"positive\": 9, \"negative\": 1, \"lastWeekPositive\": 5, \"lastWeekNegative\": 0}, \"999001_refix_goldberg\": {\"positive\": 18, \"negative\": 2, \"lastWeekPositive\": 3, \"lastWeekNegative\": 1}, \"999001_refix_goldberg_offline\": {\"positive\": 1, \"negative\": 9}}",
+        )?
+        let result = options_for_instance(
+            config, 999001, .Some("refix"), true)
+        assert result.ratings_available
+        assert result.local_loaded
+        assert !result.snapshot_loaded
+        // 90% tie: more positive votes first.
+        assert result.options[0].option is .Goldberg
+        assert result.options[0].is_recommended
+        assert result.options[0].score_tenths() == 900
+        assert result.options[0].last_week_majority_percent() == 75
+        assert result.options[1].option is .Valve
+        assert result.options[1].is_active
+        // Valve last-week counts stay zero (the .NET quirk).
+        assert result.options[1].last_week_total() == 0
+        assert result.options[2].option is .GoldbergOffline
+        assert result.options[2].score_tenths() == 100
+        assert !result.options[2].is_recommended
+    }
+}
+
+test "offline options are the honest all-zero ranking" {
+    provide { std.sys.MemFs } {
+        let result = options_for_instance(
+            fixture_config(), 999001, .None, false)
+        assert !result.ratings_available
+        assert result.options.len() == 3
+        assert result.options[0].option is .Goldberg
+        assert result.options[1].option is .Valve
+        assert result.options[2].option is .GoldbergOffline
+        for option in result.options {
+            assert option.total() == 0
+            assert option.score_tenths() == 0
+            assert !option.is_recommended
+            assert !option.is_active
+        }
+        // Below the 10-vote gate nobody is recommended, even at 100%.
+        let store = RatingsStore {
+            entries: [RatingEntry {
+                key: "7_refix_valve",
+                counts: RatingCounts { positive: 9, negative: 0 },
+            }],
+        }
+        let ranked = ranked_options(store, 7, .Some("refix_valve"), true)
+        assert ranked[0].option is .Valve
+        assert ranked[0].is_active
+        assert !ranked[0].is_recommended
+        assert ranked[0].score_tenths() == 1000
+    }
+}
+
+test "snapshot merge takes max counts, snapshot last-week, drops versions" {
+    provide { std.sys.MemFs } {
+        let config = fixture_config()
+        std.sys.Fs.make_dir_all("/data/BlueStar")?
+        std.sys.write_text(
+            "/data/BlueStar/emulator_ratings.json",
+            "{\"42_refix_goldberg\": {\"positive\": 30, \"negative\": 2, \"versions\": {\"2.0\": {\"positive\": 5, \"negative\": 0}}}}",
+        )?
+        std.sys.write_text(
+            "/data/BlueStar/community_stats.json",
+            "{\"generatedAtUtc\": \"2027-01-01T00:00:00Z\", \"mostPlayed\": [], \"trending\": [], \"emulatorRatings\": {\"42_refix_goldberg\": {\"positive\": 25, \"negative\": 4, \"lastWeekPositive\": 6, \"lastWeekNegative\": 1}, \"43_refix_valve\": {\"positive\": 99, \"negative\": 0}}}",
+        )?
+        let store = load_store(config)
+        assert apply_snapshot(config, mut store, 42)
+        assert store.snapshot_loaded
+        let counts = find_entry(store, "42_refix_goldberg")
+        assert counts is .Some(_)
+        if counts is .Some(found) {
+            assert found.positive == 30
+            assert found.negative == 4
+            assert found.last_week_positive == 6
+            assert found.versions.len() == 0
+        }
+        // Other apps are not merged in.
+        assert find_entry(store, "43_refix_valve") is .None
+        assert get_ratings(store, 42, "refix_goldberg") == (30, 4)
+        assert get_ratings(store, 42, "  ") == (0, 0)
+    }
+}
+
+test "verdict uses versioned counts, then aggregate, ties unknown" {
+    let store = RatingsStore {
+        entries: [
+            RatingEntry {
+                key: "42_refix_goldberg",
+                counts: RatingCounts {
+                    positive: 100,
+                    negative: 0,
+                    versions: [
+                        VersionCounts {
+                            version: "2.0", positive: 1, negative: 4 },
+                        VersionCounts {
+                            version: "1.0", positive: 9, negative: 0 },
+                    ],
+                },
+            },
+            RatingEntry {
+                key: "42_refix_valve",
+                counts: RatingCounts { positive: 3, negative: 3 },
+            },
+        ],
+    }
+    assert community_verdict(store, 42, ["v2.0"]) is .DoesNotWork
+    assert community_verdict(store, 42, ["1.0"]) is .Works
+    assert community_verdict(store, 42, ["9.9"]) is .Unknown
+    assert community_verdict(store, 0, []) is .Unknown
+    assert is_community_tested(store, 42, ["1.0"])
+    let aggregate = RatingsStore {
+        entries: [RatingEntry {
+            key: "42_refix_valve",
+            counts: RatingCounts { positive: 3, negative: 3 },
+        }],
+    }
+    assert community_verdict(aggregate, 42, []) is .Unknown
+    assert game_version_string([30, 0, 10], 5, 1) == "10_30"
+    assert game_version_string([], 5, 1) == "5"
+    assert game_version_string([], 0, 1) == "1"
+}
+
+test "vote records locally, posts once, dedupes for 24h" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_post("/vote", 200, "{}")
+        let config = fixture_config()
+        std.sys.Fs.make_dir_all("/data/BlueStar")?
+        let store = load_store(config)
+        let state = RatingsState {}
+        let first = submit_vote(
+            config, mut state, mut store,
+            999001, "refix_goldberg", true, .Some("v2.0"), 1798588800)
+        assert first.remote is .Synced
+        assert first.positive == 1
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
+        assert requests[0].body == http.ClientBody.Json {
+            data: "{\"appId\":999001,\"optionId\":\"refix_goldberg\",\"isPositive\":true,\"emulatorVersion\":\"2.0\"}",
+        }
+        assert requests[0].timeout.total_ms == 5000
+        // Local files carry the vote and the version counts.
+        let reloaded = load_store(config)
+        assert get_ratings(reloaded, 999001, "refix_goldberg") == (1, 0)
+        let counts = find_entry(reloaded, "999001_refix_goldberg")
+        if counts is .Some(found) {
+            assert found.versions.len() == 1
+            assert found.versions[0].version == "2.0"
+        }
+        // Same key inside 24 h: local counts, remote dedupes.
+        let second = submit_vote(
+            config, mut state, mut store,
+            999001, "refix_goldberg", true, .Some("2.0"), 1798588800 + 3600)
+        assert second.remote is .Cooldown
+        assert second.positive == 2
+        assert http.ClientStubCtrl.request_count() == 1
+        // After 24 h it posts again.
+        let third = submit_vote(
+            config, mut state, mut store,
+            999001, "refix_goldberg", false, .Some("2.0"),
+            1798588800 + 86400)
+        assert third.remote is .Synced
+        assert third.negative == 1
+        assert http.ClientStubCtrl.request_count() == 2
+    }
+}
+
+test "vote quota and server failures trip the persisted circuit" {
+    provide { std.sys.MemFs, http.Client.Stub(.empty()) } {
+        let config = fixture_config()
+        std.sys.Fs.make_dir_all("/data/BlueStar")?
+        // Another scope's backoff must survive our trip.
+        std.sys.write_text(
+            "/data/BlueStar/worker_circuit_state.json",
+            "{\"community\": \"2027-01-03T00:00:00.0000000+00:00\"}",
+        )?
+        http.ClientStubCtrl.on_post("/vote", 429, "kv quota")
+        let store = load_store(config)
+        let state = RatingsState {}
+        let now: i64 = 1798588800
+        let quota = submit_vote(
+            config, mut state, mut store,
+            42, "refix_valve", true, .None, now)
+        assert quota.remote is .FailedQuota
+        assert quota.positive == 1
+        let scopes = load_circuit(config, now)
+        assert circuit_open_until(scopes, "ratings", now) is .Some(_)
+        assert circuit_open_until(scopes, "community", now) is .Some(_)
+        // Open circuit: local vote only, no request.
+        let blocked = submit_vote(
+            config, mut state, mut store,
+            43, "refix_valve", true, .None, now + 60)
+        assert blocked.remote is .CircuitOpen
+        assert http.ClientStubCtrl.request_count() == 1
+        // No endpoint configured: local only.
+        let offline_config = fixture_config()
+        offline_config.worker_base_url = .None
+        let local = submit_vote(
+            offline_config, mut state, mut store,
+            44, "refix_valve", false, .None, now + 120)
+        assert local.remote is .NotConfigured
+        assert local.negative == 1
+        assert quota_backoff_until(.Some("60"), now) == now + 300
+        assert quota_backoff_until(.Some("999999"), now) == now + 86400
+    }
+}
+
+test "user vote flags round-trip through the files" {
+    provide { std.sys.MemFs } {
+        let config = fixture_config()
+        std.sys.Fs.make_dir_all("/data/BlueStar")?
+        let store = load_store(config)
+        let key = user_vote_key(42, "10_30", "refix_goldberg", "2.0")
+        assert key == "42_10_30_refix_goldberg_2.0"
+        assert !has_user_voted(store, key)
+        assert record_user_vote(config, mut store, key, "refix_goldberg")
+        let reloaded = load_store(config)
+        assert reloaded.user_votes_loaded
+        assert has_user_voted(reloaded, key)
+        // Blank option id is ignored, like .NET.
+        assert !record_user_vote(config, mut store, "x", "  ")
+    }
+}

@@ -137,6 +137,9 @@ pub enum Msg {
     UninstallMod(str)
     BrowseMods
     DeployEmulator(str)
+    InstallLoader(str)
+    UninstallLoader(str)
+    VoteEmulator { option: str, positive: bool }
     UninstallEmulator
     ToggleEmulator
     ScanPrerequisites
@@ -1553,6 +1556,31 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
                 )
             }
         }
+        .InstallLoader(backend) => {
+            if mods_gate(mut s, "loader_install") {
+                host_required_value(
+                    mut s, "loader_install", backend.clone(),
+                    backend.clone(), [],
+                )
+            }
+        }
+        .UninstallLoader(backend) => {
+            if mods_gate(mut s, "loader_uninstall") {
+                host_required_value(
+                    mut s, "loader_uninstall", backend.clone(),
+                    backend.clone(), [],
+                )
+            }
+        }
+        .VoteEmulator { option, positive } => {
+            host_required_value(
+                mut s,
+                "emulator_vote",
+                option.clone(),
+                "${option}|${if positive { "1" } else { "0" }}",
+                [],
+            )
+        }
         .UninstallEmulator => host_required(
             mut s,
             "emulator_uninstall",
@@ -2096,6 +2124,17 @@ priv fn mods_tab(mut v: ui.View<Msg>, s: State) {
                 .CycleModsSort,
             )
         }
+        v.row("loader-actions", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text(
+                "loader-label",
+                t_or(s, "String_ModLoader", "Mod loader"),
+                v.style(ui.Style {}),
+            )
+            v.button("loader-install-bepinex", "BepInEx", .InstallLoader("bepinex"))
+            v.button("loader-uninstall-bepinex", "BepInEx ✕", .UninstallLoader("bepinex"))
+            v.button("loader-install-ue4ss", "UE4SS", .InstallLoader("ue4ss"))
+            v.button("loader-uninstall-ue4ss", "UE4SS ✕", .UninstallLoader("ue4ss"))
+        }
         v.field(
             "mod-search",
             t(s, "String_Search"),
@@ -2190,6 +2229,18 @@ priv fn emulator_tab(mut v: ui.View<Msg>, s: State) {
                     t(s, "String_Install"),
                     .DeployEmulator(option.id()),
                 )
+                v.row("vote-${option.id()}", ui.Box { gap: 8.0 }) { mut v =>
+                    v.button(
+                        "vote-works-${option.id()}",
+                        t_or(s, "String_FeedbackWorks", "Works"),
+                        .VoteEmulator { option: option.id(), positive: true },
+                    )
+                    v.button(
+                        "vote-broken-${option.id()}",
+                        t_or(s, "String_FeedbackBroken", "Doesn't work"),
+                        .VoteEmulator { option: option.id(), positive: false },
+                    )
+                }
             }
         }
         v.row("emulator-actions", ui.Box { gap: 10.0 }) { mut v =>

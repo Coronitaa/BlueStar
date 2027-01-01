@@ -7,6 +7,13 @@
 /// `ReFixProfileSaveService` (UTF-16LE INI, transactional save swap,
 /// ZIP backup with an internal manifest) onto an injectable
 /// filesystem root so tests run on MemFs with synthetic fixtures.
+/// The root itself is confirmed against .NET: `%APPDATA%\ReFix`
+/// on Windows, `$XDG_CONFIG_HOME/ReFix` or `~/.config/ReFix` on
+/// Linux (`refix_root_for` / `refix_root_from_env`).
+///
+/// The executor (`execute_suite_plan`) runs the filesystem steps
+/// of a plan transactionally — journaled writes with rollback,
+/// preserving `saves/` / `steam_settings/` / `BepInEx/` user data.
 ///
 /// What this module deliberately never does:
 /// - it never executes a suite script, a payload binary or an
@@ -14,10 +21,11 @@
 ///   interface generation, Unity IL patching, DirectX CAB expansion,
 ///   firewall rules) is modelled as declarative `ExternalTool` /
 ///   `FirewallRules` steps carrying the expected tool hash and an OS
-///   capability; an executor elsewhere runs them, and
-///   `check_external_exit` turns any exit code != 0 into a structured
-///   error — never a warning that still reports success, which is
-///   what the .NET deploy did;
+///   capability; the executor reports them pending (a fatal one
+///   blocks the plan before any mutation) until a host runner
+///   reports them complete, and `check_external_exit` turns any
+///   exit code != 0 into a structured error — never a warning that
+///   still reports success, which is what the .NET deploy did;
 /// - it never downloads anything and never resolves `latest`/`main`:
 ///   a payload origin must arrive pinned (`<source>@<tag-or-commit>`)
 ///   and every file/tool hash is verified before use, with a
@@ -3795,6 +3803,2445 @@ pub fn restore_save_backup_zip(
     }
 }
 
+// ── Profile root (confirmed against .NET) and profile service ────────
+
+/// ReFix profile/save root, confirmed against the .NET
+/// `ReFixProfileSaveService` constructor (the only place the root is
+/// decided; callers in `InstanceDetailViewModel` /
+/// `BigPictureViewModel` never pass a root, they only call
+/// `GetReFixRootPath()` and the profile/save operations):
+///
+/// - Windows: `Path.Combine(Environment.GetFolderPath(
+///   SpecialFolder.ApplicationData), "ReFix")`, i.e.
+///   `%APPDATA%\ReFix` (`...\AppData\Roaming\ReFix`);
+/// - non-Windows: `ApplicationData` + `ReFix`, falling back to
+///   `UserProfile/.config` when `ApplicationData` is empty. On
+///   Linux .NET resolves `ApplicationData` to `$XDG_CONFIG_HOME`
+///   or `~/.config`, so the root is `~/.config/ReFix`.
+///
+/// In every case the root is the sibling `ReFix` of the BlueStar
+/// app-data directory (`%APPDATA%\BlueStar`, `~/.config/BlueStar`),
+/// which is what this function derives from the app-data dir the
+/// host already resolved (`bluestar.platform.app_data_dir`). Under
+/// the root live `profiles.ini`, `saves.ini`, `sync.ini`,
+/// `Profiles/<id>/profile.ini`, `Profiles/<id>/Saves/<label>`,
+/// `Saves/_pc/<label>` and `Achievements/<appid>/`, exactly the
+/// layout `read_profiles` / `save_stash_dir` already assume.
+/// `None` when the app-data dir is missing or has no parent: the
+/// caller reports that instead of inventing a path.
+pub fn refix_root_for(
+    os: bluestar.platform.TargetOs,
+    app_data_dir: Option<str>,
+) -> Option<str> {
+    let dir = match app_data_dir {
+        .Some(value) => value.trim().clone()
+        .None => return .None
+    }
+    if dir.len() == 0 {
+        return .None
+    }
+    let separator = os.separator()
+    let trimmed = dir.clone()
+    loop {
+        if trimmed.len() > 1
+            && (trimmed.ends_with("/") || trimmed.ends_with("\\")) {
+            trimmed = trimmed[0..trimmed.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    let cut: Option<u64> = .None
+    for i in 0..trimmed.len() {
+        let byte = trimmed.byte(i)
+        if byte == 47 || byte == 92 {
+            cut = .Some(i)
+        }
+    }
+    match cut {
+        .Some(at) => {
+            if at == 0 {
+                return .None
+            }
+            .Some("${trimmed[0..at]}${separator}ReFix")
+        }
+        .None => .None
+    }
+}
+
+/// Root from raw environment values, mirroring the .NET constructor
+/// end to end: resolve the BlueStar app-data dir for the OS, then
+/// take its `ReFix` sibling. Windows needs `appdata`
+/// (`%APPDATA%`); Linux uses `xdg_config_home` or `home/.config`.
+pub fn refix_root_from_env(
+    os: bluestar.platform.TargetOs,
+    home: Option<str>,
+    appdata: Option<str>,
+    xdg_config_home: Option<str>,
+) -> Option<str> {
+    refix_root_for(
+        os,
+        bluestar.platform.app_data_dir(os, home, appdata, xdg_config_home),
+    )
+}
+
+/// Save-backup root: .NET defaults `_backupRoot` to
+/// `ApplicationData/BlueStar/save-backups`, i.e. `save-backups`
+/// inside the BlueStar app-data dir (per-game ZIPs land in
+/// `save-backups/<appid>/refix_<profile>_<stamp>.zip`).
+pub fn save_backup_root_for(
+    os: bluestar.platform.TargetOs,
+    app_data_dir: Option<str>,
+) -> Option<str> {
+    match app_data_dir {
+        .Some(dir) => {
+            if dir.trim().len() == 0 {
+                return .None
+            }
+            .Some(join(os.separator(), dir.trim(), "save-backups"))
+        }
+        .None => .None
+    }
+}
+
+priv fn read_ini_doc_opt(
+    path: str,
+) -> Option<bluestar.core.ini.IniDocument> needs { std.sys.Fs } fails { SuiteError } {
+    match read_bytes_opt(path) {
+        .Some(bytes) => .Some(bluestar.core.ini.parse(decode_ini_bytes(bytes)?))
+        .None => .None
+    }
+}
+
+priv fn write_ini_doc(
+    separator: str,
+    root: str,
+    relative: str,
+    doc: bluestar.core.ini.IniDocument,
+) needs { std.sys.Fs } fails { SuiteError } {
+    make_dirs(root)?
+    write_bytes(
+        under(separator, root, relative),
+        encode_ini_text(doc.render()),
+    )?
+}
+
+/// Exe keys for `profiles.ini` `[LastProfile]` / `profile.ini`
+/// `[Games]`, ported from .NET `BuildExeIniKeys` (pure half):
+/// for the executable and the game name, the normalized key
+/// (lowercase, non-alphanumeric runs to `_`, trimmed, `+ "_exe"`)
+/// and the legacy key (only `[A-Za-z0-9_-]` kept, `+ "_exe"`),
+/// deduplicated case-insensitively, executable first.
+/// `exe_ini_keys_for_install` adds the install-tree scan .NET also
+/// did (`*-Shipping.exe` anywhere, top-level `*.exe`).
+pub fn exe_ini_keys(executable_path: Option<str>, game_name: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    match executable_path {
+        .Some(path) => add_exe_ini_keys(mut keys, path)
+        .None => {}
+    }
+    add_exe_ini_keys(mut keys, game_name)
+    move keys
+}
+
+priv fn add_exe_ini_keys(mut keys: Vec<str>, raw_name: str) {
+    let trimmed = raw_name.trim()
+    if trimmed.len() == 0 {
+        return
+    }
+    let leaf = leaf_of(trimmed)
+    let stem = leaf.clone()
+    let dot: Option<u64> = .None
+    for i in 0..leaf.len() {
+        if leaf.byte(i) == 46 && i > 0 {
+            dot = .Some(i)
+        }
+    }
+    if dot is .Some(at) {
+        stem = leaf[0..at].clone()
+    }
+    if stem.trim().len() == 0 {
+        return
+    }
+    let normalized = ""
+    for i in 0..stem.len() {
+        let byte = stem.byte(i)
+        let alnum = (byte >= 48 && byte <= 57)
+            || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122)
+        if alnum {
+            normalized.push_byte(byte & 127)
+        } else if normalized.len() > 0 && !normalized.ends_with("_") {
+            normalized.push("_")
+        }
+    }
+    let normalized = lower(normalized)
+    loop {
+        if normalized.starts_with("_") {
+            normalized = normalized[1..normalized.len()].clone()
+        } else if normalized.ends_with("_") {
+            normalized = normalized[0..normalized.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    if normalized.len() > 0 {
+        let key = "${normalized}_exe"
+        if !contains_ci(keys, key) {
+            keys.push(key)
+        }
+    }
+    let legacy = ""
+    for i in 0..stem.len() {
+        let byte = stem.byte(i)
+        let kept = (byte >= 48 && byte <= 57)
+            || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122)
+            || byte == 95 || byte == 45
+        if kept {
+            legacy.push_byte(byte & 127)
+        }
+    }
+    if legacy.len() > 0 {
+        let key = "${legacy}_exe"
+        if !contains_ci(keys, key) {
+            keys.push(key)
+        }
+    }
+}
+
+/// `exe_ini_keys` plus the .NET install-tree scan: up to 4
+/// `*-Shipping.exe` found recursively (depth <= 6 here, sorted for
+/// determinism; .NET took filesystem order) and up to 6 top-level
+/// `*.exe` excluding crash/uninstall/redist helpers, inserted
+/// between the executable keys and the game-name keys like .NET.
+pub fn exe_ini_keys_for_install(
+    separator: str,
+    executable_path: Option<str>,
+    game_name: str,
+    install_path: Option<str>,
+) -> Vec<str> needs { std.sys.Fs } {
+    let keys: Vec<str> = []
+    match executable_path {
+        .Some(path) => add_exe_ini_keys(mut keys, path)
+        .None => {}
+    }
+    match install_path {
+        .Some(root) => {
+            if root.trim().len() > 0 && is_dir(root) {
+                let entries: Vec<SnapshotEntry> = []
+                gather_into(separator, root, "", 0, mut entries)
+                entries.sort_by(compare_snapshot_entries)
+                let shipping: u64 = 0
+                for entry in entries {
+                    if shipping >= 4 {
+                        break
+                    }
+                    if lower(leaf_of(entry.path)).ends_with("-shipping.exe") {
+                        add_exe_ini_keys(mut keys, entry.path)
+                        shipping = shipping + 1
+                    }
+                }
+                let top: u64 = 0
+                for entry in entries {
+                    if top >= 6 {
+                        break
+                    }
+                    if entry.path.contains("/") {
+                        continue
+                    }
+                    let leaf = lower(entry.path)
+                    if !leaf.ends_with(".exe")
+                        || leaf.contains("crash")
+                        || leaf.contains("unins")
+                        || leaf.contains("unitycrash")
+                        || leaf.contains("redist") {
+                        continue
+                    }
+                    add_exe_ini_keys(mut keys, entry.path)
+                    top = top + 1
+                }
+            }
+        }
+        .None => {}
+    }
+    add_exe_ini_keys(mut keys, game_name)
+    move keys
+}
+
+priv fn clean_token(raw: str) -> str {
+    let out = ""
+    for i in 0..raw.len() {
+        let byte = raw.byte(i)
+        let alnum = (byte >= 48 && byte <= 57)
+            || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122)
+        if alnum {
+            out.push_byte(byte & 127)
+        }
+    }
+    lower(out)
+}
+
+priv fn tree_size(separator: str, dir: str, depth: u64) -> u64 needs { std.sys.Fs } {
+    if depth > 32 {
+        return 0
+    }
+    let total: u64 = 0
+    let listing = match (try std.sys.Fs.list(dir)) {
+        .Ok(value) => value
+        .Err(_) => return 0
+    }
+    for entry in listing {
+        let path = join(separator, dir, entry.name)
+        if entry.kind is .Dir {
+            total = total + tree_size(separator, path, depth + 1)
+        } else if entry.kind is .File {
+            match (try std.sys.Fs.stat(path)) {
+                .Ok(stat) => total = total + stat.len
+                .Err(_) => {}
+            }
+        }
+    }
+    move total
+}
+
+/// One save label known for a game (`ReFixSaveEntry`): the live
+/// folder from `saves.ini` `[Paths]`, its current owner from
+/// `[Owners]` (`_pc` for the PC-native saves), which profiles hold
+/// a stash snapshot, and whether a `_pc` snapshot exists.
+pub struct SaveEntry {
+    pub label: str
+    pub live_path: Option<str>
+    pub owner_profile_id: Option<str>
+    pub live_size_bytes: u64
+    pub profile_ids_with_snapshot: Vec<str>
+    pub has_native_pc_snapshot: bool
+}
+
+/// Save entries matching one game, ported from .NET
+/// `ReadGameSaveEntriesInternal`: candidate labels are the
+/// `[Paths]` keys plus every `Profiles/<id>/Saves/<label>`
+/// directory; a label matches when its alphanumeric-cleaned form
+/// contains (or is contained in) the cleaned game name or exe
+/// stem, or the live path contains the AppID. Sorted by label.
+/// Labels that are not safe segments are skipped (the .NET code
+/// interpolated them into paths unvalidated).
+pub fn game_save_entries(
+    separator: str,
+    root: str,
+    app_id: u64,
+    game_name: str,
+    executable_path: Option<str>,
+) -> Vec<SaveEntry> needs { std.sys.Fs } fails { SuiteError } {
+    let saves_doc = read_ini_doc_opt(under(separator, root, "saves.ini"))?
+    let labels: Vec<str> = []
+    match saves_doc {
+        .Some(doc) => {
+            for key in ini_section_keys(doc.render(), "Paths") {
+                if is_safe_segment(key) && !contains_ci(labels, key) {
+                    labels.push(key.clone())
+                }
+            }
+        }
+        .None => {}
+    }
+    let profiles_dir = under(separator, root, "Profiles")
+    let profile_ids: Vec<str> = []
+    match (try std.sys.Fs.list(profiles_dir)) {
+        .Ok(listing) => {
+            for entry in listing {
+                if entry.kind is .Dir && is_safe_segment(entry.name) {
+                    profile_ids.push(entry.name.clone())
+                    let saves_dir = under(
+                        separator, profiles_dir, "${entry.name}/Saves",
+                    )
+                    match (try std.sys.Fs.list(saves_dir)) {
+                        .Ok(label_listing) => {
+                            for label_entry in label_listing {
+                                if label_entry.kind is .Dir
+                                    && is_safe_segment(label_entry.name)
+                                    && !contains_ci(labels, label_entry.name) {
+                                    labels.push(label_entry.name.clone())
+                                }
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    let clean_title = clean_token(game_name)
+    let clean_exe = match executable_path {
+        .Some(path) => {
+            let leaf = leaf_of(path)
+            let stem = if lower(leaf).ends_with(".exe") {
+                leaf[0..leaf.len() - 4].clone()
+            } else {
+                leaf.clone()
+            }
+            clean_token(stem)
+        }
+        .None => ""
+    }
+    let app_id_text = if app_id > 0 { "${app_id}" } else { "" }
+    labels.sort()
+    let entries: Vec<SaveEntry> = []
+    for label in labels {
+        let live_path: Option<str> = match saves_doc {
+            .Some(doc) => doc.get("Paths", label)
+            .None => .None
+        }
+        let clean_label = clean_token(label)
+        let matches = (clean_title.len() > 0 && clean_label.len() > 0
+            && (clean_label.contains(clean_title)
+                || clean_title.contains(clean_label)))
+            || (clean_exe.len() > 0 && clean_label.len() > 0
+                && (clean_label.contains(clean_exe)
+                    || clean_exe.contains(clean_label)))
+            || (app_id_text.len() > 0 && match live_path {
+                .Some(path) => path.contains(app_id_text)
+                .None => false
+            })
+        if !matches {
+            continue
+        }
+        let owner: Option<str> = match saves_doc {
+            .Some(doc) => match doc.get("Owners", label) {
+                .Some(value) => {
+                    if value.trim().len() > 0 {
+                        .Some(value.trim().clone())
+                    } else {
+                        .None
+                    }
+                }
+                .None => .None
+            }
+            .None => .None
+        }
+        let snapshot_ids: Vec<str> = []
+        for profile_id in profile_ids {
+            if is_dir(under(
+                separator,
+                root,
+                "Profiles/${profile_id}/Saves/${label}",
+            )) {
+                snapshot_ids.push(profile_id.clone())
+            }
+        }
+        let live_size = match live_path {
+            .Some(path) => {
+                if is_dir(path) {
+                    tree_size(separator, path, 0)
+                } else {
+                    0
+                }
+            }
+            .None => 0
+        }
+        entries.push(SaveEntry {
+            label: label.clone(),
+            live_path: live_path.clone(),
+            owner_profile_id: owner,
+            live_size_bytes: live_size,
+            profile_ids_with_snapshot: snapshot_ids,
+            has_native_pc_snapshot: is_dir(under(
+                separator, root, "Saves/_pc/${label}",
+            )),
+        })
+    }
+    move entries
+}
+
+/// Profiles split for one game (`ReFixGameProfilesResult`): those
+/// belonging to the game, the rest as importable, and the active
+/// profile id for the game.
+pub struct GameProfiles {
+    pub game_profiles: Vec<Profile>
+    pub importable_profiles: Vec<Profile>
+    pub active_profile_id: Option<str>
+}
+
+/// Port of .NET `GetGameProfilesAsync`: a profile belongs to the
+/// game when it is a `[LastProfile]` value for one of the exe
+/// keys, owns/holds a matching save snapshot, has
+/// `Profiles/<id>/Stats/<appid>/stats.ini`, its `OriginGame` is an
+/// exe key, or an assigned `[Games]` key matches an exe key or a
+/// cleaned game/exe token. Active is the matched last profile when
+/// it belongs, else the first game profile.
+pub fn game_profiles(
+    separator: str,
+    root: str,
+    app_id: u64,
+    game_name: str,
+    executable_path: Option<str>,
+    install_path: Option<str>,
+) -> GameProfiles needs { std.sys.Fs } fails { SuiteError } {
+    let all = read_profiles(separator, root)?
+    let exe_keys = exe_ini_keys_for_install(
+        separator, executable_path, game_name, install_path,
+    )
+    let clean_tokens: Vec<str> = []
+    let title_token = clean_token(game_name)
+    if title_token.len() > 0 {
+        clean_tokens.push(title_token)
+    }
+    match executable_path {
+        .Some(path) => {
+            let leaf = leaf_of(path)
+            let stem = if lower(leaf).ends_with(".exe") {
+                leaf[0..leaf.len() - 4].clone()
+            } else {
+                leaf.clone()
+            }
+            let token = clean_token(stem)
+            if token.len() > 0 && !clean_tokens.contains(token) {
+                clean_tokens.push(token)
+            }
+        }
+        .None => {}
+    }
+    for key in exe_keys {
+        let stem = if lower(key).ends_with("_exe") {
+            key[0..key.len() - 4].clone()
+        } else {
+            key.clone()
+        }
+        let token = clean_token(stem)
+        if token.len() > 0 && !clean_tokens.contains(token) {
+            clean_tokens.push(token)
+        }
+    }
+    let save_profile_ids: Vec<str> = []
+    for entry in game_save_entries(
+        separator, root, app_id, game_name, executable_path,
+    )? {
+        for profile_id in entry.profile_ids_with_snapshot {
+            if !contains_ci(save_profile_ids, profile_id) {
+                save_profile_ids.push(profile_id.clone())
+            }
+        }
+        match entry.owner_profile_id {
+            .Some(owner) => {
+                if !eq_ci(owner, "_pc")
+                    && !contains_ci(save_profile_ids, owner) {
+                    save_profile_ids.push(owner.clone())
+                }
+            }
+            .None => {}
+        }
+    }
+    let last_ids: Vec<str> = []
+    let matched_last: Option<str> = .None
+    match read_ini_doc_opt(under(separator, root, "profiles.ini"))? {
+        .Some(doc) => {
+            for key in exe_keys {
+                match doc.get("LastProfile", key) {
+                    .Some(value) => {
+                        if value.trim().len() > 0 {
+                            let id = value.trim().clone()
+                            if !contains_ci(last_ids, id) {
+                                last_ids.push(id.clone())
+                            }
+                            if matched_last is .None {
+                                matched_last = .Some(id)
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        .None => {}
+    }
+    let game: Vec<Profile> = []
+    let importable: Vec<Profile> = []
+    for profile in all {
+        let belongs = contains_ci(last_ids, profile.id)
+            || contains_ci(save_profile_ids, profile.id)
+            || (app_id > 0 && path_exists(under(
+                separator,
+                root,
+                "Profiles/${profile.id}/Stats/${app_id}/stats.ini",
+            )))
+            || match profile.origin_game {
+                .Some(origin) => contains_ci(exe_keys, origin.trim())
+                .None => false
+            }
+        if !belongs {
+            for assigned in profile.assigned_games {
+                if contains_ci(exe_keys, assigned) {
+                    belongs = true
+                    break
+                }
+                let stem = if lower(assigned).ends_with("_exe") {
+                    assigned[0..assigned.len() - 4].clone()
+                } else {
+                    assigned.clone()
+                }
+                let token = clean_token(stem)
+                if token.len() > 0 && clean_tokens.contains(token) {
+                    belongs = true
+                    break
+                }
+            }
+        }
+        if belongs {
+            game.push(profile.clone())
+        } else {
+            importable.push(profile.clone())
+        }
+    }
+    let active: Option<str> = .None
+    match matched_last {
+        .Some(id) => {
+            for profile in game {
+                if eq_ci(profile.id, id) {
+                    active = .Some(profile.id.clone())
+                    break
+                }
+            }
+        }
+        .None => {}
+    }
+    if active is .None && game.len() > 0 {
+        active = .Some(game[0].id.clone())
+    }
+    GameProfiles {
+        game_profiles: game,
+        importable_profiles: importable,
+        active_profile_id: active,
+    }
+}
+
+/// Active profile id for a game, ported from .NET
+/// `GetActiveProfileForGameAsync`: `[LastProfile]` by exe key,
+/// then `[General] LastProfile`, then the first profile.
+pub fn active_profile_for_game(
+    separator: str,
+    root: str,
+    game_name: str,
+    executable_path: Option<str>,
+    install_path: Option<str>,
+) -> Option<str> needs { std.sys.Fs } fails { SuiteError } {
+    let exe_keys = exe_ini_keys_for_install(
+        separator, executable_path, game_name, install_path,
+    )
+    match read_ini_doc_opt(under(separator, root, "profiles.ini"))? {
+        .Some(doc) => {
+            for key in exe_keys {
+                match doc.get("LastProfile", key) {
+                    .Some(value) => {
+                        if value.trim().len() > 0 {
+                            return .Some(value.trim().clone())
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            match doc.get("General", "LastProfile") {
+                .Some(value) => {
+                    if value.trim().len() > 0 {
+                        return .Some(value.trim().clone())
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let profiles = read_profiles(separator, root)?
+    if profiles.len() > 0 {
+        return .Some(profiles[0].id.clone())
+    }
+    .None
+}
+
+/// Avatar image handed in as data for profile creation; the
+/// extension is validated against the .NET allow-list.
+pub struct ProfileAvatar {
+    pub extension: str
+    pub bytes: Vec<u8>
+}
+
+priv fn clean_profile_name(name: str) -> str fails { SuiteError } {
+    let clean = name.trim().clone()
+    if clean.len() > 32 {
+        let cut: u64 = 32
+        loop {
+            if cut > 0 && clean.byte(cut) >= 128 && clean.byte(cut) < 192 {
+                cut = cut - 1
+            } else {
+                break
+            }
+        }
+        clean = clean[0..cut].trim().clone()
+    }
+    if clean.len() == 0 {
+        fail fail_with("invalid_profile_name", "profile name cannot be empty")
+    }
+    move clean
+}
+
+/// Creates a profile under `<root>/Profiles/<id>` with a `Saves`
+/// directory and a UTF-16LE BOM `profile.ini`, ported from .NET
+/// `CreateProfileAsync` (name trimmed and capped at 32 chars,
+/// `NativeSaves = 0`, `ImportedFromSteam = 0`, Unix-seconds
+/// `LastUsed`, empty `[Favorites]`/`[Games]`). The .NET service
+/// drew the 8-hex id and the SteamID64 account from
+/// `RandomNumberGenerator`; Blood services take entropy as data,
+/// so the caller supplies at least 8 random bytes (host CSPRNG)
+/// and `now_unix`. Id collisions re-derive from a hash of the
+/// entropy and a counter, never overwriting an existing profile.
+pub fn create_profile(
+    separator: str,
+    root: str,
+    name: str,
+    avatar: Option<ProfileAvatar>,
+    entropy: Vec<u8>,
+    now_unix: u64,
+) -> Profile needs { std.sys.Fs } fails { SuiteError } {
+    let clean_name = clean_profile_name(name)?
+    if entropy.len() < 8 {
+        fail fail_with(
+            "insufficient_entropy",
+            "profile creation needs at least 8 entropy bytes from the host CSPRNG, got ${entropy.len()}",
+        )
+    }
+    let avatar_ext: Option<str> = match avatar {
+        .Some(image) => {
+            let ext = lower(image.extension.trim())
+            let ext = if ext.starts_with(".") { ext } else { ".${ext}" }
+            if ext != ".png" && ext != ".jpg" && ext != ".jpeg"
+                && ext != ".webp" {
+                fail fail_with(
+                    "invalid_avatar",
+                    "avatar extension '${image.extension}' is not png/jpg/jpeg/webp",
+                )
+            }
+            .Some(ext)
+        }
+        .None => .None
+    }
+    let profiles_dir = under(separator, root, "Profiles")
+    make_dirs(profiles_dir)?
+    let id = std.enc.hex_32(std.crypto.sha256(entropy.view_of()))[0..8].clone()
+    let counter: u64 = 0
+    loop {
+        if !path_exists(join(separator, profiles_dir, id)) {
+            break
+        }
+        counter = counter + 1
+        if counter > 64 {
+            fail fail_with(
+                "profile_id_collision",
+                "could not derive a free profile id under '${profiles_dir}'",
+            )
+        }
+        let seed = entropy.clone()
+        seed.push((counter % 256).to_u8())
+        seed.push((counter / 256).to_u8())
+        id = std.enc.hex_32(std.crypto.sha256(seed.view_of()))[0..8].clone()
+    }
+    let account_seed = entropy[4].to_u64() + entropy[5].to_u64() * 256
+        + entropy[6].to_u64() * 65536 + entropy[7].to_u64() * 16777216
+    let account_id = 10000000 + account_seed % 2137483647
+    let steam_id = 76561197960265728 + account_id
+    let profile_dir = join(separator, profiles_dir, id)
+    make_dirs(under(separator, profile_dir, "Saves"))?
+    match avatar {
+        .Some(image) => {
+            match avatar_ext {
+                .Some(ext) => {
+                    write_bytes(
+                        join(separator, profile_dir, "avatar${ext}"),
+                        image.bytes,
+                    )?
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    let text = "[Profile]\r\nName = ${clean_name}\r\nSteamId = ${steam_id}\r\nNativeSaves = 0\r\nImportedFromSteam = 0\r\nLastUsed = ${now_unix}\r\nPlaytimeSeconds = 0\r\n"
+    if avatar_ext is .Some(_) {
+        text.push("Avatar = custom\r\n")
+    }
+    text.push("\r\n[Favorites]\r\n\r\n[Games]\r\n")
+    let ini_bytes = encode_ini_text(text)
+    write_bytes(join(separator, profile_dir, "profile.ini"), ini_bytes.clone())?
+    parse_profile_ini(id, ini_bytes)?
+}
+
+/// Renames a profile (`RenameProfileAsync`): patches only the
+/// `Name` key, preserving every other line and the UTF-16LE BOM
+/// encoding.
+pub fn rename_profile(
+    separator: str,
+    root: str,
+    profile_id: str,
+    new_name: str,
+) needs { std.sys.Fs } fails { SuiteError } {
+    validate_segment(profile_id, "profile id")?
+    let clean_name = clean_profile_name(new_name)?
+    let ini_path = under(
+        separator, root, "Profiles/${profile_id}/profile.ini",
+    )
+    match read_bytes_opt(ini_path) {
+        .Some(bytes) => {
+            write_bytes(
+                ini_path,
+                patch_ini_bytes(bytes, "Profile", "Name", clean_name)?,
+            )?
+        }
+        .None => {
+            fail fail_with(
+                "profile_not_found",
+                "profile.ini not found for profile '${profile_id}' under '${root}'",
+            )
+        }
+    }
+}
+
+/// Outcome of activating a profile for one game.
+pub struct ActivateProfileOutcome {
+    pub profile_id: str
+    pub exe_keys: Vec<str>
+    /// Save labels whose live folder was swapped to the target.
+    pub swapped_labels: Vec<str>
+    /// Save labels already owned by the target (live untouched).
+    pub already_active_labels: Vec<str>
+}
+
+/// Activates a profile for one game, ported from .NET
+/// `SetActiveProfileForGameInternalAsync` with the transactional
+/// swap of this module instead of `CopyDirectoryClean`:
+///
+/// 1. for every matching save entry with a live path, the current
+///    owner's live saves are stashed (`Profiles/<owner>/Saves` or
+///    `Saves/_pc`) and the target's stash deployed, atomically per
+///    label (`swap_profile_saves`); a label with neither a live
+///    folder nor a target stash is left absent, like .NET;
+/// 2. `saves.ini` `[Owners]` is updated (written when there are
+///    entries or the file already exists, like .NET);
+/// 3. `profiles.ini` `[LastProfile]` gets every exe key, and
+///    `[General] LastProfile` is only seeded when empty so one
+///    game's switch never leaks into another game's default;
+/// 4. the target `profile.ini` gets `LastUsed` (Unix seconds;
+///    .NET wrote FILETIME here and Unix at creation — reading
+///    accepts both, writing is now one scale) and the primary
+///    `[Games]` assignment.
+///
+/// All three INI files are decoded before anything moves, so an
+/// encoding failure aborts with the live saves untouched. A
+/// failure mid-swap rolls that label back; labels already swapped
+/// stay swapped and are named in the error path by the caller
+/// re-reading `saves.ini` owners (the owners file is only written
+/// after every swap succeeds).
+pub fn activate_profile_for_game(
+    separator: str,
+    root: str,
+    app_id: u64,
+    game_name: str,
+    executable_path: Option<str>,
+    install_path: Option<str>,
+    profile_id: str,
+    now_unix: u64,
+) -> ActivateProfileOutcome needs { std.sys.Fs } fails { SuiteError } {
+    validate_segment(profile_id, "profile id")?
+    let profile_ini_relative = "Profiles/${profile_id}/profile.ini"
+    if !path_exists(under(separator, root, profile_ini_relative)) {
+        fail fail_with(
+            "profile_not_found",
+            "ReFix profile '${profile_id}' not found under '${root}'",
+        )
+    }
+    let entries = game_save_entries(
+        separator, root, app_id, game_name, executable_path,
+    )?
+    // Decode every INI we will rewrite before moving any saves.
+    let saves_doc = read_ini_doc_opt(under(separator, root, "saves.ini"))?
+    let profiles_doc = read_ini_doc_opt(
+        under(separator, root, "profiles.ini"),
+    )?
+    let profile_doc = read_ini_doc_opt(
+        under(separator, root, profile_ini_relative),
+    )?
+    let exe_keys = exe_ini_keys_for_install(
+        separator, executable_path, game_name, install_path,
+    )
+    let swapped: Vec<str> = []
+    let already: Vec<str> = []
+    for entry in entries {
+        let live_path = match entry.live_path {
+            .Some(path) => {
+                if path.trim().len() == 0 {
+                    continue
+                }
+                path.clone()
+            }
+            .None => continue
+        }
+        let owner = match entry.owner_profile_id {
+            .Some(value) => value.clone()
+            .None => "_pc"
+        }
+        if eq_ci(owner, profile_id) {
+            already.push(entry.label.clone())
+            continue
+        }
+        let target_stash = save_stash_dir(
+            separator, root, profile_id, entry.label,
+        )?
+        if !is_dir(live_path) && !is_dir(target_stash) {
+            continue
+        }
+        swap_profile_saves(
+            separator, root, profile_id, .Some(owner), entry.label,
+            live_path,
+        )?
+        swapped.push(entry.label.clone())
+    }
+    if entries.len() > 0
+        || path_exists(under(separator, root, "saves.ini")) {
+        let doc = match saves_doc {
+            .Some(existing) => existing
+            .None => bluestar.core.ini.parse("")
+        }
+        for entry in entries {
+            if entry.live_path is .Some(path) {
+                if path.trim().len() > 0 {
+                    doc = doc.set("Owners", entry.label, profile_id)
+                }
+            }
+        }
+        write_ini_doc(separator, root, "saves.ini", doc)?
+    }
+    let profiles = match profiles_doc {
+        .Some(existing) => existing
+        .None => bluestar.core.ini.parse("")
+    }
+    let general = profiles.get("General", "LastProfile")
+    let general_empty = match general {
+        .Some(value) => value.trim().len() == 0
+        .None => true
+    }
+    if general_empty {
+        profiles = profiles.set("General", "LastProfile", profile_id)
+    }
+    for key in exe_keys {
+        profiles = profiles.set("LastProfile", key, profile_id)
+    }
+    write_ini_doc(separator, root, "profiles.ini", profiles)?
+    match profile_doc {
+        .Some(doc) => {
+            let updated = doc.set("Profile", "LastUsed", "${now_unix}")
+            if exe_keys.len() > 0 {
+                let display = if game_name.trim().len() > 0 {
+                    game_name.clone()
+                } else {
+                    exe_keys[0].clone()
+                }
+                updated = updated.set("Games", exe_keys[0], display)
+            }
+            write_ini_doc(separator, root, profile_ini_relative, updated)?
+        }
+        .None => {}
+    }
+    ActivateProfileOutcome {
+        profile_id: profile_id.clone(),
+        exe_keys: exe_keys,
+        swapped_labels: swapped,
+        already_active_labels: already,
+    }
+}
+
+/// Assigns an existing profile to a game (`ImportProfileForGameAsync`
+/// without the activation half): seeds `OriginGame` when empty and
+/// records the primary exe key in `[Games]`. Activation is
+/// `activate_profile_for_game`, which the caller runs when
+/// `setActive` was requested, mirroring the .NET composition.
+pub fn import_profile_for_game(
+    separator: str,
+    root: str,
+    game_name: str,
+    executable_path: Option<str>,
+    install_path: Option<str>,
+    profile_id: str,
+) -> Vec<str> needs { std.sys.Fs } fails { SuiteError } {
+    validate_segment(profile_id, "profile id")?
+    let relative = "Profiles/${profile_id}/profile.ini"
+    let doc = match read_ini_doc_opt(under(separator, root, relative))? {
+        .Some(existing) => existing
+        .None => {
+            fail fail_with(
+                "profile_not_found",
+                "ReFix profile '${profile_id}' not found under '${root}'",
+            )
+        }
+    }
+    let exe_keys = exe_ini_keys_for_install(
+        separator, executable_path, game_name, install_path,
+    )
+    let primary = if exe_keys.len() > 0 {
+        exe_keys[0].clone()
+    } else {
+        "game_exe"
+    }
+    let origin = doc.get("Profile", "OriginGame")
+    let origin_empty = match origin {
+        .Some(value) => value.trim().len() == 0
+        .None => true
+    }
+    if origin_empty {
+        doc = doc.set("Profile", "OriginGame", primary)
+    }
+    let display = if game_name.trim().len() > 0 {
+        game_name.trim().clone()
+    } else {
+        primary.clone()
+    }
+    doc = doc.set("Games", primary, display)
+    write_ini_doc(separator, root, relative, doc)?
+    move exe_keys
+}
+
+// ── Suite plan executor (filesystem steps, journal + rollback) ───────
+
+/// Text content for a `WriteText` effect (or an extra config file
+/// of a `DeployFile` step), keyed by game-relative path. The plan
+/// declares *where*; the caller supplies *what* (identity files,
+/// `steam_appid.txt`, Import DLCs configs rendered by
+/// `emulator_dlc`), so the executor never invents content.
+pub struct SuiteTextWrite {
+    pub path: str
+    pub content: str
+}
+
+/// One INI key assignment for an `IniPatch` effect path.
+pub struct SuiteIniPatch {
+    pub path: str
+    pub section: str
+    pub key: str
+    pub value: str
+}
+
+/// Same-length byte replacement for a `BytePatch` effect (the
+/// Photon AppID GUID in Unity `level0`). Every occurrence is
+/// replaced; zero occurrences is a structured failure, never a
+/// silent no-op.
+pub struct SuiteBytePatch {
+    pub path: str
+    pub find: Vec<u8>
+    pub replace: Vec<u8>
+}
+
+/// Payload tree for a `DeployTree` step: the directory inside the
+/// payload root whose files land under the step's effect path.
+pub struct SuiteTreeSource {
+    pub step_id: str
+    pub payload_relative_dir: str
+}
+
+/// Input for a `RestoreSaves` step: which live folder receives the
+/// PC-native (`_pc`) stash for `label`, and which profile owns the
+/// live saves now (required, so the swap can stash them and a
+/// rollback can swap back; discarding live saves is refused).
+pub struct SuiteRestoreSavesInput {
+    pub label: str
+    pub live_dir: str
+    pub current_owner_id: Option<str>
+}
+
+/// Everything the executor is allowed to touch, as data.
+/// `payload_root` + `manifest` resolve hash-pinned deploy effects;
+/// `profile_root` is the confirmed ReFix root (`refix_root_for`)
+/// for `RestoreSaves`; `journal_path`, when supplied, receives a
+/// rewritten-after-every-step journal file (outside the game tree
+/// is the caller's choice); `externally_completed_step_ids` lists
+/// external steps a host runner already ran and verified with
+/// `check_external_exit` — the executor records them as
+/// *reported* complete, it does not re-verify or claim them.
+pub struct SuiteExecutionContext {
+    pub separator: str
+    pub game_root: str
+    pub payload_root: Option<str>
+    pub manifest: Option<PayloadManifest>
+    pub profile_root: Option<str>
+    pub journal_path: Option<str>
+    pub text_writes: Vec<SuiteTextWrite>
+    pub ini_patches: Vec<SuiteIniPatch>
+    pub byte_patches: Vec<SuiteBytePatch>
+    pub tree_sources: Vec<SuiteTreeSource>
+    pub restore_saves: Vec<SuiteRestoreSavesInput>
+    pub externally_completed_step_ids: Vec<str>
+}
+
+/// Context with only the game tree; fill the rest as needed.
+pub fn SuiteExecutionContext.basic(
+    separator: str,
+    game_root: str,
+) -> SuiteExecutionContext {
+    SuiteExecutionContext {
+        separator: separator.clone(),
+        game_root: game_root.clone(),
+        payload_root: .None,
+        manifest: .None,
+        profile_root: .None,
+        journal_path: .None,
+        text_writes: [],
+        ini_patches: [],
+        byte_patches: [],
+        tree_sources: [],
+        restore_saves: [],
+        externally_completed_step_ids: [],
+    }
+}
+
+/// Per-step executor verdict. `status` is one of `applied`,
+/// `skipped_existing`, `pending_external`,
+/// `external_reported_complete`, `failed`, `failed_warning`,
+/// `not_run` or `planned` (dry-run).
+pub struct SuiteStepOutcome {
+    pub step_id: str
+    pub kind: str
+    pub status: str
+    pub detail: str
+}
+
+/// One journaled file mutation: what was there before (by hash)
+/// and what the executor left (by hash, `None` when removed).
+/// Previous bytes are held in memory for rollback during the run;
+/// the persisted journal file carries this same metadata.
+pub struct SuiteJournalEntry {
+    pub path: str
+    pub existed_before: bool
+    pub previous_sha256: Option<str>
+    pub new_sha256: Option<str>
+}
+
+/// Executor result. `status` is `applied`,
+/// `applied_with_pending` (warning failures and/or declarative
+/// external steps remain — see `warnings` / `pending_external`),
+/// `dry_run`, `blocked_external` (a fatal external step has not
+/// been reported complete; nothing was mutated), `refused`
+/// (preflight validation; nothing was mutated) or `rolled_back`
+/// (a fatal step failed and every journaled mutation was undone).
+/// External Windows work (SteamStub unpacking, Goldberg interface
+/// generation, Unity IL patching, DirectX expansion, firewall
+/// rules) is never executed or claimed here.
+pub struct SuiteExecutionOutcome {
+    pub operation: str
+    pub product_id: str
+    pub dry_run: bool
+    pub status: str
+    pub steps: Vec<SuiteStepOutcome>
+    pub journal: Vec<SuiteJournalEntry>
+    pub pending_external: Vec<str>
+    pub warnings: Vec<str>
+    pub error: Option<str>
+    pub rolled_back: bool
+}
+
+priv struct JournalFull {
+    pub path: str
+    pub previous: Option<Vec<u8>>
+}
+
+priv fn execution_outcome(
+    plan: SuitePlan,
+    status: str,
+    steps: Vec<SuiteStepOutcome>,
+) -> SuiteExecutionOutcome {
+    SuiteExecutionOutcome {
+        operation: plan.operation.clone(),
+        product_id: plan.product_id.clone(),
+        dry_run: plan.dry_run,
+        status: status.clone(),
+        steps: steps.clone(),
+        journal: [],
+        pending_external: [],
+        warnings: [],
+        error: .None,
+        rolled_back: false,
+    }
+}
+
+priv fn step_outcome(step: PlanStep, status: str, detail: str) -> SuiteStepOutcome {
+    SuiteStepOutcome {
+        step_id: step.id.clone(),
+        kind: step.kind.id(),
+        status: status.clone(),
+        detail: detail.clone(),
+    }
+}
+
+priv fn is_external_kind(kind: StepKind) -> bool {
+    kind is .ExternalTool || kind is .FirewallRules
+}
+
+priv fn path_has_segment(path: str, segment: str) -> bool {
+    for part in path.replace("\\", "/").split("/") {
+        if eq_ci(part, segment) {
+            return true
+        }
+    }
+    false
+}
+
+/// Preflight validation of the whole plan before anything is
+/// mutated: safe relative effect paths, no shortcut script
+/// destination, no writes into `saves/` (only `RestoreSaves` may
+/// move saves, through the profile swap), no deletions inside
+/// `saves/` / `steam_settings/` / `BepInEx/`, unique step ids.
+priv fn validate_plan_for_execution(plan: SuitePlan) fails { SuiteError } {
+    let seen_ids: Vec<str> = []
+    for step in plan.steps {
+        if contains_ci(seen_ids, step.id) {
+            fail fail_with(
+                "duplicate_step",
+                "plan step id '${step.id}' appears twice; refusing to execute",
+            )
+        }
+        seen_ids.push(step.id.clone())
+        for effect in step.effects {
+            if effect.path == "." || effect.path.starts_with("firewall:") {
+                continue
+            }
+            let normalized = match bluestar.services.emulator_dlc
+                .normalize_relative(effect.path) {
+                .Some(path) => path
+                .None => {
+                    fail fail_with(
+                        "unsafe_path",
+                        "step '${step.id}' effect path '${effect.path}' is not a safe relative path",
+                    )
+                }
+            }
+            if effect.action != "read"
+                && bluestar.services.emulator_dlc
+                    .is_shortcut_script(normalized) {
+                fail fail_with(
+                    "shortcut_script",
+                    "step '${step.id}' would deploy a Steam shortcut script into the game: '${normalized}'",
+                )
+            }
+            if effect.action == "delete" && is_user_data_path(normalized) {
+                fail fail_with(
+                    "user_data_path",
+                    "step '${step.id}' would delete user data '${normalized}'; saves/steam_settings/BepInEx are preserved",
+                )
+            }
+            if effect.action != "read"
+                && path_has_segment(normalized, "saves")
+                && !(step.kind is .RestoreSaves) {
+                fail fail_with(
+                    "user_data_path",
+                    "step '${step.id}' would write into saves/ ('${normalized}'); only the profile save swap may move saves",
+                )
+            }
+        }
+    }
+}
+
+priv fn journal_record(
+    ctx: SuiteExecutionContext,
+    relative: str,
+    mut journal: Vec<JournalFull>,
+    mut created_dirs: Vec<str>,
+) -> str needs { std.sys.Fs } fails { SuiteError } {
+    let normalized = match bluestar.services.emulator_dlc
+        .normalize_relative(relative) {
+        .Some(path) => path
+        .None => {
+            fail fail_with(
+                "unsafe_path",
+                "refusing to journal unsafe path '${relative}'",
+            )
+        }
+    }
+    for entry in journal {
+        if eq_ci(entry.path, normalized) {
+            return normalized
+        }
+    }
+    let absolute = under(ctx.separator, ctx.game_root, normalized)
+    if is_dir(absolute) {
+        fail fail_with(
+            "is_directory",
+            "'${normalized}' is a directory; the executor journals files only",
+        )
+    }
+    let parent = parent_of(normalized)
+    if parent.len() > 0 {
+        let prefix = ""
+        for segment in parent.split("/") {
+            prefix = if prefix.len() == 0 {
+                segment.clone()
+            } else {
+                "${prefix}/${segment}"
+            }
+            if !path_exists(under(ctx.separator, ctx.game_root, prefix))
+                && !contains_ci(created_dirs, prefix) {
+                created_dirs.push(prefix.clone())
+            }
+        }
+    }
+    journal.push(JournalFull {
+        path: normalized.clone(),
+        previous: read_bytes_opt(absolute),
+    })
+    move normalized
+}
+
+priv fn journal_write(
+    ctx: SuiteExecutionContext,
+    relative: str,
+    bytes: Vec<u8>,
+    mut journal: Vec<JournalFull>,
+    mut created_dirs: Vec<str>,
+) needs { std.sys.Fs } fails { SuiteError } {
+    let normalized = journal_record(ctx, relative, mut journal, mut created_dirs)?
+    let parent = parent_of(normalized)
+    if parent.len() > 0 {
+        make_dirs(under(ctx.separator, ctx.game_root, parent))?
+    }
+    write_bytes(under(ctx.separator, ctx.game_root, normalized), bytes)?
+}
+
+priv fn journal_remove(
+    ctx: SuiteExecutionContext,
+    relative: str,
+    mut journal: Vec<JournalFull>,
+    mut created_dirs: Vec<str>,
+) needs { std.sys.Fs } fails { SuiteError } {
+    let normalized = journal_record(ctx, relative, mut journal, mut created_dirs)?
+    let absolute = under(ctx.separator, ctx.game_root, normalized)
+    if path_exists(absolute) {
+        match (try std.sys.Fs.remove(absolute)) {
+            .Ok(_) => {}
+            .Err(error) => {
+                fail fail_with(
+                    "io_error", "cannot remove '${normalized}': ${error}",
+                )
+            }
+        }
+    }
+}
+
+/// Undoes every journaled mutation in reverse order, swaps any
+/// restored saves back, and removes directories the run created
+/// (deepest first, only when empty). Returns rollback problems;
+/// an empty list means the tree is back to its pre-run bytes.
+priv fn rollback_journal(
+    ctx: SuiteExecutionContext,
+    journal: Vec<JournalFull>,
+    created_dirs: Vec<str>,
+    executed_restores: Vec<SuiteRestoreSavesInput>,
+) -> Vec<str> needs { std.sys.Fs } {
+    let problems: Vec<str> = []
+    let index = executed_restores.len()
+    loop {
+        if index == 0 {
+            break
+        }
+        index = index - 1
+        let input = executed_restores[index].clone()
+        match ctx.profile_root {
+            .Some(root) => {
+                match input.current_owner_id {
+                    .Some(owner) => {
+                        let swapped = try swap_profile_saves(
+                            ctx.separator, root, owner, .Some("_pc"),
+                            input.label, input.live_dir,
+                        )
+                        match swapped {
+                            .Ok(_) => {}
+                            .Err(error) => {
+                                problems.push(
+                                    "restore-saves rollback for '${input.label}': ${error.code}: ${error.message}",
+                                )
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    let at = journal.len()
+    loop {
+        if at == 0 {
+            break
+        }
+        at = at - 1
+        let entry = journal[at].clone()
+        let absolute = under(ctx.separator, ctx.game_root, entry.path)
+        match entry.previous {
+            .Some(bytes) => {
+                let parent = parent_of(entry.path)
+                if parent.len() > 0 {
+                    match (try make_dirs(
+                        under(ctx.separator, ctx.game_root, parent),
+                    )) {
+                        .Ok(_) => {}
+                        .Err(error) => {
+                            problems.push(
+                                "rollback mkdir '${parent}': ${error.message}",
+                            )
+                        }
+                    }
+                }
+                match (try write_bytes(absolute, bytes)) {
+                    .Ok(_) => {}
+                    .Err(error) => {
+                        problems.push(
+                            "rollback write '${entry.path}': ${error.message}",
+                        )
+                    }
+                }
+            }
+            .None => {
+                if path_exists(absolute) && !is_dir(absolute) {
+                    match (try std.sys.Fs.remove(absolute)) {
+                        .Ok(_) => {}
+                        .Err(error) => {
+                            problems.push(
+                                "rollback remove '${entry.path}': ${error}",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let dir_at = created_dirs.len()
+    loop {
+        if dir_at == 0 {
+            break
+        }
+        dir_at = dir_at - 1
+        let absolute = under(
+            ctx.separator, ctx.game_root, created_dirs[dir_at],
+        )
+        match (try std.sys.Fs.remove(absolute)) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    move problems
+}
+
+priv fn journal_entries(
+    ctx: SuiteExecutionContext,
+    journal: Vec<JournalFull>,
+) -> Vec<SuiteJournalEntry> needs { std.sys.Fs } {
+    let entries: Vec<SuiteJournalEntry> = []
+    for entry in journal {
+        let absolute = under(ctx.separator, ctx.game_root, entry.path)
+        let current = read_bytes_opt(absolute)
+        entries.push(SuiteJournalEntry {
+            path: entry.path.clone(),
+            existed_before: entry.previous is .Some(_),
+            previous_sha256: match entry.previous {
+                .Some(bytes) => .Some(sha256_hex(bytes))
+                .None => .None
+            },
+            new_sha256: match current {
+                .Some(bytes) => .Some(sha256_hex(bytes))
+                .None => .None
+            },
+        })
+    }
+    move entries
+}
+
+priv fn render_journal_file(
+    plan: SuitePlan,
+    status: str,
+    steps: Vec<SuiteStepOutcome>,
+    entries: Vec<SuiteJournalEntry>,
+) -> str {
+    let text = "[Journal]\nOperation = ${plan.operation}\nProduct = ${plan.product_id}\nSuiteVersion = ${plan.suite_version}\nStatus = ${status}\n\n[Steps]\n"
+    for step in steps {
+        text.push("${step.step_id} = ${step.status}\n")
+    }
+    text.push("\n[Files]\n")
+    for entry in entries {
+        let before = entry.previous_sha256 ?? "absent"
+        let after = entry.new_sha256 ?? "absent"
+        text.push("${entry.path} = ${before} -> ${after}\n")
+    }
+    move text
+}
+
+priv fn write_journal_file(
+    ctx: SuiteExecutionContext,
+    plan: SuitePlan,
+    status: str,
+    steps: Vec<SuiteStepOutcome>,
+    journal: Vec<JournalFull>,
+) needs { std.sys.Fs } fails { SuiteError } {
+    match ctx.journal_path {
+        .Some(path) => {
+            let parent = parent_of(path.replace("\\", "/"))
+            if parent.len() > 0 {
+                make_dirs(parent)?
+            }
+            write_bytes(
+                path,
+                std.bytes.of_str(render_journal_file(
+                    plan, status, steps, journal_entries(ctx, journal),
+                )),
+            )?
+        }
+        .None => {}
+    }
+}
+
+priv fn text_write_for(
+    ctx: SuiteExecutionContext,
+    path: str,
+) -> Option<str> {
+    for write in ctx.text_writes {
+        if eq_ci(write.path, path) {
+            return .Some(write.content.clone())
+        }
+    }
+    .None
+}
+
+priv fn payload_bytes_for_hash(
+    ctx: SuiteExecutionContext,
+    step: PlanStep,
+    sha256: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { SuiteError } {
+    let manifest = match ctx.manifest {
+        .Some(value) => value
+        .None => {
+            fail fail_with(
+                "missing_input",
+                "step '${step.id}' deploys hash-pinned payload ${sha256} but no payload manifest was supplied",
+            )
+        }
+    }
+    let payload_root = match ctx.payload_root {
+        .Some(value) => value
+        .None => {
+            fail fail_with(
+                "missing_input",
+                "step '${step.id}' deploys hash-pinned payload ${sha256} but no payload root was supplied",
+            )
+        }
+    }
+    for file in manifest.files {
+        if file.sha256 == sha256 {
+            let path = under(ctx.separator, payload_root, file.path)
+            match read_bytes_opt(path) {
+                .Some(bytes) => {
+                    if sha256_hex(bytes.clone()) != sha256
+                        || bytes.len() != file.size {
+                        fail fail_with(
+                            "payload_hash_mismatch",
+                            "payload '${file.path}' does not match its manifest pin ${sha256}",
+                        )
+                    }
+                    return bytes
+                }
+                .None => {
+                    fail fail_with(
+                        "payload_missing",
+                        "payload '${file.path}' is missing under '${payload_root}'",
+                    )
+                }
+            }
+        }
+    }
+    fail fail_with(
+        "payload_missing",
+        "no manifest file carries the pinned hash ${sha256} step '${step.id}' deploys",
+    )
+}
+
+priv fn payload_bytes_for_leaf(
+    ctx: SuiteExecutionContext,
+    step: PlanStep,
+    leaf: str,
+) -> Option<Vec<u8>> needs { std.sys.Fs } fails { SuiteError } {
+    let manifest = match ctx.manifest {
+        .Some(value) => value
+        .None => return .None
+    }
+    let payload_root = match ctx.payload_root {
+        .Some(value) => value
+        .None => return .None
+    }
+    let found: Option<PayloadFileEntry> = .None
+    for file in manifest.files {
+        if eq_ci(leaf_of(file.path), leaf) {
+            if found is .Some(_) {
+                return .None
+            }
+            found = .Some(file.clone())
+        }
+    }
+    match found {
+        .Some(file) => {
+            match read_bytes_opt(under(ctx.separator, payload_root, file.path)) {
+                .Some(bytes) => {
+                    if sha256_hex(bytes.clone()) != file.sha256 {
+                        fail fail_with(
+                            "payload_hash_mismatch",
+                            "payload '${file.path}' does not match its manifest pin ${file.sha256}",
+                        )
+                    }
+                    .Some(bytes)
+                }
+                .None => .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn execute_step(
+    ctx: SuiteExecutionContext,
+    step: PlanStep,
+    mut journal: Vec<JournalFull>,
+    mut created_dirs: Vec<str>,
+    mut executed_restores: Vec<SuiteRestoreSavesInput>,
+) -> (str, str) needs { std.sys.Fs } fails { SuiteError } {
+    match step.kind {
+        .Snapshot => {
+            let snapshot = gather_snapshot(ctx.separator, ctx.game_root)
+            ("applied", "${snapshot.entries.len()} files snapshotted")
+        }
+        .Detect => {
+            let detection = detect(gather_snapshot(
+                ctx.separator, ctx.game_root,
+            ))
+            (
+                "applied",
+                "engine=${detection.engine.id()} store=${detection.store.id()} arch=${detection.arch.id()} exe=${detection.exe_path ?? "(none)"}",
+            )
+        }
+        .EnsurePayload => {
+            if step.effects.len() == 0 {
+                return ("applied", "no payload declared")
+            }
+            let manifest = match ctx.manifest {
+                .Some(value) => value
+                .None => {
+                    fail fail_with(
+                        "missing_input",
+                        "step '${step.id}' verifies a pinned payload but no manifest was supplied",
+                    )
+                }
+            }
+            validate_payload_manifest(manifest)?
+            let payload_root = match ctx.payload_root {
+                .Some(value) => value
+                .None => {
+                    fail fail_with(
+                        "missing_input",
+                        "step '${step.id}' verifies a pinned payload but no payload root was supplied",
+                    )
+                }
+            }
+            ensure_payload_on_fs(ctx.separator, payload_root, manifest)?
+            (
+                "applied",
+                "suite ${manifest.suite_version} payload verified against ${manifest.origin}",
+            )
+        }
+        .BackupFile => {
+            let source: Option<str> = .None
+            let destination: Option<str> = .None
+            for effect in step.effects {
+                if effect.action == "read" {
+                    source = .Some(effect.path.clone())
+                }
+                if effect.action == "create" {
+                    destination = .Some(effect.path.clone())
+                }
+            }
+            let from = match source {
+                .Some(path) => path
+                .None => {
+                    fail fail_with(
+                        "invalid_step",
+                        "backup step '${step.id}' declares no read effect",
+                    )
+                }
+            }
+            let to = match destination {
+                .Some(path) => path
+                .None => {
+                    fail fail_with(
+                        "invalid_step",
+                        "backup step '${step.id}' declares no create effect",
+                    )
+                }
+            }
+            if path_exists(under(ctx.separator, ctx.game_root, to)) {
+                return (
+                    "skipped_existing",
+                    "backup '${to}' already exists; first original preserved",
+                )
+            }
+            match read_bytes_opt(under(ctx.separator, ctx.game_root, from)) {
+                .Some(bytes) => {
+                    journal_write(ctx, to, bytes, mut journal, mut created_dirs)?
+                    ("applied", "backed up '${from}' to '${to}'")
+                }
+                .None => {
+                    fail fail_with(
+                        "source_missing",
+                        "backup source '${from}' does not exist",
+                    )
+                }
+            }
+        }
+        .DeployFile => {
+            let deployed: Vec<str> = []
+            let read_source: Option<str> = .None
+            for effect in step.effects {
+                if effect.action == "read" {
+                    read_source = .Some(effect.path.clone())
+                }
+            }
+            for effect in step.effects {
+                if effect.action != "create" && effect.action != "modify" {
+                    continue
+                }
+                match effect.sha256 {
+                    .Some(hash) => {
+                        let bytes = payload_bytes_for_hash(ctx, step, hash)?
+                        journal_write(
+                            ctx, effect.path, bytes, mut journal,
+                            mut created_dirs,
+                        )?
+                        deployed.push(effect.path.clone())
+                    }
+                    .None => {
+                        let written = false
+                        match text_write_for(ctx, effect.path) {
+                            .Some(content) => {
+                                journal_write(
+                                    ctx, effect.path,
+                                    std.bytes.of_str(content),
+                                    mut journal, mut created_dirs,
+                                )?
+                                written = true
+                            }
+                            .None => {}
+                        }
+                        if !written && read_source is .Some(from) {
+                            match read_bytes_opt(under(
+                                ctx.separator, ctx.game_root, from,
+                            )) {
+                                .Some(bytes) => {
+                                    journal_write(
+                                        ctx, effect.path, bytes,
+                                        mut journal, mut created_dirs,
+                                    )?
+                                    written = true
+                                }
+                                .None => {
+                                    fail fail_with(
+                                        "source_missing",
+                                        "step '${step.id}' source '${from}' does not exist",
+                                    )
+                                }
+                            }
+                        }
+                        if !written {
+                            match payload_bytes_for_leaf(
+                                ctx, step, leaf_of(effect.path),
+                            )? {
+                                .Some(bytes) => {
+                                    journal_write(
+                                        ctx, effect.path, bytes,
+                                        mut journal, mut created_dirs,
+                                    )?
+                                    written = true
+                                }
+                                .None => {}
+                            }
+                        }
+                        if !written && eq_ci(leaf_of(effect.path), "ReFix.ini") {
+                            let snapshot = gather_snapshot(
+                                ctx.separator, ctx.game_root,
+                            )
+                            for entry in snapshot.entries {
+                                if eq_ci(leaf_of(entry.path), "ReFix.ini")
+                                    && !eq_ci(entry.path, effect.path) {
+                                    match read_bytes_opt(under(
+                                        ctx.separator, ctx.game_root,
+                                        entry.path,
+                                    )) {
+                                        .Some(bytes) => {
+                                            journal_write(
+                                                ctx, effect.path, bytes,
+                                                mut journal,
+                                                mut created_dirs,
+                                            )?
+                                            written = true
+                                        }
+                                        .None => {}
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                        if !written {
+                            fail fail_with(
+                                "missing_input",
+                                "step '${step.id}' deploys '${effect.path}' with no pinned hash, text content or unique payload file; refusing to invent bytes",
+                            )
+                        }
+                        deployed.push(effect.path.clone())
+                    }
+                }
+            }
+            if deployed.len() == 0 {
+                fail fail_with(
+                    "invalid_step",
+                    "deploy step '${step.id}' declares no create/modify effect",
+                )
+            }
+            ("applied", "deployed ${std.text.join(deployed, ", ")}")
+        }
+        .DeployTree => {
+            let destination: Option<StepEffect> = .None
+            for effect in step.effects {
+                if effect.action == "create" || effect.action == "modify" {
+                    destination = .Some(effect.clone())
+                    break
+                }
+            }
+            let target = match destination {
+                .Some(effect) => effect
+                .None => {
+                    fail fail_with(
+                        "invalid_step",
+                        "deploy-tree step '${step.id}' declares no destination",
+                    )
+                }
+            }
+            let source_dir: Option<str> = .None
+            for source in ctx.tree_sources {
+                if source.step_id == step.id {
+                    source_dir = .Some(source.payload_relative_dir.clone())
+                }
+            }
+            let relative_dir = match source_dir {
+                .Some(dir) => dir
+                .None => {
+                    fail fail_with(
+                        "missing_input",
+                        "deploy-tree step '${step.id}' has no payload tree source; refusing to invent the tree",
+                    )
+                }
+            }
+            let payload_root = match ctx.payload_root {
+                .Some(value) => value
+                .None => {
+                    fail fail_with(
+                        "missing_input",
+                        "deploy-tree step '${step.id}' needs a payload root",
+                    )
+                }
+            }
+            let normalized_dir = match bluestar.services.emulator_dlc
+                .normalize_relative(relative_dir) {
+                .Some(path) => path
+                .None => {
+                    fail fail_with(
+                        "unsafe_path",
+                        "payload tree source '${relative_dir}' is not a safe relative path",
+                    )
+                }
+            }
+            let source_root = under(
+                ctx.separator, payload_root, normalized_dir,
+            )
+            if !is_dir(source_root) {
+                fail fail_with(
+                    "payload_missing",
+                    "payload tree '${normalized_dir}' is missing under '${payload_root}'",
+                )
+            }
+            let files: Vec<(str, str)> = []
+            collect_tree_files(ctx.separator, source_root, "", 0, mut files)?
+            if files.len() == 0 {
+                fail fail_with(
+                    "payload_missing",
+                    "payload tree '${normalized_dir}' is empty",
+                )
+            }
+            let hash_seen = target.sha256 is .None
+            for pair in files {
+                match read_bytes_opt(pair.1) {
+                    .Some(bytes) => {
+                        if target.sha256 is .Some(hash) {
+                            if sha256_hex(bytes.clone()) == hash {
+                                hash_seen = true
+                            }
+                        }
+                        journal_write(
+                            ctx, "${target.path}/${pair.0}", bytes,
+                            mut journal, mut created_dirs,
+                        )?
+                    }
+                    .None => {
+                        fail fail_with(
+                            "payload_missing",
+                            "payload tree file '${pair.0}' could not be read",
+                        )
+                    }
+                }
+            }
+            if !hash_seen {
+                fail fail_with(
+                    "payload_hash_mismatch",
+                    "payload tree '${normalized_dir}' contains no file matching the pinned hash of step '${step.id}'",
+                )
+            }
+            (
+                "applied",
+                "deployed ${files.len()} files into '${target.path}'",
+            )
+        }
+        .WriteText => {
+            let written: Vec<str> = []
+            for effect in step.effects {
+                if effect.action != "create" && effect.action != "modify" {
+                    continue
+                }
+                match text_write_for(ctx, effect.path) {
+                    .Some(content) => {
+                        journal_write(
+                            ctx, effect.path, std.bytes.of_str(content),
+                            mut journal, mut created_dirs,
+                        )?
+                        written.push(effect.path.clone())
+                    }
+                    .None => {
+                        fail fail_with(
+                            "missing_input",
+                            "step '${step.id}' writes '${effect.path}' but no text content was supplied for it",
+                        )
+                    }
+                }
+            }
+            ("applied", "wrote ${std.text.join(written, ", ")}")
+        }
+        .IniPatch => {
+            let patched: Vec<str> = []
+            for effect in step.effects {
+                if effect.action != "create" && effect.action != "modify" {
+                    continue
+                }
+                let patches: Vec<SuiteIniPatch> = []
+                for patch in ctx.ini_patches {
+                    if eq_ci(patch.path, effect.path) {
+                        patches.push(patch.clone())
+                    }
+                }
+                if patches.len() == 0 {
+                    fail fail_with(
+                        "missing_input",
+                        "step '${step.id}' patches '${effect.path}' but no INI assignments were supplied for it",
+                    )
+                }
+                let absolute = under(ctx.separator, ctx.game_root, effect.path)
+                let existing = match read_bytes_opt(absolute) {
+                    .Some(bytes) => decode_ini_bytes(bytes)?
+                    .None => ""
+                }
+                let doc = bluestar.core.ini.parse(existing)
+                for patch in patches {
+                    doc = doc.set(patch.section, patch.key, patch.value)
+                }
+                journal_write(
+                    ctx, effect.path, std.bytes.of_str(doc.render()),
+                    mut journal, mut created_dirs,
+                )?
+                patched.push(effect.path.clone())
+            }
+            ("applied", "patched ${std.text.join(patched, ", ")}")
+        }
+        .BytePatch => {
+            let patched: Vec<str> = []
+            for effect in step.effects {
+                if effect.action != "create" && effect.action != "modify" {
+                    continue
+                }
+                let spec: Option<SuiteBytePatch> = .None
+                for patch in ctx.byte_patches {
+                    if eq_ci(patch.path, effect.path) {
+                        spec = .Some(patch.clone())
+                    }
+                }
+                let patch = match spec {
+                    .Some(value) => value
+                    .None => {
+                        fail fail_with(
+                            "missing_input",
+                            "step '${step.id}' byte-patches '${effect.path}' but no find/replace was supplied",
+                        )
+                    }
+                }
+                if patch.find.len() == 0
+                    || patch.find.len() != patch.replace.len() {
+                    fail fail_with(
+                        "invalid_patch",
+                        "byte patch for '${effect.path}' must be same-length and non-empty",
+                    )
+                }
+                let absolute = under(ctx.separator, ctx.game_root, effect.path)
+                let bytes = match read_bytes_opt(absolute) {
+                    .Some(value) => value
+                    .None => {
+                        fail fail_with(
+                            "source_missing",
+                            "byte-patch target '${effect.path}' does not exist",
+                        )
+                    }
+                }
+                let occurrences: u64 = 0
+                let at: u64 = 0
+                loop {
+                    if at + patch.find.len() > bytes.len() {
+                        break
+                    }
+                    let same = true
+                    for offset in 0..patch.find.len() {
+                        if bytes[at + offset] != patch.find[offset] {
+                            same = false
+                            break
+                        }
+                    }
+                    if same {
+                        for offset in 0..patch.replace.len() {
+                            bytes[at + offset] = patch.replace[offset]
+                        }
+                        occurrences = occurrences + 1
+                        at = at + patch.find.len()
+                    } else {
+                        at = at + 1
+                    }
+                }
+                if occurrences == 0 {
+                    fail fail_with(
+                        "patch_pattern_not_found",
+                        "byte patch pattern not found in '${effect.path}'; nothing was patched",
+                    )
+                }
+                journal_write(
+                    ctx, effect.path, bytes, mut journal, mut created_dirs,
+                )?
+                patched.push("${effect.path} x${occurrences}")
+            }
+            ("applied", "byte-patched ${std.text.join(patched, ", ")}")
+        }
+        .ExternalTool => {
+            if ctx.externally_completed_step_ids.contains(step.id.clone()) {
+                (
+                    "external_reported_complete",
+                    "host runner reported '${step.tool_name ?? step.id}' complete; not executed or re-verified by the executor",
+                )
+            } else {
+                (
+                    "pending_external",
+                    "external tool '${step.tool_name ?? step.id}' (sha256 ${step.tool_sha256 ?? "unpinned"}) argv=${std.text.join(step.argv, " ")} is declarative; not executed",
+                )
+            }
+        }
+        .FirewallRules => {
+            if ctx.externally_completed_step_ids.contains(step.id.clone()) {
+                (
+                    "external_reported_complete",
+                    "host reported the declared firewall rules applied; not executed or re-verified by the executor",
+                )
+            } else {
+                (
+                    "pending_external",
+                    "firewall rules are declarative (applied / skipped_not_admin / failed is the host's verdict); never elevates, not executed here",
+                )
+            }
+        }
+        .Verify => {
+            let checked: Vec<str> = []
+            for effect in step.effects {
+                if effect.action != "read" || effect.path == "." {
+                    continue
+                }
+                let leaf = leaf_of(effect.path)
+                if eq_ci(effect.path, "saves")
+                    || eq_ci(effect.path, "steam_settings")
+                    || eq_ci(leaf, "BepInEx") {
+                    let present = path_exists(under(
+                        ctx.separator, ctx.game_root, effect.path,
+                    ))
+                    checked.push(
+                        "${effect.path} preserved (${if present { "present" } else { "absent" }})",
+                    )
+                    continue
+                }
+                let absolute = under(ctx.separator, ctx.game_root, effect.path)
+                match read_bytes_opt(absolute) {
+                    .Some(bytes) => {
+                        match effect.sha256 {
+                            .Some(hash) => {
+                                if sha256_hex(bytes) != hash {
+                                    fail fail_with(
+                                        "verify_mismatch",
+                                        "'${effect.path}' sha256 does not match the plan pin ${hash}",
+                                    )
+                                }
+                            }
+                            .None => {}
+                        }
+                        checked.push(effect.path.clone())
+                    }
+                    .None => {
+                        if is_dir(absolute) {
+                            checked.push("${effect.path} (directory)")
+                        } else {
+                            fail fail_with(
+                                "verify_missing",
+                                "'${effect.path}' is missing at verify time",
+                            )
+                        }
+                    }
+                }
+            }
+            if checked.len() == 0 {
+                ("applied", "nothing declared to verify")
+            } else {
+                ("applied", "verified ${std.text.join(checked, ", ")}")
+            }
+        }
+        .RestoreSaves => {
+            let label: Option<str> = .None
+            for effect in step.effects {
+                if lower(effect.path).starts_with("saves/") {
+                    label = .Some(leaf_of(effect.path))
+                }
+            }
+            let wanted = match label {
+                .Some(value) => value
+                .None => {
+                    fail fail_with(
+                        "invalid_step",
+                        "restore-saves step '${step.id}' declares no saves/<label> effect",
+                    )
+                }
+            }
+            let input: Option<SuiteRestoreSavesInput> = .None
+            for candidate in ctx.restore_saves {
+                if eq_ci(candidate.label, wanted) {
+                    input = .Some(candidate.clone())
+                }
+            }
+            let restore = match input {
+                .Some(value) => value
+                .None => {
+                    fail fail_with(
+                        "missing_input",
+                        "restore-saves step '${step.id}' needs a live folder and current owner for label '${wanted}'",
+                    )
+                }
+            }
+            let owner = match restore.current_owner_id {
+                .Some(value) => value.clone()
+                .None => {
+                    fail fail_with(
+                        "missing_input",
+                        "restore-saves for '${wanted}' refuses to discard the live saves: current owner is required",
+                    )
+                }
+            }
+            let profile_root = match ctx.profile_root {
+                .Some(value) => value
+                .None => {
+                    fail fail_with(
+                        "missing_input",
+                        "restore-saves step '${step.id}' needs the ReFix profile root",
+                    )
+                }
+            }
+            swap_profile_saves(
+                ctx.separator, profile_root, "_pc", .Some(owner),
+                restore.label, restore.live_dir,
+            )?
+            executed_restores.push(restore.clone())
+            (
+                "applied",
+                "native saves for '${wanted}' restored to '${restore.live_dir}'; previous live saves stashed under their owner",
+            )
+        }
+        .RemoveKnownArtifact => {
+            let removed: Vec<str> = []
+            for effect in step.effects {
+                if effect.action != "delete" {
+                    continue
+                }
+                let absolute = under(ctx.separator, ctx.game_root, effect.path)
+                if !path_exists(absolute) {
+                    removed.push("${effect.path} (already gone)")
+                    continue
+                }
+                if is_dir(absolute) {
+                    fail fail_with(
+                        "is_directory",
+                        "refusing to remove directory '${effect.path}' as a known artifact",
+                    )
+                }
+                match effect.sha256 {
+                    .Some(hash) => {
+                        match read_bytes_opt(absolute) {
+                            .Some(bytes) => {
+                                if sha256_hex(bytes) != hash {
+                                    fail fail_with(
+                                        "hash_mismatch",
+                                        "'${effect.path}' no longer matches the journal hash; refusing to delete a user-modified file",
+                                    )
+                                }
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+                journal_remove(
+                    ctx, effect.path, mut journal, mut created_dirs,
+                )?
+                removed.push(effect.path.clone())
+            }
+            ("applied", "removed ${std.text.join(removed, ", ")}")
+        }
+    }
+}
+
+/// Executes the filesystem steps of a `SuitePlan` transactionally.
+///
+/// - Dry-run plans are reported step by step and mutate nothing.
+/// - Preflight refuses unsafe/user-data/shortcut effects before
+///   any write; a fatal external/firewall step that the host has
+///   not reported complete blocks the whole plan
+///   (`blocked_external`) instead of deploying around a missing
+///   SteamStub/IL step. Warning external steps proceed and stay
+///   listed in `pending_external` — never claimed as done.
+/// - Every file mutation is journaled with its previous bytes;
+///   a fatal step failure rolls the journal back in reverse
+///   (including swapping restored saves back) and the outcome
+///   says `rolled_back` with the structured error. Warning step
+///   failures are recorded and execution continues.
+/// - `saves/`, `steam_settings/` and `BepInEx/` user data is
+///   preserved: deletions there are refused in preflight, writes
+///   into `saves/` are refused outside `RestoreSaves`, and the
+///   identity files under `steam_settings/` are only ever the
+///   exact text writes the caller supplied.
+pub fn execute_suite_plan(
+    plan: SuitePlan,
+    ctx: SuiteExecutionContext,
+) -> SuiteExecutionOutcome needs { std.sys.Fs } {
+    if plan.dry_run {
+        let steps: Vec<SuiteStepOutcome> = []
+        let pending: Vec<str> = []
+        for step in plan.steps {
+            if is_external_kind(step.kind)
+                && !ctx.externally_completed_step_ids.contains(step.id.clone()) {
+                pending.push(step.id.clone())
+                steps.push(step_outcome(
+                    step, "pending_external",
+                    "declarative external step; not executed in dry-run or apply",
+                ))
+            } else {
+                steps.push(step_outcome(step, "planned", step.title))
+            }
+        }
+        let outcome = execution_outcome(plan, "dry_run", steps)
+        outcome.pending_external = pending
+        return outcome
+    }
+    let preflight = try validate_plan_for_execution(plan)
+    match preflight {
+        .Ok(_) => {}
+        .Err(error) => {
+            let steps: Vec<SuiteStepOutcome> = []
+            for step in plan.steps {
+                steps.push(step_outcome(step, "not_run", "preflight refused"))
+            }
+            let outcome = execution_outcome(plan, "refused", steps)
+            outcome.error = .Some("${error.code}: ${error.message}")
+            return outcome
+        }
+    }
+    if ctx.game_root.trim().len() == 0 || !is_dir(ctx.game_root) {
+        let steps: Vec<SuiteStepOutcome> = []
+        for step in plan.steps {
+            steps.push(step_outcome(step, "not_run", "game root missing"))
+        }
+        let outcome = execution_outcome(plan, "refused", steps)
+        outcome.error = .Some(
+            "invalid_path: game root '${ctx.game_root}' does not exist",
+        )
+        return outcome
+    }
+    let blocking: Vec<str> = []
+    for step in plan.steps {
+        if is_external_kind(step.kind) && step.severity is .Fatal
+            && !ctx.externally_completed_step_ids.contains(step.id.clone()) {
+            blocking.push(step.id.clone())
+        }
+    }
+    if blocking.len() > 0 {
+        let steps: Vec<SuiteStepOutcome> = []
+        for step in plan.steps {
+            if blocking.contains(step.id.clone()) {
+                steps.push(step_outcome(
+                    step, "pending_external",
+                    "fatal external step not reported complete; plan blocked before any mutation",
+                ))
+            } else {
+                steps.push(step_outcome(step, "not_run", "blocked by external step"))
+            }
+        }
+        let outcome = execution_outcome(plan, "blocked_external", steps)
+        outcome.pending_external = blocking.clone()
+        outcome.error = .Some(
+            "external_pending: fatal external steps pending: ${std.text.join(blocking, ", ")}",
+        )
+        return outcome
+    }
+    let journal: Vec<JournalFull> = []
+    let created_dirs: Vec<str> = []
+    let executed_restores: Vec<SuiteRestoreSavesInput> = []
+    let steps: Vec<SuiteStepOutcome> = []
+    let pending: Vec<str> = []
+    let warnings: Vec<str> = []
+    let journal_started = try write_journal_file(
+        ctx, plan, "started", steps, journal,
+    )
+    match journal_started {
+        .Ok(_) => {}
+        .Err(error) => {
+            for step in plan.steps {
+                steps.push(step_outcome(step, "not_run", "journal unavailable"))
+            }
+            let outcome = execution_outcome(plan, "refused", steps)
+            outcome.error = .Some("${error.code}: ${error.message}")
+            return outcome
+        }
+    }
+    let failure: Option<SuiteError> = .None
+    for step in plan.steps {
+        if failure is .Some(_) {
+            steps.push(step_outcome(step, "not_run", "rolled back"))
+            continue
+        }
+        let result = try execute_step(
+            ctx, step, mut journal, mut created_dirs,
+            mut executed_restores,
+        )
+        match result {
+            .Ok(pair) => {
+                if pair.0 == "pending_external" {
+                    pending.push(step.id.clone())
+                }
+                steps.push(step_outcome(step, pair.0, pair.1))
+            }
+            .Err(error) => {
+                if step.severity is .Warning {
+                    warnings.push(
+                        "${step.id}: ${error.code}: ${error.message}",
+                    )
+                    steps.push(step_outcome(
+                        step, "failed_warning",
+                        "${error.code}: ${error.message}",
+                    ))
+                } else {
+                    failure = .Some(error.clone())
+                    steps.push(step_outcome(
+                        step, "failed",
+                        "${error.code}: ${error.message}",
+                    ))
+                }
+            }
+        }
+        let journal_written = try write_journal_file(
+            ctx, plan,
+            if failure is .Some(_) { "rolling_back" } else { "running" },
+            steps, journal,
+        )
+        match journal_written {
+            .Ok(_) => {}
+            .Err(error) => {
+                if failure is .None {
+                    failure = .Some(error.clone())
+                    warnings.push(
+                        "journal write failed mid-run: ${error.message}",
+                    )
+                }
+            }
+        }
+    }
+    match failure {
+        .Some(error) => {
+            let problems = rollback_journal(
+                ctx, journal, created_dirs, executed_restores,
+            )
+            let outcome = execution_outcome(plan, "rolled_back", steps)
+            outcome.journal = journal_entries(ctx, journal)
+            outcome.pending_external = pending
+            outcome.warnings = warnings
+            outcome.rolled_back = true
+            outcome.error = .Some(
+                if problems.len() == 0 {
+                    "${error.code}: ${error.message}"
+                } else {
+                    "${error.code}: ${error.message}; rollback problems: ${std.text.join(problems, "; ")}"
+                },
+            )
+            match (try write_journal_file(
+                ctx, plan, "rolled_back", steps, journal,
+            )) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            outcome
+        }
+        .None => {
+            let status = if pending.len() > 0 || warnings.len() > 0 {
+                "applied_with_pending"
+            } else {
+                "applied"
+            }
+            let outcome = execution_outcome(plan, status, steps)
+            outcome.journal = journal_entries(ctx, journal)
+            outcome.pending_external = pending
+            outcome.warnings = warnings
+            match (try write_journal_file(
+                ctx, plan, status, steps, journal,
+            )) {
+                .Ok(_) => {}
+                .Err(journal_error) => {
+                    outcome.warnings.push(
+                        "journal final write failed: ${journal_error.message}",
+                    )
+                }
+            }
+            outcome
+        }
+    }
+}
+
 // ── Tests ────────────────────────────────────────────────────────────
 
 priv fn fixture_hash(name: str) -> str {
@@ -4768,5 +7215,334 @@ test "gather snapshot from memfs feeds pure detection" {
         assert detection.exe_path == .Some("CoolGame.exe")
         assert detection.plugin_dirs_x64
             == ["CoolGame_Data/Plugins/x86_64"]
+    }
+}
+
+test "refix root is the appdata sibling confirmed against dotnet" {
+    assert refix_root_for(
+        .Windows, .Some("C:\\Users\\valen\\AppData\\Roaming\\BlueStar"),
+    ) == .Some("C:\\Users\\valen\\AppData\\Roaming\\ReFix")
+    assert refix_root_from_env(
+        .Windows, .None, .Some("C:\\Users\\valen\\AppData\\Roaming"), .None,
+    ) == .Some("C:\\Users\\valen\\AppData\\Roaming\\ReFix")
+    assert refix_root_from_env(.Linux, .Some("/home/valen"), .None, .None)
+        == .Some("/home/valen/.config/ReFix")
+    assert refix_root_from_env(
+        .Linux, .Some("/home/valen"), .None, .Some("/home/valen/.cfg"),
+    ) == .Some("/home/valen/.cfg/ReFix")
+    assert refix_root_for(.Windows, .None) == .None
+    assert refix_root_from_env(.Linux, .None, .None, .None) == .None
+    assert save_backup_root_for(.Linux, .Some("/home/valen/.config/BlueStar"))
+        == .Some("/home/valen/.config/BlueStar/save-backups")
+    assert exe_ini_keys(.Some("C:\\Games\\Cool Game.exe"), "Cool Game")
+        == ["cool_game_exe", "CoolGame_exe"]
+}
+
+test "create and activate profile swaps saves and writes utf16 inis" {
+    provide { std.sys.MemFs } {
+        let first = create_profile(
+            "/", "/refix", "First", .None,
+            [1, 2, 3, 4, 5, 6, 7, 8], 1700000000,
+        )?
+        let second = create_profile(
+            "/", "/refix", "Second", .None,
+            [9, 10, 11, 12, 13, 14, 15, 16], 1700000100,
+        )?
+        assert first.id != second.id
+        assert first.id.len() == 8
+        assert read_profiles("/", "/refix")?.len() == 2
+        assert (try create_profile(
+            "/", "/refix", "NoEntropy", .None, [1, 2], 1700000000,
+        )).is_err()
+        // Live saves belong to first; second holds a stash.
+        write_fixture_text("/live/CoolGame/slot.sav", "first-save")?
+        write_fixture_text(
+            "/refix/Profiles/${second.id}/Saves/CoolGame/slot.sav",
+            "second-save",
+        )?
+        write_fixture(
+            "/refix/saves.ini",
+            encode_ini_text(
+                "[Owners]\nCoolGame = ${first.id}\n\n[Paths]\nCoolGame = /live/CoolGame\n",
+            ),
+        )?
+        let split = game_profiles(
+            "/", "/refix", 1234560, "Cool Game",
+            .Some("/games/cool/CoolGame.exe"), .Some("/games/cool"),
+        )?
+        assert split.game_profiles.len() == 2
+        let entries = game_save_entries(
+            "/", "/refix", 1234560, "Cool Game",
+            .Some("/games/cool/CoolGame.exe"),
+        )?
+        assert entries.len() == 1
+        assert entries[0].owner_profile_id == .Some(first.id.clone())
+        assert entries[0].profile_ids_with_snapshot == [second.id.clone()]
+
+        let outcome = activate_profile_for_game(
+            "/", "/refix", 1234560, "Cool Game",
+            .Some("/games/cool/CoolGame.exe"), .Some("/games/cool"),
+            second.id, 1700000200,
+        )?
+        assert outcome.swapped_labels == ["CoolGame"]
+        assert std.sys.Fs.read_text("/live/CoolGame/slot.sav")?
+            == "second-save"
+        assert std.sys.Fs.read_text(
+            "/refix/Profiles/${first.id}/Saves/CoolGame/slot.sav",
+        )? == "first-save"
+        let saves_bytes = std.sys.Fs.read("/refix/saves.ini")?
+        assert saves_bytes[0] == 255 && saves_bytes[1] == 254
+        assert read_ini_value(saves_bytes, "Owners", "CoolGame")?
+            == .Some(second.id.clone())
+        let profiles_bytes = std.sys.Fs.read("/refix/profiles.ini")?
+        assert read_ini_value(profiles_bytes, "LastProfile", "coolgame_exe")?
+            == .Some(second.id.clone())
+        assert read_ini_value(profiles_bytes, "General", "LastProfile")?
+            == .Some(second.id.clone())
+        let profile_bytes = std.sys.Fs.read(
+            "/refix/Profiles/${second.id}/profile.ini",
+        )?
+        assert read_ini_value(profile_bytes, "Profile", "LastUsed")?
+            == .Some("1700000200")
+        assert read_ini_value(profile_bytes, "Games", "coolgame_exe")?
+            == .Some("Cool Game")
+        assert active_profile_for_game(
+            "/", "/refix", "Cool Game",
+            .Some("/games/cool/CoolGame.exe"), .None,
+        )? == .Some(second.id.clone())
+        // Re-activating the owner is a no-op swap.
+        let again = activate_profile_for_game(
+            "/", "/refix", 1234560, "Cool Game",
+            .Some("/games/cool/CoolGame.exe"), .None,
+            second.id, 1700000300,
+        )?
+        assert again.already_active_labels == ["CoolGame"]
+        assert again.swapped_labels.len() == 0
+        assert (try activate_profile_for_game(
+            "/", "/refix", 1234560, "Cool Game", .None, .None,
+            "deadbeef", 1700000300,
+        )).is_err()
+    }
+}
+
+priv fn executor_fixture_plan(dry_run: bool) -> SuitePlan {
+    let proxy_hash = sha256_hex(std.bytes.of_str("proxy"))
+    let snapshot = base_step("snapshot", .Snapshot, "snapshot")
+    snapshot.effects.push(effect(".", "read", .None))
+    let ensure = base_step("ensure-payload", .EnsurePayload, "ensure")
+    ensure.effects.push(effect(
+        "bin/online/steam_api64.dll", "read", .Some(proxy_hash.clone()),
+    ))
+    let backup = base_step("steam-api.backup.root", .BackupFile, "backup")
+    backup.effects.push(effect("steam_api64.dll", "read", .None))
+    backup.effects.push(effect("steam_api64_original.dll", "create", .None))
+    let deploy = base_step("steam-api.deploy.root", .DeployFile, "deploy")
+    deploy.effects.push(effect(
+        "steam_api64.dll", "modify", .Some(proxy_hash.clone()),
+    ))
+    let ini = base_step("refix-ini.patch", .IniPatch, "ini")
+    ini.effects.push(effect("ReFix.ini", "modify", .None))
+    let appid = base_step("steam-appid.write", .WriteText, "appid")
+    appid.effects.push(effect("steam_appid.txt", "create", .None))
+    let firewall = base_step("firewall.rules", .FirewallRules, "firewall")
+    firewall.severity = .Warning
+    firewall.capability = .Windows
+    firewall.effects.push(effect("firewall:ReFix CoolGame", "create", .None))
+    let verify = base_step("verify", .Verify, "verify")
+    verify.effects.push(effect("ReFix.ini", "read", .None))
+    verify.effects.push(effect(
+        "steam_api64.dll", "read", .Some(proxy_hash.clone()),
+    ))
+    verify.effects.push(effect("saves", "read", .None))
+    verify.effects.push(effect("steam_settings", "read", .None))
+    SuitePlan {
+        operation: "deploy",
+        product_id: "refix_valve",
+        suite_version: "2.7.3",
+        dry_run: dry_run,
+        steps: [
+            snapshot, ensure, backup, deploy, ini, appid, firewall, verify,
+        ],
+    }
+}
+
+priv fn executor_fixture_ctx() -> SuiteExecutionContext {
+    let ctx = SuiteExecutionContext.basic("/", "/game")
+    ctx.payload_root = .Some("/suite")
+    ctx.manifest = .Some(PayloadManifest {
+        suite_version: "2.7.3",
+        origin: "github:Coronitaa/ReFix@v2.7.3",
+        files: [
+            PayloadFileEntry {
+                path: "bin/online/steam_api64.dll",
+                sha256: sha256_hex(std.bytes.of_str("proxy")),
+                size: 5,
+                destinations: ["steam_api64.dll"],
+            },
+        ],
+        tools: [],
+    })
+    ctx.journal_path = .Some("/journal/run.ini")
+    ctx.text_writes = [
+        SuiteTextWrite { path: "steam_appid.txt", content: "480\n" },
+    ]
+    ctx.ini_patches = [
+        SuiteIniPatch {
+            path: "ReFix.ini", section: "Steam", key: "RealAppId",
+            value: "1234560",
+        },
+    ]
+    move ctx
+}
+
+priv fn seed_executor_game() needs { std.sys.Fs } fails { SuiteError } {
+    write_fixture_text("/game/steam_api64.dll", "original")?
+    write_fixture_text("/game/ReFix.ini", "[Steam]\nCustomKey = keep\n")?
+    write_fixture_text("/game/saves/CoolGame/slot.sav", "user-save")?
+    write_fixture_text("/game/steam_settings/custom.txt", "user-setting")?
+    write_fixture_text("/game/BepInEx/plugins/user.dll", "user-mod")?
+    write_fixture_text("/suite/bin/online/steam_api64.dll", "proxy")?
+}
+
+test "executor applies filesystem steps, preserves user data, firewall pending" {
+    provide { std.sys.MemFs } {
+        seed_executor_game()?
+        let dry = execute_suite_plan(
+            executor_fixture_plan(true), executor_fixture_ctx(),
+        )
+        assert dry.status == "dry_run"
+        assert dry.pending_external == ["firewall.rules"]
+        assert std.sys.Fs.read_text("/game/steam_api64.dll")? == "original"
+        assert !std.sys.Fs.exists("/game/steam_api64_original.dll")?
+
+        let outcome = execute_suite_plan(
+            executor_fixture_plan(false), executor_fixture_ctx(),
+        )
+        assert outcome.status == "applied_with_pending"
+        assert outcome.pending_external == ["firewall.rules"]
+        assert !outcome.rolled_back
+        assert std.sys.Fs.read_text("/game/steam_api64.dll")? == "proxy"
+        assert std.sys.Fs.read_text("/game/steam_api64_original.dll")?
+            == "original"
+        assert std.sys.Fs.read_text("/game/steam_appid.txt")? == "480\n"
+        let ini_text = std.sys.Fs.read_text("/game/ReFix.ini")?
+        assert ini_text.contains("CustomKey = keep")
+        assert ini_text.contains("RealAppId = 1234560")
+        // User data untouched.
+        assert std.sys.Fs.read_text("/game/saves/CoolGame/slot.sav")?
+            == "user-save"
+        assert std.sys.Fs.read_text("/game/steam_settings/custom.txt")?
+            == "user-setting"
+        assert std.sys.Fs.read_text("/game/BepInEx/plugins/user.dll")?
+            == "user-mod"
+        assert outcome.journal.len() >= 4
+        let journal_text = std.sys.Fs.read_text("/journal/run.ini")?
+        assert journal_text.contains("Status = applied_with_pending")
+        assert journal_text.contains("steam_api64.dll = ")
+    }
+}
+
+test "executor rolls back journal on fatal step failure" {
+    provide { std.sys.MemFs } {
+        seed_executor_game()?
+        let plan = executor_fixture_plan(false)
+        // Remove the text content: steam-appid.write now fails fatal
+        // after backup + deploy + ini patch already mutated files.
+        let ctx = executor_fixture_ctx()
+        ctx.text_writes = []
+        let outcome = execute_suite_plan(plan, ctx)
+        assert outcome.status == "rolled_back"
+        assert outcome.rolled_back
+        assert (outcome.error ?? "").contains("missing_input")
+        assert std.sys.Fs.read_text("/game/steam_api64.dll")? == "original"
+        assert !std.sys.Fs.exists("/game/steam_api64_original.dll")?
+        assert std.sys.Fs.read_text("/game/ReFix.ini")?
+            == "[Steam]\nCustomKey = keep\n"
+        assert !std.sys.Fs.exists("/game/steam_appid.txt")?
+        assert std.sys.Fs.read_text("/game/saves/CoolGame/slot.sav")?
+            == "user-save"
+        assert std.sys.Fs.read_text("/journal/run.ini")?
+            .contains("Status = rolled_back")
+    }
+}
+
+test "executor blocks on fatal external step and refuses user data deletion" {
+    provide { std.sys.MemFs } {
+        seed_executor_game()?
+        let unpack = base_step("steamstub.unpack", .ExternalTool, "unpack")
+        unpack.capability = .Windows
+        unpack.tool_name = .Some("steamless")
+        unpack.tool_sha256 = .Some(fixture_hash("tool:steamless"))
+        unpack.argv = ["steamless", "CoolGame.exe"]
+        unpack.effects.push(effect("CoolGame.exe", "modify", .None))
+        let plan = executor_fixture_plan(false)
+        plan.steps = [unpack]
+        let blocked = execute_suite_plan(plan.clone(), executor_fixture_ctx())
+        assert blocked.status == "blocked_external"
+        assert blocked.pending_external == ["steamstub.unpack"]
+        assert std.sys.Fs.read_text("/game/steam_api64.dll")? == "original"
+        // Host-reported completion unblocks, recorded as reported.
+        let ctx = executor_fixture_ctx()
+        ctx.externally_completed_step_ids = ["steamstub.unpack"]
+        let reported = execute_suite_plan(plan, ctx)
+        assert reported.status == "applied"
+        assert reported.steps[0].status == "external_reported_complete"
+
+        let evil = base_step("remove.saves", .RemoveKnownArtifact, "evil")
+        evil.effects.push(effect("saves/CoolGame/slot.sav", "delete", .None))
+        let evil_plan = SuitePlan {
+            operation: "uninstall",
+            product_id: "refix_valve",
+            suite_version: "2.7.3",
+            dry_run: false,
+            steps: [evil],
+        }
+        let refused = execute_suite_plan(evil_plan, executor_fixture_ctx())
+        assert refused.status == "refused"
+        assert std.sys.Fs.read_text("/game/saves/CoolGame/slot.sav")?
+            == "user-save"
+    }
+}
+
+test "executor uninstall plan restores saves and original, keeps user data" {
+    provide { std.sys.MemFs } {
+        write_fixture_text("/game/steam_api64.dll", "proxy")?
+        write_fixture_text("/game/steam_api64_original.dll", "original")?
+        write_fixture_text("/game/saves/keep.sav", "keep")?
+        write_fixture_text("/game/steam_settings/custom.txt", "keep")?
+        write_fixture_text("/live/CoolGame/slot.sav", "profile-save")?
+        write_fixture_text("/refix/Saves/_pc/CoolGame/slot.sav", "pc-save")?
+        let manifest = InstallManifest {
+            suite_version: "2.7.3",
+            product_id: "refix_valve",
+            deployed: [
+                DeployedFile {
+                    path: "steam_api64.dll",
+                    sha256: sha256_hex(std.bytes.of_str("proxy")),
+                    backup_path: .Some("steam_api64_original.dll"),
+                },
+            ],
+            firewall_rule_names: [],
+        }
+        let plan = build_uninstall_plan(manifest, ["CoolGame"], false)?
+        let ctx = SuiteExecutionContext.basic("/", "/game")
+        ctx.profile_root = .Some("/refix")
+        ctx.restore_saves = [
+            SuiteRestoreSavesInput {
+                label: "CoolGame",
+                live_dir: "/live/CoolGame",
+                current_owner_id: .Some("aaaa"),
+            },
+        ]
+        let outcome = execute_suite_plan(plan, ctx)
+        assert outcome.status == "applied"
+        assert std.sys.Fs.read_text("/live/CoolGame/slot.sav")? == "pc-save"
+        assert std.sys.Fs.read_text(
+            "/refix/Profiles/aaaa/Saves/CoolGame/slot.sav",
+        )? == "profile-save"
+        assert std.sys.Fs.read_text("/game/steam_api64.dll")? == "original"
+        assert std.sys.Fs.read_text("/game/saves/keep.sav")? == "keep"
+        assert std.sys.Fs.read_text("/game/steam_settings/custom.txt")?
+            == "keep"
     }
 }

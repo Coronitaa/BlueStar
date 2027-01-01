@@ -118,8 +118,7 @@ pub fn host_mods_config(cache_root: str) -> HostModsConfig {
 /// Releases de loader (BepInEx/UE4SS) para la superficie de mods:
 /// el caller host de los parsers de `mods_online` (vía AE). La
 /// lista sale de GitHub con fallback builtin dentro del servicio;
-/// instalar el loader sigue siendo el flujo de mods existente,
-/// esto solo lista versiones reales para elegir.
+/// la release elegida se instala con `install_loader` (abajo).
 pub struct LoaderReleasesOutcome {
     pub ok: bool = false
     pub code: str = ""
@@ -159,6 +158,1572 @@ pub fn loader_releases(
             message: error.message.clone(),
             backend: normalized.clone(),
         }
+    }
+}
+
+/// Pedido de instalación de loader: la release elegida de
+/// `loader_releases` (o equivalente), la carpeta de instalación del
+/// juego y el separador del host. El destino real se resuelve por
+/// engine como en .NET: BepInEx va a la raíz Unity (carpeta con
+/// `UnityPlayer.dll` o `*_Data` válido, BFS hasta 4 niveles, fallback
+/// la propia carpeta) y UE4SS junto al `*-Win64-Shipping.exe` /
+/// `*-WinGDK-Shipping.exe` (búsqueda hasta 6 niveles, prefiere
+/// `Binaries/Win64|WinGDK` fuera de `Engine/`, desempata el exe más
+/// grande). `cache_root` es donde baja el ZIP temporal
+/// (`loader_cache/`); vacío usa `<install>/.bluestar-loader-cache`.
+pub struct LoaderInstallRequest {
+    pub backend: str = ""
+    pub release: bluestar.services.mods_online.LoaderRelease
+    pub install_path: str = ""
+    pub separator: str = "/"
+    pub cache_root: str = ""
+}
+
+/// Resultado estructurado de instalar/desinstalar un loader.
+/// `code`: `installed` / `uninstalled` en éxito; `blu_required`,
+/// `unsupported_loader`, `invalid_argument`, `not_found` (sin carpeta
+/// del juego o sin shipping exe), `install_blocked` (WindowsApps),
+/// `download_failed`, `digest_mismatch`, `invalid_archive`,
+/// `unsafe_path`, `duplicate_entry`, `too_large`, `io_error` y
+/// `not_installed` (desinstalar sin manifiesto ni rastro legacy).
+/// `digest_verified` solo es true si la release traía digest
+/// SHA-256 de GitHub y el ZIP bajado lo cumplió; sin digest la
+/// instalación sigue (como .NET) pero lo declara en false y en el
+/// mensaje. `files_written`/`files_removed` cuentan archivos del
+/// loader, nunca mods del usuario: lo preexistente bajo
+/// `BepInEx/plugins|config` o `UE4SS-settings.ini`/`mods.txt` se
+/// preserva y se lista en `preserved_files`.
+pub struct LoaderInstallOutcome {
+    pub ok: bool = false
+    pub code: str = ""
+    pub message: str = ""
+    pub backend: str = ""
+    pub version: str = ""
+    pub target_directory: str = ""
+    pub files_written: u64 = 0
+    pub files_removed: u64 = 0
+    pub preserved_files: Vec<str> = []
+    pub digest_verified: bool = false
+    pub updated: bool = false
+}
+
+// Caps del ZIP de loader: los paquetes reales pesan pocos MB y
+// cientos de archivos; esto acota zip-bombs sin acercarse a los
+// límites de mods de juego de `mods`/`host_archive`.
+priv const LOADER_MAX_ZIP_BYTES: u64 = 256 * 1024 * 1024
+priv const LOADER_MAX_ENTRIES: u64 = 10000
+priv const LOADER_MAX_ENTRY_BYTES: u64 = 128 * 1024 * 1024
+priv const LOADER_MAX_INFLATED_BYTES: u64 = 512 * 1024 * 1024
+
+priv fn loader_refusal(
+    backend: str,
+    code: str,
+    message: str,
+) -> LoaderInstallOutcome {
+    LoaderInstallOutcome {
+        ok: false,
+        code: code.clone(),
+        message: message.clone(),
+        backend: backend.clone(),
+    }
+}
+
+priv fn loader_gate(
+    membership: bluestar.core.blu.BluMembership,
+    backend: str,
+    operation: bluestar.services.mods.ModOperation,
+) -> Option<LoaderInstallOutcome> {
+    match (try bluestar.services.mods.authorize_operation(
+        membership,
+        operation,
+    )) {
+        .Ok(_) => .None
+        .Err(error) => .Some(LoaderInstallOutcome {
+            ok: false,
+            code: error.code.clone(),
+            message: error.message.clone(),
+            backend: backend.clone(),
+        })
+    }
+}
+
+priv fn loader_join(separator: str, root: str, relative: str) -> str {
+    let leaf = if separator == "/" {
+        relative.clone()
+    } else {
+        std.text.join(relative.split("/"), separator)
+    }
+    if root.len() == 0 {
+        return move leaf
+    }
+    if root.ends_with(separator) {
+        return "${root}${leaf}"
+    }
+    "${root}${separator}${leaf}"
+}
+
+priv fn loader_parent(separator: str, path: str) -> str {
+    let trimmed = path.clone()
+    loop {
+        if trimmed.len() > 1 && trimmed.ends_with(separator) {
+            trimmed = trimmed[0..trimmed.len() - separator.len()].clone()
+        } else {
+            break
+        }
+    }
+    let cut: i64 = -1
+    for i in 0..trimmed.len() {
+        if trimmed[i..i + separator.len()] == separator {
+            cut = i.to_i64()
+        }
+    }
+    if cut <= 0 {
+        return trimmed.clone()
+    }
+    trimmed[0..cut.to_u64()].clone()
+}
+
+priv fn loader_base_name(separator: str, path: str) -> str {
+    let parent = loader_parent(separator, path)
+    if parent.len() >= path.len() {
+        return path.clone()
+    }
+    path[parent.len() + separator.len()..path.len()].clone()
+}
+
+priv fn loader_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => stat.kind is .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn loader_is_file(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => stat.kind is .File
+        .Err(_) => false
+    }
+}
+
+priv fn loader_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(value) => value
+        .Err(_) => false
+    }
+}
+
+priv struct LoaderDirEntry {
+    name: str
+    is_dir: bool
+}
+
+priv fn loader_list(path: str) -> Vec<LoaderDirEntry> needs { std.sys.Fs } {
+    let out: Vec<LoaderDirEntry> = []
+    match (try std.sys.Fs.list(path)) {
+        .Ok(entries) => {
+            for entry in entries {
+                out.push(LoaderDirEntry {
+                    name: entry.name.clone(),
+                    is_dir: entry.kind is .Dir,
+                })
+            }
+        }
+        .Err(_) => {}
+    }
+    move out
+}
+
+priv fn loader_contains_ci(items: Vec<str>, wanted: str) -> bool {
+    for item in items {
+        if eq_ci(item, wanted) {
+            return true
+        }
+    }
+    false
+}
+
+// ── Destino por engine (GameRootResolver / Ue4ssPaths en .NET) ──────
+
+priv fn loader_is_unity_root(
+    separator: str,
+    directory: str,
+) -> bool needs { std.sys.Fs } {
+    let markers: Vec<str> = [
+        "Managed", "il2cpp_data", "globalgamemanagers", "data.unity3d",
+        "boot.config",
+    ]
+    for entry in loader_list(directory) {
+        if !entry.is_dir && eq_ci(entry.name, "UnityPlayer.dll") {
+            return true
+        }
+        if entry.is_dir && lower(entry.name).ends_with("_data") {
+            let data_dir = loader_join(separator, directory, entry.name)
+            for child in loader_list(data_dir) {
+                if loader_contains_ci(markers, child.name) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn loader_has_exe(directory: str) -> bool needs { std.sys.Fs } {
+    for entry in loader_list(directory) {
+        if !entry.is_dir && lower(entry.name).ends_with(".exe") {
+            return true
+        }
+    }
+    false
+}
+
+/// Raíz Unity: BFS hasta 4 niveles como `FindUnityRoot`; entre los
+/// hits del nivel más shallow gana el que tiene exe. Sin hit, la
+/// propia carpeta de instalación (fallback .NET).
+priv fn loader_unity_root(
+    separator: str,
+    install_path: str,
+) -> str needs { std.sys.Fs } {
+    let level: Vec<str> = [install_path.clone()]
+    for _depth in 0..5 {
+        let hits: Vec<str> = []
+        for directory in level {
+            if loader_is_unity_root(separator, directory) {
+                hits.push(directory.clone())
+            }
+        }
+        if hits.len() > 0 {
+            for hit in hits {
+                if loader_has_exe(hit) {
+                    return hit.clone()
+                }
+            }
+            return hits[0].clone()
+        }
+        let next: Vec<str> = []
+        for directory in level {
+            for entry in loader_list(directory) {
+                if entry.is_dir && !entry.name.starts_with(".") {
+                    next.push(loader_join(separator, directory, entry.name))
+                }
+            }
+        }
+        if next.len() == 0 {
+            break
+        }
+        level = next
+    }
+    install_path.clone()
+}
+
+priv struct LoaderUnrealCandidate {
+    directory: str
+    score: i64
+    size: u64
+}
+
+priv fn loader_walk_unreal(
+    separator: str,
+    root: str,
+    directory: str,
+    depth: u64,
+    mut out: Vec<LoaderUnrealCandidate>,
+) needs { std.sys.Fs } {
+    for entry in loader_list(directory) {
+        if entry.is_dir {
+            continue
+        }
+        let name = lower(entry.name)
+        if !name.ends_with("-win64-shipping.exe")
+            && !name.ends_with("-wingdk-shipping.exe") {
+            continue
+        }
+        let parent_name = loader_base_name(separator, directory)
+        let grand_name = loader_base_name(
+            separator,
+            loader_parent(separator, directory),
+        )
+        let score: i64 = 0
+        if eq_ci(grand_name, "Binaries")
+            && (eq_ci(parent_name, "Win64")
+                || eq_ci(parent_name, "WinGDK")) {
+            score += 10
+        }
+        if eq_ci(parent_name, "Win64") {
+            score += 1
+        }
+        // Relativo a la raíz: un exe bajo Engine/ es del editor.
+        if directory.len() > root.len() {
+            let relative = directory[root.len()..directory.len()].clone()
+            let parts = relative.split(separator)
+            if parts.len() > 1 && eq_ci(parts[1], "Engine") {
+                score -= 20
+            }
+        }
+        let exe_path = loader_join(separator, directory, entry.name)
+        let size: u64 = match (try std.sys.Fs.stat(exe_path)) {
+            .Ok(stat) => stat.len
+            .Err(_) => 0
+        }
+        out.push(LoaderUnrealCandidate {
+            directory: directory.clone(),
+            score: score,
+            size: size,
+        })
+    }
+    if depth >= 6 {
+        return
+    }
+    for entry in loader_list(directory) {
+        if !entry.is_dir || entry.name.starts_with(".")
+            || eq_ci(entry.name, "Content") {
+            continue
+        }
+        loader_walk_unreal(
+            separator,
+            root,
+            loader_join(separator, directory, entry.name),
+            depth + 1,
+            mut out,
+        )
+    }
+}
+
+/// Carpeta del shipping exe Unreal, o "" si no hay ninguno.
+priv fn loader_unreal_target(
+    separator: str,
+    install_path: str,
+) -> str needs { std.sys.Fs } {
+    let candidates: Vec<LoaderUnrealCandidate> = []
+    loader_walk_unreal(separator, install_path, install_path, 0, mut candidates)
+    let best: Option<LoaderUnrealCandidate> = .None
+    for candidate in candidates {
+        if best is .None {
+            best = .Some(candidate.clone())
+        } else if candidate.score > (best ?? candidate.clone()).score
+            || (candidate.score == (best ?? candidate.clone()).score
+                && candidate.size > (best ?? candidate.clone()).size) {
+            best = .Some(candidate.clone())
+        }
+    }
+    match best {
+        .Some(found) => found.directory.clone()
+        .None => ""
+    }
+}
+
+/// WindowsApps es de solo lectura cifrado: .NET lo diagnostica antes
+/// de escribir (`GameInstallAccess.Diagnose`); acá solo ese caso, el
+/// resto cae como `io_error` al escribir.
+priv fn loader_in_windows_apps(separator: str, path: str) -> bool {
+    for segment in path.split(separator) {
+        if eq_ci(segment, "WindowsApps") {
+            return true
+        }
+    }
+    false
+}
+
+// ── Manifiesto del loader (ledger propio, como bluestar-ue4ss.json) ─
+
+priv fn loader_manifest_name(backend: str) -> str {
+    if backend == "ue4ss" {
+        "bluestar-ue4ss.json"
+    } else {
+        "bluestar-bepinex.json"
+    }
+}
+
+priv struct LoaderManifest {
+    version: str
+    files: Vec<str>
+}
+
+priv fn loader_json_escape(text: str) -> str {
+    let out = ""
+    let hex = "0123456789abcdef"
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte == 34 {
+            out = "${out}\\\""
+        } else if byte == 92 {
+            out = "${out}\\\\"
+        } else if byte < 32 {
+            out = "${out}\\u00${hex[(byte / 16).to_u64()..(byte / 16).to_u64() + 1]}${hex[(byte % 16).to_u64()..(byte % 16).to_u64() + 1]}"
+        } else {
+            out.push_byte(byte & 127)
+        }
+    }
+    move out
+}
+
+priv fn loader_write_manifest(
+    separator: str,
+    backend: str,
+    target: str,
+    version: str,
+    files: Vec<str>,
+) -> bool needs { std.sys.Fs } {
+    let items: Vec<str> = []
+    for file in files {
+        items.push("\"${loader_json_escape(file)}\"")
+    }
+    let body = "{\"version\":\"${loader_json_escape(version)}\",\"files\":[${std.text.join(items, ",")}]}"
+    let path = loader_join(separator, target, loader_manifest_name(backend))
+    match (try std.sys.Fs.write(path, std.bytes.of_str(body))) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Lee el manifiesto tolerante: cualquier forma inesperada lee como
+/// ausente (`.None`), igual que `ReadManifest` en .NET.
+priv fn loader_read_manifest(
+    separator: str,
+    backend: str,
+    target: str,
+) -> Option<LoaderManifest> needs { std.sys.Fs } {
+    let path = loader_join(separator, target, loader_manifest_name(backend))
+    let maybe_text: Option<str> = try std.sys.Fs.read_text(path)
+    let text = match maybe_text {
+        .Some(value) => value.clone()
+        .None => return .None
+    }
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    let kind = match (try cursor.kind()) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    if !(kind is .Object) {
+        return .None
+    }
+    let version = ""
+    let files: Vec<str> = []
+    loop {
+        let entry = match (try cursor.next_field()) {
+            .Ok(value) => value
+            .Err(_) => break
+        }
+        if entry is .None {
+            break
+        }
+        if entry is .Some(pair) {
+            let key = match (try pair.key_str()) {
+                .Ok(value) => value
+                .Err(_) => ""
+            }
+            let inner = pair.value
+            if key == "version" {
+                match (try inner.as_str()) {
+                    .Ok(value) => { version = value.clone() }
+                    .Err(_) => {}
+                }
+            } else if key == "files" {
+                loop {
+                    let elem = match (try inner.next_elem()) {
+                        .Ok(value) => value
+                        .Err(_) => break
+                    }
+                    if elem is .None {
+                        break
+                    }
+                    if elem is .Some(item) {
+                        match (try item.as_str()) {
+                            .Ok(value) => files.push(value.clone())
+                            .Err(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Some(LoaderManifest { version: version, files: files })
+}
+
+// ── ZIP confinado ────────────────────────────────────────────────────
+
+priv struct LoaderStagedFile {
+    relative: str
+    bytes: Vec<u8>
+}
+
+priv struct LoaderStageResult {
+    refusal: Option<LoaderInstallOutcome>
+    files: Vec<LoaderStagedFile>
+}
+
+priv fn loader_stage_refusal(
+    backend: str,
+    code: str,
+    message: str,
+) -> LoaderStageResult {
+    LoaderStageResult {
+        refusal: .Some(loader_refusal(backend, code, message)),
+        files: [],
+    }
+}
+
+priv fn loader_zip_options() -> zip.Options {
+    zip.Options {
+        max_entries: LOADER_MAX_ENTRIES,
+        max_archive_bytes: LOADER_MAX_ZIP_BYTES,
+        max_entry_bytes: LOADER_MAX_ENTRY_BYTES,
+        max_inflated_bytes: LOADER_MAX_INFLATED_BYTES,
+        max_inflate_bytes: LOADER_MAX_ENTRY_BYTES,
+    }
+}
+
+/// Segmentos normalizados de una entrada, o vacío si la ruta no es
+/// confinable (absoluta, `..`, drive/ADS con `:`, vacía).
+priv fn loader_entry_segments(path: str) -> Vec<str> {
+    if !bluestar.downloads.runner.entry_path_is_safe(path) {
+        return []
+    }
+    let segments: Vec<str> = []
+    for segment in path.split("/") {
+        for part in segment.split("\\") {
+            if part.len() == 0 || part == "." {
+                continue
+            }
+            if part.contains(":") {
+                return []
+            }
+            segments.push(part.clone())
+        }
+    }
+    move segments
+}
+
+/// Valida e infla el ZIP entero antes de tocar el juego: nombres
+/// confinados, sin duplicados case-insensitive, caps de entradas y
+/// bytes. Después aplica el layout del loader: BepInEx pela una
+/// carpeta wrapper única (que no sea `BepInEx/` ni `dotnet/`) y exige
+/// `BepInEx/core/`; UE4SS ancla en el `dwmapi.dll` más shallow, pela
+/// su prefijo y exige `UE4SS.dll` en la raíz o en `ue4ss/`.
+priv fn loader_stage_zip(
+    backend: str,
+    zip_path: str,
+) -> LoaderStageResult needs { std.sys.Fs } {
+    let bytes = match (try std.sys.Fs.read(zip_path)) {
+        .Ok(value) => value
+        .Err(_) => return loader_stage_refusal(
+            backend,
+            "download_failed",
+            "The downloaded loader archive could not be read.",
+        )
+    }
+    if bytes.len() > LOADER_MAX_ZIP_BYTES {
+        return loader_stage_refusal(
+            backend,
+            "too_large",
+            "The loader archive is larger than ${LOADER_MAX_ZIP_BYTES} bytes.",
+        )
+    }
+    let options = loader_zip_options()
+    let archive = match (try zip.Archive.from_bytes_with(
+        bytes.view_of(),
+        options,
+    )) {
+        .Ok(value) => value
+        .Err(error) => return loader_stage_refusal(
+            backend,
+            "invalid_archive",
+            "Not a valid zip archive: ${error}",
+        )
+    }
+    let entries = archive.entries()
+    if entries.len() > LOADER_MAX_ENTRIES {
+        return loader_stage_refusal(
+            backend,
+            "too_large",
+            "The loader archive has more than ${LOADER_MAX_ENTRIES} entries.",
+        )
+    }
+    let seen: Vec<str> = []
+    let staged: Vec<LoaderStagedFile> = []
+    let inflated: u64 = 0
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        if entry.path.ends_with("/") || entry.path.ends_with("\\") {
+            if loader_entry_segments(entry.path).len() == 0
+                && entry.path.len() > 1 {
+                return loader_stage_refusal(
+                    backend,
+                    "unsafe_path",
+                    "Blocked unsafe Zip-Slip entry path: ${entry.path}",
+                )
+            }
+            continue
+        }
+        let segments = loader_entry_segments(entry.path)
+        if segments.len() == 0 {
+            return loader_stage_refusal(
+                backend,
+                "unsafe_path",
+                "Blocked unsafe Zip-Slip entry path: ${entry.path}",
+            )
+        }
+        let relative = std.text.join(segments, "/")
+        if loader_contains_ci(seen, relative) {
+            return loader_stage_refusal(
+                backend,
+                "duplicate_entry",
+                "The loader archive contains '${relative}' twice.",
+            )
+        }
+        seen.push(relative.clone())
+        let data = match (try archive.bytes_at(i, options)) {
+            .Ok(value) => value
+            .Err(error) => return loader_stage_refusal(
+                backend,
+                "invalid_archive",
+                "Cannot extract '${entry.path}': ${error}",
+            )
+        }
+        if data.len() > LOADER_MAX_ENTRY_BYTES {
+            return loader_stage_refusal(
+                backend,
+                "too_large",
+                "Entry '${relative}' is larger than ${LOADER_MAX_ENTRY_BYTES} bytes.",
+            )
+        }
+        inflated += data.len()
+        if inflated > LOADER_MAX_INFLATED_BYTES {
+            return loader_stage_refusal(
+                backend,
+                "too_large",
+                "The loader archive expands past ${LOADER_MAX_INFLATED_BYTES} bytes.",
+            )
+        }
+        staged.push(LoaderStagedFile { relative: relative, bytes: data })
+    }
+    if staged.len() == 0 {
+        return loader_stage_refusal(
+            backend,
+            "invalid_archive",
+            "The loader archive is empty.",
+        )
+    }
+    if backend == "ue4ss" {
+        return loader_layout_ue4ss(staged)
+    }
+    loader_layout_bepinex(staged)
+}
+
+priv fn loader_layout_bepinex(
+    staged: Vec<LoaderStagedFile>,
+) -> LoaderStageResult {
+    let files = staged.clone()
+    // Wrapper único que no sea carpeta del loader: se pela.
+    let wrapper: Option<str> = .None
+    let single = true
+    for file in files {
+        let parts = file.relative.split("/")
+        if parts.len() < 2 {
+            single = false
+        } else if wrapper is .None {
+            wrapper = .Some(parts[0].clone())
+        } else if !eq_ci(wrapper ?? "", parts[0]) {
+            single = false
+        }
+    }
+    let folder = (wrapper ?? "").clone()
+    if single && wrapper is .Some(_)
+        && !eq_ci(folder, "BepInEx") && !eq_ci(folder, "dotnet") {
+        let unwrapped: Vec<LoaderStagedFile> = []
+        for file in files {
+            let parts = file.relative.split("/")
+            let rest: Vec<str> = []
+            for i in 1..parts.len() {
+                rest.push(parts[i].clone())
+            }
+            unwrapped.push(LoaderStagedFile {
+                relative: std.text.join(rest, "/"),
+                bytes: file.bytes.clone(),
+            })
+        }
+        files = unwrapped
+    }
+    let has_core = false
+    for file in files {
+        let parts = file.relative.split("/")
+        if parts.len() >= 3 && eq_ci(parts[0], "BepInEx")
+            && eq_ci(parts[1], "core") {
+            has_core = true
+        }
+    }
+    if !has_core {
+        return loader_stage_refusal(
+            "bepinex",
+            "invalid_archive",
+            "The downloaded archive is not a BepInEx build for Unity games (no BepInEx/core folder).",
+        )
+    }
+    LoaderStageResult { refusal: .None, files: files }
+}
+
+priv fn loader_layout_ue4ss(
+    staged: Vec<LoaderStagedFile>,
+) -> LoaderStageResult {
+    // Ancla: el dwmapi.dll más shallow; su carpeta es la raíz útil.
+    let anchor_depth: u64 = 0
+    let prefix: Vec<str> = []
+    let found = false
+    for file in staged {
+        let parts = file.relative.split("/")
+        if eq_ci(parts[parts.len() - 1], "dwmapi.dll")
+            && (!found || parts.len() < anchor_depth) {
+            found = true
+            anchor_depth = parts.len()
+            prefix = []
+            for i in 0..parts.len() - 1 {
+                prefix.push(parts[i].clone())
+            }
+        }
+    }
+    if !found {
+        return loader_stage_refusal(
+            "ue4ss",
+            "invalid_archive",
+            "The archive does not contain dwmapi.dll; it is not a UE4SS runtime package.",
+        )
+    }
+    let files: Vec<LoaderStagedFile> = []
+    for file in staged {
+        let parts = file.relative.split("/")
+        if parts.len() <= prefix.len() {
+            continue
+        }
+        let under = true
+        for i in 0..prefix.len() {
+            if !eq_ci(parts[i], prefix[i]) {
+                under = false
+            }
+        }
+        if !under {
+            continue
+        }
+        let rest: Vec<str> = []
+        for i in prefix.len()..parts.len() {
+            rest.push(parts[i].clone())
+        }
+        files.push(LoaderStagedFile {
+            relative: std.text.join(rest, "/"),
+            bytes: file.bytes.clone(),
+        })
+    }
+    let has_dll = false
+    for file in files {
+        let parts = file.relative.split("/")
+        if (parts.len() == 1 && eq_ci(parts[0], "UE4SS.dll"))
+            || (parts.len() == 2 && eq_ci(parts[0], "ue4ss")
+                && eq_ci(parts[1], "UE4SS.dll")) {
+            has_dll = true
+        }
+    }
+    if !has_dll {
+        return loader_stage_refusal(
+            "ue4ss",
+            "invalid_archive",
+            "The archive does not contain UE4SS.dll; it is not a UE4SS runtime package.",
+        )
+    }
+    LoaderStageResult { refusal: .None, files: files }
+}
+
+// ── Aplicación con journal (backup/rollback en memoria) ─────────────
+
+priv struct LoaderPreImage {
+    path: str
+    existed: bool
+    bytes: Vec<u8>
+}
+
+priv struct LoaderApplyResult {
+    refusal: Option<LoaderInstallOutcome>
+    written: Vec<str>
+    preserved_owned: Vec<str>
+    preserved_foreign: Vec<str>
+    updated: bool
+}
+
+/// Archivos que una actualización no pisa: mods y config del usuario
+/// en BepInEx, settings de UE4SS (`.NET PreservedOnUpdate`).
+priv fn loader_is_preserved(backend: str, relative: str) -> bool {
+    let parts = relative.split("/")
+    if backend == "ue4ss" {
+        let name = parts[parts.len() - 1].clone()
+        return eq_ci(name, "UE4SS-settings.ini") || eq_ci(name, "mods.txt")
+    }
+    parts.len() >= 3 && eq_ci(parts[0], "BepInEx")
+        && (eq_ci(parts[1], "plugins") || eq_ci(parts[1], "config"))
+}
+
+priv fn loader_rollback(
+    separator: str,
+    images: Vec<LoaderPreImage>,
+    created_dirs: Vec<str>,
+) needs { std.sys.Fs } {
+    for image in images {
+        if image.existed {
+            match (try std.sys.Fs.make_dir_all(
+                loader_parent(separator, image.path),
+            )) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            match (try std.sys.Fs.write(image.path.clone(), image.bytes.clone())) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        } else {
+            match (try std.sys.Fs.remove_tree(image.path)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+    // Carpetas creadas que quedaron vacías, de la más profunda a la raíz.
+    let ordered = created_dirs.clone()
+    let i: u64 = 0
+    loop {
+        if i >= ordered.len() {
+            break
+        }
+        let j = i + 1
+        loop {
+            if j >= ordered.len() {
+                break
+            }
+            if ordered[j].len() > ordered[i].len() {
+                let swap = ordered[i].clone()
+                ordered[i] = ordered[j].clone()
+                ordered[j] = swap
+            }
+            j += 1
+        }
+        i += 1
+    }
+    for directory in ordered {
+        if loader_list(directory).len() == 0 {
+            match (try std.sys.Fs.remove(directory)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+}
+
+/// Escribe los archivos staged sobre `target` con pre-imágenes: si
+/// algo falla a mitad, rollback completo y refusal `io_error`. Lo
+/// preservado preexistente no se toca: si ya era del manifiesto
+/// sigue reclamado (`preserved_owned`), si era ajeno queda fuera
+/// del manifiesto (`preserved_foreign`).
+priv fn loader_apply(
+    separator: str,
+    backend: str,
+    target: str,
+    staged: Vec<LoaderStagedFile>,
+    previous_files: Vec<str>,
+) -> LoaderApplyResult needs { std.sys.Fs } {
+    let images: Vec<LoaderPreImage> = []
+    let created_dirs: Vec<str> = []
+    let written: Vec<str> = []
+    let preserved_owned: Vec<str> = []
+    let preserved_foreign: Vec<str> = []
+    let updated = false
+    for file in staged {
+        let dest = loader_join(separator, target, file.relative)
+        if loader_is_preserved(backend, file.relative)
+            && loader_is_file(dest) {
+            if loader_contains_ci(previous_files, file.relative) {
+                preserved_owned.push(file.relative.clone())
+            } else {
+                preserved_foreign.push(file.relative.clone())
+            }
+            continue
+        }
+        if loader_exists(dest) && !loader_is_file(dest) {
+            // Carpeta, link o archivo especial donde va un archivo
+            // del loader: no se escribe a través de eso.
+            loader_rollback(separator, images, created_dirs)
+            return LoaderApplyResult {
+                refusal: .Some(loader_refusal(
+                    backend,
+                    "io_error",
+                    "Expected a file but found a folder or link: '${file.relative}'.",
+                )),
+                written: [],
+                preserved_owned: [],
+                preserved_foreign: [],
+                updated: false,
+            }
+        }
+        let existed = loader_is_file(dest)
+        let pre_bytes: Vec<u8> = []
+        if existed {
+            match (try std.sys.Fs.read(dest)) {
+                .Ok(value) => pre_bytes = value
+                .Err(_) => {
+                    loader_rollback(separator, images, created_dirs)
+                    return LoaderApplyResult {
+                        refusal: .Some(loader_refusal(
+                            backend,
+                            "io_error",
+                            "Cannot back up '${file.relative}' before replacing it. Close the game and try again.",
+                        )),
+                        written: [],
+                        preserved_owned: [],
+                        preserved_foreign: [],
+                        updated: false,
+                    }
+                }
+            }
+            updated = true
+        }
+        images.push(LoaderPreImage {
+            path: dest.clone(),
+            existed: existed,
+            bytes: pre_bytes,
+        })
+        // Carpetas padre que faltan, registradas para rollback.
+        let parent = loader_parent(separator, dest)
+        let missing: Vec<str> = []
+        let current = parent.clone()
+        loop {
+            if loader_exists(current) || current.len() <= target.len() {
+                break
+            }
+            missing.push(current.clone())
+            let up = loader_parent(separator, current)
+            if up == current {
+                break
+            }
+            current = up
+        }
+        let made = match (try std.sys.Fs.make_dir_all(parent)) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+        if !made {
+            loader_rollback(separator, images, created_dirs)
+            return LoaderApplyResult {
+                refusal: .Some(loader_refusal(
+                    backend,
+                    "io_error",
+                    "Cannot create the loader folder for '${file.relative}'. Check that the game folder is not read-only.",
+                )),
+                written: [],
+                preserved_owned: [],
+                preserved_foreign: [],
+                updated: false,
+            }
+        }
+        let m = missing.len()
+        loop {
+            if m == 0 {
+                break
+            }
+            m -= 1
+            created_dirs.push(missing[m].clone())
+        }
+        match (try std.sys.Fs.write(dest.clone(), file.bytes.clone())) {
+            .Ok(_) => written.push(file.relative.clone())
+            .Err(_) => {
+                loader_rollback(separator, images, created_dirs)
+                return LoaderApplyResult {
+                    refusal: .Some(loader_refusal(
+                        backend,
+                        "io_error",
+                        "Cannot write '${file.relative}'. Close the game and check the folder is not read-only.",
+                    )),
+                    written: [],
+                    preserved_owned: [],
+                    preserved_foreign: [],
+                    updated: false,
+                }
+            }
+        }
+    }
+    LoaderApplyResult {
+        refusal: .None,
+        written: written,
+        preserved_owned: preserved_owned,
+        preserved_foreign: preserved_foreign,
+        updated: updated,
+    }
+}
+
+// ── Descarga verificada ──────────────────────────────────────────────
+
+priv fn loader_url_host(url: str) -> str {
+    let rest = url.clone()
+    let scheme_end = match (try rest.find("://")) {
+        .Ok(at) => at + 3
+        .Err(_) => return ""
+    }
+    rest = rest[scheme_end..rest.len()].clone()
+    let cut = match (try rest.find("/")) {
+        .Ok(at) => at
+        .Err(_) => rest.len()
+    }
+    let host = rest[0..cut].clone()
+    let colon = match (try host.find(":")) {
+        .Ok(at) => at
+        .Err(_) => host.len()
+    }
+    lower(host[0..colon].clone())
+}
+
+/// Solo releases oficiales por HTTPS: la URL viene de la lista de
+/// GitHub, pero el request es dato del caller y no se descarga un
+/// ZIP ejecutable desde cualquier host.
+priv fn loader_url_allowed(backend: str, url: str) -> bool {
+    if !lower(url).starts_with("https://") {
+        return false
+    }
+    if loader_url_host(url) != "github.com" {
+        return false
+    }
+    let lowered = lower(url)
+    if backend == "ue4ss" {
+        return lowered.contains("/ue4ss-re/re-ue4ss/releases/download/")
+    }
+    lowered.contains("/bepinex/bepinex/releases/download/")
+}
+
+priv fn loader_safe_version(version: str) -> str {
+    let out = ""
+    for i in 0..version.len() {
+        let byte = version.byte(i)
+        let ok = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122) || byte == 45 || byte == 95
+            || byte == 46
+        out.push_byte((if ok { byte } else { 95 }) & 127)
+    }
+    if out.len() == 0 || out == "." || out == ".." {
+        return "loader"
+    }
+    move out
+}
+
+priv struct LoaderDownloadResult {
+    refusal: Option<LoaderInstallOutcome>
+    zip_path: str
+    digest_verified: bool
+}
+
+priv fn loader_download_refusal(
+    backend: str,
+    code: str,
+    message: str,
+) -> LoaderDownloadResult {
+    LoaderDownloadResult {
+        refusal: .Some(loader_refusal(backend, code, message)),
+        zip_path: "",
+        digest_verified: false,
+    }
+}
+
+/// Baja el ZIP a `cache_root/loader_cache/` con cap de bytes y lo
+/// verifica: digest SHA-256 si la release lo trae (mismatch borra y
+/// rehúsa), tamaño exacto si lo declara. Sin digest no se inventa
+/// verificación: `digest_verified=false` y el caller lo declara.
+priv fn loader_download(
+    separator: str,
+    backend: str,
+    release: bluestar.services.mods_online.LoaderRelease,
+    cache_root: str,
+) -> LoaderDownloadResult needs { http.Client, std.sys.Fs } {
+    if !loader_url_allowed(backend, release.download_url) {
+        return loader_download_refusal(backend, 
+            "invalid_argument",
+            "That loader download URL is not an official GitHub release.",
+        )
+    }
+    let cache_dir = loader_join(separator, cache_root, "loader_cache")
+    match (try std.sys.Fs.make_dir_all(cache_dir)) {
+        .Ok(_) => {}
+        .Err(_) => return loader_download_refusal(backend, 
+            "io_error",
+            "Cannot create the loader cache folder.",
+        )
+    }
+    let zip_path = loader_join(
+        separator,
+        cache_dir,
+        "${backend}-${loader_safe_version(release.version)}.zip",
+    )
+    let spec = bluestar.downloads.manifests.HttpRequestSpec {
+        method: "GET",
+        url: release.download_url.clone(),
+        headers: [("User-Agent", "BlueStar-App/1.0")],
+        body: .None,
+    }
+    let result = match (try bluestar.downloads.transport.download_to_file(
+        spec,
+        zip_path,
+        LOADER_MAX_ZIP_BYTES,
+    )) {
+        .Ok(value) => value
+        .Err(_) => return loader_download_refusal(backend, 
+            "download_failed",
+            "Downloading the loader failed. Check the connection and retry.",
+        )
+    }
+    if result.status < 200 || result.status >= 300
+        || result.bytes_written == 0 {
+        match (try std.sys.Fs.remove_tree(zip_path)) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        return loader_download_refusal(backend, 
+            "download_failed",
+            "Downloading the loader failed (HTTP ${result.status}).",
+        )
+    }
+    if release.size_bytes > 0
+        && result.bytes_written.to_i64() != release.size_bytes {
+        match (try std.sys.Fs.remove_tree(zip_path)) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        return loader_download_refusal(backend, 
+            "download_failed",
+            "The loader download was incomplete; retry.",
+        )
+    }
+    let digest = lower(release.digest.trim())
+    if digest.len() == 0 {
+        return LoaderDownloadResult {
+            refusal: .None,
+            zip_path: zip_path.clone(),
+            digest_verified: false,
+        }
+    }
+    let bytes = match (try std.sys.Fs.read(zip_path)) {
+        .Ok(value) => value
+        .Err(_) => return loader_download_refusal(backend, 
+            "download_failed",
+            "The downloaded loader archive could not be read.",
+        )
+    }
+    if bluestar.catalog.sha256_hex(bytes) != digest {
+        match (try std.sys.Fs.remove_tree(zip_path)) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        return loader_download_refusal(backend, 
+            "digest_mismatch",
+            "The downloaded loader archive does not match its published SHA-256 digest; nothing was installed.",
+        )
+    }
+    LoaderDownloadResult {
+        refusal: .None,
+        zip_path: zip_path.clone(),
+        digest_verified: true,
+    }
+}
+
+// ── Instalar / desinstalar ───────────────────────────────────────────
+
+/// Instala el loader de la release elegida tras el gate BLU del
+/// servicio (antes de red y disco): resuelve el destino por engine,
+/// baja y verifica el ZIP, lo valida confinado entero, y recién
+/// escribe con journal/rollback preservando mods y config del
+/// usuario. El manifiesto (`bluestar-bepinex.json` /
+/// `bluestar-ue4ss.json` en el destino) registra exactamente los
+/// archivos reclamados para desinstalar sin tocar el resto; no es
+/// el ledger de mods (`mods.json`), igual que en .NET el loader no
+/// es un mod del ledger.
+pub fn install_loader(
+    membership: bluestar.core.blu.BluMembership,
+    request: LoaderInstallRequest,
+) -> LoaderInstallOutcome needs { http.Client, std.sys.Fs } {
+    let backend = lower(request.backend.trim())
+    if loader_gate(membership, backend, .Install) is .Some(refused) {
+        return refused
+    }
+    if backend != "bepinex" && backend != "ue4ss" {
+        return loader_refusal(
+            backend,
+            "unsupported_loader",
+            "That mod loader is not supported.",
+        )
+    }
+    let separator = if request.separator.len() == 0 {
+        "/"
+    } else {
+        request.separator.clone()
+    }
+    if request.install_path.trim().len() == 0
+        || !loader_is_dir(request.install_path) {
+        return loader_refusal(
+            backend,
+            "not_found",
+            "The game folder does not exist: '${request.install_path}'.",
+        )
+    }
+    if request.release.download_url.trim().len() == 0 {
+        return loader_refusal(
+            backend,
+            "invalid_argument",
+            "No loader release was selected; list releases and retry.",
+        )
+    }
+    let target = if backend == "ue4ss" {
+        loader_unreal_target(separator, request.install_path)
+    } else {
+        loader_unity_root(separator, request.install_path)
+    }
+    if target.len() == 0 {
+        return loader_refusal(
+            backend,
+            "not_found",
+            "No *-Win64-Shipping.exe / *-WinGDK-Shipping.exe was found under '${request.install_path}'; UE4SS cannot be installed.",
+        )
+    }
+    if loader_in_windows_apps(separator, target) {
+        return loader_refusal(
+            backend,
+            "install_blocked",
+            "This game is installed in WindowsApps, which Windows protects: files there are read-only and encrypted, so mods cannot be installed.",
+        )
+    }
+    let cache_root = if request.cache_root.trim().len() == 0 {
+        loader_join(separator, request.install_path, ".bluestar-loader-cache")
+    } else {
+        request.cache_root.clone()
+    }
+    let downloaded = loader_download(
+        separator,
+        backend,
+        request.release,
+        cache_root,
+    )
+    if downloaded.refusal is .Some(refused) {
+        let outcome = refused.clone()
+        outcome.target_directory = target.clone()
+        return outcome
+    }
+    let staged = loader_stage_zip(backend, downloaded.zip_path)
+    match (try std.sys.Fs.remove_tree(downloaded.zip_path)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    if staged.refusal is .Some(refused) {
+        let outcome = refused.clone()
+        outcome.target_directory = target.clone()
+        return outcome
+    }
+    let previous = loader_read_manifest(separator, backend, target)
+    let previous_files = match previous {
+        .Some(manifest) => manifest.files.clone()
+        .None => []
+    }
+    let applied = loader_apply(
+        separator,
+        backend,
+        target,
+        staged.files,
+        previous_files,
+    )
+    if applied.refusal is .Some(refused) {
+        let outcome = refused.clone()
+        outcome.target_directory = target.clone()
+        return outcome
+    }
+    // Carpetas del layout que .NET crea siempre.
+    if backend == "bepinex" {
+        for folder in ["BepInEx/plugins", "BepInEx/config"] {
+            match (try std.sys.Fs.make_dir_all(
+                loader_join(separator, target, folder),
+            )) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+    // Manifiesto: lo escrito + lo preservado que ya era nuestro +
+    // lo del manifiesto anterior que sigue existiendo y no fue
+    // reemplazado (actualización parcial no desreclama archivos).
+    let claimed: Vec<str> = []
+    for file in applied.written {
+        if !loader_contains_ci(claimed, file) {
+            claimed.push(file.clone())
+        }
+    }
+    for file in applied.preserved_owned {
+        if !loader_contains_ci(claimed, file) {
+            claimed.push(file.clone())
+        }
+    }
+    for file in previous_files {
+        if !loader_contains_ci(claimed, file)
+            && loader_is_file(loader_join(separator, target, file)) {
+            claimed.push(file.clone())
+        }
+    }
+    if !loader_write_manifest(
+        separator,
+        backend,
+        target,
+        request.release.version,
+        claimed,
+    ) {
+        return LoaderInstallOutcome {
+            ok: false,
+            code: "io_error",
+            message: "The loader files were written but its manifest could not be saved; uninstall may not remove them all.",
+            backend: backend.clone(),
+            version: request.release.version.clone(),
+            target_directory: target.clone(),
+            files_written: applied.written.len(),
+            preserved_files: applied.preserved_foreign.clone(),
+            digest_verified: downloaded.digest_verified,
+            updated: applied.updated,
+        }
+    }
+    let preserved = applied.preserved_owned.clone()
+    for file in applied.preserved_foreign {
+        preserved.push(file.clone())
+    }
+    let name = if backend == "ue4ss" { "UE4SS" } else { "BepInEx" }
+    let digest_note = if downloaded.digest_verified {
+        " Download verified against its SHA-256 digest."
+    } else {
+        " No published digest was available, so the download could not be verified."
+    }
+    LoaderInstallOutcome {
+        ok: true,
+        code: "installed",
+        message: "${name} ${request.release.version} installed.${digest_note}",
+        backend: backend.clone(),
+        version: request.release.version.clone(),
+        target_directory: target.clone(),
+        files_written: applied.written.len(),
+        preserved_files: preserved,
+        digest_verified: downloaded.digest_verified,
+        updated: applied.updated,
+    }
+}
+
+/// Borra archivos relativos confinados bajo `target` y las carpetas
+/// que quedan vacías (sin salir del destino). Devuelve cuántos
+/// archivos se borraron; rutas inseguras del manifiesto se ignoran.
+priv fn loader_remove_files(
+    separator: str,
+    target: str,
+    files: Vec<str>,
+) -> u64 needs { std.sys.Fs } {
+    let removed: u64 = 0
+    let dirs: Vec<str> = []
+    for file in files {
+        let segments = loader_entry_segments(file)
+        if segments.len() == 0 {
+            continue
+        }
+        let relative = std.text.join(segments, "/")
+        let path = loader_join(separator, target, relative)
+        if loader_is_file(path) {
+            match (try std.sys.Fs.remove(path)) {
+                .Ok(_) => removed += 1
+                .Err(_) => {}
+            }
+        }
+        let parent = loader_parent(separator, path)
+        if parent.len() > target.len()
+            && !loader_contains_ci(dirs, parent) {
+            dirs.push(parent.clone())
+        }
+        // Abuelas hasta el destino, para podar cadenas vacías.
+        let current = parent.clone()
+        loop {
+            if current.len() <= target.len() {
+                break
+            }
+            let up = loader_parent(separator, current)
+            if up.len() > target.len()
+                && !loader_contains_ci(dirs, up) {
+                dirs.push(up.clone())
+            }
+            if up == current {
+                break
+            }
+            current = up
+        }
+    }
+    let ordered = dirs.clone()
+    let i: u64 = 0
+    loop {
+        if i >= ordered.len() {
+            break
+        }
+        let j = i + 1
+        loop {
+            if j >= ordered.len() {
+                break
+            }
+            if ordered[j].len() > ordered[i].len() {
+                let swap = ordered[i].clone()
+                ordered[i] = ordered[j].clone()
+                ordered[j] = swap
+            }
+            j += 1
+        }
+        i += 1
+    }
+    for directory in ordered {
+        if loader_is_dir(directory)
+            && loader_list(directory).len() == 0 {
+            match (try std.sys.Fs.remove(directory)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+    removed
+}
+
+/// Desinstala el loader tras el gate BLU: borra exactamente los
+/// archivos del manifiesto (nunca mods del usuario) y el propio
+/// manifiesto. Sin manifiesto, BepInEx cae al barrido legacy de
+/// .NET (hooks conocidos + `BepInEx/core|patchers|cache`, o todo
+/// `BepInEx/` si `keep_mods` es false) y UE4SS rehúsa
+/// `not_installed` porque sin manifiesto no puede saber qué es
+/// suyo. `keep_mods=false` además borra `BepInEx/` entero o las
+/// carpetas `Mods` de UE4SS, como el `keepPluginsFolder=false` de
+/// .NET.
+pub fn uninstall_loader(
+    membership: bluestar.core.blu.BluMembership,
+    backend_input: str,
+    install_path: str,
+    separator_input: str,
+    keep_mods: bool,
+) -> LoaderInstallOutcome needs { std.sys.Fs } {
+    let backend = lower(backend_input.trim())
+    if loader_gate(membership, backend, .Uninstall) is .Some(refused) {
+        return refused
+    }
+    if backend != "bepinex" && backend != "ue4ss" {
+        return loader_refusal(
+            backend,
+            "unsupported_loader",
+            "That mod loader is not supported.",
+        )
+    }
+    let separator = if separator_input.len() == 0 {
+        "/"
+    } else {
+        separator_input.clone()
+    }
+    if install_path.trim().len() == 0 || !loader_is_dir(install_path) {
+        return loader_refusal(
+            backend,
+            "not_found",
+            "The game folder does not exist: '${install_path}'.",
+        )
+    }
+    let target = if backend == "ue4ss" {
+        loader_unreal_target(separator, install_path)
+    } else {
+        loader_unity_root(separator, install_path)
+    }
+    if target.len() == 0 {
+        return loader_refusal(
+            backend,
+            "not_found",
+            "No *-Win64-Shipping.exe / *-WinGDK-Shipping.exe was found under '${install_path}'.",
+        )
+    }
+    let name = if backend == "ue4ss" { "UE4SS" } else { "BepInEx" }
+    let manifest = loader_read_manifest(separator, backend, target)
+    if manifest is .Some(found) {
+        let removed = loader_remove_files(separator, target, found.files)
+        match (try std.sys.Fs.remove(
+            loader_join(separator, target, loader_manifest_name(backend)),
+        )) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        if !keep_mods {
+            let trees: Vec<str> = if backend == "ue4ss" {
+                ["ue4ss/Mods", "Mods"]
+            } else {
+                ["BepInEx"]
+            }
+            for tree in trees {
+                match (try std.sys.Fs.remove_tree(
+                    loader_join(separator, target, tree),
+                )) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+        }
+        return LoaderInstallOutcome {
+            ok: true,
+            code: "uninstalled",
+            message: "${name} uninstalled.",
+            backend: backend.clone(),
+            version: found.version.clone(),
+            target_directory: target.clone(),
+            files_removed: removed,
+        }
+    }
+    if backend == "ue4ss" {
+        let outcome = loader_refusal(
+            backend,
+            "not_installed",
+            "UE4SS has no BlueStar manifest here, so its files cannot be told apart from the game's; nothing was removed.",
+        )
+        outcome.target_directory = target.clone()
+        return outcome
+    }
+    // Legacy BepInEx sin manifiesto: barrido conocido de .NET.
+    let hooks: Vec<str> = [
+        "winhttp.dll", "doorstop_config.ini", "doorstop_config.json",
+        "changelog.txt", "run_bepinex.sh", "doorstop_version",
+    ]
+    let present = false
+    for hook in hooks {
+        if loader_is_file(loader_join(separator, target, hook)) {
+            present = true
+        }
+    }
+    if loader_is_dir(loader_join(separator, target, "BepInEx/core")) {
+        present = true
+    }
+    if !present {
+        let outcome = loader_refusal(
+            backend,
+            "not_installed",
+            "BepInEx is not installed here; nothing was removed.",
+        )
+        outcome.target_directory = target.clone()
+        return outcome
+    }
+    let removed = loader_remove_files(separator, target, hooks)
+    let trees: Vec<str> = if keep_mods {
+        ["BepInEx/core", "BepInEx/patchers", "BepInEx/cache"]
+    } else {
+        ["BepInEx"]
+    }
+    for tree in trees {
+        match (try std.sys.Fs.remove_tree(
+            loader_join(separator, target, tree),
+        )) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    LoaderInstallOutcome {
+        ok: true,
+        code: "uninstalled",
+        message: "BepInEx uninstalled (legacy install without a BlueStar manifest).",
+        backend: backend.clone(),
+        target_directory: target.clone(),
+        files_removed: removed,
     }
 }
 
@@ -2399,5 +3964,470 @@ test "loader releases list through host with builtin fallback and BLU gate" {
         assert !refused.ok
         let unknown = loader_releases(active_member(), "melonloader", false)
         assert !unknown.ok && unknown.code == "unsupported_loader"
+    }
+}
+
+priv fn loader_test_release(
+    url: str,
+    version: str,
+    digest: str,
+    size: i64,
+) -> bluestar.services.mods_online.LoaderRelease {
+    bluestar.services.mods_online.LoaderRelease {
+        tag_name: "v${version}",
+        version: version.clone(),
+        download_url: url.clone(),
+        architecture: "x64",
+        size_bytes: size,
+        published_at: "",
+        backend: "Mono",
+        is_prerelease: false,
+        digest: digest.clone(),
+    }
+}
+
+priv fn loader_stub_zip(path: str, bytes: Vec<u8>) needs { http.ClientStubCtrl } {
+    let headers = http.ClientHeaders.new()
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(
+        http.Method.Get,
+        http.StubMatch.Exact { path: path.clone() },
+        200,
+        headers,
+        bytes.clone(),
+    ))
+}
+
+test "loader install bepinex: gate, digest, wrapper, preserved mods, uninstall" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/games/unity/Game/Game_Data/Managed")?
+        std.sys.Fs.write("/games/unity/Game/UnityPlayer.dll", b"unity")?
+        std.sys.Fs.make_dir_all("/games/unity/Game/BepInEx/plugins")?
+        std.sys.Fs.make_dir_all("/games/unity/Game/BepInEx/config")?
+        std.sys.Fs.write(
+            "/games/unity/Game/BepInEx/plugins/UserMod.dll",
+            b"user-mod",
+        )?
+        std.sys.Fs.write(
+            "/games/unity/Game/BepInEx/config/user.cfg",
+            b"user-cfg",
+        )?
+        let archive = zip.Archive.new()
+        archive.put("Pack/winhttp.dll", b"doorstop", .Stored)?
+        archive.put("Pack/doorstop_config.ini", b"[General]", .Stored)?
+        archive.put("Pack/BepInEx/core/BepInEx.dll", b"core-v1", .Stored)?
+        archive.put(
+            "Pack/BepInEx/plugins/UserMod.dll",
+            b"evil-overwrite",
+            .Stored,
+        )?
+        archive.put("Pack/BepInEx/config/BepInEx.cfg", b"cfg", .Stored)?
+        let wire = zip.Archive.to_bytes(archive)
+        let path = "/BepInEx/BepInEx/releases/download/v5.4.23.3/BepInEx_win_x64_5.4.23.3.zip"
+        loader_stub_zip(path, wire.clone())
+        let release = loader_test_release(
+            "https://github.com${path}",
+            "5.4.23.3",
+            bluestar.catalog.sha256_hex(wire.clone()),
+            wire.len().to_i64(),
+        )
+        let request = LoaderInstallRequest {
+            backend: "bepinex",
+            release: release.clone(),
+            install_path: "/games/unity",
+            separator: "/",
+            cache_root: "/cache",
+        }
+        // Gate antes de red y disco.
+        let refused = install_loader(free_member(), request.clone())
+        assert !refused.ok && refused.code == "blu_required"
+        assert http.ClientStubCtrl.request_count() == 0
+        assert !(std.sys.Fs.exists("/games/unity/Game/winhttp.dll")?)
+        let installed = install_loader(active_member(), request.clone())
+        assert installed.ok && installed.code == "installed"
+        assert installed.digest_verified && !installed.updated
+        assert installed.target_directory == "/games/unity/Game"
+        assert installed.preserved_files
+            == ["BepInEx/plugins/UserMod.dll"]
+        assert std.sys.Fs.read_text("/games/unity/Game/winhttp.dll")?
+            == "doorstop"
+        assert std.sys.Fs.read_text(
+            "/games/unity/Game/BepInEx/plugins/UserMod.dll",
+        )? == "user-mod"
+        assert std.sys.Fs.exists(
+            "/games/unity/Game/bluestar-bepinex.json",
+        )?
+        // Actualización: pisa el core, no el mod del usuario.
+        let archive2 = zip.Archive.new()
+        archive2.put("winhttp.dll", b"doorstop2", .Stored)?
+        archive2.put("BepInEx/core/BepInEx.dll", b"core-v2", .Stored)?
+        archive2.put(
+            "BepInEx/plugins/UserMod.dll",
+            b"evil-again",
+            .Stored,
+        )?
+        let wire2 = zip.Archive.to_bytes(archive2)
+        let path2 = "/BepInEx/BepInEx/releases/download/v5.4.23.4/BepInEx_win_x64_5.4.23.4.zip"
+        loader_stub_zip(path2, wire2.clone())
+        let request2 = LoaderInstallRequest {
+            backend: "BepInEx",
+            release: loader_test_release(
+                "https://github.com${path2}",
+                "5.4.23.4",
+                "",
+                0,
+            ),
+            install_path: "/games/unity",
+            separator: "/",
+            cache_root: "/cache",
+        }
+        let updated = install_loader(active_member(), request2)
+        assert updated.ok && updated.updated
+        // Sin digest publicado se declara, no se inventa.
+        assert !updated.digest_verified
+        assert updated.message.contains("could not be verified")
+        assert std.sys.Fs.read_text(
+            "/games/unity/Game/BepInEx/core/BepInEx.dll",
+        )? == "core-v2"
+        assert std.sys.Fs.read_text(
+            "/games/unity/Game/BepInEx/plugins/UserMod.dll",
+        )? == "user-mod"
+        // Desinstalar: solo lo del manifiesto; mods y config quedan.
+        let removed = uninstall_loader(
+            active_member(),
+            "bepinex",
+            "/games/unity",
+            "/",
+            true,
+        )
+        assert removed.ok && removed.code == "uninstalled"
+        assert removed.files_removed >= 3
+        assert !(std.sys.Fs.exists("/games/unity/Game/winhttp.dll")?)
+        assert !(std.sys.Fs.exists(
+            "/games/unity/Game/BepInEx/core/BepInEx.dll",
+        )?)
+        assert !(std.sys.Fs.exists(
+            "/games/unity/Game/bluestar-bepinex.json",
+        )?)
+        assert std.sys.Fs.read_text(
+            "/games/unity/Game/BepInEx/plugins/UserMod.dll",
+        )? == "user-mod"
+        assert std.sys.Fs.read_text(
+            "/games/unity/Game/BepInEx/config/user.cfg",
+        )? == "user-cfg"
+        // Segunda desinstalación sin rastro: honesta.
+        let again = uninstall_loader(
+            active_member(),
+            "bepinex",
+            "/games/unity",
+            "/",
+            true,
+        )
+        assert !again.ok && again.code == "not_installed"
+        let gated = uninstall_loader(
+            free_member(),
+            "bepinex",
+            "/games/unity",
+            "/",
+            true,
+        )
+        assert !gated.ok && gated.code == "blu_required"
+    }
+}
+
+test "loader install ue4ss: shipping target, preserved settings, uninstall" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/games/ue/Pal/Binaries/Win64/ue4ss/Mods/UserMod")?
+        std.sys.Fs.write(
+            "/games/ue/Pal/Binaries/Win64/Pal-Win64-Shipping.exe",
+            b"game",
+        )?
+        // Señuelo del editor, más grande: el score manda.
+        std.sys.Fs.make_dir_all("/games/ue/Engine/Binaries/Win64")?
+        std.sys.Fs.write(
+            "/games/ue/Engine/Binaries/Win64/Editor-Win64-Shipping.exe",
+            b"editor-editor-editor-editor",
+        )?
+        std.sys.Fs.write(
+            "/games/ue/Pal/Binaries/Win64/ue4ss/UE4SS-settings.ini",
+            b"user-settings",
+        )?
+        std.sys.Fs.write(
+            "/games/ue/Pal/Binaries/Win64/ue4ss/Mods/mods.txt",
+            b"user-mods",
+        )?
+        std.sys.Fs.write(
+            "/games/ue/Pal/Binaries/Win64/ue4ss/Mods/UserMod/main.lua",
+            b"lua",
+        )?
+        let archive = zip.Archive.new()
+        archive.put("UE4SS_v3.0.1/dwmapi.dll", b"proxy", .Stored)?
+        archive.put("UE4SS_v3.0.1/ue4ss/UE4SS.dll", b"ue4ss", .Stored)?
+        archive.put(
+            "UE4SS_v3.0.1/ue4ss/UE4SS-settings.ini",
+            b"stock-settings",
+            .Stored,
+        )?
+        archive.put(
+            "UE4SS_v3.0.1/ue4ss/Mods/mods.txt",
+            b"stock-mods",
+            .Stored,
+        )?
+        archive.put("UE4SS_v3.0.1/ue4ss/Mods/shared.dll", b"shared", .Stored)?
+        let wire = zip.Archive.to_bytes(archive)
+        let path = "/UE4SS-RE/RE-UE4SS/releases/download/v3.0.1/UE4SS_v3.0.1.zip"
+        loader_stub_zip(path, wire.clone())
+        let request = LoaderInstallRequest {
+            backend: "ue4ss",
+            release: loader_test_release(
+                "https://github.com${path}",
+                "3.0.1",
+                bluestar.catalog.sha256_hex(wire.clone()),
+                wire.len().to_i64(),
+            ),
+            install_path: "/games/ue",
+            separator: "/",
+            cache_root: "/cache",
+        }
+        let installed = install_loader(active_member(), request)
+        assert installed.ok && installed.digest_verified
+        assert installed.target_directory
+            == "/games/ue/Pal/Binaries/Win64"
+        assert std.sys.Fs.read_text(
+            "/games/ue/Pal/Binaries/Win64/dwmapi.dll",
+        )? == "proxy"
+        assert std.sys.Fs.read_text(
+            "/games/ue/Pal/Binaries/Win64/ue4ss/UE4SS-settings.ini",
+        )? == "user-settings"
+        assert std.sys.Fs.read_text(
+            "/games/ue/Pal/Binaries/Win64/ue4ss/Mods/mods.txt",
+        )? == "user-mods"
+        assert std.sys.Fs.exists(
+            "/games/ue/Pal/Binaries/Win64/bluestar-ue4ss.json",
+        )?
+        let removed = uninstall_loader(
+            active_member(),
+            "ue4ss",
+            "/games/ue",
+            "/",
+            true,
+        )
+        assert removed.ok && removed.code == "uninstalled"
+        assert !(std.sys.Fs.exists(
+            "/games/ue/Pal/Binaries/Win64/dwmapi.dll",
+        )?)
+        assert !(std.sys.Fs.exists(
+            "/games/ue/Pal/Binaries/Win64/ue4ss/UE4SS.dll",
+        )?)
+        assert std.sys.Fs.read_text(
+            "/games/ue/Pal/Binaries/Win64/ue4ss/UE4SS-settings.ini",
+        )? == "user-settings"
+        assert std.sys.Fs.read_text(
+            "/games/ue/Pal/Binaries/Win64/ue4ss/Mods/UserMod/main.lua",
+        )? == "lua"
+        // Sin shipping exe no hay destino UE4SS.
+        std.sys.Fs.make_dir_all("/games/empty")?
+        let missing = install_loader(active_member(), LoaderInstallRequest {
+            backend: "ue4ss",
+            release: loader_test_release(
+                "https://github.com${path}",
+                "3.0.1",
+                "",
+                0,
+            ),
+            install_path: "/games/empty",
+            separator: "/",
+            cache_root: "/cache",
+        })
+        assert !missing.ok && missing.code == "not_found"
+    }
+}
+
+test "loader install refusals: digest, zip-slip, duplicates, rollback, legacy" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/games/unity")?
+        std.sys.Fs.write("/games/unity/UnityPlayer.dll", b"unity")?
+        let archive = zip.Archive.new()
+        archive.put("BepInEx/core/BepInEx.dll", b"core", .Stored)?
+        archive.put("winhttp.dll", b"doorstop", .Stored)?
+        let wire = zip.Archive.to_bytes(archive)
+        let path = "/BepInEx/BepInEx/releases/download/v5.4.23.3/BepInEx_win_x64_5.4.23.3.zip"
+        loader_stub_zip(path, wire.clone())
+        // Digest que no cumple: no se escribe nada.
+        let bad_digest = install_loader(active_member(), LoaderInstallRequest {
+            backend: "bepinex",
+            release: loader_test_release(
+                "https://github.com${path}",
+                "5.4.23.3",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                0,
+            ),
+            install_path: "/games/unity",
+            separator: "/",
+            cache_root: "/cache",
+        })
+        assert !bad_digest.ok && bad_digest.code == "digest_mismatch"
+        assert !(std.sys.Fs.exists("/games/unity/winhttp.dll")?)
+        // URL fuera de GitHub oficial: ni se descarga.
+        let foreign = install_loader(active_member(), LoaderInstallRequest {
+            backend: "bepinex",
+            release: loader_test_release(
+                "https://example.com/BepInEx.zip",
+                "5.4.23.3",
+                "",
+                0,
+            ),
+            install_path: "/games/unity",
+            separator: "/",
+            cache_root: "/cache",
+        })
+        assert !foreign.ok && foreign.code == "invalid_argument"
+        // Zip-Slip: rehúsa el paquete entero.
+        let evil = zip.Archive.new()
+        evil.put("../evil.dll", b"evil", .Stored)?
+        evil.put("BepInEx/core/BepInEx.dll", b"core", .Stored)?
+        let evil_wire = zip.Archive.to_bytes(evil)
+        let evil_path = "/BepInEx/BepInEx/releases/download/v9.9.9/BepInEx_win_x64_9.9.9.zip"
+        loader_stub_zip(evil_path, evil_wire.clone())
+        let slipped = install_loader(active_member(), LoaderInstallRequest {
+            backend: "bepinex",
+            release: loader_test_release(
+                "https://github.com${evil_path}",
+                "9.9.9",
+                "",
+                0,
+            ),
+            install_path: "/games/unity",
+            separator: "/",
+            cache_root: "/cache",
+        })
+        assert !slipped.ok && slipped.code == "unsafe_path"
+        assert !(std.sys.Fs.exists("/games/evil.dll")?)
+        assert !(std.sys.Fs.exists(
+            "/games/unity/BepInEx/core/BepInEx.dll",
+        )?)
+        // Duplicados case-insensitive: rehúsa.
+        let dup = zip.Archive.new()
+        dup.put("BepInEx/core/A.dll", b"a", .Stored)?
+        dup.put("bepinex/core/a.dll", b"b", .Stored)?
+        let dup_wire = zip.Archive.to_bytes(dup)
+        let dup_path = "/BepInEx/BepInEx/releases/download/v9.9.8/BepInEx_win_x64_9.9.8.zip"
+        loader_stub_zip(dup_path, dup_wire.clone())
+        let duplicated = install_loader(
+            active_member(),
+            LoaderInstallRequest {
+                backend: "bepinex",
+                release: loader_test_release(
+                    "https://github.com${dup_path}",
+                    "9.9.8",
+                    "",
+                    0,
+                ),
+                install_path: "/games/unity",
+                separator: "/",
+                cache_root: "/cache",
+            },
+        )
+        assert !duplicated.ok && duplicated.code == "duplicate_entry"
+        // Rollback: winhttp.dll es una carpeta; el core ya escrito
+        // se retira y no queda manifiesto.
+        std.sys.Fs.make_dir_all("/games/unity/winhttp.dll")?
+        let blocked = install_loader(active_member(), LoaderInstallRequest {
+            backend: "bepinex",
+            release: loader_test_release(
+                "https://github.com${path}",
+                "5.4.23.3",
+                "",
+                0,
+            ),
+            install_path: "/games/unity",
+            separator: "/",
+            cache_root: "/cache",
+        })
+        assert !blocked.ok && blocked.code == "io_error"
+        assert !(std.sys.Fs.exists(
+            "/games/unity/BepInEx/core/BepInEx.dll",
+        )?)
+        assert !(std.sys.Fs.exists("/games/unity/bluestar-bepinex.json")?)
+        // Backend desconocido y carpeta ausente.
+        let unknown = install_loader(active_member(), LoaderInstallRequest {
+            backend: "melonloader",
+            release: loader_test_release(
+                "https://github.com${path}",
+                "1",
+                "",
+                0,
+            ),
+            install_path: "/games/unity",
+            separator: "/",
+            cache_root: "/cache",
+        })
+        assert !unknown.ok && unknown.code == "unsupported_loader"
+        // Legacy sin manifiesto: barrido conocido, plugins quedan.
+        std.sys.Fs.make_dir_all("/games/legacy/BepInEx/core")?
+        std.sys.Fs.make_dir_all("/games/legacy/BepInEx/plugins")?
+        std.sys.Fs.write("/games/legacy/UnityPlayer.dll", b"unity")?
+        std.sys.Fs.write("/games/legacy/winhttp.dll", b"doorstop")?
+        std.sys.Fs.write(
+            "/games/legacy/BepInEx/core/BepInEx.dll",
+            b"core",
+        )?
+        std.sys.Fs.write(
+            "/games/legacy/BepInEx/plugins/UserMod.dll",
+            b"user-mod",
+        )?
+        let legacy = uninstall_loader(
+            active_member(),
+            "bepinex",
+            "/games/legacy",
+            "/",
+            true,
+        )
+        assert legacy.ok && legacy.code == "uninstalled"
+        assert !(std.sys.Fs.exists("/games/legacy/winhttp.dll")?)
+        assert !(std.sys.Fs.exists(
+            "/games/legacy/BepInEx/core/BepInEx.dll",
+        )?)
+        assert std.sys.Fs.read_text(
+            "/games/legacy/BepInEx/plugins/UserMod.dll",
+        )? == "user-mod"
+        // UE4SS sin manifiesto no adivina qué borrar.
+        std.sys.Fs.make_dir_all("/games/ue2/Game/Binaries/Win64")?
+        std.sys.Fs.write(
+            "/games/ue2/Game/Binaries/Win64/Game-Win64-Shipping.exe",
+            b"game",
+        )?
+        std.sys.Fs.write(
+            "/games/ue2/Game/Binaries/Win64/dwmapi.dll",
+            b"manual",
+        )?
+        let manual = uninstall_loader(
+            active_member(),
+            "ue4ss",
+            "/games/ue2",
+            "/",
+            true,
+        )
+        assert !manual.ok && manual.code == "not_installed"
+        assert std.sys.Fs.exists(
+            "/games/ue2/Game/Binaries/Win64/dwmapi.dll",
+        )?
+    }
+}
+
+test "loader release digest parsed from github asset, builtin has none" {
+    let hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let bepinex = bluestar.services.mods_online.parse_bepinex_releases(
+        "[{\"tag_name\":\"v5.4.23.3\",\"published_at\":\"2025-04-22T00:00:00Z\",\"assets\":[{\"name\":\"BepInEx_win_x64_5.4.23.3.zip\",\"browser_download_url\":\"https://github.com/BepInEx/BepInEx/releases/download/v5.4.23.3/BepInEx_win_x64_5.4.23.3.zip\",\"size\":123,\"digest\":\"sha256:${hex}\"}]}]",
+    )
+    assert bepinex.len() == 1 && bepinex[0].digest == hex
+    let ue4ss = bluestar.services.mods_online.parse_ue4ss_releases(
+        "[{\"tag_name\":\"v3.0.1\",\"published_at\":\"2024-01-01T00:00:00Z\",\"assets\":[{\"name\":\"UE4SS_v3.0.1.zip\",\"browser_download_url\":\"https://github.com/UE4SS-RE/RE-UE4SS/releases/download/v3.0.1/UE4SS_v3.0.1.zip\",\"size\":456,\"digest\":\"sha256:${hex}\"}]}]",
+    )
+    assert ue4ss.len() == 1 && ue4ss[0].digest == hex
+    for release in bluestar.services.mods_online.bepinex_builtin_releases() {
+        assert release.digest == ""
+    }
+    for release in bluestar.services.mods_online.ue4ss_builtin_releases() {
+        assert release.digest == ""
     }
 }

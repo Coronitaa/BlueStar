@@ -117,13 +117,17 @@ starts.
 
 | Command | Description |
 |---|---|
-| `emulator options <ref>` | Ranked emulator options for the instance, with ids such as `refix_valve`, `refix_goldberg`, `refix_goldberg_offline`. |
+| `emulator options <ref>` | Ranked emulator options for the instance, with ids such as `refix_valve`, `refix_goldberg`, `refix_goldberg_offline`. Ranking uses community ratings: the local `emulator_ratings.json` merged with the cached weekly `community_stats.json` snapshot for the instance's app (score percentage, then positive and total votes, Mixed wins ties; `isRecommended` only at 10+ total votes). JSON also carries `positiveVotes`/`negativeVotes`, last-week counts, `ratingsPorted: true` and `ratingsAvailable` — `false` when neither ratings file exists yet, in which case every option honestly reports zero votes instead of an invented ranking. There is no CLI vote command; voting is the GUI's works/doesn't-work prompt. |
 | `emulator deploy <ref> --option <id> [--dry-run]` | Install or switch the emulator. Switching replaces the previous deployment. |
 | `emulator uninstall <ref> --yes [--dry-run]` | Remove the emulator and restore original files. |
 | `refix show <ref>` | ReFix configuration of the instance, read from `ReFix.ini`. |
 | `refix check-update` | Installed and latest ReFix version. |
 | `refix releases` | Available ReFix releases. |
 | `refix update-outdated --yes [--dry-run]` | Update every instance running an old ReFix. Without `--yes` it lists them and stops. |
+| `refix profiles <ref>` | ReFix profiles for the instance: game/importable split, active profile and save entries (Steam ids redacted). Root is the `ReFix` sibling of the BlueStar app-data dir, as in .NET. |
+| `refix profile-create --name <name> [--dry-run]` | Create a ReFix profile. |
+| `refix profile-activate <ref> <profileId> [--dry-run]` | Activate a profile with a transactional save swap. |
+| `refix profile-import <ref> <profileId> [--dry-run]` | Assign an existing profile to the instance. |
 
 ### DLCs
 
@@ -166,6 +170,9 @@ reads it from stdin or `BLUESTAR_NXM_LINK`, never as an argument.
 | `modpack delete <ref> <name> --yes [--dry-run]` | Delete a modpack. |
 | `modpack import <ref> <zip> [--dry-run]` | Import a modpack ZIP. |
 | `modpack export <ref> <name> --out <zip> [--overwrite] [--dry-run]` | Export a modpack ZIP. |
+| `mods loader-releases <ref> --loader bepinex\|ue4ss [--prereleases]` | Loader releases installable for the instance (builtin fallback offline). |
+| `mods loader-install <ref> --loader bepinex\|ue4ss [--version <v>] [--prereleases] [--dry-run]` | Install/update the mod loader, preserving existing mods and config. SHA-256 is verified when GitHub publishes a digest; otherwise the result declares `digestVerified: false`. |
+| `mods loader-uninstall <ref> --loader bepinex\|ue4ss --yes [--delete-mods] [--dry-run]` | Remove exactly the loader manifest files; mods/config stay unless `--delete-mods`. |
 | `workshop info <publishedFileId>` | Workshop item details. No BLU required. |
 | `workshop support <appId>` | Whether the app has workshop support. No BLU required. |
 
@@ -226,8 +233,10 @@ BlueStar cli instances delete "Old Game" --delete-files --dry-run --json
   `no_depots` until the depots are resolved.
 - Per-DLC enable/disable toggles are not exposed; `dlc install` and
   `dlc uninstall` cover the whole Import DLCs deployment.
-- Mod loader release management is GUI-only.
-- ReFix profile selection at launch is not exposed.
+- Mod loader install/uninstall is available in the CLI and the GUI
+  Mods tab (BLU); release choice is newest stable or `--version`.
+- ReFix profiles can be listed/created/activated/imported from the
+  CLI; profile selection at launch is not exposed.
 - `catalog search`/`suggest`/`explore` answer from the local catalog
   (offline); `metadata`/`dlc`/`events`/`tags` query Steam live.
 - Depot downloads need the Rust engine sidecar beside the executable
