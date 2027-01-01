@@ -311,9 +311,7 @@ pub fn usage_lines() -> Vec<str> {
     ]
 }
 
-/// Every grouped command of the current CLI (52) plus the local
-/// surfaces Blood adds (`catalog show`, `catalog explore`,
-/// `settings get`).
+/// Every grouped command of the current CLI (72).
 /// Meta commands (help, version, doctor) are handled separately.
 pub fn known_commands() -> Vec<str> {
     [
@@ -2168,7 +2166,7 @@ priv fn downloads_control_outcome(
         json,
         command,
         "{\"instance\":${instance_summary_json(instance)},\"job\":null}",
-        "${action} applied to ${instance.name}.",
+        "No active download job for ${instance.name} in this process; nothing to ${action}.",
     )
 }
 

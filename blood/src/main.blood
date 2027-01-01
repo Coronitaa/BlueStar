@@ -728,9 +728,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         .Some(value) => .Some(value.clone())
         .None => env_value("USER")
     }
-    // GUI head (`--gui [--fixture] [--detail]`): same host facts the CLI
-    // context below carries, handed to the GUI entry. Anything
-    // else falls through to CLI dispatch untouched.
+    // GUI head: bare invocation (double-click, shortcuts, installer
+    // relaunch) or `--gui [--fixture] [--detail]...`, same host facts
+    // the CLI context below carries, handed to the GUI entry.
+    // Anything else falls through to CLI dispatch untouched; the
+    // REPL is `cli`/`--cli` with no command.
     let blu_config = provide {
         bluestar.services.secrets.MachineIdSys,
         bluestar.services.secrets.Live,
@@ -738,7 +740,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         resolve_blu_config(os, app_data, self_path)
     }
     let gui_args = std.os.args()
-    if gui_args.len() > 0 && gui_args[0] == "--gui" {
+    if gui_args.len() == 0 || gui_args[0] == "--gui" {
         let use_fixtures = false
         let open_detail = false
     let open_screen = ""
@@ -989,12 +991,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         || words[0] == "refix") {
         blu_command = true
     }
-    // Interactive REPL: `BlueStar cli` with no command (or bare
-    // invocation) reads commands from stdin until exit/EOF. The
-    // strict reactor applies: a REPL session may run any command.
-    let repl_mode = dispatch_args.len() == 0
-        || (dispatch_args.len() == 1
-            && (dispatch_args[0] == "cli" || dispatch_args[0] == "--cli"))
+    // Interactive REPL: `BlueStar cli` with no command reads
+    // commands from stdin until exit/EOF (bare invocation opens
+    // the GUI above). The strict reactor applies: a REPL session
+    // may run any command.
+    let repl_mode = dispatch_args.len() == 1
+        && (dispatch_args[0] == "cli" || dispatch_args[0] == "--cli")
     if repl_mode {
         blu_command = true
     }

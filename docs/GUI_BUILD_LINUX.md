@@ -18,9 +18,8 @@ El script descarga wgpu-native **v29.0.1.1**
 el release no publica checksum oficial, es el pin verificado contra
 referencia pública), instala `include/webgpu/{webgpu,wgpu}.h` y
 `lib/libwgpu_native.so` en `/usr/local` (sudo solo si hace falta, y
-solo reinstala lo que cambió) y compila el entry GUI
-(`bluestar.gui_spike.home.main` por defecto; `--entry` para el entry
-definitivo cuando exista) a `blood/build/bluestar-gui`, sin wrapper.
+solo reinstala lo que cambió) y compila el entry GUI definitivo
+(`bluestar.gui.main.main`) a `blood/build/bluestar-gui`, sin wrapper.
 
 Requisitos de build: clang ≥ 19 y los dev packages de Wayland, XCB,
 xkbcommon, FreeType, HarfBuzz y Fontconfig. Requisitos de runtime:

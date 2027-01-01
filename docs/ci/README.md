@@ -88,7 +88,9 @@ Hacerlo de a uno, en este orden (de menor a mayor riesgo):
   head de `feat/rust-rewrite` verificado el 2026-12-31
   (`75969cfcc150aa506b60bc11ad7fbfb704d70ed2`). Para subirlo:
   `git ls-remote https://github.com/Coronitaa/DepotDownloaderMod.git refs/heads/feat/rust-rewrite`
-  y actualizar ambos jobs de `package-blood.yml`.
+  y actualizar el pin en **los 4 workflows (6 jobs)**: desde la
+  auditoría Z todos construyen la staticlib del motor. Actualizar
+  solo `package-blood.yml` dejaría 4 pins viejos.
 - **Instalador Blood Linux** (`BLOOD_INSTALL_SHA256` en cada workflow):
   hash de `https://blood-lang.org/install.sh` verificado el 2026-12-31.
   Si el job empieza a fallar en la verificación, bajar el script nuevo,

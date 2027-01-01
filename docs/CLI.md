@@ -5,6 +5,7 @@ It exists so scripts and AI agents can do everything the GUI can do for
 library management, without clicking through windows.
 
 ```
+BlueStar                   open the GUI (same as --gui)
 BlueStar cli <group> <command> [options] [--json]
 BlueStar cli                 start the interactive REPL
 BlueStar --cli ...           same as `cli`
@@ -192,7 +193,7 @@ echo "YOUR-CODE" | BlueStar cli blu activate --json
 
 | Command | Description |
 |---|---|
-| `shortcuts add <ref> [--steam] [--desktop] [--start-menu] [--dry-run]` | Create shortcuts. Steam is the default. Steam shortcuts launch through BlueStar so playtime is tracked on the shortcut. |
+| `shortcuts add <ref> [--steam] [--desktop] [--start-menu] [--dry-run]` | Create shortcuts. Steam is the default. Steam shortcuts launch through BlueStar so playtime is tracked on the shortcut. `--desktop`/`--start-menu` are not wired in the CLI yet (`lnk_not_ported`); the GUI creates those. |
 | `settings show` | Current settings, secrets redacted. |
 | `settings get <key>` | One setting, secrets redacted. |
 | `settings set <key> <value> [--dry-run]` | Set one of: `language`, `download-dir`, `delete-depots-after-install`, `show-nsfw`, `show-drm`, `explore-grid-view`. Booleans accept `true/on/yes/1` and `false/off/no/0`. |

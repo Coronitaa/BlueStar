@@ -93,7 +93,7 @@ Windows x64 (zip portable), en Windows o CI `windows-latest`:
 pwsh packaging/blood/package-windows.ps1 -EngineSrc ..\DepotDownloaderMod\rust
 ```
 
-Salida: `BlueStar-v<ver>-blood-win-x64-portable.zip`, reproducible: el zip
+Salida: `BlueStar-v<ver>-Portable-win-x64.zip` (el nombre que el updater busca), reproducible: el zip
 se escribe a mano (ya no `Compress-Archive`, que embebe mtimes reales y
 orden no garantizado) con entradas ordenadas por ruta y mtime
 `SOURCE_DATE_EPOCH` (default 0, clamp al mínimo del formato zip,
@@ -117,9 +117,10 @@ artefactos. Está **sin activar**: vive en `docs/ci/` y no toca
 - **Firma de código**: sin firmar en todas las plataformas (el .NET firma
   con certificado propio en `build-release.ps1`). SmartScreen/Gatekeeper
   van a avisar hasta que haya certificado y firma en CI.
-- **GUI wgpu**: el portable trae el binario Blood actual (CLI y spike de
-  GUI según el estado de la migración); no es todavía la app gráfica
-  completa del .NET.
+- **GUI wgpu**: el portable trae el binario Blood actual con la GUI
+  completa (sin argumentos o con `--gui` abre la GUI; `cli` es el CLI).
+  Lo no verificado es el runtime Windows/arm64 real, no la superficie:
+  ver `docs/WINDOWS_TEST_CHECKLIST.md`.
 - **Dependencias nativas Linux**: el binario Blood linkea dinámicamente
   `libwgpu_native.so` (dep `ui`, con RUNPATH de la máquina de build) y
   libs del sistema (wayland-client, xkbcommon, xcb, harfbuzz, fontconfig,
