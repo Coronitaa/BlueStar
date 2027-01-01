@@ -338,10 +338,22 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
     let emulator_payload_root: Option<str> = .None
     let dlc_payload_root: Option<str> = .None
     if app_data is .Some(dir) {
+        // Fresh install (vía AB): app-data suite first, then the
+        // bundle staged beside the executable (packaging/Setup);
+        // when neither exists, `emulator deploy` / `dlc install`
+        // provision verified payloads on demand.
+        let exe_payload: Option<str> = try { std.sys.Process.self_path()? }
+        let exe_dir = match exe_payload {
+            .Some(path) => bluestar.services.shortcuts.parent_dir(path)
+            .None => ""
+        }
         emulator_payload_root = first_existing_dir([
             "${dir}${separator}tools${separator}ReFix_deploy",
+            "${exe_dir}${separator}tools${separator}ReFix_deploy",
         ])
         dlc_payload_root = first_existing_dir([
+            "${dir}${separator}tools${separator}dlc${separator}smoke",
+            "${dir}${separator}tools${separator}dlc${separator}cream",
             "${dir}${separator}tools${separator}dlc",
             "${dir}${separator}cache${separator}smokeapi",
             "${dir}${separator}cache${separator}creamapi",
@@ -428,6 +440,59 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             if arg == "--explore" {
                 open_screen = "explore"
             }
+            if arg == "--downloads" {
+                open_screen = "downloads"
+            }
+        }
+        let gui_facts = bluestar.gui.main.HostFacts {
+            app_data: app_data.clone(),
+            blu: resolve_blu(blu_config, now_unix),
+            blu_config: blu_config.clone(),
+            steam_root: steam_root.clone(),
+            umu_run: locate_umu_run(home, separator),
+            proton_script: proton_script.clone(),
+            wineserver: wineserver.clone(),
+            compat_prefix_root: compat_prefix_root.clone(),
+            env: launch_child_env(),
+            use_fixtures: use_fixtures,
+            open_detail: open_detail,
+            open_screen: open_screen,
+            greeting_hour: bluestar.gui.main.local_hour(),
+            self_path: self_path.clone(),
+            appimage_path: appimage.clone(),
+            depot_engine: depot_engine_path.clone(),
+            depot_ffi: env_flag("BLUESTAR_DEPOT_FFI"),
+            depot_branch: env_value("BLUESTAR_DEPOT_BRANCH"),
+            depot_branch_password: env_value("BLUESTAR_DEPOT_BRANCH_PASSWORD"),
+            depot_cdn_base: env_value("DDM_CDN_BASE"),
+            depot_manifest_file: env_value("BLUESTAR_DEPOT_MANIFEST_FILE"),
+            depot_key_hex: env_value("DDM_DEPOT_KEY"),
+            depot_env: depot_child_env(),
+            depot_timeout_ms: env_u64("BLUESTAR_DEPOT_TIMEOUT_MS", 0),
+            depot_cancel_grace_ms: env_u64("BLUESTAR_DEPOT_CANCEL_GRACE_MS", 2000),
+            launcher_path: launcher_path.clone(),
+        }
+        // DepotEngine (vía AA): Live solo con FFI opt-in, NoFfi si
+        // no; el CLI de abajo provee Engine+Live siempre y gatea
+        // por el mismo flag en el contexto.
+        if gui_facts.depot_ffi {
+            return provide {
+                std.sys.Host, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live,
+                std.tasks.PoolTasks, ui.WindowHost,
+                bluestar.platform.webview.Sys, bluestar.platform.webview.Live,
+                bluestar.services.secrets.DpapiSys,
+                bluestar.services.secrets.LiveDpapi,
+                bluestar.platform.gamepad.XInputSys,
+                bluestar.downloads.depot_ffi.Engine,
+                bluestar.downloads.depot_ffi.Live,
+                http.Client.Reactor(http.ClientReactorConfig {
+                    allow_http: false,
+                    allow_private_ips: false,
+                }),
+                http.Client.Redirects(http.RedirectConfig {}),
+            } {
+                bluestar.gui.main.run(gui_facts)
+            }
         }
         return provide {
             std.sys.Host, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live,
@@ -435,29 +500,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             bluestar.platform.webview.Sys, bluestar.platform.webview.Live,
             bluestar.services.secrets.DpapiSys,
             bluestar.services.secrets.LiveDpapi,
+            bluestar.downloads.depot_ffi.NoFfi,
+            bluestar.platform.gamepad.XInputSys,
             http.Client.Reactor(http.ClientReactorConfig {
                 allow_http: false,
                 allow_private_ips: false,
             }),
             http.Client.Redirects(http.RedirectConfig {}),
         } {
-            bluestar.gui.main.run(bluestar.gui.main.HostFacts {
-                app_data: app_data.clone(),
-                blu: resolve_blu(blu_config, now_unix),
-                blu_config: blu_config.clone(),
-                steam_root: steam_root.clone(),
-                umu_run: locate_umu_run(home, separator),
-                proton_script: proton_script.clone(),
-                wineserver: wineserver.clone(),
-                compat_prefix_root: compat_prefix_root.clone(),
-                env: launch_child_env(),
-                use_fixtures: use_fixtures,
-                open_detail: open_detail,
-            open_screen: open_screen,
-            greeting_hour: bluestar.gui.main.local_hour(),
-                self_path: self_path.clone(),
-                appimage_path: appimage.clone(),
-            })
+            bluestar.gui.main.run(gui_facts)
         }
     }
     // Headless launch (`--launch <guid> [--via-steam-shortcut]`, what

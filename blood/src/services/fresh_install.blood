@@ -1,0 +1,1598 @@
+/// Fresh-install provisioning (vía AB): everything a machine with
+/// no prior .NET install needs before Explore, ReFix or Import
+/// DLCs can work, ported from the .NET startup paths.
+///
+/// Catalog: `SteamCatalogSnapshotService` — weekly check (due at
+/// once when the local count is 0, i.e. fresh install) against
+/// `catalog-manifest.json` on Coronitaa/BlueStar-Catalog releases,
+/// SHA-256 verified `catalog.sqlite.zst` download, zstd
+/// decompression, candidate validation and atomic promotion over
+/// `<appData>/catalog.db` with staging/backup/rollback, metadata
+/// stamping and the community-stats snapshot beside it. Offline
+/// first: any failure keeps the current catalog untouched and
+/// reports an honest outcome instead of faking success.
+/// Deliberate divergence: a manifest without `sha256` is refused
+/// (`no_digest`), like the update apply path; the builder always
+/// emits one.
+///
+/// Payloads: ReFix suite and SmokeAPI come from their GitHub
+/// releases with the asset `digest` SHA-256 mandatory (.NET
+/// verified nothing); CreamAPI DLLs are fetched at a commit
+/// resolved through the GitHub API and recorded with their
+/// SHA-256 in `payload.json` (.NET tracked the moving `main`
+/// branch and cached forever). Extraction is confined (Zip-Slip
+/// and duplicates refused, entry/inflated caps) into a staging
+/// tree that only swaps over the destination once complete, so a
+/// failed download never destroys a working payload. Legacy .NET
+/// caches under `cache/smokeapi` / `cache/creamapi` still count
+/// as present via the caller's roots; this module populates
+/// `tools/ReFix_deploy` and `tools/dlc/{smoke,cream}`.
+namespace bluestar.services.fresh_install
+
+pub const DEFAULT_CATALOG_MANIFEST_URL: str =
+    "https://github.com/Coronitaa/BlueStar-Catalog/releases/latest/download/catalog-manifest.json"
+
+priv const USER_AGENT: str = "BlueStar/1.9.1"
+priv const MAX_MANIFEST_BYTES: u64 = 1048576
+priv const MAX_CATALOG_COMPRESSED_BYTES: u64 = 1073741824
+priv const MAX_CATALOG_BYTES: u64 = 1073741824
+priv const MAX_COMMUNITY_STATS_BYTES: u64 = 33554432
+priv const MAX_PAYLOAD_ZIP_BYTES: u64 = 536870912
+priv const MAX_PAYLOAD_ENTRIES: u64 = 8192
+priv const MAX_PAYLOAD_ENTRY_BYTES: u64 = 268435456
+priv const MAX_PAYLOAD_INFLATED_BYTES: u64 = 1073741824
+priv const MAX_DLL_BYTES: u64 = 67108864
+
+/// One provisioning outcome. `code` is stable for heads to branch
+/// on (`updated`, `up_to_date`, `not_due`, `cached`, `offline`,
+/// `http_status`, `invalid_manifest`, `invalid_url`, `no_digest`,
+/// `hash_mismatch`, `size_mismatch`, `invalid_snapshot`,
+/// `invalid_archive`, `unsafe_path`, `payload_unavailable`,
+/// `io_error`); `root` carries the payload directory on success.
+pub struct FreshOutcome {
+    pub ok: bool = false
+    pub updated: bool = false
+    pub code: str = ""
+    pub message: str = ""
+    pub count: i64 = 0
+    pub version: i64 = 0
+    pub root: str = ""
+}
+
+priv fn outcome_ok(code: str, message: str) -> FreshOutcome {
+    FreshOutcome { ok: true, code: code.clone(), message: message.clone() }
+}
+
+priv fn outcome_err(code: str, message: str) -> FreshOutcome {
+    FreshOutcome { ok: false, code: code.clone(), message: message.clone() }
+}
+
+priv fn join(separator: str, root: str, leaf: str) -> str {
+    if root.len() == 0 {
+        return leaf.clone()
+    }
+    if root.ends_with(separator) {
+        return "${root}${leaf}"
+    }
+    "${root}${separator}${leaf}"
+}
+
+priv fn join3(separator: str, root: str, mid: str, leaf: str) -> str {
+    join(separator, join(separator, root, mid), leaf)
+}
+
+priv fn lower(text: str) -> str {
+    std.text.ascii_lower_str(text)
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(found) => found
+        .Err(_) => false
+    }
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => stat.kind is .Dir
+        .Err(_) => false
+    }
+}
+
+priv fn file_len(path: str) -> u64 needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => if stat.kind is .File { stat.len } else { 0 }
+        .Err(_) => 0
+    }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove_tree(path)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn make_dirs(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.make_dir_all(path)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn write_bytes(path: str, bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.write(path, bytes)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    write_bytes(path, std.bytes.of_str(text))
+}
+
+/// Atomic text write via sibling temp + rename (rename replaces
+/// where the OS allows; otherwise remove-then-rename).
+priv fn write_text_atomic(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let tmp = "${path}.tmp"
+    if !write_text(tmp, text) {
+        return false
+    }
+    match (try std.sys.Fs.rename(tmp, path)) {
+        .Ok(_) => true
+        .Err(_) => {
+            remove_quiet(path)
+            match (try std.sys.Fs.rename(tmp, path)) {
+                .Ok(_) => true
+                .Err(_) => {
+                    remove_quiet(tmp)
+                    false
+                }
+            }
+        }
+    }
+}
+
+priv fn get_spec(url: str) -> bluestar.downloads.manifests.HttpRequestSpec {
+    bluestar.downloads.manifests.HttpRequestSpec {
+        method: "GET",
+        url: url.clone(),
+        headers: [("User-Agent", USER_AGENT)],
+        body: .None,
+    }
+}
+
+// ---------------------------------------------------------------------
+// Minimal tolerant JSON navigation (manifest / commit responses)
+// ---------------------------------------------------------------------
+
+priv struct JsonPair {
+    pub key: str
+    pub value: JsonValue
+}
+
+priv enum JsonValue {
+    Null
+    Bool(bool)
+    Num(i64)
+    Str(str)
+    Arr(Vec<JsonValue>)
+    Obj(Vec<JsonPair>)
+}
+
+priv fn parse_json(text: str) -> JsonValue {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    parse_value(mut cursor)
+}
+
+priv fn parse_value(mut cursor: std.json.Cursor) -> JsonValue {
+    let kind = match (try cursor.kind()) {
+        .Ok(value) => value
+        .Err(_) => return .Null
+    }
+    match kind {
+        .Null => .Null
+        .Bool => match (try cursor.as_bool()) {
+            .Ok(flag) => .Bool(flag)
+            .Err(_) => .Null
+        }
+        .Number => match (try cursor.as_i64()) {
+            .Ok(n) => .Num(n)
+            .Err(_) => .Null
+        }
+        .Str => match (try cursor.as_str()) {
+            .Ok(text) => .Str(text)
+            .Err(_) => .Null
+        }
+        .Array => {
+            let items: Vec<JsonValue> = []
+            loop {
+                let elem = match (try cursor.next_elem()) {
+                    .Ok(value) => value
+                    .Err(_) => break
+                }
+                if elem is .None {
+                    break
+                }
+                if elem is .Some(found) {
+                    let item = found
+                    items.push(parse_value(mut item))
+                }
+            }
+            .Arr(items)
+        }
+        .Object => {
+            let fields: Vec<JsonPair> = []
+            loop {
+                let entry = match (try cursor.next_field()) {
+                    .Ok(value) => value
+                    .Err(_) => break
+                }
+                if entry is .None {
+                    break
+                }
+                if entry is .Some(pair) {
+                    let key = match (try pair.key_str()) {
+                        .Ok(value) => value
+                        .Err(_) => ""
+                    }
+                    let inner = pair.value
+                    fields.push(JsonPair {
+                        key: key,
+                        value: parse_value(mut inner),
+                    })
+                }
+            }
+            .Obj(fields)
+        }
+    }
+}
+
+priv fn child(value: JsonValue, key: str) -> Option<JsonValue> {
+    if value is .Obj(fields) {
+        for field in fields {
+            if field.key == key {
+                return .Some(field.value.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn child_str(value: JsonValue, key: str) -> Option<str> {
+    let found = child(value, key)
+    if found is .Some(.Str(text)) {
+        return .Some(text.clone())
+    }
+    .None
+}
+
+priv fn child_i64(value: JsonValue, key: str) -> Option<i64> {
+    let found = child(value, key)
+    if found is .Some(.Num(n)) {
+        return .Some(n)
+    }
+    if found is .Some(.Str(text)) {
+        return bluestar.storage.parse_decimal_i64(text.trim())
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------
+// Catalog snapshot
+// ---------------------------------------------------------------------
+
+/// `catalogManifestUrl` setting or the .NET default release URL.
+pub fn resolve_manifest_url(configured: Option<str>) -> str {
+    match configured {
+        .Some(url) => {
+            let trimmed = url.trim()
+            if trimmed.len() > 0 {
+                trimmed.clone()
+            } else {
+                DEFAULT_CATALOG_MANIFEST_URL.clone()
+            }
+        }
+        .None => DEFAULT_CATALOG_MANIFEST_URL.clone()
+    }
+}
+
+/// Parses an incoming `catalog-manifest.json`; `None` when the
+/// download URL is missing or not a direct-download URL.
+pub fn parse_manifest(
+    json: str,
+) -> Option<bluestar.catalog.SnapshotManifest> {
+    let root = parse_json(json)
+    let download_url = child_str(root, "download_url") ?? ""
+    if download_url.len() == 0
+        || !bluestar.downloads.transport.direct_url_allowed(download_url) {
+        return .None
+    }
+    .Some(bluestar.catalog.SnapshotManifest {
+        version: child_i64(root, "version") ?? 0,
+        created_at: child_str(root, "created_at") ?? "",
+        app_count: child_i64(root, "app_count") ?? 0,
+        sha256: lower((child_str(root, "sha256") ?? "").trim()),
+        download_url: download_url,
+        compressed_size_bytes: child_i64(root, "compressed_size_bytes") ?? 0,
+        schema_version: child_str(root, "schema_version") ?? "1.0",
+    })
+}
+
+/// `IsWeeklySyncDueAsync`: due with an empty/missing catalog
+/// (fresh install), without a parseable last sync, when the last
+/// sync predates the most recent Sunday 04:30 UTC (the weekly
+/// publication slot), or after seven days.
+pub fn weekly_sync_due(count: i64, last_sync_unix: i64, now_unix: i64) -> bool {
+    if count <= 0 || last_sync_unix <= 0 {
+        return true
+    }
+    if now_unix - last_sync_unix >= 7 * 86400 {
+        return true
+    }
+    let days = now_unix / 86400
+    // 1970-01-01 was a Thursday; weekday 0 = Sunday.
+    let weekday = (days + 4) % 7
+    let sunday_0430 = (days - weekday) * 86400 + 4 * 3600 + 30 * 60
+    let slot = if sunday_0430 > now_unix {
+        sunday_0430 - 7 * 86400
+    } else {
+        sunday_0430
+    }
+    last_sync_unix < slot
+}
+
+priv fn metadata_i64(path: str, key: str) -> i64 needs { std.sys.Fs } {
+    match (try bluestar.catalog.metadata_value(path, key)) {
+        .Ok(value) => match value {
+            .Some(text) => bluestar.storage.parse_decimal_i64(text.trim()) ?? 0
+            .None => 0
+        }
+        .Err(_) => 0
+    }
+}
+
+priv fn metadata_str(path: str, key: str) -> str needs { std.sys.Fs } {
+    match (try bluestar.catalog.metadata_value(path, key)) {
+        .Ok(value) => value ?? ""
+        .Err(_) => ""
+    }
+}
+
+priv fn stamp_metadata(path: str, key: str, value: str) needs { std.sys.Fs } {
+    match (try bluestar.catalog.set_metadata(path, key, value)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+/// Community-stats snapshot beside the catalog
+/// (`EnsureCommunityStatsSnapshotAsync`): kept while fresh
+/// (>20 bytes, under 12 h by our stamp file), otherwise
+/// downloaded, validated non-empty and atomically replaced.
+/// Best effort: failure keeps whatever is on disk.
+pub fn ensure_community_stats(
+    app_data: str,
+    separator: str,
+    manifest_url: str,
+    now_unix: i64,
+) -> bool needs { http.Client, std.sys.Fs } {
+    let dest = join(separator, app_data, "community_stats.json")
+    let stamp_path = join(separator, app_data, "community_stats.stamp")
+    let stamp_text: Option<str> = try { std.sys.Fs.read_text(stamp_path)? }
+    let stamp: i64 = match stamp_text {
+        .Some(text) => bluestar.storage.parse_decimal_i64(text.trim()) ?? 0
+        .None => 0
+    }
+    if bluestar.downloads.ingest_http.community_stats_fresh(
+        file_len(dest),
+        now_unix - stamp,
+    ) {
+        return true
+    }
+    let url = bluestar.downloads.ingest_http.community_stats_url(manifest_url)
+    if !bluestar.downloads.transport.direct_url_allowed(url) {
+        return false
+    }
+    let fetched = match (try bluestar.downloads.transport.execute_spec_limited(
+        get_spec(url),
+        MAX_COMMUNITY_STATS_BYTES,
+        30000,
+    )) {
+        .Ok(value) => value
+        .Err(_) => return false
+    }
+    if fetched.status != 200 {
+        return false
+    }
+    let text = match (try fetched.text()) {
+        .Ok(value) => value
+        .Err(_) => return false
+    }
+    if bluestar.downloads.ingest_http.parse_community_stats(text) is .None {
+        return false
+    }
+    if !make_dirs(app_data) {
+        return false
+    }
+    if !write_text_atomic(dest, text) {
+        return false
+    }
+    write_text_atomic(stamp_path, "${now_unix}")
+}
+
+/// `CheckAndUpdateSnapshotAsync`: weekly-gated unless `force`,
+/// offline-first, verified download and atomic import. A fresh
+/// install (no `catalog.db`) is always due, so Explore populates
+/// on first launch without a restart once the caller reloads its
+/// rows on `updated`.
+pub fn check_and_update_catalog(
+    app_data: str,
+    separator: str,
+    configured_manifest_url: Option<str>,
+    force: bool,
+    now_unix: i64,
+) -> FreshOutcome needs { http.Client, std.sys.Fs } {
+    let manifest_url = resolve_manifest_url(configured_manifest_url)
+    if !bluestar.downloads.transport.direct_url_allowed(manifest_url) {
+        return outcome_err(
+            "invalid_url",
+            "Catalog manifest URL is not an HTTPS URL.",
+        )
+    }
+    let catalog_path = bluestar.catalog.catalog_path(app_data, separator)
+    let local_count: i64 = match (try bluestar.catalog.count(catalog_path)) {
+        .Ok(n) => n
+        .Err(_) => 0
+    }
+    let local_version = metadata_i64(catalog_path, "snapshot_version")
+    let local_sha = lower(metadata_str(catalog_path, "snapshot_sha256").trim())
+    let last_sync = metadata_i64(catalog_path, "last_sync_at")
+    if !force && !weekly_sync_due(local_count, last_sync, now_unix) {
+        let _ = ensure_community_stats(
+            app_data, separator, manifest_url, now_unix)
+        let result = outcome_ok("not_due", "Catalog sync is not due yet.")
+        result.count = local_count
+        result.version = local_version
+        return result
+    }
+    let fetched = match (try bluestar.downloads.transport.execute_spec_limited(
+        get_spec(manifest_url),
+        MAX_MANIFEST_BYTES,
+        30000,
+    )) {
+        .Ok(value) => value
+        .Err(error) => {
+            return outcome_err(
+                "offline",
+                "Catalog manifest could not be fetched: ${error.message}",
+            )
+        }
+    }
+    if fetched.status != 200 {
+        return outcome_err(
+            "http_status",
+            "Catalog manifest request answered HTTP ${fetched.status}.",
+        )
+    }
+    let manifest_text = match (try fetched.text()) {
+        .Ok(value) => value
+        .Err(error) => {
+            return outcome_err("invalid_manifest", error.message)
+        }
+    }
+    let manifest = match parse_manifest(manifest_text) {
+        .Some(value) => value
+        .None => {
+            return outcome_err(
+                "invalid_manifest",
+                "Catalog manifest is missing a valid download URL.",
+            )
+        }
+    }
+    if !force && !bluestar.catalog.snapshot_update_needed(
+        local_version,
+        local_sha,
+        manifest.version,
+        manifest.sha256,
+    ) {
+        if local_count > 0 {
+            stamp_metadata(catalog_path, "last_sync_at", "${now_unix}")
+        }
+        let _ = ensure_community_stats(
+            app_data, separator, manifest_url, now_unix)
+        let result = outcome_ok("up_to_date", "Catalog is already up to date.")
+        result.count = local_count
+        result.version = local_version
+        return result
+    }
+    if manifest.sha256.len() != 64 {
+        return outcome_err(
+            "no_digest",
+            "Catalog manifest carries no SHA-256 digest; refusing to import unverified content.",
+        )
+    }
+    let catalog_dir = join(separator, app_data, "catalog")
+    if !make_dirs(catalog_dir) || !make_dirs(app_data) {
+        return outcome_err("io_error", "Cannot create the catalog directory.")
+    }
+    let part_path = join(separator, catalog_dir, "catalog.sqlite.zst.part")
+    let cap: u64 = if manifest.compressed_size_bytes > 0 {
+        let declared = manifest.compressed_size_bytes.to_u64()
+        let grown = declared * 2 + 67108864
+        if grown > MAX_CATALOG_COMPRESSED_BYTES {
+            MAX_CATALOG_COMPRESSED_BYTES
+        } else {
+            grown
+        }
+    } else {
+        MAX_CATALOG_COMPRESSED_BYTES
+    }
+    let downloaded = match (try bluestar.downloads.transport.download_to_file(
+        get_spec(manifest.download_url),
+        part_path,
+        cap,
+    )) {
+        .Ok(value) => value
+        .Err(error) => {
+            remove_quiet(part_path)
+            return outcome_err(
+                "offline",
+                "Catalog snapshot download failed: ${error.message}",
+            )
+        }
+    }
+    if downloaded.status != 200 {
+        remove_quiet(part_path)
+        return outcome_err(
+            "http_status",
+            "Catalog snapshot download answered HTTP ${downloaded.status}.",
+        )
+    }
+    if manifest.compressed_size_bytes > 0
+        && downloaded.bytes_written != manifest.compressed_size_bytes.to_u64() {
+        remove_quiet(part_path)
+        return outcome_err(
+            "size_mismatch",
+            "Catalog snapshot size does not match the manifest.",
+        )
+    }
+    let digest = match (try bluestar.downloads.transport.file_sha256_hex(
+        part_path,
+    )) {
+        .Ok(value) => value
+        .Err(error) => {
+            remove_quiet(part_path)
+            return outcome_err("io_error", error.message)
+        }
+    }
+    if lower(digest) != manifest.sha256 {
+        remove_quiet(part_path)
+        return outcome_err(
+            "hash_mismatch",
+            "Catalog snapshot SHA-256 does not match the manifest; keeping the current catalog.",
+        )
+    }
+    let wire = match (try std.sys.Fs.read(part_path)) {
+        .Ok(bytes) => bytes
+        .Err(error) => {
+            remove_quiet(part_path)
+            return outcome_err("io_error", "Cannot read snapshot: ${error}")
+        }
+    }
+    remove_quiet(part_path)
+    let download_lower = lower(manifest.download_url)
+    let sqlite_bytes: Vec<u8> = if download_lower.ends_with(".zst")
+        || download_lower.ends_with(".zstandard") {
+        match bluestar.catalog.zstd_decompress(wire, MAX_CATALOG_BYTES) {
+            .Some(bytes) => bytes
+            .None => {
+                return outcome_err(
+                    "invalid_snapshot",
+                    "Catalog snapshot is not a valid zstd frame.",
+                )
+            }
+        }
+    } else {
+        wire
+    }
+    // Validate the candidate before it can replace anything.
+    let candidate = join(separator, catalog_dir, "catalog.candidate.db")
+    remove_quiet(candidate)
+    remove_quiet("${candidate}-wal")
+    remove_quiet("${candidate}-shm")
+    if !write_bytes(candidate, sqlite_bytes) {
+        return outcome_err("io_error", "Cannot stage the catalog snapshot.")
+    }
+    let candidate_count: i64 = match (try bluestar.catalog.count(candidate)) {
+        .Ok(n) => n
+        .Err(_) => -1
+    }
+    if candidate_count <= 0 {
+        remove_quiet(candidate)
+        return outcome_err(
+            "invalid_snapshot",
+            "Catalog snapshot failed validation; keeping the current catalog.",
+        )
+    }
+    // Atomic promotion: staging sibling, old DB to .bak, promote,
+    // rollback on failure; stale WAL/SHM sidecars never replay
+    // over the new database.
+    let staging = "${catalog_path}.staging"
+    let backup = "${catalog_path}.bak"
+    remove_quiet(staging)
+    remove_quiet(backup)
+    match (try std.sys.Fs.rename(candidate, staging)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            remove_quiet(candidate)
+            return outcome_err(
+                "io_error",
+                "Cannot stage the catalog snapshot: ${error}",
+            )
+        }
+    }
+    remove_quiet("${catalog_path}-wal")
+    remove_quiet("${catalog_path}-shm")
+    let had_previous = exists(catalog_path)
+    if had_previous {
+        match (try std.sys.Fs.rename(catalog_path, backup)) {
+            .Ok(_) => {}
+            .Err(error) => {
+                remove_quiet(staging)
+                return outcome_err(
+                    "io_error",
+                    "Cannot replace the current catalog: ${error}",
+                )
+            }
+        }
+    }
+    match (try std.sys.Fs.rename(staging, catalog_path)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            if had_previous {
+                match (try std.sys.Fs.rename(backup, catalog_path)) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+            remove_quiet(staging)
+            return outcome_err(
+                "io_error",
+                "Cannot promote the catalog snapshot: ${error}",
+            )
+        }
+    }
+    remove_quiet(backup)
+    match (try bluestar.catalog.initialize_catalog(catalog_path)) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    stamp_metadata(catalog_path, "snapshot_version", "${manifest.version}")
+    stamp_metadata(catalog_path, "snapshot_sha256", manifest.sha256)
+    stamp_metadata(
+        catalog_path, "expected_app_count", "${manifest.app_count}")
+    stamp_metadata(catalog_path, "identity_complete", "1")
+    stamp_metadata(catalog_path, "last_sync_at", "${now_unix}")
+    let _ = write_text_atomic(
+        join(separator, catalog_dir, "catalog-state.json"),
+        "{\"version\": ${manifest.version}, \"updatedAt\": ${now_unix}, \"appCount\": ${candidate_count}}",
+    )
+    let _ = ensure_community_stats(
+        app_data, separator, manifest_url, now_unix)
+    let result = outcome_ok(
+        "updated",
+        "Catalog updated to snapshot ${manifest.version} (${candidate_count} apps).",
+    )
+    result.updated = true
+    result.count = candidate_count
+    result.version = manifest.version
+    result
+}
+
+// ---------------------------------------------------------------------
+// Payloads (ReFix suite, SmokeAPI, CreamAPI)
+// ---------------------------------------------------------------------
+
+pub fn refix_root(app_data: str, separator: str) -> str {
+    join3(separator, app_data, "tools", "ReFix_deploy")
+}
+
+pub fn dlc_root(app_data: str, separator: str, method: str) -> str {
+    join3(
+        separator,
+        join(separator, app_data, "tools"),
+        "dlc",
+        lower(method.trim()),
+    )
+}
+
+/// A suite tree counts as present with the engine DLL or the
+/// Import DLCs script under `bin/` (the .NET validity markers).
+pub fn suite_present(root: str, separator: str) -> bool needs { std.sys.Fs } {
+    let bin = join(separator, root, "bin")
+    is_dir(bin)
+        && (exists(join(separator, bin, "steam_api64.dll"))
+            || exists(join(separator, bin, "import_dlcs.ps1"))
+            || exists(join(separator, bin, "dlc_unlocker.ps1")))
+}
+
+priv fn payload_zip_options() -> zip.Options {
+    zip.Options {
+        max_entries: MAX_PAYLOAD_ENTRIES,
+        max_archive_bytes: MAX_PAYLOAD_ZIP_BYTES,
+        max_entry_bytes: MAX_PAYLOAD_ENTRY_BYTES,
+        max_inflated_bytes: MAX_PAYLOAD_INFLATED_BYTES,
+        max_inflate_bytes: MAX_PAYLOAD_ENTRY_BYTES,
+    }
+}
+
+/// Confined extraction: every entry name validated before any
+/// inflation, duplicates refused, files written under `dest`
+/// only. Returns an error outcome or `None` on success.
+priv fn extract_zip_confined(
+    zip_path: str,
+    dest: str,
+    separator: str,
+) -> Option<FreshOutcome> needs { std.sys.Fs } {
+    let bytes = match (try std.sys.Fs.read(zip_path)) {
+        .Ok(value) => value
+        .Err(error) => {
+            return .Some(outcome_err(
+                "io_error", "Cannot read payload ZIP: ${error}"))
+        }
+    }
+    let options = payload_zip_options()
+    let archive = match (try zip.Archive.from_bytes_with(
+        bytes.view_of(),
+        options,
+    )) {
+        .Ok(value) => value
+        .Err(error) => {
+            return .Some(outcome_err(
+                "invalid_archive", "Not a valid payload ZIP: ${error}"))
+        }
+    }
+    let entries = archive.entries()
+    if entries.len() > MAX_PAYLOAD_ENTRIES {
+        return .Some(outcome_err(
+            "invalid_archive", "Payload ZIP has too many entries."))
+    }
+    let seen: Map<str, bool> = Map.new()
+    let plan: Vec<(u64, str)> = []
+    for i in 0..entries.len() {
+        let entry = entries[i].clone()
+        if entry.path.ends_with("/") || entry.path.ends_with("\\") {
+            continue
+        }
+        let normalized = match bluestar.services.emulator_dlc.normalize_relative(
+            entry.path,
+        ) {
+            .Some(path) => path
+            .None => {
+                return .Some(outcome_err(
+                    "unsafe_path",
+                    "Blocked unsafe payload entry path: ${entry.path}",
+                ))
+            }
+        }
+        if seen.lookup(lower(normalized)) is .Some(_) {
+            return .Some(outcome_err(
+                "invalid_archive",
+                "Payload ZIP contains '${normalized}' twice.",
+            ))
+        }
+        seen.insert_str_view(lower(normalized), true)
+        plan.push((i, normalized))
+    }
+    if !make_dirs(dest) {
+        return .Some(outcome_err(
+            "io_error", "Cannot create the payload staging directory."))
+    }
+    for item in plan {
+        let data = match (try archive.bytes_at(item.0, options)) {
+            .Ok(value) => value
+            .Err(error) => {
+                return .Some(outcome_err(
+                    "invalid_archive",
+                    "Cannot extract '${item.1}': ${error}",
+                ))
+            }
+        }
+        let target = join(
+            separator,
+            dest,
+            item.1.replace("/", separator),
+        )
+        let parent = bluestar.services.shortcuts.parent_dir(target)
+        if parent.len() > 0 && !make_dirs(parent) {
+            return .Some(outcome_err(
+                "io_error", "Cannot create payload directory."))
+        }
+        if !write_bytes(target, data) {
+            return .Some(outcome_err(
+                "io_error", "Cannot write payload file '${item.1}'."))
+        }
+    }
+    .None
+}
+
+/// Downloads a release asset to `dest_path` with mandatory
+/// SHA-256 digest and exact size when declared. Returns an error
+/// outcome or `None` on success.
+priv fn download_verified(
+    asset: bluestar.downloads.ingest_http.ReleaseAsset,
+    dest_path: str,
+) -> Option<FreshOutcome> needs { http.Client, std.sys.Fs } {
+    let sha = match asset.sha256 {
+        .Some(value) => lower(value.trim())
+        .None => ""
+    }
+    if sha.len() != 64 {
+        return .Some(outcome_err(
+            "no_digest",
+            "Release asset '${asset.name}' carries no SHA-256 digest; refusing unverified payload.",
+        ))
+    }
+    if !bluestar.downloads.transport.direct_url_allowed(asset.download_url) {
+        return .Some(outcome_err(
+            "invalid_url", "Payload download URL is not HTTPS."))
+    }
+    let parent = bluestar.services.shortcuts.parent_dir(dest_path)
+    if parent.len() > 0 && !make_dirs(parent) {
+        return .Some(outcome_err(
+            "io_error", "Cannot create the payload cache directory."))
+    }
+    let cap: u64 = if asset.size_bytes > 0 {
+        let grown = asset.size_bytes * 2 + 1048576
+        if grown > MAX_PAYLOAD_ZIP_BYTES {
+            MAX_PAYLOAD_ZIP_BYTES
+        } else {
+            grown
+        }
+    } else {
+        MAX_PAYLOAD_ZIP_BYTES
+    }
+    let downloaded = match (try bluestar.downloads.transport.download_to_file(
+        get_spec(asset.download_url),
+        dest_path,
+        cap,
+    )) {
+        .Ok(value) => value
+        .Err(error) => {
+            remove_quiet(dest_path)
+            return .Some(outcome_err(
+                "offline", "Payload download failed: ${error.message}"))
+        }
+    }
+    if downloaded.status != 200 {
+        remove_quiet(dest_path)
+        return .Some(outcome_err(
+            "http_status",
+            "Payload download answered HTTP ${downloaded.status}.",
+        ))
+    }
+    if asset.size_bytes > 0 && downloaded.bytes_written != asset.size_bytes {
+        remove_quiet(dest_path)
+        return .Some(outcome_err(
+            "size_mismatch", "Payload size does not match the release."))
+    }
+    let digest = match (try bluestar.downloads.transport.file_sha256_hex(
+        dest_path,
+    )) {
+        .Ok(value) => value
+        .Err(error) => {
+            remove_quiet(dest_path)
+            return .Some(outcome_err("io_error", error.message))
+        }
+    }
+    if lower(digest) != sha {
+        remove_quiet(dest_path)
+        return .Some(outcome_err(
+            "hash_mismatch",
+            "Payload SHA-256 does not match the release digest.",
+        ))
+    }
+    .None
+}
+
+priv fn fetch_latest_release(
+    repo: str,
+) -> Option<bluestar.downloads.ingest_http.Release>
+needs { http.Client } {
+    let spec = bluestar.downloads.ingest_http.github_latest_release_request(repo)
+    let fetched = match (try bluestar.downloads.transport.execute_spec_limited(
+        spec,
+        4194304,
+        30000,
+    )) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    if fetched.status != 200 {
+        return .None
+    }
+    let text = match (try fetched.text()) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    bluestar.downloads.ingest_http.parse_latest_release(text)
+}
+
+/// Swaps a staged tree over `dest`, preserving the previous tree
+/// until the new one is in place (rollback on failure).
+priv fn swap_tree(
+    staged: str,
+    dest: str,
+    separator: str,
+) -> Option<FreshOutcome> needs { std.sys.Fs } {
+    let parent = bluestar.services.shortcuts.parent_dir(dest)
+    if parent.len() > 0 && !make_dirs(parent) {
+        return .Some(outcome_err(
+            "io_error", "Cannot create the payload directory."))
+    }
+    let backup = "${dest}.bak"
+    remove_quiet(backup)
+    let had_previous = exists(dest)
+    if had_previous {
+        match (try std.sys.Fs.rename(dest, backup)) {
+            .Ok(_) => {}
+            .Err(error) => {
+                return .Some(outcome_err(
+                    "io_error", "Cannot replace payload: ${error}"))
+            }
+        }
+    }
+    match (try std.sys.Fs.rename(staged, dest)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            if had_previous {
+                match (try std.sys.Fs.rename(backup, dest)) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+            }
+            return .Some(outcome_err(
+                "io_error", "Cannot install payload: ${error}"))
+        }
+    }
+    remove_quiet(backup)
+    let _ = separator
+    .None
+}
+
+/// Ensures the ReFix suite under `tools/ReFix_deploy`: cached
+/// tree wins, otherwise the latest Coronitaa/ReFix release ZIP
+/// (digest-verified, confined extraction, deploy-root detection,
+/// atomic swap, `refix_version.json` stamp).
+pub fn ensure_refix(
+    app_data: str,
+    separator: str,
+    now_unix: i64,
+) -> FreshOutcome needs { http.Client, std.sys.Fs } {
+    let root = refix_root(app_data, separator)
+    if suite_present(root, separator) {
+        let result = outcome_ok("cached", "ReFix suite already present.")
+        result.root = root
+        return result
+    }
+    let release = match fetch_latest_release("Coronitaa/ReFix") {
+        .Some(value) => value
+        .None => {
+            return outcome_err(
+                "payload_unavailable",
+                "ReFix suite is not installed and its latest release could not be fetched.",
+            )
+        }
+    }
+    let asset: Option<bluestar.downloads.ingest_http.ReleaseAsset> = .None
+    for candidate in release.assets {
+        if lower(candidate.name).ends_with(".zip") {
+            asset = .Some(candidate.clone())
+            break
+        }
+    }
+    let chosen = match asset {
+        .Some(value) => value
+        .None => {
+            return outcome_err(
+                "payload_unavailable",
+                "The latest ReFix release carries no ZIP asset.",
+            )
+        }
+    }
+    let cache_dir = join3(separator, app_data, "cache", "payloads")
+    let zip_path = join(separator, cache_dir, "refix-${release.tag}.zip")
+    if download_verified(chosen, zip_path) is .Some(error) {
+        return error
+    }
+    let staging = join3(separator, app_data, "tools", ".refix-staging")
+    remove_quiet(staging)
+    if extract_zip_confined(zip_path, staging, separator) is .Some(error) {
+        remove_quiet(staging)
+        return error
+    }
+    // Deploy root: the staging tree itself, a ReFix_deploy
+    // subfolder, or one wrapper level carrying bin/steam_api64.dll.
+    let deploy_root: Option<str> = .None
+    if suite_present(staging, separator) {
+        deploy_root = .Some(staging.clone())
+    } else if suite_present(
+        join(separator, staging, "ReFix_deploy"), separator) {
+        deploy_root = .Some(join(separator, staging, "ReFix_deploy"))
+    } else {
+        match (try std.sys.Fs.list(staging)) {
+            .Ok(entries) => {
+                for entry in entries {
+                    if entry.kind is .Dir {
+                        let candidate = join(separator, staging, entry.name)
+                        if suite_present(candidate, separator) {
+                            deploy_root = .Some(candidate)
+                            break
+                        }
+                    }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+    let staged_root = match deploy_root {
+        .Some(value) => value
+        .None => {
+            remove_quiet(staging)
+            return outcome_err(
+                "invalid_archive",
+                "ReFix release ZIP does not contain a deploy tree.",
+            )
+        }
+    }
+    if swap_tree(staged_root, root, separator) is .Some(error) {
+        remove_quiet(staging)
+        return error
+    }
+    remove_quiet(staging)
+    let chosen_sha = chosen.sha256 ?? ""
+    let _ = write_text_atomic(
+        join(separator, root, "refix_version.json"),
+        "{\"version\": \"${release.tag}\", \"sha256\": \"${chosen_sha}\", \"installedAt\": ${now_unix}}",
+    )
+    let result = outcome_ok(
+        "updated", "ReFix suite ${release.tag} installed.")
+    result.updated = true
+    result.root = root
+    result
+}
+
+/// Ensures SmokeAPI DLLs under `tools/dlc/smoke`
+/// (`smoke64.dll`/`smoke32.dll`, legacy names accepted) from the
+/// latest acidicoala/smoke release, digest-verified.
+pub fn ensure_smoke(
+    app_data: str,
+    separator: str,
+    now_unix: i64,
+) -> FreshOutcome needs { http.Client, std.sys.Fs } {
+    let root = dlc_root(app_data, separator, "smoke")
+    if file_len(join(separator, root, "smoke64.dll")) > 0
+        || file_len(join(separator, root, "smoke32.dll")) > 0 {
+        let result = outcome_ok("cached", "SmokeAPI payload already present.")
+        result.root = root
+        return result
+    }
+    let release = match fetch_latest_release("acidicoala/smoke") {
+        .Some(value) => value
+        .None => {
+            return outcome_err(
+                "payload_unavailable",
+                "SmokeAPI payload is not installed and its latest release could not be fetched.",
+            )
+        }
+    }
+    let asset: Option<bluestar.downloads.ingest_http.ReleaseAsset> = .None
+    for candidate in release.assets {
+        let name = lower(candidate.name)
+        if name.ends_with(".zip") && name.starts_with("smoke") {
+            asset = .Some(candidate.clone())
+            break
+        }
+    }
+    if asset is .None {
+        for candidate in release.assets {
+            if lower(candidate.name).ends_with(".zip") {
+                asset = .Some(candidate.clone())
+                break
+            }
+        }
+    }
+    let chosen = match asset {
+        .Some(value) => value
+        .None => {
+            return outcome_err(
+                "payload_unavailable",
+                "The latest SmokeAPI release carries no ZIP asset.",
+            )
+        }
+    }
+    let cache_dir = join3(separator, app_data, "cache", "payloads")
+    let zip_path = join(separator, cache_dir, "smoke-${release.tag}.zip")
+    if download_verified(chosen, zip_path) is .Some(error) {
+        return error
+    }
+    let staging = join3(separator, app_data, "tools", ".smoke-staging")
+    remove_quiet(staging)
+    if extract_zip_confined(zip_path, staging, separator) is .Some(error) {
+        remove_quiet(staging)
+        return error
+    }
+    // Collect the DLLs wherever the ZIP put them (root or one
+    // wrapper level), normalized to smoke64/smoke32 names.
+    if !make_dirs(root) {
+        remove_quiet(staging)
+        return outcome_err("io_error", "Cannot create the DLC payload directory.")
+    }
+    let found: u64 = 0
+    let pairs: Vec<(str, str)> = [
+        ("smoke64.dll", "smoke64.dll"),
+        ("smoke_api64.dll", "smoke64.dll"),
+        ("smoke32.dll", "smoke32.dll"),
+        ("smoke_api32.dll", "smoke32.dll"),
+    ]
+    for pair in pairs {
+        if exists(join(separator, root, pair.1)) {
+            continue
+        }
+        let direct = join(separator, staging, pair.0)
+        let source: Option<str> = if file_len(direct) > 0 {
+            .Some(direct)
+        } else {
+            .None
+        }
+        if source is .None {
+            match (try std.sys.Fs.list(staging)) {
+                .Ok(entries) => {
+                    for entry in entries {
+                        if entry.kind is .Dir {
+                            let nested = join3(
+                                separator, staging, entry.name, pair.0)
+                            if file_len(nested) > 0 {
+                                source = .Some(nested)
+                                break
+                            }
+                        }
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        if source is .Some(path) {
+            match (try std.sys.Fs.read(path)) {
+                .Ok(bytes) => {
+                    if write_bytes(join(separator, root, pair.1), bytes) {
+                        found += 1
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    remove_quiet(staging)
+    if found == 0 {
+        return outcome_err(
+            "invalid_archive",
+            "SmokeAPI release ZIP contains no smoke64/smoke32 DLL.",
+        )
+    }
+    let chosen_sha = chosen.sha256 ?? ""
+    let _ = write_text_atomic(
+        join(separator, root, "payload.json"),
+        "{\"tool\": \"smokeapi\", \"version\": \"${release.tag}\", \"sha256\": \"${chosen_sha}\", \"installedAt\": ${now_unix}}",
+    )
+    let result = outcome_ok(
+        "updated", "SmokeAPI payload ${release.tag} installed.")
+    result.updated = true
+    result.root = root
+    result
+}
+
+/// Ensures CreamAPI DLLs under `tools/dlc/cream`. The commit is
+/// resolved through the GitHub API first and the DLLs are
+/// fetched at that exact commit (never the moving branch),
+/// recorded with their SHA-256 in `payload.json`.
+pub fn ensure_cream(
+    app_data: str,
+    separator: str,
+    now_unix: i64,
+) -> FreshOutcome needs { http.Client, std.sys.Fs } {
+    let root = dlc_root(app_data, separator, "cream")
+    if file_len(join(separator, root, "steam_api64.dll")) > 10240
+        || file_len(join(separator, root, "steam_api.dll")) > 10240 {
+        let result = outcome_ok("cached", "CreamAPI payload already present.")
+        result.root = root
+        return result
+    }
+    let commit_spec = bluestar.downloads.manifests.HttpRequestSpec {
+        method: "GET",
+        url: "https://api.github.com/repos/FroggMaster/CreamInstaller/commits/main",
+        headers: [
+            ("User-Agent", USER_AGENT),
+            ("Accept", "application/vnd.github+json"),
+        ],
+        body: .None,
+    }
+    let fetched = match (try bluestar.downloads.transport.execute_spec_limited(
+        commit_spec,
+        4194304,
+        30000,
+    )) {
+        .Ok(value) => value
+        .Err(error) => {
+            return outcome_err(
+                "payload_unavailable",
+                "CreamAPI payload is not installed and its source commit could not be resolved: ${error.message}",
+            )
+        }
+    }
+    if fetched.status != 200 {
+        return outcome_err(
+            "payload_unavailable",
+            "CreamAPI source commit request answered HTTP ${fetched.status}.",
+        )
+    }
+    let commit_text = match (try fetched.text()) {
+        .Ok(value) => value
+        .Err(_) => {
+            return outcome_err(
+                "payload_unavailable", "CreamAPI commit response is invalid.")
+        }
+    }
+    let commit = child_str(parse_json(commit_text), "sha") ?? ""
+    if commit.len() != 40 {
+        return outcome_err(
+            "payload_unavailable",
+            "CreamAPI source commit could not be resolved.",
+        )
+    }
+    if !make_dirs(root) {
+        return outcome_err("io_error", "Cannot create the DLC payload directory.")
+    }
+    let base = "https://raw.githubusercontent.com/FroggMaster/CreamInstaller/${commit}/CreamInstaller/Resources/CreamAPI"
+    let hashes: Vec<str> = []
+    for name in ["steam_api64.dll", "steam_api.dll"] {
+        let dest = join(separator, root, name)
+        if file_len(dest) > 10240 {
+            continue
+        }
+        let tmp = "${dest}.part"
+        let downloaded = match (try bluestar.downloads.transport.download_to_file(
+            get_spec("${base}/${name}"),
+            tmp,
+            MAX_DLL_BYTES,
+        )) {
+            .Ok(value) => value
+            .Err(error) => {
+                remove_quiet(tmp)
+                return outcome_err(
+                    "offline",
+                    "CreamAPI download failed: ${error.message}",
+                )
+            }
+        }
+        if downloaded.status != 200 || downloaded.bytes_written <= 10240 {
+            remove_quiet(tmp)
+            return outcome_err(
+                "payload_unavailable",
+                "CreamAPI ${name} download answered HTTP ${downloaded.status}.",
+            )
+        }
+        let digest = match (try bluestar.downloads.transport.file_sha256_hex(
+            tmp,
+        )) {
+            .Ok(value) => value
+            .Err(error) => {
+                remove_quiet(tmp)
+                return outcome_err("io_error", error.message)
+            }
+        }
+        hashes.push("${name}:${lower(digest)}")
+        remove_quiet(dest)
+        match (try std.sys.Fs.rename(tmp, dest)) {
+            .Ok(_) => {}
+            .Err(error) => {
+                remove_quiet(tmp)
+                return outcome_err(
+                    "io_error", "Cannot install CreamAPI DLL: ${error}")
+            }
+        }
+    }
+    let hashes_joined = std.text.join(hashes, ",")
+    let _ = write_text_atomic(
+        join(separator, root, "payload.json"),
+        "{\"tool\": \"creamapi\", \"commit\": \"${commit}\", \"sha256\": \"${hashes_joined}\", \"installedAt\": ${now_unix}}",
+    )
+    let result = outcome_ok("updated", "CreamAPI payload installed.")
+    result.updated = true
+    result.root = root
+    result
+}
+
+/// Method dispatcher for Import DLCs payloads (`smoke`/`cream`,
+/// stored names and display names accepted).
+pub fn ensure_dlc_payload(
+    app_data: str,
+    separator: str,
+    method: str,
+    now_unix: i64,
+) -> FreshOutcome needs { http.Client, std.sys.Fs } {
+    let normalized = lower(method.trim())
+    if normalized.contains("cream") {
+        return ensure_cream(app_data, separator, now_unix)
+    }
+    ensure_smoke(app_data, separator, now_unix)
+}
+
+test "weekly sync due mirrors IsWeeklySyncDueAsync" {
+    // 2026-01-01T00:00:00Z is a Thursday.
+    let thursday: i64 = 1767225600
+    assert weekly_sync_due(0, thursday, thursday)
+    assert weekly_sync_due(10, 0, thursday)
+    assert !weekly_sync_due(10, thursday - 3600, thursday)
+    assert weekly_sync_due(10, thursday - 8 * 86400, thursday)
+    // Last sync before Sunday 04:30 UTC, checked Monday: due.
+    let monday = thursday + 4 * 86400
+    assert weekly_sync_due(10, thursday, monday)
+    assert !weekly_sync_due(10, monday - 3600, monday)
+}
+
+test "manifest parse and url resolution" {
+    assert resolve_manifest_url(.None) == DEFAULT_CATALOG_MANIFEST_URL
+    assert resolve_manifest_url(.Some("  ")) == DEFAULT_CATALOG_MANIFEST_URL
+    assert resolve_manifest_url(.Some(" https://example.com/m.json "))
+        == "https://example.com/m.json"
+    let parsed = parse_manifest(
+        "{\"version\":20270101,\"created_at\":\"2027-01-01T00:00:00+00:00\",\"app_count\":42,\"sha256\":\"ABC\",\"download_url\":\"https://example.com/catalog.sqlite.zst\",\"compressed_size_bytes\":123,\"schema_version\":\"1.0\"}",
+    )
+    assert parsed is .Some(manifest)
+        && manifest.version == 20270101
+        && manifest.app_count == 42
+        && manifest.sha256 == "abc"
+    assert parse_manifest("{\"download_url\":\"http://example.com/x.zst\"}")
+        is .None
+    assert parse_manifest("not json") is .None
+}
+
+priv fn seed_catalog_app() -> bluestar.catalog.CatalogApp {
+    bluestar.catalog.CatalogApp {
+        app_id: 730,
+        name: "Counter-Strike 2",
+        normalized_name: "",
+        compact_name: "",
+        app_type: "game",
+        last_modified: 1700000000,
+        price_change_number: 3,
+        review_percent: .Some(80),
+        review_count: .Some(1000),
+        positive_reviews: .None,
+        negative_reviews: .None,
+        rating_updated_at: .None,
+        header_image_url: .None,
+        price_text: .Some("Free"),
+        price_cents: .Some(0),
+        discount_percent: 0,
+        release_date_text: .Some("Aug 21, 2012"),
+        release_date_utc: .Some(1345507200),
+        has_windows: true,
+        has_mac: false,
+        has_linux: true,
+        is_nsfw: false,
+        has_drm: false,
+        drm_name: .None,
+        has_anticheat: false,
+        anticheat_name: .None,
+        has_external_launcher: false,
+        launcher_name: .None,
+        has_account: false,
+        account_name: .None,
+        has_eula: false,
+        eula_name: .None,
+        dlc_count: .None,
+        storage_mb: .None,
+        min_ram_mb: .None,
+        rec_ram_mb: .None,
+        min_vram_mb: .None,
+        rec_vram_mb: .None,
+        min_cpu_score: .None,
+        rec_cpu_score: .None,
+        min_gpu_score: .None,
+        rec_gpu_score: .None,
+        steam_deck_compat: 2,
+        is_enriched: true,
+        tag_ids: [19],
+    }
+}
+
+test "fresh install imports catalog snapshot and community stats" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/seed")?
+        bluestar.catalog.upsert_apps(
+            "/seed/catalog.sqlite", [seed_catalog_app()])?
+        let packaged = bluestar.catalog.package_snapshot(
+            "/seed/catalog.sqlite",
+            "/seed/catalog.sqlite.zst",
+            "/seed/catalog-manifest.json",
+            20270101,
+            1,
+            "https://example.com/catalog.sqlite.zst",
+            "2027-01-01T00:00:00+00:00",
+        )?
+        assert packaged.manifest.version == 20270101
+        let manifest_text = std.sys.Fs.read_text(
+            "/seed/catalog-manifest.json")?
+        let wire = std.sys.Fs.read("/seed/catalog.sqlite.zst")?
+        http.ClientStubCtrl.on_get(
+            "/catalog-manifest.json", 200, manifest_text)
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/catalog.sqlite.zst" },
+            200,
+            http.ClientHeaders.new(),
+            wire.clone(),
+        ))
+        http.ClientStubCtrl.on_get(
+            "/community-stats.json",
+            200,
+            "{\"generatedAtUtc\":\"2027-01-01T00:00:00Z\",\"mostPlayed\":[{\"appId\":730}],\"trending\":[],\"emulatorRatings\":{}}",
+        )
+        let now: i64 = 1767225600
+        let outcome = check_and_update_catalog(
+            "/data/BlueStar",
+            "/",
+            .Some("https://example.com/catalog-manifest.json"),
+            false,
+            now,
+        )
+        assert outcome.ok && outcome.updated && outcome.count == 1
+        assert bluestar.catalog.count("/data/BlueStar/catalog.db")? == 1
+        assert bluestar.catalog.metadata_value(
+            "/data/BlueStar/catalog.db", "snapshot_version")?
+            == .Some("20270101")
+        assert exists("/data/BlueStar/catalog/catalog-state.json")
+        assert exists("/data/BlueStar/community_stats.json")
+        // Second launch inside the week: not due, no asset fetch.
+        let again = check_and_update_catalog(
+            "/data/BlueStar",
+            "/",
+            .Some("https://example.com/catalog-manifest.json"),
+            false,
+            now + 3600,
+        )
+        assert again.ok && !again.updated && again.code == "not_due"
+    }
+}
+
+test "catalog hash mismatch keeps the current catalog" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        http.ClientStubCtrl.on_get(
+            "/catalog-manifest.json",
+            200,
+            "{\"version\":20270101,\"app_count\":1,\"sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"download_url\":\"https://example.com/catalog.sqlite.zst\",\"compressed_size_bytes\":4,\"schema_version\":\"1.0\"}",
+        )
+        http.ClientStubCtrl.on_get("/catalog.sqlite.zst", 200, "junk")
+        let outcome = check_and_update_catalog(
+            "/data/BlueStar",
+            "/",
+            .Some("https://example.com/catalog-manifest.json"),
+            true,
+            1767225600,
+        )
+        assert !outcome.ok && outcome.code == "hash_mismatch"
+        assert !exists("/data/BlueStar/catalog.db")
+    }
+}
+
+priv fn payload_zip(entries: Vec<(str, str)>) -> Vec<u8> {
+    let archive = zip.Archive.new()
+    for entry in entries {
+        match (try archive.put(
+            entry.0,
+            std.bytes.of_str(entry.1),
+            .Deflated,
+        )) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    zip.Archive.to_bytes(archive)
+}
+
+test "fresh install ensures refix and smoke payloads verified" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        let refix_wire = payload_zip([
+            ("ReFix_deploy/bin/steam_api64.dll", "engine"),
+            ("ReFix_deploy/bin/online/steam_api64.dll", "online"),
+        ])
+        let refix_digest = bluestar.catalog.sha256_hex(refix_wire.clone())
+        http.ClientStubCtrl.on_get(
+            "/repos/Coronitaa/ReFix/releases/latest",
+            200,
+            "{\"tag_name\":\"v2.8.0\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"ReFix.zip\",\"browser_download_url\":\"https://example.com/refix.zip\",\"size\":${refix_wire.len()},\"digest\":\"sha256:${refix_digest}\"}]}",
+        )
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/refix.zip" },
+            200,
+            http.ClientHeaders.new(),
+            refix_wire.clone(),
+        ))
+        let refix = ensure_refix("/data/BlueStar", "/", 1767225600)
+        assert refix.ok && refix.updated
+        assert suite_present("/data/BlueStar/tools/ReFix_deploy", "/")
+        assert exists("/data/BlueStar/tools/ReFix_deploy/refix_version.json")
+        let cached = ensure_refix("/data/BlueStar", "/", 1767225600)
+        assert cached.ok && cached.code == "cached"
+
+        let smoke_wire = payload_zip([
+            ("smoke/smoke64.dll", "smoke64"),
+            ("smoke/smoke32.dll", "smoke32"),
+        ])
+        let smoke_digest = bluestar.catalog.sha256_hex(smoke_wire.clone())
+        http.ClientStubCtrl.on_get(
+            "/repos/acidicoala/smoke/releases/latest",
+            200,
+            "{\"tag_name\":\"v3.0\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"smoke-v3.0.zip\",\"browser_download_url\":\"https://example.com/smoke.zip\",\"size\":${smoke_wire.len()},\"digest\":\"sha256:${smoke_digest}\"}]}",
+        )
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/smoke.zip" },
+            200,
+            http.ClientHeaders.new(),
+            smoke_wire.clone(),
+        ))
+        let smoke = ensure_dlc_payload(
+            "/data/BlueStar", "/", "SmokeAPI", 1767225600)
+        assert smoke.ok && smoke.updated
+        assert exists("/data/BlueStar/tools/dlc/smoke/smoke64.dll")
+        assert exists("/data/BlueStar/tools/dlc/smoke/payload.json")
+    }
+}
+
+test "payload without digest is refused, cream pins a commit" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        http.ClientStubCtrl.on_get(
+            "/repos/Coronitaa/ReFix/releases/latest",
+            200,
+            "{\"tag_name\":\"v2.8.0\",\"draft\":false,\"prerelease\":false,\"assets\":[{\"name\":\"ReFix.zip\",\"browser_download_url\":\"https://example.com/refix.zip\",\"size\":10}]}",
+        )
+        let refused = ensure_refix("/data/BlueStar", "/", 1767225600)
+        assert !refused.ok && refused.code == "no_digest"
+        assert !exists("/data/BlueStar/tools/ReFix_deploy")
+
+        let commit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        http.ClientStubCtrl.on_get(
+            "/repos/FroggMaster/CreamInstaller/commits/main",
+            200,
+            "{\"sha\":\"${commit}\"}",
+        )
+        let dll: Vec<u8> = []
+        for _i in 0..20000 {
+            dll.push(120)
+        }
+        for name in ["steam_api64.dll", "steam_api.dll"] {
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(
+                http.Method.Get,
+                http.StubMatch.Exact {
+                    path: "/FroggMaster/CreamInstaller/${commit}/CreamInstaller/Resources/CreamAPI/${name}",
+                },
+                200,
+                http.ClientHeaders.new(),
+                dll.clone(),
+            ))
+        }
+        let cream = ensure_dlc_payload(
+            "/data/BlueStar", "/", "CreamAPI", 1767225600)
+        assert cream.ok && cream.updated
+        assert file_len("/data/BlueStar/tools/dlc/cream/steam_api64.dll")
+            == 20000
+        let stamp = std.sys.Fs.read_text(
+            "/data/BlueStar/tools/dlc/cream/payload.json")?
+        assert stamp.contains(commit)
+    }
+}

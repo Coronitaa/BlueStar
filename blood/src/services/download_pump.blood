@@ -1,0 +1,2271 @@
+/// Download pump for the GUI executor (vía AA-1): the missing
+/// backend behind bloqueante #1 de paridad — installing from the
+/// GUI used to enqueue into Detail's pure queue and nothing ever
+/// ran the runner/sidecar. This service owns the global download
+/// queue for the whole process: install/update jobs per instance,
+/// multi-depot, executed one at a time (concurrency 1 is what
+/// `downloads.queue` and the engine's static state support, the
+/// same gate as .NET's `SemaphoreSlim(1, 1)`), with observable
+/// progress and real pause/resume/cancel/retry over
+/// `downloads.runner` (direct HTTP) and the depot sidecar/FFI.
+///
+/// Shape, mirroring the host mailbox pattern of `gui.main`
+/// (`ExecutorBox` + forked executor task): the pump state lives in
+/// its own shared box, addressed by the `u64` id `pump_box_new`
+/// returns. The Elm loop only touches the pure mailbox functions
+/// (`pump_enqueue`, `pump_command`, `pump_snapshot`/`pump_poll`,
+/// the clear functions) — no IO, no clock, no caps — and the
+/// executor task calls `pump_run_once` in its loop next to
+/// `executor_pump`/`screen_pump`/`host_pump`. A run blocks the
+/// executor task for the whole job, exactly like a supervised
+/// launch session; progress and control cross through the box
+/// while it runs, so the window stays responsive and the Elm tick
+/// folds `pump_poll` snapshots into cards/flyout/Downloads.
+///
+/// Multi-depot semantics follow the CLI's `downloads start`
+/// (auditoría Z): every selected depot runs in order, and
+/// Ready/history seal only when the last depot completes. The
+/// pump is stricter than the CLI about history: the runner is
+/// never given a history path, intermediate depot completions
+/// record nothing, and exactly one history entry is prepended
+/// when the whole job settles Completed/Failed/Canceled (a pause
+/// records none, as in .NET). `instance.json` is handed to the
+/// runner only on the final segment, so a failure mid-way can
+/// never stamp a partial install Ready on disk; the in-memory
+/// snapshot likewise only reports Ready (status code 2) after
+/// the last depot. The final `JobSnapshot` carries
+/// `instance_status_code` + `executable_path` + `finished_seq`
+/// so the host refreshes the card/record/Detail in the same tick
+/// instead of waiting for a restart.
+///
+/// Pause/cancel of the running job are real: the command sets a
+/// control flag in the box and the runner's progress callback
+/// (`pump_report_progress`) answers Pause/Cancel on the next
+/// progress report, which stops the direct body between chunks
+/// or asks the sidecar to cancel over stdin (kill after grace,
+/// cooperative token on FFI). Resume/retry re-queue the job at
+/// the depot cursor it stopped on; the direct `.part` file and
+/// the engine's verified-chunk reuse make the re-run continue
+/// instead of restarting, as in .NET. Cancel of a queued/paused
+/// job settles immediately in the mailbox; its history entry is
+/// persisted by the executor on the next `pump_run_once`.
+///
+/// Secrets: a per-depot key (`DepotSelection.depot_key_hex`) and
+/// the branch password live only in box memory. They are handed
+/// to the sidecar through its 0600 secret file (never argv/env,
+/// see `depot_sidecar.depot_spec`) or to the FFI config struct,
+/// and they never appear in snapshots, messages or history. The
+/// instance record itself (which may carry a tokened direct URL)
+/// also stays inside the box; snapshots expose only display
+/// fields. Error text comes from the runner/sidecar, which
+/// already redact URLs and keys.
+///
+/// Pause-all holds the queue: the running job is asked to pause
+/// and no queued job starts until resume-all (a queued job
+/// cannot pause in queue semantics, so without the hold the next
+/// job would simply start, the trap `host_mods.pause_all` warns
+/// about).
+///
+/// Known limits, inherited from the layers below: manifest
+/// providers (DepotBox/Hubcap/ManifestHub) are not orchestrated
+/// here — the host supplies depot selections (and keys, when it
+/// has them) and the engine resolves public depots over
+/// anonymous CM; account auth/QR/Workshop are not ported in the
+/// engine path; a pinned `manifest_id` (without a manifest file)
+/// and a non-public branch only reach the FFI engine — the
+/// sidecar config has no such fields, so instead of silently
+/// downloading the public/latest build the segment fails
+/// honestly asking for FFI, while `manifest_file` works on
+/// both; a source archive instance with no depots fails
+/// honestly instead of importing. The active queue is process
+/// memory, like .NET: only history crosses restarts.
+namespace bluestar.services.download_pump
+
+/// Whether the job installs a new instance or updates a Ready
+/// one. The distinction drives the instance status the snapshot
+/// reports while running and after a cancel/pause (a cancelled
+/// update returns to Ready, a cancelled install does not).
+@derive(Copy, Eq, Show)
+pub enum PumpKind {
+    Install
+    Update
+}
+
+pub fn PumpKind.name(kind: PumpKind) -> str {
+    match kind {
+        .Install => "install"
+        .Update => "update"
+    }
+}
+
+/// One selected depot of a job, with its optional overrides.
+/// `manifest_id` 0 means "engine resolves" (FFI only, see the
+/// module header); `manifest_file` is a local `.manifest`
+/// override for fixture/LanCache runs. `depot_key_hex` is a
+/// secret: box memory only, secret-file/FFI-config delivery,
+/// never in argv, logs, snapshots or history.
+pub struct DepotSelection {
+    pub depot_id: u64 = 0
+    pub manifest_id: u64 = 0
+    pub manifest_file: Option<str> = .None
+    pub depot_key_hex: Option<str> = .None
+}
+
+/// One install/update request as the host hands it over: the
+/// record snapshot to download (its `status_code` is normalized
+/// by the pump, so the host must not pre-persist Downloading),
+/// the kind, and the selected depots in run order. An empty
+/// `depots` means "every depot on the record" for depot
+/// instances and is ignored for direct-archive instances.
+/// `request_for_record` builds the common shape.
+pub struct JobRequest {
+    pub instance: bluestar.storage.GameInstanceRecord =
+        bluestar.storage.empty_instance()
+    pub kind: PumpKind = .Install
+    pub depots: Vec<DepotSelection> = []
+    /// Explicit branch pin from the install plan; `None` falls
+    /// back to the host branch, then the record's active branch,
+    /// then public. A non-public pin needs the FFI engine.
+    pub branch: Option<str> = .None
+}
+
+/// Builds a request from a record: Update when the record is
+/// Ready (status 2), Install otherwise; selections are
+/// `depot_ids` in the given order (empty = every record depot),
+/// each carrying the pinned manifest id from the record's
+/// `installed_manifest_map` when one exists. Depot keys are not
+/// on the record (only `depot_key_present`), so selections start
+/// keyless; a host that acquired keys fills them in before
+/// enqueueing.
+pub fn request_for_record(
+    instance: bluestar.storage.GameInstanceRecord,
+    depot_ids: Vec<u64>,
+) -> JobRequest {
+    let ids = if depot_ids.len() > 0 {
+        depot_ids.clone()
+    } else {
+        let all: Vec<u64> = []
+        for depot in instance.depots {
+            all.push(depot.depot_id)
+        }
+        move all
+    }
+    let selections: Vec<DepotSelection> = []
+    for depot_id in ids {
+        let manifest_id: u64 = 0
+        for pair in instance.installed_manifest_map {
+            if pair.depot_id == depot_id {
+                manifest_id = pair.manifest_id
+            }
+        }
+        selections.push(DepotSelection {
+            depot_id: depot_id,
+            manifest_id: manifest_id,
+        })
+    }
+    let branch: Option<str> = match instance.active_branch {
+        .Some(value) => if value.trim().len() > 0
+            && value.trim() != "public" {
+            .Some(value.trim().clone())
+        } else {
+            .None
+        }
+        .None => .None
+    }
+    JobRequest {
+        instance: instance.clone(),
+        kind: if instance.status_code == 2 { .Update } else { .Install },
+        depots: selections,
+        branch: branch,
+    }
+}
+
+/// Host facts the executor runs jobs with, resolved once by the
+/// entry point (the same facts `main` resolves for the CLI
+/// context: engine program via `BLUESTAR_DEPOT_ENGINE` or the
+/// sidecar beside the exe, FFI opt-in, CDN/branch overrides,
+/// whitelisted child env) plus the download settings. The
+/// default shape has no app-data and no engine: direct jobs run
+/// in memory, depot jobs fail honestly. `branch_password` is a
+/// secret with the same handling as depot keys.
+pub struct PumpHost {
+    pub app_data: Option<str> = .None
+    pub separator: str = "/"
+    pub engine_program: Option<str> = .None
+    pub use_ffi: bool = false
+    pub branch: Option<str> = .None
+    pub branch_password: Option<str> = .None
+    pub cdn_base: Option<str> = .None
+    pub extra_env: Vec<str> = []
+    /// Hard sidecar/FFI timeout; 0 = none, as in the CLI.
+    pub timeout_ms: u64 = 0
+    pub cancel_grace_ms: u64 = 2000
+    pub max_downloads: u64 = 8
+    pub max_speed_kbps: u64 = 0
+    pub schedule_enabled: bool = false
+    pub schedule_start_minute: u64 = 0
+    pub schedule_end_minute: u64 = 360
+}
+
+/// Copies the download settings (speed cap + schedule window)
+/// from a settings record into the host facts, clamped like the
+/// CLI does. Call it when settings load and whenever they change
+/// before creating the box; a live box keeps its snapshot.
+pub fn PumpHost.with_settings(
+    host: PumpHost,
+    settings: bluestar.storage.SettingsRecord,
+) -> PumpHost {
+    let updated = host.clone()
+    updated.max_speed_kbps = clamp_i64(settings.max_download_speed_kbps)
+    updated.schedule_enabled = settings.download_schedule_enabled
+    updated.schedule_start_minute =
+        clamp_i64(settings.download_schedule_start_minute)
+    updated.schedule_end_minute =
+        clamp_i64(settings.download_schedule_end_minute)
+    updated
+}
+
+priv fn clamp_i64(value: i64) -> u64 {
+    if value < 0 { 0 } else { value.to_u64() }
+}
+
+/// What a mailbox call did, for the host notice. `code` is the
+/// stable machine word (`enqueued`, `already_active`, `reused`,
+/// `paused`, `resumed`, `canceling`, `canceled`, `retried`,
+/// `removed`, `refused`, `unknown_job`, `unavailable`);
+/// `message` is display-ready and secret-free.
+pub struct CommandResult {
+    pub ok: bool = false
+    pub code: str = ""
+    pub message: str = ""
+}
+
+priv fn result(ok: bool, code: str, message: str) -> CommandResult {
+    CommandResult { ok: ok, code: code.clone(), message: message.clone() }
+}
+
+/// Per-job commands, addressed by instance id. Pause only works
+/// on the downloading job (a queued job cannot pause, as in
+/// .NET); resume only on Paused; retry only on Failed/Canceled;
+/// cancel on Queued/Downloading/Paused; remove only on terminal
+/// cards (cancel first, then remove).
+@derive(Copy, Eq, Show)
+pub enum PumpCommand {
+    Pause
+    Resume
+    Cancel
+    Retry
+    Remove
+}
+
+/// Observable state of one job, safe to fold into Elm state: no
+/// record, no secrets. Bytes/percentage aggregate every depot of
+/// the job (completed depots plus the current one, weighted by
+/// the record's depot sizes when known) and never regress within
+/// an attempt, so a resume does not rewind the bar.
+/// `depot_index` is 1-based while a depot is current, 0 before
+/// the first segment; `instance_status_code` is what the card
+/// should show now (1 Downloading / 4 Updating while queued or
+/// running, 2 Ready only after every depot completed, 0/3 after
+/// a settled install failure/cancel, 2 after a cancelled
+/// update). `finished_seq` is the snapshot seq at which the job
+/// settled terminal, 0 while it has not: the host compares it
+/// against the last seq it applied to refresh the card exactly
+/// once, without a restart.
+pub struct JobSnapshot {
+    pub instance_id: str = ""
+    pub name: str = ""
+    pub kind: PumpKind = .Install
+    pub status: bluestar.downloads.queue.JobStatus = .Queued
+    pub phase: str = ""
+    pub percentage_x10: u64 = 0
+    pub downloaded_bytes: u64 = 0
+    pub total_bytes: u64 = 0
+    pub speed_bytes_per_sec: u64 = 0
+    pub eta_seconds: Option<u64> = .None
+    pub status_message: str = ""
+    pub error: Option<str> = .None
+    pub is_canceling: bool = false
+    pub depot_index: u64 = 0
+    pub depot_count: u64 = 0
+    pub current_depot_id: u64 = 0
+    pub depots_done: u64 = 0
+    pub instance_status_code: i64 = 0
+    pub instance_persisted: bool = false
+    pub persist_error: Option<str> = .None
+    pub executable_path: Option<str> = .None
+    pub installed_files: Vec<str> = []
+    pub finished_seq: u64 = 0
+}
+
+/// Whole-queue snapshot for the Downloads screen/flyout: job
+/// cards in arrival order, the terminal history (newest first,
+/// capped at 100, the persisted shape), the running instance id
+/// when a segment is executing, and the change sequence.
+/// `history_error` reports a failed history load/save instead of
+/// hiding it; the in-memory history still stands.
+pub struct PumpSnapshot {
+    pub seq: u64 = 0
+    /// Pause-all hold: queued jobs do not start while held.
+    pub held: bool = false
+    pub running_id: Option<str> = .None
+    pub jobs: Vec<JobSnapshot> = []
+    pub history: Vec<bluestar.downloads.history.HistoryRecord> = []
+    pub history_error: Option<str> = .None
+}
+
+/// One segment of a job as the segment runner sees it: a direct
+/// archive (`direct`, `depot` is `None`) or one depot of a
+/// multi-depot job. `is_last` is the only segment allowed to
+/// stamp Ready into `instance.json`. This is the test seam:
+/// `pump_run_once_with` takes an injected runner, the real
+/// `pump_run_once` wires `run_segment_real`.
+pub struct SegmentRequest {
+    pub box_id: u64 = 0
+    pub instance: bluestar.storage.GameInstanceRecord =
+        bluestar.storage.empty_instance()
+    pub kind: PumpKind = .Install
+    pub direct: bool = false
+    pub depot: Option<DepotSelection> = .None
+    pub depot_index: u64 = 0
+    pub depot_count: u64 = 0
+    pub is_last: bool = true
+    pub branch: Option<str> = .None
+    pub host: PumpHost = PumpHost {}
+    pub history: Vec<bluestar.downloads.history.HistoryRecord> = []
+    pub timestamp: str = ""
+    pub now_minute: u64 = 0
+}
+
+/// How one segment settled, normalized from the runner outcome.
+/// `instance_status_code` is the store status after the segment
+/// (Ready here only ever seals the job on the last segment).
+pub struct SegmentOutcome {
+    pub status: bluestar.downloads.queue.JobStatus = .Failed
+    pub downloaded_bytes: u64 = 0
+    pub total_bytes: u64 = 0
+    pub instance_status_code: i64 = 0
+    pub instance_persisted: bool = false
+    pub persist_error: Option<str> = .None
+    pub executable_path: Option<str> = .None
+    pub installed_files: Vec<str> = []
+    pub error: Option<str> = .None
+}
+
+/// Internal per-job state. The request (record + selections,
+/// secrets included) never leaves the box; everything the GUI
+/// sees is projected through `JobSnapshot`.
+priv struct JobState {
+    request: JobRequest
+    status: bluestar.downloads.queue.JobStatus
+    phase: str
+    percentage_x10: u64
+    downloaded_bytes: u64
+    total_bytes: u64
+    speed_bytes_per_sec: u64
+    eta_seconds: Option<u64>
+    status_message: str
+    error: Option<str>
+    control: bluestar.downloads.runner.Control
+    /// Next depot to run; equals the depot count when all ran.
+    cursor: u64
+    depots_done: u64
+    /// Bytes/totals of the depots already completed this attempt.
+    agg_base_downloaded: u64
+    agg_base_total: u64
+    instance_status_code: i64
+    instance_persisted: bool
+    persist_error: Option<str>
+    executable_path: Option<str>
+    installed_files: Vec<str>
+    finished_seq: u64
+}
+
+priv struct PumpBox {
+    host: PumpHost
+    jobs: Vec<JobState>
+    history: Vec<bluestar.downloads.history.HistoryRecord>
+    history_loaded: bool
+    history_dirty: bool
+    history_error: Option<str>
+    running_id: Option<str>
+    held: bool
+    seq: u64
+}
+
+/// Creates the pump mailbox seeded with the host facts; 0 when
+/// the shared box could not be created (enqueue then refuses
+/// instead of running untracked). Pure mailbox work: history is
+/// loaded lazily by the executor on the first `pump_run_once`,
+/// so creating the box on the Elm/main thread does no IO.
+pub fn pump_box_new(host: PumpHost) -> u64 {
+    match std.hot.try_box_new_shared<PumpBox>(PumpBox {
+        host: host.clone(),
+        jobs: [],
+        history: [],
+        history_loaded: false,
+        history_dirty: false,
+        history_error: .None,
+        running_id: .None,
+        held: false,
+        seq: 0,
+    }) {
+        .Ok(id) => id
+        .Err(_) => 0
+    }
+}
+
+priv fn job_index(box: PumpBox, instance_id: str) -> Option<u64> {
+    for i in 0..box.jobs.len() {
+        if box.jobs[i].request.instance.id == instance_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn is_direct(request: JobRequest) -> bool {
+    bluestar.downloads.runner.is_direct(request.instance)
+}
+
+/// Segments a job will run: one direct segment, or one per
+/// selected depot. A depot instance with no selections still
+/// gets one segment so the runner settles it Failed with the
+/// honest no-depots message instead of the job hanging Queued.
+priv fn segment_count(request: JobRequest) -> u64 {
+    if is_direct(request) || request.depots.len() == 0 {
+        1
+    } else {
+        request.depots.len()
+    }
+}
+
+/// Recorded size of one depot for aggregate weighting:
+/// download size when known, else installed size, else 0.
+priv fn depot_weight(instance: bluestar.storage.GameInstanceRecord, depot_id: u64) -> u64 {
+    for depot in instance.depots {
+        if depot.depot_id == depot_id {
+            if depot.download_size_bytes > 0 {
+                return depot.download_size_bytes.to_u64()
+            }
+            if depot.size_bytes > 0 {
+                return depot.size_bytes.to_u64()
+            }
+            return 0
+        }
+    }
+    0
+}
+
+/// Aggregate total estimate before/without engine totals: depot
+/// weights, or the direct archive size when the record has one.
+priv fn estimated_total(request: JobRequest) -> u64 {
+    if is_direct(request) {
+        let size = request.instance.direct_source_size_bytes ?? 0
+        return if size > 0 { size.to_u64() } else { 0 }
+    }
+    let total: u64 = 0
+    for selection in request.depots {
+        total += depot_weight(request.instance, selection.depot_id)
+    }
+    total
+}
+
+priv fn busy_status_code(kind: PumpKind) -> i64 {
+    match kind {
+        .Install => 1
+        .Update => 4
+    }
+}
+
+/// Status a settled non-Ready job leaves on the card before any
+/// segment outcome says otherwise: a cancelled/paused update is
+/// still the old Ready install; an install is NotInstalled.
+priv fn resting_status_code(kind: PumpKind) -> i64 {
+    match kind {
+        .Install => 0
+        .Update => 2
+    }
+}
+
+priv fn fresh_job(request: JobRequest) -> JobState {
+    let normalized = request.clone()
+    // The runner seeds its store from the record status; pin it
+    // to the kind so a host that pre-persisted Downloading (the
+    // old GUI bug) cannot wedge the job in begin_install.
+    normalized.instance.status_code = resting_status_code(normalized.kind)
+    JobState {
+        request: normalized.clone(),
+        status: .Queued,
+        phase: "",
+        percentage_x10: 0,
+        downloaded_bytes: 0,
+        total_bytes: estimated_total(normalized),
+        speed_bytes_per_sec: 0,
+        eta_seconds: .None,
+        status_message: "Starting download...",
+        error: .None,
+        control: .Continue,
+        cursor: 0,
+        depots_done: 0,
+        agg_base_downloaded: 0,
+        agg_base_total: 0,
+        instance_status_code: busy_status_code(normalized.kind),
+        instance_persisted: false,
+        persist_error: .None,
+        executable_path: normalized.instance.executable_path.clone(),
+        installed_files: [],
+        finished_seq: 0,
+    }
+}
+
+priv fn same_depots(a: Vec<DepotSelection>, b: Vec<DepotSelection>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i].depot_id != b[i].depot_id {
+            return false
+        }
+    }
+    true
+}
+
+/// Enqueues an install/update job, or folds it into the existing
+/// card for the instance: an active job is an idempotent no-op
+/// (`already_active`), a paused job resumes (keeping its depot
+/// cursor when the selection is unchanged), and a terminal card
+/// is reused for a fresh attempt. Pure mailbox work, safe on
+/// the Elm loop; the executor picks the job up in FIFO order.
+pub fn pump_enqueue(box_id: u64, request: JobRequest) -> CommandResult {
+    if box_id == 0 {
+        return result(false, "unavailable",
+            "Download pump unavailable: shared mailbox could not be created.")
+    }
+    if request.instance.id.trim().len() == 0 {
+        return result(false, "refused", "Download refused: instance id is empty.")
+    }
+    if request.instance.status_code == 5 {
+        return result(false, "refused",
+            "Close the game before downloading ${request.instance.name}.")
+    }
+    let outcome = match std.hot.try_with_box_mut<PumpBox, CommandResult>(
+        box_id,
+        { mut box =>
+            let prepared = request.clone()
+            if prepared.depots.len() == 0 && !is_direct(prepared) {
+                prepared = request_for_record(prepared.instance, [])
+                prepared.kind = request.kind
+            }
+            match job_index(box, prepared.instance.id) {
+                .Some(index) => {
+                    let status = box.jobs[index].status
+                    if status.is_active() {
+                        result(true, "already_active",
+                            "A download for '${prepared.instance.name}' is already active.")
+                    } else if status is .Paused
+                        && same_depots(box.jobs[index].request.depots, prepared.depots)
+                        && box.jobs[index].request.kind == prepared.kind
+                        && box.jobs[index].request.branch == prepared.branch {
+                        // Resume in place: cursor and aggregate
+                        // progress stand, the fresh record and
+                        // selections (keys included) replace the old.
+                        let kept_cursor = box.jobs[index].cursor
+                        let kept_done = box.jobs[index].depots_done
+                        let kept_base_down = box.jobs[index].agg_base_downloaded
+                        let kept_base_total = box.jobs[index].agg_base_total
+                        let kept_pct = box.jobs[index].percentage_x10
+                        let kept_down = box.jobs[index].downloaded_bytes
+                        let kept_total = box.jobs[index].total_bytes
+                        let job = fresh_job(prepared)
+                        job.cursor = kept_cursor
+                        job.depots_done = kept_done
+                        job.agg_base_downloaded = kept_base_down
+                        job.agg_base_total = kept_base_total
+                        job.percentage_x10 = kept_pct
+                        job.downloaded_bytes = kept_down
+                        job.total_bytes = kept_total
+                        job.status_message = "Resuming download..."
+                        box.jobs[index] = job
+                        box.seq += 1
+                        result(true, "reused",
+                            "Resuming download of ${prepared.instance.name}.")
+                    } else {
+                        box.jobs[index] = fresh_job(prepared)
+                        box.seq += 1
+                        result(true, "reused",
+                            "Queued download of ${prepared.instance.name}.")
+                    }
+                }
+                .None => {
+                    box.jobs.push(fresh_job(prepared))
+                    box.seq += 1
+                    result(true, "enqueued",
+                        "Queued download of ${prepared.instance.name}.")
+                }
+            }
+        },
+    ) {
+        .Some(value) => value
+        .None => result(false, "unavailable",
+            "Download pump unavailable: shared mailbox could not be created.")
+    }
+    move outcome
+}
+
+/// Prepends one terminal history entry (newest first, capped at
+/// 100) and marks it for the executor to persist. An empty
+/// timestamp is stamped by the executor at flush time, so the
+/// Elm loop never needs a clock.
+priv fn record_history(
+    mut box: PumpBox,
+    job: JobState,
+    status: bluestar.downloads.queue.JobStatus,
+    message: str,
+    timestamp: str,
+) {
+    let kept: Vec<bluestar.downloads.history.HistoryRecord> = [
+        bluestar.downloads.history.HistoryRecord {
+            game_name: job.request.instance.name.clone(),
+            status_code: status.code().to_i64(),
+            message: message.clone(),
+            timestamp: timestamp.clone(),
+            instance_id: .Some(job.request.instance.id.clone()),
+        },
+    ]
+    for old in box.history {
+        if kept.len() < bluestar.downloads.history.HISTORY_LIMIT {
+            kept.push(old.clone())
+        }
+    }
+    box.history = move kept
+    box.history_dirty = true
+}
+
+/// Applies a per-job command by instance id. Pure mailbox work:
+/// pause/cancel of the running job only set the control flag
+/// (the runner settles on its next progress report, so the card
+/// reads Pausing/Canceling until then); cancel of a queued or
+/// paused job settles here and its history entry is persisted
+/// by the executor. `timestamp` is caller-formatted for that
+/// entry and may be empty (executor stamps it at flush).
+pub fn pump_command(
+    box_id: u64,
+    instance_id: str,
+    command: PumpCommand,
+    timestamp: str,
+) -> CommandResult {
+    if box_id == 0 {
+        return result(false, "unavailable",
+            "Download pump unavailable: shared mailbox could not be created.")
+    }
+    let outcome = match std.hot.try_with_box_mut<PumpBox, CommandResult>(
+        box_id,
+        { mut box =>
+            match job_index(box, instance_id) {
+                .None => result(false, "unknown_job",
+                    "No download job for this instance.")
+                .Some(index) => {
+                    let name = box.jobs[index].request.instance.name.clone()
+                    let status = box.jobs[index].status
+                    match command {
+                        .Pause => {
+                            if !(status is .Downloading) {
+                                result(false, "refused",
+                                    "Only a downloading job can pause.")
+                            } else if box.jobs[index].control is .Cancel {
+                                result(false, "refused",
+                                    "Download of ${name} is already canceling.")
+                            } else {
+                                box.jobs[index].control = .Pause
+                                box.jobs[index].status_message = "Pausing..."
+                                box.seq += 1
+                                result(true, "pausing",
+                                    "Pausing download of ${name}.")
+                            }
+                        }
+                        .Resume => {
+                            if !(status is .Paused) {
+                                result(false, "refused",
+                                    "Only a paused job can resume.")
+                            } else {
+                                box.jobs[index].status = .Queued
+                                box.jobs[index].control = .Continue
+                                box.jobs[index].error = .None
+                                box.jobs[index].status_message =
+                                    "Resuming download..."
+                                box.jobs[index].instance_status_code =
+                                    busy_status_code(box.jobs[index].request.kind)
+                                box.seq += 1
+                                result(true, "resumed",
+                                    "Resuming download of ${name}.")
+                            }
+                        }
+                        .Retry => {
+                            if !status.can_retry() {
+                                result(false, "refused",
+                                    "Only a failed or canceled job can retry.")
+                            } else {
+                                // Cursor and aggregate progress stand:
+                                // completed depots are not re-run, the
+                                // failed segment resumes from disk state.
+                                box.jobs[index].status = .Queued
+                                box.jobs[index].control = .Continue
+                                box.jobs[index].error = .None
+                                box.jobs[index].finished_seq = 0
+                                box.jobs[index].status_message =
+                                    "Retrying download..."
+                                box.jobs[index].instance_status_code =
+                                    busy_status_code(box.jobs[index].request.kind)
+                                box.seq += 1
+                                result(true, "retried",
+                                    "Retrying download of ${name}.")
+                            }
+                        }
+                        .Cancel => {
+                            if !status.can_cancel() {
+                                result(false, "refused",
+                                    "This download is already finished.")
+                            } else if status is .Downloading {
+                                box.jobs[index].control = .Cancel
+                                box.jobs[index].status_message = "Canceling..."
+                                box.seq += 1
+                                result(true, "canceling",
+                                    "Canceling download of ${name}.")
+                            } else {
+                                box.jobs[index].status = .Canceled
+                                box.jobs[index].control = .Continue
+                                box.jobs[index].phase = "Canceled"
+                                box.jobs[index].speed_bytes_per_sec = 0
+                                box.jobs[index].eta_seconds = .None
+                                box.jobs[index].status_message = "Canceled"
+                                box.jobs[index].instance_status_code =
+                                    resting_status_code(
+                                        box.jobs[index].request.kind)
+                                box.seq += 1
+                                box.jobs[index].finished_seq = box.seq
+                                record_history(mut box, box.jobs[index],
+                                    .Canceled, "Canceled", timestamp)
+                                result(true, "canceled",
+                                    "Canceled download of ${name}.")
+                            }
+                        }
+                        .Remove => {
+                            if !status.can_remove() {
+                                result(false, "refused",
+                                    "Cancel the download before removing it.")
+                            } else {
+                                let kept: Vec<JobState> = []
+                                for job in box.jobs {
+                                    if job.request.instance.id != instance_id {
+                                        kept.push(job.clone())
+                                    }
+                                }
+                                box.jobs = move kept
+                                box.seq += 1
+                                result(true, "removed",
+                                    "Removed download of ${name}.")
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    ) {
+        .Some(value) => value
+        .None => result(false, "unavailable",
+            "Download pump unavailable: shared mailbox could not be created.")
+    }
+    move outcome
+}
+
+/// Removes completed job cards and, as the .NET quirk the queue
+/// port keeps, purges Completed history entries too. Returns
+/// how many cards were removed. Pure mailbox work; the history
+/// rewrite is persisted by the executor.
+pub fn pump_clear_completed(box_id: u64) -> u64 {
+    if box_id == 0 {
+        return 0
+    }
+    match std.hot.try_with_box_mut<PumpBox, u64>(box_id, { mut box =>
+        let kept_history = bluestar.downloads.history.without_completed(
+            box.history)
+        if kept_history.len() != box.history.len() {
+            box.history = kept_history
+            box.history_dirty = true
+        }
+        let kept: Vec<JobState> = []
+        let removed: u64 = 0
+        for job in box.jobs {
+            if job.status is .Completed {
+                removed += 1
+            } else {
+                kept.push(job.clone())
+            }
+        }
+        if removed > 0 {
+            box.jobs = move kept
+            box.seq += 1
+        }
+        removed
+    }) {
+        .Some(value) => value
+        .None => 0
+    }
+}
+
+/// Clears the whole history and every terminal job card (the
+/// .NET `ClearHistory` is literally clear-all). Returns how
+/// many cards were removed.
+pub fn pump_clear_history(box_id: u64) -> u64 {
+    if box_id == 0 {
+        return 0
+    }
+    match std.hot.try_with_box_mut<PumpBox, u64>(box_id, { mut box =>
+        if box.history.len() > 0 {
+            box.history = []
+            box.history_dirty = true
+        }
+        let kept: Vec<JobState> = []
+        let removed: u64 = 0
+        for job in box.jobs {
+            if job.status.can_remove() {
+                removed += 1
+            } else {
+                kept.push(job.clone())
+            }
+        }
+        if removed > 0 {
+            box.jobs = move kept
+            box.seq += 1
+        }
+        removed
+    }) {
+        .Some(value) => value
+        .None => 0
+    }
+}
+
+/// Pause-all: holds the queue so no queued job starts, and asks
+/// the running job (if any) to pause on its next progress
+/// report. Returns how many jobs were asked to pause (0 or 1
+/// under concurrency 1); the hold stands either way until
+/// `pump_resume_all`. Pure mailbox work.
+pub fn pump_pause_all(box_id: u64) -> u64 {
+    if box_id == 0 {
+        return 0
+    }
+    match std.hot.try_with_box_mut<PumpBox, u64>(box_id, { mut box =>
+        let asked: u64 = 0
+        if !box.held {
+            box.held = true
+            box.seq += 1
+        }
+        for i in 0..box.jobs.len() {
+            if box.jobs[i].status is .Downloading
+                && !(box.jobs[i].control is .Cancel) {
+                box.jobs[i].control = .Pause
+                box.jobs[i].status_message = "Pausing..."
+                asked += 1
+                box.seq += 1
+            }
+        }
+        asked
+    }) {
+        .Some(value) => value
+        .None => 0
+    }
+}
+
+/// Resume-all: releases the pause-all hold and re-queues every
+/// paused job at its depot cursor, in arrival order. Returns
+/// how many jobs were resumed. Pure mailbox work.
+pub fn pump_resume_all(box_id: u64) -> u64 {
+    if box_id == 0 {
+        return 0
+    }
+    match std.hot.try_with_box_mut<PumpBox, u64>(box_id, { mut box =>
+        let resumed: u64 = 0
+        if box.held {
+            box.held = false
+            box.seq += 1
+        }
+        for i in 0..box.jobs.len() {
+            if box.jobs[i].status is .Paused {
+                box.jobs[i].status = .Queued
+                box.jobs[i].control = .Continue
+                box.jobs[i].error = .None
+                box.jobs[i].status_message = "Resuming download..."
+                box.jobs[i].instance_status_code =
+                    busy_status_code(box.jobs[i].request.kind)
+                resumed += 1
+                box.seq += 1
+            }
+        }
+        resumed
+    }) {
+        .Some(value) => value
+        .None => 0
+    }
+}
+
+priv fn snapshot_job(job: JobState) -> JobSnapshot {
+    let count = segment_count(job.request)
+    let direct = is_direct(job.request)
+    let depot_index = if direct || count == 0 {
+        0
+    } else if job.cursor < count {
+        job.cursor + 1
+    } else {
+        count
+    }
+    let current_depot_id = if !direct && job.cursor < job.request.depots.len() {
+        job.request.depots[job.cursor].depot_id
+    } else {
+        0
+    }
+    JobSnapshot {
+        instance_id: job.request.instance.id.clone(),
+        name: job.request.instance.name.clone(),
+        kind: job.request.kind,
+        status: job.status,
+        phase: job.phase.clone(),
+        percentage_x10: job.percentage_x10,
+        downloaded_bytes: job.downloaded_bytes,
+        total_bytes: job.total_bytes,
+        speed_bytes_per_sec: job.speed_bytes_per_sec,
+        eta_seconds: job.eta_seconds,
+        status_message: job.status_message.clone(),
+        error: job.error.clone(),
+        is_canceling: job.control is .Cancel
+            && job.status is .Downloading,
+        depot_index: depot_index,
+        depot_count: if direct { 0 } else { count },
+        current_depot_id: current_depot_id,
+        depots_done: job.depots_done,
+        instance_status_code: job.instance_status_code,
+        instance_persisted: job.instance_persisted,
+        persist_error: job.persist_error.clone(),
+        executable_path: job.executable_path.clone(),
+        installed_files: job.installed_files.clone(),
+        finished_seq: job.finished_seq,
+    }
+}
+
+/// Current whole-queue snapshot. Pure mailbox read for the Elm
+/// loop; an unavailable box reads as an empty snapshot.
+pub fn pump_snapshot(box_id: u64) -> PumpSnapshot {
+    if box_id == 0 {
+        return PumpSnapshot {}
+    }
+    match std.hot.try_with_box_mut<PumpBox, PumpSnapshot>(box_id, { mut box =>
+        let jobs: Vec<JobSnapshot> = []
+        for job in box.jobs {
+            jobs.push(snapshot_job(job))
+        }
+        PumpSnapshot {
+            seq: box.seq,
+            held: box.held,
+            running_id: box.running_id.clone(),
+            jobs: jobs,
+            history: box.history.clone(),
+            history_error: box.history_error.clone(),
+        }
+    }) {
+        .Some(value) => value
+        .None => PumpSnapshot {}
+    }
+}
+
+/// Snapshot only when something changed since `since_seq`
+/// (pass the last applied snapshot's `seq`, 0 at startup): the
+/// Elm tick polls this and folds `Some` into state, so an idle
+/// queue costs one mailbox read per tick and no re-render churn.
+pub fn pump_poll(box_id: u64, since_seq: u64) -> Option<PumpSnapshot> {
+    let snapshot = pump_snapshot(box_id)
+    if snapshot.seq == since_seq && since_seq != 0 {
+        .None
+    } else {
+        .Some(snapshot)
+    }
+}
+
+/// True when the executor has something to do: a queued job, a
+/// running segment, or a history write to flush. The host loop
+/// sleeps only when every pump answers idle.
+pub fn pump_has_work(box_id: u64) -> bool {
+    if box_id == 0 {
+        return false
+    }
+    match std.hot.try_with_box_mut<PumpBox, bool>(box_id, { mut box =>
+        if box.history_dirty || box.running_id is .Some(_) {
+            return true
+        }
+        if box.held {
+            return false
+        }
+        for job in box.jobs {
+            if job.status is .Queued {
+                return true
+            }
+        }
+        false
+    }) {
+        .Some(value) => value
+        .None => false
+    }
+}
+
+/// Progress sink the segment runner reports through: folds one
+/// runner job card into the aggregate snapshot fields and
+/// answers the control flag the GUI commands set. Also the seam
+/// tests use to observe progress and drive pause/cancel
+/// mid-segment. A report for a job that is no longer downloading
+/// answers Cancel so a stray segment stops.
+pub fn pump_report_progress(
+    box_id: u64,
+    instance_id: str,
+    card: bluestar.downloads.queue.Job,
+) -> bluestar.downloads.runner.Control {
+    if box_id == 0 {
+        return .Cancel
+    }
+    match std.hot.try_with_box_mut<PumpBox, bluestar.downloads.runner.Control>(
+        box_id,
+        { mut box =>
+            match job_index(box, instance_id) {
+                .None => bluestar.downloads.runner.Control.Cancel
+                .Some(index) => {
+                    if !(box.jobs[index].status is .Downloading) {
+                        return bluestar.downloads.runner.Control.Cancel
+                    }
+                    let request = box.jobs[index].request.clone()
+                    let cursor = box.jobs[index].cursor
+                    // Aggregate: completed depots + this segment +
+                    // the recorded weights of depots still ahead.
+                    let ahead: u64 = 0
+                    if !is_direct(request) {
+                        for i in 0..request.depots.len() {
+                            if i > cursor {
+                                ahead += depot_weight(
+                                    request.instance,
+                                    request.depots[i].depot_id)
+                            }
+                        }
+                    }
+                    let downloaded = box.jobs[index].agg_base_downloaded
+                        + card.downloaded_bytes
+                    let total = box.jobs[index].agg_base_total
+                        + card.total_bytes + ahead
+                    if downloaded > box.jobs[index].downloaded_bytes {
+                        box.jobs[index].downloaded_bytes = downloaded
+                    }
+                    if total > 0 {
+                        box.jobs[index].total_bytes =
+                            if total > box.jobs[index].downloaded_bytes {
+                                total
+                            } else {
+                                box.jobs[index].downloaded_bytes
+                            }
+                    }
+                    let pct = if box.jobs[index].total_bytes > 0 {
+                        let raw = box.jobs[index].downloaded_bytes * 1000
+                            / box.jobs[index].total_bytes
+                        if raw > 1000 { 1000 } else { raw }
+                    } else {
+                        // No byte totals anywhere: weight depots
+                        // evenly so the bar still moves per depot.
+                        let count = segment_count(request)
+                        (box.jobs[index].depots_done * 1000
+                            + card.percentage_x10) / count
+                    }
+                    if pct > box.jobs[index].percentage_x10 {
+                        box.jobs[index].percentage_x10 = pct
+                    }
+                    box.jobs[index].phase = card.operation_phase()
+                    box.jobs[index].speed_bytes_per_sec =
+                        card.speed_bytes_per_sec
+                    box.jobs[index].eta_seconds = card.eta_seconds
+                    if card.status_message.len() > 0
+                        && box.jobs[index].control is .Continue {
+                        box.jobs[index].status_message =
+                            card.status_message.clone()
+                    }
+                    box.seq += 1
+                    box.jobs[index].control
+                }
+            }
+        },
+    ) {
+        .Some(value) => value
+        .None => bluestar.downloads.runner.Control.Cancel
+    }
+}
+
+priv fn history_path(host: PumpHost) -> Option<str> {
+    match host.app_data {
+        .Some(dir) => .Some(
+            "${dir}${host.separator}download_history.json")
+        .None => .None
+    }
+}
+
+/// Executor-side history load, once per box: a missing file is
+/// an empty history, a corrupt one is reported in the snapshot
+/// and left on disk untouched until a terminal job rewrites it
+/// (the .NET loader logs and keeps an empty history too).
+priv fn ensure_history_loaded(box_id: u64) needs { std.sys.Fs } {
+    let pending: Option<PumpHost> =
+        match std.hot.try_with_box_mut<PumpBox, Option<PumpHost>>(
+        box_id,
+        { mut box =>
+            if box.history_loaded {
+                .None
+            } else {
+                box.history_loaded = true
+                .Some(box.host.clone())
+            }
+        },
+    ) {
+        .Some(value) => value
+        .None => .None
+    }
+    if pending is .Some(host) {
+        if history_path(host) is .Some(path) {
+            match (try bluestar.downloads.history.load_history(path)) {
+                .Ok(records) => {
+                    let _ = std.hot.try_with_box_mut<PumpBox, bool>(
+                        box_id,
+                        { mut box =>
+                            // Entries recorded before the load (a
+                            // cancel that beat the executor) stay
+                            // ahead of the persisted ones.
+                            let merged = box.history.clone()
+                            for record in records {
+                                if merged.len()
+                                    < bluestar.downloads.history.HISTORY_LIMIT {
+                                    merged.push(record.clone())
+                                }
+                            }
+                            box.history = merged
+                            box.seq += 1
+                            true
+                        },
+                    )
+                }
+                .Err(error) => {
+                    let _ = std.hot.try_with_box_mut<PumpBox, bool>(
+                        box_id,
+                        { mut box =>
+                            box.history_error = .Some(error.message.clone())
+                            box.seq += 1
+                            true
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Executor-side history flush: stamps entries the mailbox left
+/// untimestamped, then writes the whole history atomically.
+/// One attempt per dirty marking — a failure lands in
+/// `history_error` instead of retrying every executor tick.
+priv fn flush_history(box_id: u64, timestamp: str) needs { std.sys.Fs } {
+    let pending: Option<(PumpHost, Vec<bluestar.downloads.history.HistoryRecord>)> =
+        match std.hot.try_with_box_mut<PumpBox, Option<(PumpHost, Vec<bluestar.downloads.history.HistoryRecord>)>>(
+        box_id,
+        { mut box =>
+            if !box.history_dirty {
+                .None
+            } else {
+                box.history_dirty = false
+                for i in 0..box.history.len() {
+                    if box.history[i].timestamp.len() == 0 {
+                        box.history[i].timestamp = timestamp.clone()
+                    }
+                }
+                .Some((box.host.clone(), box.history.clone()))
+            }
+        },
+    ) {
+        .Some(value) => value
+        .None => .None
+    }
+    if pending is .Some(pair) {
+        let (host, records) = pair
+        if history_path(host) is .Some(path) {
+            match (try bluestar.downloads.history.save_history(path, records)) {
+                .Ok(_) => {
+                    let _ = std.hot.try_with_box_mut<PumpBox, bool>(
+                        box_id,
+                        { mut box =>
+                            if box.history_error is .Some(_) {
+                                box.history_error = .None
+                                box.seq += 1
+                            }
+                            true
+                        },
+                    )
+                }
+                .Err(error) => {
+                    let _ = std.hot.try_with_box_mut<PumpBox, bool>(
+                        box_id,
+                        { mut box =>
+                            box.history_error = .Some(error.message.clone())
+                            box.seq += 1
+                            true
+                        },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// What the claim step hands the segment loop.
+priv struct Claimed {
+    instance_id: str
+    request: JobRequest
+    host: PumpHost
+    history: Vec<bluestar.downloads.history.HistoryRecord>
+    cursor: u64
+}
+
+/// Claims the first queued job (FIFO, concurrency 1): marks it
+/// Downloading and the box running. `None` when idle or when a
+/// segment is already executing on another executor call.
+priv fn claim_next(box_id: u64) -> Option<Claimed> {
+    match std.hot.try_with_box_mut<PumpBox, Option<Claimed>>(box_id, { mut box =>
+        if box.running_id is .Some(_) || box.held {
+            return .None
+        }
+        for i in 0..box.jobs.len() {
+            if box.jobs[i].status is .Queued {
+                box.jobs[i].status = .Downloading
+                box.jobs[i].phase = "Preparing"
+                box.jobs[i].control = .Continue
+                box.jobs[i].speed_bytes_per_sec = 0
+                box.jobs[i].eta_seconds = .None
+                if box.jobs[i].status_message == "Starting download..."
+                    || box.jobs[i].status_message == "Retrying download..."
+                    || box.jobs[i].status_message == "Resuming download..." {
+                    box.jobs[i].status_message = "Preparing download..."
+                }
+                box.running_id =
+                    .Some(box.jobs[i].request.instance.id.clone())
+                box.seq += 1
+                return .Some(Claimed {
+                    instance_id: box.jobs[i].request.instance.id.clone(),
+                    request: box.jobs[i].request.clone(),
+                    host: box.host.clone(),
+                    history: box.history.clone(),
+                    cursor: box.jobs[i].cursor,
+                })
+            }
+        }
+        .None
+    }) {
+        .Some(value) => value
+        .None => .None
+    }
+}
+
+/// Settles the running job after a segment outcome (or a control
+/// flag that landed between segments) and releases the slot.
+/// Returns true when the job reached a resting state (Paused or
+/// terminal) and false when an intermediate depot completed and
+/// the loop should run the next segment. History and Ready seal
+/// only here, only for the whole job: an intermediate Completed
+/// records nothing and never touches the instance status.
+priv fn settle_segment(
+    box_id: u64,
+    instance_id: str,
+    outcome: SegmentOutcome,
+    is_last: bool,
+    timestamp: str,
+) -> bool {
+    match std.hot.try_with_box_mut<PumpBox, bool>(box_id, { mut box =>
+        let index = match job_index(box, instance_id) {
+            .Some(found) => found
+            .None => {
+                box.running_id = .None
+                return true
+            }
+        }
+        let control = box.jobs[index].control
+        box.jobs[index].speed_bytes_per_sec = 0
+        box.jobs[index].eta_seconds = .None
+        if outcome.status is .Completed && !is_last {
+            // Intermediate depot: fold its bytes into the
+            // aggregate and advance the cursor. No history, no
+            // Ready, whatever the segment store said.
+            let segment_bytes = if outcome.total_bytes > 0 {
+                outcome.total_bytes
+            } else {
+                outcome.downloaded_bytes
+            }
+            box.jobs[index].agg_base_downloaded += segment_bytes
+            box.jobs[index].agg_base_total += outcome.total_bytes
+            if box.jobs[index].agg_base_downloaded
+                > box.jobs[index].downloaded_bytes {
+                box.jobs[index].downloaded_bytes =
+                    box.jobs[index].agg_base_downloaded
+            }
+            box.jobs[index].cursor += 1
+            box.jobs[index].depots_done += 1
+            for file in outcome.installed_files {
+                box.jobs[index].installed_files.push(file.clone())
+            }
+            if control is .Pause || control is .Cancel {
+                // The command landed after the depot finished:
+                // honour it between segments instead of starting
+                // the next depot.
+                box.jobs[index].control = .Continue
+                box.running_id = .None
+                box.seq += 1
+                if control is .Pause {
+                    box.jobs[index].status = .Paused
+                    box.jobs[index].phase = "Paused"
+                    box.jobs[index].status_message =
+                        "Paused, click Resume to continue"
+                    box.jobs[index].instance_status_code =
+                        resting_status_code(box.jobs[index].request.kind)
+                } else {
+                    box.jobs[index].status = .Canceled
+                    box.jobs[index].phase = "Canceled"
+                    box.jobs[index].status_message = "Canceled"
+                    box.jobs[index].instance_status_code =
+                        resting_status_code(box.jobs[index].request.kind)
+                    box.jobs[index].finished_seq = box.seq
+                    record_history(mut box, box.jobs[index], .Canceled,
+                        "Canceled", timestamp)
+                }
+                return true
+            }
+            box.seq += 1
+            return false
+        }
+        box.jobs[index].control = .Continue
+        box.running_id = .None
+        box.seq += 1
+        match outcome.status {
+            .Completed => {
+                // Every depot is in: only now Ready + history.
+                let segment_bytes = if outcome.total_bytes > 0 {
+                    outcome.total_bytes
+                } else {
+                    outcome.downloaded_bytes
+                }
+                let total = box.jobs[index].agg_base_downloaded
+                    + segment_bytes
+                box.jobs[index].status = .Completed
+                box.jobs[index].phase = "Completed"
+                box.jobs[index].percentage_x10 = 1000
+                if total > box.jobs[index].downloaded_bytes {
+                    box.jobs[index].downloaded_bytes = total
+                }
+                if box.jobs[index].total_bytes
+                    < box.jobs[index].downloaded_bytes {
+                    box.jobs[index].total_bytes =
+                        box.jobs[index].downloaded_bytes
+                }
+                box.jobs[index].depots_done =
+                    segment_count(box.jobs[index].request)
+                box.jobs[index].cursor = box.jobs[index].depots_done
+                box.jobs[index].error = .None
+                box.jobs[index].status_message = "Completed"
+                box.jobs[index].instance_status_code = 2
+                box.jobs[index].instance_persisted =
+                    outcome.instance_persisted
+                box.jobs[index].persist_error =
+                    outcome.persist_error.clone()
+                if outcome.executable_path is .Some(path) {
+                    box.jobs[index].executable_path = .Some(path.clone())
+                }
+                for file in outcome.installed_files {
+                    box.jobs[index].installed_files.push(file.clone())
+                }
+                box.jobs[index].finished_seq = box.seq
+                let size = if box.jobs[index].downloaded_bytes > 0 {
+                    bluestar.downloads.queue.format_bytes(
+                        box.jobs[index].downloaded_bytes)
+                } else {
+                    "—"
+                }
+                record_history(mut box, box.jobs[index], .Completed,
+                    "Downloaded successfully (${size})", timestamp)
+            }
+            .Paused => {
+                // User pause or schedule window: no history, the
+                // cursor stands for resume.
+                box.jobs[index].status = .Paused
+                box.jobs[index].phase = "Paused"
+                box.jobs[index].status_message = outcome.error.clone()
+                    ?? "Paused, click Resume to continue"
+                box.jobs[index].instance_status_code =
+                    outcome.instance_status_code
+            }
+            .Canceled => {
+                box.jobs[index].status = .Canceled
+                box.jobs[index].phase = "Canceled"
+                box.jobs[index].status_message = "Canceled"
+                box.jobs[index].instance_status_code =
+                    outcome.instance_status_code
+                box.jobs[index].finished_seq = box.seq
+                record_history(mut box, box.jobs[index], .Canceled,
+                    "Canceled", timestamp)
+            }
+            .Failed => {
+                let message = outcome.error.clone()
+                    ?? "Download failed."
+                box.jobs[index].status = .Failed
+                box.jobs[index].phase = "Failed"
+                box.jobs[index].status_message = "Failed"
+                box.jobs[index].error = .Some(message.clone())
+                box.jobs[index].instance_status_code =
+                    outcome.instance_status_code
+                box.jobs[index].finished_seq = box.seq
+                record_history(mut box, box.jobs[index], .Failed,
+                    "Error: ${message}", timestamp)
+            }
+            .Queued | .Downloading => {
+                // The runner only answers Queued when its slot is
+                // busy, which a fresh per-segment queue cannot be;
+                // settle Failed honestly instead of spinning.
+                let message = "Download slot was busy; retry the download."
+                box.jobs[index].status = .Failed
+                box.jobs[index].phase = "Failed"
+                box.jobs[index].status_message = "Failed"
+                box.jobs[index].error = .Some(message.clone())
+                box.jobs[index].finished_seq = box.seq
+                record_history(mut box, box.jobs[index], .Failed,
+                    "Error: ${message}", timestamp)
+            }
+        }
+        true
+    }) {
+        .Some(value) => value
+        .None => true
+    }
+}
+
+/// Executor step with an injected segment runner (the test
+/// seam): flushes pending history, claims the first queued job
+/// and runs its remaining segments in order until it settles
+/// Paused/terminal, then flushes the history entry it recorded.
+/// Returns 1 when a job ran, 0 when idle. `timestamp` and
+/// `now_minute` are the executor's clock answers, injected so
+/// tests stay deterministic; the segment runner reports
+/// progress through `pump_report_progress`.
+pub fn pump_run_once_with(
+    box_id: u64,
+    timestamp: str,
+    now_minute: u64,
+    run_segment: (SegmentRequest) -> SegmentOutcome,
+) -> u64 needs { std.sys.Fs } {
+    if box_id == 0 {
+        return 0
+    }
+    ensure_history_loaded(box_id)
+    flush_history(box_id, timestamp)
+    let claimed = match claim_next(box_id) {
+        .Some(value) => value
+        .None => return 0
+    }
+    let request = claimed.request
+    let direct = is_direct(request)
+    let count = segment_count(request)
+    let cursor = claimed.cursor
+    loop {
+        if cursor >= count {
+            // Cursor past the end can only come from a reused
+            // card whose selection shrank; settle through a
+            // synthetic failure rather than sealing Ready.
+            let _ = settle_segment(box_id, claimed.instance_id,
+                SegmentOutcome {
+                    status: .Failed,
+                    instance_status_code:
+                        resting_status_code(request.kind),
+                    error: .Some(
+                        "Download selection changed; retry the download."),
+                },
+                true, timestamp)
+            break
+        }
+        let depot: Option<DepotSelection> =
+            if direct || request.depots.len() == 0 {
+            .None
+        } else {
+            .Some(request.depots[cursor].clone())
+        }
+        let is_last = cursor + 1 == count
+        let outcome = run_segment(SegmentRequest {
+            box_id: box_id,
+            instance: request.instance.clone(),
+            kind: request.kind,
+            direct: direct,
+            depot: depot,
+            depot_index: cursor,
+            depot_count: count,
+            is_last: is_last,
+            branch: request.branch.clone(),
+            host: claimed.host.clone(),
+            history: claimed.history.clone(),
+            timestamp: timestamp.clone(),
+            now_minute: now_minute,
+        })
+        if settle_segment(box_id, claimed.instance_id, outcome,
+            is_last, timestamp) {
+            break
+        }
+        cursor += 1
+    }
+    flush_history(box_id, timestamp)
+    1
+}
+
+priv fn segment_failure(
+    request: SegmentRequest,
+    message: str,
+) -> SegmentOutcome {
+    SegmentOutcome {
+        status: .Failed,
+        instance_status_code: resting_status_code(request.kind),
+        error: .Some(message.clone()),
+    }
+}
+
+priv fn map_outcome(
+    outcome: bluestar.downloads.runner.RunOutcome,
+) -> SegmentOutcome {
+    SegmentOutcome {
+        status: outcome.status,
+        downloaded_bytes: outcome.downloaded_bytes,
+        total_bytes: outcome.total_bytes,
+        instance_status_code: outcome.instance_status.code().to_i64(),
+        instance_persisted: outcome.instance_persisted,
+        persist_error: outcome.instance_persist_error.clone(),
+        executable_path: outcome.instance.executable_path.clone(),
+        installed_files: outcome.installed_files.clone(),
+        error: outcome.error.clone(),
+    }
+}
+
+/// The real segment runner: one direct archive or one depot
+/// through `downloads.runner`, with the CLI's job assembly —
+/// fresh queue/store per segment (the pump owns the global
+/// queue), `instance.json` only on the last segment, no history
+/// path (the pump records exactly one entry per job), settings
+/// speed/schedule, sidecar secret-file key delivery or the FFI
+/// config when the host opted in. Preflight failures (no depots,
+/// source archive, no engine) settle Failed with the CLI's
+/// honest messages instead of pretending a download began.
+priv fn run_segment_real(
+    request: SegmentRequest,
+) -> SegmentOutcome needs {
+    http.Client,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Process,
+    bluestar.downloads.depot_ffi.DepotEngine,
+} {
+    let host = request.host
+    let instance = request.instance
+    let instance_json_path: Option<str> = if request.is_last {
+        match host.app_data {
+            .Some(dir) => .Some(
+                "${dir}${host.separator}instances${host.separator}${instance.id}${host.separator}instance.json")
+            .None => .None
+        }
+    } else {
+        .None
+    }
+    let run_config = bluestar.downloads.runner.RunConfig {
+        separator: host.separator.clone(),
+        instance_json_path: instance_json_path,
+        history_path: .None,
+        history: request.history.clone(),
+        timestamp: request.timestamp.clone(),
+        max_speed_kbps: host.max_speed_kbps,
+        schedule_enabled: host.schedule_enabled,
+        schedule_start_minute: host.schedule_start_minute,
+        schedule_end_minute: host.schedule_end_minute,
+        now_minute: request.now_minute,
+        progress_to_stderr: false,
+    }
+    let queue = bluestar.downloads.queue.Queue.new()
+    let store = bluestar.core.instances.InstanceStore.new()
+    let box_id = request.box_id
+    let instance_id = instance.id.clone()
+    if request.direct {
+        return map_outcome(bluestar.downloads.runner.run_direct(
+            mut queue, mut store, instance, run_config,
+            { job => pump_report_progress(box_id, instance_id, job) },
+        ))
+    }
+    let selection = match request.depot {
+        .Some(value) => value
+        .None => {
+            let has_archive = match instance.source_archive_path {
+                .Some(path) => path.trim().len() > 0
+                .None => false
+            }
+            if has_archive {
+                return segment_failure(request,
+                    "'${instance.name}' is a source archive with no depots; archive import is not part of the download pump yet.")
+            }
+            return segment_failure(request,
+                "'${instance.name}' has no depots resolved, so there is nothing to download. Resolve depots in the BlueStar GUI (catalog download flow) or import an installed folder with instances import.")
+        }
+    }
+    let engine_program = (host.engine_program ?? "").trim()
+    if !host.use_ffi && engine_program.len() == 0 {
+        return segment_failure(request,
+            "Steam depot download needs the Rust depot engine (DepotDownloaderMod beside the executable, BLUESTAR_DEPOT_ENGINE, or BLUESTAR_DEPOT_FFI=1 for the in-process library); with it, public depots resolve over anonymous Steam CM (account auth/QR/Workshop are not ported yet).")
+    }
+    let secret_dir = match host.app_data {
+        .Some(dir) => "${dir}${host.separator}depot-keys"
+        .None => ".bluestar-depot-keys"
+    }
+    let branch = match request.branch {
+        .Some(value) => value.clone()
+        .None => match host.branch {
+            .Some(value) => value.clone()
+            .None => instance.active_branch.clone() ?? "public"
+        }
+    }
+    // The sidecar config cannot carry a manifest pin or a
+    // branch: fail honestly instead of silently downloading
+    // public/latest (the install-plan `requires_ffi` contract).
+    if !host.use_ffi
+        && ((selection.manifest_id > 0
+                && selection.manifest_file is .None)
+            || (branch.trim().len() > 0 && branch.trim() != "public")) {
+        return segment_failure(request,
+            "This download pins a manifest or branch, which needs the in-process depot engine (BLUESTAR_DEPOT_FFI=1); the sidecar would silently fetch the public/latest build.")
+    }
+    map_outcome(bluestar.downloads.runner.run_depot(
+        mut queue, mut store, instance.clone(), run_config,
+        bluestar.downloads.depot_sidecar.DepotSidecarConfig {
+            program: engine_program.clone(),
+            app_id: instance.app_id,
+            depot_id: selection.depot_id,
+            manifest_file: selection.manifest_file.clone(),
+            install_path: instance.install_path.clone(),
+            cdn_base: host.cdn_base.clone(),
+            depot_key_hex: selection.depot_key_hex.clone(),
+            secret_dir: secret_dir,
+            extra_env: host.extra_env.clone(),
+            timeout_ms: host.timeout_ms,
+            cancel_after_ms: 0,
+            cancel_grace_ms: host.cancel_grace_ms,
+            max_downloads: host.max_downloads,
+        },
+        if host.use_ffi {
+            .Some(bluestar.downloads.depot_ffi.DepotFfiConfig {
+                app_id: instance.app_id,
+                depot_id: selection.depot_id,
+                branch: branch,
+                manifest_id: if selection.manifest_id > 0 {
+                    .Some(selection.manifest_id)
+                } else {
+                    .None
+                },
+                manifest_file: selection.manifest_file.clone(),
+                install_path: instance.install_path.clone(),
+                cdn_base: host.cdn_base.clone(),
+                depot_key_hex: selection.depot_key_hex.clone(),
+                branch_password: host.branch_password.clone(),
+                timeout_ms: host.timeout_ms,
+                cancel_after_ms: 0,
+                max_concurrent: host.max_downloads,
+                validate: false,
+                delta: true,
+            })
+        } else {
+            .None
+        },
+        { job => pump_report_progress(box_id, instance_id, job) },
+    ))
+}
+
+/// Local minute of day for the schedule window, from the host
+/// clock plus its zone offset (UTC when unavailable), the CLI's
+/// computation.
+priv fn local_minute_of_day() -> u64 needs { std.sys.Clock } {
+    let now_unix = std.sys.Clock.wall().ns / 1000000000
+    let offset: Option<i64> = try {
+        std.sys.Clock.zone_offset(
+            std.time.Timestamp { ns: now_unix * 1000000000 },
+        )?
+    }
+    let minute = (now_unix + (offset ?? 0)) / 60
+    let wrapped = minute % 1440
+    if wrapped < 0 { (wrapped + 1440).to_u64() } else { wrapped.to_u64() }
+}
+
+/// Executor step, real wiring: runs one queued job to a resting
+/// state through the runner/sidecar and returns 1, or 0 when
+/// idle. The host executor task loops this next to the other
+/// pumps and sleeps only when all of them answer 0 (and
+/// `pump_has_work` is false). Needs the same caps the CLI
+/// download path runs under; the GUI root must provide
+/// `depot_ffi.Engine`/`Live` when the host enables FFI, or
+/// `NoFfi` when it must never run in-process.
+pub fn pump_run_once(box_id: u64) -> u64 needs {
+    http.Client,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Process,
+    bluestar.downloads.depot_ffi.DepotEngine,
+} {
+    let now_unix = std.sys.Clock.wall().ns / 1000000000
+    let timestamp = bluestar.storage.timestamp_from_unix_utc(now_unix)
+    pump_run_once_with(box_id, timestamp, local_minute_of_day(),
+        { request => run_segment_real(request) })
+}
+
+priv fn test_host() -> PumpHost {
+    PumpHost { app_data: .Some("/data") }
+}
+
+priv fn test_record(
+    id: str,
+    name: str,
+    depot_ids: Vec<u64>,
+    depot_size: i64,
+) -> bluestar.storage.GameInstanceRecord {
+    let record = bluestar.storage.empty_instance()
+    record.id = id.clone()
+    record.name = name.clone()
+    record.app_id = 4242
+    record.install_path = "/games/fixture"
+    record.status_code = 0
+    for depot_id in depot_ids {
+        record.depots.push(bluestar.storage.DepotRecord {
+            depot_id: depot_id,
+            manifest_id: 0,
+            size_bytes: depot_size,
+            download_size_bytes: depot_size,
+            depot_key_present: false,
+            name: .None,
+            is_shared_depot: false,
+            category: "",
+            platform: "",
+            architecture: .None,
+            is_downloaded: false,
+            is_recommended: true,
+            steam_db_name: .None,
+        })
+    }
+    move record
+}
+
+priv fn test_card(
+    instance_id: str,
+    downloaded: u64,
+    total: u64,
+    percentage_x10: u64,
+) -> bluestar.downloads.queue.Job {
+    bluestar.downloads.queue.Job {
+        instance_id: instance_id.clone(),
+        name: "Fixture",
+        status: .Downloading,
+        phase: "Downloading",
+        percentage_x10: percentage_x10,
+        downloaded_bytes: downloaded,
+        total_bytes: total,
+        speed_bytes_per_sec: 2048,
+        eta_seconds: .Some(42),
+        status_message: "chunk",
+        error: .None,
+        is_canceling: false,
+    }
+}
+
+priv fn completed_segment(
+    downloaded: u64,
+    total: u64,
+    is_last: bool,
+) -> SegmentOutcome {
+    SegmentOutcome {
+        status: .Completed,
+        downloaded_bytes: downloaded,
+        total_bytes: total,
+        instance_status_code: 2,
+        instance_persisted: is_last,
+        executable_path: .Some("/games/fixture/game.exe"),
+    }
+}
+
+/// Shared stub state for segment-runner injection: a capturing
+/// closure cannot be stored, so tests keep call count/log in a
+/// box and pass a thin closure per run.
+priv struct StubState {
+    calls: u64
+    log: Vec<str>
+}
+
+priv fn stub_state_new() -> u64 {
+    match std.hot.try_box_new_shared<StubState>(
+        StubState { calls: 0, log: [] }) {
+        .Ok(id) => id
+        .Err(_) => 0
+    }
+}
+
+priv fn stub_next(state_box: u64, request: SegmentRequest) -> u64 {
+    let depot_id = match request.depot {
+        .Some(selection) => selection.depot_id
+        .None => 0
+    }
+    match std.hot.try_with_box_mut<StubState, u64>(state_box, { mut state =>
+        state.calls += 1
+        state.log.push("${depot_id}")
+        state.calls
+    }) {
+        .Some(value) => value
+        .None => 0
+    }
+}
+
+priv fn stub_log(state_box: u64) -> Vec<str> {
+    match std.hot.try_with_box_mut<StubState, Vec<str>>(
+        state_box, { mut state => state.log.clone() }) {
+        .Some(value) => value
+        .None => []
+    }
+}
+
+/// Second segment fails once (CDN timeout), the rest complete.
+priv fn failing_second_segment(
+    state_box: u64,
+    request: SegmentRequest,
+) -> SegmentOutcome {
+    if stub_next(state_box, request) == 2 {
+        SegmentOutcome {
+            status: .Failed,
+            downloaded_bytes: 10,
+            total_bytes: 100,
+            instance_status_code: 3,
+            error: .Some("CDN timeout"),
+        }
+    } else {
+        completed_segment(100, 100, request.is_last)
+    }
+}
+
+/// First segment pause-alls mid-flight; the Second job cancels
+/// itself mid-flight; everything else completes.
+priv fn pause_cancel_segment(
+    state_box: u64,
+    request: SegmentRequest,
+) -> SegmentOutcome {
+    let call = stub_next(state_box, request)
+    if call == 1 {
+        assert pump_pause_all(request.box_id) == 1
+        let control = pump_report_progress(
+            request.box_id, request.instance.id,
+            test_card(request.instance.id, 40, 100, 400))
+        assert control == .Pause
+        SegmentOutcome {
+            status: .Paused,
+            downloaded_bytes: 40,
+            total_bytes: 100,
+            instance_status_code: 0,
+        }
+    } else if request.instance.name == "Second" {
+        let canceled = pump_command(
+            request.box_id, request.instance.id, .Cancel, "")
+        assert canceled.ok && canceled.code == "canceling"
+        let control = pump_report_progress(
+            request.box_id, request.instance.id,
+            test_card(request.instance.id, 10, 50, 200))
+        assert control == .Cancel
+        SegmentOutcome {
+            status: .Canceled,
+            downloaded_bytes: 10,
+            total_bytes: 50,
+            instance_status_code: 0,
+        }
+    } else {
+        completed_segment(100, 100, request.is_last)
+    }
+}
+
+test "pump request derivation: update kind, pins, branch" {
+    let record = test_record(
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "Fixture", [11, 12], 100)
+    record.status_code = 2
+    record.active_branch = .Some("beta")
+    record.installed_manifest_map = [
+        bluestar.storage.ManifestPair { depot_id: 12, manifest_id: 999 },
+    ]
+    let request = request_for_record(record, [12, 11])
+    assert request.kind == .Update
+    assert request.branch == .Some("beta")
+    assert request.depots.len() == 2
+    assert request.depots[0].depot_id == 12
+    assert request.depots[0].manifest_id == 999
+    assert request.depots[1].manifest_id == 0
+    let install = request_for_record(
+        test_record("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeef", "New", [11], 0),
+        [],
+    )
+    assert install.kind == .Install
+    assert install.branch is .None
+    assert install.depots.len() == 1
+}
+
+test "pump multi-depot: FIFO, aggregate progress, Ready only at the end" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        let box_id = pump_box_new(test_host())
+        assert box_id != 0
+        let first = test_record(
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee1", "First", [11, 12, 13], 100)
+        let second = test_record(
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee2", "Second", [21], 50)
+        assert pump_enqueue(box_id, request_for_record(first, [])).code
+            == "enqueued"
+        assert pump_enqueue(box_id, request_for_record(first, [])).code
+            == "already_active"
+        assert pump_enqueue(box_id, request_for_record(second, [])).ok
+        let queued = pump_snapshot(box_id)
+        assert queued.jobs.len() == 2
+        assert queued.jobs[0].status == .Queued
+        assert queued.jobs[0].depot_count == 3
+        assert queued.jobs[0].total_bytes == 300
+        assert queued.jobs[0].instance_status_code == 1
+        assert pump_poll(box_id, queued.seq) is .None
+        assert pump_has_work(box_id)
+
+        let log: Vec<str> = []
+        let ran = pump_run_once_with(
+            box_id, "2026-12-30T10:15:30.0000000-03:00", 720,
+            { request =>
+                let depot_id = match request.depot {
+                    .Some(selection) => selection.depot_id
+                    .None => 0
+                }
+                log.push("${depot_id}:${request.is_last}")
+                let control = pump_report_progress(
+                    request.box_id, request.instance.id,
+                    test_card(request.instance.id, 50, 100, 500))
+                assert control == .Continue
+                if depot_id == 12 {
+                    // Aggregate mid-job: depot 11 done (100) +
+                    // half of 12 (50) of 300 total = 50.0%, and
+                    // Ready has not sealed between depots.
+                    let mid = pump_snapshot(request.box_id)
+                    log.push("mid:${mid.jobs[0].downloaded_bytes}/${mid.jobs[0].total_bytes}:${mid.jobs[0].percentage_x10}:${mid.jobs[0].instance_status_code}:${mid.jobs[0].depot_index}:${mid.jobs[0].speed_bytes_per_sec}")
+                    assert mid.history.len() == 0
+                }
+                completed_segment(100, 100, request.is_last)
+            },
+        )
+        assert ran == 1
+        assert log == [
+            "11:false", "12:false",
+            "mid:150/300:500:1:2:2048",
+            "13:true",
+        ]
+        let settled = pump_snapshot(box_id)
+        assert settled.jobs[0].status == .Completed
+        assert settled.jobs[0].percentage_x10 == 1000
+        assert settled.jobs[0].downloaded_bytes == 300
+        assert settled.jobs[0].depots_done == 3
+        assert settled.jobs[0].instance_status_code == 2
+        assert settled.jobs[0].instance_persisted
+        assert settled.jobs[0].finished_seq > 0
+        assert settled.jobs[0].executable_path
+            == .Some("/games/fixture/game.exe")
+        // FIFO: the second job waited for the slot.
+        assert settled.jobs[1].status == .Queued
+        // Exactly one history entry for the whole multi-depot job.
+        assert settled.history.len() == 1
+        assert settled.history[0].status_code == 3
+        assert settled.history[0].game_name == "First"
+        let persisted = bluestar.downloads.history.load_history(
+            "/data/download_history.json")?
+        assert persisted.len() == 1
+        assert persisted[0].status_code == 3
+
+        let ran_second = pump_run_once_with(
+            box_id, "2026-12-30T10:16:30.0000000-03:00", 720,
+            { request => completed_segment(50, 50, request.is_last) },
+        )
+        assert ran_second == 1
+        let done = pump_snapshot(box_id)
+        assert done.jobs[1].status == .Completed
+        assert done.history.len() == 2
+        assert done.history[0].game_name == "Second"
+        assert !pump_has_work(box_id)
+        assert pump_run_once_with(
+            box_id, "2026-12-30T10:17:30.0000000-03:00", 720,
+            { _request => completed_segment(0, 0, true) },
+        ) == 0
+    }
+}
+
+test "pump intermediate failure never seals Ready and retry resumes cursor" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        let box_id = pump_box_new(test_host())
+        let record = test_record(
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee3", "Fragile", [11, 12, 13], 100)
+        assert pump_enqueue(box_id, request_for_record(record, [])).ok
+        let state_box = stub_state_new()
+        assert pump_run_once_with(
+            box_id, "2026-12-30T10:15:30.0000000-03:00", 720,
+            { request => failing_second_segment(state_box, request) }) == 1
+        let failed = pump_snapshot(box_id)
+        assert failed.jobs[0].status == .Failed
+        assert failed.jobs[0].depots_done == 1
+        assert failed.jobs[0].depot_index == 2
+        assert failed.jobs[0].instance_status_code == 3
+        assert failed.jobs[0].error == .Some("CDN timeout")
+        assert !failed.jobs[0].instance_persisted
+        assert failed.history.len() == 1
+        assert failed.history[0].status_code == 4
+        assert failed.history[0].message == "Error: CDN timeout"
+        let persisted = bluestar.downloads.history.load_history(
+            "/data/download_history.json")?
+        assert persisted.len() == 1
+        assert persisted[0].status_code == 4
+
+        let retried = pump_command(
+            box_id, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee3", .Retry, "")
+        assert retried.ok && retried.code == "retried"
+        assert pump_run_once_with(
+            box_id, "2026-12-30T10:20:30.0000000-03:00", 720,
+            { request => failing_second_segment(state_box, request) }) == 1
+        // Depot 11 was not re-run; retry resumed at the cursor.
+        assert stub_log(state_box) == ["11", "12", "12", "13"]
+        let done = pump_snapshot(box_id)
+        assert done.jobs[0].status == .Completed
+        assert done.jobs[0].instance_status_code == 2
+        assert done.history.len() == 2
+        assert done.history[0].status_code == 3
+        assert done.history[1].status_code == 4
+    }
+}
+
+test "pump pause-all holds the queue, resume and cancel are real" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        let box_id = pump_box_new(test_host())
+        let first = test_record(
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee4", "First", [11, 12], 100)
+        let second = test_record(
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee5", "Second", [21], 50)
+        assert pump_enqueue(box_id, request_for_record(first, [])).ok
+        assert pump_enqueue(box_id, request_for_record(second, [])).ok
+        // A queued job cannot pause (queue semantics).
+        assert !pump_command(
+            box_id, "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee5", .Pause, "").ok
+
+        let state_box = stub_state_new()
+        assert pump_run_once_with(
+            box_id, "2026-12-30T10:15:30.0000000-03:00",
+            720, { request => pause_cancel_segment(state_box, request) }) == 1
+        let paused = pump_snapshot(box_id)
+        assert paused.jobs[0].status == .Paused
+        assert paused.jobs[0].downloaded_bytes == 40
+        assert paused.held
+        assert paused.history.len() == 0
+        // Held: the queued second job must not start.
+        assert pump_run_once_with(
+            box_id, "2026-12-30T10:16:30.0000000-03:00",
+            720, { request => pause_cancel_segment(state_box, request) }) == 0
+        assert pump_snapshot(box_id).jobs[1].status == .Queued
+
+        assert pump_resume_all(box_id) == 1
+        assert !pump_snapshot(box_id).held
+        assert pump_run_once_with(
+            box_id, "2026-12-30T10:17:30.0000000-03:00",
+            720, { request => pause_cancel_segment(state_box, request) }) == 1
+        assert pump_snapshot(box_id).jobs[0].status == .Completed
+        assert pump_run_once_with(
+            box_id, "2026-12-30T10:18:30.0000000-03:00",
+            720, { request => pause_cancel_segment(state_box, request) }) == 1
+        let settled = pump_snapshot(box_id)
+        assert settled.jobs[1].status == .Canceled
+        assert settled.jobs[1].instance_status_code == 0
+        assert settled.history.len() == 2
+        assert settled.history[0].status_code == 5
+        assert settled.history[0].game_name == "Second"
+        assert settled.history[1].status_code == 3
+    }
+}
+
+test "pump commands validate state and clears mirror the queue" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        let box_id = pump_box_new(test_host())
+        let id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee6"
+        assert pump_command(box_id, id, .Pause, "").code == "unknown_job"
+        assert pump_enqueue(box_id, request_for_record(
+            test_record(id, "Cmd", [11], 100), [])).ok
+        assert !pump_command(box_id, id, .Resume, "").ok
+        assert !pump_command(box_id, id, .Retry, "").ok
+        assert !pump_command(box_id, id, .Remove, "").ok
+        // Cancel while queued settles in the mailbox; the
+        // executor flush stamps and persists its history entry.
+        assert pump_command(box_id, id, .Cancel, "").code == "canceled"
+        assert pump_snapshot(box_id).jobs[0].status == .Canceled
+        assert pump_has_work(box_id)
+        assert pump_run_once_with(
+            box_id, "2026-12-30T10:15:30.0000000-03:00", 720,
+            { _request => completed_segment(0, 0, true) },
+        ) == 0
+        let persisted = bluestar.downloads.history.load_history(
+            "/data/download_history.json")?
+        assert persisted.len() == 1
+        assert persisted[0].status_code == 5
+        assert persisted[0].timestamp
+            == "2026-12-30T10:15:30.0000000-03:00"
+        assert pump_command(box_id, id, .Remove, "").ok
+        assert pump_snapshot(box_id).jobs.len() == 0
+        // Clear-completed purges the card and completed history;
+        // clear-history drops terminal cards and the whole log.
+        assert pump_enqueue(box_id, request_for_record(
+            test_record(id, "Cmd", [11], 100), [])).ok
+        assert pump_run_once_with(
+            box_id, "2026-12-30T10:20:30.0000000-03:00", 720,
+            { request => completed_segment(100, 100, request.is_last) },
+        ) == 1
+        assert pump_clear_completed(box_id) == 1
+        let cleared = pump_snapshot(box_id)
+        assert cleared.jobs.len() == 0
+        assert cleared.history.len() == 1
+        assert cleared.history[0].status_code == 5
+        assert pump_clear_history(box_id) == 0
+        assert pump_snapshot(box_id).history.len() == 0
+        assert pump_enqueue(0, request_for_record(
+            test_record(id, "Cmd", [11], 100), [])).code == "unavailable"
+    }
+}
+
+priv fn test_stub_route(
+    method: http.Method,
+    path: str,
+    total: u64,
+    body: Vec<u8>,
+) needs { http.ClientStubCtrl } {
+    let headers = http.ClientHeaders.new()
+    headers.set("Content-Length", "${total}") ?? ()
+    headers.set("Accept-Ranges", "bytes") ?? ()
+    http.ClientStubCtrl.add_route(http.StubRoute.ok(
+        method,
+        http.StubMatch.Exact { path: path.clone() },
+        200,
+        headers,
+        body.clone(),
+    ))
+}
+
+test "pump runs a direct archive end to end and seals Ready" {
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi,
+    } {
+        std.sys.Fs.make_dir_all("/data")?
+        let archive = zip.Archive.new()
+        archive.put("game.exe", b"fake-exe-bytes", .Deflated)?
+        let wire = zip.Archive.to_bytes(archive)
+        let id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee7"
+        let record = test_record(id, "Direct Fixture", [], 0)
+        record.source_kind_code = 1
+        record.direct_source_url = .Some("https://example.com/game.zip")
+        record.direct_source_size_bytes = .Some(wire.len().to_i64())
+        record.direct_source_sha256 =
+            .Some(bluestar.catalog.sha256_hex(wire))
+        test_stub_route(http.Method.Head, "/game.zip", wire.len(), [])
+        test_stub_route(http.Method.Get, "/game.zip", wire.len(), wire)
+        let instance_dir = "/data/instances/${id}"
+        std.sys.Fs.make_dir_all(instance_dir)?
+        std.sys.write_text(
+            "${instance_dir}/instance.json",
+            bluestar.storage.fixtures.PENDING_INSTANCE_JSON,
+        )?
+        let box_id = pump_box_new(test_host())
+        assert pump_enqueue(box_id, request_for_record(record, [])).ok
+        assert pump_run_once(box_id) == 1
+        let settled = pump_snapshot(box_id)
+        assert settled.jobs[0].status == .Completed
+        assert settled.jobs[0].instance_status_code == 2
+        assert settled.jobs[0].instance_persisted
+        assert settled.jobs[0].executable_path
+            == .Some("/games/fixture/game.exe")
+        assert std.sys.Fs.read_text("/games/fixture/game.exe")?
+            == "fake-exe-bytes"
+        let fresh = bluestar.storage.load_instance_by_id(
+            "/data/instances", "/", id)?
+        assert fresh is .Some(found) && found.status_code == 2
+        let persisted = bluestar.downloads.history.load_history(
+            "/data/download_history.json")?
+        assert persisted.len() == 1
+        assert persisted[0].status_code == 3
+        assert persisted[0].game_name == "Direct Fixture"
+    }
+}
+
+test "pump preflight failures are honest: no engine, pin, no depots" {
+    provide {
+        http.Client.Stub(.empty()),
+        std.sys.MemFs,
+        std.sys.Stdio.Null,
+        std.sys.Clock.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.downloads.depot_ffi.NoFfi,
+    } {
+        std.sys.Fs.make_dir_all("/data")?
+        // No engine configured: depot job fails, never pretends.
+        let box_id = pump_box_new(test_host())
+        assert pump_enqueue(box_id, request_for_record(
+            test_record("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee8",
+                "No Engine", [11], 100), [])).ok
+        assert pump_run_once(box_id) == 1
+        let no_engine = pump_snapshot(box_id)
+        assert no_engine.jobs[0].status == .Failed
+        assert (no_engine.jobs[0].error ?? "")
+            .contains("BLUESTAR_DEPOT_ENGINE")
+        assert no_engine.jobs[0].instance_status_code == 0
+        assert no_engine.history.len() == 1
+        assert no_engine.history[0].status_code == 4
+        // Pinned manifest with only the sidecar: honest FFI ask,
+        // the sidecar never spawns (NoProcess would fail anyway).
+        let pinned_host = test_host()
+        pinned_host.engine_program = .Some("/opt/bluestar/DepotDownloaderMod")
+        let pinned_box = pump_box_new(pinned_host)
+        let pinned = request_for_record(
+            test_record("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeee9",
+                "Pinned", [11], 100), [])
+        pinned.depots[0].manifest_id = 999
+        assert pump_enqueue(pinned_box, pinned).ok
+        assert pump_run_once(pinned_box) == 1
+        let pinned_done = pump_snapshot(pinned_box)
+        assert pinned_done.jobs[0].status == .Failed
+        assert (pinned_done.jobs[0].error ?? "")
+            .contains("BLUESTAR_DEPOT_FFI")
+        // No depots resolved and not direct: the CLI message.
+        let empty_box = pump_box_new(test_host())
+        assert pump_enqueue(empty_box, request_for_record(
+            test_record("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeea",
+                "Empty", [], 0), [])).ok
+        assert pump_run_once(empty_box) == 1
+        let empty_done = pump_snapshot(empty_box)
+        assert empty_done.jobs[0].status == .Failed
+        assert (empty_done.jobs[0].error ?? "")
+            .contains("no depots resolved")
+    }
+}

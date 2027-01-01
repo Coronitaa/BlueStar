@@ -1,0 +1,2290 @@
+/// Aplicación del `InstallPlan` del modal de instalación (vía P,
+/// `bluestar.gui.dialogs.InstallPlan`) del lado host: lo que hoy en
+/// `gui/main` sale como notice `host_required` y en el job `install`
+/// solo persiste `status=1` + ruta + DLCs. Este módulo es la mitad
+/// ejecutable que el coordinador cablea en `host_pump`:
+///
+/// 1. `prepare_install` valida el plan contra el record, produce el
+///    record actualizado (en memoria) y la `DownloadJobSpec` tipada
+///    para el pump (depots base + depots de los DLC elegidos,
+///    manifiesto por depot, rama/build). No escribe nada.
+/// 2. `persist_prepared` guarda ese record en `instance.json` con
+///    parche byte-preserving (`replace_instance_field`, tmp+rename)
+///    ANTES de encolar la descarga, como pide el contrato del plan.
+///    El estado persistido es NotInstalled (0), igual que
+///    `apply_install_plan` en Detail: la cola representa el trabajo
+///    activo y el runner estampa Ready (2) al completar. Nunca se
+///    persiste Downloading (1) desde acá.
+/// 3. Tras Ready, `run_post_steps` ejecuta los post-pasos en orden
+///    reutilizando servicios existentes: deploy de emulador
+///    (`emulator_dlc.deploy_emulator`/`switch_emulator`), Import
+///    DLCs con disclaimer/gate (`emulator_dlc.install_dlc`), online
+///    fix y fixes extra como efecto host tipado (no hay servicio),
+///    shortcuts desktop/start-menu (`host_desktop.create_shortcut`)
+///    y Steam (`shortcuts.add_steam_shortcuts`), prerrequisitos
+///    (decisión pura de `launcher.prerequisites.install_plan`; la
+///    ejecución del instalador es efecto host) y persistencia final
+///    de flags. Cada paso reporta su propio resultado: un fallo no
+///    frena los pasos independientes ni se disfraza de éxito, y
+///    `PostStepsOutcome.ok` solo es true si todo lo pedido quedó
+///    hecho (o no había nada que hacer).
+///
+/// Decisiones y límites honestos:
+/// - El orden emulador → Import DLCs es deliberado: con Smoke y un
+///   `ReFix.ini` presente, `install_dlc` toma la vía ini y no toca
+///   DLLs; al revés, el deploy pisaría el DLL Smoke/Cream recién
+///   puesto. `dlc_bypass` del deploy va en false siempre acá: el
+///   paso DLC escribe la selección exacta después (el CLI pasa true
+///   en Windows porque no tiene paso DLC posterior).
+/// - Import DLCs NO lleva gate BLU: en el repo el gate BLU es de
+///   Mods (`services.mods`); DLC lleva disclaimer
+///   (`core.dlc.DisclaimerGate` + aceptación persistida en settings,
+///   que el host aporta como `disclaimer_already_accepted`). No se
+///   inventa un gate nuevo.
+/// - Los payloads Smoke/Cream de instalación fresca y el árbol de
+///   la suite ReFix entran como datos en `PostStepsContext`
+///   (`dlc_payload64/32`, `emulator_payload`): conseguirlos/
+///   descargarlos es vía AB, no se duplica acá. Sin payload y sin
+///   vía ini, el paso DLC falla `payload_unavailable` sin tocar
+///   nada, como el CLI.
+/// - La spec de descarga lleva rama y `manifest_id` por depot,
+///   pero `DepotSidecarConfig` hoy no puede transportarlos (solo
+///   `manifest_file`); `DepotFfiConfig` sí. `DownloadJobSpec.
+///   requires_ffi` lo dice explícito para que el pump no pierda el
+///   pin en silencio usando el sidecar.
+/// - Sin secretos: este módulo no recibe código BLU ni claves de
+///   depot; los mensajes nombran ids/rutas, nunca valores de
+///   identidad más allá de lo que el propio plan ya persiste.
+namespace bluestar.services.install_plan_apply
+
+/// Falla estructurada de preparación/persistencia. `code` estable
+/// para mapeo GUI/CLI; `message` seguro para mostrar/loguear.
+pub struct ApplyError {
+    pub code: str
+    pub message: str
+}
+
+priv fn fail_with(code: str, message: str) -> ApplyError {
+    ApplyError { code: code.clone(), message: message.clone() }
+}
+
+/// Un problema de validación del plan contra el record.
+/// `severity`: `error` bloquea `prepare_install`; `warning` no
+/// (depot/DLC no resuelto en el record: el motor puede resolverlo
+/// por app+depot, pero el pump debe saber que no hay metadatos).
+pub struct PlanIssue {
+    pub severity: str
+    pub code: str
+    pub message: str
+}
+
+priv fn issue(severity: str, code: str, message: str) -> PlanIssue {
+    PlanIssue {
+        severity: severity.clone(),
+        code: code.clone(),
+        message: message.clone(),
+    }
+}
+
+/// Un depot a descargar. `manifest_id` sale del mapa del plan o,
+/// si el plan no trae, del record; `manifest_file` es la ruta
+/// `.manifest` importada por el usuario (única forma que el
+/// sidecar acepta hoy). `is_dlc_depot` marca depots que entraron
+/// por un DLC elegido y no por la selección base.
+pub struct DepotJob {
+    pub depot_id: u64
+    pub manifest_id: Option<u64>
+    pub manifest_file: Option<str>
+    pub is_dlc_depot: bool
+    pub known_in_record: bool
+    pub size_bytes: i64
+    pub download_size_bytes: i64
+}
+
+/// Spec de job de descarga para el pump: todo lo que el runner
+/// necesita por depot más el pin de versión. `requires_ffi` es
+/// true cuando rama no pública o algún `manifest_id` sin archivo
+/// exigen `DepotFfiConfig` (el sidecar los perdería).
+pub struct DownloadJobSpec {
+    pub instance_id: str
+    pub app_id: u64
+    pub game_name: str
+    pub install_path: str
+    pub branch: str
+    pub build_id: str
+    pub version_mode: str
+    pub pin_build: bool
+    pub depots: Vec<DepotJob>
+    pub total_size_bytes: i64
+    pub total_download_bytes: i64
+    pub requires_ffi: bool
+}
+
+/// Plan validado y listo: record actualizado en memoria (todavía
+/// no persistido), spec de descarga y avisos no bloqueantes.
+/// `disclaimer_accepted` ya fusiona plan + aceptación previa.
+pub struct PreparedInstall {
+    pub record: bluestar.storage.GameInstanceRecord
+    pub plan: bluestar.gui.dialogs.InstallPlan
+    pub download: DownloadJobSpec
+    pub warnings: Vec<PlanIssue>
+    pub disclaimer_accepted: bool
+    pub dlc_method: Option<bluestar.services.emulator_dlc.DlcMethod>
+    pub emulator: Option<bluestar.core.emulator.EmulatorOption>
+}
+
+// ── Normalización de ids del plan ────────────────────────────────────
+
+/// Método DLC del plan (`smoke`/`cream` del diálogo; se acepta
+/// también el nombre guardado `SmokeAPI`/`CreamAPI` porque el seed
+/// de Detail pasa `record.dlc_unlocker_method` crudo). Vacío =
+/// sin método. Desconocido = `None` con `known=false` vía
+/// `dlc_method_known`.
+pub fn parse_dlc_method(
+    raw: str,
+) -> Option<bluestar.services.emulator_dlc.DlcMethod> {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "smoke" | "smokeapi" => .Some(.Smoke)
+        "cream" | "creamapi" => .Some(.Cream)
+        _ => .None
+    }
+}
+
+priv fn dlc_method_known(raw: str) -> bool {
+    raw.trim().len() == 0 || parse_dlc_method(raw) is .Some(_)
+}
+
+/// True si el plan pide Import DLCs: método elegido, forzar
+/// desbloqueador o DLCs seleccionados con método. DLCs sin método
+/// solo se descargan (depots), no se importa nada.
+pub fn plan_wants_dlc_import(plan: bluestar.gui.dialogs.InstallPlan) -> bool {
+    parse_dlc_method(plan.dlc_method) is .Some(_)
+        || plan.force_unlocker
+}
+
+/// True si el disclaimer debe estar aceptado para este plan
+/// (misma regla que `install_disclaimer_required` del diálogo,
+/// sobre el plan ya emitido).
+pub fn plan_requires_disclaimer(plan: bluestar.gui.dialogs.InstallPlan) -> bool {
+    plan.dlc_ids.len() > 0
+        || parse_dlc_method(plan.dlc_method) is .Some(_)
+        || plan.force_unlocker
+}
+
+priv fn is_all_digits(text: str) -> bool {
+    if text.len() == 0 {
+        return false
+    }
+    for i in 0..text.len() {
+        let byte = text.byte(i)
+        if byte < 48 || byte > 57 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_u64(ids: Vec<u64>, id: u64) -> bool {
+    for candidate in ids {
+        if candidate == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn dedupe_u64(ids: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in ids {
+        if id > 0 && !contains_u64(out, id) {
+            out.push(id)
+        }
+    }
+    move out
+}
+
+/// Ruta de instalación aceptable para persistir/descargar: no
+/// vacía, sin segmentos `..`, no raíz sola. No decide borrado
+/// (eso sigue siendo `safe_delete_path` del host); solo evita
+/// encolar una descarga a una ruta absurda o que escape.
+pub fn install_path_is_safe(path: str) -> bool {
+    let clean = path.trim()
+    if clean.len() <= 1 {
+        return false
+    }
+    for segment in clean.replace("\\", "/").split("/") {
+        if segment == ".." {
+            return false
+        }
+    }
+    true
+}
+
+// ── Validación ───────────────────────────────────────────────────────
+
+/// Valida el plan contra el record sin escribir nada.
+/// `disclaimer_already_accepted` es la aceptación persistida en
+/// settings (`hasAcceptedImportDlcsDisclaimer`); el plan puede
+/// traerla recién aceptada en el diálogo.
+pub fn validate_plan(
+    record: bluestar.storage.GameInstanceRecord,
+    plan: bluestar.gui.dialogs.InstallPlan,
+    disclaimer_already_accepted: bool,
+) -> Vec<PlanIssue> {
+    let issues: Vec<PlanIssue> = []
+    if plan.target.trim().len() > 0 && record.id.len() > 0
+        && plan.target.trim() != record.id {
+        issues.push(issue(
+            "error",
+            "target_mismatch",
+            "Install plan targets '${plan.target}' but the record is '${record.id}'.",
+        ))
+    }
+    if plan.install_path.trim().len() == 0 {
+        issues.push(issue(
+            "error", "missing_install_path", "Install path is empty.",
+        ))
+    } else if !install_path_is_safe(plan.install_path) {
+        issues.push(issue(
+            "error",
+            "unsafe_install_path",
+            "Install path '${plan.install_path.trim()}' is not a safe destination.",
+        ))
+    }
+    let download_ids = download_depot_ids(record, plan)
+    if download_ids.len() == 0 {
+        issues.push(issue(
+            "error",
+            "no_depots",
+            "No depots selected and no selected DLC brings depots; nothing to download.",
+        ))
+    }
+    for depot_id in dedupe_u64(plan.depot_ids) {
+        if find_depot(record, depot_id) is .None {
+            issues.push(issue(
+                "warning",
+                "unknown_depot",
+                "Depot ${depot_id} is not resolved on the record; the engine must resolve it by app and depot id.",
+            ))
+        }
+    }
+    for dlc_id in dedupe_u64(plan.dlc_ids) {
+        if find_dlc(record, dlc_id) is .None {
+            issues.push(issue(
+                "warning",
+                "unknown_dlc",
+                "DLC ${dlc_id} is not on the record; it will be declared by id only.",
+            ))
+        }
+    }
+    let emulator_id = plan.emulator_id.trim()
+    if emulator_id.len() > 0 && emulator_id != "none"
+        && bluestar.core.emulator.EmulatorOption.parse(emulator_id) is .None
+        && emulator_id != plan.online_fix_id.trim() {
+        issues.push(issue(
+            "error",
+            "unknown_emulator",
+            "Unknown emulator '${emulator_id}'.",
+        ))
+    }
+    if !dlc_method_known(plan.dlc_method) {
+        issues.push(issue(
+            "error",
+            "unknown_dlc_method",
+            "Unknown Import DLCs method '${plan.dlc_method.trim()}'.",
+        ))
+    }
+    if plan_requires_disclaimer(plan)
+        && !plan.disclaimer_accepted
+        && !disclaimer_already_accepted {
+        issues.push(issue(
+            "error",
+            "disclaimer_required",
+            "Import DLCs disclaimer was not accepted. ${bluestar.core.dlc.CLI_DISCLAIMER}",
+        ))
+    }
+    match plan.version_mode.trim() {
+        "latest" | "recommended" | "custom" | "" => {}
+        _ => issues.push(issue(
+            "error",
+            "unknown_version_mode",
+            "Unknown version mode '${plan.version_mode.trim()}'.",
+        ))
+    }
+    for input in plan.manifest_map {
+        let manifest_id = input.manifest_id.trim()
+        if manifest_id.len() > 0
+            && (!is_all_digits(manifest_id)
+                || bluestar.storage.parse_decimal_u64(manifest_id) is .None) {
+            issues.push(issue(
+                "error",
+                "invalid_manifest_id",
+                "Manifest id for depot ${input.depot_id} is not a number.",
+            ))
+        }
+        if input.depot_id > 0 && !contains_u64(download_ids, input.depot_id) {
+            issues.push(issue(
+                "warning",
+                "manifest_for_unselected_depot",
+                "Manifest given for depot ${input.depot_id}, which is not in the download set; it will be kept on the record only.",
+            ))
+        }
+    }
+    let steam_id = plan.steam_id.trim()
+    if steam_id.len() > 0 && !is_all_digits(steam_id) {
+        issues.push(issue(
+            "error",
+            "invalid_steam_id",
+            "Custom SteamID must be numeric.",
+        ))
+    }
+    move issues
+}
+
+priv fn find_depot(
+    record: bluestar.storage.GameInstanceRecord,
+    depot_id: u64,
+) -> Option<bluestar.storage.DepotRecord> {
+    for depot in record.depots {
+        if depot.depot_id == depot_id {
+            return .Some(depot.clone())
+        }
+    }
+    for dlc in record.dlcs {
+        for depot in dlc.depots {
+            if depot.depot_id == depot_id {
+                return .Some(depot.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_dlc(
+    record: bluestar.storage.GameInstanceRecord,
+    app_id: u64,
+) -> Option<bluestar.storage.DlcRecord> {
+    for dlc in record.dlcs {
+        if dlc.app_id == app_id {
+            return .Some(dlc.clone())
+        }
+    }
+    .None
+}
+
+/// Depots a descargar, en orden: selección base del plan y luego
+/// depots de cada DLC elegido (orden del record), sin duplicados.
+pub fn download_depot_ids(
+    record: bluestar.storage.GameInstanceRecord,
+    plan: bluestar.gui.dialogs.InstallPlan,
+) -> Vec<u64> {
+    let ids = dedupe_u64(plan.depot_ids)
+    for dlc_id in dedupe_u64(plan.dlc_ids) {
+        if find_dlc(record, dlc_id) is .Some(dlc) {
+            for depot in dlc.depots {
+                if depot.depot_id > 0 && !contains_u64(ids, depot.depot_id) {
+                    ids.push(depot.depot_id)
+                }
+            }
+        }
+    }
+    move ids
+}
+
+priv fn manifest_input_for(
+    plan: bluestar.gui.dialogs.InstallPlan,
+    depot_id: u64,
+) -> Option<bluestar.gui.dialogs.ManifestInput> {
+    for input in plan.manifest_map {
+        if input.depot_id == depot_id {
+            return .Some(input.clone())
+        }
+    }
+    .None
+}
+
+/// Spec de descarga desde record+plan (sin validar: usar
+/// `prepare_install` para el camino con gates).
+pub fn download_job_spec(
+    record: bluestar.storage.GameInstanceRecord,
+    plan: bluestar.gui.dialogs.InstallPlan,
+) -> DownloadJobSpec {
+    let base_ids = dedupe_u64(plan.depot_ids)
+    let depots: Vec<DepotJob> = []
+    let total_size: i64 = 0
+    let total_download: i64 = 0
+    let requires_ffi = plan.branch.trim().len() > 0
+        && plan.branch.trim() != "public"
+    for depot_id in download_depot_ids(record, plan) {
+        let known = find_depot(record, depot_id)
+        let manifest_id: Option<u64> = .None
+        let manifest_file: Option<str> = .None
+        if manifest_input_for(plan, depot_id) is .Some(input) {
+            if input.manifest_id.trim().len() > 0 {
+                manifest_id = bluestar.storage.parse_decimal_u64(
+                    input.manifest_id.trim(),
+                )
+            }
+            if input.path.trim().len() > 0 {
+                manifest_file = .Some(input.path.trim().clone())
+            }
+        }
+        if manifest_id is .None && known is .Some(depot) {
+            if depot.manifest_id > 0 {
+                manifest_id = .Some(depot.manifest_id)
+            }
+        }
+        // Un manifest_id sin archivo solo viaja por FFI; el del
+        // record en modo latest lo resuelve el motor por CM, así
+        // que solo fuerza FFI el pin explícito del plan.
+        if manifest_file is .None
+            && manifest_input_for(plan, depot_id) is .Some(input)
+            && input.manifest_id.trim().len() > 0 {
+            requires_ffi = true
+        }
+        let size: i64 = 0
+        let download_size: i64 = 0
+        if known is .Some(depot) {
+            size = depot.size_bytes
+            download_size = depot.download_size_bytes
+        }
+        total_size += size
+        total_download += download_size
+        depots.push(DepotJob {
+            depot_id: depot_id,
+            manifest_id: manifest_id,
+            manifest_file: manifest_file,
+            is_dlc_depot: !contains_u64(base_ids, depot_id),
+            known_in_record: known is .Some(_),
+            size_bytes: size,
+            download_size_bytes: download_size,
+        })
+    }
+    DownloadJobSpec {
+        instance_id: record.id.clone(),
+        app_id: record.app_id,
+        game_name: if plan.game_name.trim().len() > 0 {
+            plan.game_name.clone()
+        } else {
+            record.name.clone()
+        },
+        install_path: plan.install_path.trim().clone(),
+        branch: if plan.branch.trim().len() == 0 {
+            "public"
+        } else {
+            plan.branch.trim().clone()
+        },
+        build_id: plan.build_id.trim().clone(),
+        version_mode: if plan.version_mode.trim().len() == 0 {
+            "latest"
+        } else {
+            plan.version_mode.trim().clone()
+        },
+        pin_build: plan.pin_build,
+        depots: depots,
+        total_size_bytes: total_size,
+        total_download_bytes: total_download,
+        requires_ffi: requires_ffi,
+    }
+}
+
+// ── Preparación: record actualizado ──────────────────────────────────
+
+/// Aplica el plan al record en memoria, espejando
+/// `apply_install_plan` de Detail y corrigiendo lo que ese espejo
+/// dejaba crudo: método DLC normalizado a `SmokeAPI`/`CreamAPI`
+/// (Detail guardaba `smoke`/`cream`), `forceInstallAllDlcs`,
+/// avanzado y estado NotInstalled explícito. No marca depots como
+/// descargados ni DLCs como instalados: eso lo estampa la
+/// finalización real (`complete_instance_json`), no la intención.
+pub fn record_with_plan(
+    record: bluestar.storage.GameInstanceRecord,
+    plan: bluestar.gui.dialogs.InstallPlan,
+) -> bluestar.storage.GameInstanceRecord {
+    let updated = record.clone()
+    if plan.game_name.trim().len() > 0 {
+        updated.name = plan.game_name.clone()
+    }
+    updated.install_path = plan.install_path.trim().clone()
+    let emulator_id = plan.emulator_id.trim()
+    updated.emulator_enabled = emulator_id.len() > 0 && emulator_id != "none"
+    updated.emulator_id = if updated.emulator_enabled {
+        .Some(emulator_id.clone())
+    } else {
+        .None
+    }
+    updated.unlocked_dlc_ids = dedupe_u64(plan.dlc_ids)
+    if parse_dlc_method(plan.dlc_method) is .Some(method) {
+        updated.dlc_unlocker_method = method.stored_name()
+    }
+    updated.force_install_all_dlcs = plan.force_unlocker
+    updated.active_branch = .Some(if plan.branch.trim().len() == 0 {
+        "public"
+    } else {
+        plan.branch.trim().clone()
+    })
+    updated.active_build_id = if plan.build_id.trim().len() > 0 {
+        .Some(plan.build_id.trim().clone())
+    } else {
+        .None
+    }
+    let manifest_map: Vec<bluestar.storage.ManifestPair> = []
+    for input in plan.manifest_map {
+        if input.manifest_id.trim().len() > 0 {
+            if bluestar.storage.parse_decimal_u64(input.manifest_id.trim())
+                is .Some(manifest_id) {
+                if manifest_id > 0 && input.depot_id > 0 {
+                    manifest_map.push(bluestar.storage.ManifestPair {
+                        depot_id: input.depot_id,
+                        manifest_id: manifest_id,
+                    })
+                }
+            }
+        }
+    }
+    if manifest_map.len() > 0 {
+        updated.installed_manifest_map = manifest_map
+    }
+    updated.is_build_pinned = plan.pin_build
+    updated.disable_update_checks = plan.disable_update_checks
+    updated.enable_advanced_build_options = plan.version_mode.trim() == "custom"
+        || plan.version_mode.trim() == "recommended"
+    updated.custom_emulator_username = if plan.username.trim().len() > 0 {
+        .Some(plan.username.trim().clone())
+    } else {
+        .None
+    }
+    updated.custom_emulator_steam_id = if plan.steam_id.trim().len() > 0 {
+        .Some(plan.steam_id.trim().clone())
+    } else {
+        .None
+    }
+    updated.pending_create_desktop_shortcut = plan.shortcut_desktop
+    updated.pending_create_start_menu_shortcut = plan.shortcut_start_menu
+    updated.pending_create_steam_shortcut = plan.shortcut_steam
+    updated.awaiting_post_update_redeploy = true
+    updated.pending_redeploy_emulator_id = if updated.emulator_enabled
+        && bluestar.core.emulator.EmulatorOption.parse(emulator_id) is .Some(_) {
+        .Some(emulator_id.clone())
+    } else {
+        .None
+    }
+    updated.pending_redeploy_dlc_unlocker = plan_wants_dlc_import(plan)
+    updated.pending_redeploy_fix_layer_ids = plan.extra_fix_ids.clone()
+    updated.pending_redeploy_game_fix_id = if plan.online_fix_id.trim().len() > 0 {
+        .Some(plan.online_fix_id.trim().clone())
+    } else {
+        .None
+    }
+    // WPF persiste NotInstalled hasta completar la descarga.
+    updated.status_code = 0
+    move updated
+}
+
+/// Valida y prepara: falla con el primer error bloqueante
+/// (código estable) y devuelve warnings junto al resto.
+pub fn prepare_install(
+    record: bluestar.storage.GameInstanceRecord,
+    plan: bluestar.gui.dialogs.InstallPlan,
+    disclaimer_already_accepted: bool,
+) -> PreparedInstall fails { ApplyError } {
+    let warnings: Vec<PlanIssue> = []
+    for found in validate_plan(record, plan, disclaimer_already_accepted) {
+        if found.severity == "error" {
+            fail fail_with(found.code, found.message)
+        }
+        warnings.push(found.clone())
+    }
+    let emulator_id = plan.emulator_id.trim()
+    PreparedInstall {
+        record: record_with_plan(record, plan),
+        plan: plan.clone(),
+        download: download_job_spec(record, plan),
+        warnings: warnings,
+        disclaimer_accepted: plan.disclaimer_accepted
+            || disclaimer_already_accepted,
+        dlc_method: parse_dlc_method(plan.dlc_method),
+        emulator: bluestar.core.emulator.EmulatorOption.parse(emulator_id),
+    }
+}
+
+// ── Persistencia byte-preserving ─────────────────────────────────────
+
+priv fn json_bool(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+priv fn json_opt_str(value: Option<str>) -> str {
+    match value {
+        .Some(text) => std.json.encode<str>(text)
+        .None => "null"
+    }
+}
+
+priv fn json_u64_list(ids: Vec<u64>) -> str {
+    let parts: Vec<str> = []
+    for id in ids {
+        parts.push("${id}")
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn json_str_list(items: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for item in items {
+        parts.push(std.json.encode<str>(item))
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn json_manifest_map(pairs: Vec<bluestar.storage.ManifestPair>) -> str {
+    if pairs.len() == 0 {
+        return "{}"
+    }
+    let lines: Vec<str> = ["{"]
+    for i in 0..pairs.len() {
+        let comma = if i + 1 < pairs.len() { "," } else { "" }
+        lines.push("    \"${pairs[i].depot_id}\": ${pairs[i].manifest_id}${comma}")
+    }
+    lines.push("  }")
+    std.text.join(lines, "\n")
+}
+
+/// Campos de `instance.json` que el plan pisa, como pares
+/// (clave, JSON crudo) para `replace_instance_field`. Todo lo
+/// demás del archivo (claves de depot, campos desconocidos,
+/// computados, formato) queda byte a byte. `updatedAt` solo si el
+/// host pasa timestamp; sin reloj acá adentro.
+pub fn instance_fields_for_plan(
+    prepared: PreparedInstall,
+    updated_at: Option<str>,
+) -> Vec<(str, str)> {
+    let record = prepared.record
+    let fields: Vec<(str, str)> = [
+        ("name", std.json.encode<str>(record.name)),
+        ("installPath", std.json.encode<str>(record.install_path)),
+        ("status", "0"),
+        ("emulatorEnabled", json_bool(record.emulator_enabled)),
+        ("emulatorId", json_opt_str(record.emulator_id)),
+        ("disableUpdateChecks", json_bool(record.disable_update_checks)),
+        ("forceInstallAllDlcs", json_bool(record.force_install_all_dlcs)),
+        ("activeBuildId", json_opt_str(record.active_build_id)),
+        ("activeBranch", json_opt_str(record.active_branch)),
+        ("installedManifestMap", json_manifest_map(record.installed_manifest_map)),
+        ("dlcUnlockerMethod", std.json.encode<str>(record.dlc_unlocker_method)),
+        (
+            "pendingCreateDesktopShortcut",
+            json_bool(record.pending_create_desktop_shortcut),
+        ),
+        (
+            "pendingCreateStartMenuShortcut",
+            json_bool(record.pending_create_start_menu_shortcut),
+        ),
+        (
+            "pendingCreateSteamShortcut",
+            json_bool(record.pending_create_steam_shortcut),
+        ),
+        (
+            "enableAdvancedBuildOptions",
+            json_bool(record.enable_advanced_build_options),
+        ),
+        ("unlockedDlcIds", json_u64_list(record.unlocked_dlc_ids)),
+        ("isBuildPinned", json_bool(record.is_build_pinned)),
+        (
+            "awaitingPostUpdateRedeploy",
+            json_bool(record.awaiting_post_update_redeploy),
+        ),
+        (
+            "pendingRedeployEmulatorId",
+            json_opt_str(record.pending_redeploy_emulator_id),
+        ),
+        (
+            "pendingRedeployDlcUnlocker",
+            json_bool(record.pending_redeploy_dlc_unlocker),
+        ),
+        (
+            "pendingRedeployFixLayerIds",
+            json_str_list(record.pending_redeploy_fix_layer_ids),
+        ),
+        (
+            "pendingRedeployGameFixId",
+            json_opt_str(record.pending_redeploy_game_fix_id),
+        ),
+        (
+            "customEmulatorUsername",
+            json_opt_str(record.custom_emulator_username),
+        ),
+        (
+            "customEmulatorSteamId",
+            json_opt_str(record.custom_emulator_steam_id),
+        ),
+    ]
+    if updated_at is .Some(timestamp) {
+        if timestamp.trim().len() > 0 {
+            fields.push(("updatedAt", std.json.encode<str>(timestamp.trim())))
+        }
+    }
+    move fields
+}
+
+/// Texto de `instance.json` con el plan aplicado, sin tocar disco
+/// (testeable y reutilizable por el host si ya leyó el archivo).
+pub fn instance_json_with_plan(
+    text: str,
+    prepared: PreparedInstall,
+    updated_at: Option<str>,
+) -> str fails { ApplyError } {
+    // Parseo previo: un archivo corrupto no se pisa a ciegas.
+    match (try bluestar.storage.parse_instance(text, .None)) {
+        .Ok(_) => {}
+        .Err(error) => fail fail_with(
+            "instance_json_invalid",
+            "instance.json cannot be parsed, refusing to patch it: ${error.message}",
+        )
+    }
+    let out = text.clone()
+    for field in instance_fields_for_plan(prepared, updated_at) {
+        match (try bluestar.storage.replace_instance_field(out, field.0, field.1)) {
+            .Ok(patched) => out = patched
+            .Err(error) => fail fail_with(
+                "instance_json_patch_failed",
+                "Could not patch field '${field.0}': ${error.message}",
+            )
+        }
+    }
+    move out
+}
+
+priv fn write_atomically(path: str, text: str) -> () needs { std.sys.Fs }
+fails { ApplyError } {
+    let tmp_path = "${path}.tmp"
+    match (try std.sys.write_text(tmp_path, text)) {
+        .Ok(_) => {}
+        .Err(error) => fail fail_with(
+            "instance_json_write_failed",
+            "Could not write '${tmp_path}': ${error}",
+        )
+    }
+    match (try std.sys.Fs.rename(tmp_path, path)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            match (try std.sys.Fs.remove(tmp_path)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            fail fail_with(
+                "instance_json_write_failed",
+                "Could not replace '${path}': ${error}",
+            )
+        }
+    }
+}
+
+/// Persiste el plan en `<app_data>/instances/<id>/instance.json`
+/// (tmp+rename) y devuelve el record re-leído del texto parcheado.
+/// Crear la carpeta de instalación también es parte de preparar
+/// (el job `install` actual ya lo hacía); si no se puede, falla
+/// antes de persistir para no dejar un plan encolado sin destino.
+pub fn persist_prepared(
+    app_data: str,
+    separator: str,
+    prepared: PreparedInstall,
+    updated_at: Option<str>,
+) -> bluestar.storage.GameInstanceRecord needs { std.sys.Fs }
+fails { ApplyError } {
+    if app_data.trim().len() == 0 {
+        fail fail_with("no_app_data", "No app data directory; cannot persist the install plan.")
+    }
+    if !safe_instance_id(prepared.record.id) {
+        fail fail_with(
+            "unsafe_instance_id",
+            "Instance id '${prepared.record.id}' is not safe for a storage path.",
+        )
+    }
+    match (try std.sys.Fs.make_dir_all(prepared.download.install_path)) {
+        .Ok(_) => {}
+        .Err(error) => fail fail_with(
+            "install_path_unwritable",
+            "Could not create install path '${prepared.download.install_path}': ${error}",
+        )
+    }
+    let path = "${app_data}${separator}instances${separator}${prepared.record.id}${separator}instance.json"
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: _ } => {
+            fail fail_with(
+                "instance_json_missing",
+                "Cannot read '${path}': ${kind}",
+            )
+        }
+        std.Malformed { .. } => fail fail_with(
+            "instance_json_invalid",
+            "'${path}' is not valid UTF-8; refusing to overwrite it.",
+        )
+    }
+    let patched = instance_json_with_plan(text, prepared, updated_at)?
+    write_atomically(path, patched)?
+    match (try bluestar.storage.parse_instance(patched, .None)) {
+        .Ok(record) => record
+        .Err(error) => fail fail_with(
+            "instance_json_invalid",
+            "Patched instance.json does not re-parse: ${error.message}",
+        )
+    }
+}
+
+priv fn safe_instance_id(id: str) -> bool {
+    if id.len() == 0 || id.len() > 80 {
+        return false
+    }
+    for i in 0..id.len() {
+        let byte = id.byte(i)
+        let ok = (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122) || byte == 45 || byte == 95
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Si el disclaimer quedó aceptado y settings todavía no lo
+/// tenía, devuelve el record de settings actualizado para que el
+/// host lo persista con `storage.persist_settings`; `None` si no
+/// hay nada que guardar. La aceptación no se pierde aunque la
+/// descarga falle después: el usuario ya la dio.
+pub fn settings_with_disclaimer(
+    settings: bluestar.storage.SettingsRecord,
+    prepared: PreparedInstall,
+) -> Option<bluestar.storage.SettingsRecord> {
+    if prepared.disclaimer_accepted
+        && plan_requires_disclaimer(prepared.plan)
+        && !settings.has_accepted_import_dlcs_disclaimer {
+        let updated = settings.clone()
+        updated.has_accepted_import_dlcs_disclaimer = true
+        return .Some(updated)
+    }
+    .None
+}
+
+// ── Conversión a configs del motor ───────────────────────────────────
+
+/// Parámetros del motor que el pump aporta (programa, secretos
+/// por referencia de archivo, timeouts). La clave de depot, si el
+/// host la tiene, viaja en la config del sidecar/FFI como hoy;
+/// este módulo nunca la loguea ni la copia a mensajes.
+pub struct EngineParams {
+    pub program: str
+    pub secret_dir: str
+    pub cdn_base: Option<str>
+    pub depot_key_hex: Option<str>
+    pub extra_env: Vec<str>
+    pub timeout_ms: u64
+    pub cancel_after_ms: u64
+    pub cancel_grace_ms: u64
+    pub max_downloads: u64
+}
+
+pub fn default_engine_params(program: str, secret_dir: str) -> EngineParams {
+    EngineParams {
+        program: program.clone(),
+        secret_dir: secret_dir.clone(),
+        cdn_base: .None,
+        depot_key_hex: .None,
+        extra_env: [],
+        timeout_ms: 0,
+        cancel_after_ms: 0,
+        cancel_grace_ms: 0,
+        max_downloads: 8,
+    }
+}
+
+/// Config sidecar para un depot de la spec. Ojo: rama y
+/// `manifest_id` no caben en `DepotSidecarConfig`; si
+/// `spec.requires_ffi`, el pump debe usar `ffi_config_for`
+/// o el pin se pierde (queda dicho en la spec, no en silencio).
+pub fn sidecar_config_for(
+    spec: DownloadJobSpec,
+    depot: DepotJob,
+    engine: EngineParams,
+) -> bluestar.downloads.depot_sidecar.DepotSidecarConfig {
+    bluestar.downloads.depot_sidecar.DepotSidecarConfig {
+        program: engine.program.clone(),
+        app_id: spec.app_id,
+        depot_id: depot.depot_id,
+        manifest_file: depot.manifest_file.clone(),
+        install_path: spec.install_path.clone(),
+        cdn_base: engine.cdn_base.clone(),
+        depot_key_hex: engine.depot_key_hex.clone(),
+        secret_dir: engine.secret_dir.clone(),
+        extra_env: engine.extra_env.clone(),
+        timeout_ms: engine.timeout_ms,
+        cancel_after_ms: engine.cancel_after_ms,
+        cancel_grace_ms: engine.cancel_grace_ms,
+        max_downloads: engine.max_downloads,
+    }
+}
+
+/// Config FFI para un depot: esta sí lleva rama y manifiesto.
+pub fn ffi_config_for(
+    spec: DownloadJobSpec,
+    depot: DepotJob,
+    engine: EngineParams,
+) -> bluestar.downloads.depot_ffi.DepotFfiConfig {
+    bluestar.downloads.depot_ffi.DepotFfiConfig {
+        app_id: spec.app_id,
+        depot_id: depot.depot_id,
+        branch: spec.branch.clone(),
+        manifest_id: depot.manifest_id,
+        manifest_file: depot.manifest_file.clone(),
+        install_path: spec.install_path.clone(),
+        cdn_base: engine.cdn_base.clone(),
+        depot_key_hex: engine.depot_key_hex.clone(),
+        branch_password: .None,
+        timeout_ms: engine.timeout_ms,
+        cancel_after_ms: engine.cancel_after_ms,
+        max_concurrent: engine.max_downloads,
+        validate: false,
+        delta: true,
+    }
+}
+
+// ── Post-pasos tras Ready ────────────────────────────────────────────
+
+/// Paso post-descarga, en orden de ejecución.
+@derive(Copy, Eq, Show)
+pub enum PostStepKind {
+    EmulatorDeploy
+    DlcImport
+    OnlineFix
+    ExtraFixes
+    ShortcutDesktop
+    ShortcutStartMenu
+    ShortcutSteam
+    Prerequisites
+    FinalizeRecord
+}
+
+pub fn PostStepKind.id(kind: PostStepKind) -> str {
+    match kind {
+        .EmulatorDeploy => "emulator_deploy"
+        .DlcImport => "dlc_import"
+        .OnlineFix => "online_fix"
+        .ExtraFixes => "extra_fixes"
+        .ShortcutDesktop => "shortcut_desktop"
+        .ShortcutStartMenu => "shortcut_start_menu"
+        .ShortcutSteam => "shortcut_steam"
+        .Prerequisites => "prerequisites"
+        .FinalizeRecord => "finalize_record"
+    }
+}
+
+/// Resultado de un paso. `status`: `done` | `skipped` (no pedido)
+/// | `failed` | `host_required` (efecto tipado para el host, no
+/// hecho todavía) | `partial` (algo quedó, algo no). `actions`
+/// son las líneas del servicio reutilizado, en orden.
+pub struct PostStepResult {
+    pub kind: PostStepKind
+    pub status: str
+    pub code: str
+    pub message: str
+    pub actions: Vec<str>
+}
+
+priv fn step_result(
+    kind: PostStepKind,
+    status: str,
+    code: str,
+    message: str,
+    actions: Vec<str>,
+) -> PostStepResult {
+    PostStepResult {
+        kind: kind,
+        status: status.clone(),
+        code: code.clone(),
+        message: message.clone(),
+        actions: actions.clone(),
+    }
+}
+
+priv fn step_skipped(kind: PostStepKind, message: str) -> PostStepResult {
+    step_result(kind, "skipped", "not_requested", message, [])
+}
+
+/// Efecto tipado que el host debe ejecutar porque no hay servicio
+/// en Blood todavía (online fix, fixes extra, instalador de
+/// prerrequisitos). Nunca se reporta como hecho.
+pub struct HostEffect {
+    pub kind: str
+    pub target: str
+    pub value: str
+    pub message: str
+}
+
+/// Todo lo que `run_post_steps` necesita del host como datos:
+/// payloads (vía AB los consigue), carpetas de shortcuts, raíz
+/// Steam, ejecutable detectado tras la descarga y prerrequisitos
+/// detectados. Vacío/`None` = no disponible, y el paso
+/// correspondiente falla o queda host_required, sin fingir.
+pub struct PostStepsContext {
+    pub separator: str
+    pub os: bluestar.platform.TargetOs
+    pub app_data: str
+    pub updated_at: Option<str>
+    pub emulator_payload: Vec<bluestar.services.emulator_dlc.PayloadFile>
+    pub dlc_payload64: Option<Vec<u8>>
+    pub dlc_payload32: Option<Vec<u8>>
+    pub shortcut_dirs: bluestar.services.host_desktop.ShortcutDirs
+    pub steam_root: Option<str>
+    pub game_exe_path: Option<str>
+    pub bluestar_launcher_path: Option<str>
+    pub launcher_exists: bool
+    pub icon_path: Option<str>
+    pub prerequisites: Vec<bluestar.launcher.prerequisites.PrerequisiteItem>
+    pub prereq_installer_paths: Vec<(str, str)>
+    pub prereq_consent_given: bool
+    pub dry_run: bool
+}
+
+pub fn default_post_context(
+    separator: str,
+    os: bluestar.platform.TargetOs,
+    app_data: str,
+) -> PostStepsContext {
+    PostStepsContext {
+        separator: separator.clone(),
+        os: os,
+        app_data: app_data.clone(),
+        updated_at: .None,
+        emulator_payload: [],
+        dlc_payload64: .None,
+        dlc_payload32: .None,
+        shortcut_dirs: bluestar.services.host_desktop.ShortcutDirs {
+            desktop: "",
+            start_menu: "",
+        },
+        steam_root: .None,
+        game_exe_path: .None,
+        bluestar_launcher_path: .None,
+        launcher_exists: false,
+        icon_path: .None,
+        prerequisites: [],
+        prereq_installer_paths: [],
+        prereq_consent_given: false,
+        dry_run: false,
+    }
+}
+
+/// Resultado completo de los post-pasos. `ok` solo si ningún paso
+/// quedó `failed`/`partial`/`host_required`. `record` es el
+/// record con los flags finales (persistido si el paso
+/// FinalizeRecord quedó done y no es dry-run).
+pub struct PostStepsOutcome {
+    pub ok: bool
+    pub steps: Vec<PostStepResult>
+    pub host_effects: Vec<HostEffect>
+    pub record: bluestar.storage.GameInstanceRecord
+    pub disclaimer: str
+}
+
+priv fn dlc_entries_for(
+    record: bluestar.storage.GameInstanceRecord,
+    plan: bluestar.gui.dialogs.InstallPlan,
+) -> Vec<bluestar.services.emulator_dlc.DlcEntry> {
+    let entries: Vec<bluestar.services.emulator_dlc.DlcEntry> = []
+    for dlc in record.dlcs {
+        entries.push(bluestar.services.emulator_dlc.DlcEntry {
+            app_id: dlc.app_id,
+            name: dlc.name.clone(),
+        })
+    }
+    for dlc_id in dedupe_u64(plan.dlc_ids) {
+        if find_dlc(record, dlc_id) is .None {
+            entries.push(bluestar.services.emulator_dlc.DlcEntry {
+                app_id: dlc_id,
+                name: "DLC ${dlc_id}",
+            })
+        }
+    }
+    move entries
+}
+
+priv fn dlc_request_for(
+    prepared: PreparedInstall,
+    context: PostStepsContext,
+) -> Option<bluestar.services.emulator_dlc.DlcInstallRequest> {
+    if prepared.dlc_method is .Some(method) {
+        return .Some(bluestar.services.emulator_dlc.DlcInstallRequest {
+            game_name: prepared.record.name.clone(),
+            app_id: prepared.record.app_id,
+            method: method,
+            dlcs: dlc_entries_for(prepared.record, prepared.plan),
+            unlocked_dlc_ids: .Some(dedupe_u64(prepared.plan.dlc_ids)),
+            force_install_all: prepared.plan.force_unlocker,
+            context_dlc: .None,
+            payload64: context.dlc_payload64.clone(),
+            payload32: context.dlc_payload32.clone(),
+            newline: if context.os is .Windows { "\r\n" } else { "\n" },
+        })
+    }
+    .None
+}
+
+priv fn emulator_step(
+    prepared: PreparedInstall,
+    context: PostStepsContext,
+    dlc_request: Option<bluestar.services.emulator_dlc.DlcInstallRequest>,
+) -> PostStepResult needs { std.sys.Fs } {
+    if prepared.emulator is .None {
+        if prepared.plan.online_fix_id.trim().len() > 0
+            && prepared.plan.emulator_id.trim()
+                == prepared.plan.online_fix_id.trim() {
+            return step_skipped(
+                .EmulatorDeploy,
+                "Online fix chosen instead of a ReFix emulator; see the online_fix step.",
+            )
+        }
+        return step_skipped(.EmulatorDeploy, "No emulator chosen.")
+    }
+    let option = match prepared.emulator {
+        .Some(value) => value
+        .None => bluestar.core.emulator.EmulatorOption.Valve
+    }
+    if context.emulator_payload.len() == 0 && !context.dry_run {
+        return step_result(
+            .EmulatorDeploy,
+            "failed",
+            "payload_unavailable",
+            "No ReFix suite payload tree for '${option.id()}' is available; nothing was deployed.",
+            [],
+        )
+    }
+    let user_name = match prepared.record.custom_emulator_username {
+        .Some(name) => if name.trim().len() > 0 {
+            name.trim().clone()
+        } else {
+            "Player"
+        }
+        .None => "Player"
+    }
+    let request = bluestar.services.emulator_dlc.EmulatorDeployRequest {
+        option: option,
+        payload: context.emulator_payload.clone(),
+        game_name: prepared.record.name.clone(),
+        real_app_id: prepared.record.app_id,
+        user_name: user_name,
+        // El paso DLC escribe la selección exacta después; acá no
+        // se deja el bypass abierto en "all".
+        dlc_bypass: false,
+    }
+    let before = bluestar.services.emulator_dlc.status(
+        context.separator,
+        prepared.download.install_path,
+        prepared.record.emulator_id,
+    )
+    // Si ya había emulador/DLC (reinstalación), la secuencia de
+    // switch preserva Import DLCs; en instalación fresca, deploy
+    // directo y el paso DLC corre después.
+    let switching = before.emulator_installed || before.dlc_installed
+    let deployed = if switching {
+        try bluestar.services.emulator_dlc.switch_emulator(
+            context.separator,
+            prepared.download.install_path,
+            request,
+            dlc_request,
+            context.dry_run,
+        )
+    } else {
+        try bluestar.services.emulator_dlc.deploy_emulator(
+            context.separator,
+            prepared.download.install_path,
+            request,
+            context.dry_run,
+        )
+    }
+    match deployed {
+        .Ok(outcome) => {
+            let actions = outcome.actions.clone()
+            for entry in outcome.excluded {
+                actions.push("excluded:${entry}")
+            }
+            for entry in outcome.sanitized {
+                actions.push("sanitized:${entry}")
+            }
+            step_result(
+                .EmulatorDeploy,
+                "done",
+                "ok",
+                "Emulator '${option.id()}' deployed.",
+                actions,
+            )
+        }
+        .Err(error) => step_result(
+            .EmulatorDeploy,
+            "failed",
+            error.code,
+            "Emulator deploy failed: ${error.message}",
+            [],
+        )
+    }
+}
+
+priv fn dlc_step(
+    prepared: PreparedInstall,
+    context: PostStepsContext,
+    dlc_request: Option<bluestar.services.emulator_dlc.DlcInstallRequest>,
+) -> PostStepResult needs { std.sys.Fs } {
+    if !plan_wants_dlc_import(prepared.plan) {
+        return step_skipped(.DlcImport, "Import DLCs not requested.")
+    }
+    let gate = bluestar.core.dlc.DisclaimerGate.new(prepared.disclaimer_accepted)
+    if gate.needs_acceptance() {
+        return step_result(
+            .DlcImport,
+            "failed",
+            "disclaimer_required",
+            "Import DLCs disclaimer was not accepted; nothing was imported. ${bluestar.core.dlc.CLI_DISCLAIMER}",
+            [],
+        )
+    }
+    if dlc_request is .None {
+        return step_result(
+            .DlcImport,
+            "failed",
+            "unknown_dlc_method",
+            "Import DLCs was forced but no Smoke/Cream method was chosen.",
+            [],
+        )
+    }
+    let request = match dlc_request {
+        .Some(value) => value
+        .None => return step_skipped(.DlcImport, "Import DLCs not requested.")
+    }
+    let status = bluestar.services.emulator_dlc.status(
+        context.separator,
+        prepared.download.install_path,
+        prepared.record.emulator_id,
+    )
+    let ini_path = request.method is .Smoke && status.refix_ini_paths.len() > 0
+    let payload_available = request.payload64 is .Some(_)
+        || request.payload32 is .Some(_)
+    if !ini_path && !payload_available && !context.dry_run {
+        return step_result(
+            .DlcImport,
+            "failed",
+            "payload_unavailable",
+            "No Smoke/Cream payload DLL is available and there is no ReFix.ini for the ini path; nothing was imported. ${bluestar.core.dlc.CLI_DISCLAIMER}",
+            [],
+        )
+    }
+    match (try bluestar.services.emulator_dlc.install_dlc(
+        context.separator,
+        prepared.download.install_path,
+        request,
+        context.dry_run,
+    )) {
+        .Ok(outcome) => {
+            let missing_payload = false
+            for action in outcome.actions {
+                if action.starts_with("payload-missing:") {
+                    missing_payload = true
+                }
+            }
+            if missing_payload {
+                return step_result(
+                    .DlcImport,
+                    "partial",
+                    "payload_missing",
+                    "Import DLCs configs were written but a payload DLL is missing, so the unlocker is not fully deployed. ${bluestar.core.dlc.CLI_DISCLAIMER}",
+                    outcome.actions,
+                )
+            }
+            step_result(
+                .DlcImport,
+                "done",
+                "ok",
+                "Import DLCs installed (${request.method.stored_name()}). ${bluestar.core.dlc.CLI_DISCLAIMER}",
+                outcome.actions,
+            )
+        }
+        .Err(error) => step_result(
+            .DlcImport,
+            "failed",
+            error.code,
+            "Import DLCs failed: ${error.message} ${bluestar.core.dlc.CLI_DISCLAIMER}",
+            [],
+        )
+    }
+}
+
+priv fn shortcut_exe(
+    prepared: PreparedInstall,
+    context: PostStepsContext,
+) -> Option<str> needs { std.sys.Fs } {
+    if context.game_exe_path is .Some(exe) {
+        if exe.trim().len() > 0 {
+            return .Some(exe.trim().clone())
+        }
+    }
+    if prepared.record.executable_path is .Some(exe) {
+        if exe.trim().len() > 0 {
+            return .Some(exe.trim().clone())
+        }
+    }
+    let found = bluestar.services.shortcuts.find_game_executables(
+        prepared.download.install_path,
+        prepared.record.name,
+    )
+    if found.len() > 0 {
+        return .Some(found[0].clone())
+    }
+    .None
+}
+
+priv fn desktop_shortcut_step(
+    prepared: PreparedInstall,
+    context: PostStepsContext,
+    kind: PostStepKind,
+    wanted: bool,
+    destination: str,
+) -> PostStepResult needs { std.sys.Fs } {
+    if !wanted {
+        return step_skipped(kind, "Shortcut not requested.")
+    }
+    if context.dry_run {
+        return step_result(
+            kind,
+            "done",
+            "dry_run",
+            "[dry-run] Would create the ${destination} shortcut.",
+            [],
+        )
+    }
+    let exe = match shortcut_exe(prepared, context) {
+        .Some(value) => value
+        .None => return step_result(
+            kind,
+            "failed",
+            "exe_not_found",
+            "No game executable found under '${prepared.download.install_path}'; ${destination} shortcut not created.",
+            [],
+        )
+    }
+    let outcome = bluestar.services.host_desktop.create_shortcut(
+        context.os,
+        destination,
+        context.shortcut_dirs,
+        prepared.record.name,
+        exe,
+        [],
+        prepared.download.install_path,
+        context.icon_path ?? "",
+    )
+    if outcome.created {
+        step_result(
+            kind,
+            "done",
+            "ok",
+            "Shortcut created: ${outcome.path}",
+            ["create:${outcome.path}"],
+        )
+    } else {
+        step_result(
+            kind,
+            "failed",
+            if outcome.code.len() > 0 { outcome.code } else { "shortcut_failed" },
+            outcome.message,
+            [],
+        )
+    }
+}
+
+priv fn steam_shortcut_step(
+    prepared: PreparedInstall,
+    context: PostStepsContext,
+) -> PostStepResult needs { std.sys.Fs } {
+    if !prepared.plan.shortcut_steam {
+        return step_skipped(.ShortcutSteam, "Steam shortcut not requested.")
+    }
+    if context.dry_run {
+        return step_result(
+            .ShortcutSteam,
+            "done",
+            "dry_run",
+            "[dry-run] Would add the Steam shortcut.",
+            [],
+        )
+    }
+    let exe = match shortcut_exe(prepared, context) {
+        .Some(value) => value
+        .None => return step_result(
+            .ShortcutSteam,
+            "failed",
+            "exe_not_found",
+            "No game executable found under '${prepared.download.install_path}'; Steam shortcut not created.",
+            [],
+        )
+    }
+    let steam_name = bluestar.services.shortcuts.clean_steam_name(
+        prepared.record.name,
+    )
+    let target = bluestar.services.shortcuts.resolve_target(
+        exe,
+        steam_name,
+        prepared.record.launch_arguments,
+        .Some(prepared.record.id.clone()),
+        context.bluestar_launcher_path,
+        context.launcher_exists,
+    )
+    let icon_candidate: Option<str> = match context.icon_path {
+        .Some(path) => .Some(path.clone())
+        .None => prepared.record.custom_icon_path.clone()
+    }
+    let icon = bluestar.services.shortcuts.ensure_ico_path(icon_candidate)
+    let spec = bluestar.services.shortcuts.spec_from_target(
+        prepared.record.name,
+        target,
+        icon,
+        exe,
+    )
+    let result = bluestar.services.shortcuts.add_steam_shortcuts(
+        context.steam_root,
+        spec,
+        false,
+    )
+    let actions: Vec<str> = []
+    for profile in result.profiles {
+        if profile.error is .Some(error) {
+            actions.push("profile:${profile.profile_id}:failed:${error.code}")
+        } else {
+            actions.push("profile:${profile.profile_id}:updated")
+        }
+    }
+    if result.success && result.updated_profiles >= result.profiles.len() {
+        step_result(.ShortcutSteam, "done", "ok", result.message, actions)
+    } else if result.success {
+        step_result(
+            .ShortcutSteam,
+            "partial",
+            "partial",
+            result.message,
+            actions,
+        )
+    } else {
+        step_result(
+            .ShortcutSteam,
+            "failed",
+            match result.error {
+                .Some(error) => error.code.clone()
+                .None => "shortcut_failed"
+            },
+            result.message,
+            actions,
+        )
+    }
+}
+
+priv fn prerequisites_step(
+    prepared: PreparedInstall,
+    context: PostStepsContext,
+    mut host_effects: Vec<HostEffect>,
+) -> PostStepResult {
+    if !prepared.plan.install_prereqs {
+        return step_skipped(.Prerequisites, "Prerequisites not requested.")
+    }
+    if context.prerequisites.len() == 0 {
+        return step_result(
+            .Prerequisites,
+            "host_required",
+            "prereq_scan_required",
+            "Prerequisites were requested but no detection results were supplied; the host must scan the install path first.",
+            [],
+        )
+    }
+    let actions: Vec<str> = []
+    let pending: u64 = 0
+    let blocked: u64 = 0
+    for item in context.prerequisites {
+        let installer_path: Option<str> = .None
+        for pair in context.prereq_installer_paths {
+            if pair.0 == item.id {
+                installer_path = .Some(pair.1.clone())
+            }
+        }
+        let decision = bluestar.launcher.prerequisites.install_plan(
+            item,
+            installer_path,
+            context.prereq_consent_given,
+        )
+        actions.push("${item.id}:${decision.action}")
+        match decision.action {
+            "already_installed" => {}
+            "blocked_no_consent" => blocked += 1
+            "run_installer" | "run_interactive" => {
+                pending += 1
+                host_effects.push(HostEffect {
+                    kind: "install_prerequisite",
+                    target: prepared.record.id.clone(),
+                    value: item.id.clone(),
+                    message: "Run '${decision.exe_name}' ${decision.arguments} for prerequisite '${item.name}', then report the exit code (success codes per launcher.prerequisites.install_exit_is_success).",
+                })
+            }
+            _ => {
+                pending += 1
+                host_effects.push(HostEffect {
+                    kind: "install_prerequisite",
+                    target: prepared.record.id.clone(),
+                    value: item.id.clone(),
+                    message: "Prerequisite '${item.name}' is ${decision.action}; the host must obtain its installer before it can run.",
+                })
+            }
+        }
+    }
+    if blocked > 0 {
+        return step_result(
+            .Prerequisites,
+            "partial",
+            "blocked_no_consent",
+            "${blocked} prerequisite(s) need explicit consent before their installer can run; ${pending} more are pending host execution.",
+            actions,
+        )
+    }
+    if pending > 0 {
+        return step_result(
+            .Prerequisites,
+            "host_required",
+            "prereq_installer_host_required",
+            "${pending} prerequisite installer(s) must be run by the host; none was executed here.",
+            actions,
+        )
+    }
+    step_result(
+        .Prerequisites,
+        "done",
+        "ok",
+        "All detected prerequisites are already installed.",
+        actions,
+    )
+}
+
+priv fn step_done(steps: Vec<PostStepResult>, kind: PostStepKind) -> bool {
+    for step in steps {
+        if step.kind == kind {
+            return step.status == "done"
+        }
+    }
+    false
+}
+
+priv fn step_status(steps: Vec<PostStepResult>, kind: PostStepKind) -> str {
+    for step in steps {
+        if step.kind == kind {
+            return step.status.clone()
+        }
+    }
+    "skipped"
+}
+
+/// Record con los flags finales según lo que realmente quedó
+/// hecho: pendientes de shortcut se limpian solo si se crearon,
+/// `dlcUnlockerInstalled` solo si Import DLCs quedó done, el
+/// redeploy pendiente se limpia solo si emulador+DLC quedaron
+/// done (o no se pidieron). Lo que falló sigue pendiente para un
+/// reintento, no se borra la intención.
+pub fn record_after_post_steps(
+    prepared: PreparedInstall,
+    steps: Vec<PostStepResult>,
+) -> bluestar.storage.GameInstanceRecord {
+    let record = prepared.record.clone()
+    if step_done(steps, .DlcImport) {
+        record.dlc_unlocker_installed = true
+    }
+    if step_done(steps, .ShortcutDesktop) {
+        record.pending_create_desktop_shortcut = false
+    }
+    if step_done(steps, .ShortcutStartMenu) {
+        record.pending_create_start_menu_shortcut = false
+    }
+    if step_done(steps, .ShortcutSteam) {
+        record.pending_create_steam_shortcut = false
+    }
+    let emulator_settled = step_status(steps, .EmulatorDeploy) == "done"
+        || step_status(steps, .EmulatorDeploy) == "skipped"
+    let dlc_settled = step_status(steps, .DlcImport) == "done"
+        || step_status(steps, .DlcImport) == "skipped"
+    if emulator_settled && dlc_settled {
+        record.awaiting_post_update_redeploy = false
+        record.pending_redeploy_emulator_id = .None
+        record.pending_redeploy_dlc_unlocker = false
+    }
+    if step_done(steps, .OnlineFix) {
+        record.pending_redeploy_game_fix_id = .None
+    }
+    if step_done(steps, .ExtraFixes) {
+        record.pending_redeploy_fix_layer_ids = []
+    }
+    move record
+}
+
+priv fn finalize_fields(
+    record: bluestar.storage.GameInstanceRecord,
+    updated_at: Option<str>,
+) -> Vec<(str, str)> {
+    let fields: Vec<(str, str)> = [
+        ("dlcUnlockerInstalled", json_bool(record.dlc_unlocker_installed)),
+        ("dlcUnlockerMethod", std.json.encode<str>(record.dlc_unlocker_method)),
+        (
+            "pendingCreateDesktopShortcut",
+            json_bool(record.pending_create_desktop_shortcut),
+        ),
+        (
+            "pendingCreateStartMenuShortcut",
+            json_bool(record.pending_create_start_menu_shortcut),
+        ),
+        (
+            "pendingCreateSteamShortcut",
+            json_bool(record.pending_create_steam_shortcut),
+        ),
+        (
+            "awaitingPostUpdateRedeploy",
+            json_bool(record.awaiting_post_update_redeploy),
+        ),
+        (
+            "pendingRedeployEmulatorId",
+            json_opt_str(record.pending_redeploy_emulator_id),
+        ),
+        (
+            "pendingRedeployDlcUnlocker",
+            json_bool(record.pending_redeploy_dlc_unlocker),
+        ),
+        (
+            "pendingRedeployFixLayerIds",
+            json_str_list(record.pending_redeploy_fix_layer_ids),
+        ),
+        (
+            "pendingRedeployGameFixId",
+            json_opt_str(record.pending_redeploy_game_fix_id),
+        ),
+    ]
+    if updated_at is .Some(timestamp) {
+        if timestamp.trim().len() > 0 {
+            fields.push(("updatedAt", std.json.encode<str>(timestamp.trim())))
+        }
+    }
+    move fields
+}
+
+priv fn finalize_step(
+    prepared: PreparedInstall,
+    context: PostStepsContext,
+    steps_so_far: Vec<PostStepResult>,
+) -> (PostStepResult, bluestar.storage.GameInstanceRecord) needs { std.sys.Fs } {
+    let record = record_after_post_steps(prepared, steps_so_far)
+    if context.dry_run {
+        return (
+            step_result(
+                .FinalizeRecord,
+                "done",
+                "dry_run",
+                "[dry-run] Would persist the final instance flags.",
+                [],
+            ),
+            record,
+        )
+    }
+    if context.app_data.trim().len() == 0 || !safe_instance_id(record.id) {
+        return (
+            step_result(
+                .FinalizeRecord,
+                "failed",
+                "no_app_data",
+                "Post-steps ran but the final instance flags could not be persisted (no app data or unsafe instance id).",
+                [],
+            ),
+            record,
+        )
+    }
+    let path = "${context.app_data}${context.separator}instances${context.separator}${record.id}${context.separator}instance.json"
+    let read: Option<str> = try { std.sys.Fs.read_text(path)? }
+    let text = match read {
+        .Some(value) => value.clone()
+        .None => return (
+            step_result(
+                .FinalizeRecord,
+                "failed",
+                "instance_json_missing",
+                "Post-steps ran but '${path}' could not be read to persist the final flags.",
+                [],
+            ),
+            record,
+        )
+    }
+    let out = text.clone()
+    for field in finalize_fields(record, context.updated_at) {
+        match (try bluestar.storage.replace_instance_field(out, field.0, field.1)) {
+            .Ok(patched) => out = patched
+            .Err(error) => return (
+                step_result(
+                    .FinalizeRecord,
+                    "failed",
+                    "instance_json_patch_failed",
+                    "Could not patch field '${field.0}': ${error.message}",
+                    [],
+                ),
+                record,
+            )
+        }
+    }
+    match (try write_atomically(path, out)) {
+        .Ok(_) => (
+            step_result(
+                .FinalizeRecord,
+                "done",
+                "ok",
+                "Final instance flags persisted.",
+                [],
+            ),
+            record,
+        )
+        .Err(error) => (
+            step_result(.FinalizeRecord, "failed", error.code, error.message, []),
+            record,
+        )
+    }
+}
+
+/// Ejecuta los post-pasos tras Ready, en orden: emulador, Import
+/// DLCs, online fix, fixes extra, shortcuts desktop/start-menu/
+/// Steam, prerrequisitos y persistencia final. Un paso que falla
+/// no frena los independientes; el resultado dice exactamente
+/// qué quedó hecho, qué no y qué debe hacer el host.
+pub fn run_post_steps(
+    prepared: PreparedInstall,
+    context: PostStepsContext,
+) -> PostStepsOutcome needs { std.sys.Fs } {
+    let steps: Vec<PostStepResult> = []
+    let host_effects: Vec<HostEffect> = []
+    let dlc_request = dlc_request_for(prepared, context)
+
+    steps.push(emulator_step(prepared, context, dlc_request))
+    steps.push(dlc_step(prepared, context, dlc_request))
+
+    if prepared.plan.online_fix_id.trim().len() > 0 {
+        host_effects.push(HostEffect {
+            kind: "apply_online_fix",
+            target: prepared.record.id.clone(),
+            value: prepared.plan.online_fix_id.trim().clone(),
+            message: "Apply the game-specific online fix '${prepared.plan.online_fix_id.trim()}' to '${prepared.download.install_path}'; no Blood service deploys it yet.",
+        })
+        steps.push(step_result(
+            .OnlineFix,
+            "host_required",
+            "online_fix_host_required",
+            "Online fix '${prepared.plan.online_fix_id.trim()}' must be applied by the host; it was not applied here.",
+            [],
+        ))
+    } else {
+        steps.push(step_skipped(.OnlineFix, "No online fix chosen."))
+    }
+
+    if prepared.plan.extra_fix_ids.len() > 0 {
+        for fix_id in prepared.plan.extra_fix_ids {
+            host_effects.push(HostEffect {
+                kind: "apply_extra_fix",
+                target: prepared.record.id.clone(),
+                value: fix_id.clone(),
+                message: "Apply extra fix '${fix_id}' to '${prepared.download.install_path}'; no Blood service deploys fix layers yet.",
+            })
+        }
+        steps.push(step_result(
+            .ExtraFixes,
+            "host_required",
+            "extra_fixes_host_required",
+            "${prepared.plan.extra_fix_ids.len()} extra fix(es) must be applied by the host; none was applied here.",
+            [],
+        ))
+    } else {
+        steps.push(step_skipped(.ExtraFixes, "No extra fixes chosen."))
+    }
+
+    steps.push(desktop_shortcut_step(
+        prepared,
+        context,
+        .ShortcutDesktop,
+        prepared.plan.shortcut_desktop,
+        "desktop",
+    ))
+    steps.push(desktop_shortcut_step(
+        prepared,
+        context,
+        .ShortcutStartMenu,
+        prepared.plan.shortcut_start_menu,
+        "start_menu",
+    ))
+    steps.push(steam_shortcut_step(prepared, context))
+    steps.push(prerequisites_step(prepared, context, mut host_effects))
+
+    let (finalize, record) = finalize_step(prepared, context, steps)
+    steps.push(finalize)
+
+    let ok = true
+    for step in steps {
+        if step.status == "failed" || step.status == "partial"
+            || step.status == "host_required" {
+            ok = false
+        }
+    }
+    PostStepsOutcome {
+        ok: ok,
+        steps: steps,
+        host_effects: host_effects,
+        record: record,
+        disclaimer: bluestar.core.dlc.CLI_DISCLAIMER,
+    }
+}
+
+/// Resumen de una línea para notice/log del host, sin secretos:
+/// qué quedó hecho y qué no, por id de paso.
+pub fn outcome_summary(outcome: PostStepsOutcome) -> str {
+    let done: Vec<str> = []
+    let pending: Vec<str> = []
+    for step in outcome.steps {
+        if step.status == "done" {
+            done.push(step.kind.id())
+        } else if step.status != "skipped" {
+            pending.push("${step.kind.id()}:${step.status}")
+        }
+    }
+    if pending.len() == 0 {
+        return "Install post-steps done: ${std.text.join(done, ", ")}."
+    }
+    "Install post-steps partial. Done: ${std.text.join(done, ", ")}. Pending: ${std.text.join(pending, ", ")}."
+}
+
+// ── Tests ────────────────────────────────────────────────────────────
+
+priv fn fixture_depot(depot_id: u64, manifest_id: u64) -> bluestar.storage.DepotRecord {
+    bluestar.storage.DepotRecord {
+        depot_id: depot_id,
+        manifest_id: manifest_id,
+        size_bytes: 1000,
+        download_size_bytes: 400,
+        depot_key_present: false,
+        name: .Some("Depot ${depot_id}"),
+        is_shared_depot: false,
+        category: "",
+        platform: "windows",
+        architecture: .None,
+        is_downloaded: false,
+        is_recommended: true,
+        steam_db_name: .None,
+    }
+}
+
+priv fn fixture_record() -> bluestar.storage.GameInstanceRecord {
+    let record = bluestar.storage.empty_instance()
+    record.id = "11111111-2222-3333-4444-555555555555"
+    record.name = "Fixture Game"
+    record.app_id = 999000
+    record.install_path = "/games/old"
+    record.depots = [fixture_depot(999001, 111), fixture_depot(999002, 222)]
+    record.dlcs = [
+        bluestar.storage.DlcRecord {
+            app_id: 999010,
+            name: "DLC One",
+            depots: [fixture_depot(999011, 333)],
+            is_installed: false,
+            category: "",
+            platform: "windows",
+            architecture: .None,
+        },
+    ]
+    move record
+}
+
+priv fn fixture_plan() -> bluestar.gui.dialogs.InstallPlan {
+    bluestar.gui.dialogs.InstallPlan {
+        target: "11111111-2222-3333-4444-555555555555",
+        game_name: "Fixture Game",
+        install_path: "/games/fixture",
+        emulator_id: "refix_goldberg",
+        depot_ids: [999001],
+        dlc_ids: [999010],
+        dlc_method: "smoke",
+        force_unlocker: false,
+        disclaimer_accepted: true,
+        version_mode: "custom",
+        branch: "beta",
+        build_id: "4242",
+        manifest_map: [
+            bluestar.gui.dialogs.ManifestInput {
+                depot_id: 999001,
+                manifest_id: "987654321",
+                path: "",
+            },
+        ],
+        username: "Valen",
+        steam_id: "76561198000000000",
+        shortcut_desktop: true,
+        shortcut_start_menu: true,
+        shortcut_steam: true,
+        install_prereqs: true,
+        online_fix_id: "",
+        extra_fix_ids: [],
+        pin_build: true,
+        disable_update_checks: true,
+    }
+}
+
+priv fn read_or_missing(path: str) -> str needs { std.sys.Fs } {
+    let read: Option<str> = try { std.sys.Fs.read_text(path)? }
+    read ?? "<missing>"
+}
+
+priv fn status_of(outcome: PostStepsOutcome, kind: PostStepKind) -> str {
+    for step in outcome.steps {
+        if step.kind == kind {
+            return step.status.clone()
+        }
+    }
+    "<absent>"
+}
+
+test "prepare builds download spec with dlc depots and pinned manifest" {
+    let prepared = prepare_install(fixture_record(), fixture_plan(), false)?
+    assert prepared.warnings.len() == 0
+    assert prepared.download.depots.len() == 2
+    assert prepared.download.depots[0].depot_id == 999001
+    assert !prepared.download.depots[0].is_dlc_depot
+    assert prepared.download.depots[0].manifest_id == .Some(987654321)
+    assert prepared.download.depots[1].depot_id == 999011
+    assert prepared.download.depots[1].is_dlc_depot
+    assert prepared.download.depots[1].manifest_id == .Some(333)
+    assert prepared.download.branch == "beta"
+    assert prepared.download.build_id == "4242"
+    assert prepared.download.pin_build
+    // Rama no pública + manifiesto pineado: el sidecar no los lleva.
+    assert prepared.download.requires_ffi
+    assert prepared.record.install_path == "/games/fixture"
+    assert prepared.record.status_code == 0
+    assert prepared.record.emulator_enabled
+    assert prepared.record.emulator_id == .Some("refix_goldberg")
+    assert prepared.record.unlocked_dlc_ids == [999010]
+    // Método normalizado al nombre guardado, no "smoke" crudo.
+    assert prepared.record.dlc_unlocker_method == "SmokeAPI"
+    assert prepared.record.active_branch == .Some("beta")
+    assert prepared.record.active_build_id == .Some("4242")
+    assert prepared.record.is_build_pinned
+    assert prepared.record.disable_update_checks
+    assert prepared.record.custom_emulator_username == .Some("Valen")
+    assert prepared.record.custom_emulator_steam_id
+        == .Some("76561198000000000")
+    assert prepared.record.pending_create_steam_shortcut
+    assert prepared.record.awaiting_post_update_redeploy
+    assert prepared.record.pending_redeploy_dlc_unlocker
+    // La intención no marca nada como descargado/instalado.
+    assert !prepared.record.depots[0].is_downloaded
+    assert !prepared.record.dlcs[0].is_installed
+    assert !prepared.record.dlc_unlocker_installed
+}
+
+test "validation gates disclaimer, emulator, path and depots" {
+    let no_disclaimer = fixture_plan()
+    no_disclaimer.disclaimer_accepted = false
+    let refused = try prepare_install(fixture_record(), no_disclaimer, false)
+    assert refused is .Err(_)
+    if refused is .Err(error) {
+        assert error.code == "disclaimer_required"
+        assert error.message.contains("Import DLCs")
+    }
+    // Aceptación previa en settings alcanza.
+    let accepted = prepare_install(fixture_record(), no_disclaimer, true)?
+    assert accepted.disclaimer_accepted
+
+    let bad_emulator = fixture_plan()
+    bad_emulator.emulator_id = "refix_nope"
+    let refused_emulator = try prepare_install(fixture_record(), bad_emulator, false)
+    if refused_emulator is .Err(error) {
+        assert error.code == "unknown_emulator"
+    } else {
+        assert false
+    }
+    // El online fix como "emulador" elegido no es desconocido.
+    let online_fix = fixture_plan()
+    online_fix.emulator_id = "online_fix_x"
+    online_fix.online_fix_id = "online_fix_x"
+    let prepared_fix = prepare_install(fixture_record(), online_fix, false)?
+    assert prepared_fix.emulator is .None
+    assert prepared_fix.record.pending_redeploy_game_fix_id
+        == .Some("online_fix_x")
+
+    let unsafe = fixture_plan()
+    unsafe.install_path = "/games/../etc"
+    let refused_path = try prepare_install(fixture_record(), unsafe, false)
+    if refused_path is .Err(error) {
+        assert error.code == "unsafe_install_path"
+    } else {
+        assert false
+    }
+
+    let empty = fixture_plan()
+    empty.depot_ids = []
+    empty.dlc_ids = []
+    empty.dlc_method = ""
+    let refused_empty = try prepare_install(fixture_record(), empty, false)
+    if refused_empty is .Err(error) {
+        assert error.code == "no_depots"
+    } else {
+        assert false
+    }
+
+    // Depot no resuelto: warning, no bloqueo.
+    let unknown = fixture_plan()
+    unknown.depot_ids = [424242]
+    let prepared_unknown = prepare_install(fixture_record(), unknown, false)?
+    // unknown_depot + manifest_for_unselected_depot (el manifiesto
+    // del plan apuntaba al depot base que ya no está elegido).
+    assert prepared_unknown.warnings.len() == 2
+    assert prepared_unknown.warnings[0].code == "unknown_depot"
+    assert !prepared_unknown.download.depots[0].known_in_record
+}
+
+test "persist patches instance.json byte-preserving" {
+    provide { std.sys.MemFs } {
+        let record = bluestar.storage.parse_instance(
+            bluestar.storage.fixtures.PENDING_INSTANCE_JSON,
+            .None,
+        )?
+        let plan = fixture_plan()
+        plan.target = record.id.clone()
+        plan.dlc_method = "cream"
+        let prepared = prepare_install(record, plan, false)?
+        let dir = "/appdata/instances/${record.id}"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(
+            "${dir}/instance.json",
+            bluestar.storage.fixtures.PENDING_INSTANCE_JSON,
+        )?
+        let saved = persist_prepared(
+            "/appdata",
+            "/",
+            prepared,
+            .Some("2027-01-01T00:00:00+00:00"),
+        )?
+        assert saved.install_path == "/games/fixture"
+        assert saved.status_code == 0
+        assert saved.dlc_unlocker_method == "CreamAPI"
+        assert saved.unlocked_dlc_ids == [999010]
+        assert saved.custom_emulator_username == .Some("Valen")
+        assert saved.is_build_pinned
+        assert saved.disable_update_checks
+        assert saved.pending_create_desktop_shortcut
+        let text = read_or_missing("${dir}/instance.json")
+        // Campos computados/desconocidos del fixture intactos.
+        assert text.contains("\"headerImageUrl\"")
+        assert text.contains("capsule_616x353.jpg")
+        assert text.contains("\"installedManifestMap\": {\n    \"999001\": 987654321\n  }")
+        assert text.contains("\"updatedAt\": \"2027-01-01T00:00:00+00:00\"")
+        // Carpeta de instalación creada al preparar.
+        assert read_or_missing("/games/fixture/.probe") == "<missing>"
+        let settings = bluestar.storage.default_settings()
+        let updated = settings_with_disclaimer(settings, prepared)
+        assert updated is .Some(_)
+        if updated is .Some(value) {
+            assert value.has_accepted_import_dlcs_disclaimer
+        }
+    }
+}
+
+test "post steps deploy emulator, import dlcs, shortcuts and finalize" {
+    provide { std.sys.MemFs } {
+        let prepared = prepare_install(fixture_record(), fixture_plan(), false)?
+        let dir = "/appdata/instances/${prepared.record.id}"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(
+            "${dir}/instance.json",
+            "{\"id\":\"${prepared.record.id}\",\"name\":\"Fixture Game\",\"installPath\":\"/games/old\",\"status\":0}",
+        )?
+        persist_prepared("/appdata", "/", prepared, .None)?
+        std.sys.write_text("/games/fixture/Game.exe", "GAME")?
+        std.sys.write_text("/games/fixture/steam_api64.dll", "ORIGINAL64")?
+        std.sys.Fs.make_dir_all("/steam/userdata/123/config")?
+
+        let context = default_post_context("/", .Linux, "/appdata")
+        context.emulator_payload = [
+            bluestar.services.emulator_dlc.PayloadFile {
+                relative_path: "steam_api64.dll",
+                bytes: std.bytes.of_str("REFIX64"),
+            },
+        ]
+        context.dlc_payload64 = .Some(std.bytes.of_str("SMOKE64"))
+        context.shortcut_dirs = bluestar.services.host_desktop.ShortcutDirs {
+            desktop: "/home/fixture/Desktop",
+            start_menu: "/home/fixture/.local/share/applications",
+        }
+        context.steam_root = .Some("/steam")
+        context.game_exe_path = .Some("/games/fixture/Game.exe")
+        context.prerequisites = [
+            bluestar.launcher.prerequisites.PrerequisiteItem {
+                id: "vc_runtime",
+                name: "VC Runtime",
+                category: "Runtime",
+                description: .None,
+                status: "InstalledInSystem",
+                local_installer_path: .None,
+                download_url: .None,
+                silent_arguments: "",
+                is_essential: true,
+                is_recognized: true,
+                requires_explicit_consent: false,
+            },
+        ]
+        let outcome = run_post_steps(prepared, context)
+        assert outcome.ok
+        assert outcome.host_effects.len() == 0
+        let order: Vec<str> = []
+        for step in outcome.steps {
+            order.push(step.kind.id())
+        }
+        assert order == [
+            "emulator_deploy", "dlc_import", "online_fix", "extra_fixes",
+            "shortcut_desktop", "shortcut_start_menu", "shortcut_steam",
+            "prerequisites", "finalize_record",
+        ]
+        // Emulador desplegado; Smoke tomó la vía ini (sin cream_api.ini).
+        assert read_or_missing("/games/fixture/steam_api64.dll") == "REFIX64"
+        assert read_or_missing("/games/fixture/steam_api64_original.dll")
+            == "ORIGINAL64"
+        let ini = read_or_missing("/games/fixture/ReFix.ini")
+        assert ini.contains("BypassLicenseCheck = true")
+        assert ini.contains("DLCs = 999010")
+        assert read_or_missing("/games/fixture/cream_api.ini") == "<missing>"
+        // Las rutas salen de las acciones de cada paso (el stem lo
+        // decide host_desktop, no este test).
+        let desktop_path = outcome.steps[4].actions[0][7..outcome.steps[4].actions[0].len()].clone()
+        let start_menu_path = outcome.steps[5].actions[0][7..outcome.steps[5].actions[0].len()].clone()
+        assert desktop_path.starts_with("/home/fixture/Desktop/")
+        assert start_menu_path.starts_with(
+            "/home/fixture/.local/share/applications/",
+        )
+        assert read_or_missing(desktop_path)
+            .contains("Exec=/games/fixture/Game.exe")
+        assert read_or_missing(start_menu_path).contains("[Desktop Entry]")
+        // shortcuts.vdf es binario: se verifica por bytes, no texto.
+        let vdf_bytes: Option<Vec<u8>> = try {
+            std.sys.Fs.read("/steam/userdata/123/config/shortcuts.vdf")?
+        }
+        assert vdf_bytes is .Some(_)
+        if vdf_bytes is .Some(bytes) {
+            assert bytes.len() > 0
+        }
+        // Flags finales: nada pendiente, DLC registrado.
+        assert outcome.record.dlc_unlocker_installed
+        assert !outcome.record.pending_create_desktop_shortcut
+        assert !outcome.record.pending_create_steam_shortcut
+        assert !outcome.record.awaiting_post_update_redeploy
+        let persisted = bluestar.storage.parse_instance(
+            read_or_missing("${dir}/instance.json"),
+            .None,
+        )?
+        assert persisted.dlc_unlocker_installed
+        assert !persisted.pending_create_steam_shortcut
+        assert !persisted.awaiting_post_update_redeploy
+        assert outcome_summary(outcome).contains("post-steps done")
+    }
+}
+
+test "post steps report partial failure honestly" {
+    provide { std.sys.MemFs } {
+        let plan = fixture_plan()
+        plan.dlc_method = "cream"
+        plan.online_fix_id = "online_fix_x"
+        plan.extra_fix_ids = ["fix_a"]
+        let prepared = prepare_install(fixture_record(), plan, false)?
+        let dir = "/appdata/instances/${prepared.record.id}"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(
+            "${dir}/instance.json",
+            "{\"id\":\"${prepared.record.id}\",\"name\":\"Fixture Game\",\"installPath\":\"/games/old\",\"status\":0}",
+        )?
+        persist_prepared("/appdata", "/", prepared, .None)?
+        std.sys.write_text("/games/fixture/Game.exe", "GAME")?
+        std.sys.write_text("/games/fixture/steam_api64.dll", "ORIGINAL64")?
+
+        // Sin payloads, sin raíz Steam, prerrequisito sin consentimiento.
+        let context = default_post_context("/", .Linux, "/appdata")
+        context.shortcut_dirs = bluestar.services.host_desktop.ShortcutDirs {
+            desktop: "/home/fixture/Desktop",
+            start_menu: "",
+        }
+        context.game_exe_path = .Some("/games/fixture/Game.exe")
+        context.prerequisites = [
+            bluestar.launcher.prerequisites.PrerequisiteItem {
+                id: "bundled_tool",
+                name: "Bundled Tool",
+                category: "Unverified Package",
+                description: .None,
+                status: "AvailableInGame",
+                local_installer_path: .Some("/games/fixture/tool.exe"),
+                download_url: .None,
+                silent_arguments: "",
+                is_essential: false,
+                is_recognized: false,
+                requires_explicit_consent: true,
+            },
+        ]
+        let outcome = run_post_steps(prepared, context)
+        assert !outcome.ok
+        assert status_of(outcome, .EmulatorDeploy) == "failed"
+        assert status_of(outcome, .DlcImport) == "failed"
+        assert status_of(outcome, .OnlineFix) == "host_required"
+        assert status_of(outcome, .ExtraFixes) == "host_required"
+        assert status_of(outcome, .ShortcutDesktop) == "done"
+        assert status_of(outcome, .ShortcutStartMenu) == "failed"
+        assert status_of(outcome, .ShortcutSteam) == "failed"
+        assert status_of(outcome, .Prerequisites) == "partial"
+        assert status_of(outcome, .FinalizeRecord) == "done"
+        // Lo que falló sigue pendiente; nada se fingió hecho.
+        assert !outcome.record.dlc_unlocker_installed
+        assert outcome.record.awaiting_post_update_redeploy
+        assert outcome.record.pending_create_steam_shortcut
+        assert !outcome.record.pending_create_desktop_shortcut
+        assert read_or_missing("/games/fixture/steam_api64.dll") == "ORIGINAL64"
+        assert read_or_missing("/games/fixture/cream_api.ini") == "<missing>"
+        let effect_kinds: Vec<str> = []
+        for effect in outcome.host_effects {
+            effect_kinds.push(effect.kind.clone())
+        }
+        assert effect_kinds.contains("apply_online_fix")
+        assert effect_kinds.contains("apply_extra_fix")
+        assert outcome_summary(outcome).contains("partial")
+        assert outcome.disclaimer.contains("Import DLCs")
+    }
+}
+
+test "engine configs carry branch and manifest only where supported" {
+    let latest = fixture_plan()
+    latest.version_mode = "latest"
+    latest.branch = "public"
+    latest.build_id = ""
+    latest.manifest_map = []
+    latest.pin_build = false
+    latest.disable_update_checks = false
+    let prepared = prepare_install(fixture_record(), latest, false)?
+    assert !prepared.download.requires_ffi
+    let engine = default_engine_params("/tools/engine", "/appdata/depot-keys")
+    let sidecar = sidecar_config_for(
+        prepared.download,
+        prepared.download.depots[0],
+        engine,
+    )
+    assert sidecar.app_id == 999000
+    assert sidecar.depot_id == 999001
+    assert sidecar.install_path == "/games/fixture"
+    assert sidecar.manifest_file is .None
+
+    let pinned = prepare_install(fixture_record(), fixture_plan(), false)?
+    let ffi = ffi_config_for(pinned.download, pinned.download.depots[0], engine)
+    assert ffi.branch == "beta"
+    assert ffi.manifest_id == .Some(987654321)
+    assert ffi.depot_id == 999001
+}

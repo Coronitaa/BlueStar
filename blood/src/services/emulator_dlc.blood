@@ -293,6 +293,232 @@ priv fn read_text_bytes(bytes: Vec<u8>) -> Option<str> {
     }
 }
 
+
+/// Recursive payload tree under `root`, relative paths with `/`,
+/// sorted for determinism. Depth and file count are capped so a
+/// stray huge tree cannot turn a deploy into an unbounded read;
+/// hitting the cap or any read failure is `None`, which callers
+/// report as `payload_unavailable` instead of deploying a partial
+/// suite. Shared by CLI and GUI host (vía AC) so both resolve the
+/// exact same payload shape.
+pub fn load_payload_tree(
+    separator: str,
+    root: str,
+) -> Option<Vec<PayloadFile>> needs { std.sys.Fs } {
+    let files: Vec<PayloadFile> = []
+    if !load_payload_into(separator, root, "", 0, mut files) {
+        return .None
+    }
+    files.sort_by(compare_payload_files)
+    .Some(files)
+}
+
+priv fn compare_payload_files(a: PayloadFile, b: PayloadFile) -> Ordering {
+    if a.relative_path < b.relative_path {
+        return .Less
+    }
+    if a.relative_path > b.relative_path {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn load_payload_into(
+    separator: str,
+    root: str,
+    relative_dir: str,
+    depth: u64,
+    mut files: Vec<PayloadFile>,
+) -> bool needs { std.sys.Fs } {
+    if depth > 8 || files.len() > 4096 {
+        return false
+    }
+    let dir_path = if relative_dir.len() == 0 {
+        root.clone()
+    } else {
+        under(separator, root, relative_dir)
+    }
+    let entries = match (try std.sys.Fs.list(dir_path)) {
+        .Ok(value) => value
+        .Err(_) => return false
+    }
+    for entry in entries {
+        let relative = if relative_dir.len() == 0 {
+            entry.name.clone()
+        } else {
+            "${relative_dir}/${entry.name}"
+        }
+        if entry.kind is .Dir {
+            if !load_payload_into(
+                separator, root, relative, depth + 1, mut files,
+            ) {
+                return false
+            }
+        } else if entry.kind is .File {
+            match read_bytes(under(separator, root, relative)) {
+                .Some(bytes) => files.push(PayloadFile {
+                    relative_path: relative.clone(),
+                    bytes: bytes,
+                })
+                .None => return false
+            }
+        }
+    }
+    true
+}
+
+/// The suite payload tree for one option under a payload root:
+/// `<root>/bin/<payload_dir>`. `None` when the root is empty, the
+/// tree is missing/empty, or it cannot be read.
+pub fn payload_for_option(
+    separator: str,
+    payload_root: str,
+    option: bluestar.core.emulator.EmulatorOption,
+) -> Option<Vec<PayloadFile>> needs { std.sys.Fs } {
+    if payload_root.trim().len() == 0 {
+        return .None
+    }
+    let tree_root = under(
+        separator,
+        payload_root,
+        "bin/${option.payload_dir()}",
+    )
+    if !is_dir(tree_root) {
+        return .None
+    }
+    match load_payload_tree(separator, tree_root) {
+        .Some(files) => {
+            if files.len() == 0 {
+                return .None
+            }
+            .Some(files)
+        }
+        .None => .None
+    }
+}
+
+/// First non-empty payload DLL under `payload_root` matching one of
+/// `names` (deployed and SmokeAPI zip spellings), or `None`.
+pub fn dlc_payload_bytes(
+    separator: str,
+    payload_root: str,
+    names: Vec<str>,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if payload_root.trim().len() == 0 {
+        return .None
+    }
+    for name in names {
+        match read_bytes(join(separator, payload_root, name)) {
+            .Some(bytes) => {
+                if bytes.len() > 0 {
+                    return .Some(bytes)
+                }
+            }
+            .None => {}
+        }
+    }
+    .None
+}
+
+/// Import DLCs request for a stored record. `selected_ids` is the
+/// GUI's explicit DLC selection when it has one (`Some`, possibly
+/// empty); `None` keeps the record semantics (stored unlocked ids,
+/// or every recorded DLC when that list is empty). `method_name`
+/// overrides the stored method when non-empty. Payload bytes come
+/// from `dlc_payload_root` when present; absence stays visible in
+/// the request so callers can refuse the native path honestly.
+pub fn dlc_request_for_record(
+    separator: str,
+    dlc_payload_root: str,
+    record: bluestar.storage.GameInstanceRecord,
+    selected_ids: Option<Vec<u64>>,
+    method_name: str,
+    newline: str,
+) -> DlcInstallRequest needs { std.sys.Fs } {
+    let dlcs: Vec<DlcEntry> = []
+    for dlc in record.dlcs {
+        dlcs.push(DlcEntry { app_id: dlc.app_id, name: dlc.name.clone() })
+    }
+    let context_dlc: Option<DlcEntry> =
+        if dlcs.len() > 0 { .Some(dlcs[0].clone()) } else { .None }
+    let unlocked: Option<Vec<u64>> = match selected_ids {
+        .Some(ids) => .Some(ids.clone())
+        .None => {
+            if record.unlocked_dlc_ids.len() > 0 {
+                .Some(record.unlocked_dlc_ids.clone())
+            } else {
+                .None
+            }
+        }
+    }
+    DlcInstallRequest {
+        game_name: record.name.clone(),
+        app_id: record.app_id,
+        method: DlcMethod.parse(
+            if method_name.trim().len() > 0 {
+                method_name.clone()
+            } else {
+                record.dlc_unlocker_method.clone()
+            },
+        ),
+        dlcs: dlcs,
+        unlocked_dlc_ids: unlocked,
+        force_install_all: record.force_install_all_dlcs,
+        context_dlc: context_dlc,
+        payload64: dlc_payload_bytes(
+            separator,
+            dlc_payload_root,
+            [
+                "steam_api64.dll", "smoke64.dll", "smoke_api64.dll",
+                "cream_api64.dll",
+            ],
+        ),
+        payload32: dlc_payload_bytes(
+            separator,
+            dlc_payload_root,
+            [
+                "steam_api.dll", "smoke32.dll", "smoke_api.dll",
+                "cream_api.dll",
+            ],
+        ),
+        newline: newline.clone(),
+    }
+}
+
+/// Emulator deploy request for a stored record: custom username
+/// wins, then the host fallback, then `Player`.
+pub fn emulator_deploy_request_for_record(
+    record: bluestar.storage.GameInstanceRecord,
+    option: bluestar.core.emulator.EmulatorOption,
+    payload: Vec<PayloadFile>,
+    fallback_user_name: str,
+    dlc_bypass: bool,
+) -> EmulatorDeployRequest {
+    let fallback = if fallback_user_name.trim().len() > 0 {
+        fallback_user_name.trim().clone()
+    } else {
+        "Player"
+    }
+    let user_name = match record.custom_emulator_username {
+        .Some(name) => {
+            if name.trim().len() > 0 {
+                name.trim().clone()
+            } else {
+                fallback.clone()
+            }
+        }
+        .None => fallback.clone()
+    }
+    EmulatorDeployRequest {
+        option: option,
+        payload: payload.clone(),
+        game_name: record.name.clone(),
+        real_app_id: record.app_id,
+        user_name: user_name,
+        dlc_bypass: dlc_bypass,
+    }
+}
+
 priv fn write_bytes(
     path: str,
     bytes: Vec<u8>,

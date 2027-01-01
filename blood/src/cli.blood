@@ -2634,8 +2634,8 @@ priv fn dlc_install_request(
         unlocked_dlc_ids: unlocked,
         force_install_all: instance.force_install_all_dlcs,
         context_dlc: context_dlc,
-        payload64: dlc_payload_bytes(context, ["steam_api64.dll", "smoke_api64.dll"]),
-        payload32: dlc_payload_bytes(context, ["steam_api.dll", "smoke_api.dll"]),
+        payload64: dlc_payload_bytes(context, ["steam_api64.dll", "smoke_api64.dll", "smoke64.dll"]),
+        payload32: dlc_payload_bytes(context, ["steam_api.dll", "smoke_api.dll", "smoke32.dll"]),
         newline: if target_os(context) is .Windows { "\r\n" } else { "\n" },
     }
 }
@@ -2847,7 +2847,7 @@ priv fn emulator_deploy_outcome(
     json: bool,
     tail: Vec<str>,
     context: Context,
-) -> Outcome needs { std.sys.Fs } {
+) -> Outcome needs { std.sys.Fs, http.Client } {
     let command = "emulator deploy"
     let options = parse_options(tail)
     if options.positional.len() == 0 {
@@ -2880,6 +2880,18 @@ priv fn emulator_deploy_outcome(
     }
     let dry_run = has_flag(options, "dry-run")
     let payload = emulator_payload(context, option)
+    // Fresh install (vía AB): a real deploy provisions the suite
+    // (digest-verified download) instead of failing outright;
+    // dry-run never touches the network.
+    if payload is .None && !dry_run && context.app_data is .Some(app_data) {
+        let ensured = bluestar.services.fresh_install.ensure_refix(
+            app_data, context.separator, context.now_unix)
+        if ensured.ok {
+            let ensured_context = context.clone()
+            ensured_context.emulator_payload_root = .Some(ensured.root.clone())
+            payload = emulator_payload(ensured_context, option)
+        }
+    }
     let status = emulator_status_of(context, instance)
     let was_dlc = dlc_was_installed(context, instance, status)
     let switching = status.emulator_installed || was_dlc
@@ -2921,7 +2933,7 @@ priv fn emulator_deploy_outcome(
         .None => return payload_unavailable_failure(
             json,
             command,
-            "No ReFix suite payload tree for '${option.id()}' is available (looked under app-data tools/ReFix_deploy/bin/${option.payload_dir()}); the suite download is not ported yet, so nothing was deployed.",
+            "No ReFix suite payload tree for '${option.id()}' is available (looked under app-data tools/ReFix_deploy/bin/${option.payload_dir()}) and provisioning it failed; nothing was deployed.",
             "{\"instance\":${instance_summary_json(instance)},\"option\":${json_string(option.id())}}",
         )
     }
@@ -3157,7 +3169,7 @@ priv fn dlc_install_outcome(
     json: bool,
     tail: Vec<str>,
     context: Context,
-) -> Outcome needs { std.sys.Fs } {
+) -> Outcome needs { std.sys.Fs, http.Client } {
     let command = "dlc install"
     let options = parse_options(tail)
     if options.positional.len() == 0 {
@@ -3182,6 +3194,25 @@ priv fn dlc_install_outcome(
     let status = emulator_status_of(context, instance)
     let ini_path = request.method is .Smoke && status.refix_ini_paths.len() > 0
     let payload_available = request.payload64 is .Some(_) || request.payload32 is .Some(_)
+    // Fresh install (vía AB): provision the method payload
+    // (digest-verified Smoke / commit-pinned Cream) on a real
+    // install; dry-run never touches the network.
+    if !dry_run && !ini_path && !payload_available
+        && context.app_data is .Some(app_data) {
+        let ensured = bluestar.services.fresh_install.ensure_dlc_payload(
+            app_data,
+            context.separator,
+            request.method.stored_name(),
+            context.now_unix,
+        )
+        if ensured.ok {
+            let ensured_context = context.clone()
+            ensured_context.dlc_payload_root = .Some(ensured.root.clone())
+            request = dlc_install_request(ensured_context, instance)
+            payload_available = request.payload64 is .Some(_)
+                || request.payload32 is .Some(_)
+        }
+    }
     if dry_run {
         let plan_json = "\"actions\":[],\"excluded\":[],\"sanitized\":[]"
         match (try bluestar.services.emulator_dlc.install_dlc(
@@ -3207,7 +3238,7 @@ priv fn dlc_install_outcome(
         return payload_unavailable_failure(
             json,
             command,
-            "No Smoke/Cream payload DLL is available for ${instance.name} (looked under app-data tools/dlc and the SmokeAPI cache); the payload download is not ported yet, so nothing was installed. ${bluestar.core.dlc.CLI_DISCLAIMER}",
+            "No Smoke/Cream payload DLL is available for ${instance.name} (looked under app-data tools/dlc and the SmokeAPI cache) and provisioning it failed; nothing was installed. ${bluestar.core.dlc.CLI_DISCLAIMER}",
             "{\"instance\":${instance_summary_json(instance)},\"disclaimer\":${json_string(bluestar.core.dlc.CLI_DISCLAIMER)}}",
         )
     }

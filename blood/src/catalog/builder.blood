@@ -219,15 +219,23 @@ pub fn weekly_delta(current: i64, previous: i64) -> i64 {
 }
 
 /// Snapshot update decision (`CheckAndUpdateSnapshotAsync`): update
-/// when the remote version is newer or the sha differs from the one
-/// stored locally. An empty local sha counts as different.
+/// when the remote version is newer or the remote sha is non-empty
+/// and differs (case-insensitively) from the one stored locally.
+/// An empty remote sha never triggers by itself (vía AB corrected
+/// the earlier port, which compared case-sensitively and let an
+/// empty remote sha force a download).
 pub fn snapshot_update_needed(
     local_version: i64,
     local_sha256: str,
     remote_version: i64,
     remote_sha256: str,
 ) -> bool {
-    remote_version > local_version || remote_sha256 != local_sha256
+    if remote_version > local_version {
+        return true
+    }
+    let remote = std.text.ascii_lower_str(remote_sha256.trim())
+    remote.len() > 0
+        && remote != std.text.ascii_lower_str(local_sha256.trim())
 }
 
 test "price parsing mirrors ParsePriceToCents" {
