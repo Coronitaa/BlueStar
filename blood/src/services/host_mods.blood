@@ -13,13 +13,15 @@
 ///   barrera para que ningún head lo saltee.
 /// - Nunca se inventan resultados. Providers reales hoy:
 ///   Thunderstore (búsqueda e instalación), CurseForge (búsqueda e
-///   instalación, exige API key) y Workshop por id/URL (el servicio
-///   no tiene búsqueda de texto de Workshop: `workshop_item` /
-///   `workshop_summaries` / `workshop_support` son metadata por id).
-///   Nexus no tiene API de búsqueda en el servicio (solo metadata
-///   por id y descarga vía enlace `nxm`), así que buscar en Nexus
-///   devuelve `unsupported_provider` y su instalación desde el
-///   navegador devuelve `nexus_manual_required`: el camino real es
+///   instalación, exige API key) y Workshop: por id/URL sin clave
+///   (metadata pública) y búsqueda de texto con la clave personal
+///   de Steam del usuario (`steam_api_key`), porque Valve exige una
+///   Web API key de usuario para `QueryFiles`; sin clave, el texto
+///   libre responde `api_key_required` y el id/URL sigue andando.
+///   Nexus busca texto vía GraphQL v2 con la clave personal
+///   (`nexus_api_key`, header `apikey`; sin clave,
+///   `api_key_required`), pero su instalación desde el navegador
+///   sigue devolviendo `nexus_manual_required`: el camino real es
 ///   `manual_download` con el enlace `nxm` capturado fuera de la
 ///   GUI. mod.io y cualquier provider desconocido devuelven
 ///   `unsupported_provider` (en .NET mod.io solo tenía gestión de
@@ -33,9 +35,11 @@
 ///   `provider_unavailable`, `download_failed`,
 ///   `requires_owned_account`, `not_ported`, ...).
 /// - Secretos: las API keys llegan ya resueltas por el coordinador
-///   en `HostModsConfig` (precedencia personal > entorno > bundled
-///   > settings vía `mods_online.resolve_api_key`; settings solo
-///   guarda flags `*_configured`, nunca valores). El token `nxm`
+///   en `HostModsConfig` (precedencia personal en secure storage >
+///   entorno > bundled vía `services.personal_keys`, con Steam
+///   personal > entorno y sin bundled; settings.json
+///   solo guarda flags legacy `*_configured`, nunca valores, y su
+///   valor plano nunca se lee). El token `nxm`
 ///   nunca aparece en mensajes de outcome: los errores no ecoan el
 ///   input. Las base URL vacías significan el default del servicio;
 ///   un override fuera de la allowlist del provider cae al default
@@ -85,12 +89,19 @@ namespace bluestar.services.host_mods
 /// en Thunderstore ambos filtran por categoría del paquete (AND);
 /// en CurseForge `category` (id numérico, nombre o slug) resuelve
 /// a `categoryId` vía el endpoint de categorías y `tag` es el
-/// fallback si no hay categoría. Workshop/Nexus los ignoran (sin
-/// búsqueda de texto que filtrar).
+/// fallback si no hay categoría. En Workshop `category` (o `tag`
+/// si no hay categoría) es el tag requerido de `QueryFiles`; en
+/// Nexus `category` es el nombre de categoría (`categoryName`, v2
+/// no filtra por id) y `tag` un nombre de tag, ambos AND. Las
+/// claves llegan ya resueltas en `curseforge_api_key` /
+/// `nexus_api_key` / `steam_api_key` (personal en secure storage
+/// > entorno > bundled, Steam sin bundled; ver cabecera): este
+/// servicio nunca lee el entorno ni secure storage.
 pub struct HostModsConfig {
     pub cache_root: str = ""
     pub curseforge_api_key: Option<str> = .None
     pub curseforge_base_url: str = ""
+    pub steam_api_key: Option<str> = .None
     pub nexus_api_key: Option<str> = .None
     pub nexus_base_url: str = ""
     pub page_size: u64 = 50
@@ -107,8 +118,10 @@ pub fn host_mods_config(cache_root: str) -> HostModsConfig {
 /// Un resultado normalizado del navegador. `id` == `install_ref`
 /// (opaco, ver cabecera): Thunderstore
 /// `community:owner:name`, CurseForge `game_id:mod_id:file_id`,
-/// Workshop el published file id. `downloads` 0 = desconocido
-/// (Workshop no lo expone en la metadata por id).
+/// Nexus `domain:mod_id`, Workshop el published file id.
+/// `downloads` 0 = desconocido
+/// (en Workshop son los suscriptores que trae la búsqueda; la
+/// metadata por id puede no traerlos).
 pub struct BrowserResult {
     pub provider: str = ""
     pub id: str = ""
@@ -467,10 +480,31 @@ pub fn browser_result_from_workshop_item(
         name: item.title.clone(),
         author: item.author.clone(),
         version: version,
-        downloads: 0,
+        downloads: non_negative(item.subscriptions),
         description: item.description.clone(),
         page_url: "https://steamcommunity.com/sharedfiles/filedetails/?id=${item.published_file_id}",
         install_ref: "${item.published_file_id}",
+    }
+}
+
+/// Resultado Nexus: `id`/`install_ref` es `domain:mod_id` (sin
+/// file_id ni token; la descarga sigue necesitando el `nxm`
+/// manual) y `page_url` la página pública del mod.
+pub fn browser_result_from_nexus(
+    info: bluestar.services.mods_online.NexusModInfo,
+) -> BrowserResult {
+    let domain = lower(info.game_domain.trim())
+    let install_ref = "${domain}:${info.mod_id}"
+    BrowserResult {
+        provider: "nexus",
+        id: install_ref.clone(),
+        name: info.name.clone(),
+        author: info.author.clone(),
+        version: info.version.clone(),
+        downloads: non_negative(info.total_downloads),
+        description: info.summary.clone(),
+        page_url: "https://www.nexusmods.com/${domain}/mods/${info.mod_id}",
+        install_ref: install_ref,
     }
 }
 
@@ -487,8 +521,9 @@ pub fn result_file_id(result: BrowserResult) -> str {
 }
 
 /// Si el resultado se puede instalar desde el navegador. Nexus
-/// nunca llega como resultado (sin búsqueda), pero un resultado
-/// armado a mano responde false: su camino es el `nxm` manual.
+/// busca de verdad (GraphQL v2) pero responde false: descargar
+/// exige el enlace `nxm` manual (o Premium), así que el resultado
+/// se abre en su página y se instala por `manual_download`.
 pub fn result_can_install(result: BrowserResult) -> bool {
     match normalize_provider(result.provider) {
         "thunderstore" | "curseforge" | "workshop" => true
@@ -516,7 +551,7 @@ pub fn install_request_from_result(
 
 /// Id de Workshop solo cuando la query es inequívocamente un id o
 /// una URL de Steam: texto libre con dígitos no se interpreta como
-/// id (la búsqueda de texto no existe en el servicio).
+/// id, va a la búsqueda de texto.
 priv fn workshop_query_id(query: str) -> Option<u64> {
     let text = query.trim().clone()
     if text.len() == 0 {
@@ -722,12 +757,12 @@ priv fn search_curseforge(
 }
 
 priv fn search_workshop(
+    membership: bluestar.core.blu.BluMembership,
     config: HostModsConfig,
     query: str,
     page: u64,
     app_id: u64,
 ) -> BrowserSearchOutcome needs { http.Client } {
-    let _ = config
     if app_id > 0
         && bluestar.services.mods_online.workshop_known_support(app_id) == .Some(false) {
         return search_refusal(
@@ -735,44 +770,186 @@ priv fn search_workshop(
             "Steam Workshop is not supported for this game.",
         )
     }
+    // Id/URL: metadata pública sin clave, como siempre.
     let item_id = workshop_query_id(query)
-    if item_id is .None {
+    if item_id is .Some(_) {
+        let item = match (try bluestar.services.mods_online.workshop_item(item_id ?? 0)) {
+            .Ok(value) => value
+            .Err(error) => return search_error(error)
+        }
+        if app_id > 0 && item.app_id > 0 && item.app_id != app_id {
+            return search_refusal(
+                "not_found",
+                "That workshop item belongs to a different game (app ${item.app_id}).",
+            )
+        }
+        let all = [browser_result_from_workshop_item(item)]
+        let window = page_window(all.len(), page, 50)
+        let results: Vec<BrowserResult> = []
+        for i in window.0..window.1 {
+            results.push(all[i].clone())
+        }
+        return BrowserSearchOutcome {
+            ok: true,
+            code: "ok",
+            message: "",
+            results: results,
+            has_more: window.2,
+            total: 1,
+        }
+    }
+    // Texto libre (o vacío = tendencia): QueryFiles exige la clave
+    // personal de Steam; sin clave se dice qué falta y que el
+    // id/URL no la necesita, sin tocar la red.
+    if app_id == 0 {
         return search_refusal(
-            "unsupported_provider",
-            "Workshop text search is not available; paste a workshop item id or its Steam URL.",
+            "invalid_argument",
+            "Workshop search needs the game app id; paste a workshop item id or its Steam URL instead.",
         )
     }
-    let item = match (try bluestar.services.mods_online.workshop_item(item_id ?? 0)) {
+    let key = usable_key(config.steam_api_key)
+    if key is .None {
+        return search_refusal(
+            "api_key_required",
+            "Workshop text search needs a personal Steam Web API key (Valve requires one). Create one at steamcommunity.com/dev/apikey and add it in Settings (or set BLUESTAR_STEAM_API_KEY), or paste a workshop item id or its Steam URL, which needs no key.",
+        )
+    }
+    let wanted_tag: Option<str> = if config.category is .Some(_) {
+        config.category.clone()
+    } else {
+        config.tag.clone()
+    }
+    let page_size = effective_page_size(config)
+    let found = match (try bluestar.services.mods_online.workshop_search(
+        membership,
+        key,
+        bluestar.services.mods_online.WorkshopSearch {
+            app_id: app_id,
+            query: query.trim().clone(),
+            page: page,
+            page_size: page_size,
+            tag: wanted_tag,
+        },
+    )) {
         .Ok(value) => value
         .Err(error) => return search_error(error)
     }
-    if app_id > 0 && item.app_id > 0 && item.app_id != app_id {
+    let results: Vec<BrowserResult> = []
+    for item in found.items {
+        if item.app_id > 0 && item.app_id != app_id {
+            continue
+        }
+        results.push(browser_result_from_workshop_item(item))
+    }
+    let seen = if page > 100000 {
+        found.total_count
+    } else {
+        ((page + 1) * page_size).to_i64()
+    }
+    // `next_cursor` solo decide cuando el total no alcanza para
+    // saberlo (payload sin `total`: el parser lo deja en el tamaño
+    // de la página). Con un total real ya alcanzado, un cursor
+    // presente no inventa otra página.
+    let cursor_says_more = found.next_cursor is .Some(_)
+        && found.total_count <= found.items.len().to_i64()
+    BrowserSearchOutcome {
+        ok: true,
+        code: "ok",
+        message: "",
+        results: results.clone(),
+        has_more: results.len() > 0
+            && (seen < found.total_count || cursor_says_more),
+        total: found.total_count,
+    }
+}
+
+/// Búsqueda Nexus (vía W): exige la clave personal ya resuelta en
+/// `config.nexus_api_key` (sin clave, `api_key_required` sin red;
+/// el camino anónimo de GraphQL no se usa), resuelve el dominio
+/// del juego (mapa AppId conocido o probe por slug con la misma
+/// clave) y busca por GraphQL v2. La página se acota a 80, el
+/// tope upstream, para que el offset de la página siguiente no
+/// saltee filas. Sin dominio para el juego:
+/// `unsupported_provider`, honesto y sin resultados inventados.
+priv fn search_nexus(
+    membership: bluestar.core.blu.BluMembership,
+    config: HostModsConfig,
+    query: str,
+    page: u64,
+    app_id: u64,
+    game_name: str,
+) -> BrowserSearchOutcome needs { http.Client } {
+    let key = usable_key(config.nexus_api_key)
+    if key is .None {
         return search_refusal(
-            "not_found",
-            "That workshop item belongs to a different game (app ${item.app_id}).",
+            "api_key_required",
+            "Nexus Mods needs an API key to search. Add one in Settings (or set BLUESTAR_NEXUSMODS_API_KEY).",
         )
     }
-    let all = [browser_result_from_workshop_item(item)]
-    let window = page_window(all.len(), page, 50)
-    let results: Vec<BrowserResult> = []
-    for i in window.0..window.1 {
-        results.push(all[i].clone())
+    let domain = match (try bluestar.services.mods_online.nexus_resolve_domain(
+        membership,
+        config.nexus_base_url,
+        key,
+        app_id,
+        game_name,
+    )) {
+        .Ok(value) => value
+        .Err(error) => return search_error(error)
     }
+    if domain is .None {
+        return search_refusal(
+            "unsupported_provider",
+            "Nexus Mods has no game domain for this title.",
+        )
+    }
+    let requested_page_size = effective_page_size(config)
+    let page_size = if requested_page_size > 80 {
+        80
+    } else {
+        requested_page_size
+    }
+    let offset = if page > 100000 { 100000 * page_size } else { page * page_size }
+    let found = match (try bluestar.services.mods_online.nexus_search(
+        membership,
+        config.nexus_base_url,
+        key,
+        bluestar.services.mods_online.NexusSearch {
+            domain: domain ?? "",
+            query: if query.trim().len() > 0 {
+                .Some(query.trim().clone())
+            } else {
+                .None
+            },
+            category: config.category.clone(),
+            tag: config.tag.clone(),
+            sort_by: config.sort_by.trim().clone(),
+            offset: offset,
+            count: page_size,
+        },
+    )) {
+        .Ok(value) => value
+        .Err(error) => return search_error(error)
+    }
+    let results: Vec<BrowserResult> = []
+    for info in found.mods {
+        results.push(browser_result_from_nexus(info))
+    }
+    let seen = offset.to_i64() + results.len().to_i64()
     BrowserSearchOutcome {
         ok: true,
         code: "ok",
         message: "",
         results: results,
-        has_more: window.2,
-        total: 1,
+        has_more: seen < found.total_count,
+        total: found.total_count,
     }
 }
 
 /// Busca mods en un provider para la instancia (`app_id` /
 /// `game_name` resuelven comunidad Thunderstore / juego
-/// CurseForge). `page` es 0-based, como `browser_page` de la GUI.
-/// Ver la cabecera para qué providers son reales y cuáles
-/// responden honesto sin red.
+/// CurseForge / dominio Nexus). `page` es 0-based, como
+/// `browser_page` de la GUI. Ver la cabecera para qué providers
+/// son reales y cuáles responden honesto sin red.
 pub fn browser_search(
     membership: bluestar.core.blu.BluMembership,
     provider: str,
@@ -802,10 +979,14 @@ pub fn browser_search(
             app_id,
             game_name,
         )
-        "workshop" => search_workshop(config, query, page, app_id)
-        "nexus" => search_refusal(
-            "unsupported_provider",
-            "Nexus Mods search is not available; use Mod Manager Download on the Nexus page and paste the nxm link as a manual download.",
+        "workshop" => search_workshop(membership, config, query, page, app_id)
+        "nexus" => search_nexus(
+            membership,
+            config,
+            query,
+            page,
+            app_id,
+            game_name,
         )
         _ => search_refusal(
             "unsupported_provider",
@@ -1453,7 +1634,7 @@ priv fn fixture_job(
     }
 }
 
-test "host mods dispatch: unknown, modio, nexus and workshop text search are honest" {
+test "host mods dispatch: unknown, modio, nexus and workshop without steam key are honest" {
     provide { http.Client.Stub(.empty()) } {
         let config = host_mods_config("/cache")
         for provider in ["modio", "whatever", ""] {
@@ -1469,7 +1650,9 @@ test "host mods dispatch: unknown, modio, nexus and workshop text search are hon
             assert !outcome.ok && outcome.code == "unsupported_provider"
             assert outcome.results.len() == 0 && !outcome.has_more
         }
-        // Nexus no tiene búsqueda en el servicio: honesto, sin red.
+        // Nexus busca vía GraphQL v2 pero exige la clave personal:
+        // sin clave, api_key_required honesto y sin red (el camino
+        // anónimo no se usa).
         let nexus = browser_search(
             active_member(),
             "nexusmods",
@@ -1479,9 +1662,12 @@ test "host mods dispatch: unknown, modio, nexus and workshop text search are hon
             "Skyrim Special Edition",
             config,
         )
-        assert !nexus.ok && nexus.code == "unsupported_provider"
-        assert nexus.message.contains("nxm")
-        // Workshop texto libre tampoco: solo id/URL.
+        assert !nexus.ok && nexus.code == "api_key_required"
+        assert nexus.message.contains("BLUESTAR_NEXUSMODS_API_KEY")
+        assert nexus.results.len() == 0
+        // Workshop texto libre sin clave personal de Steam:
+        // api_key_required honesto, sin red, y el mensaje nombra la
+        // variable y la vía id/URL sin clave.
         let workshop = browser_search(
             active_member(),
             "workshop",
@@ -1491,7 +1677,8 @@ test "host mods dispatch: unknown, modio, nexus and workshop text search are hon
             "RimWorld",
             config,
         )
-        assert !workshop.ok && workshop.code == "unsupported_provider"
+        assert !workshop.ok && workshop.code == "api_key_required"
+        assert workshop.message.contains("BLUESTAR_STEAM_API_KEY")
         assert workshop.message.contains("id")
         // AppId conocido sin Workshop: corta antes de la red.
         let unsupported_game = browser_search(
@@ -1504,6 +1691,68 @@ test "host mods dispatch: unknown, modio, nexus and workshop text search are hon
             config,
         )
         assert unsupported_game.code == "unsupported_provider"
+    }
+}
+
+test "host mods workshop text search with personal steam key through stub" {
+    provide { http.Client.Stub(.empty()) } {
+        let headers = http.ClientHeaders.new()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact {
+                path: "/IPublishedFileService/QueryFiles/v1/",
+            },
+            200,
+            headers,
+            std.bytes.of_str(
+                r#"{"response":{"total":137,"next_cursor":"cursor-2","publishedfiledetails":[{"publishedfileid":"111222333","result":1,"consumer_app_id":294100,"title":"Cool WS","short_description":"short","creator":"76561198000000000","subscriptions":4242,"time_updated":1767225600},{"publishedfileid":"444555666","result":1,"consumer_app_id":550,"title":"Foreign","short_description":"other game","subscriptions":1}]}}"#,
+            ),
+        ))
+        let config = host_mods_config("/cache")
+        config.steam_api_key = .Some("fixture-key")
+        config.category = .Some("1.5")
+        let outcome = browser_search(
+            active_member(),
+            "workshop",
+            "cool mod",
+            0,
+            294100,
+            "RimWorld",
+            config,
+        )
+        assert outcome.ok && outcome.code == "ok"
+        // El item de otro juego se filtra; total y has_more salen
+        // del payload, downloads son los suscriptores.
+        assert outcome.results.len() == 1
+        assert outcome.results[0].id == "111222333"
+        assert outcome.results[0].install_ref == "111222333"
+        assert outcome.results[0].name == "Cool WS"
+        assert outcome.results[0].downloads == 4242
+        assert outcome.total == 137 && outcome.has_more
+        assert !outcome.message.contains("fixture-key")
+        // Sin BLU no despacha ni con clave.
+        let gated = browser_search(
+            free_member(),
+            "workshop",
+            "cool mod",
+            0,
+            294100,
+            "RimWorld",
+            config,
+        )
+        assert !gated.ok && gated.code == "blu_required"
+        // Load-more pasado el total (137 < 3*50): el next_cursor
+        // del payload no inventa otra página.
+        let last = browser_search(
+            active_member(),
+            "workshop",
+            "cool mod",
+            2,
+            294100,
+            "RimWorld",
+            config,
+        )
+        assert last.ok && last.total == 137 && !last.has_more
     }
 }
 
@@ -1780,6 +2029,30 @@ test "host mods normalization: thunderstore curseforge workshop fixtures" {
     assert ws.page_url.contains("id=111222333")
     assert ws.version.len() == 10 && result_can_install(ws)
 
+    let nx = browser_result_from_nexus(
+        bluestar.services.mods_online.NexusModInfo {
+            mod_id: 123,
+            name: "Cool Nexus Mod",
+            summary: "Nexus desc",
+            description: "",
+            author: "Ann",
+            picture_url: .Some("https://example.com/p.png"),
+            game_domain: "SkyrimSpecialEdition",
+            total_downloads: 98765,
+            endorsement_count: 4321,
+            version: "1.2.0",
+            updated_at: "2026-01-02T03:04:05Z",
+        },
+    )
+    assert nx.provider == "nexus"
+    assert nx.id == "skyrimspecialedition:123" && nx.id == nx.install_ref
+    assert nx.version == "1.2.0" && nx.downloads == 98765
+    assert nx.author == "Ann" && nx.description == "Nexus desc"
+    assert nx.page_url
+        == "https://www.nexusmods.com/skyrimspecialedition/mods/123"
+    // Busca pero no instala desde el navegador: nxm manual.
+    assert !result_can_install(nx) && result_file_id(nx) == ""
+
     assert normalize_provider(" NexusMods ") == "nexus"
     assert normalize_provider("steam_workshop") == "workshop"
     assert normalize_provider("Curse_Forge") == "curseforge"
@@ -1983,6 +2256,76 @@ test "host mods stub: curseforge search total, has_more and category resolution"
         )
         assert !missing.ok && missing.code == "invalid_argument"
         assert missing.results.len() == 0
+    }
+}
+
+test "host mods stub: nexus search paginates, key in header only" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        http.ClientStubCtrl.on_post(
+            "/v2/graphql",
+            200,
+            r#"{"data":{"mods":{"totalCount":3,"nodes":[{"modId":1,"name":"Alpha","summary":"A","author":"Ann","version":"1.0","downloads":100,"endorsements":9},{"modId":2,"name":"Beta","summary":"B","author":"Bob","version":"2.0","downloads":50,"endorsements":4}]}}}"#,
+        )
+        let config = host_mods_config("/cache")
+        config.nexus_api_key = .Some("fixture-key")
+        config.page_size = 2
+        config.sort_by = "Downloads"
+        // AppId conocido: el dominio sale del mapa, sin probe v1.
+        let page0 = browser_search(
+            active_member(),
+            "nexus",
+            "cool",
+            0,
+            489830,
+            "Skyrim Special Edition",
+            config,
+        )
+        assert page0.ok && page0.code == "ok" && page0.total == 3
+        assert page0.results.len() == 2 && page0.has_more
+        assert page0.results[0].id == "skyrimspecialedition:1"
+        assert page0.results[0].page_url
+            == "https://www.nexusmods.com/skyrimspecialedition/mods/1"
+        assert !result_can_install(page0.results[0])
+        let requests = http.ClientStubCtrl.requests()
+        assert requests.len() == 1
+        assert requests[0].headers.get("apikey") == .Some("fixture-key")
+        // Load-more: offset 2 sobre total 3 agota las páginas
+        // (el stub repite el payload; has_more sale del total).
+        let page1 = browser_search(
+            active_member(),
+            "nexus",
+            "cool",
+            1,
+            489830,
+            "Skyrim Special Edition",
+            config,
+        )
+        assert page1.ok && page1.total == 3 && !page1.has_more
+        // Instalar el resultado sigue siendo manual (nxm).
+        let install = browser_install(
+            fixture_context(active_member()),
+            config,
+            BrowserInstallRequest {
+                provider: "nexus",
+                install_ref: page0.results[0].install_ref.clone(),
+                app_id: 489830,
+            },
+        )
+        assert !install.ok && install.code == "nexus_manual_required"
+        assert install.install_ref == "skyrimspecialedition:1"
+        // Placeholder cuenta como ausente: sin red nueva.
+        config.nexus_api_key = .Some("YOUR-API-KEY")
+        let placeholder = browser_search(
+            active_member(),
+            "nexus",
+            "cool",
+            0,
+            489830,
+            "Skyrim Special Edition",
+            config,
+        )
+        assert !placeholder.ok && placeholder.code == "api_key_required"
+        assert http.ClientStubCtrl.request_count() == 2
     }
 }
 

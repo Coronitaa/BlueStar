@@ -1,0 +1,543 @@
+/// Claves API personales de CurseForge, Nexus Mods y Steam
+/// (Workshop) en secure storage (vía W): el usuario puede guardar
+/// su propia clave, que gana sobre la del entorno y, en
+/// CurseForge/Nexus, sobre la bundled de `bluestar.dat`. Steam no
+/// tiene clave bundled: es personal de la cuenta del usuario.
+///
+/// Contrato:
+/// - El valor vive SOLO en `bluestar.services.secrets` (keyring de
+///   Secret Service vía `secret-tool` con el valor por stdin, o
+///   archivo AEAD ChaCha20-Poly1305 modo 0600 atado a la máquina),
+///   bajo la entrada `mod_api_key_<provider>`
+///   (`ApiKeyProvider.storage_key`). Nunca va a `settings.json`
+///   (ahí solo quedan los flags `*_configured` legacy, que esta
+///   vía no toca: subir el flag sin valor haría fallar
+///   `patch_settings_json` y escribirlo sería texto plano),
+///   nunca a argv y nunca a logs ni mensajes de error: los
+///   errores llevan solo un código estable y texto sin el valor.
+/// - Resolución efectiva: personal (secure storage) > entorno
+///   (`BLUESTAR_CURSEFORGE_API_KEY` / `BLUESTAR_NEXUSMODS_API_KEY`
+///   / `BLUESTAR_STEAM_API_KEY`) > bundled (`bluestar.dat` /
+///   fallback de desarrollo, solo CurseForge/Nexus; Steam resuelve
+///   personal > entorno y nada más), vía
+///   `mods_online.resolve_api_key` con el slot de settings en
+///   `None` a propósito: el valor plano legacy de settings.json
+///   nunca se extrae, solo su flag. El placeholder `YOUR-API-KEY`
+///   y los blancos cuentan como ausentes en las tres fuentes.
+/// - Solo CurseForge, Nexus y Steam: son los providers con
+///   búsqueda / descarga real en `host_mods` (Steam habilita la
+///   búsqueda de texto de Workshop). mod.io y Thunderstore no tienen
+///   servicio de descarga, así que guardar su clave acá sería
+///   prometer algo que nadie consume: responden
+///   `unsupported_provider`.
+/// - Windows: DPAPI todavía no está porteado en `secrets`, así que
+///   guardar falla cerrado (`dpapi_not_ported`) en vez de degradar
+///   a archivo plano. Leer una clave ya guardada por otra vía
+///   (keyring/archivo legacy) sí funciona.
+/// - El estado que ve la UI es solo `configured: bool` + fuente
+///   (`personal`/`env`/`bundled`/`none`); el valor nunca vuelve a
+///   la pantalla una vez guardado.
+namespace bluestar.services.personal_keys
+
+/// Providers con clave personal soportada en esta vía.
+pub fn supported(provider: bluestar.services.mods_online.ApiKeyProvider) -> bool {
+    match provider {
+        .CurseForge | .NexusMods | .Steam => true
+        _ => false
+    }
+}
+
+/// Provider desde su id (`curseforge` / `nexusmods` / `steam`,
+/// con alias `nexus`), o `None` si no es uno soportado. Lo usa el host GUI
+/// para traducir el target del efecto sin confiar en el string.
+pub fn provider_from_id(
+    id: str,
+) -> Option<bluestar.services.mods_online.ApiKeyProvider> {
+    match std.text.ascii_lower_str(id.trim()) {
+        "curseforge" | "curse_forge" => .Some(.CurseForge)
+        "nexusmods" | "nexus_mods" | "nexus" => .Some(.NexusMods)
+        "steam" => .Some(.Steam)
+        _ => .None
+    }
+}
+
+/// Nombre visible del provider para notices (nunca el valor).
+pub fn provider_label(provider: bluestar.services.mods_online.ApiKeyProvider) -> str {
+    match provider {
+        .CurseForge => "CurseForge"
+        .NexusMods => "Nexus Mods"
+        .ModIo => "mod.io"
+        .Thunderstore => "Thunderstore"
+        .Steam => "Steam"
+    }
+}
+
+/// Store vacío (sin app-data): leer devuelve `None`, guardar
+/// falla con `no_app_data`. Es el default del mailbox del host
+/// antes de que el entry point resuelva el directorio real.
+pub fn empty_store() -> bluestar.services.secrets.SecretStore {
+    bluestar.services.secrets.SecretStore {
+        dir: "",
+        os: .Other,
+        secret_tool: .None,
+        machine_id: .None,
+        allow_plain_file: false,
+    }
+}
+
+/// Store real para un app-data (`<appData>/secure`, el mismo
+/// directorio que documenta `secrets`): en Linux detecta
+/// `secret-tool` en PATH y lee el machine-id para el fallback
+/// AEAD. `allow_plain_file` queda en false siempre: sin keyring
+/// ni machine-id se falla cerrado, no se degrada a texto plano.
+/// Se resuelve en el hilo principal (Env no viaja a workers) y el
+/// resultado, que es dato plano, se comparte con el executor.
+pub fn store_for(
+    app_data: str,
+    os: bluestar.platform.TargetOs,
+) -> bluestar.services.secrets.SecretStore needs { std.sys.Env, std.sys.Fs } {
+    if app_data.trim().len() == 0 {
+        return empty_store()
+    }
+    bluestar.services.secrets.SecretStore {
+        dir: bluestar.platform.join_path(os, app_data, "secure"),
+        os: os,
+        secret_tool: if os is .Linux {
+            bluestar.services.secrets.detect_secret_tool()
+        } else {
+            .None
+        },
+        machine_id: bluestar.services.secrets.machine_id(os),
+        allow_plain_file: false,
+    }
+}
+
+priv fn key_error(
+    code: str,
+    message: str,
+) -> bluestar.services.secrets.SecretError {
+    bluestar.services.secrets.SecretError {
+        code: code.clone(),
+        message: message.clone(),
+    }
+}
+
+/// Valor utilizable o `None`: recortado, no vacío, no placeholder
+/// y sin blancos ni controles adentro (una clave con espacios o
+/// saltos de línea rompería el header que la transporta; mejor
+/// rechazarla al guardar que descubrirlo en la request).
+priv fn usable_value(value: str) -> Option<str> {
+    let trimmed = value.trim().clone()
+    if trimmed.len() == 0 || trimmed == "YOUR-API-KEY" {
+        return .None
+    }
+    for i in 0..trimmed.len() {
+        let byte = trimmed.byte(i)
+        if byte <= 32 || byte == 127 {
+            return .None
+        }
+    }
+    .Some(trimmed)
+}
+
+/// Guarda la clave personal del provider en secure storage.
+/// Devuelve el backend que la retiene (y su warning si es el
+/// archivo AEAD) para que la UI avise sin exagerar la protección.
+/// El valor no aparece en errores ni en el outcome.
+pub fn save_personal_key(
+    store: bluestar.services.secrets.SecretStore,
+    provider: bluestar.services.mods_online.ApiKeyProvider,
+    value: str,
+) -> bluestar.services.secrets.StoreOutcome
+needs { std.sys.Fs, std.sys.Process, std.sys.Random }
+fails { bluestar.services.secrets.SecretError } {
+    if !supported(provider) {
+        fail key_error(
+            "unsupported_provider",
+            "Personal API keys are only supported for CurseForge, Nexus Mods and Steam.",
+        )
+    }
+    if store.dir.trim().len() == 0 {
+        fail key_error(
+            "no_app_data",
+            "No app data directory is available to store the API key securely.",
+        )
+    }
+    let usable = usable_value(value)
+    if usable is .None {
+        fail key_error(
+            "invalid_api_key",
+            "That API key is empty or contains spaces; paste the key exactly as the provider issued it.",
+        )
+    }
+    bluestar.services.secrets.set_secret(
+        store,
+        provider.storage_key(),
+        usable ?? "",
+    )?
+}
+
+/// Borra la clave personal del provider de todos los backends;
+/// true si había algo. No toca la clave del entorno ni la
+/// bundled: tras borrar, la resolución cae a esas fuentes.
+pub fn delete_personal_key(
+    store: bluestar.services.secrets.SecretStore,
+    provider: bluestar.services.mods_online.ApiKeyProvider,
+) -> bool
+needs { std.sys.Fs, std.sys.Process }
+fails { bluestar.services.secrets.SecretError } {
+    if !supported(provider) {
+        fail key_error(
+            "unsupported_provider",
+            "Personal API keys are only supported for CurseForge, Nexus Mods and Steam.",
+        )
+    }
+    if store.dir.trim().len() == 0 {
+        return false
+    }
+    bluestar.services.secrets.delete_secret(store, provider.storage_key())?
+}
+
+/// Clave personal guardada, o `None` si no hay o no es utilizable
+/// (placeholder/blanco heredado cuenta como ausente). Solo para
+/// resolver la clave efectiva; la UI usa `personal_key_configured`.
+pub fn personal_key(
+    store: bluestar.services.secrets.SecretStore,
+    provider: bluestar.services.mods_online.ApiKeyProvider,
+) -> Option<str>
+needs { std.sys.Fs, std.sys.Process }
+fails { bluestar.services.secrets.SecretError } {
+    if !supported(provider) || store.dir.trim().len() == 0 {
+        return .None
+    }
+    let stored = bluestar.services.secrets.get_secret(
+        store,
+        provider.storage_key(),
+    )?
+    match stored {
+        .Some(value) => usable_value(value)
+        .None => .None
+    }
+}
+
+/// Estado para la UI: solo si hay clave personal utilizable.
+pub fn personal_key_configured(
+    store: bluestar.services.secrets.SecretStore,
+    provider: bluestar.services.mods_online.ApiKeyProvider,
+) -> bool needs { std.sys.Fs, std.sys.Process } {
+    match (try personal_key(store, provider)) {
+        .Ok(value) => value is .Some(_)
+        .Err(_) => false
+    }
+}
+
+/// Fuente que ganaría la resolución, sin exponer valores:
+/// `personal` > `env` > `bundled` > `none`. Pura, para que la UI
+/// y los tests la usen sin tocar disco.
+pub fn key_source(
+    personal: Option<str>,
+    from_env: Option<str>,
+    bundled: Option<str>,
+) -> str {
+    for pair in [
+        ("personal", personal.clone()),
+        ("env", from_env.clone()),
+        ("bundled", bundled.clone()),
+    ] {
+        if pair.1 is .Some(value) && usable_value(value) is .Some(_) {
+            return pair.0.clone()
+        }
+    }
+    "none"
+}
+
+/// Fuente efectiva del provider leyendo el secure storage:
+/// `personal` > `env` > `bundled` > `none`, sin exponer valores.
+/// Es lo que la UI muestra junto al estado configured.
+pub fn key_source_for(
+    store: bluestar.services.secrets.SecretStore,
+    provider: bluestar.services.mods_online.ApiKeyProvider,
+    from_env: Option<str>,
+    bundled: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Process } {
+    let personal: Option<str> = match (try personal_key(store, provider)) {
+        .Ok(value) => value
+        .Err(_) => Option<str>.None
+    }
+    key_source(personal, from_env, bundled)
+}
+
+/// Clave efectiva del provider: personal (secure storage) >
+/// entorno > bundled. `from_env` y `bundled` los aporta el caller
+/// ya leídos (el entorno no se lee acá porque Env no viaja al
+/// executor); el slot de settings va en `None` a propósito, ver
+/// la cabecera. Un fallo de lectura del secure storage degrada a
+/// env/bundled en vez de romper la búsqueda entera.
+pub fn resolve_provider_key(
+    store: bluestar.services.secrets.SecretStore,
+    provider: bluestar.services.mods_online.ApiKeyProvider,
+    from_env: Option<str>,
+    bundled: Option<str>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let personal: Option<str> = match (try personal_key(store, provider)) {
+        .Ok(value) => value
+        .Err(_) => Option<str>.None
+    }
+    bluestar.services.mods_online.resolve_api_key(
+        personal,
+        from_env,
+        bundled,
+        .None,
+    )
+}
+
+/// Claves bundled de CurseForge y Nexus desde `bluestar.dat`
+/// junto al ejecutable (con la clave de build en base64, hoy
+/// `BLUESTAR_SECRETS_KEY`) o el fallback de desarrollo
+/// (`modkeys.json` hacia arriba), reusando el loader de
+/// `secrets`. `(None, None)` si no hay nada; los valores solo
+/// viven en memoria del host.
+pub fn bundled_keys(
+    exe_dir: str,
+    os: bluestar.platform.TargetOs,
+    build_key_base64: Option<str>,
+) -> (Option<str>, Option<str>) needs { std.sys.Fs } {
+    if exe_dir.trim().len() == 0 {
+        return (.None, .None)
+    }
+    let build_key: Option<Vec<u8>> = match build_key_base64 {
+        .Some(text) => bluestar.services.secrets.decode_bundled_key(text)
+        .None => .None
+    }
+    let loaded = bluestar.services.secrets.load_bundled_secrets(
+        exe_dir,
+        os,
+        build_key,
+    )
+    match loaded {
+        .Some(secrets) => (secrets.curse_forge.clone(), secrets.nexus_mods.clone())
+        .None => (.None, .None)
+    }
+}
+
+// ── Tests (fixtures sintéticos, sin secretos reales) ─────────────────
+
+priv fn fixture_store() -> bluestar.services.secrets.SecretStore {
+    bluestar.services.secrets.SecretStore {
+        dir: "/data/BlueStar/secure",
+        os: .Linux,
+        secret_tool: .None,
+        machine_id: .Some(std.bytes.of_str("linux|fixture-machine-id")),
+        allow_plain_file: false,
+    }
+}
+
+test "personal keys save read delete in secure storage only" {
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+    } {
+        let store = fixture_store()
+        assert !personal_key_configured(store, .CurseForge)
+        assert !personal_key_configured(store, .NexusMods)
+        assert !personal_key_configured(store, .Steam)
+
+        let outcome = save_personal_key(
+            store, .CurseForge, "  fixture-curseforge-key  ")?
+        assert outcome.backend == .EncryptedFile
+        let nexus_outcome = save_personal_key(
+            store, .NexusMods, "fixture-nexus-key")?
+        assert nexus_outcome.backend == .EncryptedFile
+        let steam_outcome = save_personal_key(
+            store, .Steam, "fixture-steam-key")?
+        assert steam_outcome.backend == .EncryptedFile
+
+        // Recortada al guardar; estado sin valor para la UI.
+        assert personal_key(store, .CurseForge)?
+            == .Some("fixture-curseforge-key")
+        assert personal_key(store, .NexusMods)?
+            == .Some("fixture-nexus-key")
+        assert personal_key(store, .Steam)?
+            == .Some("fixture-steam-key")
+        assert personal_key_configured(store, .CurseForge)
+        assert personal_key_configured(store, .NexusMods)
+        assert personal_key_configured(store, .Steam)
+
+        // En disco solo hay AEAD bajo el hash de la entrada: ni el
+        // valor ni el nombre de la entrada aparecen, y no se creó
+        // ningún settings.json con la clave en plano.
+        let entry = "/data/BlueStar/secure/${bluestar.services.secrets.key_hash("mod_api_key_curseforge")}.dat"
+        let on_disk = std.sys.Fs.read(entry)?
+        let disk_text = std.bytes.Bytes.new()
+        for byte in on_disk {
+            disk_text.push_byte(byte)
+        }
+        assert !(disk_text.to_str() ?? "").contains("fixture-curseforge-key")
+        assert !(std.sys.Fs.exists("/data/BlueStar/settings.json") ?? true)
+
+        // El argv de secret-tool jamás lleva el valor (va por stdin).
+        let args = bluestar.services.secrets.secret_tool_args(
+            "store",
+            bluestar.services.secrets.key_hash("mod_api_key_curseforge"),
+        )
+        for arg in args {
+            assert !arg.contains("fixture-curseforge-key")
+        }
+
+        assert delete_personal_key(store, .CurseForge)?
+        assert !personal_key_configured(store, .CurseForge)
+        assert personal_key(store, .CurseForge)? is .None
+        assert !delete_personal_key(store, .CurseForge)?
+        // Borrar una no toca las otras.
+        assert personal_key_configured(store, .NexusMods)
+        assert personal_key_configured(store, .Steam)
+        assert delete_personal_key(store, .NexusMods)?
+        assert !personal_key_configured(store, .NexusMods)
+        assert delete_personal_key(store, .Steam)?
+        assert !personal_key_configured(store, .Steam)
+        assert personal_key(store, .Steam)? is .None
+    }
+}
+
+test "personal keys resolution order secure over env over bundled" {
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+    } {
+        let store = fixture_store()
+        // Sin personal: env gana a bundled; sin env, bundled.
+        assert resolve_provider_key(
+            store, .CurseForge,
+            .Some("fixture-env-key"), .Some("fixture-bundled-key"),
+        ) == .Some("fixture-env-key")
+        assert resolve_provider_key(
+            store, .CurseForge, .None, .Some("fixture-bundled-key"),
+        ) == .Some("fixture-bundled-key")
+        assert resolve_provider_key(store, .CurseForge, .None, .None)
+            is .None
+        // Placeholder en env cuenta como ausente y cae a bundled.
+        assert resolve_provider_key(
+            store, .NexusMods,
+            .Some("YOUR-API-KEY"), .Some("fixture-bundled-key"),
+        ) == .Some("fixture-bundled-key")
+
+        let _ = save_personal_key(store, .CurseForge, "fixture-personal-key")?
+        assert resolve_provider_key(
+            store, .CurseForge,
+            .Some("fixture-env-key"), .Some("fixture-bundled-key"),
+        ) == .Some("fixture-personal-key")
+        // La personal de un provider no filtra al otro.
+        assert resolve_provider_key(
+            store, .NexusMods,
+            .Some("fixture-env-key"), .Some("fixture-bundled-key"),
+        ) == .Some("fixture-env-key")
+
+        // Tras borrar, vuelve a ganar el entorno.
+        assert delete_personal_key(store, .CurseForge)?
+        assert resolve_provider_key(
+            store, .CurseForge,
+            .Some("fixture-env-key"), .Some("fixture-bundled-key"),
+        ) == .Some("fixture-env-key")
+
+        assert key_source(
+            .Some("fixture-personal-key"),
+            .Some("fixture-env-key"),
+            .Some("fixture-bundled-key"),
+        ) == "personal"
+        assert key_source(.None, .Some("fixture-env-key"), .None) == "env"
+        assert key_source(.None, .None, .Some("fixture-bundled-key"))
+            == "bundled"
+        assert key_source(.Some("  "), .None, .None) == "none"
+        // La variante que lee secure storage coincide.
+        assert key_source_for(
+            store, .CurseForge,
+            .Some("fixture-env-key"), .Some("fixture-bundled-key"),
+        ) == "env"
+        let _ = save_personal_key(store, .NexusMods, "fixture-personal-key")?
+        assert key_source_for(
+            store, .NexusMods,
+            .Some("fixture-env-key"), .Some("fixture-bundled-key"),
+        ) == "personal"
+
+        // Steam: personal > entorno, sin bundled (el caller pasa
+        // `None`); sin personal ni entorno no hay clave.
+        assert resolve_provider_key(store, .Steam, .None, .None) is .None
+        assert resolve_provider_key(
+            store, .Steam, .Some("fixture-env-key"), .None,
+        ) == .Some("fixture-env-key")
+        assert key_source_for(
+            store, .Steam, .Some("fixture-env-key"), .None,
+        ) == "env"
+        let _ = save_personal_key(store, .Steam, "fixture-steam-personal")?
+        assert resolve_provider_key(
+            store, .Steam, .Some("fixture-env-key"), .None,
+        ) == .Some("fixture-steam-personal")
+        assert key_source_for(
+            store, .Steam, .Some("fixture-env-key"), .None,
+        ) == "personal"
+        assert delete_personal_key(store, .Steam)?
+        assert resolve_provider_key(
+            store, .Steam, .Some("fixture-env-key"), .None,
+        ) == .Some("fixture-env-key")
+    }
+}
+
+test "personal keys reject blank placeholder whitespace and other providers" {
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+    } {
+        let store = fixture_store()
+        for bad in ["", "   ", "YOUR-API-KEY", "fixture key with spaces"] {
+            let refused = try save_personal_key(store, .CurseForge, bad)
+            assert refused is .Err(error) && error.code == "invalid_api_key"
+            assert refused is .Err(error)
+                && !error.message.contains("fixture key")
+        }
+        assert !personal_key_configured(store, .CurseForge)
+
+        let unsupported = try save_personal_key(
+            store, .ModIo, "fixture-modio-key")
+        assert unsupported is .Err(error)
+            && error.code == "unsupported_provider"
+        assert unsupported is .Err(error)
+            && !error.message.contains("fixture-modio-key")
+        let unsupported_delete = try delete_personal_key(store, .Thunderstore)
+        assert unsupported_delete is .Err(error)
+            && error.code == "unsupported_provider"
+
+        // Sin app-data: guardar falla cerrado, leer/borrar es vacío.
+        let empty = empty_store()
+        let no_dir = try save_personal_key(
+            empty, .NexusMods, "fixture-nexus-key")
+        assert no_dir is .Err(error) && error.code == "no_app_data"
+        assert personal_key(empty, .NexusMods)? is .None
+        assert !delete_personal_key(empty, .NexusMods)?
+        assert !personal_key_configured(empty, .NexusMods)
+
+        assert provider_from_id("curseforge") == .Some(.CurseForge)
+        assert provider_from_id("nexus") == .Some(.NexusMods)
+        assert provider_from_id("nexusmods") == .Some(.NexusMods)
+        assert provider_from_id("steam") == .Some(.Steam)
+        assert provider_from_id("modio") is .None
+        assert provider_from_id("") is .None
+        assert supported(.CurseForge) && supported(.NexusMods)
+            && supported(.Steam)
+        assert !supported(.ModIo) && !supported(.Thunderstore)
+    }
+}
+
+test "personal keys bundled fallback reads modkeys without logging values" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/build/release")?
+        std.sys.write_text(
+            "/build/modkeys.json",
+            "{\"curseForge\":\"fixture-bundled-curseforge\",\"nexusMods\":\"fixture-bundled-nexus\"}",
+        )?
+        let keys = bundled_keys("/build/release", .Linux, .None)
+        assert keys.0 == .Some("fixture-bundled-curseforge")
+        assert keys.1 == .Some("fixture-bundled-nexus")
+        let none_keys = bundled_keys("", .Linux, .None)
+        assert none_keys.0 is .None && none_keys.1 is .None
+    }
+}

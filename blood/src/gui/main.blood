@@ -419,6 +419,17 @@ pub struct ExecutorBox {
     /// the executor fork (Env is not shareable into workers):
     /// API keys and home/profile dirs for surface jobs.
     pub env_snapshot: Vec<(str, str)> = []
+    /// Secure-storage handle for personal CurseForge/Nexus/Steam keys
+    /// (vía W), resolved on the main thread in `run` (Env does
+    /// not travel into workers); plain data, safe to share. The
+    /// empty store means no app data: reads miss, saves refuse.
+    pub secret_store: bluestar.services.secrets.SecretStore =
+        bluestar.services.personal_keys.empty_store()
+    /// Bundled CurseForge/Nexus keys from `bluestar.dat` (or the
+    /// dev fallback), resolved once in `run`; lowest precedence
+    /// after personal and environment. Memory only, never logged.
+    pub bundled_curseforge_key: Option<str> = .None
+    pub bundled_nexus_key: Option<str> = .None
     pub surface_results: Vec<SurfaceResult> = []
     /// One-shot update check (vía R): queued by the Elm loop,
     /// executed by screen_pump, applied as the surfaces banner.
@@ -745,8 +756,9 @@ pub fn queue_host_work(mut state: bluestar.gui.home.State, box_id: u64) {
             record = state.detail.record.clone()
         }
         jobs.push(HostJob { effect: effect, record: record })
-        if state.host_effects[i].kind == "blu_activation" {
-            // The code lives only in the queued job now.
+        if state.host_effects[i].kind == "blu_activation"
+            || state.host_effects[i].kind == "personal_api_key_save" {
+            // The secret lives only in the queued job now.
             state.host_effects[i].value = ""
         }
         i += 1
@@ -861,10 +873,13 @@ priv fn run_picker(kind: str, filter: str) -> Option<str>
 /// mutation persistence. Every outcome is reported back; what
 /// has no service yet says so instead of faking success.
 pub fn host_pump(box_id: u64) -> u64
-    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client }
+    needs {
+        std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random,
+        http.Client,
+    }
 {
     if box_id == 0 { return 0 }
-    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostJob>, Vec<bluestar.gui.home.DetailMutation>, str, str, bluestar.core.blu.BluMembership, Vec<str>, bluestar.services.blu_activation.BluConfig, bluestar.services.blu_activation.RefreshState, bool, i64)>(box_id, { mut box =>
+    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostJob>, Vec<bluestar.gui.home.DetailMutation>, str, str, bluestar.core.blu.BluMembership, Vec<str>, bluestar.services.blu_activation.BluConfig, bluestar.services.blu_activation.RefreshState, bool, i64, bluestar.services.secrets.SecretStore)>(box_id, { mut box =>
         let jobs = std.mem.take(mut box.host_queue)
         let mutations = std.mem.take(mut box.mutation_queue)
         let renew = box.blu_renew_pending
@@ -872,13 +887,14 @@ pub fn host_pump(box_id: u64) -> u64
         (jobs, mutations, box.app_data.clone(), box.separator.clone(),
          box.membership.clone(), box.running.clone(),
          box.blu_config.clone(), box.blu_state, renew,
-         box.blu_last_verify)
+         box.blu_last_verify, box.secret_store.clone())
     }) {
         .Some(values) => values
         .None => return 0
     }
     let (jobs, mutations, app_data, separator, membership, running,
-        blu_config, blu_state, blu_renew, blu_last_verify) = job
+        blu_config, blu_state, blu_renew, blu_last_verify,
+        secret_store) = job
     if jobs.len() == 0 && mutations.len() == 0 && !blu_renew { return 0 }
     let blu_now = std.sys.Clock.wall().ns / 1000000000
     let blu_membership = membership.clone()
@@ -1110,6 +1126,61 @@ pub fn host_pump(box_id: u64) -> u64
                     }
                 }
             }
+            "personal_api_key_save" => {
+                // Personal CurseForge/Nexus/Steam key into secure
+                // storage (vía W). The value comes only from the
+                // effect and is never logged or echoed: notices
+                // carry the provider name and, on failure, the
+                // safe SecretError message. settings.json and
+                // its legacy flags are not touched.
+                let provider = bluestar.services.personal_keys
+                    .provider_from_id(effect.target)
+                if provider is .None {
+                    result.notice = "Unknown API key provider."
+                } else {
+                    let found = provider ?? .CurseForge
+                    let label = bluestar.services.personal_keys
+                        .provider_label(found)
+                    match (try bluestar.services.personal_keys
+                        .save_personal_key(secret_store, found, effect.value)) {
+                        .Ok(outcome) => {
+                            result.ok = true
+                            result.notice = if outcome.warning is .Some(_) {
+                                "${label} API key saved in secure storage (encrypted file; no keyring available)."
+                            } else {
+                                "${label} API key saved in secure storage."
+                            }
+                        }
+                        .Err(error) => {
+                            result.notice =
+                                "Could not save the ${label} API key: ${error.message}"
+                        }
+                    }
+                }
+            }
+            "personal_api_key_delete" => {
+                let provider = bluestar.services.personal_keys
+                    .provider_from_id(effect.target)
+                if provider is .None {
+                    result.notice = "Unknown API key provider."
+                } else {
+                    let found = provider ?? .CurseForge
+                    let label = bluestar.services.personal_keys
+                        .provider_label(found)
+                    match (try bluestar.services.personal_keys
+                        .delete_personal_key(secret_store, found)) {
+                        .Ok(_) => {
+                            result.ok = true
+                            result.notice =
+                                "${label} personal API key deleted."
+                        }
+                        .Err(error) => {
+                            result.notice =
+                                "Could not delete the ${label} API key: ${error.message}"
+                        }
+                    }
+                }
+            }
             "file_picker" => {
                 match run_picker(effect.value, effect.message) {
                     .Some(picked) => {
@@ -1145,12 +1216,35 @@ pub fn host_pump(box_id: u64) -> u64
 /// instance removal, picker answers routed to the open dialog.
 pub fn apply_host_results(mut state: bluestar.gui.home.State, box_id: u64) {
     if box_id == 0 { return }
-    let results = match std.hot.try_with_box_mut<ExecutorBox, Vec<HostResult>>(box_id, { mut box =>
-        std.mem.take(mut box.host_results)
+    let drained = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostResult>, Vec<(str, str)>, Option<str>, Option<str>)>(box_id, { mut box =>
+        (std.mem.take(mut box.host_results), box.env_snapshot.clone(),
+         box.bundled_curseforge_key.clone(), box.bundled_nexus_key.clone())
     }) {
         .Some(values) => values
         .None => return
     }
+    let (results, env_snapshot, bundled_curseforge, bundled_nexus) = drained
+    // Effective source after deleting a personal key, per provider,
+    // computed once from the mailbox snapshot (values never leave
+    // this scope; Steam has no bundled key: personal > env only).
+    let curseforge_source_after_delete =
+        bluestar.services.personal_keys.key_source(
+            .None,
+            env_from(env_snapshot, "BLUESTAR_CURSEFORGE_API_KEY"),
+            bundled_curseforge,
+        )
+    let nexus_source_after_delete =
+        bluestar.services.personal_keys.key_source(
+            .None,
+            env_from(env_snapshot, "BLUESTAR_NEXUSMODS_API_KEY"),
+            bundled_nexus,
+        )
+    let steam_source_after_delete =
+        bluestar.services.personal_keys.key_source(
+            .None,
+            env_from(env_snapshot, "BLUESTAR_STEAM_API_KEY"),
+            .None,
+        )
     for result in results {
         if result.has_membership {
             bluestar.gui.home.apply_membership(mut state, result.membership)
@@ -1201,6 +1295,32 @@ pub fn apply_host_results(mut state: bluestar.gui.home.State, box_id: u64) {
             if state.focus_index >= state.cards.len() && state.cards.len() > 0 {
                 state.focus_index = state.cards.len() - 1
             }
+        }
+        if result.ok
+            && (result.kind == "personal_api_key_save"
+                || result.kind == "personal_api_key_delete") {
+            // Settings shows status + effective source only; it
+            // flips here, once the secure-storage write/delete
+            // actually landed. After a delete the source falls
+            // back to environment/bundled (precomputed above).
+            let saved = result.kind == "personal_api_key_save"
+            let source = if saved {
+                "personal"
+            } else if result.target == "curseforge" {
+                curseforge_source_after_delete.clone()
+            } else if result.target == "steam" {
+                steam_source_after_delete.clone()
+            } else {
+                nexus_source_after_delete.clone()
+            }
+            let _ = bluestar.gui.settings.on(
+                mut state.settings_state,
+                .SetPersonalKeyStatus {
+                    provider: result.target.clone(),
+                    configured: saved,
+                    source: source,
+                },
+            )
         }
         if result.kind == "file_picker" && result.picked_path.len() > 0 {
             if bluestar.gui.dialogs.is_open(state.dialog) {
@@ -1648,6 +1768,9 @@ priv fn execute_surface_job(
     membership: bluestar.core.blu.BluMembership,
     steam_root: str,
     env_snapshot: Vec<(str, str)>,
+    secret_store: bluestar.services.secrets.SecretStore,
+    bundled_curseforge_key: Option<str>,
+    bundled_nexus_key: Option<str>,
 ) -> SurfaceResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, http.Client } {
     let effect = job.effect
     let record = job.record
@@ -1797,7 +1920,7 @@ priv fn execute_surface_job(
                     break
                 }
             }
-            let config = host_mods_config(cache_dir, app_data, separator, effect.selected, env_snapshot)
+            let config = host_mods_config(cache_dir, app_data, separator, effect.selected, env_snapshot, secret_store, bundled_curseforge_key, bundled_nexus_key)
             let page = selected_u64(effect.selected, "page:")
             let outcome = bluestar.services.host_mods.browser_search(
                 membership, provider, query, page, record.app_id,
@@ -1836,7 +1959,7 @@ priv fn execute_surface_job(
                     break
                 }
             }
-            let config = host_mods_config(cache_dir, app_data, separator, [], env_snapshot)
+            let config = host_mods_config(cache_dir, app_data, separator, [], env_snapshot, secret_store, bundled_curseforge_key, bundled_nexus_key)
             let outcome = bluestar.services.host_mods.browser_install(
                 context, config,
                 bluestar.services.host_mods.BrowserInstallRequest {
@@ -1876,7 +1999,7 @@ priv fn execute_surface_job(
                         break
                     }
                 }
-                let config = host_mods_config(cache_dir, app_data, separator, [], env_snapshot)
+                let config = host_mods_config(cache_dir, app_data, separator, [], env_snapshot, secret_store, bundled_curseforge_key, bundled_nexus_key)
                 let outcome = bluestar.services.host_mods.manual_download(
                     context, config, provider, input, record.app_id,
                 )
@@ -2009,9 +2132,16 @@ priv fn selected_u64(selected: Vec<str>, prefix: str) -> u64 {
     0
 }
 
-/// Host mods config: cache under app data, API keys from the
-/// environment only (settings stores configured flags, never the
-/// values; personal keys in secure storage are a named gap).
+/// Host mods config: cache under app data, CurseForge/Nexus/Steam
+/// API keys resolved personal (secure storage, vía W) >
+/// environment (`BLUESTAR_CURSEFORGE_API_KEY` /
+/// `BLUESTAR_NEXUSMODS_API_KEY` / `BLUESTAR_STEAM_API_KEY`
+/// snapshot) > bundled (`bluestar.dat`, CurseForge/Nexus only;
+/// Steam has no bundled key), fresh on every surface job so
+/// saving/deleting a personal key in Settings applies without a
+/// restart. settings.json only stores legacy configured flags,
+/// never values, and its plain values are never read. Keys are
+/// never logged.
 priv fn env_from(snapshot: Vec<(str, str)>, name: str) -> Option<str> {
     for pair in snapshot {
         if pair.0 == name && pair.1.len() > 0 {
@@ -2027,7 +2157,11 @@ priv fn host_mods_config(
     separator: str,
     selected: Vec<str>,
     env_snapshot: Vec<(str, str)>,
-) -> bluestar.services.host_mods.HostModsConfig {
+    secret_store: bluestar.services.secrets.SecretStore,
+    bundled_curseforge_key: Option<str>,
+    bundled_nexus_key: Option<str>,
+) -> bluestar.services.host_mods.HostModsConfig
+needs { std.sys.Fs, std.sys.Process } {
     let config = bluestar.services.host_mods.host_mods_config(
         if cache_dir.len() > 0 {
             cache_dir.clone()
@@ -2035,8 +2169,27 @@ priv fn host_mods_config(
             "${app_data}${separator}cache"
         },
     )
-    config.curseforge_api_key = env_from(env_snapshot, "BLUESTAR_CURSEFORGE_API_KEY")
-    config.nexus_api_key = env_from(env_snapshot, "BLUESTAR_NEXUSMODS_API_KEY")
+    config.curseforge_api_key = bluestar.services.personal_keys
+        .resolve_provider_key(
+            secret_store,
+            .CurseForge,
+            env_from(env_snapshot, "BLUESTAR_CURSEFORGE_API_KEY"),
+            bundled_curseforge_key,
+        )
+    config.nexus_api_key = bluestar.services.personal_keys
+        .resolve_provider_key(
+            secret_store,
+            .NexusMods,
+            env_from(env_snapshot, "BLUESTAR_NEXUSMODS_API_KEY"),
+            bundled_nexus_key,
+        )
+    config.steam_api_key = bluestar.services.personal_keys
+        .resolve_provider_key(
+            secret_store,
+            .Steam,
+            env_from(env_snapshot, "BLUESTAR_STEAM_API_KEY"),
+            .None,
+        )
     for entry in selected {
         if entry.starts_with("sort:") {
             config.sort_by = entry[5..entry.len()].clone()
@@ -2168,7 +2321,7 @@ pub fn screen_pump(
     box_id: u64,
 ) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client } {
     if box_id == 0 { return 0 }
-    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<bluestar.storage.SettingsRecord>, Vec<bluestar.catalog.CatalogApp>, Vec<LoadJob>, Vec<DetailsJob>, Vec<bluestar.gui.library.GameCard>, str, str, str, bool, i64, Vec<SurfaceJob>, bool, bluestar.core.blu.BluMembership, str, Vec<(str, str)>)>(box_id, { mut box =>
+    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<bluestar.storage.SettingsRecord>, Vec<bluestar.catalog.CatalogApp>, Vec<LoadJob>, Vec<DetailsJob>, Vec<bluestar.gui.library.GameCard>, str, str, str, bool, i64, Vec<SurfaceJob>, bool, bluestar.core.blu.BluMembership, str, Vec<(str, str)>, bluestar.services.secrets.SecretStore, Option<str>, Option<str>)>(box_id, { mut box =>
         let records = std.mem.take(mut box.settings_queue)
         let adds = std.mem.take(mut box.add_queue)
         let loads = std.mem.take(mut box.load_queue)
@@ -2189,14 +2342,17 @@ pub fn screen_pump(
         (records, adds, loads, details, covers, box.app_data.clone(),
             box.cache_dir.clone(), box.separator.clone(), box.use_fixtures,
             box.details_cooldown_until, surface_jobs, update_queued,
-            box.membership.clone(), box.facts.steam_root.clone(), box.env_snapshot.clone())
+            box.membership.clone(), box.facts.steam_root.clone(), box.env_snapshot.clone(),
+            box.secret_store.clone(), box.bundled_curseforge_key.clone(),
+            box.bundled_nexus_key.clone())
     }) {
         .Some(values) => values
         .None => return 0
     }
     let (records, adds, loads, details, covers, app_data, cache_dir,
         separator, fixtures, cooldown_until, surface_jobs, update_queued,
-        membership, steam_root, env_snapshot) = job
+        membership, steam_root, env_snapshot, secret_store,
+        bundled_curseforge_key, bundled_nexus_key) = job
     let done = records.len() + adds.len()
         + (if loads.len() > 0 { 1 } else { 0 })
         + (if details.len() > 0 { 1 } else { 0 }) + covers.len()
@@ -2327,7 +2483,8 @@ pub fn screen_pump(
     for surface_job in surface_jobs {
         surface_results.push(execute_surface_job(
             surface_job, app_data, cache_dir, separator, membership,
-            steam_root, env_snapshot,
+            steam_root, env_snapshot, secret_store,
+            bundled_curseforge_key, bundled_nexus_key,
         ))
     }
     let update_banner: Option<bluestar.services.host_desktop.UpdateBannerInfo> =
@@ -3187,12 +3344,55 @@ pub fn on_with_executor(
 pub fn run(
     host: HostFacts,
 ) -> u8 needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.tasks.Tasks,
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random,
+    std.tasks.Tasks,
     ui.WindowHost, bluestar.platform.webview.WebViewHost, http.Client,
 } {
     let use_fixtures = host.use_fixtures
     let blu_config = host.blu_config.clone()
     let state = initial_state_host(host)
+    // Personal API keys (vía W): resolve the secure-storage handle
+    // and the bundled keys on this thread (Env does not travel
+    // into workers), seed the Settings status (configured or not,
+    // never the value) and hand both to the executor mailbox.
+    let secret_store = bluestar.services.personal_keys.store_for(
+        state.facts.app_data.clone(),
+        bluestar.platform.current_os(),
+    )
+    state.settings_state.curseforge_personal_configured =
+        bluestar.services.personal_keys.personal_key_configured(
+            secret_store, .CurseForge)
+    state.settings_state.nexus_personal_configured =
+        bluestar.services.personal_keys.personal_key_configured(
+            secret_store, .NexusMods)
+    state.settings_state.steam_personal_configured =
+        bluestar.services.personal_keys.personal_key_configured(
+            secret_store, .Steam)
+    let self_path: Option<str> = try { std.sys.Process.self_path()? }
+    let exe_dir = match self_path {
+        .Some(path) => bluestar.services.shortcuts.parent_dir(path)
+        .None => ""
+    }
+    let bundled = bluestar.services.personal_keys.bundled_keys(
+        exe_dir,
+        bluestar.platform.current_os(),
+        env_value("BLUESTAR_SECRETS_KEY"),
+    )
+    state.settings_state.curseforge_key_source =
+        bluestar.services.personal_keys.key_source_for(
+            secret_store, .CurseForge,
+            env_value("BLUESTAR_CURSEFORGE_API_KEY"), bundled.0.clone(),
+        )
+    state.settings_state.nexus_key_source =
+        bluestar.services.personal_keys.key_source_for(
+            secret_store, .NexusMods,
+            env_value("BLUESTAR_NEXUSMODS_API_KEY"), bundled.1.clone(),
+        )
+    state.settings_state.steam_key_source =
+        bluestar.services.personal_keys.key_source_for(
+            secret_store, .Steam,
+            env_value("BLUESTAR_STEAM_API_KEY"), .None,
+        )
     let box_id = executor_box_new(state.facts)
     let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
         box.app_data = state.facts.app_data.clone()
@@ -3202,8 +3402,12 @@ pub fn run(
         box.blu_config = blu_config.clone()
         box.blu_renew_pending = !use_fixtures
         box.use_fixtures = use_fixtures
+        box.secret_store = secret_store.clone()
+        box.bundled_curseforge_key = bundled.0.clone()
+        box.bundled_nexus_key = bundled.1.clone()
         for name in [
             "BLUESTAR_CURSEFORGE_API_KEY", "BLUESTAR_NEXUSMODS_API_KEY",
+            "BLUESTAR_STEAM_API_KEY",
             "HOME", "USERPROFILE", "APPDATA",
         ] {
             if env_value(name) is .Some(value) {
@@ -3688,7 +3892,7 @@ test "gui webview host without a runtime reports unavailable and close settles" 
 }
 
 test "gui host pump deletes instance, persists detail mutation, greeting" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, http.Client.Stub(.empty()), bluestar.downloads.depot_sidecar.NoProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, http.Client.Stub(.empty()), bluestar.downloads.depot_sidecar.NoProcess } {
         let id = "11111111-2222-3333-4444-555555555555"
         let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances/${id}")
         let _ = try std.sys.write_text(
@@ -4025,9 +4229,163 @@ test "gui surface host executes modpack export shortcuts and browser refusal" {
         assert fs_exists(
             "/home/tester/.local/share/applications/Fixture.desktop",
         )
-        // Nexus search is honestly unsupported, busy flag settled.
+        // Nexus search without a personal key in env is honestly
+        // api_key_required (GraphQL v2 search exists, vía W), busy
+        // flag settled.
         assert !state.detail.surfaces.browser_busy
         assert state.notice.contains("Nexus")
             || state.detail.surfaces.browser_status.contains("Nexus")
+    }
+}
+
+test "gui personal api key save delete through settings and host pump" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed,
+        http.Client.Stub(.empty()),
+        bluestar.downloads.depot_sidecar.NoProcess,
+    } {
+        let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances")
+        let _ = try std.sys.write_text(
+            "/data/BlueStar/settings.json",
+            bluestar.storage.fixtures.SETTINGS_JSON,
+        )
+        let state = initial_state_host(HostFacts {
+            app_data: .Some("/data/BlueStar"),
+        })
+        let box_id = executor_box_new(state.facts)
+        assert box_id != 0
+        let store = bluestar.services.secrets.SecretStore {
+            dir: "/data/BlueStar/secure",
+            os: .Linux,
+            secret_tool: .None,
+            machine_id: .Some(std.bytes.of_str("linux|fixture-machine-id")),
+            allow_plain_file: false,
+        }
+        let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+            box.app_data = "/data/BlueStar"
+            box.separator = "/"
+            box.secret_store = store.clone()
+            box.env_snapshot = [
+                ("BLUESTAR_CURSEFORGE_API_KEY", "fixture-env-key"),
+                ("BLUESTAR_STEAM_API_KEY", "fixture-steam-env-key"),
+            ]
+            box.bundled_curseforge_key = .Some("fixture-bundled-key")
+            true
+        })
+        assert !state.settings_state.curseforge_personal_configured
+        assert !state.settings_state.steam_personal_configured
+
+        // Settings editor -> Home -> host queue: el valor sale del
+        // log de Home apenas se encola el job.
+        bluestar.gui.home.apply(
+            mut state, .Settings(.EditPersonalKey { provider: "curseforge" }))
+        bluestar.gui.home.apply(
+            mut state,
+            .Settings(.PersonalKeyDraftChanged {
+                value: "fixture-personal-key",
+            }),
+        )
+        bluestar.gui.home.apply(mut state, .Settings(.SavePersonalKey))
+        assert state.settings_state.api_key_draft == ""
+        queue_host_work(mut state, box_id)
+        for effect in state.host_effects {
+            assert effect.value != "fixture-personal-key"
+        }
+        assert host_pump(box_id) == 1
+        apply_host_results(mut state, box_id)
+        assert state.settings_state.curseforge_personal_configured
+        assert state.settings_state.curseforge_key_source == "personal"
+        assert state.notice.contains("CurseForge")
+        assert !state.notice.contains("fixture-personal-key")
+        // Secure storage la tiene; settings.json no la contiene.
+        assert bluestar.services.personal_keys.personal_key(
+            store, .CurseForge)? == .Some("fixture-personal-key")
+        let settings_text: Option<str> = try {
+            std.sys.Fs.read_text("/data/BlueStar/settings.json")?
+        }
+        assert !(settings_text ?? "").contains("fixture-personal-key")
+
+        // Resolución del host: personal gana a env y a bundled.
+        let config = host_mods_config(
+            "/data/BlueStar/cache", "/data/BlueStar", "/", [],
+            [("BLUESTAR_CURSEFORGE_API_KEY", "fixture-env-key")],
+            store, .Some("fixture-bundled-key"), .None,
+        )
+        assert config.curseforge_api_key == .Some("fixture-personal-key")
+
+        // Borrar: estado cae tras el host y la resolución vuelve
+        // al entorno.
+        bluestar.gui.home.apply(
+            mut state,
+            .Settings(.DeletePersonalKey { provider: "curseforge" }),
+        )
+        queue_host_work(mut state, box_id)
+        assert host_pump(box_id) == 1
+        apply_host_results(mut state, box_id)
+        assert !state.settings_state.curseforge_personal_configured
+        assert state.settings_state.curseforge_key_source == "env"
+        assert !bluestar.services.personal_keys.personal_key_configured(
+            store, .CurseForge)
+        let after = host_mods_config(
+            "/data/BlueStar/cache", "/data/BlueStar", "/", [],
+            [("BLUESTAR_CURSEFORGE_API_KEY", "fixture-env-key")],
+            store, .Some("fixture-bundled-key"), .None,
+        )
+        assert after.curseforge_api_key == .Some("fixture-env-key")
+
+        // Steam: mismo camino Settings -> host -> secure storage,
+        // resolución personal > entorno (sin bundled), y al borrar
+        // la fuente visible y la resolución caen al entorno.
+        bluestar.gui.home.apply(
+            mut state, .Settings(.EditPersonalKey { provider: "steam" }))
+        bluestar.gui.home.apply(
+            mut state,
+            .Settings(.PersonalKeyDraftChanged {
+                value: "fixture-steam-personal",
+            }),
+        )
+        bluestar.gui.home.apply(mut state, .Settings(.SavePersonalKey))
+        assert state.settings_state.api_key_draft == ""
+        queue_host_work(mut state, box_id)
+        for effect in state.host_effects {
+            assert effect.value != "fixture-steam-personal"
+        }
+        assert host_pump(box_id) == 1
+        apply_host_results(mut state, box_id)
+        assert state.settings_state.steam_personal_configured
+        assert state.settings_state.steam_key_source == "personal"
+        assert state.notice.contains("Steam")
+        assert !state.notice.contains("fixture-steam-personal")
+        assert bluestar.services.personal_keys.personal_key(
+            store, .Steam)? == .Some("fixture-steam-personal")
+        let settings_after_steam: Option<str> = try {
+            std.sys.Fs.read_text("/data/BlueStar/settings.json")?
+        }
+        assert !(settings_after_steam ?? "")
+            .contains("fixture-steam-personal")
+        let steam_config = host_mods_config(
+            "/data/BlueStar/cache", "/data/BlueStar", "/", [],
+            [("BLUESTAR_STEAM_API_KEY", "fixture-steam-env-key")],
+            store, .None, .None,
+        )
+        assert steam_config.steam_api_key == .Some("fixture-steam-personal")
+
+        bluestar.gui.home.apply(
+            mut state,
+            .Settings(.DeletePersonalKey { provider: "steam" }),
+        )
+        queue_host_work(mut state, box_id)
+        assert host_pump(box_id) == 1
+        apply_host_results(mut state, box_id)
+        assert !state.settings_state.steam_personal_configured
+        assert state.settings_state.steam_key_source == "env"
+        assert !bluestar.services.personal_keys.personal_key_configured(
+            store, .Steam)
+        let steam_after = host_mods_config(
+            "/data/BlueStar/cache", "/data/BlueStar", "/", [],
+            [("BLUESTAR_STEAM_API_KEY", "fixture-steam-env-key")],
+            store, .None, .None,
+        )
+        assert steam_after.steam_api_key == .Some("fixture-steam-env-key")
     }
 }
