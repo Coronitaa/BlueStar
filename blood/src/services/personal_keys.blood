@@ -30,8 +30,9 @@
 ///   servicio de descarga, así que guardar su clave acá sería
 ///   prometer algo que nadie consume: responden
 ///   `unsupported_provider`.
-/// - Windows: DPAPI todavía no está porteado en `secrets`, así que
-///   guardar falla cerrado (`dpapi_not_ported`) en vez de degradar
+/// - Windows: DPAPI CurrentUser vía el shim `bs_dpapi_*` (vía X),
+///   blob crudo en `<hash>.dat` como .NET; si el shim no está,
+///   guardar falla cerrado (`dpapi_unavailable`) en vez de degradar
 ///   a archivo plano. Leer una clave ya guardada por otra vía
 ///   (keyring/archivo legacy) sí funciona.
 /// - El estado que ve la UI es solo `configured: bool` + fuente
@@ -149,7 +150,7 @@ pub fn save_personal_key(
     provider: bluestar.services.mods_online.ApiKeyProvider,
     value: str,
 ) -> bluestar.services.secrets.StoreOutcome
-needs { std.sys.Fs, std.sys.Process, std.sys.Random }
+needs { std.sys.Fs, std.sys.Process, std.sys.Random, bluestar.services.secrets.Dpapi }
 fails { bluestar.services.secrets.SecretError } {
     if !supported(provider) {
         fail key_error(
@@ -205,7 +206,7 @@ pub fn personal_key(
     store: bluestar.services.secrets.SecretStore,
     provider: bluestar.services.mods_online.ApiKeyProvider,
 ) -> Option<str>
-needs { std.sys.Fs, std.sys.Process }
+needs { std.sys.Fs, std.sys.Process, bluestar.services.secrets.Dpapi }
 fails { bluestar.services.secrets.SecretError } {
     if !supported(provider) || store.dir.trim().len() == 0 {
         return .None
@@ -224,7 +225,7 @@ fails { bluestar.services.secrets.SecretError } {
 pub fn personal_key_configured(
     store: bluestar.services.secrets.SecretStore,
     provider: bluestar.services.mods_online.ApiKeyProvider,
-) -> bool needs { std.sys.Fs, std.sys.Process } {
+) -> bool needs { std.sys.Fs, std.sys.Process, bluestar.services.secrets.Dpapi } {
     match (try personal_key(store, provider)) {
         .Ok(value) => value is .Some(_)
         .Err(_) => false
@@ -259,7 +260,7 @@ pub fn key_source_for(
     provider: bluestar.services.mods_online.ApiKeyProvider,
     from_env: Option<str>,
     bundled: Option<str>,
-) -> str needs { std.sys.Fs, std.sys.Process } {
+) -> str needs { std.sys.Fs, std.sys.Process, bluestar.services.secrets.Dpapi } {
     let personal: Option<str> = match (try personal_key(store, provider)) {
         .Ok(value) => value
         .Err(_) => Option<str>.None
@@ -278,7 +279,7 @@ pub fn resolve_provider_key(
     provider: bluestar.services.mods_online.ApiKeyProvider,
     from_env: Option<str>,
     bundled: Option<str>,
-) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, bluestar.services.secrets.Dpapi } {
     let personal: Option<str> = match (try personal_key(store, provider)) {
         .Ok(value) => value
         .Err(_) => Option<str>.None
@@ -336,6 +337,7 @@ test "personal keys save read delete in secure storage only" {
     provide {
         std.sys.MemFs, std.sys.Random.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.services.secrets.NoDpapi,
     } {
         let store = fixture_store()
         assert !personal_key_configured(store, .CurseForge)
@@ -403,6 +405,7 @@ test "personal keys resolution order secure over env over bundled" {
     provide {
         std.sys.MemFs, std.sys.Random.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.services.secrets.NoDpapi,
     } {
         let store = fixture_store()
         // Sin personal: env gana a bundled; sin env, bundled.
@@ -486,6 +489,7 @@ test "personal keys reject blank placeholder whitespace and other providers" {
     provide {
         std.sys.MemFs, std.sys.Random.Fixed,
         bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.services.secrets.NoDpapi,
     } {
         let store = fixture_store()
         for bad in ["", "   ", "YOUR-API-KEY", "fixture key with spaces"] {

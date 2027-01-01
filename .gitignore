@@ -111,6 +111,8 @@ blood/native/*
 !blood/native/webview/**
 !blood/native/machineid/
 !blood/native/machineid/**
+!blood/native/dpapi/
+!blood/native/dpapi/**
 blood/native/webview/vendor/
 blood/native/webview/*.a
 blood/native/webview/*.o

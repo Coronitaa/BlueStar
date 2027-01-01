@@ -38,6 +38,10 @@ Package {
     // C shim in `native/machineid/` — registry MachineGuid, SMBIOS
     // firmware table and the Wine linux id on Windows, honest null
     // stub elsewhere. Strings only across the boundary.
+    // DPAPI (src/services/secrets.blood, vía X): our own C shim in
+    // `native/dpapi/` — CryptProtectData/CryptUnprotectData
+    // CurrentUser on Windows (crypt32), honest null stub elsewhere.
+    // Plaintext UTF-8 / blob hex strings only across the boundary.
     ffi: Ffi {
         symbols: [
             "ddm_version",
@@ -63,6 +67,10 @@ Package {
             "bs_machine_id_wine_linux_id",
             "bs_machine_id_machine_guid",
             "bs_machine_id_smbios_hex",
+            // DPAPI secret storage (src/services/secrets.blood, vía X).
+            "bs_dpapi_protect_hex",
+            "bs_dpapi_unprotect_hex",
+            "bs_dpapi_unprotect_to_hex",
         ]
         common: Link {
             libs: ["depotdownloader_mod"]
@@ -72,8 +80,9 @@ Package {
             c_sources: [
                 "native/webview/bs_webview_linux.c",
                 "native/machineid/bs_machine_id_stub.c",
+                "native/dpapi/bs_dpapi_stub.c",
             ]
-            include_dirs: ["native/webview", "native/machineid"]
+            include_dirs: ["native/webview", "native/machineid", "native/dpapi"]
             c_flags: [
                 "-std=c11",
                 "-I/usr/include/webkitgtk-6.0",
@@ -107,10 +116,11 @@ Package {
             c_sources: [
                 "native/webview/bs_webview_windows.c",
                 "native/machineid/bs_machine_id_windows.c",
+                "native/dpapi/bs_dpapi_windows.c",
             ]
             include_dirs: [
                 "native/webview", "native/webview/vendor/include",
-                "native/machineid",
+                "native/machineid", "native/dpapi",
             ]
             c_flags: [
                 "-std=c11",
@@ -122,7 +132,7 @@ Package {
             ]
             libs: [
                 "ws2_32", "advapi32", "bcrypt", "userenv", "xinput",
-                "ole32", "user32", "shell32", "shlwapi",
+                "ole32", "user32", "shell32", "shlwapi", "crypt32",
             ]
             ld_flags: ["-Wl,/DELAYLOAD:xinput1_4.dll"]
         }
@@ -130,8 +140,9 @@ Package {
             c_sources: [
                 "native/webview/bs_webview_stub.c",
                 "native/machineid/bs_machine_id_stub.c",
+                "native/dpapi/bs_dpapi_stub.c",
             ]
-            include_dirs: ["native/webview", "native/machineid"]
+            include_dirs: ["native/webview", "native/machineid", "native/dpapi"]
             c_flags: ["-std=c11", "-DBS_WEBVIEW_STUB_STANDALONE"]
         }
     }
