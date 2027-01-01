@@ -99,6 +99,23 @@ priv fn fs_is_dir(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+/// Regular file on disk. Blood's `Fs.stat` exposes no permission
+/// bits, so this is the strongest "executable" fact the entry point
+/// can gather for the pure compat locator/health functions: a
+/// directory (or a missing path) named `umu-run`/`python3`/`proton`
+/// never counts, unlike the old exists-only checks.
+priv fn fs_is_file(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(stat) => stat.kind is .File
+        .Err(_) => false
+    }
+}
+
+priv fn fs_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let read: Option<str> = try { std.sys.Fs.read_text(path)? }
+    read
+}
+
 /// Broad whitelisted environment for a launched game. Blood cannot
 /// enumerate the inherited environment, and a short whitelist would
 /// break games that need DISPLAY/XDG/session-bus, so this lists the
@@ -187,20 +204,113 @@ pub fn resolve_blu(
     bluestar.services.blu_activation.current_membership(config, now_unix)
 }
 
+/// `libraryfolders.vdf` text under a Steam root, in the two places
+/// Steam writes it (`steamapps/` on current installs, `config/` on
+/// older ones). `None` when neither file is readable.
+priv fn libraryfolders_text(
+    steam_root: str,
+    separator: str,
+) -> Option<str> needs { std.sys.Fs } {
+    for relative in [
+        "steamapps${separator}libraryfolders.vdf",
+        "config${separator}libraryfolders.vdf",
+    ] {
+        let text = fs_read_text_opt("${steam_root}${separator}${relative}")
+        if text is .Some(_) {
+            return text
+        }
+    }
+    .None
+}
+
+/// Steam library folders for a root, gathered from disk and decided
+/// by `steam_local.library_folders`: the root first, then every
+/// `libraryfolders.vdf` `path` that is a real directory,
+/// de-duplicated case-insensitively by the pure function.
+pub fn steam_library_folders(
+    steam_root: str,
+    separator: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let text = libraryfolders_text(steam_root, separator)
+    let existing: Vec<str> = []
+    if fs_is_dir(steam_root) {
+        existing.push(steam_root.clone())
+    }
+    if text is .Some(value) {
+        for path in bluestar.launcher.steam_local.library_folder_paths(value) {
+            if fs_is_dir(path) {
+                existing.push(path.clone())
+            }
+        }
+    }
+    bluestar.launcher.steam_local.library_folders(steam_root, text, existing)
+}
+
+/// Whether a candidate directory really looks like a Steam root:
+/// the platform marker (`steamapps/` or `steam.sh` on Linux,
+/// `steam.exe`/`Steam.exe` on Windows) or a `libraryfolders.vdf`
+/// that `steam_local` parses into at least one library path. A bare
+/// existing directory is never accepted.
+priv fn steam_root_valid(
+    os: bluestar.platform.TargetOs,
+    candidate: str,
+) -> bool needs { std.sys.Fs } {
+    let separator = os.separator()
+    let marker = match os {
+        .Linux => fs_is_dir("${candidate}${separator}steamapps")
+            || fs_is_file("${candidate}${separator}steam.sh")
+        .Windows => fs_is_file("${candidate}${separator}steam.exe")
+            || fs_is_file("${candidate}${separator}Steam.exe")
+        _ => false
+    }
+    if marker {
+        return true
+    }
+    match libraryfolders_text(candidate, separator) {
+        .Some(text) =>
+            bluestar.launcher.steam_local.library_folder_paths(text).len() > 0
+        .None => false
+    }
+}
+
+/// Steam root discovery over injected facts (no registry): the
+/// service layer's candidate lists in .NET order, each validated on
+/// disk by `steam_root_valid` (marker or parseable
+/// `libraryfolders.vdf`).
+pub fn discover_steam_root_in(
+    os: bluestar.platform.TargetOs,
+    home: Option<str>,
+    program_files_x86: Option<str>,
+    program_files: Option<str>,
+) -> Option<str> needs { std.sys.Fs } {
+    let candidates = match os {
+        .Linux => bluestar.services.shortcuts.linux_steam_candidates(home ?? "")
+        .Windows => bluestar.services.shortcuts.windows_steam_candidates(
+            program_files_x86,
+            program_files,
+        )
+        _ => []
+    }
+    for candidate in candidates {
+        if candidate.len() > 0 && steam_root_valid(os, candidate) {
+            return .Some(candidate.clone())
+        }
+    }
+    .None
+}
+
 /// Steam root discovery without a registry: the service layer's
-/// candidate lists, validated on disk.
+/// candidate lists, validated on disk (see `discover_steam_root_in`).
 pub fn discover_steam_root(
     os: bluestar.platform.TargetOs,
     home: Option<str>,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    match os {
-        .Linux => bluestar.services.shortcuts.find_linux_steam_path(home ?? "")
-        .Windows => bluestar.services.shortcuts.find_windows_steam_path(
-            env_value("ProgramFiles(x86)"),
-            env_value("ProgramFiles"),
-        )
-        _ => .None
-    }
+    discover_steam_root_in(
+        os,
+        home,
+        env_value("ProgramFiles(x86)"),
+        env_value("ProgramFiles"),
+    )
 }
 
 /// First existing directory among `candidates`.
@@ -213,70 +323,249 @@ priv fn first_existing_dir(candidates: Vec<str>) -> Option<str> needs { std.sys.
     .None
 }
 
-/// `umu-run` on PATH, else the copy BlueStar keeps under the data
-/// home (`runtimes/umu`), mirroring `CompatRunnerLocator`.
-pub fn locate_umu_run(
+/// `umu-run` over injected facts, decided by
+/// `compat.find_umu_run`: PATH first, then BlueStar's bundled copy
+/// under the XDG data home (`runtimes/umu`). Only regular files are
+/// offered to the pure locator as executable candidates, so a
+/// directory named `umu-run` on PATH no longer shadows the bundled
+/// copy. Linux-only: the compat module speaks `/` paths.
+pub fn locate_umu_run_in(
     home: Option<str>,
-    separator: str,
-) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    if env_value("PATH") is .Some(path_value) {
+    xdg_data_home: Option<str>,
+    path_variable: Option<str>,
+) -> Option<str> needs { std.sys.Fs } {
+    let executable_files: Vec<str> = []
+    if path_variable is .Some(path_value) {
         for dir in path_value.split(":") {
             if dir.len() > 0 {
-                let candidate = "${dir}${separator}umu-run"
-                if fs_exists(candidate) {
-                    return .Some(candidate)
+                let candidate = "${dir}/umu-run"
+                if fs_is_file(candidate) {
+                    executable_files.push(candidate)
                 }
             }
         }
     }
-    let data_home = match env_value("XDG_DATA_HOME") {
-        .Some(value) => value.clone()
-        .None => match home {
-            .Some(value) => "${value}${separator}.local${separator}share"
-            .None => return .None
+    // The bundled candidate only exists when a data home can be
+    // formed; without home and without XDG there is nothing to
+    // offer (and `find_umu_run` must not invent `/.local/share`).
+    let home_text = home ?? ""
+    let has_data_home = home_text.len() > 0
+        || match xdg_data_home.clone() {
+            .Some(value) => value.len() > 0
+            .None => false
+        }
+    if has_data_home {
+        let bundled = "${bluestar.launcher.compat.data_home(home_text, xdg_data_home.clone())}/BlueStar/runtimes/umu/umu-run"
+        if fs_is_file(bundled) {
+            executable_files.push(bundled)
         }
     }
-    let bundled = "${data_home}${separator}BlueStar${separator}runtimes${separator}umu${separator}umu-run"
-    if fs_exists(bundled) {
-        return .Some(bundled)
-    }
-    .None
+    bluestar.launcher.compat.find_umu_run(
+        home_text,
+        xdg_data_home,
+        path_variable,
+        executable_files,
+    )
 }
 
-/// A Proton script under the Steam root: `compatibilitytools.d`
-/// builds and `steamapps/common/Proton*`, lexicographically last
-/// name wins (newest GE-Proton spelling). No health checks here;
-/// the plan reports what it used.
-pub fn locate_proton_script(
-    steam_root: Option<str>,
+/// `umu-run` on PATH, else the copy BlueStar keeps under the data
+/// home (`runtimes/umu`), mirroring `CompatRunnerLocator` through
+/// `compat.find_umu_run`. Non-`/` separators (Windows) have no umu:
+/// `None`, never a guessed path.
+pub fn locate_umu_run(
+    home: Option<str>,
     separator: str,
-) -> Option<str> needs { std.sys.Fs } {
-    let root = match steam_root {
-        .Some(value) => value.clone()
-        .None => return .None
+) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if separator != "/" {
+        return .None
     }
-    let best = ""
-    for base in [
-        "${root}${separator}compatibilitytools.d",
-        "${root}${separator}steamapps${separator}common",
-    ] {
+    locate_umu_run_in(home, env_value("XDG_DATA_HOME"), env_value("PATH"))
+}
+
+/// Real umu health over injected facts, decided by
+/// `compat.evaluate_health`: `python3` must be a regular file on
+/// PATH and the two user-namespace sysctls (read from the given
+/// paths; absent file = unrestricted, like .NET) must not block
+/// unprivileged user namespaces. This replaces the exists-only
+/// `umu_usable` the CLI/GUI used to derive from `umu_run` alone:
+/// feed the result to
+/// `bluestar.services.launcher.apply_umu_health` /
+/// `plan_launch_with_health` so the fallback reason is the real
+/// one (missing python3, blocked userns), not "not found".
+pub fn umu_health_in(
+    umu_run: Option<str>,
+    path_variable: Option<str>,
+    apparmor_userns_sysctl_path: str,
+    userns_clone_sysctl_path: str,
+) -> bluestar.launcher.compat.Health needs { std.sys.Fs } {
+    let executable_files: Vec<str> = []
+    if path_variable is .Some(path_value) {
+        for dir in path_value.split(":") {
+            if dir.len() > 0 {
+                let candidate = "${dir}/python3"
+                if fs_is_file(candidate) {
+                    executable_files.push(candidate)
+                }
+            }
+        }
+    }
+    bluestar.launcher.compat.evaluate_health(
+        umu_run,
+        path_variable,
+        executable_files,
+        fs_read_text_opt(apparmor_userns_sysctl_path),
+        fs_read_text_opt(userns_clone_sysctl_path),
+    )
+}
+
+/// `CompatHealth.Check` on this host: PATH and the kernel sysctls
+/// under `/proc/sys/kernel`. The entry point arms it next to
+/// `locate_umu_run`; the final consumption points are
+/// `cli.blood`'s `launch_request` (`umu_usable` /
+/// `umu_fallback_reason`) and `gui/library.blood`'s `build_request`
+/// + `launch_intent`, which still derive usability from existence
+/// until they take this health (via
+/// `services.launcher.apply_umu_health`).
+pub fn umu_health(
+    umu_run: Option<str>,
+) -> bluestar.launcher.compat.Health needs { std.sys.Fs, std.sys.Env } {
+    umu_health_in(
+        umu_run,
+        env_value("PATH"),
+        "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+        "/proc/sys/kernel/unprivileged_userns_clone",
+    )
+}
+
+/// Every Proton install the pure locator can see from disk:
+/// `compatibilitytools.d`, each Steam library's
+/// `steamapps/common` (libraries from `libraryfolders.vdf` via
+/// `steam_local`), and umu's own `compatibilitytools` under the
+/// data home. `compat.find_protons` decides membership and natural
+/// ordering (GE-Proton10 above GE-Proton9); a build counts only
+/// when its `proton` script is a regular file.
+pub fn locate_protons(
+    steam_root: Option<str>,
+    home: Option<str>,
+    xdg_data_home: Option<str>,
+) -> Vec<bluestar.launcher.compat.ProtonInstall> needs { std.sys.Fs } {
+    let libraries: Vec<str> = match steam_root.clone() {
+        .Some(root) => steam_library_folders(root, "/")
+        .None => []
+    }
+    let roots: Vec<str> = []
+    if steam_root is .Some(root) {
+        roots.push("${root}/compatibilitytools.d")
+        for library in libraries.clone() {
+            roots.push("${library}/steamapps/common")
+        }
+    }
+    let home_text = home ?? ""
+    let has_data_home = home_text.len() > 0
+        || match xdg_data_home.clone() {
+            .Some(value) => value.len() > 0
+            .None => false
+        }
+    if has_data_home {
+        roots.push(
+            "${bluestar.launcher.compat.data_home(home_text.clone(), xdg_data_home.clone())}/umu/compatibilitytools",
+        )
+    }
+    let dir_listing: Vec<str> = []
+    let existing_files: Vec<str> = []
+    for base in roots {
         let entries = match (try std.sys.Fs.list(base)) {
             .Ok(value) => value
             .Err(_) => continue
         }
         for entry in entries {
             if entry.kind is .Dir {
-                let candidate = "${base}${separator}${entry.name}${separator}proton"
-                if fs_exists(candidate) && candidate > best {
-                    best = candidate.clone()
+                let dir = "${base}/${entry.name}"
+                dir_listing.push(dir.clone())
+                if fs_is_file("${dir}/proton") {
+                    existing_files.push("${dir}/proton")
                 }
             }
         }
     }
-    if best.len() == 0 {
+    bluestar.launcher.compat.find_protons(
+        home_text,
+        xdg_data_home,
+        steam_root,
+        libraries,
+        dir_listing,
+        existing_files,
+    )
+}
+
+/// The Proton install a launch should use, decided by
+/// `compat.resolve_proton`: a runner folder with a real `proton`
+/// script wins, the `GE-Proton` keyword picks the newest GE build,
+/// anything else (including `UMU-Proton`) falls back to the newest
+/// install in natural order.
+pub fn locate_proton_install_for(
+    steam_root: Option<str>,
+    home: Option<str>,
+    xdg_data_home: Option<str>,
+    runner: Option<str>,
+) -> Option<bluestar.launcher.compat.ProtonInstall> needs { std.sys.Fs } {
+    let runner_has_script = match runner.clone() {
+        .Some(folder) => folder.trim().len() > 0
+            && fs_is_file("${folder}/proton")
+        .None => false
+    }
+    bluestar.launcher.compat.resolve_proton(
+        runner,
+        locate_protons(steam_root, home, xdg_data_home),
+        runner_has_script,
+    )
+}
+
+/// Proton script for an explicit runner/home (see
+/// `locate_proton_install_for`).
+pub fn locate_proton_script_for(
+    steam_root: Option<str>,
+    home: Option<str>,
+    xdg_data_home: Option<str>,
+    runner: Option<str>,
+) -> Option<str> needs { std.sys.Fs } {
+    match locate_proton_install_for(steam_root, home, xdg_data_home, runner) {
+        .Some(proton) => .Some(bluestar.launcher.compat.proton_script(proton))
+        .None => .None
+    }
+}
+
+/// `wineserver` beside a Proton install (`files/bin`, older builds
+/// `dist/bin`), decided by `compat.proton_wine_server` over the
+/// candidates that are regular files on disk.
+pub fn proton_wineserver(
+    proton: bluestar.launcher.compat.ProtonInstall,
+) -> Option<str> needs { std.sys.Fs } {
+    let existing: Vec<str> = []
+    for sub in ["files", "dist"] {
+        let candidate = "${proton.directory}/${sub}/bin/wineserver"
+        if fs_is_file(candidate) {
+            existing.push(candidate)
+        }
+    }
+    bluestar.launcher.compat.proton_wine_server(proton, existing)
+}
+
+/// A Proton script under the Steam root, newest in natural order
+/// (GE-Proton10 above GE-Proton9, never lexicographic), across
+/// `compatibilitytools.d` and every library's `steamapps/common`.
+/// Kept signature for existing callers (GUI head); the entry point
+/// uses `locate_proton_script_for` to also see umu's
+/// compatibilitytools and the configured runner. Non-`/`
+/// separators (Windows) have no Proton script: `None`.
+pub fn locate_proton_script(
+    steam_root: Option<str>,
+    separator: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if separator != "/" {
         return .None
     }
-    .Some(best)
+    locate_proton_script_for(steam_root, .None, .None, .None)
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } {
@@ -388,15 +677,38 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         bluestar.downloads.depot_sidecar.resolve_engine_program(
             env_value("BLUESTAR_DEPOT_ENGINE"), depot_beside,
             depot_beside_exists)
-    let proton_script = locate_proton_script(steam_root, separator)
-    let wineserver: Option<str> = .None
-    if proton_script is .Some(script) {
-        let proton_dir = bluestar.services.shortcuts.parent_dir(script)
-        let candidate = "${proton_dir}${separator}files${separator}bin${separator}wineserver"
-        if fs_exists(candidate) {
-            wineserver = .Some(candidate)
+    // Compat runners through the pure compat/steam_local locators
+    // (vía AE): natural Proton ordering across every Steam library
+    // plus umu's compatibilitytools, the global runner setting
+    // honoured (folder or `GE-Proton` keyword), wineserver from
+    // `compat.proton_wine_server`. Per-instance runner overrides
+    // still resolve at launch time in cli/gui.
+    let global_runner: Option<str> = match settings.clone() {
+        .Some(record) => match record.compat {
+            .Some(compat) => compat.runner.clone()
+            .None => .None
         }
+        .None => .None
     }
+    let proton_install: Option<bluestar.launcher.compat.ProtonInstall> = if separator == "/" {
+        locate_proton_install_for(
+            steam_root.clone(),
+            home.clone(),
+            env_value("XDG_DATA_HOME"),
+            global_runner,
+        )
+    } else {
+        .None
+    }
+    let proton_script: Option<str> = match proton_install.clone() {
+        .Some(proton) => .Some(bluestar.launcher.compat.proton_script(proton))
+        .None => .None
+    }
+    let wineserver: Option<str> = match proton_install {
+        .Some(proton) => proton_wineserver(proton)
+        .None => .None
+    }
+    let umu_run = locate_umu_run(home.clone(), separator)
     let compat_prefix_root: Option<str> = .None
     if os is .Linux {
         compat_prefix_root = match env_value("XDG_DATA_HOME") {
@@ -449,7 +761,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             blu: resolve_blu(blu_config, now_unix),
             blu_config: blu_config.clone(),
             steam_root: steam_root.clone(),
-            umu_run: locate_umu_run(home, separator),
+            umu_run: umu_run.clone(),
             proton_script: proton_script.clone(),
             wineserver: wineserver.clone(),
             compat_prefix_root: compat_prefix_root.clone(),
@@ -582,7 +894,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         user_name: user_name,
         via_steam_shortcut: via_steam_shortcut,
         launch_env: launch_child_env(),
-        umu_run: locate_umu_run(home, separator),
+        umu_run: umu_run.clone(),
         proton_script: proton_script,
         wineserver: wineserver,
         compat_prefix_root: compat_prefix_root,
@@ -645,5 +957,205 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         }
     } else {
         outcome.exit_code
+    }
+}
+
+// ── Tests (vía AE: compat/steam_local delegation over MemFs) ────────
+
+test "proton locator: natural order, libraries, runner keywords" {
+    provide { std.sys.MemFs } {
+        // GE-Proton10 must beat GE-Proton9 (lexicographic order, the
+        // old behaviour, picked GE-Proton9-27).
+        std.sys.Fs.make_dir_all("/steam/compatibilitytools.d/GE-Proton9-27")?
+        std.sys.Fs.write("/steam/compatibilitytools.d/GE-Proton9-27/proton", [1u8])?
+        std.sys.Fs.make_dir_all("/steam/compatibilitytools.d/GE-Proton10-3")?
+        std.sys.Fs.write("/steam/compatibilitytools.d/GE-Proton10-3/proton", [1u8])?
+        std.sys.Fs.make_dir_all("/steam/steamapps/common/Proton 9.0")?
+        std.sys.Fs.write("/steam/steamapps/common/Proton 9.0/proton", [1u8])?
+        // A build without a proton script never counts.
+        std.sys.Fs.make_dir_all("/steam/compatibilitytools.d/GE-Proton99-1")?
+        // Second library from libraryfolders.vdf, plus a missing one.
+        std.sys.Fs.make_dir_all("/lib2/steamapps/common/Proton 8.0")?
+        std.sys.Fs.write("/lib2/steamapps/common/Proton 8.0/proton", [1u8])?
+        std.sys.Fs.write(
+            "/steam/steamapps/libraryfolders.vdf",
+            std.bytes.of_str(
+                "\"libraryfolders\" { \"0\" { \"path\" \"/steam\" } \"1\" { \"path\" \"/lib2\" } \"2\" { \"path\" \"/missing\" } }",
+            ),
+        )?
+        assert steam_library_folders("/steam", "/") == ["/steam", "/lib2"]
+        let protons = locate_protons(.Some("/steam"), .Some("/home/v"), .None)
+        assert protons.len() == 4
+        // Natural name order: Proton builds first, and within the
+        // GE builds GE-Proton10-3 above GE-Proton9-27 (lexicographic
+        // order, the old behaviour, inverted the GE pair).
+        assert protons[0].name == "Proton 9.0"
+        assert protons[2].name == "GE-Proton10-3"
+        assert protons[3].name == "GE-Proton9-27"
+        assert locate_proton_script(.Some("/steam"), "/")
+            == .Some("/steam/steamapps/common/Proton 9.0/proton")
+        // Runner folder wins; GE-Proton keyword picks newest GE.
+        assert locate_proton_script_for(
+            .Some("/steam"), .Some("/home/v"), .None,
+            .Some("/lib2/steamapps/common/Proton 8.0"),
+        ) == .Some("/lib2/steamapps/common/Proton 8.0/proton")
+        assert locate_proton_script_for(
+            .Some("/steam"), .Some("/home/v"), .None, .Some("GE-Proton"),
+        ) == .Some("/steam/compatibilitytools.d/GE-Proton10-3/proton")
+        // umu's own compatibilitytools are visible with a home.
+        std.sys.Fs.make_dir_all(
+            "/home/v/.local/share/umu/compatibilitytools/Proton 11.0",
+        )?
+        std.sys.Fs.write(
+            "/home/v/.local/share/umu/compatibilitytools/Proton 11.0/proton",
+            [1u8],
+        )?
+        assert locate_proton_script_for(
+            .Some("/steam"), .Some("/home/v"), .None, .None,
+        ) == .Some(
+            "/home/v/.local/share/umu/compatibilitytools/Proton 11.0/proton",
+        )
+        // Wineserver: files/ first, dist/ for older builds.
+        std.sys.Fs.make_dir_all(
+            "/steam/compatibilitytools.d/GE-Proton10-3/files/bin",
+        )?
+        std.sys.Fs.write(
+            "/steam/compatibilitytools.d/GE-Proton10-3/files/bin/wineserver",
+            [1u8],
+        )?
+        let install = locate_proton_install_for(
+            .Some("/steam"), .None, .None, .Some("GE-Proton"),
+        )
+        assert install is .Some(found)
+            && proton_wineserver(found)
+                == .Some(
+                    "/steam/compatibilitytools.d/GE-Proton10-3/files/bin/wineserver",
+                )
+        assert locate_proton_script(.Some("/steam"), "\\") == .None
+        assert locate_proton_script(.None, "/") == .None
+    }
+}
+
+test "umu locator: PATH file first, bundled fallback, dirs rejected" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/home/v/.local/share/BlueStar/runtimes/umu")?
+        std.sys.Fs.write(
+            "/home/v/.local/share/BlueStar/runtimes/umu/umu-run", [1u8],
+        )?
+        // Bundled copy when PATH has no umu-run.
+        assert locate_umu_run_in(.Some("/home/v"), .None, .Some("/usr/bin"))
+            == .Some("/home/v/.local/share/BlueStar/runtimes/umu/umu-run")
+        // A directory named umu-run on PATH does not shadow it.
+        std.sys.Fs.make_dir_all("/opt/bin/umu-run")?
+        assert locate_umu_run_in(
+            .Some("/home/v"), .None, .Some("/opt/bin:/usr/bin"),
+        ) == .Some("/home/v/.local/share/BlueStar/runtimes/umu/umu-run")
+        // A real PATH file wins over the bundled copy.
+        std.sys.Fs.make_dir_all("/usr/local/bin")?
+        std.sys.Fs.write("/usr/local/bin/umu-run", [1u8])?
+        assert locate_umu_run_in(
+            .Some("/home/v"), .None, .Some("/opt/bin:/usr/local/bin"),
+        ) == .Some("/usr/local/bin/umu-run")
+        // XDG data home overrides the ~/.local/share bundled root.
+        std.sys.Fs.make_dir_all("/xdg/BlueStar/runtimes/umu")?
+        std.sys.Fs.write("/xdg/BlueStar/runtimes/umu/umu-run", [1u8])?
+        assert locate_umu_run_in(.Some("/home/v"), .Some("/xdg"), .Some("/usr/bin"))
+            == .Some("/xdg/BlueStar/runtimes/umu/umu-run")
+        // No home, no XDG, empty PATH: nothing invented.
+        assert locate_umu_run_in(.None, .None, .None) == .None
+    }
+}
+
+test "umu health: userns blocked and python3 missing are real reasons" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/usr/bin")?
+        std.sys.Fs.write("/usr/bin/python3", [1u8])?
+        std.sys.Fs.write("/usr/bin/umu-run", [1u8])?
+        std.sys.Fs.make_dir_all("/proc/sys/kernel")?
+        std.sys.Fs.write(
+            "/proc/sys/kernel/apparmor_restrict_unprivileged_userns", std.bytes.of_str("1\n"),
+        )?
+        let blocked = umu_health_in(
+            .Some("/usr/bin/umu-run"),
+            .Some("/usr/bin"),
+            "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+            "/proc/sys/kernel/unprivileged_userns_clone",
+        )
+        assert blocked.umu_found && blocked.python3_found
+        assert blocked.userns_blocked
+        assert !bluestar.launcher.compat.can_use_umu(blocked)
+        let (usable, reason) =
+            bluestar.services.launcher.umu_usable_reason(blocked)
+        assert !usable
+        assert reason.contains("user namespaces")
+        // Sysctl relaxed: healthy.
+        std.sys.Fs.write(
+            "/proc/sys/kernel/apparmor_restrict_unprivileged_userns", std.bytes.of_str("0\n"),
+        )?
+        let healthy = umu_health_in(
+            .Some("/usr/bin/umu-run"),
+            .Some("/usr/bin"),
+            "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+            "/proc/sys/kernel/unprivileged_userns_clone",
+        )
+        assert bluestar.launcher.compat.can_use_umu(healthy)
+        assert bluestar.services.launcher.umu_usable_reason(healthy).0
+        // Clone sysctl at 0 blocks too; missing python3 is its own
+        // reason, distinct from "umu-run was not found".
+        std.sys.Fs.write("/proc/sys/kernel/unprivileged_userns_clone", std.bytes.of_str("0\n"))?
+        let clone_blocked = umu_health_in(
+            .Some("/usr/bin/umu-run"),
+            .Some("/usr/bin"),
+            "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+            "/proc/sys/kernel/unprivileged_userns_clone",
+        )
+        assert clone_blocked.userns_blocked
+        std.sys.Fs.write("/proc/sys/kernel/unprivileged_userns_clone", std.bytes.of_str("1\n"))?
+        let no_python = umu_health_in(
+            .Some("/usr/bin/umu-run"),
+            .Some("/opt/empty"),
+            "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+            "/proc/sys/kernel/unprivileged_userns_clone",
+        )
+        assert !no_python.python3_found && !no_python.userns_blocked
+        assert bluestar.services.launcher.umu_usable_reason(no_python).1
+            == "python3 is missing (umu-launcher needs it)"
+        let no_umu = umu_health_in(
+            .None,
+            .Some("/usr/bin"),
+            "/proc/sys/kernel/apparmor_restrict_unprivileged_userns",
+            "/proc/sys/kernel/unprivileged_userns_clone",
+        )
+        assert bluestar.services.launcher.umu_usable_reason(no_umu).1
+            == "umu-launcher is not installed"
+    }
+}
+
+test "steam root: validated by marker or parseable libraryfolders" {
+    provide { std.sys.MemFs } {
+        // Bare candidate directories are not a Steam root.
+        std.sys.Fs.make_dir_all("/home/v/.steam/steam")?
+        std.sys.Fs.make_dir_all("/home/v/.steam/root")?
+        assert discover_steam_root_in(.Linux, .Some("/home/v"), .None, .None)
+            == .None
+        // A parseable libraryfolders.vdf validates the root even
+        // without steamapps/steam.sh markers.
+        std.sys.Fs.make_dir_all("/home/v/.steam/root/config")?
+        std.sys.Fs.write(
+            "/home/v/.steam/root/config/libraryfolders.vdf",
+            std.bytes.of_str(
+                "\"libraryfolders\" { \"0\" { \"path\" \"/home/v/.steam/root\" } }",
+            ),
+        )?
+        assert discover_steam_root_in(.Linux, .Some("/home/v"), .None, .None)
+            == .Some("/home/v/.steam/root")
+        // Earlier candidate with the classic marker wins (.NET order).
+        std.sys.Fs.make_dir_all("/home/v/.steam/steam/steamapps")?
+        assert discover_steam_root_in(.Linux, .Some("/home/v"), .None, .None)
+            == .Some("/home/v/.steam/steam")
+        assert discover_steam_root_in(.Linux, .Some("/home/nobody"), .None, .None)
+            == .None
+        assert discover_steam_root_in(.MacOs, .Some("/home/v"), .None, .None)
+            == .None
     }
 }

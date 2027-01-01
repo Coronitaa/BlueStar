@@ -143,13 +143,13 @@ conflicten; la cronología conserva la historia.
 
 | # | Brecha | Evidencia | Esfuerzo |
 |---|---|---|---|
-| 1 | **Descargas GUI cableadas (vía AA), brechas de alcance**: instalar desde la GUI prepara/persiste el plan y encola en el pump global FIFO (1 a la vez) que corre el runner/sidecar o FFI opt-in con progreso/pause/cancel reales; pantalla Downloads con cola/historial, snapshot refresca cards/records/Detail a Ready sin reinicio y al completar corren los post-pasos del plan (emulador→Import DLCs→fixes→shortcuts→prereqs→finalize, fallo parcial honesto). Queda: proveedores de manifests (DepotBox/Hubcap/ManifestHub) sin orquestar en el camino GUI (el host aporta selecciones/claves si las tiene; públicos resuelven por CM anónimo), pin de manifest o rama no pública exige FFI (sidecar falla honesto pidiéndolo), cola activa solo en memoria (no sobrevive reinicio; el historial sí persiste), payloads ReFix/Smoke/Cream provisionados lazy vía AB en los post-pasos (root por método `tools/dlc/smoke|cream`, legacy plano como fallback; sin red/digest el paso falla honesto), prereqs sin scan real de sistema (`host_required` si el plan los pide), online fix/fixes extra como efecto host sin servicio que los despliegue, auth Steam con cuenta/QR y Workshop depot sin portar en el motor, executor bloqueado durante la descarga (otros pumps esperan) y runtime Windows/arm64 sin verificar | `services/download_pump.blood`, `services/install_plan_apply.blood`, `gui/downloads.blood`, `gui/home.blood`, `gui/main.blood`, `gui/detail.blood` | proveedores de manifests 1 slice; cola persistente 1; verificación Windows/arm64 con Valen |
+| 1 | **Descargas GUI cableadas (vía AA), brechas de alcance**: instalar desde la GUI prepara/persiste el plan y encola en el pump global FIFO (1 a la vez) que corre el runner/sidecar o FFI opt-in con progreso/pause/cancel reales; pantalla Downloads con cola/historial, snapshot refresca cards/records/Detail a Ready sin reinicio y al completar corren los post-pasos del plan (emulador→Import DLCs→fixes→shortcuts→prereqs→finalize, fallo parcial honesto). Queda: proveedores de manifests orquestados en el camino GUI (vía AE, `services/manifest_acquire`: caché validada → ManifestHub → DepotBox → Hubcap con circuit breaker; pin de manifest con sidecar adquiere el `.manifest` y sigue, rama no pública sigue exigiendo FFI; claves DepotBox/Hubcap por entorno `BLUESTAR_DEPOTBOX_API_KEY`/`BLUESTAR_HUBCAP_API_KEY`, base DepotBox desde `defaultApiUrl`), cola activa solo en memoria (no sobrevive reinicio; el historial sí persiste), payloads ReFix/Smoke/Cream provisionados lazy vía AB en los post-pasos (root por método `tools/dlc/smoke|cream`, legacy plano como fallback; sin red/digest el paso falla honesto), prereqs sin scan real de sistema (`host_required` si el plan los pide), online fix/fixes extra como efecto host sin servicio que los despliegue, auth Steam con cuenta/QR y Workshop depot sin portar en el motor, executor bloqueado durante la descarga (otros pumps esperan) y runtime Windows/arm64 sin verificar | `services/download_pump.blood`, `services/install_plan_apply.blood`, `gui/downloads.blood`, `gui/home.blood`, `gui/main.blood`, `gui/detail.blood` | proveedores de manifests 1 slice; cola persistente 1; verificación Windows/arm64 con Valen |
 | 2 | ~~**Instalación fresca sin catálogo ni payloads**~~ cerrado en vía AB: sync semanal del snapshot al arrancar la GUI (due con catálogo vacío), import atómico verificado, community-stats, y provisión lazy digest-verificada de ReFix/Smoke + Cream por commit en `emulator deploy`/`dlc install` y en la GUI (post-pasos AA + acciones AC vía `ensured_*_payload_root`); queda verificación en vivo (red real, Windows) | `services/fresh_install.blood`, `gui/main.blood`, `cli.blood` | verificación |
 | 3 | **BigPicture alcanzable (vía AC)**: `Screen.BigPicture` full-screen, entrada en nav + palette (gate por setting), datos reales de biblioteca/catálogo (`set_items`, vacío real no muestra fixtures), efectos ruteados (launch/stop/install→Detail/search→Explore/settings/exit, drawer/sheet) y coordinador gamepad evdev/XInput con mailbox + tick de hold; hold Back/Guide fuera abre BigPicture. Queda: artwork (rects por hue), shutdown no ejecutado (notice honesto del host), filtros→Explore por término, gamepad en hardware y paridad pixel sin verificar | `gui/home.blood`, `gui/bigpicture.blood`, `gui/main.blood` | hardware + artwork |
 | 4 | **Importar importa (vía AC)**: servicio `services/import_instance.blood` — scan Steam (libraryfolders+appmanifest, excluidos fuera), Epic (`%ProgramData%` manifests `.item`), Microsoft/XboxGames (sin caminar `WindowsApps` por ACL, notice honesto), carpeta (metadata `instance.json` si parsea, sin moverla) y ZIP (validación zip-slip/duplicados antes de inflar, wrapper, límites 1 GiB/20k entradas/4 GiB inflado por dep in-memory, destino `imports/<slug>-<hash>` sin pisar); id determinístico GUID, duplicado por ruta/source-archive/origen+platform, persistencia atómica `instance.json`, host pliega records/cards/covers. Queda: drag-and-drop sin API en `ui`, Epic/Microsoft reales en Windows sin verificar | `services/import_instance.blood`, `gui/home.blood`, `gui/main.blood` | drag-and-drop (toolchain) |
 | 5 | **Acciones Detail/Settings ruteadas (vía AC)**: Import DLCs (selección+método en el efecto, payload provisionado lazy vía AB o legacy tools/cache, `payload_unavailable` honesto si la provisión falla, persistencia de flags), deploy/uninstall emulador (option id, switch preservando DLC como CLI), scan prerequisites (walk acotado + lista en tab), OpenFolder (explorer/xdg-open/open), FindSimilar→Explore, CopyLogs→clipboard por stdin (texto scrubbeado del log de Home), LaunchAdditional→segundo intent supervisado; Settings `clear_cache`/download-dir (picker→`SetDownloadDirectory`+persist)/api-keys (editor personal Advanced)/download-server (notice localizado) sin ids crudos. Queda: clipboard/opener reales por plataforma y provisión de payloads en vivo sin verificar | `gui/detail.blood`, `gui/home.blood`, `gui/main.blood`, `services/emulator_dlc.blood` | verificación plataforma |
 | 6 | **CLI: 14 comandos `not_ported`** sin enumerar en el mapa: `instances clone\|delete\|import\|create\|update`, `catalog suggest\|metadata\|dlc\|events\|tags`, `refix show\|check-update\|releases\|update-outdated`, más REPL y `--depotdownloader`. Paridad GUI↔CLI de mods incumplida (CLI solo Thunderstore/local; su `Context` ni transporta claves) y `docs/CLI.md` desactualizado (`updates install`, `settings get`, catálogo local) | `cli.blood` dispatch, `docs/CLI.md` | chicos: `catalog metadata\|dlc\|tags`, `instances update\|delete`, `refix show`, docs (1 slice); mods online CLI 2–3; create/import/clone con serializador fresco 1–2 |
-| 7 | **Módulos puros sin caller**: `refix_suite` (perfiles/saves/pasos Windows), `launcher/compat` y `steam_local` (locator/health/biblioteca), proveedores de manifests (parsers sin orquestación en el camino de descarga), loaders BepInEx/UE4SS (solo parsers de releases), ratings de comunidad (`ratingsPorted:false` con parser existente) | `services/`, `launcher/`, `downloads/manifests.blood` | 1 slice por módulo cableado |
+| 7 | **Módulos puros cableados (vía AE)**: `refix_suite` detección read-only en `emulator_dlc` status/deploy/switch/uninstall (warnings, legacy `.refix_installed` validado; perfiles/saves y executor Windows siguen sin caller por raíz sin confirmar), `launcher/compat`+`steam_local` como capa de hechos del host en `main.blood`/`services/launcher` (locator umu/Proton natural, health real, bibliotecas; consumo final health en cli/gui.library queda de AD/AF), proveedores de manifests orquestados en el pump GUI, loaders BepInEx/UE4SS listables vía `host_mods.loader_releases` (instalar loader sigue sin superficie). Queda: ratings de comunidad (`ratingsPorted:false`) | `services/manifest_acquire.blood`, `services/emulator_dlc.blood`, `main.blood`, `services/launcher.blood`, `services/host_mods.blood` | ratings 1 slice; perfiles/executor ReFix con confirmación .NET |
 | 8 | **Verificación que falta, no código**: build+run Windows/arm64, runtime WebView2/WebKitGTK real (embedding bloqueado por `ui` sin HWND), gamepad en hardware, BLU/claves/búsquedas con claves reales, auth Steam con cuenta/QR y Workshop depot en el motor, paridad pixel/animaciones BLU | matriz de plataformas | CI de Valen + su prueba física; código 1 slice por plataforma |
 
 ### Gaps chicos conocidos (<1 slice, sin cerrar acá)
@@ -1171,3 +1171,38 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     GUI↔CLI y módulos puros sin caller, en paralelo a la
     prueba Windows de Valen y la activación de la CI de menor
     riesgo.
+
+39. Vía AE módulos sin caller (2027-01-01, sobre `2f88e63`):
+    fan-out en tres frentes. `refix_suite` gana caller read-only
+    en `services/emulator_dlc` (detección `gather_snapshot` +
+    `detect` en status/deploy/switch/uninstall con warnings de
+    app-id mismatch —excluye máscara Spacewar—, sin exe y
+    SteamStub sospechado sin ejecutar; legacy `.refix_installed`
+    parseado/validado y reportado sin borrar entradas ni saves;
+    perfiles/saves y executor de pasos Windows siguen brecha
+    declarada). `launcher/compat` y `steam_local` pasan a ser la
+    capa de hechos del host: `main.blood` delega locator de
+    umu-run (PATH + bundled, solo archivos regulares), Protons
+    con orden natural sobre todas las bibliotecas +
+    `umu/compatibilitytools`, runner carpeta/keyword, wineserver
+    files/dist, raíz Steam validada por `libraryfolders.vdf` y
+    health real de umu (python3 + sysctls userns/AppArmor);
+    `services/launcher` delega merge/env/DLL overrides y suma
+    `plan_launch_with_health` (fallback a ProtonDirect con
+    motivo real), prefix y detección DLL case-insensitive. El
+    consumo final de health en `cli.launch_request` y
+    `gui.library.build_request` queda para AD/AF (funciones
+    listas, sin inventar campos en archivos ajenos).
+    Proveedores de manifests orquestados en
+    `services/manifest_acquire` (caché validada → ManifestHub
+    con discovery/clave → DepotBox contents+archive → Hubcap
+    contents+archive, circuit breaker `RegistryState`,
+    extracción ZIP acotada del `.manifest`, escritura atómica
+    solo tras `validate_manifest_bytes`, claves solo en
+    headers) y cableados en el pump: un pin de manifest con
+    sidecar adquiere el archivo y sigue; rama no pública sigue
+    exigiendo FFI. Loaders BepInEx/UE4SS listables vía
+    `host_mods.loader_releases` con gate BLU y fallback builtin
+    (instalar loader sigue sin superficie). Evidencia y
+    brechas en el reporte de la vía; ratings de comunidad
+    sigue `ratingsPorted:false`.

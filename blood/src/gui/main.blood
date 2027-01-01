@@ -5300,6 +5300,8 @@ pub fn run(
             extra_env: host_depot_env,
             timeout_ms: host_depot_timeout,
             cancel_grace_ms: host_depot_grace,
+            depotbox_api_key: env_value("BLUESTAR_DEPOTBOX_API_KEY"),
+            hubcap_api_key: env_value("BLUESTAR_HUBCAP_API_KEY"),
         },
         state.settings_state.settings,
     )

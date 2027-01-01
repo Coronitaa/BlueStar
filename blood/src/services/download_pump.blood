@@ -67,16 +67,17 @@
 /// about).
 ///
 /// Known limits, inherited from the layers below: manifest
-/// providers (DepotBox/Hubcap/ManifestHub) are not orchestrated
-/// here — the host supplies depot selections (and keys, when it
-/// has them) and the engine resolves public depots over
-/// anonymous CM; account auth/QR/Workshop are not ported in the
-/// engine path; a pinned `manifest_id` (without a manifest file)
-/// and a non-public branch only reach the FFI engine — the
-/// sidecar config has no such fields, so instead of silently
-/// downloading the public/latest build the segment fails
-/// honestly asking for FFI, while `manifest_file` works on
-/// both; a source archive instance with no depots fails
+/// providers are orchestrated for pinned manifests on the
+/// sidecar path (vía AE, `services.manifest_acquire`: cache →
+/// ManifestHub → DepotBox → Hubcap with circuit breaking), but
+/// depot keys still come from the host selection or discovery;
+/// account auth/QR/Workshop are not ported in the
+/// engine path; a non-public branch only reaches the FFI engine
+/// — the sidecar config has no such field, so instead of
+/// silently downloading the public/latest build the segment
+/// fails honestly asking for FFI, while a pinned manifest that
+/// no provider can supply fails naming the providers tried; a
+/// source archive instance with no depots fails
 /// honestly instead of importing. The active queue is process
 /// memory, like .NET: only history crosses restarts.
 namespace bluestar.services.download_pump
@@ -205,6 +206,16 @@ pub struct PumpHost {
     pub schedule_enabled: bool = false
     pub schedule_start_minute: u64 = 0
     pub schedule_end_minute: u64 = 360
+    /// Manifest provider orchestration (vía AE): cache root for
+    /// acquired `.manifest` files (empty = `<app_data>/manifests`),
+    /// DepotBox base (settings `defaultApiUrl` via `with_settings`)
+    /// and provider keys resolved by the host from secure storage /
+    /// environment. Keys are secrets: header-only delivery, never
+    /// in snapshots, logs or history.
+    pub manifest_cache_root: str = ""
+    pub depotbox_base: str = "https://depotbox.lol"
+    pub depotbox_api_key: Option<str> = .None
+    pub hubcap_api_key: Option<str> = .None
 }
 
 /// Copies the download settings (speed cap + schedule window)
@@ -222,6 +233,10 @@ pub fn PumpHost.with_settings(
         clamp_i64(settings.download_schedule_start_minute)
     updated.schedule_end_minute =
         clamp_i64(settings.download_schedule_end_minute)
+    if settings.default_api_url is .Some(url)
+        && url.trim().len() > 0 {
+        updated.depotbox_base = url.trim().clone()
+    }
     updated
 }
 
@@ -1638,14 +1653,56 @@ priv fn run_segment_real(
         }
     }
     // The sidecar config cannot carry a manifest pin or a
-    // branch: fail honestly instead of silently downloading
-    // public/latest (the install-plan `requires_ffi` contract).
+    // branch. A branch pin still needs FFI; a manifest pin first
+    // goes through provider orchestration (vía AE: cache →
+    // ManifestHub → DepotBox → Hubcap) and continues on the
+    // sidecar with the acquired `.manifest` file. Only when no
+    // provider can supply it does the segment fail honestly
+    // instead of silently downloading public/latest.
     if !host.use_ffi
-        && ((selection.manifest_id > 0
-                && selection.manifest_file is .None)
-            || (branch.trim().len() > 0 && branch.trim() != "public")) {
+        && branch.trim().len() > 0 && branch.trim() != "public" {
         return segment_failure(request,
-            "This download pins a manifest or branch, which needs the in-process depot engine (BLUESTAR_DEPOT_FFI=1); the sidecar would silently fetch the public/latest build.")
+            "This download pins a branch, which needs the in-process depot engine (BLUESTAR_DEPOT_FFI=1); the sidecar would silently fetch the public/latest build.")
+    }
+    if !host.use_ffi
+        && selection.manifest_id > 0
+        && selection.manifest_file is .None {
+        let cache_root = if host.manifest_cache_root.trim().len() > 0 {
+            host.manifest_cache_root.clone()
+        } else {
+            match host.app_data {
+                .Some(dir) => "${dir}${host.separator}manifests"
+                .None => ""
+            }
+        }
+        let registry = bluestar.downloads.manifests.RegistryState.new()
+        let acquired = try bluestar.services.manifest_acquire
+            .acquire_manifest(
+                mut registry,
+                bluestar.services.manifest_acquire.AcquireConfig {
+                    cache_root: cache_root,
+                    separator: host.separator.clone(),
+                    depotbox_base: host.depotbox_base.clone(),
+                    depotbox_api_key: host.depotbox_api_key.clone(),
+                    hubcap_api_key: host.hubcap_api_key.clone(),
+                    now_ms: (std.sys.Clock.wall().ns / 1000000).to_u64(),
+                },
+                instance.app_id,
+                selection.depot_id,
+                selection.manifest_id,
+            )
+        match acquired {
+            .Ok(got) => {
+                selection.manifest_file = .Some(got.path.clone())
+                if selection.depot_key_hex is .None {
+                    selection.depot_key_hex = got.depot_key_hex.clone()
+                }
+            }
+            .Err(error) => {
+                return segment_failure(request,
+                    "This download pins manifest ${selection.manifest_id} for depot ${selection.depot_id}, but ${error.message} Enable the in-process depot engine (BLUESTAR_DEPOT_FFI=1) or supply a manifest file.")
+            }
+        }
     }
     map_outcome(bluestar.downloads.runner.run_depot(
         mut queue, mut store, instance.clone(), run_config,
@@ -2242,8 +2299,10 @@ test "pump preflight failures are honest: no engine, pin, no depots" {
         assert no_engine.jobs[0].instance_status_code == 0
         assert no_engine.history.len() == 1
         assert no_engine.history[0].status_code == 4
-        // Pinned manifest with only the sidecar: honest FFI ask,
-        // the sidecar never spawns (NoProcess would fail anyway).
+        // Pinned manifest with only the sidecar: provider
+        // orchestration runs first (stub has no coverage), then
+        // the segment fails honestly naming the providers and
+        // the FFI alternative; the sidecar never spawns.
         let pinned_host = test_host()
         pinned_host.engine_program = .Some("/opt/bluestar/DepotDownloaderMod")
         let pinned_box = pump_box_new(pinned_host)
@@ -2255,6 +2314,8 @@ test "pump preflight failures are honest: no engine, pin, no depots" {
         assert pump_run_once(pinned_box) == 1
         let pinned_done = pump_snapshot(pinned_box)
         assert pinned_done.jobs[0].status == .Failed
+        assert (pinned_done.jobs[0].error ?? "")
+            .contains("No manifest provider")
         assert (pinned_done.jobs[0].error ?? "")
             .contains("BLUESTAR_DEPOT_FFI")
         // No depots resolved and not direct: the CLI message.
