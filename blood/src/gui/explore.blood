@@ -1215,7 +1215,7 @@ priv fn cover(mut v: ui.View<Msg>, s: State, app: bluestar.catalog.CatalogApp, h
         return
     }
     let style = v.style(ui.Style {
-        radius: s.theme.radius,
+        radius: 12.0 * s.theme.radius,
         bg: .Some(cover_color(app)),
         pad: ui.Insets.all(10.0),
     })
@@ -1284,7 +1284,7 @@ priv fn card_view(
 ) {
     let p = palette(s)
     let card_style = v.style(ui.Style {
-        radius: s.theme.radius,
+        radius: 12.0 * s.theme.radius,
         bg: .Some(p.surface),
         border_w: if focused { 2.0 } else { 1.0 },
         border: .Some(if focused { p.accent } else { p.border }),
@@ -1293,7 +1293,7 @@ priv fn card_view(
     })
     v.col_ix(index, ui.Box { gap: 8.0, style: card_style }) { mut v =>
         v.on_click(.Select(index))
-        cover(mut v, s, app, if s.theme.compact { 72.0 } else { 110.0 })
+        cover(mut v, s, app, if s.theme.compact { 72.0 } else { 140.0 })
         v.text(
             "name",
             app.name,
@@ -1346,7 +1346,7 @@ priv fn list_row(
 ) {
     let p = palette(s)
     let row_style = v.style(ui.Style {
-        radius: s.theme.radius,
+        radius: 12.0 * s.theme.radius,
         bg: .Some(p.surface),
         border_w: if focused { 2.0 } else { 1.0 },
         border: .Some(if focused { p.accent } else { p.border }),

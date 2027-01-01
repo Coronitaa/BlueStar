@@ -1329,3 +1329,30 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     executor ReFix, verificación en vivo con claves reales
     y runtime Windows/arm64/WebView2/gamepad/paridad pixel
     pendientes de CI y prueba física de Valen.
+45. Vía AH paridad visual (2027-01-01, sobre `cd46ad1`):
+    auditoría WPF (Themes) vs Blood GUI en tres frentes.
+    Arreglo mayor: el radio de cards era el factor de escala
+    usado como puntos (classic 1.0pt vs RadiusLg 12 de WPF);
+    ahora el draw usa `12.0 * theme.radius` como BigPicture
+    en Home/Library/Explore/Downloads/Detail/Settings/
+    diálogos/surfaces y `radius_lg` escala con el estilo BLU.
+    `GuiTheme` deja de descartar `effect`/`border_w`/`skin_*`
+    del estilo y suma `bottom_bar`/`floating`: layout bottom
+    es dock inferior real (antes ≡ top), theater con nav
+    etiquetada y floating con padding/gap del shell. Nav con
+    marcador de pantalla activa; card pad 16 y cover 140
+    (WPF Card/SkeletonCard); Detail/Settings tematizan
+    border/muted con tokens WPF (#262630/#8E8E9E), hero
+    Detail sin bloque accent plano, tamaños a escala
+    tipográfica (Settings 26/19, Detail 26, Downloads 15);
+    swatches circulares 38pt en filas Style/Accent/Secondary
+    de Settings; flag `--bigpicture` en ambos entries para
+    captura headless. Evidencia: `blood check` ok, suite
+    completa 658/658, `blood lint` exit 0 solo advices, IR
+    linux-arm64 y windows-x64 de 278 shards cada uno.
+    Brechas: sin hover/pressed ni Play aqua (botones del kit
+    `ui` sin estilo por botón), iconos vectoriales, toggles/
+    tiles visuales de Settings, neutros classic fijos por
+    pantalla, `animations_enabled` sin consumir en el draw
+    (sin API de transición conocida en `ui` 0.0.28) y
+    paridad pixel sin verificar en Windows real.

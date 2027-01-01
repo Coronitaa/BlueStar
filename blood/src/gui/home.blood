@@ -2058,7 +2058,7 @@ priv fn theme_colors(s: State) -> ui.Theme {
 /// RadiusLg (12) for hero/section cards, theme radius for game
 /// cards, RadiusSm (6) for stat chips.
 priv fn radius_lg(s: State) -> f32 {
-    if s.theme.radius > 12.0 { s.theme.radius } else { 12.0 }
+    12.0 * s.theme.radius
 }
 
 priv fn cover_color(card: bluestar.gui.library.GameCard) -> ui.Color {
@@ -2085,7 +2085,7 @@ priv fn cover(mut v: ui.View<Msg>, s: State, card: bluestar.gui.library.GameCard
         )
     } else {
         let style = v.style(ui.Style {
-            radius: s.theme.radius,
+            radius: 12.0 * s.theme.radius,
             bg: .Some(cover_color(card)),
             pad: ui.Insets.all(10.0),
         })
@@ -2140,10 +2140,10 @@ priv fn card_view(
 ) {
     let p = palette(s)
     let border = if focused { p.accent } else { p.border }
-    let pad: f32 = if s.theme.compact { 8.0 } else { 12.0 }
-    let cover_height: f32 = if s.theme.compact { 72.0 } else { 110.0 }
+    let pad: f32 = if s.theme.compact { 8.0 } else { 16.0 }
+    let cover_height: f32 = if s.theme.compact { 72.0 } else { 140.0 }
     let card_style = v.style(ui.Style {
-        radius: s.theme.radius,
+        radius: 12.0 * s.theme.radius,
         bg: .Some(p.surface),
         border_w: if focused { 2.0 } else { 1.0 },
         border: .Some(border),
@@ -2323,7 +2323,11 @@ priv fn toolbar(mut v: ui.View<Msg>, s: State) {
 /// Labelled nav (wide/modern sidebar and top/theater/bottom bar)
 /// versus the 68pt classic icon rail.
 priv fn nav_labelled(s: State) -> bool {
-    s.theme.layout_id == "wide" || s.theme.layout_id == "modern" || s.theme.top_bar
+    s.theme.layout_id == "wide" || s.theme.layout_id == "modern" || s.theme.layout_id == "theater" || s.theme.top_bar || s.theme.bottom_bar
+}
+
+priv fn nav_mark(active: bool, label: str) -> str {
+    if active { "▸ ${label}" } else { label }
 }
 
 priv fn nav_items(mut v: ui.View<Msg>, s: State) {
@@ -2331,30 +2335,32 @@ priv fn nav_items(mut v: ui.View<Msg>, s: State) {
     let home_label = if labelled { "⌂ ${t(s, "String_NavDashboard")}" } else { "⌂" }
     let explore_label = if labelled { "◎ ${t(s, "String_NavExplore")}" } else { "◎" }
     let library_label = if labelled { "▦ ${t(s, "String_NavLibrary")}" } else { "▦" }
-    v.button("nav-home", home_label, .ShowHome)
-    v.button("nav-explore", explore_label, .ShowExplore)
-    v.button("nav-library", library_label, .ShowLibrary)
+    // Active-screen indicator (WPF SidebarNavButton 3pt accent bar,
+    // approximated with a marker glyph: ui buttons take no style).
+    v.button("nav-home", nav_mark(s.screen == .Home, home_label), .ShowHome)
+    v.button("nav-explore", nav_mark(s.screen == .Explore, explore_label), .ShowExplore)
+    v.button("nav-library", nav_mark(s.screen == .Library, library_label), .ShowLibrary)
     let downloads_label = if labelled {
         "↓ ${t(s, "String_NavDownloads")}"
     } else {
         "↓"
     }
-    v.button("nav-downloads", downloads_label, .ShowDownloads)
+    v.button("nav-downloads", nav_mark(s.screen == .Downloads, downloads_label), .ShowDownloads)
     if s.big_picture_enabled {
         let big_picture_label = if labelled {
             "▣ ${t_or(s, "String_PaletteBigPictureTitle", "Big Picture")}"
         } else {
             "▣"
         }
-        v.button("nav-big-picture", big_picture_label, .ShowBigPicture)
+        v.button("nav-big-picture", nav_mark(s.screen == .BigPicture, big_picture_label), .ShowBigPicture)
     }
     let settings_label = if labelled { "⚙ ${t(s, "String_NavSettings")}" } else { "⚙" }
-    v.button("nav-settings", settings_label, .ShowSettings)
+    v.button("nav-settings", nav_mark(s.screen == .Settings, settings_label), .ShowSettings)
 }
 
 priv fn sidebar(mut v: ui.View<Msg>, s: State) {
     let p = palette(s)
-    if s.theme.top_bar {
+    if s.theme.top_bar || s.theme.bottom_bar {
         let style = v.style(ui.Style {
             bg: .Some(p.sidebar),
             border_w: 1.0,

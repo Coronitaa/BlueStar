@@ -365,6 +365,8 @@ pub fn initial_state_host(
     } else if host.open_screen == "downloads" {
         state.screen = .Downloads
         state.downloads_polling = true
+    } else if host.open_screen == "bigpicture" {
+        state.screen = .BigPicture
     }
     bluestar.gui.home.sync_tasks(mut state)
     if host.open_detail {
@@ -5822,6 +5824,9 @@ pub fn main() -> u8 needs {
         }
         if arg == "--downloads" {
             open_screen = "downloads"
+        }
+        if arg == "--bigpicture" {
+            open_screen = "bigpicture"
         }
     }
     let now_unix = std.sys.Clock.wall().ns / 1000000000

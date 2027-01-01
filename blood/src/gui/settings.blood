@@ -1621,6 +1621,8 @@ priv fn theme_colors(s: State) -> ui.Theme {
         bg: bluestar.gui.library.parse_hex_color(s.theme.background),
         surface: bluestar.gui.library.parse_hex_color(s.theme.surface),
         accent: bluestar.gui.library.parse_hex_color(s.theme.primary),
+        border: bluestar.gui.library.parse_hex_color("#262630"),
+        muted: bluestar.gui.library.parse_hex_color("#8E8E9E"),
         ..base
     }
 }
@@ -1631,7 +1633,7 @@ priv fn control_row(mut v: ui.View<Msg>, s: State, control: Control, focused: bo
     let marker = if focused { "● " } else { "○ " }
     let label = "${marker}${control_label(s, control)}"
     let style = v.style(ui.Style {
-        radius: s.theme.radius,
+        radius: 12.0 * s.theme.radius,
         bg: .Some(theme.surface),
         border_w: if focused { 1.0 } else { 0.0 },
         border: .Some(theme.accent),
@@ -1641,6 +1643,29 @@ priv fn control_row(mut v: ui.View<Msg>, s: State, control: Control, focused: bo
         mut v =>
         v.text("label", label, v.style(ui.Style {}))
         v.space()
+        // Appearance swatch (WPF AppearanceTile 38pt circle, here a
+        // rounded chip): primary for Style/Accent, secondary colour
+        // for Secondary, so the row previews the live theme.
+        if control == .Style || control == .Accent || control == .Secondary {
+            let swatch = if control == .Secondary {
+                bluestar.gui.library.parse_hex_color(s.theme.secondary)
+            } else {
+                theme.accent
+            }
+            v.col(
+                "swatch",
+                ui.Box {
+                    w: .Fixed { pt: 38.0 },
+                    h: .Fixed { pt: 38.0 },
+                    style: v.style(ui.Style {
+                        radius: 19.0,
+                        bg: .Some(swatch),
+                        border_w: 1.0,
+                        border: .Some(theme.border),
+                    }),
+                },
+            ) { mut v => {} }
+        }
         if locked {
             ui.kit.badge(mut v, "blu-lock", "🔒 ${t(s, "String_BluBadge")}", .Warn, .Dark)
         }
@@ -1677,7 +1702,7 @@ priv fn personal_key_editor(mut v: ui.View<Msg>, s: State) {
         ui.Box {
             gap: 8.0,
             style: v.style(ui.Style {
-                radius: s.theme.radius,
+                radius: 12.0 * s.theme.radius,
                 bg: .Some(theme.surface),
                 border_w: 1.0,
                 border: .Some(theme.accent),
@@ -1738,7 +1763,7 @@ priv fn section_panel(mut v: ui.View<Msg>, s: State) {
         v.text(
             "section-title",
             section_label(s, s.section),
-            v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) }),
+            v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD) }),
         )
         if s.section is .Appearance {
             v.text(
@@ -1803,7 +1828,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 v.text(
                     "title",
                     t(s, "String_SettingsTitle"),
-                    v.style(ui.Style { font: ui.Font.sized(24.0, ui.FACE_SEMIBOLD) }),
+                    v.style(ui.Style { font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD) }),
                 )
                 v.text(
                     "subtitle",
@@ -1824,7 +1849,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                     h: .Fill,
                     gap: 8.0,
                     style: v.style(ui.Style {
-                        radius: s.theme.radius,
+                        radius: 12.0 * s.theme.radius,
                         bg: .Some(theme.surface),
                         pad: ui.Insets.all(10.0),
                     }),

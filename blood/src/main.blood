@@ -758,6 +758,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             if arg == "--downloads" {
                 open_screen = "downloads"
             }
+            if arg == "--bigpicture" {
+                open_screen = "bigpicture"
+            }
         }
         let gui_facts = bluestar.gui.main.HostFacts {
             app_data: app_data.clone(),
