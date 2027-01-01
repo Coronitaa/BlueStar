@@ -1,0 +1,251 @@
+/// IPC de instancia única para enlaces de protocolo (vía AP):
+/// el espejo Blood del mutex + named pipe `BlueStar_Nxm_Ipc`
+/// del .NET (`App.xaml.cs`), con ack que el pipe .NET no tenía.
+///
+/// Cuando la GUI ya está corriendo y el SO entrega un
+/// `nxm://`/`bluestar://` a un segundo proceso, ese proceso
+/// reenvía el enlace a la instancia viva por el shim nativo
+/// (`blood/native/ipc/`: mutex + pipe dúplex en Windows, flock +
+/// unix socket en Linux, stub honesto en el resto) y sale con
+/// 0; un arranque GUI pelado reenvía `activate` y también sale,
+/// como el secundario .NET. Si no hay ack (primario colgado,
+/// shim ausente), el secundario sigue el arranque en frío de la
+/// vía AM en vez de perder el enlace como hacía el .NET.
+///
+/// El token `key=` de un nxm viaja solo por el pipe/socket y
+/// memoria de proceso: nunca toca disco (por eso no hay buzón
+/// de archivos), nunca entra en logs ni mensajes (todo aviso
+/// usa la etiqueta redactada de `protocol_links`). La cola del
+/// primario vive en el shim (acotada, en memoria) y su hilo
+/// listener ackea al encolar, así un executor ocupado
+/// instalando no hace timeout al secundario.
+///
+/// Nombres propios (`BlueStar_Blood_*`), no los del .NET: el
+/// ack exige canal dúplex y reusar el pipe .NET haría que un
+/// secundario Blood reenvíe a un primario .NET que no puede
+/// ackear y después instale de nuevo por fallback. El registro
+/// del SO apunta a un solo exe; durante la migración ambas apps
+/// pueden convivir y cada una se reenvía solo a sí misma.
+///
+/// Divergencias honestas: sin traer la ventana al frente (el
+/// kit `ui` no expone foco/restaurar; en .NET el secundario
+/// hacía `FindWindow`+`SetForegroundWindow`), y el refresco
+/// `InstanceChangedMessage` del launch headless .NET no tiene
+/// equivalente todavía.
+namespace bluestar.services.protocol_ipc
+
+/// Línea de activación: arranque GUI pelado sin enlace.
+pub const ACTIVATE_LINE: str = "activate"
+
+/// Tope de línea del shim; un enlace más largo no se reenvía
+/// (cae al arranque en frío, que lo procesa igual).
+pub const MAX_LINE: u64 = 8192
+
+/// Resultado de intentar ser la instancia primaria.
+@derive(Copy, Eq, Show)
+pub enum Acquire {
+    /// Este proceso es el primario: el listener corre y
+    /// `poll_line` drena la cola.
+    Primary
+    /// Otra instancia es primaria: reenviar con `send_line`.
+    Secondary
+    /// Shim ausente o error: arranque en frío sin IPC.
+    Unavailable
+}
+
+/// El shim C `bs_ipc_*`: strings adentro/afuera, como los demás
+/// shims. `try_acquire` recibe `<app_data>/ipc` (Linux pone ahí
+/// lock+socket; Windows lo ignora, son objetos con nombre).
+pub shareable extern service ProtocolIpcSys {
+    fn try_acquire(dir: std.ffi.CStr) -> Option<std.ffi.CStr> = "bs_ipc_try_acquire"
+    fn send(line: std.ffi.CStr) -> Option<std.ffi.CStr> = "bs_ipc_send"
+    fn poll() -> Option<std.ffi.CStr> = "bs_ipc_poll"
+    fn release() -> Option<std.ffi.CStr> = "bs_ipc_release"
+}
+
+/// Costura de los entry points (extern `provide` es root-only,
+/// como `PrereqProbe`): `LiveProtocolIpc` llama al shim,
+/// `NoProtocolIpc` nunca (tests, hosts sin shim).
+pub service ProtocolIpc {
+    fn try_acquire(dir: str) -> Acquire
+    fn send_line(line: str) -> bool
+    fn poll_line() -> Option<str>
+    fn release()
+}
+
+priv fn shim_text(answer: Option<std.ffi.CStr>) -> Option<str> {
+    match answer {
+        .Some(text) => match (try text.to_str()) {
+            .Ok(value) => if value.len() > 0 {
+                .Some(value)
+            } else {
+                .None
+            }
+            .Err(_) => .None
+        }
+        .None => .None
+    }
+}
+
+pub layer LiveProtocolIpc: ProtocolIpc needs { ProtocolIpcSys } {
+    fn try_acquire(dir: str) -> Acquire {
+        provide { std.mem.Arena } {
+            let cstr = match (try std.ffi.CStr.from_str(dir)) {
+                .Ok(text) => text
+                .Err(_) => return .Unavailable
+            }
+            match shim_text(ProtocolIpcSys.try_acquire(cstr)) {
+                .Some(answer) => match answer {
+                    "1" => .Primary
+                    "0" => .Secondary
+                    _ => .Unavailable
+                }
+                .None => .Unavailable
+            }
+        }
+    }
+
+    fn send_line(line: str) -> bool {
+        if !line_sendable(line) {
+            return false
+        }
+        provide { std.mem.Arena } {
+            let cstr = match (try std.ffi.CStr.from_str(line)) {
+                .Ok(text) => text
+                .Err(_) => return false
+            }
+            shim_text(ProtocolIpcSys.send(cstr)) == .Some("1")
+        }
+    }
+
+    fn poll_line() -> Option<str> {
+        shim_text(ProtocolIpcSys.poll())
+    }
+
+    fn release() {
+        let _ = shim_text(ProtocolIpcSys.release())
+    }
+}
+
+pub layer NoProtocolIpc: ProtocolIpc {
+    fn try_acquire(dir: str) -> Acquire {
+        let _ = dir
+        .Unavailable
+    }
+
+    fn send_line(line: str) -> bool {
+        let _ = line
+        false
+    }
+
+    fn poll_line() -> Option<str> {
+        .None
+    }
+
+    fn release() {}
+}
+
+/// Directorio IPC bajo app-data (lock+socket en Linux).
+pub fn ipc_dir(app_data: str, separator: str) -> str {
+    if app_data.ends_with(separator) {
+        return "${app_data}ipc"
+    }
+    "${app_data}${separator}ipc"
+}
+
+/// ¿La línea puede viajar por el IPC? Una sola línea, acotada,
+/// y o es `activate` o un enlace de protocolo reconocible: el
+/// primario nunca procesa basura ajena ni el secundario manda
+/// otra cosa que el argumento que le entregó el SO.
+pub fn line_sendable(line: str) -> bool {
+    if line.len() == 0 || line.len() >= MAX_LINE
+        || line.contains("\n") || line.contains("\r") {
+        return false
+    }
+    line == ACTIVATE_LINE
+        || bluestar.services.protocol_links.is_protocol_arg(line)
+}
+
+/// Clasificación de una línea recibida por el primario.
+@derive(Eq)
+pub enum Incoming {
+    Activate
+    Link { route: bluestar.services.protocol_links.ProtocolRoute, link: str }
+    /// Basura o enlace inválido: se ignora sin ecoar contenido.
+    Ignored
+}
+
+pub fn classify_line(line: str) -> Incoming {
+    let trimmed = line.trim()
+    if trimmed == ACTIVATE_LINE {
+        return .Activate
+    }
+    if !line_sendable(trimmed) {
+        return .Ignored
+    }
+    let route = bluestar.services.protocol_links.parse_protocol_arg(trimmed)
+    match route {
+        .Nxm { game_domain: _, mod_id: _, file_id: _ }
+        | .BlueStar { action: _, app_id: _ } => .Link {
+            route: route,
+            link: trimmed.clone(),
+        }
+        _ => .Ignored
+    }
+}
+
+// ── Tests ────────────────────────────────────────────────────────────
+
+test "ipc líneas: activate, enlaces y basura" {
+    assert line_sendable(ACTIVATE_LINE)
+    assert line_sendable("bluestar://explore/730")
+    assert line_sendable(
+        "nxm://skyrim/mods/1/files/2?key=fixture&expires=9")
+    assert !line_sendable("")
+    assert !line_sendable("https://example.com")
+    assert !line_sendable("bluestar://explore/730\nnxm://x")
+    assert classify_line("activate") == .Activate
+    assert classify_line("  activate  ") == .Activate
+    match classify_line("bluestar://instance/730") {
+        .Link { route, link } => {
+            assert route == .BlueStar {
+                action: .InstanceOrExploreGame,
+                app_id: 730,
+            }
+            assert link == "bluestar://instance/730"
+        }
+        _ => assert false
+    }
+    match classify_line(
+        "nxm://skyrim/mods/1/files/2?key=fixture&expires=9",
+    ) {
+        .Link { route, link: _ } => {
+            assert route == .Nxm {
+                game_domain: "skyrim",
+                mod_id: 1,
+                file_id: 2,
+            }
+            // La etiqueta imprimible no lleva el token.
+            assert !bluestar.services.protocol_links
+                .redacted_label(route).contains("fixture")
+        }
+        _ => assert false
+    }
+    // Inválidos y basura: ignorados sin eco.
+    assert classify_line("nxm://skyrim/mods/1") == .Ignored
+    assert classify_line("bluestar://settings/1") == .Ignored
+    assert classify_line("rm -rf /") == .Ignored
+    assert classify_line("") == .Ignored
+    assert ipc_dir("/data/BlueStar", "/") == "/data/BlueStar/ipc"
+    assert ipc_dir("C:\\BlueStar\\", "\\") == "C:\\BlueStar\\ipc"
+}
+
+test "ipc sin shim: unavailable honesto, nada se inventa" {
+    provide { NoProtocolIpc } {
+        assert ProtocolIpc.try_acquire("/data/BlueStar/ipc")
+            == .Unavailable
+        assert !ProtocolIpc.send_line(ACTIVATE_LINE)
+        assert ProtocolIpc.poll_line() is .None
+        ProtocolIpc.release()
+    }
+}

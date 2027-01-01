@@ -202,15 +202,22 @@ toolchain Blood 0.0.29).
    `docs/WINDOWS_TEST_CHECKLIST.md`; CI diseñada sin activar en
    `docs/ci/`.
 2. **Protocolos `nxm://`/`bluestar://`**: handler en el entry
-   cerrado en vía AM (entrada 55) junto con el registro completo:
-   Inno ya registraba ambos en HKA → `BlueStar.exe "%1"` (URL como
-   único argv[1]) y el `.desktop` de Linux suma
-   `x-scheme-handler/nxm` (solo tenía `bluestar`) con `Exec %u`.
-   Queda verificación real: click desde navegador en Windows y
-   Linux, y el comportamiento con la app ya abierta (el .NET
-   reenviaba el link por named pipe a la instancia viva con mutex
-   single-instance; Blood no tenía ese IPC en la base de la vía).
-   La captura `nxm` dentro del panel Nexus ya funcionaba.
+   (vía AM, entrada 55), registro completo e IPC single-instance
+   cerrados en vía AP (entrada 57): los cuatro schemes
+   (`nxm`/`vortex`/`nxm-protocol`/`bluestar`) en Inno HKA,
+   `.desktop` y auto-registro al abrir la GUI (HKCU vía shim
+   `bs_protocol_*` en Windows, `.desktop` de usuario + `xdg-mime`
+   en Linux, opt-out `BLUESTAR_NO_PROTOCOL_REGISTRATION=1`); con
+   la GUI viva, un segundo proceso reenvía el enlace por el shim
+   `bs_ipc_*` (mutex + pipe dúplex `BlueStar_Blood_Ipc` en
+   Windows, flock + unix socket en Linux, nombres propios, ack
+   al encolar, token solo en memoria) y sale; sin ack cae al
+   arranque en frío. Queda verificación real: click desde
+   navegador en Windows y Linux, app cerrada y abierta, y traer
+   la ventana al frente (sin raise: el kit `ui` no lo expone).
+   Residuales: `InstanceChangedMessage` del launch headless .NET
+   sin equivalente, MSIX solo declara `bluestar`. La captura
+   `nxm` dentro del panel Nexus ya funcionaba.
 3. **Motor de depots**: auth con cuenta/QR/2FA, Workshop depot,
    branch protegida solo vía FFI, manifest v4/delta.
 4. **Executor SuitePlan y huérfanas** (cerrado en vía AN,
@@ -1826,3 +1833,43 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     single-instance de protocolos, motor, GUI del kit `ui`),
     pendientes de CI activada por Valen y su prueba física con
     `docs/WINDOWS_TEST_CHECKLIST.md`.
+
+57. Vía AP single-instance + registro de protocolos
+    (2027-01-01, sobre `22cc25f`): IPC de instancia única con
+    shim nativo propio `blood/native/ipc/` —mutex
+    `Global\BlueStar_Blood_SingleInstance` + pipe dúplex
+    `BlueStar_Blood_Ipc` en Windows, flock + unix socket
+    (`<app_data>/ipc/`, dir 0700/socket 0600) en Linux, stub
+    honesto en el resto— con cola en memoria acotada en el shim
+    e hilo listener que ackea al encolar; nombres propios, no
+    los del .NET (el ack exige dúplex y reusar el pipe .NET
+    duplicaría instalaciones contra un primario .NET). Un
+    segundo proceso con enlace lo reenvía y sale con ack; un
+    arranque GUI pelado reenvía `activate`; sin ack/sin shim cae
+    al arranque en frío de AM (el .NET perdía el enlace). Un
+    `nxm://` frío no retiene el lock: instala headless como en
+    AM y solo reenvía si hay GUI viva. La GUI drena en la tarea
+    ejecutora (`ipc_pump`): `bluestar://` navega vía
+    `protocol_queue` + tick `ProtocolTick` de 500 ms, `nxm://`
+    instala por el flujo manual con gate BLU y avisa por
+    notice. El token viaja solo por pipe/socket y memoria:
+    nunca a disco (se descartó buzón de archivos por eso).
+    Registro desde el entry (`protocol_registration`): los
+    cuatro schemes en Inno HKA y `.desktop`, auto-registro al
+    abrir la GUI —HKCU vía shim `blood/native/protocol/` en
+    Windows (portable incluido, repara al mover el exe),
+    `.desktop` de usuario + `xdg-mime default` en Linux— con
+    opt-outs `BLUESTAR_ALLOW_SECOND_INSTANCE=1` y
+    `BLUESTAR_NO_PROTOCOL_REGISTRATION=1`. Evidencia con
+    toolchain 0.0.29: `blood check` ok, focalizados protocolo
+    13/13, suite completa 738/738 (732 base + 6 nuevos: 2 IPC,
+    4 registro), `blood lint` exit 0 con 579 advices y 0
+    warnings, harness C Linux de dos procesos (primario
+    adquiere, secundario reenvía con ack, token ausente en
+    disco), IR linux-arm64 y windows-x64 de 278 shards cada
+    uno. Brechas: sin raise de ventana (kit `ui`),
+    `InstanceChangedMessage` sin equivalente, fila Explore no
+    cargada no se trae del catálogo en el reenvío (el cold
+    start sí), AppMutex de Inno sin verificar en Windows real,
+    MSIX solo `bluestar`, y la verificación real de click
+    desde navegador en Windows/Linux sigue pendiente.

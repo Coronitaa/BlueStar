@@ -711,6 +711,12 @@ pub struct ExecutorBox {
     pub gamepad_queue: Vec<bluestar.gui.bigpicture.Msg> = []
     pub bigpicture_active: bool = false
     pub bigpicture_enabled: bool = true
+    /// IPC de protocolos (vía AP): destinos `bluestar://`
+    /// reenviados por un segundo proceso, `(instancia, app_id)`,
+    /// que el Elm aplica en `apply_protocol_queue`; los `nxm://`
+    /// se instalan en la tarea ejecutora y avisan por
+    /// `screen_notices`.
+    pub protocol_queue: Vec<(bool, u64)> = []
 }
 
 /// One finished session awaiting its community-telemetry
@@ -6145,6 +6151,236 @@ pub fn gamepad_task(box_id: u64) -> bool
     true
 }
 
+/// Poll de la cola IPC de protocolos (vía AP), en la tarea
+/// ejecutora: drena líneas reenviadas por un segundo proceso
+/// (`protocol_ipc`, cola en memoria del shim). `bluestar://` se
+/// encola para que el Elm navegue (`apply_protocol_queue`);
+/// `nxm://` se instala acá mismo por el flujo manual existente
+/// (gate BLU en el servicio, instancia por dominio, token nunca
+/// en avisos) y el resultado avisa por `screen_notices`, como el
+/// `HandleNxmUrlAsync` del .NET sobre la instancia viva;
+/// `activate` solo avisa (sin raise de ventana: el kit `ui` no
+/// lo expone). Devuelve cuántas líneas procesó.
+pub fn ipc_pump(box_id: u64) -> u64 needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Process, http.Client,
+    bluestar.services.secrets.Dpapi,
+    bluestar.services.protocol_ipc.ProtocolIpcSys,
+} {
+    if box_id == 0 {
+        return 0
+    }
+    let snapshot = match std.hot.try_with_box_mut<ExecutorBox, (str, str, bool, str, bluestar.core.blu.BluMembership, Vec<(str, str)>, bluestar.services.secrets.SecretStore, Option<str>, Option<str>)>(box_id, { mut box =>
+        (
+            box.app_data.clone(), box.separator.clone(),
+            box.use_fixtures, box.cache_dir.clone(),
+            box.membership.clone(), box.env_snapshot.clone(),
+            box.secret_store.clone(),
+            box.bundled_curseforge_key.clone(),
+            box.bundled_nexus_key.clone(),
+        )
+    }) {
+        .Some(values) => values
+        .None => return 0
+    }
+    let (app_data, separator, use_fixtures, cache_dir, membership,
+        env_snapshot, secret_store, bundled_curseforge,
+        bundled_nexus) = snapshot
+    if use_fixtures || app_data.trim().len() == 0 {
+        return 0
+    }
+    let now_unix = std.sys.Clock.wall().ns / 1000000000
+    let worked: u64 = 0
+    // Acotado por vuelta: la cola del shim ya es acotada (16).
+    for _round in 0..16 {
+        let line = match provide {
+            bluestar.services.protocol_ipc.LiveProtocolIpc,
+        } {
+            bluestar.services.protocol_ipc.ProtocolIpc.poll_line()
+        } {
+            .Some(found) => found
+            .None => break
+        }
+        worked += 1
+        match bluestar.services.protocol_ipc.classify_line(line) {
+            .Activate => {
+                let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(
+                    box_id,
+                    { mut box =>
+                        box.screen_notices.push(
+                            "BlueStar is already running.")
+                        true
+                    },
+                )
+            }
+            .Link { route, link } => match route {
+                .BlueStar { action, app_id } => {
+                    let instance =
+                        action == bluestar.services.protocol_links.BlueStarAction.InstanceOrExploreGame
+                    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(
+                        box_id,
+                        { mut box =>
+                            box.protocol_queue.push((instance, app_id))
+                            true
+                        },
+                    )
+                }
+                .Nxm { game_domain, mod_id: _, file_id: _ } => {
+                    let notice = ipc_install_nxm(
+                        app_data, separator, cache_dir, membership,
+                        env_snapshot, secret_store,
+                        bundled_curseforge, bundled_nexus,
+                        game_domain, link, now_unix,
+                    )
+                    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(
+                        box_id,
+                        { mut box =>
+                            box.screen_notices.push(notice.clone())
+                            true
+                        },
+                    )
+                }
+                _ => {}
+            }
+            .Ignored => {
+                let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(
+                    box_id,
+                    { mut box =>
+                        box.screen_notices.push(
+                            "Ignored an invalid protocol link.")
+                        true
+                    },
+                )
+            }
+        }
+    }
+    worked
+}
+
+/// Instalación de un `nxm://` reenviado, espejo del cold start
+/// del entry (`protocol_nxm_outcome`): instancia por dominio
+/// Nexus sobre las instancias en disco e instalación manual con
+/// las claves ya resueltas. El aviso nunca lleva el enlace ni su
+/// token; el outcome del servicio tampoco lo ecoa.
+priv fn ipc_install_nxm(
+    app_data: str,
+    separator: str,
+    cache_dir: str,
+    membership: bluestar.core.blu.BluMembership,
+    env_snapshot: Vec<(str, str)>,
+    secret_store: bluestar.services.secrets.SecretStore,
+    bundled_curseforge: Option<str>,
+    bundled_nexus: Option<str>,
+    game_domain: str,
+    link: str,
+    now_unix: i64,
+) -> str needs {
+    std.sys.Fs, std.sys.Process, http.Client,
+    bluestar.services.secrets.Dpapi,
+} {
+    let instances_root = "${app_data}${separator}instances"
+    let instances = match (try bluestar.storage.load_instances(
+        instances_root, separator,
+    )) {
+        .Ok(load) => load.instances
+        .Err(_) => []
+    }
+    let app_ids: Vec<u64> = []
+    let names: Vec<str> = []
+    for instance in instances {
+        app_ids.push(instance.app_id)
+        names.push(instance.name.clone())
+    }
+    let index = bluestar.services.protocol_links.nxm_instance_index(
+        game_domain, app_ids, names,
+    )
+    if index is .None {
+        return "Got a Nexus Mods download for '${game_domain}', but no installed instance of that game was found."
+    }
+    let instance = instances[index ?? 0].clone()
+    let config = host_mods_config(
+        cache_dir, app_data, separator, [], env_snapshot,
+        secret_store, bundled_curseforge, bundled_nexus,
+    )
+    let outcome = bluestar.services.host_mods.manual_download(
+        bluestar.services.mods.ModsContext {
+            membership: membership.clone(),
+            instances_root: instances_root,
+            separator: separator.clone(),
+            instance_id: instance.id.clone(),
+            install_path: instance.install_path.clone(),
+            now_unix: now_unix,
+            extractor_override:
+                env_from(env_snapshot, "BLUESTAR_ARCHIVE_EXTRACTOR"),
+        },
+        config,
+        "nexus",
+        link,
+        instance.app_id,
+    )
+    if outcome.ok {
+        let verb = if outcome.updated { "Updated" } else { "Installed" }
+        return "${verb} ${outcome.mod_name} on ${instance.name}."
+    }
+    outcome.message.clone()
+}
+
+/// Aplica destinos `bluestar://` reenviados (vía AP) sobre el
+/// estado Elm, con el ruteo del cold start sin leer disco (el
+/// callback Elm no puede expandir servicios): instancia
+/// instalada si existe; si no, Explore con la fila ya cargada.
+/// Una fila que solo está en el catálogo local no se trae acá
+/// (el cold start sí la lee): aviso honesto, brecha declarada.
+pub fn apply_protocol_queue(
+    mut state: bluestar.gui.home.State,
+    box_id: u64,
+) {
+    if box_id == 0 {
+        return
+    }
+    let queue = match std.hot.try_with_box_mut<ExecutorBox, Vec<(bool, u64)>>(box_id, { mut box =>
+        std.mem.take(mut box.protocol_queue)
+    }) {
+        .Some(values) => values
+        .None => return
+    }
+    for target in queue {
+        let opened = false
+        if target.0 {
+            let visible_cards = bluestar.gui.home.visible(state)
+            for i in 0..visible_cards.len() {
+                if visible_cards[i].app_id == target.1 {
+                    state.focus_index = i
+                    if bluestar.gui.home.open_detail(mut state) {
+                        opened = true
+                    }
+                    break
+                }
+            }
+        }
+        if opened {
+            continue
+        }
+        state.screen = .Explore
+        let effect = bluestar.gui.explore.on(
+            mut state.explore_state,
+            .OpenApp { app_id: target.1 },
+        )
+        match effect {
+            .OpenDetail { app } => {
+                state.explore_effects.push(
+                    .OpenDetail { app: app.clone() },
+                )
+                state.host_polling = true
+            }
+            _ => {
+                state.explore_state.notice =
+                    "App ${target.1} is not loaded in Explore yet, so its detail cannot open from the link."
+                state.notice = state.explore_state.notice.clone()
+            }
+        }
+    }
+}
+
 /// Elm `on` wrapper: apply finished executor outcomes, run Home's
 /// update, then queue any launch intent it recorded. Named (not a
 /// closure body) because the mailbox closures cannot expand inside
@@ -6155,6 +6391,7 @@ pub fn on_with_executor(
     move cmds: ui.Cmds<bluestar.gui.home.Msg>,
     box_id: u64,
 ) -> ui.Cmds<bluestar.gui.home.Msg> needs { ui.WindowHost } {
+    apply_protocol_queue(mut state, box_id)
     let _ = apply_outcomes(mut state, box_id)
     // Snapshot del pump antes del mensaje: el tick DownloadsTick
     // rearma según el estado ya aplicado (vía AA).
@@ -6199,6 +6436,7 @@ pub fn run(
     bluestar.services.prereq_host.PrereqProbe,
     bluestar.downloads.depot_ffi.DepotEngine,
     bluestar.platform.gamepad.XInputSys,
+    bluestar.services.protocol_ipc.ProtocolIpcSys,
 } {
     let use_fixtures = host.use_fixtures
     let blu_config = host.blu_config.clone()
@@ -6216,6 +6454,12 @@ pub fn run(
     let host_depot_grace = host.depot_cancel_grace_ms
     let host_launcher_path = host.launcher_path.clone()
     let state = initial_state_host(host)
+    // IPC de protocolos (vía AP): el entry ya adquirió la
+    // instancia primaria antes de abrir la ventana; la tarea
+    // ejecutora drena la cola del shim con `ipc_pump` y el Elm
+    // aplica destinos en el tick ProtocolTick.
+    state.protocol_polling = !use_fixtures
+        && state.facts.app_data.trim().len() > 0
     // Personal API keys (vía W): resolve the secure-storage handle
     // and the bundled keys on this thread (Env does not travel
     // into workers), seed the Settings status (configured or not,
@@ -6478,7 +6722,7 @@ pub fn run(
                     if executor_should_stop(box_id) {
                         break
                     }
-                    if host_pump(box_id) == 0 && download_post_pump(box_id) == 0 && download_pump(box_id) == 0 && screen_pump(box_id) == 0 && executor_pump(box_id) == 0 {
+                    if ipc_pump(box_id) == 0 && host_pump(box_id) == 0 && download_post_pump(box_id) == 0 && download_pump(box_id) == 0 && screen_pump(box_id) == 0 && executor_pump(box_id) == 0 {
                         std.sys.Clock.sleep(std.time.nanos(100000000))
                     }
                 }
@@ -6601,6 +6845,55 @@ pub fn main() -> u8 needs {
             open_screen = "bigpicture"
         }
     }
+    // Instancia única (vía AP): igual que el entry principal;
+    // si otra GUI es primaria, reenviar enlace/`activate` y
+    // salir con ack; sin ack, arranque en frío.
+    let ipc_primary = false
+    if !use_fixtures && !env_flag("BLUESTAR_ALLOW_SECOND_INSTANCE")
+        && app_data is .Some(dir) {
+        let acquire = provide {
+            bluestar.services.protocol_ipc.ProtocolIpcSys,
+            bluestar.services.protocol_ipc.LiveProtocolIpc,
+        } {
+            bluestar.services.protocol_ipc.ProtocolIpc.try_acquire(
+                bluestar.services.protocol_ipc.ipc_dir(dir, separator),
+            )
+        }
+        match acquire {
+            .Primary => {
+                if protocol_notice.len() > 0 && open_app_id == 0 {
+                    // nxm/inválido en este head: no retener lock.
+                    provide {
+                        bluestar.services.protocol_ipc.ProtocolIpcSys,
+                        bluestar.services.protocol_ipc.LiveProtocolIpc,
+                    } {
+                        bluestar.services.protocol_ipc.ProtocolIpc.release()
+                    }
+                } else {
+                    ipc_primary = true
+                }
+            }
+            .Secondary => {
+                let args = std.os.args()
+                let line = if args.len() > 0
+                    && bluestar.services.protocol_links.is_protocol_arg(args[0]) {
+                    bluestar.services.protocol_links.clean_arg(args[0])
+                } else {
+                    bluestar.services.protocol_ipc.ACTIVATE_LINE
+                }
+                let forwarded = provide {
+                    bluestar.services.protocol_ipc.ProtocolIpcSys,
+                    bluestar.services.protocol_ipc.LiveProtocolIpc,
+                } {
+                    bluestar.services.protocol_ipc.ProtocolIpc.send_line(line)
+                }
+                if forwarded {
+                    return 0
+                }
+            }
+            .Unavailable => {}
+        }
+    }
     let now_unix = std.sys.Clock.wall().ns / 1000000000
     let self_path: Option<str> = try { std.sys.Process.self_path()? }
     let blu_config = provide {
@@ -6699,7 +6992,7 @@ pub fn main() -> u8 needs {
     }
     // DepotEngine: Live solo si el FFI está opt-in; si no, NoFfi
     // garantiza que el motor in-process nunca corre.
-    if host_facts.depot_ffi {
+    let gui_code = if host_facts.depot_ffi {
         provide {
             std.sys.Host, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live,
             std.tasks.PoolTasks, ui.WindowHost,
@@ -6709,6 +7002,8 @@ pub fn main() -> u8 needs {
             bluestar.services.prereq_host.PrereqSys,
             bluestar.services.prereq_host.LivePrereqProbe,
             bluestar.platform.gamepad.XInputSys,
+            bluestar.services.protocol_ipc.ProtocolIpcSys,
+            bluestar.services.protocol_ipc.LiveProtocolIpc,
             bluestar.downloads.depot_ffi.Engine,
             bluestar.downloads.depot_ffi.Live,
             http.Client.Reactor(http.ClientReactorConfig {
@@ -6729,6 +7024,8 @@ pub fn main() -> u8 needs {
             bluestar.services.prereq_host.PrereqSys,
             bluestar.services.prereq_host.LivePrereqProbe,
             bluestar.platform.gamepad.XInputSys,
+            bluestar.services.protocol_ipc.ProtocolIpcSys,
+            bluestar.services.protocol_ipc.LiveProtocolIpc,
             bluestar.downloads.depot_ffi.NoFfi,
             http.Client.Reactor(http.ClientReactorConfig {
                 allow_http: false,
@@ -6739,6 +7036,15 @@ pub fn main() -> u8 needs {
             run(host_facts)
         }
     }
+    if ipc_primary {
+        provide {
+            bluestar.services.protocol_ipc.ProtocolIpcSys,
+            bluestar.services.protocol_ipc.LiveProtocolIpc,
+        } {
+            bluestar.services.protocol_ipc.ProtocolIpc.release()
+        }
+    }
+    gui_code
 }
 
 test "gui entry state loads instances and settings from app data" {

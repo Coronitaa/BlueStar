@@ -101,6 +101,10 @@ pub enum Msg {
     /// Poll tick while host Explore/details/image work is pending;
     /// the host applies mailbox results around this message.
     HostTick
+    /// Poll tick del buzón IPC de protocolos (vía AP): el host
+    /// drena enlaces reenviados por un segundo proceso y los
+    /// aplica alrededor de este mensaje.
+    ProtocolTick
     TabFocus
     FocusSearch
     ImportNotice
@@ -180,6 +184,11 @@ pub struct State {
     pub downloads_polling: bool = false
     pub downloads_tick_armed: bool = false
     pub host_polling: bool = false
+    /// Buzón IPC de protocolos activo (vía AP): cadena
+    /// ProtocolTick de 500 ms mientras la GUI vive, para aplicar
+    /// enlaces reenviados sin esperar interacción.
+    pub protocol_polling: bool = false
+    pub protocol_tick_armed: bool = false
     /// Pila modal del shell (vía M): import, eliminar, toasts.
     pub dialog: bluestar.gui.dialogs.State = bluestar.gui.dialogs.State {}
     /// Host work log (vía O): confirmed dialog effects and Detail
@@ -3027,6 +3036,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
     let surfaces_is_tick = msg is .SurfacesTick
     let host_was_polling = s.host_polling
     let host_is_tick = msg is .HostTick
+    let protocol_is_tick = msg is .ProtocolTick
     let downloads_is_tick = msg is .DownloadsTick
     let bigpicture_was_open = s.screen == .BigPicture
     let gamepad_is_tick = msg is .GamepadTick
@@ -3534,6 +3544,10 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             // Host mailbox results are applied by gui.main around
             // this message; re-arm below while work remains.
         }
+        .ProtocolTick => {
+            // Protocol inbox results are applied by gui.main
+            // around this message; re-arm below while polling.
+        }
     }
     if s.detail.webview_open && (webview_is_tick || !webview_was_open) {
         cmds.after(std.time.millis(100), .WebViewTick)
@@ -3554,6 +3568,15 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
     }
     if s.host_polling && (host_is_tick || !host_was_polling) {
         cmds.after(std.time.millis(250), .HostTick)
+    }
+    // Cadena IPC (vía AP): una sola, 500 ms, mientras la GUI
+    // vive; el tick desarma y se rearma abajo.
+    if protocol_is_tick {
+        s.protocol_tick_armed = false
+    }
+    if s.protocol_polling && !s.protocol_tick_armed {
+        cmds.after(std.time.millis(500), .ProtocolTick)
+        s.protocol_tick_armed = true
     }
     // Cadena de poll del pump (vía AA): una sola, mientras haya
     // jobs activos/pausados, comandos pendientes o la pantalla

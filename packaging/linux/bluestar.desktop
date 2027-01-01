@@ -6,4 +6,4 @@ Exec=BlueStar %u
 Icon=bluestar
 Categories=Game;
 Terminal=false
-MimeType=x-scheme-handler/nxm;x-scheme-handler/bluestar;
+MimeType=x-scheme-handler/nxm;x-scheme-handler/vortex;x-scheme-handler/nxm-protocol;x-scheme-handler/bluestar;

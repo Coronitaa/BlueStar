@@ -36,8 +36,12 @@ Complementa `docs/PACKAGING.md` (portable actual) y
   `RebootRequiredFlag`. Después reescribe `language` en
   `{app}\settings.json` y en `%APPDATA%\BlueStar\settings.json`
   (creándolo desde la semilla si no existe) según idioma del asistente.
-- `[Registry]` HKA: protocolos `nxm://` y `bluestar://` →
-  `"{app}\BlueStar.exe" "%1"`, con `uninsdeletekey` en la clave raíz.
+- `[Registry]` HKA: protocolos `nxm://`, `vortex://`,
+  `nxm-protocol://` y `bluestar://` → `"{app}\BlueStar.exe" "%1"`,
+  con `uninsdeletekey` en la clave raíz. El portable registra lo
+  mismo en HKCU al abrir la GUI (vía AP, shim `bs_protocol_*`;
+  opt-out `BLUESTAR_NO_PROTOCOL_REGISTRATION=1`), así mover el exe
+  y reabrir repara los handlers.
 - `[Icons]`: menú Inicio siempre, escritorio opcional (`desktopicon`,
   unchecked). `[Run]`: lanzar al terminar, `skipifsilent
   runasoriginaluser`.

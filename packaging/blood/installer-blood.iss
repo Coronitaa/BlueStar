@@ -79,7 +79,8 @@ ArchitecturesInstallIn64BitMode=x64compatible
 #endif
 ; Cerrar la app en ejecución (el updater ya pasa /CLOSEAPPLICATIONS;
 ; esto cubre la instalación interactiva sobre una instancia abierta).
-; AppMutex queda pendiente de verificar el mutex real de la app Blood.
+; AppMutex: la app Blood crea Global\BlueStar_Blood_SingleInstance
+; (vía AP); queda verificar en Windows real el nombre que Inno espera.
 CloseApplications=yes
 RestartApplications=no
 ; Firma (docs/PACKAGING_WINDOWS.md §5): descomentar con certificado.
@@ -139,12 +140,21 @@ Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Paramete
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--gui"; Tasks: desktopicon
 
 [Registry]
-; Idéntico al .NET: handlers nxm:// y bluestar://. El "%1" va
-; entrecomillado: la URL llega como único argv[1] al handler del entry.
+; Handlers nxm://, vortex://, nxm-protocol:// y bluestar:// (los
+; cuatro que el entry reconoce; el .NET registraba dos acá). El "%1"
+; va entrecomillado: la URL llega como único argv[1] al handler.
 Root: HKA; Subkey: "Software\Classes\nxm"; ValueType: string; ValueName: ""; ValueData: "URL:BlueStar Nexus Mod Manager Protocol"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\nxm"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKA; Subkey: "Software\Classes\nxm\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"
 Root: HKA; Subkey: "Software\Classes\nxm\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\vortex"; ValueType: string; ValueName: ""; ValueData: "URL:BlueStar Nexus Mod Manager Protocol"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\vortex"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKA; Subkey: "Software\Classes\vortex\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKA; Subkey: "Software\Classes\vortex\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+Root: HKA; Subkey: "Software\Classes\nxm-protocol"; ValueType: string; ValueName: ""; ValueData: "URL:BlueStar Nexus Mod Manager Protocol"; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\nxm-protocol"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKA; Subkey: "Software\Classes\nxm-protocol\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"
+Root: HKA; Subkey: "Software\Classes\nxm-protocol\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 Root: HKA; Subkey: "Software\Classes\bluestar"; ValueType: string; ValueName: ""; ValueData: "URL:BlueStar Protocol"; Flags: uninsdeletekey
 Root: HKA; Subkey: "Software\Classes\bluestar"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
 Root: HKA; Subkey: "Software\Classes\bluestar\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\{#MyAppExeName},0"

@@ -22,7 +22,7 @@ Blood más el motor de depots en Rust (`Coronitaa/DepotDownloaderMod`,
 | `README.md` | Uso y verificación (desde `packaging/blood/portable-README.md`). |
 | `VERSION` | Versión, plataforma, toolchain y motor incluido. |
 | `SHA256SUMS` | SHA-256 de cada archivo del paquete. |
-| `share/applications/bluestar.desktop`, icono | Solo Linux (tar.gz/AppImage). Declara `MimeType=x-scheme-handler/nxm;x-scheme-handler/bluestar;` con `Exec=bluestar %u` (una sola URL como argv[1]); el registro efectivo depende de instalar el `.desktop` en una ruta XDG de aplicaciones. |
+| `share/applications/bluestar.desktop`, icono | Solo Linux (tar.gz/AppImage). Declara los cuatro `MimeType=x-scheme-handler/{nxm,vortex,nxm-protocol,bluestar};` con `Exec=bluestar %u` (una sola URL como argv[1]). Además, al abrir la GUI la app escribe su `.desktop` de usuario en la ruta XDG de aplicaciones y pide el default a `xdg-mime` (vía AP; opt-out `BLUESTAR_NO_PROTOCOL_REGISTRATION=1`). |
 | `.portable` | Solo Windows; mismo marcador que el zip .NET. |
 
 Cada artefacto lleva además un `.sha256` hermano y un `SHA256SUMS`

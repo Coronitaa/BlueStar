@@ -157,11 +157,15 @@ environment (`BLUESTAR_CURSEFORGE_API_KEY`, `BLUESTAR_NEXUSMODS_API_KEY`,
 `BLUESTAR_STEAM_API_KEY`) > bundled; keys travel as headers only and are
 never printed. A Nexus `nxm://` link carries a token, so `mods manual`
 reads it from stdin or `BLUESTAR_NXM_LINK`, never as an argument.
-That is CLI-only: `nxm://`/`bluestar://` links clicked in a browser are
-handled by the app entry point through the OS protocol registration
-(Windows Setup registers both schemes; the Linux `.desktop` declares
-`x-scheme-handler/nxm` and `x-scheme-handler/bluestar`), not by a CLI
-command.
+That is CLI-only: `nxm://`/`vortex://`/`nxm-protocol://`/`bluestar://`
+links clicked in a browser are handled by the app entry point through
+the OS protocol registration (Windows Setup registers all four
+schemes and a GUI start refreshes them under HKCU; on Linux a GUI
+start writes the user `.desktop` declaring the four
+`x-scheme-handler/*` types and asks `xdg-mime` for the default), not
+by a CLI command. With the GUI already running, the link is forwarded
+to that instance over the single-instance IPC instead of opening a
+second window or installing headless in parallel.
 
 | Command | Description |
 |---|---|
