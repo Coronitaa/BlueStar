@@ -28,10 +28,16 @@
 /// Resuming re-probes the server and continues with an HTTP `Range`
 /// request when the server advertises ranges, exactly the
 /// single-stream resume of the .NET provider; a server that ignores
-/// the range (answers 200) restarts the file from byte 0. The .NET
-/// 4-connection segmented path for archives of 8 MiB and up is not
-/// ported yet: this runner is single-stream at any size, which is a
-/// throughput difference, not a correctness one.
+/// the range (answers 200) restarts the file from byte 0. Archives
+/// of 8 MiB and up from a range-capable server take the .NET
+/// 4-connection segmented path (vía AR): four `Range` bodies stay
+/// open at once and are drained round-robin into one preallocated
+/// `.part` with `write_at`, segment offsets persisted in the `.meta`
+/// sidecar so pause/cancel/failure resume only the missing
+/// sub-ranges. A segment answered 200 (range ignored, or the
+/// resource changed under `If-Range`) discards the segmented state
+/// and falls back once to the single-stream path; a strict
+/// `Content-Range` check (exact start/total) guards every 206.
 ///
 /// Integrity: SHA-256 is verified when the instance carries
 /// `directSourceSha256` (mismatch deletes the `.part`, as in .NET).
@@ -92,6 +98,13 @@ pub struct RunConfig {
     pub schedule_end_minute: u64
     pub now_minute: u64
     pub progress_to_stderr: bool
+    /// Segmented direct downloads (vía AR): archives at least this
+    /// large from a range-capable server use `max_segments`
+    /// connections, the .NET provider's 8 MiB / 4 shape. Zero
+    /// threshold or zero segments disables the segmented path;
+    /// tests shrink both to exercise it on fixture bodies.
+    pub segment_threshold_bytes: u64 = 8388608
+    pub max_segments: u64 = 4
 }
 
 /// How one run settled. `job` is the last job card seen (the queue
@@ -293,10 +306,192 @@ priv fn content_range_total(headers: http.ClientHeaders) -> u64 {
     }
 }
 
+/// Strict `Content-Range: bytes <start>-<end>/<total>` parse for the
+/// segmented path: exact shape, `start <= end < total`, no `*`.
+/// Anything else is `None` and the segment answer is refused —
+/// appending a 206 whose start is not the one requested would
+/// silently corrupt the archive.
+pub fn parse_content_range(text: str) -> Option<(u64, u64, u64)> {
+    let trimmed = text.trim()
+    if !trimmed.starts_with("bytes ") {
+        return .None
+    }
+    let rest = trimmed[6..trimmed.len()].clone()
+    let slash = match find_opt(rest, "/") {
+        .Some(at) => at
+        .None => return .None
+    }
+    let range = rest[0..slash].clone()
+    let total = match bluestar.storage.parse_decimal_u64(
+        rest[slash + 1..rest.len()].trim(),
+    ) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let dash = match find_opt(range, "-") {
+        .Some(at) => at
+        .None => return .None
+    }
+    let start = match bluestar.storage.parse_decimal_u64(
+        range[0..dash].trim(),
+    ) {
+        .Some(value) => value
+        .None => return .None
+    }
+    let end = match bluestar.storage.parse_decimal_u64(
+        range[dash + 1..range.len()].trim(),
+    ) {
+        .Some(value) => value
+        .None => return .None
+    }
+    if total == 0 || start > end || end >= total {
+        return .None
+    }
+    .Some((start, end, total))
+}
+
+/// Segment plan for the segmented path: `count` contiguous
+/// `[start, end]` inclusive ranges covering `[0, total)`, the last
+/// segment absorbing the remainder (the .NET provider's shape).
+/// Count is clamped to the total so no segment is empty.
+pub fn segment_plan(total: u64, count: u64) -> Vec<(u64, u64)> {
+    let plan: Vec<(u64, u64)> = []
+    if total == 0 || count == 0 {
+        return move plan
+    }
+    let segments = if count > total { total } else { count }
+    let size = total / segments
+    for i in 0..segments {
+        let start = i * size
+        let end = if i == segments - 1 {
+            total - 1
+        } else {
+            (i + 1) * size - 1
+        }
+        plan.push((start, end))
+    }
+    move plan
+}
+
+/// Persisted segmented resume state, stored in the `.part.meta`
+/// sidecar next to the URL hash. `offsets[i]` is the next byte to
+/// fetch for segment `i` (`end + 1` when that segment is done).
+/// The URL itself is never stored, only its hash, exactly like the
+/// single-stream meta; ETag/Last-Modified are validators, not
+/// secrets, and pin the resource version the offsets belong to.
+pub struct SegmentMeta {
+    pub total: u64
+    pub offsets: Vec<u64>
+    pub etag: Option<str>
+    pub last_modified: Option<str>
+    pub segmented_off: bool
+}
+
+pub fn encode_segment_meta(url_hash: str, meta: SegmentMeta) -> str {
+    let offsets: Vec<str> = []
+    for offset in meta.offsets {
+        offsets.push("${offset}")
+    }
+    let body = "url-sha256=${url_hash}\n"
+    if meta.segmented_off {
+        body.push("segmented=off\n")
+    }
+    if meta.total > 0 {
+        body.push("total=${meta.total}\n")
+        body.push("segments=${meta.offsets.len()}\n")
+        body.push("offsets=${std.text.join(offsets, ",")}\n")
+    }
+    if meta.etag is .Some(etag) {
+        body.push("etag=${etag}\n")
+    }
+    if meta.last_modified is .Some(modified) {
+        body.push("last-modified=${modified}\n")
+    }
+    let digest = bluestar.catalog.sha256_hex(std.bytes.of_str(body))
+    "${body}meta-sha256=${digest}\n"
+}
+
+/// Parses a `.part.meta` sidecar. `None` when the URL hash does not
+/// match, the checksum line (when present) does not verify, or the
+/// segment fields are malformed — a torn or foreign meta must never
+/// resume bytes it cannot account for. A legacy meta carrying only
+/// the URL hash parses with `total: 0` and no offsets.
+pub fn decode_segment_meta(text: str, url_hash: str) -> Option<SegmentMeta> {
+    let total: u64 = 0
+    let segments: u64 = 0
+    let offsets: Vec<u64> = []
+    let etag: Option<str> = .None
+    let last_modified: Option<str> = .None
+    let segmented_off = false
+    let saw_url = false
+    let checksum_at: Option<u64> = .None
+    let checksum: Option<str> = .None
+    let cursor: u64 = 0
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.starts_with("meta-sha256=") {
+            checksum_at = .Some(cursor)
+            checksum = .Some(trimmed[12..trimmed.len()].clone())
+        } else if trimmed == "url-sha256=${url_hash}" {
+            saw_url = true
+        } else if trimmed.starts_with("url-sha256=") {
+            return .None
+        } else if trimmed == "segmented=off" {
+            segmented_off = true
+        } else if trimmed.starts_with("total=") {
+            total = bluestar.storage.parse_decimal_u64(
+                trimmed[6..trimmed.len()],
+            ) ?? 0
+        } else if trimmed.starts_with("segments=") {
+            segments = bluestar.storage.parse_decimal_u64(
+                trimmed[9..trimmed.len()],
+            ) ?? 0
+        } else if trimmed.starts_with("offsets=") {
+            for part in trimmed[8..trimmed.len()].clone().split(",") {
+                match bluestar.storage.parse_decimal_u64(part.trim()) {
+                    .Some(value) => offsets.push(value)
+                    .None => return .None
+                }
+            }
+        } else if trimmed.starts_with("etag=") {
+            etag = .Some(trimmed[5..trimmed.len()].clone())
+        } else if trimmed.starts_with("last-modified=") {
+            last_modified = .Some(trimmed[14..trimmed.len()].clone())
+        }
+        cursor += line.len() + 1
+    }
+    if !saw_url {
+        return .None
+    }
+    if checksum is .Some(expected) {
+        let at = checksum_at ?? 0
+        if at > text.len() {
+            return .None
+        }
+        let actual = bluestar.catalog.sha256_hex(
+            std.bytes.of_str(text[0..at].clone()),
+        )
+        if actual != expected {
+            return .None
+        }
+    }
+    if total > 0 && (segments == 0 || offsets.len() != segments) {
+        return .None
+    }
+    .Some(SegmentMeta {
+        total: total,
+        offsets: offsets,
+        etag: etag,
+        last_modified: last_modified,
+        segmented_off: segmented_off,
+    })
+}
+
 priv fn build_request(
     method: str,
     url: str,
-    range_from: Option<u64>,
+    range: Option<(u64, Option<u64>)>,
+    if_range: Option<str>,
     max_bytes: u64,
 ) -> http.ClientRequest fails { bluestar.downloads.transport.TransportError } {
     let request = if method == "HEAD" {
@@ -312,12 +507,26 @@ priv fn build_request(
             }
         }
     }
-    if range_from is .Some(from) {
-        request = match (try request.with_header("Range", "bytes=${from}-")) {
+    if range is .Some((from, to)) {
+        let value = match to {
+            .Some(end) => "bytes=${from}-${end}"
+            .None => "bytes=${from}-"
+        }
+        request = match (try request.with_header("Range", value)) {
             .Ok(next) => next
             .Err(_) => {
                 fail bluestar.downloads.transport.TransportError {
                     message: "invalid Range header",
+                }
+            }
+        }
+        if if_range is .Some(validator) {
+            request = match (try request.with_header("If-Range", validator)) {
+                .Ok(next) => next
+                .Err(_) => {
+                    fail bluestar.downloads.transport.TransportError {
+                        message: "invalid If-Range header",
+                    }
                 }
             }
         }
@@ -327,11 +536,12 @@ priv fn build_request(
         .with_max_response_bytes(max_bytes)
 }
 
-@derive(Copy)
 priv struct Probe {
     pub total_bytes: u64
     pub supports_range: bool
     pub status: u64
+    pub etag: Option<str> = .None
+    pub last_modified: Option<str> = .None
 }
 
 /// HEAD probe, then the .NET `Range: bytes=0-0` fallback. A probe that
@@ -340,7 +550,7 @@ priv struct Probe {
 priv fn probe_remote(
     url: str,
 ) -> Probe needs { http.Client } fails { bluestar.downloads.transport.TransportError } {
-    let head = build_request("HEAD", url, .None, 1024 * 1024)?
+    let head = build_request("HEAD", url, .None, .None, 1024 * 1024)?
     match (try http.Client.open(head)) {
         .Ok(opened) => {
             let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
@@ -354,6 +564,8 @@ priv fn probe_remote(
                     total_bytes: header_u64(headers, "content-length"),
                     supports_range: ranges,
                     status: status.to_u64(),
+                    etag: headers.get("etag"),
+                    last_modified: headers.get("last-modified"),
                 }
             }
             if status != 405 && status != 501 {
@@ -366,7 +578,7 @@ priv fn probe_remote(
         }
         .Err(_) => {}
     }
-    let ranged = build_request("GET", url, .Some(0), 1024 * 1024)?
+    let ranged = build_request("GET", url, .Some((0, .Some(0))), .None, 1024 * 1024)?
     match (try http.Client.open(ranged)) {
         .Ok(opened) => {
             let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
@@ -376,6 +588,8 @@ priv fn probe_remote(
                     total_bytes: content_range_total(headers),
                     supports_range: true,
                     status: 200,
+                    etag: headers.get("etag"),
+                    last_modified: headers.get("last-modified"),
                 }
             }
             if status >= 200 && status < 300 {
@@ -383,6 +597,8 @@ priv fn probe_remote(
                     total_bytes: header_u64(headers, "content-length"),
                     supports_range: false,
                     status: status.to_u64(),
+                    etag: headers.get("etag"),
+                    last_modified: headers.get("last-modified"),
                 }
             }
             Probe { total_bytes: 0, supports_range: false, status: status.to_u64() }
@@ -1199,6 +1415,545 @@ priv fn settle_cancel(
     )
 }
 
+/// One open segment body in the segmented path. `pos` is the next
+/// byte to fetch, `end` the inclusive segment end; `body` is `None`
+/// between a short body ending and its sub-range reopen.
+priv struct SegmentBody {
+    pub pos: u64
+    pub end: u64
+    pub body: Option<http.BodyHandle>
+    pub reopens: u64
+}
+
+priv enum SegmentStep {
+    Done { downloaded: u64, resumed: u64 }
+    /// A segment answered 200: ranges are not really honored (or
+    /// the resource changed under If-Range). Segmented state was
+    /// discarded and marked off in the meta; the caller re-runs
+    /// single-stream.
+    Fallback
+    Settled(RunOutcome)
+}
+
+priv fn persist_segment_meta(
+    meta_path: str,
+    url_hash: str,
+    total: u64,
+    offsets: Vec<u64>,
+    etag: str,
+    last_modified: str,
+) needs { std.sys.Fs } {
+    match (try std.sys.Fs.write(
+        meta_path,
+        std.bytes.of_str(encode_segment_meta(url_hash, SegmentMeta {
+            total: total,
+            offsets: offsets.clone(),
+            etag: if etag.len() > 0 { .Some(etag.clone()) } else { .None },
+            last_modified: if last_modified.len() > 0 {
+                .Some(last_modified.clone())
+            } else {
+                .None
+            },
+            segmented_off: false,
+        })),
+    )) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+priv fn close_segments(move segments: Vec<SegmentBody>)
+    needs { http.Client } {
+    segments.drain_with { move segment =>
+        match move segment.body {
+            .Some(handle) => http.Client.close_body_quiet(move handle)
+            .None => {}
+        }
+    }
+}
+
+/// Opens one segment sub-range and validates the 206 strictly:
+/// exact `Content-Range` start/total, end inside the segment,
+/// `Content-Length` agreeing when sent, and the ETag unchanged
+/// when both sides carry one. Answers `Fallback` on 200 and a
+/// failure message otherwise; the caller settles.
+priv enum SegmentOpen {
+    Opened(http.BodyHandle)
+    Fallback
+    Failed { message: str, purge: bool }
+}
+
+priv fn open_segment(
+    url: str,
+    pos: u64,
+    end: u64,
+    total: u64,
+    validator: str,
+    etag: str,
+) -> SegmentOpen needs { http.Client } {
+    let request = match (try build_request(
+        "GET", url, .Some((pos, .Some(end))),
+        if validator.len() > 0 { .Some(validator.clone()) } else { .None },
+        end - pos + 1,
+    )) {
+        .Ok(value) => value
+        .Err(error) => return SegmentOpen.Failed {
+            message: error.message,
+            purge: false,
+        }
+    }
+    let opened = match (try http.Client.open(request)) {
+        .Ok(value) => value
+        .Err(error) => return SegmentOpen.Failed {
+            message: redact_url(error.describe(), url),
+            purge: false,
+        }
+    }
+    let (status, headers, body) = http.OpenedResponse.into_parts(move opened)
+    if status == 200 {
+        // Range ignored, or If-Range did not match: the body is the
+        // whole (possibly new) resource, never segment bytes.
+        http.Client.close_body_quiet(move body)
+        return SegmentOpen.Fallback
+    }
+    if status == 416 {
+        http.Client.close_body_quiet(move body)
+        return SegmentOpen.Failed {
+            message: "Direct source range not satisfiable; the file changed on the server. Retry to restart the download.",
+            purge: true,
+        }
+    }
+    if status != 206 {
+        http.Client.close_body_quiet(move body)
+        return SegmentOpen.Failed {
+            message: status_failure_message(status.to_u64()),
+            purge: false,
+        }
+    }
+    let range_header = headers.get("content-range") ?? ""
+    let parsed = parse_content_range(range_header)
+    let range_ok = match parsed {
+        .Some((start, range_end, range_total)) => {
+            start == pos && range_total == total && range_end <= end
+                && (header_u64(headers, "content-length") == 0
+                    || header_u64(headers, "content-length")
+                        == range_end - start + 1)
+        }
+        .None => false
+    }
+    let etag_ok = if etag.len() == 0 {
+        true
+    } else {
+        match headers.get("etag") {
+            .Some(actual) => actual == etag
+            .None => true
+        }
+    }
+    if !range_ok || !etag_ok {
+        http.Client.close_body_quiet(move body)
+        return SegmentOpen.Failed {
+            message: "Direct source answered a range that does not match the request; refusing to assemble the archive.",
+            purge: false,
+        }
+    }
+    SegmentOpen.Opened(move body)
+}
+
+/// The segmented direct download (vía AR): up to `max_segments`
+/// range bodies open at once, drained round-robin into the
+/// preallocated `.part`. Pause/cancel/failure persist segment
+/// offsets first, so the next run resumes only missing sub-ranges;
+/// a legacy single-stream prefix converts into segment offsets
+/// without re-downloading it.
+priv fn download_segmented(
+    mut queue: bluestar.downloads.queue.Queue,
+    mut store: bluestar.core.instances.InstanceStore,
+    instance: bluestar.storage.GameInstanceRecord,
+    config: RunConfig,
+    on_progress: (bluestar.downloads.queue.Job) -> Control,
+    history_before: u64,
+    mut lines: Vec<str>,
+    installed: Vec<str>,
+    job_snapshot: Option<bluestar.downloads.queue.Job>,
+    last_print_ms: u64,
+    url: str,
+    url_hash: str,
+    part_path: str,
+    meta_path: str,
+    file_name: str,
+    total: u64,
+    probe: Probe,
+    saved_meta: Option<SegmentMeta>,
+    existing_now: u64,
+) -> (SegmentStep, Option<bluestar.downloads.queue.Job>, u64)
+needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let plan = segment_plan(total, config.max_segments)
+    let offsets: Vec<u64> = []
+    for segment in plan {
+        offsets.push(segment.0)
+    }
+    let resumed: u64 = 0
+    let validator: Option<str> = match probe.etag {
+        .Some(etag) => {
+            if etag.starts_with("W/") {
+                probe.last_modified.clone()
+            } else {
+                .Some(etag.clone())
+            }
+        }
+        .None => probe.last_modified.clone()
+    }
+    // Plain-text copies hoisted out of the segment loops (empty
+    // means absent); cloning an Option per iteration is lint-noise
+    // and allocation for nothing.
+    let validator_text = validator ?? ""
+    let etag_text = probe.etag ?? ""
+    let last_modified_text = probe.last_modified ?? ""
+    // Resume state: valid segmented offsets for this exact total
+    // and resource version, or a legacy single-stream prefix.
+    let resume_valid = match saved_meta {
+        .Some(meta) => {
+            meta.total == total && meta.offsets.len() == plan.len()
+                && existing_now == total
+                && (meta.etag is .None || probe.etag is .None
+                    || meta.etag == probe.etag)
+        }
+        .None => false
+    }
+    if resume_valid {
+        let meta = saved_meta ?? SegmentMeta {
+            total: 0, offsets: [], etag: .None,
+            last_modified: .None, segmented_off: false,
+        }
+        let all_in_range = true
+        for i in 0..plan.len() {
+            if meta.offsets[i] < plan[i].0
+                || meta.offsets[i] > plan[i].1 + 1 {
+                all_in_range = false
+            }
+        }
+        if all_in_range {
+            for i in 0..plan.len() {
+                offsets[i] = meta.offsets[i]
+                resumed += meta.offsets[i] - plan[i].0
+            }
+        }
+    } else if existing_now > 0 && existing_now < total
+        && saved_meta is .Some(meta) && meta.total == 0 {
+        for i in 0..plan.len() {
+            let covered = if existing_now > plan[i].1 + 1 {
+                plan[i].1 + 1
+            } else if existing_now > plan[i].0 {
+                existing_now
+            } else {
+                plan[i].0
+            }
+            offsets[i] = covered
+        }
+        resumed = existing_now
+    }
+    let downloaded = resumed
+    let snapshot = job_snapshot.clone()
+    let printed = last_print_ms
+
+    let fd = match (try std.sys.Fs.open(
+        part_path, std.sys.OpenHow.ReadWriteCreateNoFollow,
+    )) {
+        .Ok(value) => value
+        .Err(error) => {
+            return (SegmentStep.Settled(settle_fail(
+                mut queue, mut store, instance, config, history_before,
+                downloaded, total, resumed, true, installed, lines,
+                "cannot open '${part_path}': ${error}",
+            )), snapshot, printed)
+        }
+    }
+    match (try std.sys.Fs.truncate(fd, total)) {
+        .Ok(_) => {}
+        .Err(error) => {
+            std.sys.Fs.close_quiet(move fd)
+            return (SegmentStep.Settled(settle_fail(
+                mut queue, mut store, instance, config, history_before,
+                downloaded, total, resumed, true, installed, lines,
+                "cannot preallocate '${part_path}': ${error}",
+            )), snapshot, printed)
+        }
+    }
+    persist_segment_meta(
+        meta_path, url_hash, total, offsets,
+        etag_text.clone(), last_modified_text.clone(),
+    )
+
+    // Open every incomplete segment before reading any: the four
+    // connections really are in flight together.
+    let segments: Vec<SegmentBody> = []
+    for i in 0..plan.len() {
+        segments.push(SegmentBody {
+            pos: offsets[i],
+            end: plan[i].1,
+            body: .None,
+            reopens: 0,
+        })
+    }
+    for i in 0..segments.len() {
+        if segments[i].pos > segments[i].end {
+            continue
+        }
+        match open_segment(
+            url, segments[i].pos, segments[i].end, total,
+            validator_text, etag_text,
+        ) {
+            SegmentOpen.Opened(body) => {
+                let stale = std.mem.replace(
+                    mut segments[i].body, .Some(move body),
+                )
+                match move stale {
+                    .Some(old) => http.Client.close_body_quiet(move old)
+                    .None => {}
+                }
+            }
+            SegmentOpen.Fallback => {
+                close_segments(move segments)
+                std.sys.Fs.close_quiet(move fd)
+                remove_quiet(part_path)
+                match (try std.sys.Fs.write(
+                    meta_path,
+                    std.bytes.of_str(encode_segment_meta(
+                        url_hash, SegmentMeta {
+                            total: 0, offsets: [], etag: .None,
+                            last_modified: .None, segmented_off: true,
+                        })),
+                )) {
+                    .Ok(_) => {}
+                    .Err(_) => {}
+                }
+                return (SegmentStep.Fallback, snapshot, printed)
+            }
+            SegmentOpen.Failed { message, purge } => {
+                close_segments(move segments)
+                std.sys.Fs.close_quiet(move fd)
+                if purge {
+                    remove_quiet(part_path)
+                    remove_quiet(meta_path)
+                }
+                return (SegmentStep.Settled(settle_fail(
+                    mut queue, mut store, instance, config, history_before,
+                    downloaded, total, resumed, true, installed, lines,
+                    message,
+                )), snapshot, printed)
+            }
+        }
+    }
+
+    let window = bluestar.downloads.queue.SpeedWindow.new()
+    window.push(now_ms(), downloaded)
+    let limiter = bluestar.downloads.queue.BandwidthLimiter.new(
+        config.max_speed_kbps,
+    )
+    let last_persisted = downloaded
+    let failure: Option<str> = .None
+    let failure_purge = false
+    let interrupted: Option<Control> = .None
+    loop {
+        let remaining: u64 = 0
+        for segment in segments {
+            if segment.pos <= segment.end {
+                remaining += segment.end - segment.pos + 1
+            }
+        }
+        if remaining == 0 || failure is .Some(_) || interrupted is .Some(_) {
+            break
+        }
+        for i in 0..segments.len() {
+            if segments[i].pos > segments[i].end {
+                continue
+            }
+            if segments[i].body is .None {
+                if segments[i].reopens > 8 {
+                    failure = .Some(
+                        "Download incomplete: a segment kept ending early. Retry to resume.",
+                    )
+                    break
+                }
+                match open_segment(
+                    url, segments[i].pos, segments[i].end, total,
+                    validator_text, etag_text,
+                ) {
+                    SegmentOpen.Opened(body) => {
+                        let stale = std.mem.replace(
+                            mut segments[i].body, .Some(move body),
+                        )
+                        match move stale {
+                            .Some(handle) =>
+                                http.Client.close_body_quiet(move handle)
+                            .None => {}
+                        }
+                    }
+                    SegmentOpen.Fallback => {
+                        failure = .Some(
+                            "Direct source stopped honoring ranges mid-download. Retry to resume.",
+                        )
+                        break
+                    }
+                    SegmentOpen.Failed { message, purge } => {
+                        failure = .Some(message)
+                        failure_purge = purge
+                        break
+                    }
+                }
+            }
+            let want = segments[i].end - segments[i].pos + 1
+            let read_size = if want > 65536 { 65536 } else { want }
+            let taken = std.mem.take(mut segments[i].body)
+            let chunk = match taken {
+                .Some(handle) => {
+                    let result = try http.Client.read_body(
+                        mut handle, read_size,
+                    )
+                    let stale = std.mem.replace(
+                        mut segments[i].body, .Some(move handle),
+                    )
+                    match move stale {
+                        .Some(old) =>
+                            http.Client.close_body_quiet(move old)
+                        .None => {}
+                    }
+                    result
+                }
+                .None => {
+                    failure = .Some("segment body missing")
+                    break
+                }
+            }
+            match chunk {
+                .Ok(part) => {
+                    if part.data.len() > want {
+                        failure = .Some(
+                            "Direct source sent more bytes than the requested range; refusing to assemble the archive.",
+                        )
+                        break
+                    }
+                    if part.data.len() > 0 {
+                        let wait = limiter.wait_ms(
+                            now_ms(), part.data.len(),
+                        )
+                        let guard: u64 = 0
+                        loop {
+                            if wait == 0 || guard > 10000 {
+                                break
+                            }
+                            std.sys.Clock.sleep(
+                                std.time.nanos(wait * 1000000),
+                            )
+                            wait = limiter.wait_ms(
+                                now_ms(), part.data.len(),
+                            )
+                            guard += 1
+                        }
+                        match (try std.sys.Fs.write_at(
+                            fd, segments[i].pos, part.data.view_of(),
+                        )) {
+                            .Ok(_) => {}
+                            .Err(error) => {
+                                failure = .Some(
+                                    "cannot write '${part_path}': ${error}",
+                                )
+                                break
+                            }
+                        }
+                        segments[i].pos += part.data.len()
+                        offsets[i] = segments[i].pos
+                        segments[i].reopens = 0
+                        downloaded += part.data.len()
+                        let at = now_ms()
+                        window.push(at, downloaded)
+                        let speed = window.speed(at)
+                        let eta: Option<u64> = if speed > 1024 {
+                            bluestar.downloads.queue.eta_seconds(
+                                downloaded, total, speed,
+                            )
+                        } else {
+                            .None
+                        }
+                        let pct = bluestar.downloads.queue
+                            .direct_http_percentage_x10(
+                                "Downloading", downloaded, total,
+                            )
+                        let (next, next_snapshot, next_printed) =
+                            report_progress(
+                                mut queue, mut store, instance, config,
+                                on_progress, mut lines, printed,
+                                downloaded, total, "Downloading", pct,
+                                speed, eta, file_name,
+                            )
+                        snapshot = next_snapshot
+                        printed = next_printed
+                        if downloaded >= last_persisted + 1048576 {
+                            persist_segment_meta(
+                                meta_path, url_hash, total, offsets,
+                                etag_text,
+                                last_modified_text,
+                            )
+                            last_persisted = downloaded
+                        }
+                        if !(next is .Continue) {
+                            interrupted = .Some(next)
+                            break
+                        }
+                    }
+                    if part.done {
+                        let body = std.mem.take(mut segments[i].body)
+                        match move body {
+                            .Some(handle) => {
+                                http.Client.close_body_quiet(move handle)
+                            }
+                            .None => {}
+                        }
+                        if segments[i].pos <= segments[i].end {
+                            segments[i].reopens += 1
+                        }
+                    }
+                }
+                .Err(error) => {
+                    failure = .Some(redact_url(error.describe(), url))
+                    break
+                }
+            }
+        }
+    }
+    persist_segment_meta(
+        meta_path, url_hash, total, offsets,
+        etag_text.clone(), last_modified_text.clone(),
+    )
+    close_segments(move segments)
+    std.sys.Fs.close_quiet(move fd)
+    if interrupted is .Some(.Pause) {
+        return (SegmentStep.Settled(settle_pause(
+            mut queue, mut store, instance, config, downloaded, total,
+            resumed, true, installed, lines,
+        )), snapshot, printed)
+    }
+    if interrupted is .Some(.Cancel) {
+        return (SegmentStep.Settled(settle_cancel(
+            mut queue, mut store, instance, config, history_before,
+            downloaded, total, resumed, true, installed, lines,
+        )), snapshot, printed)
+    }
+    if failure is .Some(message) {
+        if failure_purge {
+            remove_quiet(part_path)
+            remove_quiet(meta_path)
+        }
+        return (SegmentStep.Settled(settle_fail(
+            mut queue, mut store, instance, config, history_before,
+            downloaded, total, resumed, true, installed, lines,
+            message,
+        )), snapshot, printed)
+    }
+    (SegmentStep.Done { downloaded: downloaded, resumed: resumed },
+        snapshot, printed)
+}
+
 priv fn run_body(
     mut queue: bluestar.downloads.queue.Queue,
     mut store: bluestar.core.instances.InstanceStore,
@@ -1266,20 +2021,40 @@ priv fn run_body(
     }
 
     // A .part from a different URL must never be resumed into this
-    // download. The meta file stores the URL hash, not the URL.
+    // download. The meta file stores the URL hash, not the URL,
+    // plus segmented offsets when the segmented path wrote it. A
+    // meta that does not decode for this URL (foreign, torn,
+    // checksum mismatch) discards the part with it.
     let url_hash = bluestar.catalog.sha256_hex(std.bytes.of_str(url))
-    if file_len(part_path) > 0 {
-        let meta: Option<str> = try { std.sys.Fs.read_text(meta_path)? }
-        if meta is .Some(text) {
-            if !text.contains("url-sha256=${url_hash}") {
+    let saved_meta: Option<SegmentMeta> = .None
+    if file_len(part_path) > 0 || file_len(meta_path) > 0 {
+        let meta_text: Option<str> = try { std.sys.Fs.read_text(meta_path)? }
+        if meta_text is .Some(text) {
+            saved_meta = decode_segment_meta(text, url_hash)
+            if saved_meta is .None {
                 remove_quiet(part_path)
                 remove_quiet(meta_path)
             }
+        } else if file_len(part_path) > 0 {
+            // No meta at all: the part cannot be attributed to this
+            // URL, so it is not resumed.
+            remove_quiet(part_path)
         }
     }
-    match (try std.sys.Fs.write(meta_path, std.bytes.of_str("url-sha256=${url_hash}\n"))) {
-        .Ok(_) => {}
-        .Err(_) => {}
+    if saved_meta is .None {
+        match (try std.sys.Fs.write(
+            meta_path,
+            std.bytes.of_str(encode_segment_meta(url_hash, SegmentMeta {
+                total: 0,
+                offsets: [],
+                etag: .None,
+                last_modified: .None,
+                segmented_off: false,
+            })),
+        )) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
     }
 
     let (control, snapshot, printed) = report_progress(
@@ -1316,10 +2091,47 @@ priv fn run_body(
     if total > 0 && file_len(part_path) > total {
         // Oversized stale part: restart instead of extracting garbage.
         remove_quiet(part_path)
+        saved_meta = .None
     }
     let existing_now = file_len(part_path)
+    // Segmented eligibility (vía AR): range-capable server, known
+    // total at/over the threshold, no contradiction with the pinned
+    // size, and no earlier fallback marker in the meta.
+    let segmented_off = match saved_meta {
+        .Some(meta) => meta.segmented_off
+        .None => false
+    }
+    let segmented = probe.supports_range && total > 0
+        && config.segment_threshold_bytes > 0
+        && total >= config.segment_threshold_bytes
+        && config.max_segments > 0
+        && !segmented_off
+        && (expected_size == 0 || expected_size == total)
+    // A preallocated segmented .part already has length == total
+    // with zero holes where segments are missing: only complete
+    // offsets count as a finished download.
+    let segment_plan_now = segment_plan(total, config.max_segments)
+    let segments_complete = segmented && match saved_meta {
+        .Some(meta) => {
+            if meta.total != total
+                || meta.offsets.len() != segment_plan_now.len()
+                || existing_now != total {
+                false
+            } else {
+                let complete = true
+                for i in 0..segment_plan_now.len() {
+                    if meta.offsets[i] != segment_plan_now[i].1 + 1 {
+                        complete = false
+                    }
+                }
+                complete
+            }
+        }
+        .None => false
+    }
 
-    if total > 0 && existing_now >= total {
+    if total > 0 && existing_now >= total
+        && (!segmented || segments_complete) {
         downloaded = total
         let (done_control, done_snapshot, done_printed) = report_progress(
             mut queue, mut store, instance, config, on_progress, mut lines,
@@ -1340,6 +2152,33 @@ priv fn run_body(
                 downloaded, total, resumed_from, range_used, installed, lines,
             )
         }
+    } else if segmented {
+        let (step, next_snapshot, next_printed) = download_segmented(
+            mut queue, mut store, instance, config, on_progress,
+            history_before, mut lines, installed.clone(), job_snapshot,
+            last_print_ms, url, url_hash, part_path, meta_path,
+            file_name, total, probe, saved_meta, existing_now,
+        )
+        job_snapshot = next_snapshot
+        last_print_ms = next_printed
+        match step {
+            SegmentStep.Done { downloaded: done_bytes, resumed } => {
+                downloaded = done_bytes
+                resumed_from = resumed
+                range_used = true
+            }
+            SegmentStep.Fallback => {
+                // Ranges were not honored: the meta now says
+                // segmented=off, so the re-run takes the
+                // single-stream path from byte 0 exactly once.
+                return run_body(
+                    mut queue, mut store, instance, config, on_progress,
+                    history_before, mut lines, mut installed,
+                    job_snapshot, 0, total, 0, false,
+                )
+            }
+            SegmentStep.Settled(outcome) => return outcome
+        }
     } else {
         let want_range = probe.supports_range && existing_now > 0
         let max_bytes = if expected_size > 0 {
@@ -1350,8 +2189,9 @@ priv fn run_body(
             64 * 1024 * 1024 * 1024
         }
         let request = match (try build_request(
-            "GET", url, if want_range { .Some(existing_now) } else { .None },
-            max_bytes,
+            "GET", url,
+            if want_range { .Some((existing_now, .None)) } else { .None },
+            .None, max_bytes,
         )) {
             .Ok(value) => value
             .Err(error) => {
@@ -1380,6 +2220,30 @@ priv fn run_body(
                 downloaded, total, resumed_from, range_used, installed, lines,
                 status_failure_message(status.to_u64()),
             )
+        }
+        // A 206 is only a resume when its Content-Range starts
+        // exactly where the .part ends; anything else would append
+        // the wrong bytes. An unrequested 206 is refused the same
+        // way instead of being written as the whole file.
+        if status == 206 {
+            let range_ok = want_range && match parse_content_range(
+                headers.get("content-range") ?? "",
+            ) {
+                .Some((start, _, range_total)) => {
+                    start == existing_now
+                        && (total == 0 || range_total == total)
+                }
+                .None => false
+            }
+            if !range_ok {
+                http.Client.close_body_quiet(move body)
+                return settle_fail(
+                    mut queue, mut store, instance, config, history_before,
+                    downloaded, total, resumed_from, range_used, installed,
+                    lines,
+                    "Direct source answered a range that does not match the request; refusing to assemble the archive.",
+                )
+            }
         }
         let partial = status == 206 && want_range
         if partial {
@@ -2002,5 +2866,132 @@ test "schedule window pauses and the single slot queues" {
         )
         assert queued.status == .Queued
         assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "segment plan content-range and meta roundtrip" {
+    assert segment_plan(100, 4) == [(0, 24), (25, 49), (50, 74), (75, 99)]
+    assert segment_plan(10, 4) == [(0, 1), (2, 3), (4, 5), (6, 9)]
+    assert segment_plan(3, 4) == [(0, 0), (1, 1), (2, 2)]
+    assert segment_plan(0, 4).len() == 0
+    assert parse_content_range("bytes 16-39/40") == .Some((16, 39, 40))
+    assert parse_content_range("bytes 0-0/40") == .Some((0, 0, 40))
+    assert parse_content_range("bytes */40") is .None
+    assert parse_content_range("bytes 39-16/40") is .None
+    assert parse_content_range("bytes 0-40/40") is .None
+    assert parse_content_range("items 0-1/40") is .None
+    let hash = bluestar.catalog.sha256_hex(std.bytes.of_str("https://example.com/g.bin"))
+    let meta = SegmentMeta {
+        total: 100,
+        offsets: [25, 40, 50, 100],
+        etag: .Some("\"v1\""),
+        last_modified: .None,
+        segmented_off: false,
+    }
+    let decoded = decode_segment_meta(encode_segment_meta(hash, meta), hash)
+    assert decoded is .Some(value) && value.total == 100
+        && value.offsets == [25, 40, 50, 100]
+        && value.etag == .Some("\"v1\"")
+    // Tampered offsets fail the checksum; a foreign URL never resumes.
+    let tampered = encode_segment_meta(hash, meta)
+        .replace("offsets=25", "offsets=26")
+    assert decode_segment_meta(tampered, hash) is .None
+    assert decode_segment_meta(
+        encode_segment_meta(hash, meta), "00",
+    ) is .None
+    // Legacy meta with only the URL hash still parses.
+    let legacy = decode_segment_meta("url-sha256=${hash}\n", hash)
+    assert legacy is .Some(value) && value.total == 0
+        && value.offsets.len() == 0 && !value.segmented_off
+}
+
+test "segmented download pauses with offsets and resumes sub-range" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        http.ClientStubCtrl.set_chunk_size(4)
+        let body = "0123456789abcdefghijklmnopqrstuvwxyzABCD"
+        let instance = test_instance("https://example.com/game.bin")
+        instance.direct_source_size_bytes = .Some(body.len().to_i64())
+        instance.direct_source_sha256 = .Some(
+            bluestar.catalog.sha256_hex(std.bytes.of_str(body)),
+        )
+        stub_route(http.Method.Head, "/game.bin", 200, body.len(), true, .None, [])
+        stub_route(
+            http.Method.Get, "/game.bin", 206, body.len(), true,
+            .Some("bytes 0-${body.len() - 1}/${body.len()}"),
+            std.bytes.of_str(body),
+        )
+        let config = test_config()
+        config.segment_threshold_bytes = 16
+        config.max_segments = 1
+        let queue = bluestar.downloads.queue.Queue.new()
+        let store = bluestar.core.instances.InstanceStore.new()
+        let paused = run_direct(
+            mut queue, mut store, instance.clone(), config.clone(),
+            { job => if job.downloaded_bytes >= 16 { Control.Pause } else { Control.Continue } },
+        )
+        assert paused.status == .Paused
+        assert paused.downloaded_bytes == 16
+        // Preallocated to full size, offsets persisted in the meta.
+        assert file_len("/games/fixture/.bluestar_dl/game.bin.part")
+            == body.len()
+        let meta_text = std.sys.Fs.read_text(
+            "/games/fixture/.bluestar_dl/game.bin.part.meta",
+        )?
+        assert meta_text.contains("offsets=16")
+        assert meta_text.contains("total=${body.len()}")
+        // Resume asks only for the missing sub-range.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.clear_requests()
+        stub_route(http.Method.Head, "/game.bin", 200, body.len(), true, .None, [])
+        stub_route(
+            http.Method.Get, "/game.bin", 206, body.len() - 16, true,
+            .Some("bytes 16-${body.len() - 1}/${body.len()}"),
+            std.bytes.of_str(body[16..body.len()].clone()),
+        )
+        let done = run_direct(
+            mut queue, mut store, instance.clone(), config,
+            { job => if job.downloaded_bytes > 1000000 { Control.Cancel } else { Control.Continue } },
+        )
+        assert done.status == .Completed
+        assert done.range_used
+        assert done.resumed_from_bytes == 16
+        assert done.instance_status == .Ready
+        assert std.sys.Fs.read_text("/games/fixture/game.bin")? == body
+        let range_header: Option<str> = .None
+        for request in http.ClientStubCtrl.requests() {
+            if request.headers.get("range") is .Some(value) {
+                range_header = .Some(value.clone())
+            }
+        }
+        assert range_header == .Some("bytes=16-${body.len() - 1}")
+    }
+}
+
+test "segmented 200 answer falls back to single stream once" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, std.sys.Stdio.Null, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        let body = "fallback-body-that-is-long-enough-0123456789"
+        let instance = test_instance("https://example.com/game.bin")
+        instance.direct_source_size_bytes = .Some(body.len().to_i64())
+        stub_route(http.Method.Head, "/game.bin", 200, body.len(), true, .None, [])
+        // Server advertises ranges on HEAD but answers the segment
+        // Range with a plain 200 full body.
+        stub_route(
+            http.Method.Get, "/game.bin", 200, body.len(), true, .None,
+            std.bytes.of_str(body),
+        )
+        let config = test_config()
+        config.segment_threshold_bytes = 16
+        config.max_segments = 1
+        let queue = bluestar.downloads.queue.Queue.new()
+        let store = bluestar.core.instances.InstanceStore.new()
+        let done = run_direct(
+            mut queue, mut store, instance.clone(), config,
+            { job => if job.downloaded_bytes > 1000000 { Control.Cancel } else { Control.Continue } },
+        )
+        assert done.status == .Completed
+        assert done.instance_status == .Ready
+        assert std.sys.Fs.read_text("/games/fixture/game.bin")? == body
     }
 }

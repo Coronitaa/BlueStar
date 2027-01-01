@@ -10,11 +10,11 @@
 ///   registro (`NexusModsService.RegisterProtocolHandler`) anota
 ///   los cuatro schemes en Windows (`HKCU\Software\Classes\<scheme>`
 ///   con `"<exe>" "%1"`) y en Linux vía `.desktop` + xdg-mime. El
-///   registro en sí y el IPC de instancia única (mutex + named pipe
-///   `BlueStar_Nxm_Ipc`) NO viven acá: este módulo solo decide qué
-///   hacer con el argumento en un arranque en frío; sin IPC, una
-///   segunda invocación con link corre su propio proceso (brecha
-///   declarada en el entry).
+///   registro en sí vive en `protocol_registration` y el IPC de
+///   instancia única (buzón + heartbeat, espejo del mutex + named
+///   pipe `BlueStar_Nxm_Ipc`) en `protocol_ipc` (vía AP): este
+///   módulo solo decide qué hacer con el argumento, en frío o
+///   reenviado a la GUI viva.
 /// - `HandleNxmUrlAsync` (MainViewModel): valida con la regex
 ///   `^(?:nxm|vortex|nxm-protocol)://<game>/mods/<mod>/files/<file>
 ///   ?...key=<token>...expires=<unix>[&user_id=<id>]`, busca la

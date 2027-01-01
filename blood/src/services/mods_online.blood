@@ -900,8 +900,10 @@ priv fn is_excluded_mod_manager(name: str, full_name: str) -> bool {
 }
 
 /// Parses a community package listing. Only the first (latest) version
-/// carries description/icon/website/is_active/dependencies, exactly
-/// like .NET; mod-manager packages (r2modman/Gale) are dropped here.
+/// carries description/icon/website/is_active, exactly like .NET;
+/// dependencies are kept for every version (vía AR) because the
+/// dependency resolver needs the pinned version's own list.
+/// Mod-manager packages (r2modman/Gale) are dropped here.
 pub fn parse_thunderstore_packages(body: str) -> Vec<ThunderstorePackage> {
     let packages: Vec<ThunderstorePackage> = []
     for item in array_items(parse_json(body)) {
@@ -933,11 +935,7 @@ pub fn parse_thunderstore_packages(body: str) -> Vec<ThunderstorePackage> {
                 website_url: if latest { child_str_or(raw, "website_url", "") } else { "" },
                 is_active: if latest { child_bool(raw, "is_active") } else { true },
                 file_size: child_i64_or(raw, "file_size", 0),
-                dependencies: if latest {
-                    child_str_list(raw, "dependencies")
-                } else {
-                    []
-                },
+                dependencies: child_str_list(raw, "dependencies"),
             })
         }
         packages.push(ThunderstorePackage {
@@ -1437,7 +1435,8 @@ pub fn thunderstore_cache_path(
 
 /// Downloads a package version to the cache (reused when present) and
 /// returns the installable package. Dependencies are recorded on the
-/// package (and thus the ledger); they are not auto-installed.
+/// package (and thus the ledger); installing the closure is
+/// `thunderstore_download_and_install_with_dependencies`.
 pub fn thunderstore_download(
     membership: bluestar.core.blu.BluMembership,
     separator: str,
@@ -1520,6 +1519,320 @@ pub fn thunderstore_download_and_install(
         version,
     )?
     install_downloaded(context, downloaded, allow_low_confidence)?
+}
+
+
+/// One parsed Thunderstore dependency string (`Owner-Name-Version`).
+/// Owner and name may not contain `-` on Thunderstore, but the name
+/// is still taken as everything between the first and last dash so
+/// a dashed name resolves instead of being mangled.
+pub struct ThunderstoreDependency {
+    pub owner: str
+    pub name: str
+    pub version: str
+}
+
+pub fn parse_thunderstore_dependency(
+    text: str,
+) -> Option<ThunderstoreDependency> {
+    let parts = text.trim().split("-")
+    if parts.len() < 3 {
+        return .None
+    }
+    let owner = parts[0].trim().clone()
+    let version = parts[parts.len() - 1].trim().clone()
+    let name_parts: Vec<str> = []
+    for i in 1..parts.len() - 1 {
+        name_parts.push(parts[i].trim().clone())
+    }
+    let name = std.text.join(name_parts, "-")
+    if owner.len() == 0 || name.len() == 0 || version.len() == 0
+        || !(version.byte(0) >= 48 && version.byte(0) <= 57) {
+        return .None
+    }
+    .Some(ThunderstoreDependency {
+        owner: owner,
+        name: name,
+        version: version,
+    })
+}
+
+/// Dotted-numeric version compare for dependency conflicts: the
+/// higher pin wins when two packages pin different versions of the
+/// same dependency (one installed copy, like the mod managers).
+priv fn version_newer(left: str, right: str) -> bool {
+    let a = left.split(".")
+    let b = right.split(".")
+    let count = if a.len() > b.len() { a.len() } else { b.len() }
+    for i in 0..count {
+        let av: u64 = if i < a.len() {
+            bluestar.storage.parse_decimal_u64(a[i].trim()) ?? 0
+        } else {
+            0
+        }
+        let bv: u64 = if i < b.len() {
+            bluestar.storage.parse_decimal_u64(b[i].trim()) ?? 0
+        } else {
+            0
+        }
+        if av != bv {
+            return av > bv
+        }
+    }
+    false
+}
+
+priv fn thunderstore_key(owner: str, name: str) -> str {
+    "${lower(owner.trim())}/${lower(name.trim())}"
+}
+
+priv fn find_thunderstore_package(
+    catalog: Vec<ThunderstorePackage>,
+    owner: str,
+    name: str,
+) -> Option<ThunderstorePackage> {
+    for package in catalog {
+        if eq_ci(package.owner, owner) && eq_ci(package.name, name) {
+            return .Some(package.clone())
+        }
+    }
+    .None
+}
+
+priv fn find_thunderstore_version(
+    package: ThunderstorePackage,
+    version: str,
+) -> Option<ThunderstoreVersion> {
+    for candidate in package.versions {
+        if candidate.version_number == version {
+            return .Some(candidate.clone())
+        }
+    }
+    .None
+}
+
+/// One resolved dependency, ready to download and install.
+pub struct ResolvedDependency {
+    pub package: ThunderstorePackage
+    pub version: ThunderstoreVersion
+}
+
+/// Resolves the full dependency closure of a Thunderstore package
+/// version against the community catalog (vía AR). The result is
+/// post-order (dependencies before dependents, root excluded),
+/// deduplicated by owner/name with the highest pinned version
+/// winning conflicts. A missing package/version or a dependency
+/// cycle fails the whole resolution before anything is downloaded,
+/// naming the offending dependency string.
+pub fn resolve_thunderstore_dependencies(
+    catalog: Vec<ThunderstorePackage>,
+    root: ThunderstorePackage,
+    root_version: ThunderstoreVersion,
+) -> Vec<ResolvedDependency>
+    fails { bluestar.services.mods.ModsError } {
+    // Selection pass: walk pins until the chosen version of every
+    // reachable package stops changing (a higher pin re-queues its
+    // own dependencies).
+    let selected: Map<str, str> = Map.new()
+    let queue: Vec<str> = root_version.dependencies.clone()
+    let guard: u64 = 0
+    loop {
+        if queue.len() == 0 || guard > 4096 {
+            break
+        }
+        guard += 1
+        let text = queue[0].clone()
+        let rest: Vec<str> = []
+        for i in 1..queue.len() {
+            rest.push(queue[i].clone())
+        }
+        queue = rest
+        let dep = match parse_thunderstore_dependency(text) {
+            .Some(value) => value
+            .None => fail err(
+                "dependency_invalid",
+                "Thunderstore dependency '${text}' is not in Owner-Name-Version form.",
+            )
+        }
+        if eq_ci(dep.owner, root.owner) && eq_ci(dep.name, root.name) {
+            continue
+        }
+        let key = thunderstore_key(dep.owner, dep.name)
+        let current = selected.lookup(key)
+        if current is .Some(chosen)
+            && !version_newer(dep.version, chosen) {
+            continue
+        }
+        let package = match find_thunderstore_package(
+            catalog, dep.owner, dep.name,
+        ) {
+            .Some(value) => value
+            .None => fail err(
+                "dependency_missing",
+                "Thunderstore dependency '${text}' is not listed in this community.",
+            )
+        }
+        let version = match find_thunderstore_version(package, dep.version) {
+            .Some(value) => value
+            .None => fail err(
+                "dependency_missing",
+                "Thunderstore dependency '${text}' version is no longer available.",
+            )
+        }
+        selected.insert_str_view(key, dep.version.clone())
+        for nested in version.dependencies {
+            queue.push(nested.clone())
+        }
+    }
+    // Order pass: DFS post-order over the selected versions, with
+    // cycle detection on the current stack.
+    let ordered: Vec<ResolvedDependency> = []
+    let state: Map<str, u64> = Map.new()
+    let stack: Vec<str> = []
+    resolve_visit(
+        catalog, root_version.dependencies, selected,
+        mut ordered, mut state, mut stack,
+    )?
+    move ordered
+}
+
+priv fn resolve_visit(
+    catalog: Vec<ThunderstorePackage>,
+    dependencies: Vec<str>,
+    selected: Map<str, str>,
+    mut ordered: Vec<ResolvedDependency>,
+    mut state: Map<str, u64>,
+    mut stack: Vec<str>,
+) fails { bluestar.services.mods.ModsError } {
+    for text in dependencies {
+        let dep = match parse_thunderstore_dependency(text) {
+            .Some(value) => value
+            .None => continue
+        }
+        let key = thunderstore_key(dep.owner, dep.name)
+        let chosen = match selected.lookup(key) {
+            .Some(value) => value
+            .None => continue
+        }
+        let mark = state.lookup(key) ?? 0
+        if mark == 2 {
+            continue
+        }
+        if mark == 1 {
+            fail err(
+                "dependency_cycle",
+                "Thunderstore dependencies form a cycle through '${text}' (${std.text.join(stack, " -> ")}).",
+            )
+        }
+        let package = match find_thunderstore_package(
+            catalog, dep.owner, dep.name,
+        ) {
+            .Some(value) => value
+            .None => continue
+        }
+        let version = match find_thunderstore_version(package, chosen) {
+            .Some(value) => value
+            .None => continue
+        }
+        state.insert_str_view(key.clone(), 1)
+        stack.push(text.clone())
+        resolve_visit(
+            catalog, version.dependencies.clone(), selected,
+            mut ordered, mut state, mut stack,
+        )?
+        let popped: Vec<str> = []
+        for i in 0..stack.len() - 1 {
+            popped.push(stack[i].clone())
+        }
+        stack = popped
+        state.insert_str_view(key, 2)
+        ordered.push(ResolvedDependency {
+            package: package,
+            version: version,
+        })
+    }
+}
+
+/// Outcome of a Thunderstore install with its dependency closure.
+pub struct ThunderstoreInstallOutcome {
+    pub root: bluestar.services.mods.InstallOutcome
+    pub dependencies: Vec<bluestar.services.mods.InstallOutcome>
+    /// Dependency full names already installed at the pinned
+    /// version, left untouched.
+    pub skipped: Vec<str>
+}
+
+/// Gate, resolve, then install dependencies before the root package
+/// (vía AR). Resolution runs against the already-fetched community
+/// catalog and fails before any download when a dependency is
+/// missing or cyclic. A dependency already installed at the pinned
+/// version is skipped; a different version installs as an update.
+/// If a dependency install fails the root is not installed and the
+/// error names the dependency; dependencies already installed stay
+/// installed (the mod-manager behavior), and a retry resumes from
+/// the ledger state.
+pub fn thunderstore_download_and_install_with_dependencies(
+    context: bluestar.services.mods.ModsContext,
+    cache_root: str,
+    community: str,
+    catalog: Vec<ThunderstorePackage>,
+    package: ThunderstorePackage,
+    version: Option<ThunderstoreVersion>,
+    allow_low_confidence: bool,
+) -> ThunderstoreInstallOutcome
+    needs { http.Client, std.sys.Fs, std.sys.Process }
+    fails { bluestar.services.mods.ModsError } {
+    bluestar.services.mods.authorize_operation(context.membership, .Install)?
+    let target = match version {
+        .Some(value) => value.clone()
+        .None => match package.latest() {
+            .Some(value) => value.clone()
+            .None => fail err(
+                "not_found",
+                "Thunderstore package '${package.full_name}' has no versions.",
+            )
+        }
+    }
+    let resolved = resolve_thunderstore_dependencies(
+        catalog, package, target,
+    )?
+    let installed = bluestar.services.mods.list_mods(context)?
+    let outcomes: Vec<bluestar.services.mods.InstallOutcome> = []
+    let skipped: Vec<str> = []
+    for dep in resolved {
+        let dep_id = "thunderstore:${lower(community.trim())}:${lower(dep.package.owner)}:${lower(dep.package.name)}"
+        let already = false
+        for entry in installed {
+            if entry.managed && eq_ci(entry.id, dep_id)
+                && entry.version == .Some(dep.version.version_number.clone()) {
+                already = true
+            }
+        }
+        if already {
+            skipped.push(dep.version.full_name.clone())
+            continue
+        }
+        let outcome = match (try thunderstore_download_and_install(
+            context, cache_root, community, dep.package,
+            .Some(dep.version.clone()), allow_low_confidence,
+        )) {
+            .Ok(value) => value
+            .Err(error) => fail err(
+                error.code,
+                "Dependency ${dep.version.full_name} failed: ${error.message}",
+            )
+        }
+        outcomes.push(outcome)
+    }
+    let root = thunderstore_download_and_install(
+        context, cache_root, community, package,
+        .Some(target), allow_low_confidence,
+    )?
+    ThunderstoreInstallOutcome {
+        root: root,
+        dependencies: outcomes,
+        skipped: skipped,
+    }
 }
 
 // ── CurseForge (API key obligatoria) ─────────────────────────────────
@@ -4596,7 +4909,7 @@ test "thunderstore communities and packages parse, latest version is full" {
         r#"[
           {"name":"CoolMod","full_name":"Owner-CoolMod","owner":"Owner","package_url":"https://thunderstore.io/c/x/p/Owner/CoolMod/","rating_score":42,"is_pinned":true,"is_deprecated":false,"total_downloads":1234,"categories":["Mods"],"versions":[
             {"name":"CoolMod","full_name":"Owner-CoolMod-1.2.0","version_number":"1.2.0","description":"Does cool things","icon":"https://example.com/i.png","download_url":"https://example.com/cool.zip","downloads":100,"file_size":2048,"is_active":true,"dependencies":["Owner-Dep-1.0.0"]},
-            {"name":"CoolMod","full_name":"Owner-CoolMod-1.0.0","version_number":"1.0.0","download_url":"https://example.com/old.zip","downloads":10,"file_size":1024}
+            {"name":"CoolMod","full_name":"Owner-CoolMod-1.0.0","version_number":"1.0.0","download_url":"https://example.com/old.zip","downloads":10,"file_size":1024,"dependencies":["Owner-OldDep-0.9.0"]}
           ]},
           {"name":"r2modman","full_name":"ebkr-r2modman","owner":"ebkr","package_url":"https://example.com","versions":[]}
         ]"#,
@@ -4619,7 +4932,7 @@ test "thunderstore communities and packages parse, latest version is full" {
     assert latest.version_number == "1.2.0"
     assert latest.dependencies == ["Owner-Dep-1.0.0"]
     assert packages[0].versions[1].description == ""
-    assert packages[0].versions[1].dependencies.len() == 0
+    assert packages[0].versions[1].dependencies == ["Owner-OldDep-0.9.0"]
     assert packages[0].description() == "Does cool things"
 }
 
@@ -5495,4 +5808,134 @@ test "safe_file_name sanitizes reserved trailing and dot names" {
     assert safe_file_name("foo.") == "foo"
     assert safe_file_name("...") == "mod.zip"
     assert safe_file_name("") == "mod.zip"
+}
+
+test "thunderstore dependency parse resolve diamond cycle missing" {
+    let parsed = parse_thunderstore_dependency("Owner-My-Cool-Mod-1.2.3")
+    assert parsed is .Some(dep) && dep.owner == "Owner"
+        && dep.name == "My-Cool-Mod" && dep.version == "1.2.3"
+    assert parse_thunderstore_dependency("nope") is .None
+    assert parse_thunderstore_dependency("Owner-Mod") is .None
+    assert version_newer("2.0.0", "1.9.9")
+    assert version_newer("1.0.1", "1.0.0")
+    assert !version_newer("1.0.0", "1.0.0")
+    let root = ts_package("Root", 10, 1, ["Mods"], false)
+    root.versions[0].dependencies = ["Owner-A-1.0.0", "Owner-B-1.0.0"]
+    let a = ts_package("A", 10, 1, ["Mods"], false)
+    a.versions[0].dependencies = ["Owner-Shared-1.0.0"]
+    let b = ts_package("B", 10, 1, ["Mods"], false)
+    b.versions[0].dependencies = ["Owner-Shared-2.0.0"]
+    let shared = ts_package("Shared", 10, 1, ["Mods"], false)
+    let shared2 = shared.versions[0].clone()
+    shared2.version_number = "2.0.0"
+    shared2.full_name = "Owner-Shared-2.0.0"
+    shared.versions.push(shared2)
+    let catalog: Vec<ThunderstorePackage> = [root.clone(), a.clone(), b.clone(), shared.clone()]
+    let resolved = resolve_thunderstore_dependencies(
+        catalog, root.clone(), root.versions[0].clone(),
+    )?
+    assert resolved.len() == 3
+    assert resolved[0].package.name == "Shared"
+    assert resolved[0].version.version_number == "2.0.0"
+    assert resolved[1].package.name == "A"
+    assert resolved[2].package.name == "B"
+    // Missing dependency fails by name before any download.
+    let needy = ts_package("Needy", 10, 1, ["Mods"], false)
+    needy.versions[0].dependencies = ["Owner-Ghost-1.0.0"]
+    let missing_catalog: Vec<ThunderstorePackage> = [needy.clone()]
+    let missing = try resolve_thunderstore_dependencies(
+        missing_catalog, needy.clone(), needy.versions[0].clone(),
+    )
+    assert missing.is_err()
+    if missing is .Err(error) {
+        assert error.code == "dependency_missing"
+        assert error.message.contains("Owner-Ghost-1.0.0")
+    }
+    // Cycle between dependencies refused (a pin back to the root
+    // itself is the root being installed, not a cycle).
+    let x = ts_package("X", 10, 1, ["Mods"], false)
+    x.versions[0].dependencies = ["Owner-Y-1.0.0"]
+    let y = ts_package("Y", 10, 1, ["Mods"], false)
+    y.versions[0].dependencies = ["Owner-Z-1.0.0"]
+    let z = ts_package("Z", 10, 1, ["Mods"], false)
+    z.versions[0].dependencies = ["Owner-Y-1.0.0"]
+    let cyclic_catalog: Vec<ThunderstorePackage> = [x.clone(), y.clone(), z.clone()]
+    let cyclic = try resolve_thunderstore_dependencies(
+        cyclic_catalog, x.clone(), x.versions[0].clone(),
+    )
+    assert cyclic.is_err()
+    if cyclic is .Err(error) {
+        assert error.code == "dependency_cycle"
+    }
+    // Pinned version absent from catalog refused.
+    let pinned = ts_package("Pinned", 10, 1, ["Mods"], false)
+    pinned.versions[0].dependencies = ["Owner-A-9.9.9"]
+    let absent_catalog: Vec<ThunderstorePackage> = [pinned.clone(), a.clone()]
+    let absent = try resolve_thunderstore_dependencies(
+        absent_catalog, pinned.clone(), pinned.versions[0].clone(),
+    )
+    assert absent.is_err()
+    if absent is .Err(error) {
+        assert error.code == "dependency_missing"
+    }
+}
+
+test "thunderstore install with dependencies deps first skip installed" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
+        std.sys.Fs.make_dir_all("/games/fixture/BepInEx/plugins")?
+        let dep_archive = zip.Archive.new()
+        dep_archive.put("plugins/Dep.dll", b"dep-dll", .Stored)?
+        dep_archive.put("manifest.json", b"{}", .Stored)?
+        let root_archive = zip.Archive.new()
+        root_archive.put("plugins/Root.dll", b"root-dll", .Stored)?
+        root_archive.put("manifest.json", b"{}", .Stored)?
+        let headers = http.ClientHeaders.new()
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/dep.zip" },
+            200, headers.clone(), zip.Archive.to_bytes(dep_archive),
+        ))
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact { path: "/root.zip" },
+            200, headers.clone(), zip.Archive.to_bytes(root_archive),
+        ))
+        let dep = ts_package("Dep", 10, 1, ["Mods"], false)
+        dep.versions[0].download_url = "https://example.com/dep.zip"
+        let root = ts_package("Root", 10, 1, ["Mods"], false)
+        root.versions[0].download_url = "https://example.com/root.zip"
+        root.versions[0].dependencies = ["Owner-Dep-1.0.0"]
+        let context = bluestar.services.mods.ModsContext {
+            membership: active_member(),
+            instances_root: "/data/instances",
+            separator: "/",
+            instance_id: "abc",
+            install_path: "/games/fixture",
+            now_unix: 1798588800,
+        }
+        let catalog: Vec<ThunderstorePackage> = [root.clone(), dep.clone()]
+        let outcome = thunderstore_download_and_install_with_dependencies(
+            context, "/data/cache", "lethal-company", catalog,
+            root.clone(), .None, false,
+        )?
+        assert outcome.dependencies.len() == 1
+        assert outcome.dependencies[0].record.name == "Dep"
+        assert outcome.skipped.len() == 0
+        assert outcome.root.record.name == "Root"
+        assert std.sys.Fs.read_text(
+            "/games/fixture/BepInEx/plugins/Dep/Dep.dll",
+        )? == "dep-dll"
+        assert std.sys.Fs.read_text(
+            "/games/fixture/BepInEx/plugins/Root/Root.dll",
+        )? == "root-dll"
+        // Second install: dependency already at pinned version is
+        // skipped, root updates in place.
+        let again = thunderstore_download_and_install_with_dependencies(
+            context, "/data/cache", "lethal-company", catalog,
+            root.clone(), .None, false,
+        )?
+        assert again.dependencies.len() == 0
+        assert again.skipped == ["Owner-Dep-1.0.0"]
+        assert again.root.updated
+    }
 }

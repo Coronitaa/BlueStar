@@ -47,6 +47,10 @@ Package {
     // DWORD/string reads (64-bit view) and the WinVerifyTrust
     // Authenticode verdict on Windows (wintrust), honest null
     // stub elsewhere. One encoded string in, one string out.
+    // Protocol registration (protocol_registration.blood, vía
+    // AP): our own C shim in `native/protocol/` —
+    // HKCU Software\Classes scheme writes on Windows, honest
+    // null stub elsewhere (Linux registers via .desktop).
     ffi: Ffi {
         symbols: [
             "ddm_version",
@@ -80,6 +84,13 @@ Package {
             "bs_prereq_reg_dword",
             "bs_prereq_reg_string",
             "bs_prereq_signature_trusted",
+            // Protocol registration (src/services/protocol_registration.blood, vía AP).
+            "bs_protocol_register",
+            // Single-instance IPC (src/services/protocol_ipc.blood, vía AP).
+            "bs_ipc_try_acquire",
+            "bs_ipc_send",
+            "bs_ipc_poll",
+            "bs_ipc_release",
         ]
         common: Link {
             libs: ["depotdownloader_mod"]
@@ -91,8 +102,10 @@ Package {
                 "native/machineid/bs_machine_id_stub.c",
                 "native/dpapi/bs_dpapi_stub.c",
                 "native/prereq/bs_prereq_stub.c",
+                "native/protocol/bs_protocol_stub.c",
+                "native/ipc/bs_ipc_linux.c",
             ]
-            include_dirs: ["native/webview", "native/machineid", "native/dpapi", "native/prereq"]
+            include_dirs: ["native/webview", "native/machineid", "native/dpapi", "native/prereq", "native/protocol", "native/ipc"]
             c_flags: [
                 "-std=c11",
                 "-I/usr/include/webkitgtk-6.0",
@@ -128,10 +141,12 @@ Package {
                 "native/machineid/bs_machine_id_windows.c",
                 "native/dpapi/bs_dpapi_windows.c",
                 "native/prereq/bs_prereq_windows.c",
+                "native/protocol/bs_protocol_windows.c",
+                "native/ipc/bs_ipc_windows.c",
             ]
             include_dirs: [
                 "native/webview", "native/webview/vendor/include",
-                "native/machineid", "native/dpapi", "native/prereq",
+                "native/machineid", "native/dpapi", "native/prereq", "native/protocol", "native/ipc",
             ]
             c_flags: [
                 "-std=c11",
@@ -153,8 +168,10 @@ Package {
                 "native/machineid/bs_machine_id_stub.c",
                 "native/dpapi/bs_dpapi_stub.c",
                 "native/prereq/bs_prereq_stub.c",
+                "native/protocol/bs_protocol_stub.c",
+                "native/ipc/bs_ipc_stub.c",
             ]
-            include_dirs: ["native/webview", "native/machineid", "native/dpapi", "native/prereq"]
+            include_dirs: ["native/webview", "native/machineid", "native/dpapi", "native/prereq", "native/protocol", "native/ipc"]
             c_flags: ["-std=c11", "-DBS_WEBVIEW_STUB_STANDALONE"]
         }
     }

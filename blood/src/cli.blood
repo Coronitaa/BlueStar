@@ -4538,13 +4538,14 @@ priv fn resolve_game_exe(
 /// `shortcuts add <ref> [--steam] [--desktop] [--start-menu]
 /// [--dry-run]`: Steam is the default destination; desktop and
 /// start-menu report their structured per-destination failure
-/// (partial success when Steam worked). Artwork download/deploy is
-/// not ported yet and the answer says so.
+/// (partial success when Steam worked). Local artwork deploys
+/// first; missing slots download from the Steam CDN (vía AQ)
+/// into the app-data cache and deploy too.
 priv fn shortcuts_add_outcome(
     json: bool,
     tail: Vec<str>,
     context: Context,
-) -> Outcome needs { std.sys.Fs } {
+) -> Outcome needs { std.sys.Fs, http.Client } {
     let command = "shortcuts add"
     let options = parse_options(tail)
     if options.positional.len() == 0 {
@@ -4640,8 +4641,9 @@ priv fn shortcuts_add_outcome(
                 }
                 // AN2: deploy already-local artwork (custom
                 // grid/banner/icon) into each profile's grid
-                // folder. Downloading artwork from Steam's CDN
-                // is still not ported; missing slots are skipped.
+                // folder. AQ: slots still missing download from
+                // the Steam CDN into the cache and deploy too;
+                // whatever Steam does not serve stays skipped.
                 let artwork = bluestar.services.shortcuts
                     .deploy_artwork_to_steam_grid(
                         context.steam_root,
@@ -4657,10 +4659,46 @@ priv fn shortcuts_add_outcome(
                 for path in artwork.deployed_files {
                     paths.push(path.clone())
                 }
+                if instance.app_id > 0 {
+                    let cache_dir = match app_data_or_none(context) {
+                        .Some(dir) => join_sep(context, dir, "cache")
+                        .None => ""
+                    }
+                    if cache_dir.len() > 0 {
+                        let downloaded = bluestar.services.shortcuts
+                            .download_artwork_to_cache(
+                                instance.app_id, cache_dir,
+                                context.separator)
+                        let cdn_slots: Vec<(bluestar.services.shortcuts.ArtworkSlot, Option<str>)> = []
+                        for entry in downloaded {
+                            let local_missing = match entry.0 {
+                                .Header => instance.custom_grid_banner_path is .None
+                                .Hero => instance.custom_banner_path is .None
+                                _ => true
+                            }
+                            if local_missing {
+                                cdn_slots.push(entry.clone())
+                            }
+                        }
+                        if cdn_slots.len() > 0 {
+                            let cdn = bluestar.services.shortcuts
+                                .deploy_artwork_to_steam_grid(
+                                    context.steam_root,
+                                    shortcut_app_id,
+                                    cdn_slots,
+                                    false,
+                                )
+                            artwork_files += cdn.deployed_files.len()
+                            for path in cdn.deployed_files {
+                                paths.push(path.clone())
+                            }
+                        }
+                    }
+                }
                 message = if artwork_files > 0 {
                     "Steam shortcut added to ${result.updated_profiles} user profile(s) with ${artwork_files} artwork file(s) deployed to the Steam grid; restart Steam if the shortcut does not appear."
                 } else {
-                    "Steam shortcut added to ${result.updated_profiles} user profile(s) (no local artwork to deploy; artwork download is not ported yet; restart Steam if the shortcut does not appear)."
+                    "Steam shortcut added to ${result.updated_profiles} user profile(s) (no artwork available locally or from the Steam CDN; restart Steam if the shortcut does not appear)."
                 }
             } else {
                 let code = match result.error {
@@ -6500,7 +6538,7 @@ priv fn browser_install_outcome(
         }
         return failure(json, command, outcome.code, outcome.message, "null")
     }
-    let data = "{\"installed\":true,\"provider\":${json_string(outcome.provider)},\"installRef\":${json_string(outcome.install_ref)},\"modId\":${json_string(outcome.mod_id)},\"modName\":${json_string(outcome.mod_name)},\"confidence\":${json_string(outcome.confidence)},\"updated\":${outcome.updated},\"instance\":${instance_summary_json(instance)}}"
+    let data = "{\"installed\":true,\"provider\":${json_string(outcome.provider)},\"installRef\":${json_string(outcome.install_ref)},\"modId\":${json_string(outcome.mod_id)},\"modName\":${json_string(outcome.mod_name)},\"confidence\":${json_string(outcome.confidence)},\"updated\":${outcome.updated},\"dependenciesInstalled\":${outcome.dependencies_installed},\"instance\":${instance_summary_json(instance)}}"
     success(
         json, command, data,
         "${if outcome.updated { "Updated" } else { "Installed" }} ${outcome.mod_name} on ${instance.name}.",

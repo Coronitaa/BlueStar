@@ -35,12 +35,18 @@
 /// argument opens the GUI on that game/instance, like
 /// `HandleBlueStarUrlAsync`. Malformed links and unexpected hosts
 /// exit 2 with a redacted message instead of falling into
-/// `unknown_command`, which echoes its argument. Gaps vs .NET,
-/// declared: no single-instance mutex/IPC pipe and no protocol
-/// registration from this entry yet, so a link clicked while the
-/// GUI is already running starts a second process (nxm installs
-/// headless, bluestar opens a second window) instead of being
-/// forwarded to the running instance.
+/// `unknown_command`, which echoes its argument. Single
+/// instance (vía AP, `services.protocol_ipc`): with a live GUI
+/// heartbeat for this app-data, a protocol link is forwarded to
+/// that instance's inbox and this process exits, and a bare GUI
+/// launch exits instead of opening a second window (opt-out
+/// `BLUESTAR_ALLOW_SECOND_INSTANCE=1`); no fresh heartbeat or a
+/// failed forward falls back to the cold start above. GUI
+/// starts also register the protocol handlers
+/// (`services.protocol_registration`, opt-out
+/// `BLUESTAR_NO_PROTOCOL_REGISTRATION=1`). Declared gaps vs
+/// .NET: no window raise/focus (the `ui` kit exposes none) and
+/// ~1 s inbox poll latency instead of a named pipe.
 ///
 /// Depot downloads run through the bounded Rust sidecar when
 /// `BLUESTAR_DEPOT_ENGINE` (engine program) is set, or when the
@@ -875,6 +881,75 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         }
         .NotProtocol => {}
     }
+    // Instancia única (vía AP, espejo del mutex + named pipe
+    // del .NET): un arranque GUI/protocolo intenta ser primario;
+    // si otra instancia ya lo es, el enlace (o `activate`) se
+    // reenvía y este proceso sale con ack. Sin ack o sin shim,
+    // sigue el arranque en frío de la vía AM: nunca se pierde un
+    // enlace. Un `nxm://` frío no retiene el lock (instala
+    // headless como en AM; solo reenvía si hay GUI viva). CLI y
+    // `--launch` no participan, como en .NET. Opt-out:
+    // `BLUESTAR_ALLOW_SECOND_INSTANCE=1`.
+    let ipc_primary = false
+    let wants_gui = gui_args.len() == 0 || gui_args[0] == "--gui"
+        || protocol_open_app_id > 0
+    if !env_flag("BLUESTAR_ALLOW_SECOND_INSTANCE")
+        && app_data is .Some(dir)
+        && (wants_gui || protocol_nxm) {
+        let acquire = provide {
+            bluestar.services.protocol_ipc.ProtocolIpcSys,
+            bluestar.services.protocol_ipc.LiveProtocolIpc,
+        } {
+            bluestar.services.protocol_ipc.ProtocolIpc.try_acquire(
+                bluestar.services.protocol_ipc.ipc_dir(dir, separator),
+            )
+        }
+        match acquire {
+            .Primary => {
+                if protocol_nxm {
+                    // Headless: soltar ya, no bloquear a una GUI
+                    // que arranque durante la instalación.
+                    provide {
+                        bluestar.services.protocol_ipc.ProtocolIpcSys,
+                        bluestar.services.protocol_ipc.LiveProtocolIpc,
+                    } {
+                        bluestar.services.protocol_ipc.ProtocolIpc.release()
+                    }
+                } else {
+                    ipc_primary = true
+                }
+            }
+            .Secondary => {
+                let line = if protocol_nxm
+                    || protocol_open_app_id > 0 {
+                    bluestar.services.protocol_links.clean_arg(gui_args[0])
+                } else {
+                    bluestar.services.protocol_ipc.ACTIVATE_LINE
+                }
+                let forwarded = provide {
+                    bluestar.services.protocol_ipc.ProtocolIpcSys,
+                    bluestar.services.protocol_ipc.LiveProtocolIpc,
+                } {
+                    bluestar.services.protocol_ipc.ProtocolIpc.send_line(line)
+                }
+                if forwarded {
+                    if protocol_nxm || protocol_open_app_id > 0 {
+                        let _ = try std.sys.Stdio.write_out(
+                            "Forwarded ${bluestar.services.protocol_links.redacted_label(protocol_route)} to the running BlueStar instance.\n",
+                        )
+                    } else {
+                        let _ = try std.sys.Stdio.write_out(
+                            "BlueStar is already running.\n",
+                        )
+                    }
+                    return 0
+                }
+                // Sin ack: primario colgado o muriendo; arranque
+                // en frío en vez de perder el enlace.
+            }
+            .Unavailable => {}
+        }
+    }
     if gui_args.len() == 0 || gui_args[0] == "--gui"
         || protocol_open_app_id > 0 {
         let use_fixtures = false
@@ -898,6 +973,39 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             }
             if arg == "--bigpicture" {
                 open_screen = "bigpicture"
+            }
+        }
+        // Registro de protocolos (vía AP, espejo de
+        // `RegisterProtocolHandler`): best effort y silencioso en
+        // arranques GUI reales, nunca en fixtures/CLI. En
+        // AppImage se registra el .AppImage, no el exe del mount
+        // efímero. Opt-out:
+        // `BLUESTAR_NO_PROTOCOL_REGISTRATION=1`.
+        if !use_fixtures
+            && !env_flag("BLUESTAR_NO_PROTOCOL_REGISTRATION") {
+            let register_exe: Option<str> = match appimage.clone() {
+                .Some(path) => .Some(path)
+                .None => self_path.clone()
+            }
+            if register_exe is .Some(exe) {
+                match os {
+                    .Linux => {
+                        let _ = bluestar.services.protocol_registration.register_linux(
+                            home.clone(),
+                            env_value("XDG_DATA_HOME"),
+                            exe,
+                        )
+                    }
+                    .Windows => {
+                        let _ = provide {
+                            bluestar.services.protocol_registration.ProtocolSys,
+                            bluestar.services.protocol_registration.LiveProtocolReg,
+                        } {
+                            bluestar.services.protocol_registration.register_windows(exe)
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         let gui_facts = bluestar.gui.main.HostFacts {
@@ -935,8 +1043,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         // DepotEngine (vía AA): Live solo con FFI opt-in, NoFfi si
         // no; el CLI de abajo provee Engine+Live siempre y gatea
         // por el mismo flag en el contexto.
-        if gui_facts.depot_ffi {
-            return provide {
+        let gui_code = if gui_facts.depot_ffi {
+            provide {
                 std.sys.Host, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live,
                 std.tasks.PoolTasks, ui.WindowHost,
                 bluestar.platform.webview.Sys, bluestar.platform.webview.Live,
@@ -945,6 +1053,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
                 bluestar.services.prereq_host.PrereqSys,
                 bluestar.services.prereq_host.LivePrereqProbe,
                 bluestar.platform.gamepad.XInputSys,
+                bluestar.services.protocol_ipc.ProtocolIpcSys,
+                bluestar.services.protocol_ipc.LiveProtocolIpc,
                 bluestar.downloads.depot_ffi.Engine,
                 bluestar.downloads.depot_ffi.Live,
                 http.Client.Reactor(http.ClientReactorConfig {
@@ -955,8 +1065,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             } {
                 bluestar.gui.main.run(gui_facts)
             }
-        }
-        return provide {
+        } else {
+            provide {
             std.sys.Host, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live,
             std.tasks.PoolTasks, ui.WindowHost,
             bluestar.platform.webview.Sys, bluestar.platform.webview.Live,
@@ -966,14 +1076,26 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
             bluestar.services.prereq_host.LivePrereqProbe,
             bluestar.downloads.depot_ffi.NoFfi,
             bluestar.platform.gamepad.XInputSys,
+            bluestar.services.protocol_ipc.ProtocolIpcSys,
+            bluestar.services.protocol_ipc.LiveProtocolIpc,
             http.Client.Reactor(http.ClientReactorConfig {
                 allow_http: false,
                 allow_private_ips: false,
             }),
             http.Client.Redirects(http.RedirectConfig {}),
-        } {
-            bluestar.gui.main.run(gui_facts)
+            } {
+                bluestar.gui.main.run(gui_facts)
+            }
         }
+        if ipc_primary {
+            provide {
+                bluestar.services.protocol_ipc.ProtocolIpcSys,
+                bluestar.services.protocol_ipc.LiveProtocolIpc,
+            } {
+                bluestar.services.protocol_ipc.ProtocolIpc.release()
+            }
+        }
+        return gui_code
     }
     // Headless launch (`--launch <guid> [--via-steam-shortcut]`, what
     // Steam shortcuts point at): validate the id here for the
@@ -1131,12 +1253,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         blu_command = true
     }
     // Commands carrying API keys in headers (mods/modpack/workshop)
-    // or fetching installable/store content (catalog/refix) run
+    // or fetching installable/store content (catalog/refix, and
+    // shortcuts since vía AQ downloads Steam CDN artwork) run
     // under the strict reactor too; only direct-archive downloads
     // keep the permissive loopback path.
     if words.len() >= 1 && (words[0] == "mods" || words[0] == "modpack"
         || words[0] == "workshop" || words[0] == "catalog"
-        || words[0] == "refix") {
+        || words[0] == "refix" || words[0] == "shortcuts"
+        || words[0] == "shortcut") {
         blu_command = true
     }
     // Interactive REPL: `BlueStar cli` with no command reads

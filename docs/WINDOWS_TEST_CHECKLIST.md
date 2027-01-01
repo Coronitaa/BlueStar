@@ -90,16 +90,20 @@ Flags GUI de captura: `--fixture --detail --settings --explore
   deben aparecer valores de cookie en logs/status.
 - [ ] `nxm://` dentro del panel Nexus: captura sin token y navega a
   descarga manual.
-- [ ] Protocolos desde el navegador (vía AM): con BlueStar instalado
-  vía Setup (Inno registra `nxm://` y `bluestar://` en HKA →
+- [ ] Protocolos desde el navegador (vías AM+AP): con BlueStar
+  instalado vía Setup (Inno registra `nxm://`, `vortex://`,
+  `nxm-protocol://` y `bluestar://` en HKA →
   `BlueStar.exe "%1"`), click en un link `nxm://` de Nexus y en uno
   `bluestar://`. Pasa si la app abre y procesa el link (descarga
   manual Nexus / acción bluestar) sin caer en `unknown_command` ni
   mostrar el token en logs; falla si el navegador no ofrece
   BlueStar, si abre sin procesar el link o si crashea. Repetir con
-  la app ya abierta y registrar si abre una segunda instancia (el
-  .NET reenviaba el link por named pipe a la instancia viva; en
-  Blood eso queda por verificar).
+  la app ya abierta (incl. minimizada): pasa si NO abre segunda
+  instancia/ventana, la viva procesa el link (IPC mutex + pipe
+  `BlueStar_Blood_Ipc` con ack) y no instala headless en paralelo;
+  registrar si viene al frente (sin raise conocido: brecha
+  declarada). Portable sin Setup: al abrir la GUI registra los
+  handlers en HKCU; mover el exe y reabrir repara la ruta.
 - [ ] Sin runtime/loader (copia sin `WebView2Loader.dll`): fallback
   «WebView unavailable», sin crash. Fixed Runtime + ACL
   AppContainer: no aplicable al artefacto actual (no se bundlea).
@@ -133,11 +137,15 @@ Flags GUI de captura: `--fixture --detail --settings --explore
   `loader-status` muestra estado+versión y `loader-toggle
   --off/--on` renombra solo el entrypoint a `.disabled` sin tocar
   mods/config (fila estado+versión+Enable/Disable en tab Mods).
-- [ ] Perfiles ReFix (solo CLI hoy): `cli refix profiles <ref>
-  --json`, `profile-create`, `profile-activate`, `profile-import`,
+- [ ] Perfiles ReFix: `cli refix profiles <ref> --json`,
+  `profile-create`, `profile-activate`, `profile-import`,
   `profile-progress` (progreso/logros + `sync.ini`, sin Steam
   ids); swap de saves transaccional, root en el hermano `ReFix\`
-  de prueba. Sin superficie GUI: brecha conocida.
+  de prueba. GUI: sección perfiles en tab Emulator (activo,
+  progreso, crear/activar/importar; activar con el juego abierto
+  se rechaza). Artwork CDN: `shortcuts add --steam` sin artwork
+  local baja capsule/hero/logo/header de Steam y los despliega
+  en el grid; icono sigue local.
 - [ ] Clave DepotBox personal: Settings → Advanced, guardar y
   reiniciar: precedencia personal > env > bundled en pump de
   manifests y game fixes, sin aparecer en `settings.json`/logs.

@@ -224,8 +224,9 @@ pub fn ModPackageLayout.name(layout: ModPackageLayout) -> str {
 /// One provider package ready to install: the staged source on disk
 /// (downloaded zip, extracted folder or single file), its display name,
 /// the real source recorded in the ledger, the declared layout and the
-/// dependencies the provider reported (recorded, not auto-installed —
-/// same observable behavior as .NET, but no longer dropped). The ledger
+/// dependencies the provider reported (recorded in the ledger;
+/// Thunderstore dependencies are resolved and installed first by
+/// `mods_online`, vía AR). The ledger
 /// id is `lower(provider:remote_id)`, so reinstalling the same source
 /// is an update.
 pub struct InstallPackageRequest {

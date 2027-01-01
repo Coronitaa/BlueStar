@@ -230,13 +230,54 @@ pub fn download_to_file(
 
 /// SHA-256 hex of a file, for the DirectHttp integrity check
 /// (`DirectSourceSha256`); mismatch handling stays with the caller.
+/// Streamed in 64 KiB `read_at` chunks through the incremental
+/// hasher (vía AR): verifying a multi-GiB archive no longer needs
+/// the whole file in RAM.
 pub fn file_sha256_hex(
     path: str,
 ) -> str needs { std.sys.Fs } fails { TransportError } {
-    match (try std.sys.Fs.read(path)) {
-        .Ok(bytes) => bluestar.catalog.sha256_hex(bytes)
-        .Err(error) => fail transport_error("cannot read '${path}': ${error}")
+    let fd = match (try std.sys.Fs.open(path, std.sys.OpenHow.Read)) {
+        .Ok(value) => value
+        .Err(error) => {
+            fail transport_error("cannot read '${path}': ${error}")
+        }
     }
+    let hasher = std.crypto.Sha256.new()
+    let offset: u64 = 0
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let read = match (try std.sys.Fs.read_at(
+            fd, offset, 65536, mut chunk,
+        )) {
+            .Ok(value) => value
+            .Err(error) => {
+                std.sys.Fs.close_quiet(move fd)
+                fail transport_error("cannot read '${path}': ${error}")
+            }
+        }
+        if read == 0 {
+            break
+        }
+        hasher.update(chunk)
+        offset += read
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let digest = hasher.finish()
+    let out = ""
+    for i in 0..digest.len() {
+        let byte = digest[i]
+        out.push_byte((if byte / 16 < 10 {
+            48 + byte / 16
+        } else {
+            87 + byte / 16
+        }) & 127)
+        out.push_byte((if byte % 16 < 10 {
+            48 + byte % 16
+        } else {
+            87 + byte % 16
+        }) & 127)
+    }
+    move out
 }
 
 test "direct urls require https except loopback" {
@@ -309,5 +350,21 @@ test "download_to_file streams through the stub into memfs" {
         assert text == "zip-bytes-here"
         let digest = file_sha256_hex("/data/game.zip")?
         assert digest.len() == 64
+    }
+}
+
+test "file sha256 streams past one chunk and matches whole buffer" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        let bytes: Vec<u8> = []
+        for i in 0..200000 {
+            bytes.push((i % 251).to_u8())
+        }
+        std.sys.Fs.write("/data/big.bin", bytes.clone())?
+        let streamed = file_sha256_hex("/data/big.bin")?
+        assert streamed == bluestar.catalog.sha256_hex(bytes)
+        std.sys.Fs.write("/data/empty.bin", [])?
+        assert file_sha256_hex("/data/empty.bin")?
+            == bluestar.catalog.sha256_hex([])
     }
 }

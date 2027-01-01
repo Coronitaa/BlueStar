@@ -116,6 +116,10 @@ blood/native/*
 !blood/native/dpapi/**
 !blood/native/prereq/
 !blood/native/prereq/**
+!blood/native/protocol/
+!blood/native/protocol/**
+!blood/native/ipc/
+!blood/native/ipc/**
 blood/native/webview/vendor/
 blood/native/webview/*.a
 blood/native/webview/*.o

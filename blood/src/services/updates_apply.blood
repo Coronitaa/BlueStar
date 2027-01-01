@@ -784,18 +784,45 @@ priv fn stage_update_archive(
 ) -> (str, Vec<str>)
     needs { std.sys.Fs, std.sys.Process }
     fails { UpdateError } {
+    let parent = parent_of(facts.install_dir)
+    if parent.len() == 0 {
+        fail err(
+            "install_not_writable",
+            "Cannot stage the update beside the install folder.",
+        )
+    }
+    let staging = join_path(
+        facts.separator,
+        parent,
+        ".bluestar-update-staging-${plan.version}",
+    )
+    remove_quiet(staging)
+    // Entrywise extraction into staging (vía AR): validated as a
+    // whole first, then written file by file; the install dir is
+    // not touched and a failure removes staging whole.
     let extracted = bluestar.services.archive_extract
-        .extract_archive_file(
-            archive_path, facts.separator,
-            parent_of(facts.install_dir),
+        .extract_archive_file_to_dir(
+            archive_path, staging, facts.separator,
+            parent,
             facts.separator == "\\", .None,
             bluestar.services.archive_extract.ArchiveLimits {
                 max_entries: MAX_UPDATE_ENTRIES,
                 max_entry_bytes: MAX_UPDATE_ENTRY,
                 max_total_bytes: MAX_UPDATE_INFLATED,
                 max_archive_bytes: plan.file_size,
-            })
+            },
+            { path, done, total => !(on_progress(ApplyProgress {
+                phase: .Staging,
+                bytes_done: plan.file_size,
+                bytes_total: plan.file_size,
+                files_done: done,
+                files_total: total,
+                current: path.clone(),
+            }) is .Cancel) })
     if !extracted.ok {
+        if extracted.code == "cancelled" {
+            fail err("cancelled", "Update staging cancelled.")
+        }
         fail err(extracted.code, extracted.message)
     }
     let entries = extracted.entries
@@ -804,6 +831,7 @@ priv fn stage_update_archive(
     for i in 0..entries.len() {
         let normalized = entries[i].path.clone()
         if !entry_name_ok(normalized) {
+            remove_quiet(staging)
             fail err(
                 "unsafe_path",
                 "Blocked unsafe entry name: ${normalized}",
@@ -813,6 +841,7 @@ priv fn stage_update_archive(
         names.push(normalized)
     }
     if names.len() == 0 {
+        remove_quiet(staging)
         fail err("invalid_archive", "Update archive is empty.")
     }
     // Unwrap a single wrapper folder when every file lives in it.
@@ -844,67 +873,56 @@ priv fn stage_update_archive(
         }
     }
     if !has_exe {
+        remove_quiet(staging)
         fail err(
             "missing_exe",
             "Update ZIP does not contain the BlueStar executable.",
         )
     }
     if !has_version {
+        remove_quiet(staging)
         fail err(
             "invalid_archive",
             "Update ZIP does not contain a VERSION file.",
         )
     }
-    let parent = parent_of(facts.install_dir)
-    if parent.len() == 0 {
-        fail err(
-            "install_not_writable",
-            "Cannot stage the update beside the install folder.",
-        )
-    }
-    let staging = join_path(
-        facts.separator,
-        parent,
-        ".bluestar-update-staging-${plan.version}",
-    )
-    remove_quiet(staging)
-    make_dirs(staging)?
-    let done: u64 = 0
-    for file in files {
-        if on_progress(ApplyProgress {
-            phase: .Staging,
-            bytes_done: plan.file_size,
-            bytes_total: plan.file_size,
-            files_done: done,
-            files_total: files.len(),
-            current: file.clone(),
-        }) is .Cancel {
-            remove_quiet(staging)
-            fail err("cancelled", "Update staging cancelled.")
-        }
-        let index = index_of.lookup(lower("${prefix}${file}")) ?? 0
-        let entry = entries[index].clone()
-        let dest = join_relative(facts.separator, staging, file)
-        make_dirs(parent_of(dest))?
-        match (try std.sys.Fs.write(dest, entry.bytes.clone())) {
-            .Ok(_) => {}
-            .Err(error) => {
-                remove_quiet(staging)
-                fail err("io_error", "Cannot write '${dest}': ${error}")
+    if prefix.len() > 0 {
+        for file in files {
+            let from = join_relative(
+                facts.separator, staging, "${prefix}${file}",
+            )
+            let dest = join_relative(facts.separator, staging, file)
+            make_dirs(parent_of(dest))?
+            match (try std.sys.Fs.rename(from, dest)) {
+                .Ok(_) => {}
+                .Err(error) => {
+                    remove_quiet(staging)
+                    fail err(
+                        "io_error",
+                        "Cannot unwrap '${file}' in staging: ${error}",
+                    )
+                }
             }
         }
-        // Fs.write lands 0600/0644; a tar-recorded executable
-        // bit must survive staging or the swapped binary
-        // cannot run. Failure aborts before the swap.
+        remove_quiet(join_path(
+            facts.separator, staging, first_segment,
+        ))
+    }
+    // A tar-recorded executable bit must survive staging or the
+    // swapped binary cannot run. Failure aborts before the swap.
+    for file in files {
+        let index = index_of.lookup(lower("${prefix}${file}")) ?? 0
+        let entry = entries[index].clone()
         if entry.executable && facts.separator == "/"
-            && !bluestar.services.host_desktop.set_executable_bit(dest) {
+            && !bluestar.services.host_desktop.set_executable_bit(
+                join_relative(facts.separator, staging, file),
+            ) {
             remove_quiet(staging)
             fail err(
                 "install_not_writable",
                 "Cannot mark '${file}' executable in staging.",
             )
         }
-        done += 1
     }
     // Verify the staged tree against its own SHA256SUMS when
     // the packaging step shipped one; a tampered tree never

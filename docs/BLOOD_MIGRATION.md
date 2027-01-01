@@ -186,8 +186,8 @@ allá del GPL-3 del motor; headers de código obsoletos en
 
 ### Lista final honesta (auditoría vía AL, 2027-01-01)
 
-Lo que queda, sin maquillar, tras integrar AM+AN+AO sobre
-`ac8501d` (conteos del árbol integrado, entrada 56: 732 tests,
+Lo que queda, sin maquillar, tras integrar AP+AQ+AR sobre
+`22cc25f` (conteos del árbol integrado, entrada 60: 747 tests,
 82 comandos CLI agrupados (+3 meta), 2.207 claves i18n ×2,
 toolchain Blood 0.0.29).
 
@@ -202,15 +202,22 @@ toolchain Blood 0.0.29).
    `docs/WINDOWS_TEST_CHECKLIST.md`; CI diseñada sin activar en
    `docs/ci/`.
 2. **Protocolos `nxm://`/`bluestar://`**: handler en el entry
-   cerrado en vía AM (entrada 55) junto con el registro completo:
-   Inno ya registraba ambos en HKA → `BlueStar.exe "%1"` (URL como
-   único argv[1]) y el `.desktop` de Linux suma
-   `x-scheme-handler/nxm` (solo tenía `bluestar`) con `Exec %u`.
-   Queda verificación real: click desde navegador en Windows y
-   Linux, y el comportamiento con la app ya abierta (el .NET
-   reenviaba el link por named pipe a la instancia viva con mutex
-   single-instance; Blood no tenía ese IPC en la base de la vía).
-   La captura `nxm` dentro del panel Nexus ya funcionaba.
+   (vía AM, entrada 55), registro completo e IPC single-instance
+   cerrados en vía AP (entrada 57): los cuatro schemes
+   (`nxm`/`vortex`/`nxm-protocol`/`bluestar`) en Inno HKA,
+   `.desktop` y auto-registro al abrir la GUI (HKCU vía shim
+   `bs_protocol_*` en Windows, `.desktop` de usuario + `xdg-mime`
+   en Linux, opt-out `BLUESTAR_NO_PROTOCOL_REGISTRATION=1`); con
+   la GUI viva, un segundo proceso reenvía el enlace por el shim
+   `bs_ipc_*` (mutex + pipe dúplex `BlueStar_Blood_Ipc` en
+   Windows, flock + unix socket en Linux, nombres propios, ack
+   al encolar, token solo en memoria) y sale; sin ack cae al
+   arranque en frío. Queda verificación real: click desde
+   navegador en Windows y Linux, app cerrada y abierta, y traer
+   la ventana al frente (sin raise: el kit `ui` no lo expone).
+   Residuales: `InstanceChangedMessage` del launch headless .NET
+   sin equivalente, MSIX solo declara `bluestar`. La captura
+   `nxm` dentro del panel Nexus ya funcionaba.
 3. **Motor de depots**: auth con cuenta/QR/2FA, Workshop depot,
    branch protegida solo vía FFI, manifest v4/delta.
 4. **Executor SuitePlan y huérfanas** (cerrado en vía AN,
@@ -226,8 +233,8 @@ toolchain Blood 0.0.29).
    `run_session` dado de baja como duplicado del supervisor
    (rescatado `wineserver -k`). Quedan huérfanas menores sin
    superficie (constructores de diálogos sin flujo, helpers
-   puros testeados, queue de `host_mods`, ratings) y la
-   descarga de artwork desde CDN Steam sin portar.
+   puros testeados, queue de `host_mods`, ratings). La descarga
+   de artwork desde CDN Steam cerró en vía AQ (entrada 58).
 5. **Settings sin consumidor** (cerrado en vía AN, entrada
    53): los 7 settings tienen consumidor real (pump pausa al
    jugar/power action con cuenta regresiva cancelable/cleanup
@@ -249,20 +256,30 @@ toolchain Blood 0.0.29).
    sana existentes sin depots); `dlc install --dlcs
    all|none|<ids>` con selección efectiva en list/status;
    `instances launch --profile <id>` activa el perfil antes del
-   spawn. Queda: perfiles ReFix sin superficie GUI (sección en
-   tab Emulator no encajó en esta vía), contents sin metadata
-   no preselecciona, y verificación en vivo con claves reales.
-7. **Descargas directas**: sin camino segmentado (single-stream a
-   cualquier tamaño) y extracción ZIP en memoria; cola activa solo
-   en memoria (paridad .NET, divergencia aceptable si Valen lo
-   confirma). RAR/7z depende de extractor del sistema.
-8. **Mods**: dependencias Thunderstore registradas, no instaladas;
-   Nexus manual `nxm` por stdin/env convive con el handler
+   spawn. Perfiles ReFix con superficie GUI desde vía AQ
+   (entrada 58). Queda: contents sin metadata no preselecciona
+   y verificación en vivo con claves reales.
+7. ~~**Descargas directas sin segmentado ni streaming**~~ cerrado
+   en vía AR, entrada 59: segmentado 4 conexiones/8 MiB con
+   offsets persistidos y fallback single-stream, SHA-256 por
+   chunks y extracción entrywise a staging en updates. Queda:
+   cola activa solo en memoria (paridad .NET), ZIP/tar.gz leen la
+   imagen del archivo en RAM (sin lector file-backed en `pkg/zip`),
+   mods/fixes despliegan whole-buffer, RAR/7z depende de
+   extractor del sistema, y el segmentado drena interleaved en
+   un hilo (no hilos OS; sin speedup prometido ni verificado en
+   red real).
+8. ~~**Dependencias Thunderstore no instaladas**~~ cerrado en vía
+   AR, entrada 59: resolución contra el catálogo de comunidad,
+   deps primero, pin ya instalado se saltea, ciclo/missing falla
+   antes de descargar. Queda: si una dep falla a mitad, las ya
+   instaladas quedan (reintento resume del ledger); Nexus manual
+   `nxm` por stdin/env convive con el handler
    `nxm://` del entry (vía AM). Loader toggle/versión, progreso/logros por
    perfil + `sync.ini` y clave DepotBox personal cerrados en vía
    AK (quedan: versión de loader preexistente desconocida por
-   diseño, progreso sin superficie GUI, pump toma la clave al
-   reiniciar).
+   diseño, pump toma la clave al reiniciar; progreso con
+   superficie GUI desde vía AQ).
 9. **GUI**: sin hover/pressed ni Play aqua (kit `ui`), iconos
    vectoriales, toggles/tiles visuales de Settings,
    `animations_enabled` y campos de tema sin consumir en el draw,
@@ -1824,5 +1841,148 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     lista final honesta (verificación real Windows/arm64/
     WebView2/gamepad/claves/Inno/DPAPI/paridad pixel, IPC
     single-instance de protocolos, motor, GUI del kit `ui`),
+    pendientes de CI activada por Valen y su prueba física con
+    `docs/WINDOWS_TEST_CHECKLIST.md`.
+
+57. Vía AP single-instance + registro de protocolos
+    (2027-01-01, sobre `22cc25f`): IPC de instancia única con
+    shim nativo propio `blood/native/ipc/` —mutex
+    `Global\BlueStar_Blood_SingleInstance` + pipe dúplex
+    `BlueStar_Blood_Ipc` en Windows, flock + unix socket
+    (`<app_data>/ipc/`, dir 0700/socket 0600) en Linux, stub
+    honesto en el resto— con cola en memoria acotada en el shim
+    e hilo listener que ackea al encolar; nombres propios, no
+    los del .NET (el ack exige dúplex y reusar el pipe .NET
+    duplicaría instalaciones contra un primario .NET). Un
+    segundo proceso con enlace lo reenvía y sale con ack; un
+    arranque GUI pelado reenvía `activate`; sin ack/sin shim cae
+    al arranque en frío de AM (el .NET perdía el enlace). Un
+    `nxm://` frío no retiene el lock: instala headless como en
+    AM y solo reenvía si hay GUI viva. La GUI drena en la tarea
+    ejecutora (`ipc_pump`): `bluestar://` navega vía
+    `protocol_queue` + tick `ProtocolTick` de 500 ms, `nxm://`
+    instala por el flujo manual con gate BLU y avisa por
+    notice. El token viaja solo por pipe/socket y memoria:
+    nunca a disco (se descartó buzón de archivos por eso).
+    Registro desde el entry (`protocol_registration`): los
+    cuatro schemes en Inno HKA y `.desktop`, auto-registro al
+    abrir la GUI —HKCU vía shim `blood/native/protocol/` en
+    Windows (portable incluido, repara al mover el exe),
+    `.desktop` de usuario + `xdg-mime default` en Linux— con
+    opt-outs `BLUESTAR_ALLOW_SECOND_INSTANCE=1` y
+    `BLUESTAR_NO_PROTOCOL_REGISTRATION=1`. Evidencia con
+    toolchain 0.0.29: `blood check` ok, focalizados protocolo
+    13/13, suite completa 738/738 (732 base + 6 nuevos: 2 IPC,
+    4 registro), `blood lint` exit 0 con 579 advices y 0
+    warnings, harness C Linux de dos procesos (primario
+    adquiere, secundario reenvía con ack, token ausente en
+    disco), IR linux-arm64 y windows-x64 de 278 shards cada
+    uno. Brechas: sin raise de ventana (kit `ui`),
+    `InstanceChangedMessage` sin equivalente, fila Explore no
+    cargada no se trae del catálogo en el reenvío (el cold
+    start sí), AppMutex de Inno sin verificar en Windows real,
+    MSIX solo `bluestar`, y la verificación real de click
+    desde navegador en Windows/Linux sigue pendiente.
+58. Vía AQ perfiles GUI + artwork CDN (2027-01-01, sobre
+    `22cc25f`): sección perfiles ReFix en el tab Emulator de
+    Detail con el molde LoaderStatus (snapshot `ProfileItem`
+    empujado por el host al entrar al tab y tras cada acción;
+    lista del juego con activo/progreso de logros/playtime,
+    importables con botón Import, activar con swap
+    transaccional del servicio, crear con nombre y entropía
+    `std.sys.Random`, claves i18n `String_ReFix*` ya existentes
+    en la tabla, sin gate BLU como el CLI). Artwork CDN:
+    `shortcuts.artwork_cdn_urls`/`download_artwork_to_cache`
+    descargan capsule/hero/logo/header desde
+    `shared.cloudflare.steamstatic.com/store_item_assets` con
+    fallback al host legacy, por el fetch acotado de
+    `explore_online` (HTTPS, magic JPEG/PNG, cap 8 MiB, reactor
+    sin relajar) a `<cache>/artwork/`, y `shortcuts add --steam`
+    despliega los slots que el artwork local no cubre; el icono
+    no tiene asset CDN público y sigue local. Brechas: sin
+    rename/delete de perfil en GUI (el servicio tiene rename,
+    sin superficie .NET equivalente relevada), avatar de perfil
+    sin mostrar, artwork CDN sin verificar en vivo (DNS fake-IP
+    de la VM) ni en Windows real, y slots que Steam no sirve
+    quedan salteados y declarados. `shortcuts` corre bajo el
+    reactor estricto en el entry (la descarga CDN no relaja
+    `allow_private_ips`). Evidencia toolchain 0.0.29: `blood
+    check` ok, suite completa 734/734 (732 base + 2 nuevos;
+    primera corrida muerta por OOM con vías hermanas en
+    paralelo, re-corrida verde), `blood lint` exit 0 con 577
+    advices y 0 warnings, IR linux-arm64 y windows-x64 de 278
+    shards cada uno.
+59. Vía AR segmentado + streaming + dependencias Thunderstore
+    (2027-01-01, sobre `22cc25f`): descargas directas con camino
+    segmentado paridad .NET (4 conexiones, umbral 8 MiB,
+    segmentos con el último absorbiendo el resto, `.part`
+    preasignado con `write_at` por segmento, meta v2 con
+    checksum y offsets persistidos cada 1 MiB y al
+    pausar/cancelar/fallar; la URL nunca se guarda, solo su
+    hash), validación 206 estricta (start/total exactos, end
+    dentro del segmento, Content-Length concordante, ETag sin
+    cambios), `If-Range` con ETag fuerte o Last-Modified, 200
+    en un segmento descarta el estado y re-corre single-stream
+    una sola vez, 416 purga, resume segmentado pide solo
+    sub-rangos faltantes y el prefijo legacy single-stream se
+    convierte a offsets sin re-bajar. Divergencias deliberadas:
+    `.part` sin meta ya no se reanuda (no atribuible a la URL),
+    meta corrupta descarta part+meta, y el drenado es
+    interleaved round-robin en un hilo con los 4 cuerpos
+    abiertos a la vez (no hilos OS; un segmento lento puede
+    frenar la ronda, sin speedup prometido). Streaming: SHA-256
+    de archivo por chunks de 64 KiB (`transport.file_sha256_hex`,
+    ya no carga el asset entero), extracción entrywise
+    `archive_extract.extract_archive_file_to_dir` (lista validada
+    completa antes de escribir, archivo por archivo, callback
+    progreso/cancel, destino removido ante fallo; tar indexado
+    por offset sin copiar payloads, ZIP entrada por entrada,
+    RAR/7z copia desde staging revalidado) usada por el staging
+    de updates con unwrap de wrapper por rename. Queda: imagen
+    ZIP/tar.gz en RAM (sin lector file-backed), mods/fixes
+    whole-buffer. Thunderstore: dependencias de todas las
+    versiones en el parser, resolución contra el catálogo de
+    comunidad ya fetcheado (post-order, dedupe con la versión
+    pinneada más alta ganando, ciclo/missing/inválida falla
+    antes de descargar nombrando la dependencia), instalación
+    deps-primero tras gate BLU con skip si ya está a la versión
+    pinneada, superficie GUI (`host_mods`, mensaje con conteo) y
+    CLI (`dependenciesInstalled` en el JSON, `docs/CLI.md`); si
+    una dep falla el root no se instala y las deps ya instaladas
+    quedan (reintento resume del ledger). Tests nuevos: 7
+    (segmentado puros + pausa/resume sub-rango + fallback 200,
+    SHA streaming >64 KiB, extracción a dir zip/tar/cancel/
+    destino no vacío, resolver diamante/ciclo/missing, install
+    con deps + skip). El stub HTTP no puede servir 4 rangos
+    distintos de la misma URL: el loop segmentado se verifica
+    con `max_segments=1` y threshold chico; 4 conexiones reales
+    quedan para red real. Evidencia con toolchain 0.0.29:
+    `blood check` ok, suite completa 739/739 (dos corridas
+    muertas por OOM con las vías hermanas en paralelo, verde con
+    la VM libre; tras el refactor de lint se re-corrieron los 5
+    tests de segmentado), `blood lint` exit 0 con 592 advices y
+    0 warnings, IR linux-arm64 y windows-x64 de 278 shards cada
+    uno. Brechas: verificación real Windows/arm64/red/claves,
+    cola activa solo en memoria, RAR/7z por extractor del
+    sistema.
+60. Integración AP+AQ+AR (2027-01-01, sobre `22cc25f`):
+    merge AP (`bedf28a`, single-instance) → AQ (`c3ca8c9`,
+    perfiles GUI + artwork CDN) → AR (`3f6885d`, segmentado +
+    streaming + dependencias Thunderstore), cronología
+    renumerada AP=57, AQ=58, AR=59. Único conflicto textual:
+    este mapa (ítems 6/7/8 de la lista final y triple reclamo
+    de la entrada 57); el resto auto-mergeó a tres vías,
+    incluidos `gui/main.blood`, `main.blood`, `cli.blood`,
+    `docs/CLI.md` y el checklist. Evidencia con toolchain
+    0.0.29 sobre el árbol final: `blood check` ok, suite
+    completa 747/747 (732 base + 6 AP + 2 AQ + 7 AR),
+    `blood lint` exit 0 con 596 advices y 0 warnings, IR
+    linux-arm64 y windows-x64 de 278 shards cada uno.
+    Brechas: las de la lista final honesta (verificación real
+    Windows/arm64/WebView2/gamepad/claves/Inno/DPAPI/paridad
+    pixel y click de protocolos con app abierta/cerrada,
+    raise de ventana sin API en el kit `ui`, segmentado
+    interleaved en un hilo sin speedup verificado en red real,
+    artwork CDN sin verificar en vivo, motor y GUI del kit),
     pendientes de CI activada por Valen y su prueba física con
     `docs/WINDOWS_TEST_CHECKLIST.md`.

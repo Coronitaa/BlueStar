@@ -1,0 +1,287 @@
+/// Registro de protocolos desde el entry (vía AP): el espejo
+/// Blood de `NexusModsService.RegisterProtocolHandler` (.NET),
+/// que al arrancar la GUI anota los schemes `nxm`, `vortex`,
+/// `nxm-protocol` y `bluestar` para que el navegador entregue
+/// los enlaces a este ejecutable como argumento único `"%1"`
+/// (handler de la vía AM, IPC de `protocol_ipc`).
+///
+/// - Windows: `HKCU\Software\Classes\<scheme>` con descripción,
+///   valor `URL Protocol`, `DefaultIcon` y
+///   `shell\open\command` = `"<exe>" "%1"`, vía el shim C
+///   `bs_protocol_register` (`blood/native/protocol/`). HKCU,
+///   sin elevación, igual que .NET; el instalador Inno registra
+///   lo mismo en HKA y este registro lo refresca si el exe se
+///   movió (portable).
+/// - Linux: `bluestar.desktop` en
+///   `$XDG_DATA_HOME/applications` (o
+///   `~/.local/share/applications`) con `MimeType` de los cuatro
+///   `x-scheme-handler/*` y `Exec="<exe>" %u`, más
+///   `xdg-mime default` por scheme si la herramienta existe.
+///   Sin xdg-mime el `.desktop` igual queda declarado.
+/// - macOS/otros: no-op honesto (sin bundle no hay registro).
+///
+/// Best effort y silencioso como .NET (que loguea y sigue): un
+/// fallo de registro nunca bloquea el arranque. Solo corre en
+/// arranques GUI reales (no CLI, no fixtures) y se apaga con
+/// `BLUESTAR_NO_PROTOCOL_REGISTRATION=1`. Como en .NET, la
+/// última instalación que arranca gana el handler; no se pisa
+/// nada fuera de los cuatro schemes propios.
+namespace bluestar.services.protocol_registration
+
+/// Schemes registrados, en el orden del .NET.
+pub fn schemes() -> Vec<str> {
+    ["nxm", "vortex", "nxm-protocol", "bluestar"]
+}
+
+/// Descripción del scheme (valor por defecto de la clave en
+/// Windows, como el instalador Inno).
+pub fn scheme_description(scheme: str) -> str {
+    match scheme {
+        "bluestar" => "URL:BlueStar Protocol"
+        _ => "URL:BlueStar Nexus Mod Manager Protocol"
+    }
+}
+
+/// Comando Windows `"<exe>" "%1"`. `None` si la ruta trae
+/// comillas o saltos de línea (nunca se escribe un comando
+/// ambiguo en el registro).
+pub fn windows_command(exe_path: str) -> Option<str> {
+    if exe_path.trim().len() == 0 || exe_path.contains("\"")
+        || exe_path.contains("\n") || exe_path.contains("\r") {
+        return .None
+    }
+    .Some("\"${exe_path.trim()}\" \"%1\"")
+}
+
+/// Escape de la línea `Exec=` del estándar desktop-entry:
+/// comillas dobles alrededor y escape de `"`, `` ` ``, `$`, `\`.
+priv fn desktop_exec(exe_path: str) -> Option<str> {
+    if exe_path.trim().len() == 0 || exe_path.contains("\n")
+        || exe_path.contains("\r") {
+        return .None
+    }
+    let escaped = ""
+    for c in exe_path.trim().chars() {
+        let scalar: u32 = c
+        if scalar == 34 || scalar == 96 || scalar == 36 || scalar == 92 {
+            escaped.push_char(std.text.Char(92u32))
+        }
+        escaped.push_char(c)
+    }
+    .Some("\"${escaped}\" %u")
+}
+
+/// Contenido del `.desktop` de usuario: mismo shape que
+/// `packaging/linux/bluestar.desktop`, con los cuatro schemes
+/// (el empaquetado declaraba solo nxm/bluestar) y el exe real.
+pub fn desktop_entry_text(exe_path: str) -> Option<str> {
+    match desktop_exec(exe_path) {
+        .Some(exec) => .Some(
+            "[Desktop Entry]\nType=Application\nName=BlueStar\nComment=Game launcher with ReFix, Proton and mods\nExec=${exec}\nIcon=bluestar\nCategories=Game;\nTerminal=false\nMimeType=x-scheme-handler/nxm;x-scheme-handler/vortex;x-scheme-handler/nxm-protocol;x-scheme-handler/bluestar;\n",
+        )
+        .None => .None
+    }
+}
+
+/// Directorio `applications` XDG del usuario.
+pub fn applications_dir(
+    home: Option<str>,
+    xdg_data_home: Option<str>,
+) -> Option<str> {
+    match xdg_data_home {
+        .Some(dir) => if dir.trim().len() > 0 {
+            .Some("${dir.trim()}/applications")
+        } else {
+            .None
+        }
+        .None => match home {
+            .Some(dir) => if dir.trim().len() > 0 {
+                .Some("${dir.trim()}/.local/share/applications")
+            } else {
+                .None
+            }
+            .None => .None
+        }
+    }
+}
+
+/// Registro Linux: escribe el `.desktop` y pide el default a
+/// xdg-mime por scheme. Devuelve cuántos schemes quedaron con
+/// default confirmado (0 si solo se escribió el archivo, p. ej.
+/// sin xdg-mime); `None` si ni el archivo se pudo escribir.
+pub fn register_linux(
+    home: Option<str>,
+    xdg_data_home: Option<str>,
+    exe_path: str,
+) -> Option<u64> needs { std.sys.Fs, std.sys.Process } {
+    let dir = match applications_dir(home, xdg_data_home) {
+        .Some(found) => found
+        .None => return .None
+    }
+    let text = match desktop_entry_text(exe_path) {
+        .Some(found) => found
+        .None => return .None
+    }
+    match (try std.sys.Fs.make_dir_all(dir)) {
+        .Ok(_) => {}
+        .Err(_) => return .None
+    }
+    match (try std.sys.Fs.write(
+        "${dir}/bluestar.desktop", std.bytes.of_str(text),
+    )) {
+        .Ok(_) => {}
+        .Err(_) => return .None
+    }
+    let confirmed: u64 = 0
+    for scheme in schemes() {
+        let command = std.sys.Command {
+            program: "xdg-mime",
+            args: [
+                "default", "bluestar.desktop",
+                "x-scheme-handler/${scheme}",
+            ],
+            cwd: "/",
+            env: .None,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            timeout_ns: 5000000000,
+        }
+        match (try std.sys.Process.run_status(command)) {
+            .Ok(output) => if output.status is .Code { code: 0 } {
+                confirmed += 1
+            }
+            .Err(_) => {}
+        }
+    }
+    .Some(confirmed)
+}
+
+/// El shim C `bs_protocol_register`: una cadena codificada
+/// (`"<scheme>\n<descripción>\n<exe>"`) entra, `"1"` sale si la
+/// clave HKCU quedó escrita. Stub honesto fuera de Windows.
+pub shareable extern service ProtocolSys {
+    fn register(query: std.ffi.CStr) -> Option<std.ffi.CStr> = "bs_protocol_register"
+}
+
+/// Costura del entry (extern `provide` es root-only, como
+/// `PrereqProbe`): `LiveProtocolReg` llama al shim en targets
+/// Windows, `NoProtocolReg` nunca (tests, otros hosts).
+pub service ProtocolReg {
+    fn register_scheme(scheme: str, description: str, exe_path: str) -> bool
+}
+
+pub layer LiveProtocolReg: ProtocolReg needs { ProtocolSys } {
+    fn register_scheme(
+        scheme: str,
+        description: str,
+        exe_path: str,
+    ) -> bool {
+        if std.os.target_os() != 2u8 {
+            return false
+        }
+        provide { std.mem.Arena } {
+            let query = "${scheme}\n${description}\n${exe_path}"
+            let cstr = match (try std.ffi.CStr.from_str(query)) {
+                .Ok(text) => text
+                .Err(_) => return false
+            }
+            match ProtocolSys.register(cstr) {
+                .Some(answer) => match (try answer.to_str()) {
+                    .Ok(value) => value.trim() == "1"
+                    .Err(_) => false
+                }
+                .None => false
+            }
+        }
+    }
+}
+
+pub layer NoProtocolReg: ProtocolReg {
+    fn register_scheme(
+        scheme: str,
+        description: str,
+        exe_path: str,
+    ) -> bool {
+        let _ = scheme
+        let _ = description
+        let _ = exe_path
+        false
+    }
+}
+
+/// Registro Windows: los cuatro schemes vía shim. Devuelve
+/// cuántos quedaron escritos.
+pub fn register_windows(exe_path: str) -> u64 needs { ProtocolReg } {
+    if windows_command(exe_path) is .None {
+        return 0
+    }
+    let written: u64 = 0
+    for scheme in schemes() {
+        if ProtocolReg.register_scheme(
+            scheme, scheme_description(scheme), exe_path.trim(),
+        ) {
+            written += 1
+        }
+    }
+    written
+}
+
+// ── Tests ────────────────────────────────────────────────────────────
+
+test "registro protocolos: comando windows y descripciones" {
+    assert schemes()
+        == ["nxm", "vortex", "nxm-protocol", "bluestar"]
+    assert scheme_description("nxm")
+        == "URL:BlueStar Nexus Mod Manager Protocol"
+    assert scheme_description("bluestar") == "URL:BlueStar Protocol"
+    assert windows_command("C:\\Program Files\\BlueStar\\BlueStar.exe")
+        == .Some("\"C:\\Program Files\\BlueStar\\BlueStar.exe\" \"%1\"")
+    assert windows_command("") is .None
+    assert windows_command("C:\\bad\"quote.exe") is .None
+    assert windows_command("C:\\bad\nline.exe") is .None
+}
+
+test "registro protocolos: desktop entry y dir XDG" {
+    let text = desktop_entry_text("/opt/Blue Star/bluestar") ?? ""
+    assert text.contains("Exec=\"/opt/Blue Star/bluestar\" %u")
+    assert text.contains("x-scheme-handler/nxm;")
+    assert text.contains("x-scheme-handler/vortex;")
+    assert text.contains("x-scheme-handler/nxm-protocol;")
+    assert text.contains("x-scheme-handler/bluestar;")
+    // Escape desktop-entry de $ y comillas.
+    let escaped = desktop_entry_text("/opt/$$HOME/\"x\"") ?? ""
+    assert escaped.contains("Exec=\"/opt/\\$$HOME/\\\"x\\\"\" %u")
+    assert desktop_entry_text("") is .None
+    assert desktop_entry_text("/bad\npath") is .None
+    assert applications_dir(.Some("/home/valen"), .None)
+        == .Some("/home/valen/.local/share/applications")
+    assert applications_dir(.Some("/home/valen"), .Some("/data"))
+        == .Some("/data/applications")
+    assert applications_dir(.None, .None) is .None
+    assert applications_dir(.Some("  "), .Some("")) is .None
+}
+
+test "registro protocolos: linux escribe desktop en MemFs" {
+    provide { std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
+        // Sin xdg-mime en el MemFs: archivo escrito, 0 defaults
+        // confirmados, nunca un éxito inventado.
+        let confirmed = register_linux(
+            .Some("/home/valen"), .None, "/opt/bluestar/bluestar",
+        )
+        assert confirmed is .Some(_)
+        let text = std.sys.Fs.read_text(
+            "/home/valen/.local/share/applications/bluestar.desktop",
+        )?
+        assert text.contains("Exec=\"/opt/bluestar/bluestar\" %u")
+        assert register_linux(.None, .None, "/opt/bluestar") is .None
+        assert register_linux(.Some("/home/valen"), .None, "")
+            is .None
+    }
+}
+
+test "registro protocolos: windows sin shim no inventa" {
+    provide { NoProtocolReg } {
+        assert register_windows("C:\\BlueStar\\BlueStar.exe") == 0
+        assert register_windows("") == 0
+    }
+}
