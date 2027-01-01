@@ -17,10 +17,13 @@
 ///
 /// Data is real: the storage `GameInstanceRecord` (depots, DLCs,
 /// metadata, engine, build history, fix layers, emulator/DLC-unlocker
-/// state), its catalog row, the mod ledger and the download queue.
+/// state), its catalog row, the mod ledger and the pump snapshot.
 /// Actions run against the existing Blood backend where a pure/host
-/// step exists (launch plan + session registry, queue
-/// start/pause/resume/cancel/retry, BLU gate for mods, Import DLCs
+/// step exists (launch plan + session registry, download commands
+/// emitted to the host pump — vía AA: install/start/pause/resume/
+/// cancel/retry never operate a pure in-memory queue, and progress/
+/// status arrive back as pump snapshots via
+/// `apply_download_snapshot` — BLU gate for mods, Import DLCs
 /// disclaimer gate, emulator option catalogue) and otherwise record
 /// a structured `Effect` intention with an honest code
 /// (`not_ported`, `host_required`, `no_live_session`, ...) instead of
@@ -159,7 +162,6 @@ pub struct State {
     pub card: Option<bluestar.gui.library.GameCard> = .None
     pub catalog: Option<bluestar.catalog.CatalogApp> = .None
     pub mods: Vec<bluestar.storage.ModRecord> = []
-    pub queue: bluestar.downloads.queue.Queue = bluestar.downloads.queue.Queue.new()
     pub sessions: bluestar.services.launcher.SessionRegistry =
         bluestar.services.launcher.empty_registry()
     pub strings: bluestar.i18n.localization.StringTable =
@@ -203,6 +205,13 @@ pub struct State {
         bluestar.gui.detail_surfaces.State {}
     pub surface_requests: Vec<bluestar.gui.detail_surfaces.Effect> = []
     pub install_plans: Vec<bluestar.gui.dialogs.InstallPlan> = []
+    /// Último snapshot del pump para esta instancia (vía AA),
+    /// empujado por Home/host; `None` = sin job en el pump.
+    pub download_job: Option<bluestar.gui.downloads.JobSnapshot> = .None
+    /// Comandos de descarga para el host pump (pause/resume/cancel/
+    /// retry), append-only; Home los drena a su log de efectos
+    /// Downloads. El estado visible solo cambia con el snapshot.
+    pub download_commands: Vec<bluestar.gui.downloads.Effect> = []
     pub install_base_dir: str = ""
     pub separator: str = "/"
     pub default_username: str = ""
@@ -408,8 +417,7 @@ pub fn is_installed(s: State) -> bool {
     if current == .Ready || current == .Running {
         return true
     }
-    let job = s.queue.get(s.record.id)
-    if job is .Some(found) {
+    if s.download_job is .Some(found) {
         return found.status == .Completed
     }
     false
@@ -651,6 +659,17 @@ priv fn open_dialog(mut s: State, dialog: bluestar.gui.dialogs.Dialog) {
     let _ = bluestar.gui.dialogs.open(mut s.dialog, dialog)
 }
 
+/// Método DLC guardado (`SmokeAPI`/`CreamAPI`) → id del diálogo
+/// (`smoke`/`cream`); el seed crudo dejaba el radio sin marcar
+/// (bug AA-3). Desconocido/vacío = sin método.
+priv fn seed_dlc_method(raw: str) -> str {
+    match std.text.ascii_lower_str(raw.trim()) {
+        "smoke" | "smokeapi" => "smoke"
+        "cream" | "creamapi" => "cream"
+        _ => ""
+    }
+}
+
 /// Install one-click reducido (modal 32) desde el record real:
 /// ruta, emulador guardado, depots recomendados/descargados y DLCs
 /// instalados preseleccionados, disclaimer según aceptación previa.
@@ -719,7 +738,7 @@ priv fn open_install_dialog(mut s: State) {
             username: s.record.custom_emulator_username.clone() ?? s.default_username.clone(),
             steam_id: s.record.custom_emulator_steam_id.clone() ?? "",
             default_username: s.default_username.clone(),
-            dlc_method: s.record.dlc_unlocker_method.clone(),
+            dlc_method: seed_dlc_method(s.record.dlc_unlocker_method),
             prereq_status: "unavailable",
             advanced: s.record.enable_advanced_build_options,
             version_mode: version_mode,
@@ -897,9 +916,10 @@ priv fn apply_dialog(mut s: State, move msg: bluestar.gui.dialogs.Msg) {
             if effect.confirmed {
                 if effect.install_plan is .Some(plan) {
                     if effect.code == "prereqs_host_required" {
-                        // Plan registrado, diálogo sigue abierto en
-                        // fase prereqs; no encolar hasta done/host.
-                        s.install_plans.push(plan.clone())
+                        // Diálogo sigue abierto en fase prereqs; el
+                        // plan NO se registra todavía: registrarlo
+                        // acá lo drenaría el host y empezaría la
+                        // descarga antes de cerrar el modal.
                         record_effect(
                             mut s,
                             "install",
@@ -908,27 +928,23 @@ priv fn apply_dialog(mut s: State, move msg: bluestar.gui.dialogs.Msg) {
                             "${t(s, "String_Install")}: ${s.record.name} (${effect.value}) ${effect.path} [${effect.selected.len()}]",
                         )
                     } else {
+                        // Vía AA: el plan queda en `install_plans`
+                        // para que el host lo prepare/persista y
+                        // encole en el pump global; nada se encola
+                        // en una cola pura local ni se finge éxito.
                         apply_install_plan(mut s, plan.clone())
-                        let outcome = s.queue.start(s.record.id, s.record.name)
-                        let ok = outcome == .Enqueued || outcome == .Reused
                         record_effect(
                             mut s,
                             "install",
-                            ok,
-                            "queue:${outcome}",
+                            false,
+                            "host_required:install_plan",
                             "${t(s, "String_Install")}: ${s.record.name} (${effect.value}) ${effect.path} [${effect.selected.len()}]",
                         )
                     }
                 } else {
-                    let outcome = s.queue.start(s.record.id, s.record.name)
-                    let ok = outcome == .Enqueued || outcome == .Reused
-                    record_effect(
-                        mut s,
-                        "install",
-                        ok,
-                        "queue:${outcome}",
-                        "${t(s, "String_Install")}: ${s.record.name} (${effect.value}) ${effect.path} [${effect.selected.len()}]",
-                    )
+                    // Install confirmado sin plan: arranque de
+                    // descarga directo vía host pump.
+                    request_download_start(mut s)
                 }
             } else {
                 record_effect(mut s, "install", true, "cancelled", t(s, "String_Cancel"))
@@ -1114,6 +1130,88 @@ priv fn webview_command(mut s: State, command: str) {
     )
 }
 
+/// Pide al host que encole la descarga de esta instancia en el
+/// pump global (depots seleccionados en `selected`); el record no
+/// cambia de estado hasta que el snapshot del pump lo diga.
+priv fn request_download_start(mut s: State) {
+    let selected: Vec<str> = []
+    for depot_id in s.selected_depots {
+        selected.push("depot:${depot_id}")
+    }
+    s.host_effects.push(bluestar.gui.dialogs.Effect {
+        kind: "download_start",
+        target: s.record.id.clone(),
+        confirmed: true,
+        ok: false,
+        code: "host_required",
+        message: s.record.name.clone(),
+        value: "",
+        path: s.record.install_path.clone(),
+        checked: false,
+        selected: selected,
+    })
+    record_effect(
+        mut s,
+        "download_start",
+        false,
+        "host_required:download_start",
+        "${t(s, "String_Download")}: ${s.record.name}",
+    )
+}
+
+/// Emite un comando de descarga al host pump y lo registra como
+/// pendiente honesto: el snapshot confirma el resultado.
+priv fn request_download_command(
+    mut s: State,
+    move command: bluestar.gui.downloads.Effect,
+    kind: str,
+    label: str,
+) {
+    s.download_commands.push(move command)
+    record_effect(
+        mut s,
+        kind,
+        false,
+        "host_required:${kind}",
+        "${label}: ${s.record.name}",
+    )
+}
+
+/// Aplica el snapshot del pump para esta instancia (vía AA):
+/// progreso/estado de la tarjeta de descarga y status del record
+/// sin reinicio (Ready al completar todos los depots). Un juego
+/// corriendo (5) no se degrada por un job viejo; `None` limpia el
+/// job cuando el pump ya no lo tiene.
+pub fn apply_download_snapshot(
+    mut s: State,
+    job: Option<bluestar.gui.downloads.JobSnapshot>,
+    instance_status_code: i64,
+    executable_path: Option<str>,
+) {
+    if job is .Some(found) && found.id == s.record.id {
+        s.download_job = .Some(found.clone())
+        if s.record.status_code != 5 || instance_status_code == 2 {
+            s.record.status_code = instance_status_code
+        }
+        if executable_path is .Some(path) && path.trim().len() > 0 {
+            s.record.executable_path = .Some(path.clone())
+        }
+        if s.card is .Some(existing) {
+            let card = existing.clone()
+            card.status_code = s.record.status_code
+            card.status = status(s)
+            card.install_path = s.record.install_path.clone()
+            if s.record.executable_path is .Some(path) {
+                card.executable_path = .Some(path.clone())
+            }
+            s.card = .Some(card)
+        }
+        sync_surfaces_snapshot(mut s)
+    } else if job is .None {
+        s.download_job = .None
+    }
+}
+
 /// Applies one message. Returns the effect recorded by this message
 /// (or a `none` effect for pure navigation) so Home/host can react,
 /// e.g. `back` returns to Library.
@@ -1259,41 +1357,37 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
         .WebViewClose => webview_command(mut s, "close")
         .FindSimilar => host_required(mut s, "find_similar", t(s, "String_SimilarGames"))
         .DownloadStart => {
-            let outcome = s.queue.start(s.record.id, s.record.name)
-            let ok = outcome == .Enqueued || outcome == .Reused
-            if ok && status(s) == .NotInstalled {
-                s.record.status_code = 1
-            }
-            record_effect(
-                mut s,
-                "download_start",
-                ok,
-                "queue:${outcome}",
-                "${t(s, "String_Download")}: ${s.record.name}",
-            )
+            request_download_start(mut s)
         }
         .DownloadPause => {
-            let ok = s.queue.pause(s.record.id)
-            record_effect(mut s, "download_pause", ok, "queue:pause", t(s, "String_Pause"))
+            request_download_command(
+                mut s,
+                .Pause { id: s.record.id.clone() },
+                "download_pause",
+                t(s, "String_Pause"),
+            )
         }
         .DownloadResume => {
-            let ok = s.queue.resume(s.record.id)
-            record_effect(mut s, "download_resume", ok, "queue:resume", t(s, "String_Resume"))
+            request_download_command(
+                mut s,
+                .Resume { id: s.record.id.clone() },
+                "download_resume",
+                t(s, "String_Resume"),
+            )
         }
         .DownloadCancel => {
-            let ok = s.queue.cancel(s.record.id, s.record.updated_at.clone())
-            if ok && status(s) == .Downloading {
-                s.record.status_code = 0
-            }
-            record_effect(mut s, "download_cancel", ok, "queue:cancel", t(s, "String_Cancel"))
+            request_download_command(
+                mut s,
+                .Cancel { id: s.record.id.clone() },
+                "download_cancel",
+                t(s, "String_Cancel"),
+            )
         }
         .DownloadRetry => {
-            let ok = s.queue.retry(s.record.id)
-            record_effect(
+            request_download_command(
                 mut s,
+                .Retry { id: s.record.id.clone() },
                 "download_retry",
-                ok,
-                "queue:retry",
                 t_or(s, "String_RetryDownloadBtn", "Retry"),
             )
         }
@@ -1646,26 +1740,42 @@ priv fn header(mut v: ui.View<Msg>, s: State) {
 }
 
 priv fn download_card(mut v: ui.View<Msg>, s: State) {
-    let job = s.queue.get(s.record.id)
-    if job is .Some(found) {
-        if found.status.is_active() || found.status == .Paused || found.status.can_retry() {
+    // Vía AA: la tarjeta refleja el snapshot del pump, no una cola
+    // local; los botones emiten comandos al host.
+    if s.download_job is .Some(found) {
+        if found.status == .Downloading || found.status == .Queued
+            || found.status == .Paused || found.status.can_retry() {
+            let percent = found.percentage_x10 / 10
+            let tenths = found.percentage_x10 % 10
+            let phase = if found.phase.trim().len() > 0 {
+                found.phase.clone()
+            } else {
+                found.status.name()
+            }
+            let line_detail = if found.error is .Some(error) {
+                error.clone()
+            } else if found.status_message.trim().len() > 0 {
+                found.status_message.clone()
+            } else {
+                phase.clone()
+            }
             v.col("download-card", ui.Box { gap: 6.0 }) { mut v =>
                 v.text(
                     "download-line",
-                    "${found.operation_label()} · ${found.progress_line()}",
+                    "${phase} · ${percent}.${tenths}% · ${line_detail}",
                     v.style(ui.Style {}),
                 )
                 v.row("download-actions", ui.Box { gap: 8.0 }) { mut v =>
-                    if found.can_pause() {
+                    if found.status.can_pause() && !found.is_canceling {
                         v.button("dl-pause", t(s, "String_Pause"), .DownloadPause)
                     }
-                    if found.can_resume() {
+                    if found.status.can_resume() && !found.is_canceling {
                         v.button("dl-resume", t(s, "String_Resume"), .DownloadResume)
                     }
-                    if found.status.can_cancel() {
+                    if found.status.can_cancel() && !found.is_canceling {
                         v.button("dl-cancel", t(s, "String_Cancel"), .DownloadCancel)
                     }
-                    if found.status.can_retry() {
+                    if found.status.can_retry() && !found.is_canceling {
                         v.button(
                             "dl-retry",
                             t_or(s, "String_RetryDownloadBtn", "Retry"),
@@ -2310,21 +2420,59 @@ test "detail launch records a real plan and kill stops the session" {
     assert refused.code == "no_live_session"
 }
 
-test "detail download actions drive the real queue" {
+test "detail download actions emit host pump commands, snapshot settles" {
     let s = fixture_state("en", false)
     s.record.status_code = 0
+    // Start sale como efecto host; el estado no se finge local.
     let started = on(mut s, .DownloadStart)
-    assert started.ok
-    assert status(s) == .Downloading
-    let job = s.queue.get(s.record.id)
-    assert job is .Some(_)
-    let canceled = on(mut s, .DownloadCancel)
-    assert canceled.ok
+    assert !started.ok
+    assert started.code == "host_required:download_start"
     assert status(s) == .NotInstalled
+    assert s.host_effects.len() == 1
+    assert s.host_effects[0].kind == "download_start"
+    assert s.host_effects[0].target == s.record.id
+    // Pause/cancel/retry salen como comandos Downloads al host.
+    let paused = on(mut s, .DownloadPause)
+    assert !paused.ok && paused.code == "host_required:download_pause"
+    let canceled = on(mut s, .DownloadCancel)
+    assert !canceled.ok && canceled.code == "host_required:download_cancel"
     let retried = on(mut s, .DownloadRetry)
-    assert retried.ok
-    let pause_refused = on(mut s, .DownloadPause)
-    assert !pause_refused.ok
+    assert !retried.ok && retried.code == "host_required:download_retry"
+    assert s.download_commands.len() == 3
+    assert s.download_commands[0] == .Pause { id: s.record.id.clone() }
+    assert s.download_commands[1] == .Cancel { id: s.record.id.clone() }
+    assert s.download_commands[2] == .Retry { id: s.record.id.clone() }
+    // El snapshot del pump manda: descargando y luego Ready sin
+    // reinicio, con ejecutable.
+    apply_download_snapshot(mut s, .Some(bluestar.gui.downloads.JobSnapshot {
+        id: s.record.id.clone(),
+        name: s.record.name.clone(),
+        status: .Downloading,
+        phase: "Downloading",
+        percentage_x10: 425,
+    }), 1, .None)
+    assert status(s) == .Downloading
+    assert s.download_job is .Some(_)
+    apply_download_snapshot(mut s, .Some(bluestar.gui.downloads.JobSnapshot {
+        id: s.record.id.clone(),
+        name: s.record.name.clone(),
+        status: .Completed,
+        phase: "Completed",
+        percentage_x10: 1000,
+    }), 2, .Some("/games/fixture/game.exe"))
+    assert status(s) == .Ready
+    assert is_installed(s)
+    assert s.record.executable_path == .Some("/games/fixture/game.exe")
+    // Seed DLC: SmokeAPI guardado abre el diálogo como smoke.
+    s.record.status_code = 0
+    s.record.dlc_unlocker_method = "SmokeAPI"
+    let _ = on(mut s, .PrimaryAction)
+    assert bluestar.gui.dialogs.is_open(s.dialog)
+    assert s.dialog.stack[s.dialog.stack.len() - 1].install.dlc_method == "smoke"
+    let _ = on(mut s, .Dialog(.Close))
+    s.record.dlc_unlocker_method = "CreamAPI"
+    let _ = on(mut s, .PrimaryAction)
+    assert s.dialog.stack[s.dialog.stack.len() - 1].install.dlc_method == "cream"
 }
 
 test "detail Import DLCs gate and mods BLU gate are honest" {
@@ -2519,7 +2667,7 @@ test "detail surfaces export shortcuts and install plan integrate" {
     let shortcuts_open = on(mut s, .CreateShortcuts)
     assert shortcuts_open.ok && s.surfaces.shortcut_open
     let _ = on(mut s, .Surfaces(.CancelShortcuts))
-    // Install completo: plan aplicado al record, cola encolada y
+    // Install completo: plan aplicado al record, plan para el host y
     // estado persistido NotInstalled hasta completar descarga.
     s.record.status_code = 0
     s.record.install_path = ""
@@ -2532,5 +2680,5 @@ test "detail surfaces export shortcuts and install plan integrate" {
     assert s.install_plans.len() == 1
     assert s.record.install_path.contains("/games/")
     assert s.record.status_code == 0
-    assert s.queue.get(s.record.id) is .Some(_)
+    assert s.install_plans[0].install_path == s.record.install_path
 }

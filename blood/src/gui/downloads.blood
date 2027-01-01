@@ -1,0 +1,1823 @@
+/// Pantalla Downloads (frente AA-2): lista de jobs activos, cola en
+/// espera e historial completados/fallidos/cancelados, en la forma
+/// Elm de `bluestar.gui.explore`/`detail` (`draw(mut v, s)` +
+/// `on(mut s, msg) -> Effect`, compuesta por el host con
+/// `View.scope`). Sin IO: el host/pump empuja snapshots con
+/// `Msg.SetSnapshot` y todo lo que el servicio de descargas tiene
+/// que hacer sale como `Effect` estructurado por id
+/// (pause/resume/cancel/retry/pause-all), nunca como éxito fingido:
+/// el estado visible solo cambia cuando llega el próximo snapshot.
+///
+/// Tipos propios desacoplados (`JobSnapshot`, `HistorySnapshot`,
+/// `Snapshot`): esta pantalla no depende del pump ni de la cola; los
+/// conversores `job_snapshot_from_queue` /
+/// `history_snapshot_from_record` / `snapshot_from_queue` son la
+/// única costura con `downloads.queue`/`downloads.history` y el
+/// coordinador puede ignorarlos y mapear desde su servicio.
+///
+/// Secciones: Activas = Downloading + Paused (descargando primero,
+/// orden del snapshot dentro de cada grupo), Cola = Queued en orden
+/// del snapshot con posición 1..n, Historial = jobs terminales del
+/// snapshot seguidos de las entradas de historial cuyo id no duplica
+/// un job terminal (así el pump puede mandar terminales en `jobs`,
+/// en `history`, o en ambos sin duplicar filas). Vacía honesta:
+/// antes del primer snapshot se dice que el host no cargó datos;
+/// con snapshot vacío, `String_NoActiveDownloads` + descripción.
+///
+/// Teclado/gamepad: ↑/↓ mueven la fila con wrap (`GridFocus` 1
+/// columna, `wrap: true`), ←/→ ciclan la acción enfocada de la fila
+/// con wrap, Enter/Confirm activa esa acción, Tab/bumpers
+/// (`JumpForward`/`JumpBack`) saltan de sección con wrap, `P` pausa
+/// todo, Esc/Back sale con `Effect.Back`. Las acciones por job se
+/// validan contra el snapshot con las mismas reglas que
+/// `downloads.queue.JobStatus.can_*`; una acción inválida, un id
+/// desconocido o un comando ya pendiente devuelven `Effect.Notice`
+/// sin emitir comando. Un comando válido queda pendiente (sin
+/// duplicar) hasta el próximo snapshot o un `Msg.CommandResult`.
+///
+/// Strings EN/ES de las tablas portadas (`String_DownloadsTitle`,
+/// `String_NavDownloads`, estados y acciones existentes) con
+/// fallback bilingüe `label(...)` como Explore; las claves que las
+/// tablas no tienen están declaradas como datos en
+/// `missing_i18n_keys()` para que el coordinador las agregue a
+/// `Strings.en/es.xaml` sin tocar este módulo. Colores desde
+/// `GuiTheme` (tema BLU resuelto por el host con `resolve_theme`)
+/// sobre los tokens oscuros clásicos, mismo split que Home/Explore.
+/// Brecha nombrada: `ui.kit.progress_bar` toma ancho fijo en pt, así
+/// que las barras usan 720pt en vez de seguir el ancho de ventana.
+namespace bluestar.gui.downloads
+
+
+/// Estado de un job, espejo de `DownloadJobStatus` (códigos 0..5
+/// del historial persistido) sin depender de `downloads.queue`.
+@derive(Copy, Eq, Show)
+pub enum Status {
+    Queued
+    Downloading
+    Paused
+    Completed
+    Failed
+    Canceled
+}
+
+/// Código persistido del estado (Queued=0 .. Canceled=5).
+pub fn Status.code(status: Status) -> u64 {
+    match status {
+        .Queued => 0
+        .Downloading => 1
+        .Paused => 2
+        .Completed => 3
+        .Failed => 4
+        .Canceled => 5
+    }
+}
+
+/// Estado desde su código persistido; códigos desconocidos son
+/// `None` (el historial los conserva como número, ver
+/// `downloads.history.status_name`).
+pub fn Status.from_code(code: i64) -> Option<Status> {
+    match code {
+        0 => .Some(.Queued)
+        1 => .Some(.Downloading)
+        2 => .Some(.Paused)
+        3 => .Some(.Completed)
+        4 => .Some(.Failed)
+        5 => .Some(.Canceled)
+        _ => .None
+    }
+}
+
+/// Nombre exacto del estado, como en el JSON de historial.
+pub fn Status.name(status: Status) -> str {
+    match status {
+        .Queued => "Queued"
+        .Downloading => "Downloading"
+        .Paused => "Paused"
+        .Completed => "Completed"
+        .Failed => "Failed"
+        .Canceled => "Canceled"
+    }
+}
+
+/// Terminal: ya no ocupa ni espera el slot de descarga.
+pub fn Status.is_terminal(status: Status) -> bool {
+    status is .Completed | .Failed | .Canceled
+}
+
+/// Mismas reglas que `downloads.queue.JobStatus.can_*`: solo un job
+/// descargando pausa, solo uno pausado reanuda, fallido/cancelado
+/// reintenta y en cola/descargando/pausado cancela.
+pub fn Status.can_pause(status: Status) -> bool {
+    status is .Downloading
+}
+
+pub fn Status.can_resume(status: Status) -> bool {
+    status is .Paused
+}
+
+pub fn Status.can_retry(status: Status) -> bool {
+    status is .Failed | .Canceled
+}
+
+pub fn Status.can_cancel(status: Status) -> bool {
+    status is .Queued | .Downloading | .Paused
+}
+
+/// Sección visible de la pantalla, en orden de render/salto.
+@derive(Copy, Eq, Show)
+pub enum Section {
+    Active
+    Queue
+    History
+}
+
+/// Acción por job que la fila ofrece y el teclado puede enfocar.
+@derive(Copy, Eq, Show)
+pub enum JobAction {
+    Pause
+    Resume
+    Cancel
+    Retry
+}
+
+/// Id estable de la acción (logs/coordinador).
+pub fn JobAction.id(action: JobAction) -> str {
+    match action {
+        .Pause => "pause"
+        .Resume => "resume"
+        .Cancel => "cancel"
+        .Retry => "retry"
+    }
+}
+
+/// Snapshot de un job tal como lo ve la pantalla. `id` es el id que
+/// viaja en los `Effect` (instance id en la cola actual);
+/// `percentage_x10` son décimas de porcentaje (425 = 42,5%, se
+/// clampea 0..1000 al mostrar); `phase` es la fase cruda del
+/// proveedor ("Preparing", "Verifying", ...; vacía = sin reportar);
+/// `is_canceling` marca un cancel en vuelo y bloquea acciones.
+@derive(Eq)
+pub struct JobSnapshot {
+    pub id: str = ""
+    pub name: str = ""
+    pub status: Status = .Queued
+    pub phase: str = ""
+    pub percentage_x10: u64 = 0
+    pub downloaded_bytes: u64 = 0
+    pub total_bytes: u64 = 0
+    pub speed_bytes_per_sec: u64 = 0
+    pub eta_seconds: Option<u64> = .None
+    pub status_message: str = ""
+    pub error: Option<str> = .None
+    pub is_canceling: bool = false
+}
+
+/// Entrada de historial (terminal) sin progreso: `id` vacío cuando
+/// el registro persistido no trae instance id; sin id no se ofrece
+/// retry porque no hay comando que mandar.
+@derive(Eq)
+pub struct HistorySnapshot {
+    pub id: str = ""
+    pub name: str = ""
+    pub status: Status = .Completed
+    pub message: str = ""
+    pub timestamp: str = ""
+}
+
+/// Foto completa que el pump empuja. `loaded` distingue "el host
+/// todavía no cargó" de "cargó y no hay nada" al construir el estado
+/// inicial; por `Msg.SetSnapshot` la llegada ya implica cargado.
+@derive(Eq)
+pub struct Snapshot {
+    pub jobs: Vec<JobSnapshot> = []
+    pub history: Vec<HistorySnapshot> = []
+    pub loaded: bool = false
+}
+
+/// Snapshot ya cargado desde listas del host/pump.
+pub fn make_snapshot(
+    jobs: Vec<JobSnapshot>,
+    history: Vec<HistorySnapshot>,
+) -> Snapshot {
+    Snapshot { jobs: jobs.clone(), history: history.clone(), loaded: true }
+}
+
+/// Mensajes de entrada. `SetSnapshot` es el canal del pump (cada
+/// tick de progreso); `Pause`/`Resume`/`Cancel`/`Retry` por id son
+/// los botones de fila; `Nav` es teclado/gamepad ya traducido a
+/// `NavAction`; `CommandResult` es la respuesta del host a un
+/// `Effect` (id vacío = pause-all) y limpia el pendiente.
+pub enum Msg {
+    SetSnapshot { snapshot: Snapshot }
+    SetHistory { history: Vec<HistorySnapshot> }
+    Select(u64)
+    SelectId { id: str }
+    Nav(bluestar.core.bigpicture.NavAction)
+    ActivateFocused
+    Pause { id: str }
+    Resume { id: str }
+    Cancel { id: str }
+    Retry { id: str }
+    PauseAll
+    CommandResult { id: str, ok: bool, message: str }
+    TabFocus
+    Back
+    ToggleLanguage
+    ClearNotice
+}
+
+/// Comandos de salida para el host/pump, por id. `Notice` es un
+/// rechazo honesto (acción inválida, id desconocido, duplicado
+/// pendiente, nada que pausar) que el host puede mostrar como toast;
+/// `Back` pide salir de la pantalla. Nada acá finge que el comando
+/// ya se ejecutó: eso lo confirma el próximo snapshot.
+@derive(Eq)
+pub enum Effect {
+    None
+    Pause { id: str }
+    Resume { id: str }
+    Cancel { id: str }
+    Retry { id: str }
+    PauseAll
+    Notice { message: str }
+    Back
+}
+
+/// Clave i18n que las tablas EN/ES no tienen todavía, con los textos
+/// que este módulo usa como fallback bilingüe mientras tanto.
+@derive(Eq)
+pub struct I18nGap {
+    pub key: str = ""
+    pub en: str = ""
+    pub es: str = ""
+}
+
+/// Claves faltantes usadas por esta pantalla, como datos para que el
+/// coordinador las agregue a `Strings.en.xaml`/`Strings.es.xaml` y
+/// regenere las tablas; al existir, `label(...)` las toma solas.
+pub fn missing_i18n_keys() -> Vec<I18nGap> {
+    [
+        I18nGap {
+            key: "String_DownloadsQueueTitle",
+            en: "Waiting in queue",
+            es: "En espera en la cola",
+        },
+        I18nGap {
+            key: "String_DownloadsHistoryTitle",
+            en: "History",
+            es: "Historial",
+        },
+        I18nGap {
+            key: "String_DownloadsQueueEmpty",
+            en: "Nothing waiting in the queue.",
+            es: "No hay nada esperando en la cola.",
+        },
+        I18nGap {
+            key: "String_DownloadsHistoryEmpty",
+            en: "No completed or failed downloads yet.",
+            es: "Todavía no hay descargas completadas ni fallidas.",
+        },
+        I18nGap {
+            key: "String_DownloadsShortcutsHint",
+            en: "↑↓ row · ←→ action · Enter run · P pause all · Esc back",
+            es: "↑↓ fila · ←→ acción · Enter ejecutar · P pausar todo · Esc volver",
+        },
+        I18nGap {
+            key: "String_DownloadsCanceled",
+            en: "Canceled",
+            es: "Cancelado",
+        },
+        I18nGap {
+            key: "String_DownloadsPending",
+            en: "Pending…",
+            es: "Pendiente…",
+        },
+        I18nGap {
+            key: "String_DownloadsNotLoaded",
+            en: "Downloads not loaded yet",
+            es: "Descargas todavía no cargadas",
+        },
+        I18nGap {
+            key: "String_DownloadsNotLoadedDesc",
+            en: "The host has not sent a download snapshot yet.",
+            es: "El host todavía no envió un snapshot de descargas.",
+        },
+        I18nGap {
+            key: "String_DownloadsQueuePositionFormat",
+            en: "#{0} in queue",
+            es: "#{0} en la cola",
+        },
+        I18nGap {
+            key: "String_DownloadsActionRequestedFormat",
+            en: "{0} requested: {1} — the download service applies it.",
+            es: "{0} solicitado: {1} — lo aplica el servicio de descargas.",
+        },
+        I18nGap {
+            key: "String_DownloadsPauseAllRequested",
+            en: "Pause all requested — the download service applies it.",
+            es: "Pausar todo solicitado — lo aplica el servicio de descargas.",
+        },
+        I18nGap {
+            key: "String_DownloadsUnknownJob",
+            en: "Unknown download",
+            es: "Descarga desconocida",
+        },
+        I18nGap {
+            key: "String_DownloadsInvalidAction",
+            en: "That action is not available for this download.",
+            es: "Esa acción no está disponible para esta descarga.",
+        },
+        I18nGap {
+            key: "String_DownloadsPhaseManifests",
+            en: "Fetching manifests",
+            es: "Obteniendo manifiestos",
+        },
+        I18nGap {
+            key: "String_DownloadsPhaseExtracting",
+            en: "Extracting",
+            es: "Extrayendo",
+        },
+    ]
+}
+
+pub struct State {
+    pub jobs: Vec<JobSnapshot> = []
+    pub history: Vec<HistorySnapshot> = []
+    /// Falso hasta el primer snapshot: la vacía dice "no cargado"
+    /// en vez de inventar una cola vacía.
+    pub loaded: bool = false
+    pub strings: bluestar.i18n.localization.StringTable =
+        bluestar.i18n.localization.StringTable { keys: [], en: [], es: [] }
+    pub language: str = "en"
+    pub theme: bluestar.gui.library.GuiTheme = bluestar.gui.library.resolve_theme(
+        bluestar.storage.default_settings(),
+        false,
+    )
+    /// Fila enfocada sobre la lista aplanada Activas+Cola+Historial.
+    pub focus_index: u64 = 0
+    /// Acción enfocada dentro de la fila (←/→ con wrap).
+    pub action_index: u64 = 0
+    pub notice: str = ""
+    /// Ids con comando emitido y sin confirmar por snapshot.
+    pub pending_ids: Vec<str> = []
+    pub pending_pause_all: bool = false
+}
+
+pub fn default_state() -> State {
+    State {}
+}
+
+/// Estado desde un snapshot + settings: idioma y tema como Home
+/// (`resolve_theme` con gate BLU vía `member`).
+pub fn new_state(
+    snapshot: Snapshot,
+    settings: bluestar.storage.SettingsRecord,
+    member: bool,
+) -> State {
+    with_shell(
+        snapshot,
+        bluestar.i18n.localization.load(),
+        bluestar.i18n.localization.normalize_language(
+            bluestar.storage.settings_language(settings),
+        ),
+        bluestar.gui.library.resolve_theme(settings, member),
+    )
+}
+
+/// Variante para un host que ya tiene tabla/idioma/tema del shell
+/// (los hechos de Home), como `explore.with_shell`.
+pub fn with_shell(
+    snapshot: Snapshot,
+    strings: bluestar.i18n.localization.StringTable,
+    language: str,
+    theme: bluestar.gui.library.GuiTheme,
+) -> State {
+    State {
+        jobs: snapshot.jobs.clone(),
+        history: snapshot.history.clone(),
+        loaded: snapshot.loaded,
+        strings: strings.clone(),
+        language: bluestar.i18n.localization.normalize_language(language),
+        theme: theme.clone(),
+    }
+}
+
+/// Sincroniza strings/idioma/tema desde el shell sin tocar jobs,
+/// foco ni pendientes (patrón `surfaces.sync_shell`).
+pub fn sync_shell(
+    mut s: State,
+    strings: bluestar.i18n.localization.StringTable,
+    language: str,
+    theme: bluestar.gui.library.GuiTheme,
+) {
+    s.strings = strings.clone()
+    s.language = bluestar.i18n.localization.normalize_language(language)
+    s.theme = theme.clone()
+}
+
+/// Costura opcional con la cola pura: un `queue.Job` como snapshot
+/// de pantalla (mismos campos, estado mapeado por código).
+pub fn job_snapshot_from_queue(
+    job: bluestar.downloads.queue.Job,
+) -> JobSnapshot {
+    JobSnapshot {
+        id: job.instance_id.clone(),
+        name: job.name.clone(),
+        status: Status.from_code(job.status.code().to_i64()) ?? .Queued,
+        phase: job.phase.clone(),
+        percentage_x10: job.percentage_x10,
+        downloaded_bytes: job.downloaded_bytes,
+        total_bytes: job.total_bytes,
+        speed_bytes_per_sec: job.speed_bytes_per_sec,
+        eta_seconds: job.eta_seconds,
+        status_message: job.status_message.clone(),
+        error: job.error.clone(),
+        is_canceling: job.is_canceling,
+    }
+}
+
+/// Costura opcional con el historial persistido: un
+/// `history.HistoryRecord` como entrada de pantalla. Un código de
+/// estado desconocido cae a Failed solo para mostrar; el registro
+/// original no se toca.
+pub fn history_snapshot_from_record(
+    record: bluestar.downloads.history.HistoryRecord,
+) -> HistorySnapshot {
+    HistorySnapshot {
+        id: record.instance_id.clone() ?? "",
+        name: record.game_name.clone(),
+        status: Status.from_code(record.status_code) ?? .Failed,
+        message: record.message.clone(),
+        timestamp: record.timestamp.clone(),
+    }
+}
+
+/// Snapshot desde la cola pura completa: jobs + su historial en
+/// memoria (más nuevo primero, como lo mantiene la cola).
+pub fn snapshot_from_queue(
+    queue: bluestar.downloads.queue.Queue,
+) -> Snapshot {
+    let jobs: Vec<JobSnapshot> = []
+    for job in queue.jobs {
+        jobs.push(job_snapshot_from_queue(job))
+    }
+    let history: Vec<HistorySnapshot> = []
+    for entry in queue.history {
+        history.push(HistorySnapshot {
+            id: entry.instance_id.clone(),
+            name: entry.game_name.clone(),
+            status: Status.from_code(entry.status.code().to_i64()) ?? .Failed,
+            message: entry.message.clone(),
+            timestamp: entry.timestamp.clone(),
+        })
+    }
+    make_snapshot(jobs, history)
+}
+
+/// Snapshot desde la cola + el historial persistido en disco
+/// (`download_history.json`), que es el que cruza reinicios.
+pub fn snapshot_from_queue_and_history(
+    queue: bluestar.downloads.queue.Queue,
+    records: Vec<bluestar.downloads.history.HistoryRecord>,
+) -> Snapshot {
+    let jobs: Vec<JobSnapshot> = []
+    for job in queue.jobs {
+        jobs.push(job_snapshot_from_queue(job))
+    }
+    let history: Vec<HistorySnapshot> = []
+    for record in records {
+        history.push(history_snapshot_from_record(record))
+    }
+    make_snapshot(jobs, history)
+}
+
+/// Una fila visible aplanada: job (activas/cola/terminal) o entrada
+/// de historial. `queue_position` es 1..n solo en la cola.
+pub struct Row {
+    pub section: Section = .Active
+    pub job: Option<JobSnapshot> = .None
+    pub history: Option<HistorySnapshot> = .None
+    pub queue_position: u64 = 0
+}
+
+/// Id de la fila ("" en historial sin instance id).
+pub fn Row.id(row: Row) -> str {
+    if row.job is .Some(job) {
+        return job.id.clone()
+    }
+    if row.history is .Some(entry) {
+        return entry.id.clone()
+    }
+    ""
+}
+
+pub fn Row.name(row: Row) -> str {
+    if row.job is .Some(job) {
+        return job.name.clone()
+    }
+    if row.history is .Some(entry) {
+        return entry.name.clone()
+    }
+    ""
+}
+
+pub fn Row.status(row: Row) -> Status {
+    if row.job is .Some(job) {
+        return job.status
+    }
+    if row.history is .Some(entry) {
+        return entry.status
+    }
+    .Queued
+}
+
+/// Acciones que la fila ofrece, en orden de foco ←/→. Sin id no hay
+/// comando posible y un cancel en vuelo bloquea todo.
+pub fn Row.actions(row: Row) -> Vec<JobAction> {
+    let actions: Vec<JobAction> = []
+    if row.id().len() == 0 {
+        return actions
+    }
+    if row.job is .Some(job) && job.is_canceling {
+        return actions
+    }
+    let status = row.status()
+    if status.can_pause() {
+        actions.push(.Pause)
+    }
+    if status.can_resume() {
+        actions.push(.Resume)
+    }
+    if status.can_retry() {
+        actions.push(.Retry)
+    }
+    if status.can_cancel() {
+        actions.push(.Cancel)
+    }
+    move actions
+}
+
+/// Jobs activos: descargando primero, después pausados, orden del
+/// snapshot dentro de cada grupo.
+pub fn active_jobs(s: State) -> Vec<JobSnapshot> {
+    let out: Vec<JobSnapshot> = []
+    for job in s.jobs {
+        if job.status is .Downloading {
+            out.push(job.clone())
+        }
+    }
+    for job in s.jobs {
+        if job.status is .Paused {
+            out.push(job.clone())
+        }
+    }
+    move out
+}
+
+/// Cola en espera en orden del snapshot (posición = índice + 1).
+pub fn queued_jobs(s: State) -> Vec<JobSnapshot> {
+    let out: Vec<JobSnapshot> = []
+    for job in s.jobs {
+        if job.status is .Queued {
+            out.push(job.clone())
+        }
+    }
+    move out
+}
+
+/// Filas de historial: jobs terminales del snapshot y después las
+/// entradas persistidas que no duplican un job terminal por id
+/// (las sin id siempre entran: no hay forma de saber si duplican).
+pub fn history_rows(s: State) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let terminal_ids: Vec<str> = []
+    for job in s.jobs {
+        if job.status.is_terminal() {
+            terminal_ids.push(job.id.clone())
+            out.push(Row { section: .History, job: .Some(job.clone()) })
+        }
+    }
+    for entry in s.history {
+        if entry.id.len() > 0 && terminal_ids.contains(entry.id) {
+            continue
+        }
+        out.push(Row { section: .History, history: .Some(entry.clone()) })
+    }
+    move out
+}
+
+/// Todas las filas visibles en orden Activas, Cola, Historial: la
+/// lista sobre la que vive `focus_index`.
+pub fn rows(s: State) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for job in active_jobs(s) {
+        out.push(Row { section: .Active, job: .Some(job.clone()) })
+    }
+    let queued = queued_jobs(s)
+    for i in 0..queued.len() {
+        out.push(Row {
+            section: .Queue,
+            job: .Some(queued[i].clone()),
+            queue_position: i + 1,
+        })
+    }
+    for row in history_rows(s) {
+        out.push(row.clone())
+    }
+    move out
+}
+
+pub fn active_count(s: State) -> u64 {
+    active_jobs(s).len()
+}
+
+pub fn queued_count(s: State) -> u64 {
+    queued_jobs(s).len()
+}
+
+pub fn history_count(s: State) -> u64 {
+    history_rows(s).len()
+}
+
+/// Sin ninguna fila (con o sin cargar; `s.loaded` distingue).
+pub fn is_empty(s: State) -> bool {
+    rows(s).len() == 0
+}
+
+/// Ids que pause-all pausaría según el snapshot (descargando y sin
+/// cancel en vuelo), por si el coordinador prefiere comandos por id
+/// en vez de `Effect.PauseAll`.
+pub fn pausable_ids(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for job in s.jobs {
+        if job.status.can_pause() && !job.is_canceling {
+            out.push(job.id.clone())
+        }
+    }
+    move out
+}
+
+pub fn has_pausable(s: State) -> bool {
+    pausable_ids(s).len() > 0
+}
+
+/// Velocidad total de lo que está descargando ahora.
+pub fn total_speed_bytes_per_sec(s: State) -> u64 {
+    let total: u64 = 0
+    for job in s.jobs {
+        if job.status is .Downloading {
+            total += job.speed_bytes_per_sec
+        }
+    }
+    total
+}
+
+/// Porcentaje de un job en décimas, clampeado; completado es 100%.
+pub fn percent_x10(job: JobSnapshot) -> u64 {
+    if job.status is .Completed {
+        return 1000
+    }
+    if job.percentage_x10 > 1000 {
+        return 1000
+    }
+    job.percentage_x10
+}
+
+/// Progreso total de activas+cola en décimas: ponderado por bytes
+/// cuando hay tamaños conocidos, promedio de porcentajes si no.
+pub fn total_percent_x10(s: State) -> u64 {
+    let downloaded: u64 = 0
+    let total: u64 = 0
+    let sum: u64 = 0
+    let count: u64 = 0
+    for job in s.jobs {
+        if job.status is .Downloading | .Paused | .Queued {
+            sum += percent_x10(job)
+            count += 1
+            if job.total_bytes > 0 {
+                total += job.total_bytes
+                downloaded += if job.downloaded_bytes > job.total_bytes {
+                    job.total_bytes
+                } else {
+                    job.downloaded_bytes
+                }
+            }
+        }
+    }
+    if count == 0 {
+        return 0
+    }
+    if total > 0 {
+        return downloaded * 1000 / total
+    }
+    sum / count
+}
+
+/// La fila enfocada, clampeada a la lista visible.
+pub fn selected_row(s: State) -> Option<Row> {
+    let all = rows(s)
+    if all.len() == 0 {
+        return .None
+    }
+    let index = if s.focus_index >= all.len() { all.len() - 1 } else { s.focus_index }
+    .Some(all[index].clone())
+}
+
+/// Job por id en el snapshot, si está.
+pub fn find_job(s: State, id: str) -> Option<JobSnapshot> {
+    for job in s.jobs {
+        if job.id == id {
+            return .Some(job.clone())
+        }
+    }
+    .None
+}
+
+priv fn t_or(s: State, key: str, fallback: str) -> str {
+    s.strings.text_or(s.language, key, fallback)
+}
+
+/// Etiqueta localizada con fallback bilingüe para claves que las
+/// tablas no tienen (patrón `explore.label`).
+priv fn label(s: State, key: str, en: str, es: str) -> str {
+    t_or(s, key, if s.language == "es" { es } else { en })
+}
+
+priv fn gap_label(s: State, key: str) -> str {
+    for gap in missing_i18n_keys() {
+        if gap.key == key {
+            return label(s, key, gap.en, gap.es)
+        }
+    }
+    t_or(s, key, key)
+}
+
+/// Nombre localizado del estado.
+pub fn status_label(s: State, status: Status) -> str {
+    match status {
+        .Queued => t_or(s, "String_Queued", "Queued")
+        .Downloading => t_or(s, "String_Downloading", "Downloading...")
+        .Paused => t_or(s, "String_Paused", "Paused")
+        .Completed => t_or(s, "String_Completed", "Completed")
+        .Failed => t_or(s, "String_Failed", "Failed")
+        .Canceled => gap_label(s, "String_DownloadsCanceled")
+    }
+}
+
+/// Nombre localizado de una acción por job.
+pub fn action_label(s: State, action: JobAction) -> str {
+    match action {
+        .Pause => t_or(s, "String_Pause", "Pause")
+        .Resume => t_or(s, "String_Resume", "Resume")
+        .Cancel => t_or(s, "String_Cancel", "Cancel")
+        .Retry => t_or(s, "String_RetryAction", "Retry")
+    }
+}
+
+/// Fase localizada del proveedor; una fase desconocida se muestra
+/// cruda en vez de inventarle nombre.
+pub fn phase_label(s: State, job: JobSnapshot) -> str {
+    if !(job.status is .Downloading) {
+        return ""
+    }
+    match job.phase {
+        "" | "Downloading" => t_or(s, "String_DlStageDownloading", "Downloading")
+        "Initializing" | "Preparing" => {
+            t_or(s, "String_DlPhasePreparing", "Preparing")
+        }
+        "FetchingManifest" | "Manifests" => {
+            gap_label(s, "String_DownloadsPhaseManifests")
+        }
+        "Validating" | "Verifying" => {
+            t_or(s, "String_DlPhaseVerifying", "Verifying")
+        }
+        "Installing" => t_or(s, "String_DlStageInstalling", "Installing")
+        "Extracting" => gap_label(s, "String_DownloadsPhaseExtracting")
+        _ => job.phase.clone()
+    }
+}
+
+priv fn clamp_focus(mut s: State) {
+    let count = rows(s).len()
+    if count == 0 {
+        s.focus_index = 0
+        s.action_index = 0
+        return
+    }
+    if s.focus_index >= count {
+        s.focus_index = count - 1
+    }
+    clamp_action(mut s)
+}
+
+priv fn clamp_action(mut s: State) {
+    if selected_row(s) is .Some(row) {
+        let count = row.actions().len()
+        if count == 0 || s.action_index >= count {
+            s.action_index = 0
+        }
+    } else {
+        s.action_index = 0
+    }
+}
+
+priv fn focus_id(mut s: State, id: str) -> bool {
+    let all = rows(s)
+    for i in 0..all.len() {
+        if all[i].id() == id && id.len() > 0 {
+            s.focus_index = i
+            s.action_index = 0
+            return true
+        }
+    }
+    false
+}
+
+priv fn notice_effect(mut s: State, message: str) -> Effect {
+    s.notice = message.clone()
+    .Notice { message: message.clone() }
+}
+
+/// Valida y emite un comando por id. El job tiene que existir en el
+/// snapshot, salvo retry desde historial (el pump re-encola por id
+/// aunque el job ya no esté en la lista).
+priv fn command(mut s: State, action: JobAction, id: str) -> Effect {
+    if id.len() == 0 {
+        return notice_effect(mut s, gap_label(s, "String_DownloadsUnknownJob"))
+    }
+    if s.pending_ids.contains(id) {
+        return notice_effect(mut s, gap_label(s, "String_DownloadsPending"))
+    }
+    let name = ""
+    let allowed = false
+    if find_job(s, id) is .Some(job) {
+        name = job.name.clone()
+        allowed = !job.is_canceling && match action {
+            .Pause => job.status.can_pause()
+            .Resume => job.status.can_resume()
+            .Cancel => job.status.can_cancel()
+            .Retry => job.status.can_retry()
+        }
+    } else if action is .Retry {
+        for entry in s.history {
+            if entry.id == id {
+                name = entry.name.clone()
+                allowed = entry.status.can_retry()
+            }
+        }
+        if name.len() == 0 {
+            return notice_effect(
+                mut s, gap_label(s, "String_DownloadsUnknownJob"),
+            )
+        }
+    } else {
+        return notice_effect(mut s, gap_label(s, "String_DownloadsUnknownJob"))
+    }
+    if !allowed {
+        return notice_effect(
+            mut s, gap_label(s, "String_DownloadsInvalidAction"),
+        )
+    }
+    s.pending_ids.push(id.clone())
+    let _ = focus_id(mut s, id)
+    s.notice = bluestar.i18n.localization.format(
+        gap_label(s, "String_DownloadsActionRequestedFormat"),
+        [action_label(s, action), name],
+    )
+    match action {
+        .Pause => .Pause { id: id.clone() }
+        .Resume => .Resume { id: id.clone() }
+        .Cancel => .Cancel { id: id.clone() }
+        .Retry => .Retry { id: id.clone() }
+    }
+}
+
+priv fn pause_all(mut s: State) -> Effect {
+    if s.pending_pause_all {
+        return notice_effect(mut s, gap_label(s, "String_DownloadsPending"))
+    }
+    if !has_pausable(s) {
+        return notice_effect(
+            mut s,
+            t_or(s, "String_NoActiveTasks", "No active operations in progress."),
+        )
+    }
+    s.pending_pause_all = true
+    s.notice = gap_label(s, "String_DownloadsPauseAllRequested")
+    .PauseAll
+}
+
+/// Salta a la primera fila de la sección siguiente/anterior con
+/// filas, con wrap entre las tres secciones.
+priv fn jump_section(mut s: State, forward: bool) {
+    let all = rows(s)
+    if all.len() == 0 {
+        return
+    }
+    let current = if selected_row(s) is .Some(row) { row.section } else { Section.Active }
+    let order: Vec<Section> = [.Active, .Queue, .History]
+    let at: u64 = 0
+    for i in 0..order.len() {
+        if order[i] == current {
+            at = i
+        }
+    }
+    for step in 1..4 {
+        let next = if forward {
+            order[(at + step) % 3]
+        } else {
+            order[(at + 3 - step % 3) % 3]
+        }
+        for i in 0..all.len() {
+            if all[i].section == next {
+                s.focus_index = i
+                s.action_index = 0
+                return
+            }
+        }
+    }
+}
+
+priv fn move_row(mut s: State, action: bluestar.core.bigpicture.NavAction) {
+    let count = rows(s).len()
+    if count == 0 {
+        return
+    }
+    let focus = bluestar.core.bigpicture.GridFocus {
+        index: s.focus_index,
+        columns: 1,
+        count: count,
+        wrap: true,
+    }
+    s.focus_index = focus.apply(action).index
+    s.action_index = 0
+}
+
+priv fn move_action(mut s: State, forward: bool) {
+    if selected_row(s) is .Some(row) {
+        let count = row.actions().len()
+        if count == 0 {
+            return
+        }
+        s.action_index = if forward {
+            (s.action_index + 1) % count
+        } else if s.action_index == 0 {
+            count - 1
+        } else {
+            s.action_index - 1
+        }
+    }
+}
+
+priv fn activate_focused(mut s: State) -> Effect {
+    if selected_row(s) is .Some(row) {
+        let actions = row.actions()
+        if actions.len() == 0 {
+            return notice_effect(
+                mut s, gap_label(s, "String_DownloadsInvalidAction"),
+            )
+        }
+        let index = if s.action_index >= actions.len() { 0 } else { s.action_index }
+        return command(mut s, actions[index], row.id())
+    }
+    notice_effect(
+        mut s,
+        t_or(s, "String_NoActiveDownloads", "No active downloads"),
+    )
+}
+
+/// Aplica un mensaje. Sin IO: snapshot/foco/pendientes son estado
+/// puro y el trabajo del servicio sale como `Effect`.
+pub fn on(mut s: State, move msg: Msg) -> Effect {
+    match msg {
+        .SetSnapshot { snapshot } => {
+            // El foco sigue al mismo id si la fila sobrevive al tick.
+            let focused = if selected_row(s) is .Some(row) {
+                row.id()
+            } else {
+                ""
+            }
+            s.jobs = snapshot.jobs.clone()
+            s.history = snapshot.history.clone()
+            s.loaded = true
+            // El pump ya respondió: los pendientes se confirman o
+            // desaparecen con la foto nueva.
+            s.pending_ids = []
+            s.pending_pause_all = false
+            if focused.len() == 0 || !focus_id(mut s, focused) {
+                clamp_focus(mut s)
+            }
+            .None
+        }
+        .SetHistory { history } => {
+            s.history = history.clone()
+            clamp_focus(mut s)
+            .None
+        }
+        .Select(index) => {
+            s.focus_index = index
+            s.action_index = 0
+            clamp_focus(mut s)
+            .None
+        }
+        .SelectId { id } => {
+            let _ = focus_id(mut s, id)
+            .None
+        }
+        .Nav(action) => {
+            match action {
+                .MoveUp | .MoveDown => move_row(mut s, action)
+                .MoveLeft => move_action(mut s, false)
+                .MoveRight => move_action(mut s, true)
+                .Confirm => return activate_focused(mut s)
+                .Back => return .Back
+                .JumpForward => jump_section(mut s, true)
+                .JumpBack => jump_section(mut s, false)
+                .None => {}
+            }
+            .None
+        }
+        .ActivateFocused => activate_focused(mut s)
+        .Pause { id } => command(mut s, .Pause, id)
+        .Resume { id } => command(mut s, .Resume, id)
+        .Cancel { id } => command(mut s, .Cancel, id)
+        .Retry { id } => command(mut s, .Retry, id)
+        .PauseAll => pause_all(mut s)
+        .CommandResult { id, ok, message } => {
+            if id.len() == 0 {
+                s.pending_pause_all = false
+            } else {
+                let kept: Vec<str> = []
+                for pending in s.pending_ids {
+                    if pending != id {
+                        kept.push(pending.clone())
+                    }
+                }
+                s.pending_ids = kept
+            }
+            if message.len() > 0 {
+                s.notice = message.clone()
+            }
+            if ok {
+                .None
+            } else {
+                .Notice { message: s.notice.clone() }
+            }
+        }
+        .TabFocus => {
+            jump_section(mut s, true)
+            .None
+        }
+        .Back => .Back
+        .ToggleLanguage => {
+            s.language = if s.language == "es" { "en" } else { "es" }
+            .None
+        }
+        .ClearNotice => {
+            s.notice = ""
+            .None
+        }
+    }
+}
+
+/// Paleta: colores del estilo `GuiTheme` (BLU) sobre los tokens
+/// oscuros clásicos de `Colors.xaml`, mismo split que Explore/Home.
+priv struct Palette {
+    bg: ui.Color
+    surface: ui.Color
+    elevated: ui.Color
+    accent: ui.Color
+    border: ui.Color
+    text: ui.Color
+    secondary_text: ui.Color
+    muted: ui.Color
+    success: ui.Color
+    warning: ui.Color
+    danger: ui.Color
+}
+
+priv fn hex(value: str) -> ui.Color {
+    bluestar.gui.library.parse_hex_color(value)
+}
+
+priv fn palette(s: State) -> Palette {
+    Palette {
+        bg: hex(s.theme.background),
+        surface: hex(s.theme.surface),
+        elevated: hex("#24242E"),
+        accent: hex(s.theme.primary),
+        border: hex("#262630"),
+        text: hex("#FAFAFA"),
+        secondary_text: hex("#A1A1AA"),
+        muted: hex("#8E8E9E"),
+        success: hex("#10B981"),
+        warning: hex("#F59E0B"),
+        danger: hex("#EF4444"),
+    }
+}
+
+priv fn theme_colors(s: State) -> ui.Theme {
+    let base = ui.Theme.dark()
+    let p = palette(s)
+    ui.Theme {
+        bg: p.bg,
+        surface: p.surface,
+        accent: p.accent,
+        border: p.border,
+        muted: p.muted,
+        ..base
+    }
+}
+
+priv fn status_tone(status: Status) -> ui.kit.BadgeTone {
+    match status {
+        .Downloading => .Accent
+        .Queued => .Neutral
+        .Paused => .Warn
+        .Completed => .Ok
+        .Failed => .Danger
+        .Canceled => .Neutral
+    }
+}
+
+priv fn percent_text(x10: u64) -> str {
+    "${x10 / 10}.${x10 % 10}%"
+}
+
+/// Línea de detalle de un job: tamaño, velocidad y ETA cuando
+/// aplican, fase/mensaje/error. Lo desconocido se dice con "—" en
+/// vez de inventar un número.
+priv fn job_meta(s: State, row: Row, job: JobSnapshot) -> str {
+    let parts: Vec<str> = []
+    if row.section is .Queue {
+        parts.push(bluestar.i18n.localization.format(
+            gap_label(s, "String_DownloadsQueuePositionFormat"),
+            ["${row.queue_position}"],
+        ))
+    }
+    if job.total_bytes > 0 {
+        parts.push(
+            "${bluestar.downloads.queue.format_bytes(job.downloaded_bytes)} / ${bluestar.downloads.queue.format_bytes(job.total_bytes)}",
+        )
+    } else if job.downloaded_bytes > 0 {
+        parts.push(bluestar.downloads.queue.format_bytes(job.downloaded_bytes))
+    }
+    if job.status is .Downloading {
+        let phase = phase_label(s, job)
+        if phase.len() > 0 {
+            parts.push(phase)
+        }
+        parts.push(
+            "${t_or(s, "String_DownloadSpeed", "Download Speed")}: ${bluestar.downloads.queue.format_speed(job.speed_bytes_per_sec)}",
+        )
+        parts.push(bluestar.i18n.localization.format(
+            label(s, "String_EtaLabel", "ETA: {0}", "Tiempo restante: {0}"),
+            [bluestar.downloads.queue.format_eta(job.eta_seconds)],
+        ))
+    }
+    if job.is_canceling {
+        parts.push(t_or(s, "String_Canceling", "Canceling..."))
+    }
+    if job.error is .Some(error) && error.len() > 0 {
+        parts.push(error.clone())
+    } else if job.status_message.len() > 0 {
+        parts.push(job.status_message.clone())
+    }
+    std.text.join(parts, " · ")
+}
+
+priv fn history_meta(entry: HistorySnapshot) -> str {
+    let parts: Vec<str> = []
+    if entry.timestamp.len() > 0 {
+        parts.push(entry.timestamp.clone())
+    }
+    if entry.message.len() > 0 {
+        parts.push(entry.message.clone())
+    }
+    std.text.join(parts, " · ")
+}
+
+priv fn action_msg(action: JobAction, id: str) -> Msg {
+    match action {
+        .Pause => .Pause { id: id.clone() }
+        .Resume => .Resume { id: id.clone() }
+        .Cancel => .Cancel { id: id.clone() }
+        .Retry => .Retry { id: id.clone() }
+    }
+}
+
+priv fn row_view(
+    mut v: ui.View<Msg>,
+    s: State,
+    index: u64,
+    row: Row,
+    focused: bool,
+) {
+    let p = palette(s)
+    let card_style = v.style(ui.Style {
+        radius: s.theme.radius,
+        bg: .Some(p.surface),
+        border_w: if focused { 2.0 } else { 1.0 },
+        border: .Some(if focused { p.accent } else { p.border }),
+        pad: ui.Insets.all(if s.theme.compact { 8.0 } else { 12.0 }),
+    })
+    v.col("row-${index}", ui.Box { gap: 6.0, style: card_style }) { mut v =>
+        v.on_click(.Select(index))
+        v.row("row-head-${index}", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text(
+                "name-${index}",
+                row.name(),
+                v.style(ui.Style {
+                    font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD),
+                    color: .Some(p.text),
+                }),
+            )
+            ui.kit.badge(
+                mut v,
+                "status-${index}",
+                status_label(s, row.status()),
+                status_tone(row.status()),
+                .Dark,
+            )
+            v.space()
+            if row.job is .Some(job) && !(row.section is .History) {
+                v.text(
+                    "pct-${index}",
+                    percent_text(percent_x10(job)),
+                    v.style(ui.Style {
+                        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+                        color: .Some(p.secondary_text),
+                    }),
+                )
+            }
+            if s.pending_ids.contains(row.id()) && row.id().len() > 0 {
+                v.text(
+                    "pending-${index}",
+                    gap_label(s, "String_DownloadsPending"),
+                    v.style(ui.Style { color: .Some(p.warning) }),
+                )
+            }
+        }
+        if row.job is .Some(job) {
+            if !(row.section is .History) {
+                ui.kit.progress_bar(
+                    mut v,
+                    "bar-${index}",
+                    (percent_x10(job).to_f64() / 1000.0).to_f32(),
+                    720.0,
+                    .Dark,
+                )
+            }
+            let meta = job_meta(s, row, job)
+            if meta.len() > 0 {
+                v.text(
+                    "meta-${index}",
+                    meta,
+                    v.style(ui.Style { color: .Some(p.muted) }),
+                )
+            }
+        }
+        if row.history is .Some(entry) {
+            let meta = history_meta(entry)
+            if meta.len() > 0 {
+                v.text(
+                    "meta-${index}",
+                    meta,
+                    v.style(ui.Style { color: .Some(p.muted) }),
+                )
+            }
+        }
+        let actions = row.actions()
+        if actions.len() > 0 {
+            v.row("actions-${index}", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                for a in 0..actions.len() {
+                    let mark = if focused && a == s.action_index { "› " } else { "" }
+                    v.button(
+                        "action-${index}-${actions[a].id()}",
+                        "${mark}${action_label(s, actions[a])}",
+                        action_msg(actions[a], row.id()),
+                    )
+                }
+            }
+        }
+    }
+}
+
+priv fn section_view(
+    mut v: ui.View<Msg>,
+    s: State,
+    section: Section,
+    all: Vec<Row>,
+) {
+    let p = palette(s)
+    let title = match section {
+        .Active => label(
+            s, "String_BigPictureSectionDownloads",
+            "Active Downloads", "Descargas activas",
+        )
+        .Queue => gap_label(s, "String_DownloadsQueueTitle")
+        .History => gap_label(s, "String_DownloadsHistoryTitle")
+    }
+    let count: u64 = 0
+    for row in all {
+        if row.section == section {
+            count += 1
+        }
+    }
+    let section_id = match section {
+        .Active => "section-active"
+        .Queue => "section-queue"
+        .History => "section-history"
+    }
+    v.col(section_id, ui.Box { gap: 8.0 }) { mut v =>
+        v.text(
+            "${section_id}-title",
+            "${title} (${count})",
+            v.style(ui.Style {
+                font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD),
+                color: .Some(p.text),
+            }),
+        )
+        if count == 0 {
+            let empty = match section {
+                .Active => t_or(
+                    s, "String_NoActiveDownloads", "No active downloads",
+                )
+                .Queue => gap_label(s, "String_DownloadsQueueEmpty")
+                .History => gap_label(s, "String_DownloadsHistoryEmpty")
+            }
+            v.text(
+                "${section_id}-empty",
+                empty,
+                v.style(ui.Style { color: .Some(p.muted) }),
+            )
+        }
+        for i in 0..all.len() {
+            if all[i].section == section {
+                row_view(mut v, s, i, all[i], i == s.focus_index)
+            }
+        }
+    }
+}
+
+priv fn empty_card(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s)
+    let card_style = v.style(ui.Style {
+        radius: 12.0,
+        bg: .Some(p.surface),
+        border_w: 1.0,
+        border: .Some(p.border),
+        pad: ui.Insets.all(24.0),
+    })
+    v.col("empty", ui.Box { gap: 6.0, style: card_style }) { mut v =>
+        if !s.loaded {
+            v.text(
+                "empty-title",
+                gap_label(s, "String_DownloadsNotLoaded"),
+                v.style(ui.Style {
+                    font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD),
+                    color: .Some(p.text),
+                }),
+            )
+            v.text(
+                "empty-desc",
+                gap_label(s, "String_DownloadsNotLoadedDesc"),
+                v.style(ui.Style { color: .Some(p.secondary_text) }),
+            )
+        } else {
+            v.text(
+                "empty-title",
+                t_or(s, "String_NoActiveDownloads", "No active downloads"),
+                v.style(ui.Style {
+                    font: ui.Font.sized(18.0, ui.FACE_SEMIBOLD),
+                    color: .Some(p.text),
+                }),
+            )
+            v.text(
+                "empty-desc",
+                t_or(
+                    s,
+                    "String_NoActiveDownloadsDesc",
+                    "Downloads started from the Explore catalog or your instances library will appear here.",
+                ),
+                v.style(ui.Style { color: .Some(p.secondary_text) }),
+            )
+        }
+    }
+}
+
+priv fn summary(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s)
+    v.col("summary", ui.Box { gap: 6.0 }) { mut v =>
+        v.row("summary-head", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.text(
+                "summary-total-label",
+                t_or(s, "String_TotalProgress", "Total Progress"),
+                v.style(ui.Style {
+                    font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD),
+                    color: .Some(p.text),
+                }),
+            )
+            v.text(
+                "summary-total-pct",
+                percent_text(total_percent_x10(s)),
+                v.style(ui.Style { color: .Some(p.secondary_text) }),
+            )
+            v.text(
+                "summary-speed",
+                "${t_or(s, "String_DownloadSpeed", "Download Speed")}: ${bluestar.downloads.queue.format_speed(total_speed_bytes_per_sec(s))}",
+                v.style(ui.Style { color: .Some(p.muted) }),
+            )
+            v.space()
+            if has_pausable(s) {
+                v.button(
+                    "pause-all",
+                    t_or(s, "String_PauseAllDownloadsBtn", "Pause all"),
+                    .PauseAll,
+                )
+            }
+            if s.pending_pause_all {
+                v.text(
+                    "pause-all-pending",
+                    gap_label(s, "String_DownloadsPending"),
+                    v.style(ui.Style { color: .Some(p.warning) }),
+                )
+            }
+        }
+        ui.kit.progress_bar(
+            mut v,
+            "summary-bar",
+            (total_percent_x10(s).to_f64() / 1000.0).to_f32(),
+            720.0,
+            .Dark,
+        )
+    }
+}
+
+/// Pantalla Downloads: header (título/subtítulo de las tablas +
+/// atajos), resumen con progreso total/velocidad/pause-all y las
+/// tres secciones con scroll sobre el fondo del tema. Teclas como
+/// en el header del módulo; el host puede registrar las suyas y
+/// mandar `Msg.Nav` (gamepad) en vez de usar estas.
+pub fn draw(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s)
+    let theme = theme_colors(s)
+    v.key(ui.KeyIn.Up, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowUp.action()))
+    v.key(ui.KeyIn.Down, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowDown.action()))
+    v.key(ui.KeyIn.Left, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowLeft.action()))
+    v.key(ui.KeyIn.Right, ui.Mods {}, .Nav(bluestar.core.bigpicture.Input.ArrowRight.action()))
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .ActivateFocused)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
+    v.key(ui.KeyIn.Tab, ui.Mods {}, .TabFocus)
+    v.key(ui.KeyIn.Char { ch: 112 }, ui.Mods {}, .PauseAll)
+    v.col(
+        "downloads",
+        ui.Box {
+            h: .Fill,
+            gap: 14.0,
+            style: v.style(ui.Style { bg: .Some(theme.bg), pad: ui.Insets.all(24.0) }),
+        },
+    ) { mut v =>
+        v.row("downloads-header", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.col("downloads-titles", ui.Box { gap: 4.0 }) { mut v =>
+                v.text(
+                    "title",
+                    "↓ ${t_or(s, "String_DownloadsTitle", "Downloads")}",
+                    v.style(ui.Style {
+                        font: ui.Font.sized(26.0, ui.FACE_SEMIBOLD),
+                        color: .Some(p.text),
+                    }),
+                )
+                v.text(
+                    "subtitle",
+                    t_or(
+                        s,
+                        "String_DownloadsSubtitle",
+                        "Active queue, speed and storage.",
+                    ),
+                    v.style(ui.Style { color: .Some(p.secondary_text) }),
+                )
+            }
+            v.space()
+            v.text(
+                "shortcuts",
+                gap_label(s, "String_DownloadsShortcutsHint"),
+                v.style(ui.Style { color: .Some(p.muted) }),
+            )
+            v.button(
+                "language",
+                bluestar.i18n.localization.display_name(s.language),
+                .ToggleLanguage,
+            )
+        }
+        if is_empty(s) {
+            empty_card(mut v, s)
+        } else {
+            summary(mut v, s)
+            let all = rows(s)
+            v.scroll("downloads-scroll", ui.Box { h: .Fill }) { mut v =>
+                v.col("sections", ui.Box { gap: 18.0 }) { mut v =>
+                    section_view(mut v, s, .Active, all)
+                    section_view(mut v, s, .Queue, all)
+                    section_view(mut v, s, .History, all)
+                }
+            }
+        }
+        if s.notice.len() > 0 {
+            v.text(
+                "notice",
+                s.notice,
+                v.style(ui.Style { color: .Some(p.accent) }),
+            )
+        }
+    }
+}
+
+/// Snapshot demo/test: uno descargando, uno pausado, dos en cola y
+/// historial completado/fallido (el fallido sin job, para retry
+/// desde historial).
+pub fn fixture_snapshot() -> Snapshot {
+    make_snapshot(
+        [
+            JobSnapshot {
+                id: "inst-hades",
+                name: "Hades",
+                status: .Downloading,
+                phase: "Downloading",
+                percentage_x10: 425,
+                downloaded_bytes: 4250000000,
+                total_bytes: 10000000000,
+                speed_bytes_per_sec: 12500000,
+                eta_seconds: .Some(460),
+            },
+            JobSnapshot {
+                id: "inst-nandu",
+                name: "Ñandú Épico",
+                status: .Paused,
+                percentage_x10: 100,
+                downloaded_bytes: 1000000000,
+                total_bytes: 10000000000,
+            },
+            JobSnapshot {
+                id: "inst-quest",
+                name: "Free Quest",
+                status: .Queued,
+            },
+            JobSnapshot {
+                id: "inst-nights",
+                name: "Nsfw Drm Nights",
+                status: .Queued,
+            },
+        ],
+        [
+            HistorySnapshot {
+                id: "inst-done",
+                name: "Done Game",
+                status: .Completed,
+                message: "Download completed.",
+                timestamp: "2026-12-30T10:15:30-03:00",
+            },
+            HistorySnapshot {
+                id: "inst-broke",
+                name: "Broke Game",
+                status: .Failed,
+                message: "CDN timeout",
+                timestamp: "2026-12-29T09:00:00-03:00",
+            },
+        ],
+    )
+}
+
+/// Estado demo/test sobre el fixture con settings por defecto.
+pub fn fixture_state(language: str) -> State {
+    let settings = bluestar.storage.default_settings()
+    settings.language = .Some(language.clone())
+    new_state(fixture_snapshot(), settings, false)
+}
+
+priv fn opened(s: State, mut shell: ui.FakeShell) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(256, 1180.0, 760.0)
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_entry)
+    w
+}
+
+priv fn draw_entry(s: State, mut v: ui.View<Msg>) {
+    v.col("root", ui.Box { h: .Fill }) { mut v =>
+        draw(mut v, s)
+    }
+}
+
+test "downloads sections order counts and totals" {
+    let s = fixture_state("en")
+    assert s.loaded
+    assert active_count(s) == 2 && queued_count(s) == 2 && history_count(s) == 2
+    let all = rows(s)
+    assert all.len() == 6
+    assert all[0].name() == "Hades" && all[0].section is .Active
+    assert all[1].name() == "Ñandú Épico" && all[1].status() is .Paused
+    assert all[2].name() == "Free Quest" && all[2].queue_position == 1
+    assert all[3].queue_position == 2
+    assert all[4].name() == "Done Game" && all[4].section is .History
+    assert all[5].name() == "Broke Game" && all[5].status() is .Failed
+    assert total_speed_bytes_per_sec(s) == 12500000
+    assert pausable_ids(s) == ["inst-hades"]
+    // Byte-weighted: (4.25+1+0+0)GB of (10+10+0+0)GB.
+    assert total_percent_x10(s) == 262
+    assert percent_x10(JobSnapshot { percentage_x10: 1500 }) == 1000
+    // A terminal job duplicated in history renders once.
+    let dup = fixture_state("en")
+    let snapshot = fixture_snapshot()
+    snapshot.jobs.push(JobSnapshot {
+        id: "inst-done", name: "Done Game", status: .Completed,
+    })
+    let _ = on(mut dup, .SetSnapshot { snapshot: snapshot })
+    assert history_count(dup) == 2
+    assert rows(dup)[4].name() == "Done Game"
+}
+
+test "downloads actions validate emit effects and dedupe pending" {
+    let s = fixture_state("es")
+    let pause = on(mut s, .Pause { id: "inst-hades" })
+    assert pause == .Pause { id: "inst-hades" }
+    assert s.pending_ids.contains("inst-hades")
+    assert s.notice.contains("lo aplica el servicio de descargas")
+    // Same command again while pending: notice, no duplicate.
+    match on(mut s, .Pause { id: "inst-hades" }) {
+        .Notice { message } => assert message.len() > 0
+        _ => assert false
+    }
+    // Invalid for the status: queued cannot pause, paused cannot pause.
+    match on(mut s, .Pause { id: "inst-quest" }) {
+        .Notice { .. } => {}
+        _ => assert false
+    }
+    assert on(mut s, .Resume { id: "inst-nandu" }) == .Resume { id: "inst-nandu" }
+    assert on(mut s, .Cancel { id: "inst-quest" }) == .Cancel { id: "inst-quest" }
+    // Retry from history without a live job.
+    assert on(mut s, .Retry { id: "inst-broke" }) == .Retry { id: "inst-broke" }
+    // Completed cannot retry; unknown id is a notice.
+    match on(mut s, .Retry { id: "inst-done" }) {
+        .Notice { .. } => {}
+        _ => assert false
+    }
+    match on(mut s, .Cancel { id: "inst-nope" }) {
+        .Notice { .. } => {}
+        _ => assert false
+    }
+    // Host answer clears the pending flag; failure surfaces notice.
+    let _ = on(mut s, .CommandResult { id: "inst-hades", ok: true, message: "" })
+    assert !s.pending_ids.contains("inst-hades")
+    match on(mut s, .CommandResult { id: "inst-nandu", ok: false, message: "pump busy" }) {
+        .Notice { message } => assert message == "pump busy"
+        _ => assert false
+    }
+    assert !s.pending_ids.contains("inst-nandu")
+}
+
+test "downloads pause all needs a pausable job" {
+    let s = fixture_state("en")
+    assert on(mut s, .PauseAll) == .PauseAll
+    assert s.pending_pause_all
+    match on(mut s, .PauseAll) {
+        .Notice { .. } => {}
+        _ => assert false
+    }
+    let empty = fixture_state("en")
+    let _ = on(mut empty, .SetSnapshot { snapshot: make_snapshot([], []) })
+    assert empty.loaded && is_empty(empty)
+    match on(mut empty, .PauseAll) {
+        .Notice { message } => assert message.len() > 0
+        _ => assert false
+    }
+    assert !empty.pending_pause_all
+}
+
+test "downloads focus wraps rows actions and sections" {
+    let s = fixture_state("en")
+    assert selected_row(s) is .Some(row) && row.name() == "Hades"
+    // Up from the first row wraps to the last history row.
+    let _ = on(mut s, .Nav(.MoveUp))
+    assert s.focus_index == 5
+    let _ = on(mut s, .Nav(.MoveDown))
+    assert s.focus_index == 0
+    // Left/right cycle the focused row's actions with wrap:
+    // Hades offers Pause, Cancel.
+    assert selected_row(s) is .Some(row) && row.actions().len() == 2
+    let _ = on(mut s, .Nav(.MoveRight))
+    assert s.action_index == 1
+    let _ = on(mut s, .Nav(.MoveRight))
+    assert s.action_index == 0
+    let _ = on(mut s, .Nav(.MoveLeft))
+    assert s.action_index == 1
+    // Confirm runs the focused action (Cancel here).
+    assert on(mut s, .Nav(.Confirm)) == .Cancel { id: "inst-hades" }
+    // Tab jumps sections with wrap: Active -> Queue -> History -> Active.
+    let _ = on(mut s, .TabFocus)
+    assert selected_row(s) is .Some(row) && row.section is .Queue
+    let _ = on(mut s, .Nav(.JumpForward))
+    assert selected_row(s) is .Some(row) && row.section is .History
+    let _ = on(mut s, .Nav(.JumpForward))
+    assert selected_row(s) is .Some(row) && row.section is .Active
+    let _ = on(mut s, .Nav(.JumpBack))
+    assert selected_row(s) is .Some(row) && row.section is .History
+    assert on(mut s, .Nav(.Back)) == .Back
+    assert on(mut s, .Back) == .Back
+}
+
+test "downloads snapshot preserves focus and clears pending" {
+    let s = fixture_state("en")
+    let _ = on(mut s, .SelectId { id: "inst-quest" })
+    assert s.focus_index == 2
+    let _ = on(mut s, .PauseAll)
+    assert s.pending_pause_all
+    // Next tick: Hades finished, focus stays on Free Quest by id.
+    let snapshot = fixture_snapshot()
+    snapshot.jobs[0].status = .Completed
+    snapshot.jobs[0].percentage_x10 = 1000
+    let _ = on(mut s, .SetSnapshot { snapshot: snapshot })
+    assert !s.pending_pause_all && s.pending_ids.len() == 0
+    assert selected_row(s) is .Some(row) && row.name() == "Free Quest"
+    assert active_count(s) == 1 && history_count(s) == 3
+    // Everything gone: focus clamps to the honest empty state.
+    let _ = on(mut s, .SetSnapshot { snapshot: make_snapshot([], []) })
+    assert s.focus_index == 0 && selected_row(s) is .None
+    match on(mut s, .ActivateFocused) {
+        .Notice { .. } => {}
+        _ => assert false
+    }
+}
+
+test "downloads renders spanish sections and honest empty states" {
+    let s = fixture_state("es")
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    assert w.a11y.speak(
+        ui.key("root").child("downloads").child("downloads-header")
+            .child("downloads-titles").child("title"),
+    ).contains("Descargas")
+    assert w.a11y.speak(
+        ui.key("root").child("downloads").child("downloads-scroll")
+            .child("sections").child("section-active")
+            .child("row-0").child("row-head-0").child("name-0"),
+    ).contains("Hades")
+    assert w.slab.v.decl.len() > 40
+    // Not loaded yet: says so instead of faking an empty queue.
+    let fresh = default_state()
+    fresh.strings = bluestar.i18n.localization.load()
+    fresh.language = "es"
+    assert !fresh.loaded && is_empty(fresh)
+    let shell2 = ui.FakeShell {}
+    let w2 = opened(fresh, mut shell2)
+    assert w2.a11y.speak(
+        ui.key("root").child("downloads").child("empty").child("empty-title"),
+    ).contains("no cargadas")
+    // Loaded and empty: the table's empty copy.
+    let _ = on(mut fresh, .SetSnapshot { snapshot: make_snapshot([], []) })
+    let shell3 = ui.FakeShell {}
+    let w3 = opened(fresh, mut shell3)
+    assert w3.a11y.speak(
+        ui.key("root").child("downloads").child("empty").child("empty-title"),
+    ).contains("No hay descargas activas")
+}
+
+test "downloads conversions and status codes round trip" {
+    assert Status.from_code(0) == .Some(.Queued)
+    assert Status.from_code(5) == .Some(.Canceled)
+    assert Status.from_code(9) is .None
+    assert Status.Failed.code() == 4 && Status.Failed.name() == "Failed"
+    let queue = bluestar.downloads.queue.Queue.new()
+    let _ = queue.start("inst-a", "Game A")
+    assert queue.take_next() == .Some("inst-a")
+    let _ = queue.apply_progress("inst-a", bluestar.downloads.queue.Progress {
+        total_bytes: 2000,
+        downloaded_bytes: 500,
+        percentage_x10: 250,
+        current_file: .None,
+        speed_bytes_per_sec: 100,
+        eta_seconds: .Some(15),
+        phase: "Downloading",
+    })
+    let snapshot = snapshot_from_queue(queue)
+    assert snapshot.loaded && snapshot.jobs.len() == 1
+    assert snapshot.jobs[0].id == "inst-a"
+    assert snapshot.jobs[0].status is .Downloading
+    assert snapshot.jobs[0].percentage_x10 == 250
+    let record = bluestar.downloads.history.HistoryRecord {
+        game_name: "Old Game",
+        status_code: 4,
+        message: "boom",
+        timestamp: "2026-12-29T09:00:00-03:00",
+        instance_id: .Some("inst-old"),
+    }
+    let entry = history_snapshot_from_record(record)
+    assert entry.id == "inst-old" && entry.status is .Failed
+    let merged = snapshot_from_queue_and_history(queue, [record])
+    assert merged.history.len() == 1 && merged.history[0].name == "Old Game"
+    // Missing i18n keys are data with both languages filled.
+    let gaps = missing_i18n_keys()
+    assert gaps.len() >= 10
+    for gap in gaps {
+        assert gap.key.starts_with("String_Downloads")
+        assert gap.en.len() > 0 && gap.es.len() > 0
+    }
+}

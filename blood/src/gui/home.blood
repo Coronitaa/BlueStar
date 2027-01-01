@@ -55,7 +55,7 @@
 namespace bluestar.gui.home
 
 
-@derive(Copy, Eq, Show) pub enum Screen { Home, Explore, Library, Detail, Settings }
+@derive(Copy, Eq, Show) pub enum Screen { Home, Explore, Library, Detail, Downloads, Settings }
 
 /// Keyboard focus zone, cycled with Tab.
 @derive(Copy, Eq, Show) pub enum Zone { Grid, Search, Controls }
@@ -74,11 +74,16 @@ pub enum Msg {
     ShowHome
     ShowExplore
     ShowLibrary
+    ShowDownloads
     ShowSettings
     Settings(bluestar.gui.settings.Msg)
     Explore(bluestar.gui.explore.Msg)
     OpenDetail
     Detail(bluestar.gui.detail.Msg)
+    Downloads(bluestar.gui.downloads.Msg)
+    /// Poll tick del pump de descargas (vía AA): el host aplica el
+    /// snapshot por seq alrededor de este mensaje.
+    DownloadsTick
     Launch
     KillSelected
     Back
@@ -152,6 +157,16 @@ pub struct State {
     pub explore_state: bluestar.gui.explore.State = bluestar.gui.explore.default_state()
     pub settings_effects: Vec<bluestar.gui.settings.Effect> = []
     pub explore_effects: Vec<bluestar.gui.explore.Effect> = []
+    /// Pantalla Downloads (vía AA) + log de comandos para el host
+    /// pump, append-only como `settings_effects`.
+    pub downloads_state: bluestar.gui.downloads.State =
+        bluestar.gui.downloads.default_state()
+    pub downloads_effects: Vec<bluestar.gui.downloads.Effect> = []
+    pub detail_download_seen: u64 = 0
+    /// Seq del último snapshot del pump aplicado y cadena de tick.
+    pub downloads_seq: u64 = 0
+    pub downloads_polling: bool = false
+    pub downloads_tick_armed: bool = false
     pub host_polling: bool = false
     /// Pila modal del shell (vía M): import, eliminar, toasts.
     pub dialog: bluestar.gui.dialogs.State = bluestar.gui.dialogs.State {}
@@ -252,6 +267,15 @@ pub fn new_state_with_data(
     state.settings_state.membership = membership.clone()
     state.explore_state = bluestar.gui.explore.with_shell(
         catalog_apps, [], state.strings, state.language, state.theme, settings)
+    state.downloads_state = bluestar.gui.downloads.with_shell(
+        bluestar.gui.downloads.Snapshot {},
+        state.strings, state.language, state.theme,
+    )
+    for card in state.cards {
+        if card.status == .Downloading || card.status == .Updating {
+            state.downloads_polling = true
+        }
+    }
     for card in state.cards {
         let _ = state.covers.intern(card, cache_dir, separator)
     }
@@ -408,6 +432,7 @@ pub fn open_detail(mut s: State) -> bool {
             )
             s.detail.export_destination = s.detail.install_base_dir.clone()
             bluestar.gui.detail.sync_surfaces_snapshot(mut s.detail)
+            sync_detail_download(mut s)
             s.detail.cover_image = cover_image_for(s, found)
             s.detail.card = .Some(found.clone())
             s.screen = .Detail
@@ -464,13 +489,230 @@ pub fn open_detail(mut s: State) -> bool {
             )
             s.detail.export_destination = s.detail.install_base_dir.clone()
             bluestar.gui.detail.sync_surfaces_snapshot(mut s.detail)
+            sync_detail_download(mut s)
             s.detail.cover_image = cover_image_for(s, found)
             s.detail_launch_seen = 0
+            s.detail_download_seen = 0
             s.screen = .Detail
             return true
         }
     }
     false
+}
+
+priv fn sync_downloads_shell(mut s: State) {
+    bluestar.gui.downloads.sync_shell(
+        mut s.downloads_state, s.strings, s.language, s.theme)
+}
+
+/// Job de pantalla desde el snapshot del pump (sin record ni
+/// secretos: el pump ya proyecta solo campos visibles).
+priv fn download_job_view(
+    job: bluestar.services.download_pump.JobSnapshot,
+) -> bluestar.gui.downloads.JobSnapshot {
+    bluestar.gui.downloads.JobSnapshot {
+        id: job.instance_id.clone(),
+        name: job.name.clone(),
+        status: bluestar.gui.downloads.Status.from_code(
+            job.status.code().to_i64()) ?? .Queued,
+        phase: job.phase.clone(),
+        percentage_x10: job.percentage_x10,
+        downloaded_bytes: job.downloaded_bytes,
+        total_bytes: job.total_bytes,
+        speed_bytes_per_sec: job.speed_bytes_per_sec,
+        eta_seconds: job.eta_seconds,
+        status_message: job.status_message.clone(),
+        error: job.error.clone(),
+        is_canceling: job.is_canceling,
+    }
+}
+
+/// Refleja en Detail abierto el job del pump para su instancia
+/// (o lo limpia si el pump ya no lo tiene).
+priv fn sync_detail_download(mut s: State) {
+    if !s.detail.present {
+        return
+    }
+    let found: Option<bluestar.gui.downloads.JobSnapshot> = .None
+    for job in s.downloads_state.jobs {
+        if job.id == s.detail.record.id {
+            found = .Some(job.clone())
+        }
+    }
+    if found is .Some(job) {
+        // El status_code ya lo aplicó `apply_download_snapshot`
+        // sobre records/cards; acá solo la tarjeta de Detail.
+        let code = s.detail.record.status_code
+        let exe = s.detail.record.executable_path.clone()
+        bluestar.gui.detail.apply_download_snapshot(
+            mut s.detail, .Some(job), code, exe)
+    } else if s.downloads_state.loaded {
+        bluestar.gui.detail.apply_download_snapshot(
+            mut s.detail, .None, s.detail.record.status_code, .None)
+    }
+}
+
+/// Aplica un snapshot del pump (vía AA) a pantalla Downloads,
+/// cards, records y Detail en el mismo tick: status sin reinicio
+/// (Ready solo cuando el pump selló todos los depots), ejecutable
+/// y notice al terminar un job. Lo llama el host por seq.
+pub fn apply_download_snapshot(
+    mut s: State,
+    snapshot: bluestar.services.download_pump.PumpSnapshot,
+) {
+    let previous_seq = s.downloads_seq
+    s.downloads_seq = snapshot.seq
+    let jobs: Vec<bluestar.gui.downloads.JobSnapshot> = []
+    for job in snapshot.jobs {
+        jobs.push(download_job_view(job))
+    }
+    let history: Vec<bluestar.gui.downloads.HistorySnapshot> = []
+    for record in snapshot.history {
+        history.push(bluestar.gui.downloads.history_snapshot_from_record(record))
+    }
+    sync_downloads_shell(mut s)
+    let _ = bluestar.gui.downloads.on(mut s.downloads_state, .SetSnapshot {
+        snapshot: bluestar.gui.downloads.make_snapshot(jobs, history),
+    })
+    if snapshot.history_error is .Some(error) {
+        s.notice = error.clone()
+    }
+    let any_active = false
+    for job in snapshot.jobs {
+        if job.status.is_active() || job.status == .Paused {
+            any_active = true
+        }
+        for i in 0..s.records.len() {
+            if s.records[i].id == job.instance_id
+                && (s.records[i].status_code != 5
+                    || job.instance_status_code == 2) {
+                s.records[i].status_code = job.instance_status_code
+                if job.executable_path is .Some(path)
+                    && path.trim().len() > 0 {
+                    s.records[i].executable_path = .Some(path.clone())
+                }
+            }
+        }
+        for i in 0..s.cards.len() {
+            if s.cards[i].id == job.instance_id
+                && (s.cards[i].status_code != 5
+                    || job.instance_status_code == 2) {
+                s.cards[i].status_code = job.instance_status_code
+                s.cards[i].status =
+                    bluestar.core.instances.InstanceStatus.from_code(
+                        if job.instance_status_code < 0 {
+                            0
+                        } else {
+                            job.instance_status_code.to_u64()
+                        }) ?? .NotInstalled
+                if job.executable_path is .Some(path)
+                    && path.trim().len() > 0 {
+                    s.cards[i].executable_path = .Some(path.clone())
+                }
+            }
+        }
+        if s.detail.present && s.detail.record.id == job.instance_id {
+            bluestar.gui.detail.apply_download_snapshot(
+                mut s.detail,
+                .Some(download_job_view(job)),
+                job.instance_status_code,
+                job.executable_path,
+            )
+        }
+        if job.finished_seq > previous_seq && previous_seq > 0
+            && job.status.can_remove() {
+            s.notice = if job.error is .Some(error) {
+                "${job.name}: ${error}"
+            } else {
+                "${job.name}: ${job.status_message}"
+            }
+            if s.detail.present && s.detail.record.id == job.instance_id {
+                s.detail.notice = s.notice.clone()
+            }
+        }
+    }
+    if s.detail.present {
+        let known = false
+        for job in snapshot.jobs {
+            if job.instance_id == s.detail.record.id {
+                known = true
+            }
+        }
+        if !known {
+            bluestar.gui.detail.apply_download_snapshot(
+                mut s.detail, .None, s.detail.record.status_code, .None)
+        }
+    }
+    s.downloads_polling = any_active || s.screen == .Downloads
+    sync_tasks(mut s)
+}
+
+/// Interpreta un mensaje de la pantalla Downloads: comandos al log
+/// del host pump, notice honesto, Back al Home. ToggleLanguage se
+/// intercepta para no desincronizar el shell.
+priv fn apply_downloads(mut s: State, move msg: bluestar.gui.downloads.Msg) {
+    if msg is .ToggleLanguage {
+        s.language = if s.language == "es" { "en" } else { "es" }
+        s.detail.language = s.language.clone()
+        s.settings_state.language = s.language.clone()
+        s.explore_state.language = s.language.clone()
+        s.dialog.language = s.language.clone()
+        s.detail.dialog.language = s.language.clone()
+        sync_surfaces_shell(mut s)
+        sync_downloads_shell(mut s)
+        s.detail.surfaces.language = s.language.clone()
+        return
+    }
+    sync_downloads_shell(mut s)
+    let effect = bluestar.gui.downloads.on(mut s.downloads_state, move msg)
+    match effect {
+        .Pause { id } => {
+            s.downloads_effects.push(.Pause { id: id.clone() })
+            s.downloads_polling = true
+        }
+        .Resume { id } => {
+            s.downloads_effects.push(.Resume { id: id.clone() })
+            s.downloads_polling = true
+        }
+        .Cancel { id } => {
+            s.downloads_effects.push(.Cancel { id: id.clone() })
+            s.downloads_polling = true
+        }
+        .Retry { id } => {
+            s.downloads_effects.push(.Retry { id: id.clone() })
+            s.downloads_polling = true
+        }
+        .PauseAll => {
+            s.downloads_effects.push(.PauseAll)
+            s.downloads_polling = true
+        }
+        .Notice { message } => {
+            if message.len() > 0 {
+                s.notice = message.clone()
+            }
+        }
+        .Back => {
+            s.screen = .Home
+            s.zone = .Grid
+        }
+        .None => {}
+    }
+    if s.downloads_state.notice.len() > 0 {
+        s.notice = s.downloads_state.notice.clone()
+    }
+}
+
+/// Resultado de un comando del pump aplicado por el host: limpia
+/// el pendiente de la pantalla Downloads y deja el notice.
+pub fn apply_download_command_result(
+    mut s: State,
+    id: str,
+    ok: bool,
+    message: str,
+) {
+    apply_downloads(mut s, .CommandResult {
+        id: id.clone(), ok: ok, message: message.clone(),
+    })
 }
 
 /// Syncs Detail mutations back into the library model: record (status
@@ -526,8 +768,18 @@ priv fn apply_detail(mut s: State, move msg: bluestar.gui.detail.Msg) {
     let mutating = msg is .ToggleMod(_) || msg is .ToggleSetting(_)
         || msg is .ToggleEmulator || msg is .ImportDlcs
         || msg is .UninstallDlcUnlocker || msg is .DownloadStart
+    let plans_before = s.detail.install_plans.len()
     let effect = bluestar.gui.detail.on(mut s.detail, move msg)
     sync_detail(mut s)
+    while s.detail_download_seen < s.detail.download_commands.len() {
+        s.downloads_effects.push(
+            s.detail.download_commands[s.detail_download_seen].clone())
+        s.detail_download_seen += 1
+        s.downloads_polling = true
+    }
+    if s.detail.install_plans.len() > plans_before {
+        s.downloads_polling = true
+    }
     while s.detail_host_seen < s.detail.host_effects.len() {
         s.host_effects.push(s.detail.host_effects[s.detail_host_seen].clone())
         s.detail_host_seen += 1
@@ -579,6 +831,7 @@ pub fn apply_membership(
     s.dialog.theme = s.theme.clone()
     s.detail.dialog.theme = s.theme.clone()
     s.explore_state.theme = s.theme.clone()
+    sync_downloads_shell(mut s)
 }
 
 /// Interpreta el resultado modal del shell: fuente de importación
@@ -826,16 +1079,24 @@ priv fn colour_menu_entries(s: State) -> Vec<bluestar.gui.surfaces.MenuEntry> {
 
 pub fn sync_tasks(mut s: State) {
     sync_surfaces_shell(mut s)
+    // Vía AA: el flyout proyecta los jobs del pump (activos, en
+    // cola y pausados) con su progreso real; una card descargando
+    // sin job (arranque, antes del primer snapshot) se sintetiza
+    // como antes para no perder la tarea de vista.
     let tasks: Vec<bluestar.gui.surfaces.TaskItem> = []
-    if s.detail.present {
-        let job = s.detail.queue.get(s.detail.record.id)
-        if job is .Some(found) && found.status.is_active() {
+    for job in s.downloads_state.jobs {
+        if job.status == .Downloading || job.status == .Queued
+            || job.status == .Paused {
             tasks.push(bluestar.gui.surfaces.TaskItem {
-                id: found.instance_id.clone(),
-                title: found.name.clone(),
-                step: found.operation_label(),
-                percent_x10: found.percentage_x10.to_i64(),
-                can_cancel: found.status.can_cancel(),
+                id: job.id.clone(),
+                title: job.name.clone(),
+                step: if job.phase.trim().len() > 0 {
+                    job.phase.clone()
+                } else {
+                    job.status.name()
+                },
+                percent_x10: job.percentage_x10.to_i64(),
+                can_cancel: job.status.can_cancel() && !job.is_canceling,
                 active: true,
             })
         }
@@ -909,15 +1170,9 @@ priv fn apply_surfaces(mut s: State, move msg: bluestar.gui.surfaces.Msg) {
                             "library" => s.screen = .Library
                             "settings" => s.screen = .Settings
                             "downloads" => {
-                                sync_tasks(mut s)
-                                let _ = bluestar.gui.surfaces.on(
-                                    mut s.surfaces, .ToggleTasks,
-                                )
-                                if s.surfaces.tasks.len() == 0 {
-                                    s.notice = t_or(
-                                        s, "String_NoActiveTasks", "No active tasks",
-                                    )
-                                }
+                                sync_downloads_shell(mut s)
+                                s.screen = .Downloads
+                                s.downloads_polling = true
                             }
                             _ => {}
                         }
@@ -957,45 +1212,26 @@ priv fn apply_surfaces(mut s: State, move msg: bluestar.gui.surfaces.Msg) {
                         s.notice = "${t_or(s, "String_PaletteBigPictureTitle", "Big Picture")}: host_required"
                     }
                     .PauseDownloads => {
-                        // Vía R: pause every pausable job in the
-                        // real Queue, not just the open Detail one.
-                        let paused = if s.detail.present {
-                            bluestar.services.host_mods.pause_all(
-                                mut s.detail.queue,
-                            )
-                        } else {
-                            0
-                        }
-                        s.notice = if paused > 0 {
-                            "${t_or(s, "String_PauseAllDownloads", "Pause all downloads")}: ${paused}"
-                        } else {
-                            t_or(s, "String_NoActiveTasks", "No active tasks")
-                        }
-                        sync_tasks(mut s)
+                        // Vía AA: pause-all sale como efecto al
+                        // host pump (hold de cola + pausa del job
+                        // activo); el snapshot confirma.
+                        s.downloads_effects.push(.PauseAll)
+                        s.downloads_polling = true
+                        s.notice = t_or(
+                            s, "String_PauseAllDownloads",
+                            "Pause all downloads requested",
+                        )
                     }
                 }
             }
         }
         "cancel_task" => {
-            // Vía R: cancel on the real Queue; a synthesized card
-            // task without a job says so instead of faking it.
-            if s.detail.present {
-                let outcome = bluestar.services.host_mods.cancel_task(
-                    mut s.detail.queue, effect.value,
-                    s.detail.record.updated_at.clone(),
-                )
-                s.notice = if outcome.ok {
-                    "${t(s, "String_Cancel")}: ${effect.message}"
-                } else {
-                    "${effect.message}: ${outcome.code}"
-                }
-                if outcome.ok && s.detail.record.id == effect.value
-                    && s.detail.record.status_code == 1 {
-                    s.detail.record.status_code = 0
-                }
-            } else {
-                s.notice = "${effect.message}: not_found"
-            }
+            // Vía AA: cancelar sale como efecto al host pump; la
+            // fila del flyout queda hasta que el snapshot la
+            // refleje (nada se finge local).
+            s.downloads_effects.push(.Cancel { id: effect.value.clone() })
+            s.downloads_polling = true
+            s.notice = "${t(s, "String_Cancel")}: ${effect.message}"
             sync_tasks(mut s)
         }
         "menu_pick" => {
@@ -1075,6 +1311,7 @@ priv fn apply_surfaces(mut s: State, move msg: bluestar.gui.surfaces.Msg) {
                                 s.dialog.theme = theme.clone()
                                 s.detail.dialog.theme = theme.clone()
                                 sync_surfaces_shell(mut s)
+                                sync_downloads_shell(mut s)
                                 s.settings_effects.push(.ThemeChanged {
                                     theme: theme, settings: settings.clone(),
                                 })
@@ -1518,6 +1755,12 @@ priv fn nav_items(mut v: ui.View<Msg>, s: State) {
     v.button("nav-home", home_label, .ShowHome)
     v.button("nav-explore", explore_label, .ShowExplore)
     v.button("nav-library", library_label, .ShowLibrary)
+    let downloads_label = if labelled {
+        "↓ ${t(s, "String_NavDownloads")}"
+    } else {
+        "↓"
+    }
+    v.button("nav-downloads", downloads_label, .ShowDownloads)
     let settings_label = if labelled { "⚙ ${t(s, "String_NavSettings")}" } else { "⚙" }
     v.button("nav-settings", settings_label, .ShowSettings)
 }
@@ -1634,6 +1877,7 @@ priv fn titlebar(mut v: ui.View<Msg>, s: State) {
         .Explore => t(s, "String_NavExplore")
         .Library => t(s, "String_NavLibrary")
         .Detail => t_or(s, "String_BigPictureDetailsBtn", "Details")
+        .Downloads => t(s, "String_NavDownloads")
         .Settings => t(s, "String_NavSettings")
     }
     v.row("titlebar", ui.Box { align: .Center, gap: 10.0, style: style }) { mut v =>
@@ -1654,12 +1898,10 @@ priv fn titlebar(mut v: ui.View<Msg>, s: State) {
         )
         v.space()
         if active_downloads(s) > 0 {
-            ui.kit.badge(
-                mut v,
+            v.button(
                 "downloads-pill",
                 "↓ ${active_downloads(s)}",
-                .Accent,
-                .Dark,
+                .ShowDownloads,
             )
         }
     }
@@ -1681,7 +1923,7 @@ priv fn statusbar(mut v: ui.View<Msg>, s: State) {
         } else {
             "↓ ${t_or(s, "String_ViewDownloads", "Downloads")}"
         }
-        v.text("downloads", label, v.style(ui.Style { color: .Some(p.secondary_text) }))
+        v.button("downloads", label, .ShowDownloads)
         if s.surfaces.tasks.len() > 0 {
             v.button(
                 "tasks-flyout",
@@ -1786,7 +2028,7 @@ priv fn download_banner(mut v: ui.View<Msg>, s: State, card: bluestar.gui.librar
             )
             ui.kit.badge(mut v, "banner-status", status_label(s, card.status), status_tone(card.status), .Dark)
             v.space()
-            v.button("banner-downloads", t(s, "String_ViewDownloads"), .ShowLibrary)
+            v.button("banner-downloads", t(s, "String_ViewDownloads"), .ShowDownloads)
         }
         v.row("banner-stages", ui.Box { align: .Center, gap: 16.0 }) { mut v =>
             v.text(
@@ -1996,12 +2238,21 @@ priv fn detail_main(mut v: ui.View<Msg>, s: State) {
     )
 }
 
+priv fn downloads_main(mut v: ui.View<Msg>, s: State) {
+    v.scope(
+        "main",
+        |move m: bluestar.gui.downloads.Msg| -> Msg { .Downloads(move m) },
+        |mut v| { bluestar.gui.downloads.draw(mut v, s.downloads_state) },
+    )
+}
+
 priv fn screen_main(mut v: ui.View<Msg>, s: State) {
     match s.screen {
         .Home => home_main(mut v, s)
         .Explore => explore_main(mut v, s)
         .Library => library_main(mut v, s)
         .Detail => detail_main(mut v, s)
+        .Downloads => downloads_main(mut v, s)
         .Settings => settings_main(mut v, s)
     }
 }
@@ -2033,6 +2284,9 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             v.key(ui.KeyIn.Escape, ui.Mods {}, .Back)
         }
         v.key(ui.KeyIn.Tab, ui.Mods {}, .Detail(.NextTab))
+    } else if s.screen == .Downloads {
+        // Teclas de la pantalla Downloads: las registra su draw
+        // dentro del scope (flechas/Enter/Esc/Tab/P).
     } else if s.screen == .Settings {
         v.key(ui.KeyIn.Up, ui.Mods {}, .Settings(.Nav(bluestar.core.bigpicture.Input.ArrowUp.action())))
         v.key(ui.KeyIn.Down, ui.Mods {}, .Settings(.Nav(bluestar.core.bigpicture.Input.ArrowDown.action())))
@@ -2118,6 +2372,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
     let surfaces_is_tick = msg is .SurfacesTick
     let host_was_polling = s.host_polling
     let host_is_tick = msg is .HostTick
+    let downloads_is_tick = msg is .DownloadsTick
     match msg {
         .Select(index) => {
             s.focus_index = index
@@ -2207,6 +2462,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.dialog.language = s.language.clone()
             s.detail.dialog.language = s.language.clone()
             sync_surfaces_shell(mut s)
+            sync_downloads_shell(mut s)
             s.detail.surfaces.language = s.language.clone()
         }
         .ShowHome => {
@@ -2229,6 +2485,12 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             s.screen = .Library
             s.zone = .Grid
         }
+        .ShowDownloads => {
+            sync_downloads_shell(mut s)
+            s.screen = .Downloads
+            s.zone = .Grid
+            s.downloads_polling = true
+        }
         .ShowSettings => {
             s.screen = .Settings
             s.zone = .Grid
@@ -2247,6 +2509,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                         s.dialog.language = language.clone()
                         s.detail.dialog.language = language.clone()
                         sync_surfaces_shell(mut s)
+                        sync_downloads_shell(mut s)
                         s.settings_effects.push(.LanguageChanged { language: language, settings: settings.clone() })
                     }
                     .ThemeChanged { theme, settings } => {
@@ -2256,6 +2519,7 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
                         s.dialog.theme = theme.clone()
                         s.detail.dialog.theme = theme.clone()
                         sync_surfaces_shell(mut s)
+                        sync_downloads_shell(mut s)
                         s.settings_effects.push(.ThemeChanged { theme: theme, settings: settings.clone() })
                     }
                     .Notice { code: _, message } => { s.notice = message.clone() }
@@ -2358,6 +2622,13 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
         .Detail(detail_msg) => {
             apply_detail(mut s, move detail_msg)
         }
+        .Downloads(downloads_msg) => {
+            apply_downloads(mut s, move downloads_msg)
+        }
+        .DownloadsTick => {
+            // El host aplica el snapshot del pump alrededor de
+            // este mensaje; acá solo se mantiene la cadena.
+        }
         .Launch => {
             if s.screen == .Detail && s.detail.present {
                 apply_detail(mut s, .PrimaryAction)
@@ -2388,7 +2659,10 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
             }
         }
         .Back => {
-            if s.screen == .Settings {
+            if s.screen == .Downloads {
+                s.screen = .Home
+                s.zone = .Grid
+            } else if s.screen == .Settings {
                 let _ = bluestar.gui.settings.on(mut s.settings_state, .Back)
                 s.screen = .Home
             } else if s.screen == .Explore && s.explore_state.detail_open {
@@ -2517,6 +2791,17 @@ pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> 
     }
     if s.host_polling && (host_is_tick || !host_was_polling) {
         cmds.after(std.time.millis(250), .HostTick)
+    }
+    // Cadena de poll del pump (vía AA): una sola, mientras haya
+    // jobs activos/pausados, comandos pendientes o la pantalla
+    // Downloads abierta; el snapshot aplicado apaga el flag.
+    if downloads_is_tick {
+        s.downloads_tick_armed = false
+    }
+    if (s.downloads_polling || s.screen == .Downloads)
+        && !s.downloads_tick_armed {
+        cmds.after(std.time.millis(250), .DownloadsTick)
+        s.downloads_tick_armed = true
     }
     move cmds
 }
@@ -2957,14 +3242,23 @@ test "gui toast without flyout arms surfaces tick chain once" {
         mut s.dialog, .Info, "Hola", "", "", "", 20000,
     )
     let cmds = on(mut s, .CycleSort, ui.Cmds.new())
-    assert cmds.len() == 1
-    match cmds.pop() {
-        .Some(.After { delay_ns, msg }) => {
-            assert delay_ns == 250000000
-            assert msg is .SurfacesTick
+    // Vía AA: el fixture trae una card Downloading, así que la
+    // cadena de poll del pump también arranca; cada cadena una
+    // sola vez, ambas a 250 ms.
+    assert cmds.len() == 2
+    let seen_surfaces = false
+    let seen_downloads = false
+    for _ in 0..2 {
+        match cmds.pop() {
+            .Some(.After { delay_ns, msg }) => {
+                assert delay_ns == 250000000
+                if msg is .SurfacesTick { seen_surfaces = true }
+                if msg is .DownloadsTick { seen_downloads = true }
+            }
+            _ => assert false
         }
-        _ => assert false
     }
+    assert seen_surfaces && seen_downloads
     // Mensajes siguientes no duplican la cadena.
     let cmds2 = on(mut s, .CycleSort, ui.Cmds.new())
     assert cmds2.len() == 0
@@ -2972,4 +3266,101 @@ test "gui toast without flyout arms surfaces tick chain once" {
     let cmds3 = on(mut s, .SurfacesTick, ui.Cmds.new())
     assert s.dialog.toasts[0].elapsed_ms == 250
     assert cmds3.len() == 1
+}
+
+test "gui downloads screen, pump snapshot refreshes card and detail to Ready" {
+    let s = fixture_state("es")
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    // Nav a Downloads: pantalla real, tick de poll armado.
+    ui.dispatch_with(mut w, mut s, .ShowDownloads, draw, on)
+    assert s.screen == .Downloads
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw)
+    assert w.a11y.speak(
+        ui.key("root").child("shell").child("main").child("downloads")
+            .child("downloads-header").child("downloads-titles").child("title"),
+    ).contains("Descargas")
+    // Snapshot del pump: job descargando refresca card/record.
+    let target = s.records[1].clone()
+    assert target.status_code != 2
+    apply_download_snapshot(mut s, bluestar.services.download_pump.PumpSnapshot {
+        seq: 1,
+        jobs: [bluestar.services.download_pump.JobSnapshot {
+            instance_id: target.id.clone(),
+            name: target.name.clone(),
+            status: .Downloading,
+            phase: "Downloading",
+            percentage_x10: 500,
+            instance_status_code: 1,
+        }],
+    })
+    assert s.downloads_state.loaded
+    assert s.downloads_state.jobs.len() == 1
+    assert s.surfaces.tasks.len() >= 1
+    let card_downloading = false
+    for card in s.cards {
+        if card.id == target.id && card.status == .Downloading {
+            card_downloading = true
+        }
+    }
+    assert card_downloading
+    // Comando pause desde la pantalla sale como efecto al host.
+    let _ = on(mut s, .Downloads(.Pause { id: target.id.clone() }), ui.Cmds.new())
+    assert s.downloads_effects.len() == 1
+    assert s.downloads_effects[0] == .Pause { id: target.id.clone() }
+    // Ready sellado por el pump: card/record/Detail sin reinicio.
+    let _ = on(mut s, .SelectId { id: target.id.clone() }, ui.Cmds.new())
+    let _ = open_detail(mut s)
+    assert s.detail.present && s.detail.record.id == target.id
+    assert s.detail.download_job is .Some(_)
+    apply_download_snapshot(mut s, bluestar.services.download_pump.PumpSnapshot {
+        seq: 2,
+        jobs: [bluestar.services.download_pump.JobSnapshot {
+            instance_id: target.id.clone(),
+            name: target.name.clone(),
+            status: .Completed,
+            phase: "Completed",
+            percentage_x10: 1000,
+            status_message: "Completed",
+            instance_status_code: 2,
+            executable_path: .Some("/games/fixture/game.exe"),
+            finished_seq: 2,
+        }],
+    })
+    assert s.detail.record.status_code == 2
+    assert bluestar.gui.detail.status(s.detail) == .Ready
+    let card_ready = false
+    for card in s.cards {
+        if card.id == target.id && card.status == .Ready
+            && card.executable_path == .Some("/games/fixture/game.exe") {
+            card_ready = true
+        }
+    }
+    assert card_ready
+    for record in s.records {
+        if record.id == target.id {
+            assert record.status_code == 2
+        }
+    }
+    assert s.notice.contains("Completed")
+    // Cancel del flyout sale como efecto, no opera cola local.
+    sync_tasks(mut s)
+    let effects_before = s.downloads_effects.len()
+    apply_surfaces(mut s, .CancelTask { id: target.id.clone() })
+    // Sin tarea activa el flyout no emite; con job activo sí.
+    apply_download_snapshot(mut s, bluestar.services.download_pump.PumpSnapshot {
+        seq: 3,
+        jobs: [bluestar.services.download_pump.JobSnapshot {
+            instance_id: target.id.clone(),
+            name: target.name.clone(),
+            status: .Downloading,
+            phase: "Downloading",
+            percentage_x10: 100,
+            instance_status_code: 1,
+        }],
+    })
+    apply_surfaces(mut s, .CancelTask { id: target.id.clone() })
+    assert s.downloads_effects.len() == effects_before + 1
+    assert s.downloads_effects[s.downloads_effects.len() - 1]
+        == .Cancel { id: target.id.clone() }
 }

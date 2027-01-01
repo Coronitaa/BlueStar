@@ -28,6 +28,28 @@
 /// Startup BLU renewal (expired or token age >= 48 h) is queued
 /// once on the executor, like `App.xaml.cs` in .NET.
 ///
+/// Downloads are wired (vía AA): a confirmed InstallPlan drains
+/// into an executor job that prepares/persists it and enqueues
+/// the download pump (`services.download_pump`, global FIFO,
+/// concurrency 1); the executor loop runs host jobs, post-steps,
+/// one pump job, screen jobs and launches in that order, the Elm
+/// side polls the pump snapshot by seq on the Downloads tick and
+/// refreshes the Downloads screen, cards, records and Detail
+/// (Ready without restart), and pause/resume/cancel/retry/
+/// pause-all from the screen, Detail, flyout and palette travel
+/// as effects into the pump mailbox with the result folded back
+/// as CommandResult. On Ready the plan post-steps run
+/// (emulator, Import DLCs, fixes, shortcuts, prerequisites,
+/// finalize) with partial failures reported honestly. Depot
+/// engine/FFI/branch facts resolve like the CLI; FFI only runs
+/// with the explicit opt-in (Live layer), otherwise NoFfi.
+/// Shutdown cancels the active download before joining the
+/// executor. Honest gaps: manifest providers are not
+/// orchestrated on this path, a manifest pin or non-public
+/// branch requires FFI (sidecar fails asking for it), the active
+/// queue is memory-only, fresh payloads are vía AB, and
+/// prerequisites have no real system scan yet.
+///
 /// The Detail WebView panel is hosted here too: Detail records
 /// open/command requests in its state, this host drains them
 /// against `bluestar.platform.webview.WebViewHost` (create /
@@ -39,7 +61,7 @@
 /// window until HWND embedding into `ui` lands.
 ///
 /// Wired into the package entry as
-/// `bluestar --gui [--fixture] [--detail]` (`bluestar.main`);
+/// `bluestar --gui [--fixture] [--detail] [--downloads]` (`bluestar.main`);
 /// every other invocation stays CLI. Running this namespace's
 /// own `main` gathers the same host facts itself, reusing
 /// `bluestar.resolve_blu` and the runner locators. `--fixture`
@@ -87,6 +109,23 @@ pub struct HostFacts {
     /// detects the install channel from them.
     pub self_path: Option<str> = .None
     pub appimage_path: Option<str> = .None
+    /// Depot engine facts (vía AA), resueltos como el CLI:
+    /// `BLUESTAR_DEPOT_ENGINE` o sidecar junto al exe, FFI opt-in
+    /// `BLUESTAR_DEPOT_FFI`, branch/password/CDN/manifest/key de
+    /// entorno y env whitelist del hijo. La clave y el password
+    /// viven solo en memoria (secret file / config FFI).
+    pub depot_engine: Option<str> = .None
+    pub depot_ffi: bool = false
+    pub depot_branch: Option<str> = .None
+    pub depot_branch_password: Option<str> = .None
+    pub depot_cdn_base: Option<str> = .None
+    pub depot_manifest_file: Option<str> = .None
+    pub depot_key_hex: Option<str> = .None
+    pub depot_env: Vec<str> = []
+    pub depot_timeout_ms: u64 = 0
+    pub depot_cancel_grace_ms: u64 = 2000
+    /// Launcher BlueStar para shortcuts Steam post-install.
+    pub launcher_path: Option<str> = .None
 }
 
 /// Local hour from the host clock via `date +%H` (the same answer
@@ -124,6 +163,38 @@ pub fn local_hour() -> u64 needs { std.sys.Process } {
 priv fn env_value(name: str) -> Option<str> needs { std.sys.Env } {
     let value: Option<str> = try { std.os.env(name)? }
     value
+}
+
+priv fn env_flag(name: str) -> bool needs { std.sys.Env } {
+    match env_value(name) {
+        .Some(text) => {
+            let value = std.text.ascii_lower_str(text.trim())
+            value == "1" || value == "true" || value == "yes"
+        }
+        .None => false
+    }
+}
+
+priv fn env_u64(name: str, fallback: u64) -> u64 needs { std.sys.Env } {
+    match env_value(name) {
+        .Some(text) => bluestar.storage.parse_decimal_u64(text.trim()) ?? fallback
+        .None => fallback
+    }
+}
+
+/// Env whitelist del sidecar de depots, como el CLI.
+priv fn depot_child_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    for name in [
+        "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "SystemRoot", "WINDIR",
+        "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+        "http_proxy", "https_proxy", "no_proxy",
+    ] {
+        if env_value(name) is .Some(value) {
+            env.push("${name}=${value}")
+        }
+    }
+    move env
 }
 
 priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
@@ -287,6 +358,9 @@ pub fn initial_state_host(
         state.screen = .Settings
     } else if host.open_screen == "explore" {
         state.screen = .Explore
+    } else if host.open_screen == "downloads" {
+        state.screen = .Downloads
+        state.downloads_polling = true
     }
     bluestar.gui.home.sync_tasks(mut state)
     if host.open_detail {
@@ -458,6 +532,52 @@ pub struct ExecutorBox {
         bluestar.services.blu_activation.RefreshState {}
     pub blu_renew_pending: bool = false
     pub blu_last_verify: i64 = 0
+    /// Pump de descargas (vía AA): mailbox global creado en `run`
+    /// con el `PumpHost` resuelto; el executor lo corre con
+    /// `pump_run_once` y el Elm lo pollea por seq.
+    pub download_box: u64 = 0
+    pub downloads_drained: u64 = 0
+    pub download_seq_seen: u64 = 0
+    pub pump_host: bluestar.services.download_pump.PumpHost =
+        bluestar.services.download_pump.PumpHost {}
+    pub depot_manifest_file: Option<str> = .None
+    pub depot_key_hex: Option<str> = .None
+    pub launcher_path: Option<str> = .None
+    /// InstallPlans drenados esperando prepare+persist+enqueue en
+    /// el executor, y planes ya encolados esperando Ready para
+    /// los post-pasos.
+    pub install_queue: Vec<InstallJob> = []
+    pub pending_post: Vec<PendingPost> = []
+    pub post_results: Vec<PostResult> = []
+}
+
+/// Un InstallPlan confirmado con el record/settings del momento:
+/// el executor lo prepara, persiste y encola en el pump.
+pub struct InstallJob {
+    pub plan: bluestar.gui.dialogs.InstallPlan =
+        bluestar.gui.dialogs.InstallPlan {}
+    pub record: bluestar.storage.GameInstanceRecord =
+        bluestar.storage.empty_instance()
+    pub settings: bluestar.storage.SettingsRecord =
+        bluestar.storage.default_settings()
+    pub disclaimer_accepted: bool = false
+}
+
+/// Plan ya encolado en el pump: al Ready corren los post-pasos;
+/// un fallo/cancel se avisa y el pendiente queda para un retry
+/// que complete (`handled_finished_seq` evita repetir el aviso).
+pub struct PendingPost {
+    pub prepared: bluestar.services.install_plan_apply.PreparedInstall
+    pub handled_finished_seq: u64 = 0
+}
+
+/// Resultado de post-pasos para el Elm: flags finales del record,
+/// notice y mensajes de efectos host pendientes (honestos).
+pub struct PostResult {
+    pub record: bluestar.storage.GameInstanceRecord =
+        bluestar.storage.empty_instance()
+    pub notice: str = ""
+    pub host_messages: Vec<str> = []
 }
 
 /// One Detail surface request plus the record snapshot the host
@@ -745,6 +865,492 @@ pub fn apply_outcomes(
     outcomes.len()
 }
 
+
+/// Adapta la `DownloadJobSpec` del plan a un `JobRequest` del pump
+/// (vía AA): depots en orden con su manifest file, rama no pública
+/// como pin, y `manifest_id` solo cuando el plan lo pineó explícito
+/// (el manifest conocido del record en modo latest lo resuelve el
+/// motor por CM; pasarlo forzaría FFI en cada descarga). El
+/// override de manifest/clave de entorno (fixture/LanCache, como el
+/// CLI) completa las selecciones sin archivo/clave propios.
+priv fn job_request_for_prepared(
+    prepared: bluestar.services.install_plan_apply.PreparedInstall,
+    manifest_file_env: Option<str>,
+    depot_key_env: Option<str>,
+) -> bluestar.services.download_pump.JobRequest {
+    let selections: Vec<bluestar.services.download_pump.DepotSelection> = []
+    for depot in prepared.download.depots {
+        let explicit_pin = false
+        for input in prepared.plan.manifest_map {
+            if input.depot_id == depot.depot_id
+                && input.manifest_id.trim().len() > 0 {
+                explicit_pin = true
+            }
+        }
+        selections.push(bluestar.services.download_pump.DepotSelection {
+            depot_id: depot.depot_id,
+            manifest_id: if explicit_pin {
+                depot.manifest_id ?? 0
+            } else {
+                0
+            },
+            manifest_file: match depot.manifest_file {
+                .Some(path) => .Some(path.clone())
+                .None => manifest_file_env.clone()
+            },
+            depot_key_hex: depot_key_env.clone(),
+        })
+    }
+    bluestar.services.download_pump.JobRequest {
+        instance: prepared.record.clone(),
+        kind: .Install,
+        depots: selections,
+        branch: if prepared.download.branch.trim().len() > 0
+            && prepared.download.branch.trim() != "public" {
+            .Some(prepared.download.branch.trim().clone())
+        } else {
+            .None
+        },
+    }
+}
+
+/// Request de arranque directo (Detail DownloadStart): depots
+/// seleccionados o todos los del record, Update si estaba Ready,
+/// con los overrides de entorno del CLI.
+priv fn job_request_for_start(
+    record: bluestar.storage.GameInstanceRecord,
+    depot_ids: Vec<u64>,
+    manifest_file_env: Option<str>,
+    depot_key_env: Option<str>,
+) -> bluestar.services.download_pump.JobRequest {
+    let request = bluestar.services.download_pump.request_for_record(
+        record, depot_ids)
+    for i in 0..request.depots.len() {
+        if request.depots[i].manifest_file is .None {
+            request.depots[i].manifest_file = manifest_file_env.clone()
+        }
+        if request.depots[i].depot_key_hex is .None {
+            request.depots[i].depot_key_hex = depot_key_env.clone()
+        }
+    }
+    move request
+}
+
+/// Ejecuta un InstallPlan drenado (vía AA): prepare + persist
+/// (status 0, byte-preserving) + disclaimer en settings + enqueue
+/// en el pump global. Cada falla se reporta con su código; el
+/// pendiente de post-pasos solo nace si el job quedó encolado.
+priv fn execute_install_job(
+    job: InstallJob,
+    app_data: str,
+    separator: str,
+    download_box: u64,
+    pump_host: bluestar.services.download_pump.PumpHost,
+    manifest_file_env: Option<str>,
+    depot_key_env: Option<str>,
+) -> (HostResult, Option<PendingPost>) needs { std.sys.Fs, std.sys.Clock } {
+    let result = HostResult {
+        kind: "install", target: job.record.id.clone(),
+        ok: false, notice: "", picked_path: "", deleted: false,
+    }
+    let prepared = match (try bluestar.services.install_plan_apply
+        .prepare_install(job.record, job.plan, job.disclaimer_accepted)) {
+        .Ok(value) => value
+        .Err(error) => {
+            result.notice =
+                "Install refused for ${job.record.name}: ${error.code}: ${error.message}"
+            return (result, .None)
+        }
+    }
+    let now_unix = std.sys.Clock.wall().ns / 1000000000
+    let timestamp = bluestar.storage.timestamp_from_unix_utc(now_unix)
+    let persisted = match (try bluestar.services.install_plan_apply
+        .persist_prepared(app_data, separator, prepared, .Some(timestamp))) {
+        .Ok(record) => record
+        .Err(error) => {
+            result.notice =
+                "Install could not be prepared for ${job.record.name}: ${error.code}: ${error.message}"
+            return (result, .None)
+        }
+    }
+    prepared.record = persisted
+    let disclaimer_note = ""
+    if bluestar.services.install_plan_apply.settings_with_disclaimer(
+        job.settings, prepared) is .Some(updated) {
+        match (try bluestar.storage.persist_settings(
+            "${app_data}${separator}settings.json", updated, .None)) {
+            .Ok(_) => {}
+            .Err(error) => {
+                disclaimer_note =
+                    " Disclaimer acceptance could not be saved: ${error.message}"
+            }
+        }
+    }
+    let request = job_request_for_prepared(
+        prepared, manifest_file_env, depot_key_env)
+    if job.record.status_code == 2 {
+        request.kind = .Update
+    }
+    let outcome = bluestar.services.download_pump.pump_enqueue(
+        download_box, request)
+    if !outcome.ok {
+        result.notice =
+            "Install for ${job.record.name} was not queued: ${outcome.message}${disclaimer_note}"
+        return (result, .None)
+    }
+    let warnings: Vec<str> = []
+    for warning in prepared.warnings {
+        warnings.push(warning.code.clone())
+    }
+    let ffi_note = if prepared.download.requires_ffi && !pump_host.use_ffi {
+        " This plan pins a manifest/branch and needs the in-process depot engine (BLUESTAR_DEPOT_FFI=1); the download will fail honestly instead of fetching public/latest."
+    } else {
+        ""
+    }
+    result.ok = true
+    result.notice =
+        "Install queued for ${job.record.name} (${prepared.download.depots.len()} depot(s)).${ffi_note}${disclaimer_note}"
+    if warnings.len() > 0 {
+        result.notice = "${result.notice} Warnings: ${std.text.join(warnings, ", ")}."
+    }
+    (result, .Some(PendingPost { prepared: prepared }))
+}
+
+/// Árbol de payload acotado (como el loader del CLI): profundidad
+/// y cantidad con tope, `None` ante cualquier error de lectura.
+priv fn load_payload_into(
+    root: str,
+    separator: str,
+    relative_dir: str,
+    depth: u64,
+    mut files: Vec<bluestar.services.emulator_dlc.PayloadFile>,
+) -> bool needs { std.sys.Fs } {
+    if depth > 8 || files.len() > 4096 {
+        return false
+    }
+    let dir_path = if relative_dir.len() == 0 {
+        root.clone()
+    } else {
+        "${root}${separator}${relative_dir.replace("/", separator)}"
+    }
+    let entries = match (try std.sys.Fs.list(dir_path)) {
+        .Ok(value) => value
+        .Err(_) => return false
+    }
+    for entry in entries {
+        let relative = if relative_dir.len() == 0 {
+            entry.name.clone()
+        } else {
+            "${relative_dir}/${entry.name}"
+        }
+        if entry.kind is .Dir {
+            if !load_payload_into(
+                root, separator, relative, depth + 1, mut files) {
+                return false
+            }
+        } else if entry.kind is .File {
+            let full = "${root}${separator}${relative.replace("/", separator)}"
+            match (try std.sys.Fs.read(full)) {
+                .Ok(bytes) => files.push(
+                    bluestar.services.emulator_dlc.PayloadFile {
+                        relative_path: relative.clone(),
+                        bytes: bytes,
+                    },
+                )
+                .Err(_) => return false
+            }
+        }
+    }
+    true
+}
+
+/// Payload del emulador ya presente en disco
+/// (`tools/ReFix_deploy/bin/<payload_dir>`, como el CLI). Conseguir
+/// payloads frescos es vía AB: sin árbol, el paso falla honesto.
+priv fn emulator_payload_files(
+    app_data: str,
+    separator: str,
+    option: bluestar.core.emulator.EmulatorOption,
+) -> Vec<bluestar.services.emulator_dlc.PayloadFile> needs { std.sys.Fs } {
+    if app_data.len() == 0 {
+        return []
+    }
+    let root = "${app_data}${separator}tools${separator}ReFix_deploy${separator}bin${separator}${option.payload_dir()}"
+    let files: Vec<bluestar.services.emulator_dlc.PayloadFile> = []
+    if load_payload_into(root, separator, "", 0, mut files) {
+        move files
+    } else {
+        []
+    }
+}
+
+/// DLL Smoke/Cream ya presente (`tools/dlc` o caché, como el CLI).
+priv fn dlc_payload_bytes_gui(
+    app_data: str,
+    separator: str,
+    names: Vec<str>,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if app_data.len() == 0 {
+        return .None
+    }
+    for root in [
+        "${app_data}${separator}tools${separator}dlc",
+        "${app_data}${separator}cache${separator}smokeapi",
+        "${app_data}${separator}cache${separator}creamapi",
+    ] {
+        for name in names {
+            match (try std.sys.Fs.read("${root}${separator}${name}")) {
+                .Ok(bytes) => {
+                    if bytes.len() > 0 {
+                        return .Some(bytes)
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+    .None
+}
+
+/// Post-pasos de planes cuyo job llegó a Ready (vía AA): corre
+/// `run_post_steps` con el contexto disponible (shortcut dirs del
+/// entorno, Steam root, exe del outcome, payloads ya en disco) y
+/// deja el resultado para el Elm. Un job fallido/cancelado avisa y
+/// el pendiente queda para un retry que complete.
+pub fn download_post_pump(box_id: u64) -> u64
+    needs { std.sys.Fs, std.sys.Clock }
+{
+    if box_id == 0 { return 0 }
+    let taken = match std.hot.try_with_box_mut<ExecutorBox, (Vec<PendingPost>, u64, str, str, Vec<(str, str)>, str, Option<str>)>(box_id, { mut box =>
+        (
+            std.mem.take(mut box.pending_post), box.download_box,
+            box.app_data.clone(), box.separator.clone(),
+            box.env_snapshot.clone(), box.facts.steam_root.clone(),
+            box.launcher_path.clone(),
+        )
+    }) {
+        .Some(values) => values
+        .None => return 0
+    }
+    let (pending, download_box, app_data, separator, env_snapshot,
+        steam_root, launcher_path) = taken
+    if pending.len() == 0 { return 0 }
+    let snapshot = bluestar.services.download_pump.pump_snapshot(download_box)
+    let kept: Vec<PendingPost> = []
+    let results: Vec<PostResult> = []
+    let notices: Vec<str> = []
+    let done: u64 = 0
+    for pending_index in 0..pending.len() {
+        let item = pending[pending_index].clone()
+        let job: Option<bluestar.services.download_pump.JobSnapshot> = .None
+        for candidate in snapshot.jobs {
+            if candidate.instance_id == item.prepared.record.id {
+                job = .Some(candidate.clone())
+            }
+        }
+        if job is .None {
+            notices.push(
+                "Install post-steps for ${item.prepared.record.name} were not run: the download job is no longer in the queue.")
+            done += 1
+            continue
+        }
+        let found = job ?? bluestar.services.download_pump.JobSnapshot {}
+        if found.status == .Completed {
+            let now_unix = std.sys.Clock.wall().ns / 1000000000
+            let context = bluestar.services.install_plan_apply
+                .default_post_context(
+                    separator, bluestar.platform.current_os(), app_data)
+            context.updated_at = .Some(
+                bluestar.storage.timestamp_from_unix_utc(now_unix))
+            context.shortcut_dirs =
+                bluestar.services.host_desktop.shortcut_dirs(
+                    bluestar.platform.current_os(),
+                    match env_from(env_snapshot, "USERPROFILE") {
+                        .Some(profile) => .Some(profile)
+                        .None => env_from(env_snapshot, "HOME")
+                    },
+                    env_from(env_snapshot, "APPDATA"),
+                )
+            context.steam_root = if steam_root.trim().len() > 0 {
+                .Some(steam_root.clone())
+            } else {
+                .None
+            }
+            context.game_exe_path = found.executable_path.clone()
+            context.bluestar_launcher_path = launcher_path.clone()
+            context.launcher_exists = match launcher_path {
+                .Some(path) => fs_exists(path)
+                .None => false
+            }
+            context.icon_path = item.prepared.record.custom_icon_path.clone()
+            if item.prepared.emulator is .Some(option) {
+                context.emulator_payload = emulator_payload_files(
+                    app_data, separator, option)
+            }
+            context.dlc_payload64 = dlc_payload_bytes_gui(
+                app_data, separator,
+                ["steam_api64.dll", "smoke_api64.dll", "cream_api64.dll"])
+            context.dlc_payload32 = dlc_payload_bytes_gui(
+                app_data, separator,
+                ["steam_api.dll", "smoke_api.dll", "cream_api.dll"])
+            context.prereq_consent_given = item.prepared.plan.install_prereqs
+            let outcome = bluestar.services.install_plan_apply
+                .run_post_steps(item.prepared, context)
+            let host_messages: Vec<str> = []
+            for effect in outcome.host_effects {
+                host_messages.push(effect.message.clone())
+            }
+            let notice = bluestar.services.install_plan_apply
+                .outcome_summary(outcome)
+            results.push(PostResult {
+                record: outcome.record.clone(),
+                notice: "${item.prepared.record.name} ready. ${notice}",
+                host_messages: host_messages,
+            })
+            done += 1
+        } else if (found.status == .Failed || found.status == .Canceled)
+            && found.finished_seq != item.handled_finished_seq {
+            item.handled_finished_seq = found.finished_seq
+            notices.push(
+                "Install download ${found.status.name()} for ${item.prepared.record.name}: ${found.error.clone() ?? found.status_message}. Post-steps were not run; retry from Downloads to finish the install.")
+            kept.push(move item)
+            done += 1
+        } else {
+            kept.push(move item)
+        }
+    }
+    let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        // Planes encolados mientras corrían los post-pasos quedan.
+        for item in kept { box.pending_post.push(item.clone()) }
+        for result in results { box.post_results.push(result.clone()) }
+        for notice in notices { box.screen_notices.push(notice.clone()) }
+        true
+    })
+    done
+}
+
+/// Paso executor del pump: corre un job encolado hasta que se
+/// asienta (bloquea el executor como una sesión supervisada; el
+/// progreso/control cruzan por el mailbox). En shutdown no arranca
+/// jobs nuevos.
+pub fn download_pump(box_id: u64) -> u64 needs {
+    http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio,
+    std.sys.Process, bluestar.downloads.depot_ffi.DepotEngine,
+} {
+    if box_id == 0 { return 0 }
+    let facts = match std.hot.try_with_box_mut<ExecutorBox, (u64, bool)>(
+        box_id, { mut box => (box.download_box, box.stop) }) {
+        .Some(values) => values
+        .None => return 0
+    }
+    if facts.1 || facts.0 == 0 { return 0 }
+    bluestar.services.download_pump.pump_run_once(facts.0)
+}
+
+/// Aplica al Elm el snapshot del pump (por seq) y los resultados
+/// de post-pasos: cards/records/Detail refrescan sin reinicio y
+/// los efectos host pendientes salen como toast honesto.
+pub fn apply_downloads(mut state: bluestar.gui.home.State, box_id: u64) {
+    if box_id == 0 { return }
+    let taken = match std.hot.try_with_box_mut<ExecutorBox, (u64, u64, Vec<PostResult>, u64)>(box_id, { mut box =>
+        (
+            box.download_box, box.download_seq_seen,
+            std.mem.take(mut box.post_results), box.install_queue.len(),
+        )
+    }) {
+        .Some(values) => values
+        .None => return
+    }
+    let (download_box, seq_seen, post_results, installs_pending) = taken
+    if download_box != 0 {
+        match bluestar.services.download_pump.pump_poll(download_box, seq_seen) {
+            .Some(snapshot) => {
+                let seq = snapshot.seq
+                bluestar.gui.home.apply_download_snapshot(mut state, snapshot)
+                let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(
+                    box_id, { mut box =>
+                        box.download_seq_seen = seq
+                        true
+                    })
+            }
+            .None => {}
+        }
+    }
+    for result in post_results {
+        for i in 0..state.records.len() {
+            if state.records[i].id == result.record.id {
+                state.records[i].dlc_unlocker_installed =
+                    result.record.dlc_unlocker_installed
+                state.records[i].pending_create_desktop_shortcut =
+                    result.record.pending_create_desktop_shortcut
+                state.records[i].pending_create_start_menu_shortcut =
+                    result.record.pending_create_start_menu_shortcut
+                state.records[i].pending_create_steam_shortcut =
+                    result.record.pending_create_steam_shortcut
+                state.records[i].awaiting_post_update_redeploy =
+                    result.record.awaiting_post_update_redeploy
+                state.records[i].pending_redeploy_emulator_id =
+                    result.record.pending_redeploy_emulator_id.clone()
+                state.records[i].pending_redeploy_dlc_unlocker =
+                    result.record.pending_redeploy_dlc_unlocker
+                state.records[i].pending_redeploy_fix_layer_ids =
+                    result.record.pending_redeploy_fix_layer_ids.clone()
+                state.records[i].pending_redeploy_game_fix_id =
+                    result.record.pending_redeploy_game_fix_id.clone()
+            }
+        }
+        if state.detail.present && state.detail.record.id == result.record.id {
+            state.detail.record.dlc_unlocker_installed =
+                result.record.dlc_unlocker_installed
+            state.detail.record.pending_create_desktop_shortcut =
+                result.record.pending_create_desktop_shortcut
+            state.detail.record.pending_create_start_menu_shortcut =
+                result.record.pending_create_start_menu_shortcut
+            state.detail.record.pending_create_steam_shortcut =
+                result.record.pending_create_steam_shortcut
+            state.detail.record.awaiting_post_update_redeploy =
+                result.record.awaiting_post_update_redeploy
+            state.detail.record.pending_redeploy_emulator_id =
+                result.record.pending_redeploy_emulator_id.clone()
+            state.detail.record.pending_redeploy_dlc_unlocker =
+                result.record.pending_redeploy_dlc_unlocker
+            state.detail.record.pending_redeploy_fix_layer_ids =
+                result.record.pending_redeploy_fix_layer_ids.clone()
+            state.detail.record.pending_redeploy_game_fix_id =
+                result.record.pending_redeploy_game_fix_id.clone()
+        }
+        if result.notice.len() > 0 {
+            state.notice = result.notice.clone()
+        }
+        for message in result.host_messages {
+            let _ = bluestar.gui.dialogs.push_toast(
+                mut state.dialog, .Warning, message, "", "", "", 20000)
+        }
+    }
+    if installs_pending > 0
+        || (download_box != 0
+            && bluestar.services.download_pump.pump_has_work(download_box)) {
+        state.downloads_polling = true
+    }
+}
+
+/// Cancela la descarga activa al cerrar (vía AA): el flag cruza
+/// por el mailbox y el runner corta entre chunks / pide cancel al
+/// sidecar; los jobs en cola no arrancan (stop ya pedido).
+priv fn cancel_downloads_on_shutdown(box_id: u64) {
+    let download_box = match std.hot.try_with_box_mut<ExecutorBox, u64>(
+        box_id, { mut box => box.download_box }) {
+        .Some(value) => value
+        .None => 0
+    }
+    if download_box == 0 { return }
+    let snapshot = bluestar.services.download_pump.pump_snapshot(download_box)
+    if snapshot.running_id is .Some(id) {
+        let _ = bluestar.services.download_pump.pump_command(
+            download_box, id, .Cancel, "")
+    }
+}
+
 /// Queues confirmed dialog effects, kill requests and Detail
 /// mutation snapshots the Home model logged (vía O). No IO here.
 pub fn queue_host_work(mut state: bluestar.gui.home.State, box_id: u64) {
@@ -892,7 +1498,7 @@ pub fn host_pump(box_id: u64) -> u64
     }
 {
     if box_id == 0 { return 0 }
-    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostJob>, Vec<bluestar.gui.home.DetailMutation>, str, str, bluestar.core.blu.BluMembership, Vec<str>, bluestar.services.blu_activation.BluConfig, bluestar.services.blu_activation.RefreshState, bool, i64, bluestar.services.secrets.SecretStore)>(box_id, { mut box =>
+    let job = match std.hot.try_with_box_mut<ExecutorBox, (Vec<HostJob>, Vec<bluestar.gui.home.DetailMutation>, str, str, bluestar.core.blu.BluMembership, Vec<str>, bluestar.services.blu_activation.BluConfig, bluestar.services.blu_activation.RefreshState, bool, i64, bluestar.services.secrets.SecretStore, Vec<InstallJob>, u64, bluestar.services.download_pump.PumpHost, Option<str>, Option<str>)>(box_id, { mut box =>
         let jobs = std.mem.take(mut box.host_queue)
         let mutations = std.mem.take(mut box.mutation_queue)
         let renew = box.blu_renew_pending
@@ -900,15 +1506,20 @@ pub fn host_pump(box_id: u64) -> u64
         (jobs, mutations, box.app_data.clone(), box.separator.clone(),
          box.membership.clone(), box.running.clone(),
          box.blu_config.clone(), box.blu_state, renew,
-         box.blu_last_verify, box.secret_store.clone())
+         box.blu_last_verify, box.secret_store.clone(),
+         std.mem.take(mut box.install_queue), box.download_box,
+         box.pump_host.clone(), box.depot_manifest_file.clone(),
+         box.depot_key_hex.clone())
     }) {
         .Some(values) => values
         .None => return 0
     }
     let (jobs, mutations, app_data, separator, membership, running,
         blu_config, blu_state, blu_renew, blu_last_verify,
-        secret_store) = job
-    if jobs.len() == 0 && mutations.len() == 0 && !blu_renew { return 0 }
+        secret_store, install_jobs, download_box, pump_host,
+        depot_manifest_file, depot_key_hex) = job
+    if jobs.len() == 0 && mutations.len() == 0 && !blu_renew
+        && install_jobs.len() == 0 { return 0 }
     let blu_now = std.sys.Clock.wall().ns / 1000000000
     let blu_membership = membership.clone()
     let results: Vec<HostResult> = []
@@ -1076,34 +1687,41 @@ pub fn host_pump(box_id: u64) -> u64
                     }
                 }
             }
-            "install" => {
-                let path = effect.path.trim()
-                if path.len() == 0 || !safe_delete_path(path, app_data) {
-                    result.notice = "Install refused: unsafe destination path."
-                } else {
-                    let _ = try std.sys.Fs.make_dir_all(path)
-                    let dlc_ids: Vec<str> = []
-                    for selected in effect.selected {
-                        if selected.starts_with("dlc:") {
-                            dlc_ids.push(selected[4..selected.len()].clone())
+            "download_start" => {
+                // Vía AA: arranque directo al pump global con los
+                // depots seleccionados en Detail.
+                let depot_ids: Vec<u64> = []
+                for selected in effect.selected {
+                    if selected.starts_with("depot:") {
+                        match bluestar.storage.parse_decimal_u64(
+                            selected[6..selected.len()]) {
+                            .Some(id) => depot_ids.push(id)
+                            .None => {}
                         }
                     }
-                    let dlc_text = ""
-                    for id in dlc_ids {
-                        if dlc_text.len() > 0 { dlc_text = "${dlc_text}," }
-                        dlc_text = "${dlc_text}${id}"
-                    }
-                    let saved = persist_record_fields(app_data, separator, record, [
-                        ("installPath", "\"${path}\""),
-                        ("status", "1"),
-                        ("emulatorEnabled", json_bool(effect.value != "none" && effect.value.len() > 0)),
-                        ("unlockedDlcIds", "[${dlc_text}]"),
-                    ])
-                    result.ok = saved
-                    result.notice = if saved {
-                        "Install prepared for ${record.name}; download queued in Detail."
-                    } else { "Install could not be persisted for ${record.name}." }
                 }
+                if record.install_path.trim().len() == 0 {
+                    result.notice =
+                        "Download refused for ${record.name}: no install path; use Install to choose one."
+                } else {
+                    let request = job_request_for_start(
+                        record, depot_ids,
+                        depot_manifest_file, depot_key_hex)
+                    let outcome = bluestar.services.download_pump
+                        .pump_enqueue(download_box, request)
+                    result.ok = outcome.ok
+                    result.notice = if outcome.ok {
+                        "Download queued for ${record.name}."
+                    } else {
+                        "Download for ${record.name} was not queued: ${outcome.message}"
+                    }
+                }
+            }
+            "install" => {
+                // Canal viejo: el install confirmado viaja como
+                // InstallPlan (install_queue), no como efecto.
+                result.notice =
+                    "Install for ${record.name} must go through the install plan; nothing was queued."
             }
             "blu_activation" => {
                 // Real activation service (vía S). The code comes
@@ -1214,9 +1832,33 @@ pub fn host_pump(box_id: u64) -> u64
         }
         results.push(result)
     }
-    let done = jobs.len() + mutations.len() + if blu_renew { 1 } else { 0 }
+    let new_pending: Vec<PendingPost> = []
+    for install_job in install_jobs {
+        let (install_result, pending) = execute_install_job(
+            install_job, app_data, separator, download_box, pump_host,
+            depot_manifest_file, depot_key_hex)
+        results.push(install_result)
+        if pending is .Some(item) {
+            new_pending.push(item)
+        }
+    }
+    let done = jobs.len() + mutations.len() + install_jobs.len()
+        + if blu_renew { 1 } else { 0 }
     let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
         for result in results { box.host_results.push(result.clone()) }
+        for item in new_pending {
+            let replaced = false
+            for i in 0..box.pending_post.len() {
+                if box.pending_post[i].prepared.record.id
+                    == item.prepared.record.id {
+                    box.pending_post[i] = item.clone()
+                    replaced = true
+                }
+            }
+            if !replaced {
+                box.pending_post.push(item.clone())
+            }
+        }
         box.blu_state = blu_state
         box.blu_last_verify = blu_last_verify
         box.membership = blu_membership.clone()
@@ -1451,12 +2093,14 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
     let surfaces_from = 0u64
     let detail_surfaces_from = 0u64
     let install_plans_from = 0u64
+    let downloads_from = 0u64
+    let download_box = 0u64
     let fixtures = false
-    match std.hot.try_with_box_mut<ExecutorBox, (u64, u64, u64, u64, u64, bool)>(box_id, { mut box =>
+    match std.hot.try_with_box_mut<ExecutorBox, (u64, u64, u64, u64, u64, bool, u64, u64)>(box_id, { mut box =>
         (
             box.settings_drained, box.explore_drained, box.surfaces_drained,
             box.detail_surfaces_drained, box.install_plans_drained,
-            box.use_fixtures,
+            box.use_fixtures, box.downloads_drained, box.download_box,
         )
     }) {
         .Some(values) => {
@@ -1466,6 +2110,8 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
             detail_surfaces_from = values.3
             install_plans_from = values.4
             fixtures = values.5
+            downloads_from = values.6
+            download_box = values.7
         }
         .None => {}
     }
@@ -1498,8 +2144,8 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
     // Superficies vía P ejecutadas por el host (vía R): los
     // requests de Detail van como jobs al executor; de las
     // superficies del shell solo quedan como notice honesto los
-    // kinds sin ejecución (toast_action), porque
-    // cancel_task/pause ya corren en Home sobre la Queue real
+    // kinds sin ejecución (toast_action), porque cancel_task/
+    // pause-all salen como efectos Downloads al pump (vía AA)
     // y el banner de update ejecuta en screen_pump (vía U).
     let surface_notices: Vec<str> = []
     let update_install_now = false
@@ -1527,6 +2173,11 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
             downloads_active = true
         }
     }
+    for job in state.downloads_state.jobs {
+        if job.status == .Downloading || job.status == .Queued {
+            downloads_active = true
+        }
+    }
     let surface_jobs: Vec<SurfaceJob> = []
     let m = detail_surfaces_from
     loop {
@@ -1540,14 +2191,88 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
         }
         m += 1
     }
+    // Vía AA: InstallPlan drenado ya no es notice — va como job al
+    // executor (prepare+persist+enqueue en el pump) con el record
+    // y settings del momento.
+    let install_jobs: Vec<InstallJob> = []
     let n = install_plans_from
     loop {
         if n >= state.detail.install_plans.len() { break }
         let plan = state.detail.install_plans[n].clone()
-        surface_notices.push(
-            "install_plan: host_required persist ${plan.game_name} -> ${plan.install_path}",
-        )
+        let record = bluestar.storage.empty_instance()
+        for candidate in state.records {
+            if candidate.id == plan.target {
+                record = candidate.clone()
+            }
+        }
+        if state.detail.present && state.detail.record.id == plan.target {
+            record = state.detail.record.clone()
+        }
+        install_jobs.push(InstallJob {
+            plan: plan.clone(),
+            record: record,
+            settings: state.settings_state.settings.clone(),
+            disclaimer_accepted: state.detail.disclaimer_accepted
+                || state.settings_state.settings
+                    .has_accepted_import_dlcs_disclaimer,
+        })
+        state.downloads_polling = true
         n += 1
+    }
+    // Comandos Downloads (pantalla, flyout, palette, Detail) al
+    // mailbox del pump: trabajo puro, el resultado vuelve como
+    // CommandResult en el mismo tick y el snapshot confirma.
+    let d = downloads_from
+    loop {
+        if d >= state.downloads_effects.len() { break }
+        let effect = state.downloads_effects[d].clone()
+        match effect {
+            .Pause { id } => {
+                let outcome = bluestar.services.download_pump.pump_command(
+                    download_box, id, .Pause, "")
+                bluestar.gui.home.apply_download_command_result(
+                    mut state, id, outcome.ok, outcome.message)
+            }
+            .Resume { id } => {
+                let outcome = bluestar.services.download_pump.pump_command(
+                    download_box, id, .Resume, "")
+                bluestar.gui.home.apply_download_command_result(
+                    mut state, id, outcome.ok, outcome.message)
+            }
+            .Cancel { id } => {
+                let outcome = bluestar.services.download_pump.pump_command(
+                    download_box, id, .Cancel, "")
+                bluestar.gui.home.apply_download_command_result(
+                    mut state, id, outcome.ok, outcome.message)
+            }
+            .Retry { id } => {
+                let outcome = bluestar.services.download_pump.pump_command(
+                    download_box, id, .Retry, "")
+                bluestar.gui.home.apply_download_command_result(
+                    mut state, id, outcome.ok, outcome.message)
+            }
+            .PauseAll => {
+                if download_box == 0 {
+                    bluestar.gui.home.apply_download_command_result(
+                        mut state, "", false,
+                        "Download pump unavailable: shared mailbox could not be created.")
+                } else {
+                    let asked = bluestar.services.download_pump
+                        .pump_pause_all(download_box)
+                    bluestar.gui.home.apply_download_command_result(
+                        mut state, "", true,
+                        "Pause all requested (${asked} job(s) asked to pause; queue held).")
+                }
+            }
+            .Notice { message } => {
+                if message.len() > 0 {
+                    state.notice = message.clone()
+                }
+            }
+            .Back | .None => {}
+        }
+        state.downloads_polling = true
+        d += 1
     }
     if detail_catalog_app(state) is .Some(app) {
         if fixtures {
@@ -1593,6 +2318,18 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
         for app in adds { box.add_queue.push(app.clone()) }
         for notice in surface_notices { box.screen_notices.push(notice.clone()) }
         for job in surface_jobs { box.surface_queue.push(job.clone()) }
+        for job in install_jobs {
+            let replaced = false
+            for i in 0..box.install_queue.len() {
+                if box.install_queue[i].record.id == job.record.id {
+                    box.install_queue[i] = job.clone()
+                    replaced = true
+                }
+            }
+            if !replaced {
+                box.install_queue.push(job.clone())
+            }
+        }
         if !box.use_fixtures && !box.update_check_done {
             box.update_check_queued = true
         }
@@ -1647,6 +2384,7 @@ pub fn queue_screen_effects(mut state: bluestar.gui.home.State, box_id: u64) {
         box.surfaces_drained = state.surfaces_effects.len()
         box.detail_surfaces_drained = state.detail.surface_requests.len()
         box.install_plans_drained = state.detail.install_plans.len()
+        box.downloads_drained = state.downloads_effects.len()
         true
     })
     for app in details {
@@ -3425,8 +4163,12 @@ pub fn on_with_executor(
     box_id: u64,
 ) -> ui.Cmds<bluestar.gui.home.Msg> needs { ui.WindowHost } {
     let _ = apply_outcomes(mut state, box_id)
+    // Snapshot del pump antes del mensaje: el tick DownloadsTick
+    // rearma según el estado ya aplicado (vía AA).
+    apply_downloads(mut state, box_id)
     let next = bluestar.gui.home.on(mut state, move msg, move cmds)
     queue_screen_effects(mut state, box_id)
+    apply_downloads(mut state, box_id)
     apply_screen_results(mut state, box_id)
     queue_host_work(mut state, box_id)
     apply_host_results(mut state, box_id)
@@ -3455,14 +4197,26 @@ pub fn run(
     host: HostFacts,
 ) -> u8 needs {
     std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Random,
-    std.tasks.Tasks,
+    std.sys.Stdio, std.tasks.Tasks,
     ui.WindowHost, bluestar.platform.webview.WebViewHost, http.Client,
     bluestar.services.secrets.Dpapi,
+    bluestar.downloads.depot_ffi.DepotEngine,
 } {
     let use_fixtures = host.use_fixtures
     let blu_config = host.blu_config.clone()
     let host_self_path = host.self_path.clone()
     let host_appimage = host.appimage_path.clone()
+    let host_depot_engine = host.depot_engine.clone()
+    let host_depot_ffi = host.depot_ffi
+    let host_depot_branch = host.depot_branch.clone()
+    let host_depot_branch_password = host.depot_branch_password.clone()
+    let host_depot_cdn = host.depot_cdn_base.clone()
+    let host_depot_manifest_file = host.depot_manifest_file.clone()
+    let host_depot_key = host.depot_key_hex.clone()
+    let host_depot_env = host.depot_env.clone()
+    let host_depot_timeout = host.depot_timeout_ms
+    let host_depot_grace = host.depot_cancel_grace_ms
+    let host_launcher_path = host.launcher_path.clone()
     let state = initial_state_host(host)
     // Personal API keys (vía W): resolve the secure-storage handle
     // and the bundled keys on this thread (Env does not travel
@@ -3507,7 +4261,34 @@ pub fn run(
             env_value("BLUESTAR_STEAM_API_KEY"), .None,
         )
     let box_id = executor_box_new(state.facts)
+    // Pump de descargas (vía AA): host facts como el CLI + settings
+    // de descarga; la cola vive en su propio mailbox compartido.
+    let pump_host = bluestar.services.download_pump.PumpHost.with_settings(
+        bluestar.services.download_pump.PumpHost {
+            app_data: if state.facts.app_data.trim().len() > 0 {
+                .Some(state.facts.app_data.clone())
+            } else {
+                .None
+            },
+            separator: state.separator.clone(),
+            engine_program: host_depot_engine,
+            use_ffi: host_depot_ffi,
+            branch: host_depot_branch,
+            branch_password: host_depot_branch_password,
+            cdn_base: host_depot_cdn,
+            extra_env: host_depot_env,
+            timeout_ms: host_depot_timeout,
+            cancel_grace_ms: host_depot_grace,
+        },
+        state.settings_state.settings,
+    )
+    let download_box = bluestar.services.download_pump.pump_box_new(pump_host)
     let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+        box.download_box = download_box
+        box.pump_host = pump_host.clone()
+        box.depot_manifest_file = host_depot_manifest_file.clone()
+        box.depot_key_hex = host_depot_key.clone()
+        box.launcher_path = host_launcher_path.clone()
         box.app_data = state.facts.app_data.clone()
         box.cache_dir = state.cache_dir.clone()
         box.separator = state.separator.clone()
@@ -3640,7 +4421,7 @@ pub fn run(
                     if executor_should_stop(box_id) {
                         break
                     }
-                    if executor_pump(box_id) == 0 && screen_pump(box_id) == 0 && host_pump(box_id) == 0 {
+                    if host_pump(box_id) == 0 && download_post_pump(box_id) == 0 && download_pump(box_id) == 0 && screen_pump(box_id) == 0 && executor_pump(box_id) == 0 {
                         std.sys.Clock.sleep(std.time.nanos(100000000))
                     }
                 }
@@ -3679,8 +4460,11 @@ pub fn run(
                 },
             )
             executor_request_stop(box_id)
+            cancel_downloads_on_shutdown(box_id)
             let _ = std.tasks.Task.join_ok(move webview_task)
             let _ = std.tasks.Task.join_ok(move executor_task)
+            // Post-pasos de un job que completó justo al cerrar.
+            let _ = download_post_pump(box_id)
         }
         0u8
     }
@@ -3722,6 +4506,9 @@ pub fn main() -> u8 needs {
         if arg == "--explore" {
             open_screen = "explore"
         }
+        if arg == "--downloads" {
+            open_screen = "downloads"
+        }
     }
     let now_unix = std.sys.Clock.wall().ns / 1000000000
     let self_path: Option<str> = try { std.sys.Process.self_path()? }
@@ -3753,35 +4540,98 @@ pub fn main() -> u8 needs {
             }
         }
     }
-    provide {
-        std.sys.Host, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live,
-        std.tasks.PoolTasks, ui.WindowHost,
-        bluestar.platform.webview.Sys, bluestar.platform.webview.Live,
-        bluestar.services.secrets.DpapiSys,
-        bluestar.services.secrets.LiveDpapi,
-        http.Client.Reactor(http.ClientReactorConfig {
-            allow_http: false,
-            allow_private_ips: false,
-        }),
-        http.Client.Redirects(http.RedirectConfig {}),
-    } {
-        run(HostFacts {
-            app_data: app_data.clone(),
-            blu: bluestar.resolve_blu(blu_config, now_unix),
-            blu_config: blu_config.clone(),
-            steam_root: steam_root,
-            umu_run: bluestar.locate_umu_run(home, separator),
-            proton_script: proton_script,
-            wineserver: wineserver,
-            compat_prefix_root: compat_prefix_root,
-            env: bluestar.launch_child_env(),
-            use_fixtures: use_fixtures,
-            open_detail: open_detail,
-            open_screen: open_screen,
-            greeting_hour: local_hour(),
-            self_path: self_path.clone(),
-            appimage_path: env_value("APPIMAGE"),
-        })
+    // Depot engine como el CLI: env gana, si no el sidecar junto
+    // al exe; FFI solo con opt-in explícito.
+    let depot_beside = bluestar.downloads.depot_sidecar
+        .beside_exe_candidate(self_path.clone(), separator, os is .Windows)
+    let depot_beside_exists = match depot_beside {
+        .Some(candidate) => fs_exists(candidate)
+            && match (try std.sys.Fs.stat(candidate)) {
+                .Ok(stat) => !(stat.kind is .Dir)
+                .Err(_) => false
+            }
+        .None => false
+    }
+    let appimage = env_value("APPIMAGE")
+    let host_facts = HostFacts {
+        app_data: app_data.clone(),
+        blu: bluestar.resolve_blu(blu_config, now_unix),
+        blu_config: blu_config.clone(),
+        steam_root: steam_root,
+        umu_run: bluestar.locate_umu_run(home, separator),
+        proton_script: proton_script,
+        wineserver: wineserver,
+        compat_prefix_root: compat_prefix_root,
+        env: bluestar.launch_child_env(),
+        use_fixtures: use_fixtures,
+        open_detail: open_detail,
+        open_screen: open_screen,
+        greeting_hour: local_hour(),
+        self_path: self_path.clone(),
+        appimage_path: appimage.clone(),
+        depot_engine: bluestar.downloads.depot_sidecar
+            .resolve_engine_program(
+                env_value("BLUESTAR_DEPOT_ENGINE"), depot_beside,
+                depot_beside_exists),
+        depot_ffi: env_flag("BLUESTAR_DEPOT_FFI"),
+        depot_branch: env_value("BLUESTAR_DEPOT_BRANCH"),
+        depot_branch_password: env_value("BLUESTAR_DEPOT_BRANCH_PASSWORD"),
+        depot_cdn_base: env_value("DDM_CDN_BASE"),
+        depot_manifest_file: env_value("BLUESTAR_DEPOT_MANIFEST_FILE"),
+        depot_key_hex: env_value("DDM_DEPOT_KEY"),
+        depot_env: depot_child_env(),
+        depot_timeout_ms: env_u64("BLUESTAR_DEPOT_TIMEOUT_MS", 0),
+        depot_cancel_grace_ms: env_u64("BLUESTAR_DEPOT_CANCEL_GRACE_MS", 2000),
+        launcher_path: bluestar.services.shortcuts.resolve_launcher_path(
+            bluestar.services.shortcuts.LauncherPathFacts {
+                appimage: appimage.clone(),
+                appimage_exists: match appimage {
+                    .Some(path) => fs_exists(path)
+                    .None => false
+                },
+                process_path: self_path.clone(),
+                process_exists: match self_path {
+                    .Some(path) => fs_exists(path)
+                    .None => false
+                },
+            },
+        ),
+    }
+    // DepotEngine: Live solo si el FFI está opt-in; si no, NoFfi
+    // garantiza que el motor in-process nunca corre.
+    if host_facts.depot_ffi {
+        provide {
+            std.sys.Host, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live,
+            std.tasks.PoolTasks, ui.WindowHost,
+            bluestar.platform.webview.Sys, bluestar.platform.webview.Live,
+            bluestar.services.secrets.DpapiSys,
+            bluestar.services.secrets.LiveDpapi,
+            bluestar.downloads.depot_ffi.Engine,
+            bluestar.downloads.depot_ffi.Live,
+            http.Client.Reactor(http.ClientReactorConfig {
+                allow_http: false,
+                allow_private_ips: false,
+            }),
+            http.Client.Redirects(http.RedirectConfig {}),
+        } {
+            run(host_facts)
+        }
+    } else {
+        provide {
+            std.sys.Host, http.DnsLookup, tls.awslc.Sys, tls.awslc.Live,
+            std.tasks.PoolTasks, ui.WindowHost,
+            bluestar.platform.webview.Sys, bluestar.platform.webview.Live,
+            bluestar.services.secrets.DpapiSys,
+            bluestar.services.secrets.LiveDpapi,
+            bluestar.downloads.depot_ffi.NoFfi,
+            http.Client.Reactor(http.ClientReactorConfig {
+                allow_http: false,
+                allow_private_ips: false,
+            }),
+            http.Client.Redirects(http.RedirectConfig {}),
+        } {
+            run(host_facts)
+        }
     }
 }
 
@@ -4510,5 +5360,124 @@ test "gui personal api key save delete through settings and host pump" {
             store, .None, .None,
         )
         assert steam_after.steam_api_key == .Some("fixture-steam-env-key")
+    }
+}
+
+test "gui install plan enqueues pump, cancel retry reach it, Ready refreshes card" {
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed,
+        http.Client.Stub(.empty()),
+        bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.services.secrets.NoDpapi, ui.WindowHost,
+    } {
+        let id = "11111111-2222-3333-4444-555555555555"
+        let _ = try std.sys.Fs.make_dir_all("/data/BlueStar/instances/${id}")
+        let _ = try std.sys.write_text(
+            "/data/BlueStar/instances/${id}/instance.json",
+            bluestar.storage.fixtures.READY_INSTANCE_JSON,
+        )
+        let _ = try std.sys.write_text(
+            "/data/BlueStar/settings.json",
+            bluestar.storage.fixtures.SETTINGS_JSON,
+        )
+        let state = initial_state_host(HostFacts {
+            app_data: .Some("/data/BlueStar"),
+        })
+        assert state.cards.len() == 1
+        state.settings_state.settings.has_accepted_import_dlcs_disclaimer = false
+        let box_id = executor_box_new(state.facts)
+        assert box_id != 0
+        let pump_host = bluestar.services.download_pump.PumpHost {
+            app_data: .Some("/data/BlueStar"),
+            separator: "/",
+        }
+        let download_box = bluestar.services.download_pump
+            .pump_box_new(pump_host)
+        assert download_box != 0
+        let _ = std.hot.try_with_box_mut<ExecutorBox, bool>(box_id, { mut box =>
+            box.app_data = "/data/BlueStar"
+            box.separator = "/"
+            box.download_box = download_box
+            box.pump_host = pump_host.clone()
+            true
+        })
+        // InstallPlan confirmado en Detail: se drena como job, no
+        // como notice, y el executor lo prepara/persiste/encola.
+        state.detail.install_plans.push(bluestar.gui.dialogs.InstallPlan {
+            target: id.clone(),
+            game_name: "Fixture Ready Game",
+            install_path: "/games/fixture",
+            emulator_id: "none",
+            depot_ids: [999002],
+            dlc_ids: [999010],
+            disclaimer_accepted: true,
+            shortcut_desktop: false,
+            shortcut_start_menu: false,
+            shortcut_steam: false,
+            install_prereqs: false,
+        })
+        queue_screen_effects(mut state, box_id)
+        assert host_pump(box_id) == 1
+        apply_host_results(mut state, box_id)
+        assert state.notice.contains("Install queued")
+        // Persistido status 0 antes de descargar; disclaimer en
+        // settings; job encolado en el pump.
+        let saved = bluestar.storage.load_instances(
+            "/data/BlueStar/instances", "/") catch {
+            bluestar.storage.StorageError { .. } =>
+                bluestar.storage.InstanceLoad { instances: [], warnings: [] }
+        }
+        assert saved.instances[0].status_code == 0
+        assert saved.instances[0].install_path == "/games/fixture"
+        let settings_saved = bluestar.storage.load_settings(
+            "/data/BlueStar/settings.json").settings
+        assert settings_saved.has_accepted_import_dlcs_disclaimer
+        let queued = bluestar.services.download_pump
+            .pump_snapshot(download_box)
+        assert queued.jobs.len() == 1
+        assert queued.jobs[0].status == .Queued
+        apply_downloads(mut state, box_id)
+        assert state.downloads_state.jobs.len() == 1
+        assert state.cards[0].status == .Updating
+        // Cancel desde la pantalla llega al pump; retry re-encola.
+        state.downloads_effects.push(.Cancel { id: id.clone() })
+        queue_screen_effects(mut state, box_id)
+        let canceled = bluestar.services.download_pump
+            .pump_snapshot(download_box)
+        assert canceled.jobs[0].status == .Canceled
+        state.downloads_effects.push(.Retry { id: id.clone() })
+        queue_screen_effects(mut state, box_id)
+        let retried = bluestar.services.download_pump
+            .pump_snapshot(download_box)
+        assert retried.jobs[0].status == .Queued
+        // Segmento stub completa: Ready + post-pasos + card sin
+        // reinicio.
+        let ran = bluestar.services.download_pump.pump_run_once_with(
+            download_box, "2027-01-01T00:00:00.0000000+00:00", 720,
+            { request =>
+                bluestar.services.download_pump.SegmentOutcome {
+                    status: .Completed,
+                    downloaded_bytes: 100,
+                    total_bytes: 100,
+                    instance_status_code: 2,
+                    instance_persisted: request.is_last,
+                    executable_path: .Some("/games/fixture/game.exe"),
+                }
+            },
+        )
+        assert ran == 1
+        assert download_post_pump(box_id) == 1
+        apply_downloads(mut state, box_id)
+        assert state.cards[0].status == .Ready
+        assert state.cards[0].executable_path
+            == .Some("/games/fixture/game.exe")
+        assert state.records[0].status_code == 2
+        assert state.notice.contains("ready")
+        assert state.downloads_state.jobs[0].status == .Completed
+        // Pause-all también llega al mailbox (hold de cola).
+        state.downloads_effects.push(.PauseAll)
+        queue_screen_effects(mut state, box_id)
+        assert bluestar.services.download_pump
+            .pump_snapshot(download_box).held
     }
 }
