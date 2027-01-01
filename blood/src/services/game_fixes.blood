@@ -1037,6 +1037,24 @@ pub struct FixHostContext {
     pub extractor_override: Option<str> = .None
 }
 
+/// Resuelve la clave DepotBox del contexto con la precedencia
+/// unificada AK-3 (personal en secure storage > entorno >
+/// bundled, `personal_keys.resolve_depotbox_key`): el mismo
+/// criterio que el pump de manifests. Solo memoria, nunca log.
+pub fn FixHostContext.with_resolved_depotbox_key(
+    context: FixHostContext,
+    store: bluestar.services.secrets.SecretStore,
+    from_env: Option<str>,
+    bundled: Option<str>,
+) -> FixHostContext
+needs { std.sys.Fs, std.sys.Process, bluestar.services.secrets.Dpapi } {
+    let resolved = context.clone()
+    resolved.depotbox_api_key =
+        bluestar.services.personal_keys.resolve_depotbox_key(
+            store, from_env, bundled)
+    move resolved
+}
+
 priv fn sanitize_identifier(id: str) -> str {
     let out = ""
     for i in 0..id.len() {
@@ -1646,4 +1664,33 @@ test "game fixes split catalog online extra pending preselect" {
         FixCatalog { code: "offline", message: "", fixes: [] }, "", [])
     assert empty.code == "offline" && empty.online_fix_id == ""
     assert empty.extra.len() == 0
+}
+
+test "game fixes depotbox key resolution personal over env bundled" {
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.services.secrets.NoDpapi,
+    } {
+        let store = bluestar.services.secrets.SecretStore {
+            dir: "/data/BlueStar/secure",
+            os: .Linux,
+            secret_tool: .None,
+            machine_id: .Some(std.bytes.of_str("linux|fixture-machine-id")),
+            allow_plain_file: false,
+        }
+        let base = FixHostContext { app_data: "/data/BlueStar" }
+        assert base.clone().with_resolved_depotbox_key(
+            store, .Some("fixture-env-key"), .Some("fixture-bundled-key"),
+        ).depotbox_api_key == .Some("fixture-env-key")
+        let _ = bluestar.services.personal_keys.save_depotbox_key(
+            store, "fixture-personal-key")?
+        assert base.clone().with_resolved_depotbox_key(
+            store, .Some("fixture-env-key"), .Some("fixture-bundled-key"),
+        ).depotbox_api_key == .Some("fixture-personal-key")
+        assert bluestar.services.personal_keys.delete_depotbox_key(store)?
+        assert base.with_resolved_depotbox_key(
+            store, .None, .Some("fixture-bundled-key"),
+        ).depotbox_api_key == .Some("fixture-bundled-key")
+    }
 }

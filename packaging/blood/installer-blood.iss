@@ -135,8 +135,8 @@ Type: files; Name: "{app}\tools\protobuf-net.Core.dll"
 Type: files; Name: "{app}\prerequisites\MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{autoprograms}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--gui"
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--gui"; Tasks: desktopicon
 
 [Registry]
 ; Idéntico al .NET: handlers nxm:// y bluestar://.
@@ -151,11 +151,11 @@ Root: HKA; Subkey: "Software\Classes\bluestar\shell\open\command"; ValueType: st
 
 [Run]
 ; Interactivo: checkbox postinstall como el .NET.
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--gui"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 ; Silencioso (auto-update): relanzar igual. Sin esto, el updater
 ; /VERYSILENT deja la app cerrada. Check: WizardSilent evita doble
 ; lanzamiento en interactivo.
-Filename: "{app}\{#MyAppExeName}"; Flags: nowait runasoriginaluser; Check: WizardSilent
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--gui"; Flags: nowait runasoriginaluser; Check: WizardSilent
 
 [Code]
 const

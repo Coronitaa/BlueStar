@@ -897,12 +897,17 @@ priv fn entry_segments(path: str) -> Vec<str> {
 priv fn zip_options() -> zip.Options {
     // pkg/zip defaults (256 MiB archive, 64 MiB entry) are far below
     // game-archive sizes; raise them and let memory be the limit.
+    // validate_paths stays off: since Blood 0.0.29 it defaults on and
+    // rejects backslash separators outright, while entry_path_is_safe
+    // below is the confined check (it normalizes them, then refuses
+    // traversal/absolute/drive shapes before anything is written).
     zip.Options {
         max_entries: 1000000,
         max_archive_bytes: 64 * 1024 * 1024 * 1024,
         max_entry_bytes: 64 * 1024 * 1024 * 1024,
         max_inflated_bytes: 256 * 1024 * 1024 * 1024,
         max_inflate_bytes: 64 * 1024 * 1024 * 1024,
+        validate_paths: false,
     }
 }
 

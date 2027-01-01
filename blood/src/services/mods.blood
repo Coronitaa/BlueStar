@@ -716,15 +716,6 @@ priv fn collect_folder(
     }
 }
 
-priv fn zip_options() -> zip.Options {
-    zip.Options {
-        max_entries: 100000,
-        max_archive_bytes: 64 * 1024 * 1024 * 1024,
-        max_entry_bytes: 64 * 1024 * 1024 * 1024,
-        max_inflated_bytes: 256 * 1024 * 1024 * 1024,
-        max_inflate_bytes: 64 * 1024 * 1024 * 1024,
-    }
-}
 
 /// Reads a local source into staged files: a folder as-is, an
 /// archive (ZIP/tar/tar.gz in Blood, RAR/7z through a system

@@ -5,6 +5,7 @@ It exists so scripts and AI agents can do everything the GUI can do for
 library management, without clicking through windows.
 
 ```
+BlueStar                   open the GUI (same as --gui)
 BlueStar cli <group> <command> [options] [--json]
 BlueStar cli                 start the interactive REPL
 BlueStar --cli ...           same as `cli`
@@ -124,10 +125,11 @@ starts.
 | `refix check-update` | Installed and latest ReFix version. |
 | `refix releases` | Available ReFix releases. |
 | `refix update-outdated --yes [--dry-run]` | Update every instance running an old ReFix. Without `--yes` it lists them and stops. |
-| `refix profiles <ref>` | ReFix profiles for the instance: game/importable split, active profile and save entries (Steam ids redacted). Root is the `ReFix` sibling of the BlueStar app-data dir, as in .NET. |
+| `refix profiles <ref>` | ReFix profiles for the instance: game/importable split, active profile, save entries and per-profile `sync.ini` metadata (`lastHash`, `lastSync`, `lastRemoteHash`, `lastRemoteTag`; Steam ids redacted). Root is the `ReFix` sibling of the BlueStar app-data dir, as in .NET. |
 | `refix profile-create --name <name> [--dry-run]` | Create a ReFix profile. |
 | `refix profile-activate <ref> <profileId> [--dry-run]` | Activate a profile with a transactional save swap. |
 | `refix profile-import <ref> <profileId> [--dry-run]` | Assign an existing profile to the instance. |
+| `refix profile-progress <ref> <profileId> [--spanish]` | Achievement/progress summary of one profile for the instance: `Profiles/<id>/Stats/<appid>/stats.ini` merged with the cached `Achievements/<appid>/` schema (Spanish first with `--spanish`), playtime, stat count and the profile's `sync.ini` metadata. Read-only, as in .NET (ReFix writes `stats.ini`/`sync.ini`); no Steam id is emitted. |
 
 ### DLCs
 
@@ -173,6 +175,8 @@ reads it from stdin or `BLUESTAR_NXM_LINK`, never as an argument.
 | `mods loader-releases <ref> --loader bepinex\|ue4ss [--prereleases]` | Loader releases installable for the instance (builtin fallback offline). |
 | `mods loader-install <ref> --loader bepinex\|ue4ss [--version <v>] [--prereleases] [--dry-run]` | Install/update the mod loader, preserving existing mods and config. SHA-256 is verified when GitHub publishes a digest; otherwise the result declares `digestVerified: false`. |
 | `mods loader-uninstall <ref> --loader bepinex\|ue4ss --yes [--delete-mods] [--dry-run]` | Remove exactly the loader manifest files; mods/config stay unless `--delete-mods`. |
+| `mods loader-status <ref> --loader bepinex\|ue4ss` | Installed/enabled state and installed version: from the BlueStar loader manifest, or a corroborated pre-existing install (`source: "preexisting"`, version empty/unknown). A bare proxy DLL without loader files is reported not installed with `entrypointPresent: true`. |
+| `mods loader-toggle <ref> --loader bepinex\|ue4ss --on\|--off [--dry-run]` | Enable/disable without uninstalling: renames only the entrypoint proxy (`winhttp.dll` / `dwmapi.dll`) to/from `<entrypoint>.disabled`; mods and config stay untouched. Idempotent; refuses when both names exist. |
 | `workshop info <publishedFileId>` | Workshop item details. No BLU required. |
 | `workshop support <appId>` | Whether the app has workshop support. No BLU required. |
 
@@ -192,7 +196,7 @@ echo "YOUR-CODE" | BlueStar cli blu activate --json
 
 | Command | Description |
 |---|---|
-| `shortcuts add <ref> [--steam] [--desktop] [--start-menu] [--dry-run]` | Create shortcuts. Steam is the default. Steam shortcuts launch through BlueStar so playtime is tracked on the shortcut. |
+| `shortcuts add <ref> [--steam] [--desktop] [--start-menu] [--dry-run]` | Create shortcuts. Steam is the default. Steam shortcuts launch through BlueStar so playtime is tracked on the shortcut. `--desktop`/`--start-menu` are not wired in the CLI yet (`lnk_not_ported`); the GUI creates those. |
 | `settings show` | Current settings, secrets redacted. |
 | `settings get <key>` | One setting, secrets redacted. |
 | `settings set <key> <value> [--dry-run]` | Set one of: `language`, `download-dir`, `delete-depots-after-install`, `show-nsfw`, `show-drm`, `explore-grid-view`. Booleans accept `true/on/yes/1` and `false/off/no/0`. |
@@ -233,8 +237,9 @@ BlueStar cli instances delete "Old Game" --delete-files --dry-run --json
   `no_depots` until the depots are resolved.
 - Per-DLC enable/disable toggles are not exposed; `dlc install` and
   `dlc uninstall` cover the whole Import DLCs deployment.
-- Mod loader install/uninstall is available in the CLI and the GUI
-  Mods tab (BLU); release choice is newest stable or `--version`.
+- Mod loader install/uninstall, status/version and enable/disable
+  toggle are available in the CLI and the GUI Mods tab (BLU);
+  release choice is newest stable or `--version`.
 - ReFix profiles can be listed/created/activated/imported from the
   CLI; profile selection at launch is not exposed.
 - `catalog search`/`suggest`/`explore` answer from the local catalog

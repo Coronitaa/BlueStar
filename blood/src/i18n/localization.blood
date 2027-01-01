@@ -1,7 +1,7 @@
 /// Runtime string localization: the Blood counterpart of
 /// `LocalizationService` / `ILocalizationService` over the generated
 /// tables in `bluestar.i18n.tables` (from `Themes/Strings.en.xaml` and
-/// `Strings.es.xaml`, 2202 keys each, identical key sets).
+/// `Strings.es.xaml`, 2207 keys each, identical key sets).
 ///
 /// Language handling mirrors `LocalizationService.SetLanguage`: any
 /// code whose lowercase form starts with `es` is Spanish, everything
@@ -77,7 +77,7 @@ pub fn display_name(code: str) -> str {
 }
 
 /// Loads and unescapes the generated tables. Splitting three blobs of
-/// 2202 entries is the only setup cost; there is no file or network IO.
+/// 2207 entries is the only setup cost; there is no file or network IO.
 pub fn load() -> StringTable {
     let en: Vec<str> = []
     for entry in bluestar.i18n.tables.en_blob().split(bluestar.i18n.tables.ENTRY_SEPARATOR) {
@@ -549,12 +549,12 @@ priv fn parse_signed(text: str) -> Option<i64> {
     .None
 }
 
-test "i18n tables hold 2202 sorted unique keys per language" {
+test "i18n tables hold 2207 sorted unique keys per language" {
     let table = load()
-    assert table.keys.len() == 2202
-    assert table.en.len() == 2202
-    assert table.es.len() == 2202
-    assert bluestar.i18n.tables.KEY_COUNT == 2202
+    assert table.keys.len() == 2207
+    assert table.en.len() == 2207
+    assert table.es.len() == 2207
+    assert bluestar.i18n.tables.KEY_COUNT == 2207
     for i in 0..table.keys.len() {
         assert table.keys[i].starts_with("String_")
         if i > 0 {
@@ -597,6 +597,17 @@ test "i18n lookup, language normalization and fallback" {
     let table = load()
     assert table.text("en", "String_Cancel") == "Cancel"
     assert table.text("es", "String_Cancel") == "Cancelar"
+    // Loader status keys used by gui/detail (AK glue).
+    assert table.text("en", "String_Enabled") == "enabled"
+    assert table.text("es", "String_Enabled") == "activado"
+    assert table.text("en", "String_Disabled") == "disabled"
+    assert table.text("es", "String_Disabled") == "desactivado"
+    assert table.text("en", "String_Enable") == "Enable"
+    assert table.text("es", "String_Enable") == "Activar"
+    assert table.text("en", "String_Disable") == "Disable"
+    assert table.text("es", "String_Disable") == "Desactivar"
+    assert table.text("en", "String_NotInstalled") == "not installed"
+    assert table.text("es", "String_NotInstalled") == "no instalado"
     assert table.text("es-419", "String_Cancel") == "Cancelar"
     assert table.text("ES", "String_Cancel") == "Cancelar"
     assert table.text("en-US", "String_Cancel") == "Cancel"

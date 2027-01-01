@@ -1,8 +1,12 @@
-/// Claves API personales de CurseForge, Nexus Mods y Steam
-/// (Workshop) en secure storage (vía W): el usuario puede guardar
-/// su propia clave, que gana sobre la del entorno y, en
-/// CurseForge/Nexus, sobre la bundled de `bluestar.dat`. Steam no
-/// tiene clave bundled: es personal de la cuenta del usuario.
+/// Claves API personales de CurseForge, Nexus Mods, Steam
+/// (Workshop) y DepotBox en secure storage (vía W + AK-3): el
+/// usuario puede guardar su propia clave, que gana sobre la del
+/// entorno y, en CurseForge/Nexus/DepotBox, sobre la bundled de
+/// `bluestar.dat`. Steam no tiene clave bundled: es personal de
+/// la cuenta del usuario. DepotBox no es un `ApiKeyProvider` de
+/// mods (no tiene búsqueda de mods): su clave personal vive bajo
+/// la entrada `depotbox_api_key` y la consumen el pump de
+/// manifests y game fixes con la misma precedencia.
 ///
 /// Contrato:
 /// - El valor vive SOLO en `bluestar.services.secrets` (keyring de
@@ -24,9 +28,10 @@
 ///   `None` a propósito: el valor plano legacy de settings.json
 ///   nunca se extrae, solo su flag. El placeholder `YOUR-API-KEY`
 ///   y los blancos cuentan como ausentes en las tres fuentes.
-/// - Solo CurseForge, Nexus y Steam: son los providers con
-///   búsqueda / descarga real en `host_mods` (Steam habilita la
-///   búsqueda de texto de Workshop). mod.io y Thunderstore no tienen
+/// - Solo CurseForge, Nexus, Steam y DepotBox: son los providers
+///   con consumo real (búsqueda / descarga en `host_mods`, Steam
+///   habilita la búsqueda de texto de Workshop, DepotBox alimenta
+///   manifests y game fixes). mod.io y Thunderstore no tienen
 ///   servicio de descarga, así que guardar su clave acá sería
 ///   prometer algo que nadie consume: responden
 ///   `unsupported_provider`.
@@ -292,6 +297,136 @@ pub fn resolve_provider_key(
     )
 }
 
+// ── Clave personal DepotBox (AK-3) ───────────────────────────────────
+//
+// Misma precedencia y mismas reglas que los providers de mods:
+// personal (secure storage) > entorno
+// (`BLUESTAR_DEPOTBOX_API_KEY`) > bundled (`defaultApiKey` de
+// `bluestar.dat`). Antes el host resolvía env > bundled y
+// settings solo exponía el flag `defaultApiKey` sin valor: no
+// había forma de guardar una clave propia. El valor nunca va a
+// settings.json, argv ni logs; la UI ve solo configured + fuente.
+
+/// Entrada de secure storage de la clave personal DepotBox.
+pub const DEPOTBOX_STORAGE_KEY: str = "depotbox_api_key"
+
+/// True si el id de provider de un efecto/UI es DepotBox
+/// (`depotbox`, con alias `depot_box` / `default` por el nombre
+/// legacy `defaultApiKey` de settings).
+pub fn is_depotbox_id(id: str) -> bool {
+    match std.text.ascii_lower_str(id.trim()) {
+        "depotbox" | "depot_box" | "default" => true
+        _ => false
+    }
+}
+
+/// Guarda la clave personal DepotBox en secure storage. Mismas
+/// validaciones que `save_personal_key`: blanco, placeholder o
+/// con blancos internos se rechaza sin eco del valor.
+pub fn save_depotbox_key(
+    store: bluestar.services.secrets.SecretStore,
+    value: str,
+) -> bluestar.services.secrets.StoreOutcome
+needs { std.sys.Fs, std.sys.Process, std.sys.Random, bluestar.services.secrets.Dpapi }
+fails { bluestar.services.secrets.SecretError } {
+    if store.dir.trim().len() == 0 {
+        fail key_error(
+            "no_app_data",
+            "No app data directory is available to store the API key securely.",
+        )
+    }
+    let usable = usable_value(value)
+    if usable is .None {
+        fail key_error(
+            "invalid_api_key",
+            "That API key is empty or contains spaces; paste the key exactly as the provider issued it.",
+        )
+    }
+    bluestar.services.secrets.set_secret(
+        store,
+        DEPOTBOX_STORAGE_KEY,
+        usable ?? "",
+    )?
+}
+
+/// Borra la clave personal DepotBox de todos los backends; true
+/// si había algo. No toca entorno ni bundled.
+pub fn delete_depotbox_key(
+    store: bluestar.services.secrets.SecretStore,
+) -> bool
+needs { std.sys.Fs, std.sys.Process }
+fails { bluestar.services.secrets.SecretError } {
+    if store.dir.trim().len() == 0 {
+        return false
+    }
+    bluestar.services.secrets.delete_secret(store, DEPOTBOX_STORAGE_KEY)?
+}
+
+/// Clave personal DepotBox guardada, o `None` si no hay o no es
+/// utilizable. Solo para resolver la clave efectiva.
+pub fn depotbox_key(
+    store: bluestar.services.secrets.SecretStore,
+) -> Option<str>
+needs { std.sys.Fs, std.sys.Process, bluestar.services.secrets.Dpapi }
+fails { bluestar.services.secrets.SecretError } {
+    if store.dir.trim().len() == 0 {
+        return .None
+    }
+    let stored = bluestar.services.secrets.get_secret(
+        store,
+        DEPOTBOX_STORAGE_KEY,
+    )?
+    match stored {
+        .Some(value) => usable_value(value)
+        .None => .None
+    }
+}
+
+/// Estado para la UI: solo si hay clave personal DepotBox usable.
+pub fn depotbox_key_configured(
+    store: bluestar.services.secrets.SecretStore,
+) -> bool needs { std.sys.Fs, std.sys.Process, bluestar.services.secrets.Dpapi } {
+    match (try depotbox_key(store)) {
+        .Ok(value) => value is .Some(_)
+        .Err(_) => false
+    }
+}
+
+/// Clave DepotBox efectiva: personal > entorno > bundled, la
+/// única resolución que deben usar pump de manifests y game
+/// fixes. `from_env` y `bundled` los aporta el caller ya leídos;
+/// un fallo de lectura del secure storage degrada a env/bundled.
+pub fn resolve_depotbox_key(
+    store: bluestar.services.secrets.SecretStore,
+    from_env: Option<str>,
+    bundled: Option<str>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, bluestar.services.secrets.Dpapi } {
+    let personal: Option<str> = match (try depotbox_key(store)) {
+        .Ok(value) => value
+        .Err(_) => Option<str>.None
+    }
+    bluestar.services.mods_online.resolve_api_key(
+        personal,
+        from_env,
+        bundled,
+        .None,
+    )
+}
+
+/// Fuente efectiva DepotBox sin exponer valores:
+/// `personal` > `env` > `bundled` > `none`.
+pub fn depotbox_key_source_for(
+    store: bluestar.services.secrets.SecretStore,
+    from_env: Option<str>,
+    bundled: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Process, bluestar.services.secrets.Dpapi } {
+    let personal: Option<str> = match (try depotbox_key(store)) {
+        .Ok(value) => value
+        .Err(_) => Option<str>.None
+    }
+    key_source(personal, from_env, bundled)
+}
+
 /// Claves bundled de CurseForge, Nexus y DepotBox
 /// (`defaultApiKey`, vía AF-1 para game fixes) desde `bluestar.dat`
 /// junto al ejecutable (con la clave de build en base64, hoy
@@ -545,5 +680,82 @@ test "personal keys bundled fallback reads modkeys without logging values" {
         assert keys.2 == .Some("fixture-bundled-depotbox")
         let none_keys = bundled_keys("", .Linux, .None)
         assert none_keys.0 is .None && none_keys.1 is .None && none_keys.2 is .None
+    }
+}
+
+test "depotbox personal key secure storage precedence over env bundled" {
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.services.secrets.NoDpapi,
+    } {
+        let store = fixture_store()
+        assert is_depotbox_id("depotbox") && is_depotbox_id(" DepotBox ")
+            && is_depotbox_id("default") && !is_depotbox_id("steam")
+        assert !depotbox_key_configured(store)
+        // Sin personal: env gana a bundled; sin env, bundled;
+        // placeholder en env cae a bundled.
+        assert resolve_depotbox_key(
+            store, .Some("fixture-env-key"), .Some("fixture-bundled-key"),
+        ) == .Some("fixture-env-key")
+        assert resolve_depotbox_key(
+            store, .None, .Some("fixture-bundled-key"),
+        ) == .Some("fixture-bundled-key")
+        assert resolve_depotbox_key(
+            store, .Some("YOUR-API-KEY"), .Some("fixture-bundled-key"),
+        ) == .Some("fixture-bundled-key")
+        assert resolve_depotbox_key(store, .None, .None) is .None
+        assert depotbox_key_source_for(
+            store, .Some("fixture-env-key"), .Some("fixture-bundled-key"),
+        ) == "env"
+        assert depotbox_key_source_for(store, .None, .None) == "none"
+
+        let outcome = save_depotbox_key(store, "  fixture-depotbox-key  ")?
+        assert outcome.backend == .EncryptedFile
+        assert depotbox_key_configured(store)
+        assert depotbox_key(store)? == .Some("fixture-depotbox-key")
+        // Personal gana a env y bundled en la resolución unificada.
+        assert resolve_depotbox_key(
+            store, .Some("fixture-env-key"), .Some("fixture-bundled-key"),
+        ) == .Some("fixture-depotbox-key")
+        assert depotbox_key_source_for(
+            store, .Some("fixture-env-key"), .Some("fixture-bundled-key"),
+        ) == "personal"
+        // No filtra a los providers de mods ni al revés.
+        assert personal_key(store, .CurseForge)? is .None
+        let _ = save_personal_key(store, .Steam, "fixture-steam-key")?
+        assert resolve_depotbox_key(store, .None, .None)
+            == .Some("fixture-depotbox-key")
+
+        // En disco solo AEAD bajo el hash: ni valor ni entrada.
+        let entry = "/data/BlueStar/secure/${bluestar.services.secrets.key_hash(DEPOTBOX_STORAGE_KEY)}.dat"
+        let on_disk = std.sys.Fs.read(entry)?
+        let disk_text = std.bytes.Bytes.new()
+        for byte in on_disk {
+            disk_text.push_byte(byte)
+        }
+        assert !(disk_text.to_str() ?? "").contains("fixture-depotbox-key")
+        assert !(std.sys.Fs.exists("/data/BlueStar/settings.json") ?? true)
+
+        // Tras borrar, vuelve a ganar el entorno; la de Steam queda.
+        assert delete_depotbox_key(store)?
+        assert !depotbox_key_configured(store)
+        assert resolve_depotbox_key(
+            store, .Some("fixture-env-key"), .Some("fixture-bundled-key"),
+        ) == .Some("fixture-env-key")
+        assert !delete_depotbox_key(store)?
+        assert personal_key_configured(store, .Steam)
+
+        // Rechazos sin eco del valor; sin app-data falla cerrado.
+        for bad in ["", "   ", "YOUR-API-KEY", "fixture key with spaces"] {
+            let refused = try save_depotbox_key(store, bad)
+            assert refused is .Err(error) && error.code == "invalid_api_key"
+            assert refused is .Err(error)
+                && !error.message.contains("fixture key")
+        }
+        let no_dir = try save_depotbox_key(empty_store(), "fixture-key")
+        assert no_dir is .Err(error) && error.code == "no_app_data"
+        assert depotbox_key(empty_store())? is .None
+        assert !delete_depotbox_key(empty_store())?
     }
 }

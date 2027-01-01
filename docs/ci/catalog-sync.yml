@@ -42,7 +42,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BLOOD_VERSION: "0.0.28"
+  BLOOD_VERSION: "0.0.29"
   # SHA-256 de https://blood-lang.org/install.sh obtenido y verificado
   # el 2026-12-31. Si upstream rota el instalador, el job falla cerrado:
   # auditar el script nuevo y actualizar este hash a propósito (ver

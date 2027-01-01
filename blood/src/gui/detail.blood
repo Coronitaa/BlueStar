@@ -103,6 +103,19 @@ pub struct Effect {
     pub message: str
 }
 
+/// Snapshot del estado de un loader (vía AK), empujado por el
+/// host tras `loader_status`/`set_loader_enabled` del servicio:
+/// la GUI no lee disco, solo renderiza y pide el toggle.
+/// `source`: `manifest` (BlueStar, con `version`), `preexisting`
+/// (detectado, versión desconocida) o vacío (no instalado).
+pub struct LoaderStatus {
+    pub backend: str = ""
+    pub installed: bool = false
+    pub enabled: bool = false
+    pub version: str = ""
+    pub source: str = ""
+}
+
 pub enum Msg {
     SwitchTab(Tab)
     NextTab
@@ -139,6 +152,8 @@ pub enum Msg {
     DeployEmulator(str)
     InstallLoader(str)
     UninstallLoader(str)
+    ToggleLoader { backend: str, enable: bool }
+    SetLoaderStatuses { items: Vec<LoaderStatus> }
     VoteEmulator { option: str, positive: bool }
     UninstallEmulator
     ToggleEmulator
@@ -200,6 +215,10 @@ pub struct State {
     /// (`prerequisites_scan`); empty until the user scans.
     pub prerequisites: Vec<bluestar.launcher.prerequisites.PrerequisiteItem> = []
     pub prerequisites_scanned: bool = false
+    /// Estado de loaders (BepInEx/UE4SS) para el tab Mods,
+    /// refrescado por el host al entrar al tab y tras cada
+    /// install/uninstall/toggle; vacío = aún sin leer.
+    pub loader_statuses: Vec<LoaderStatus> = []
     pub logs: Vec<str> = []
     pub effects: Vec<Effect> = []
     pub notice: str = ""
@@ -1289,6 +1308,9 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
             // `SwitchTab` refuses hidden tabs, like the view model.
             if tab_visible(s, tab) {
                 s.tab = tab
+                if tab is .Mods {
+                    request_loader_status(mut s)
+                }
             }
         }
         .NextTab => {
@@ -1304,6 +1326,9 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
                 }
                 i += 1
             }
+            if s.tab is .Mods {
+                request_loader_status(mut s)
+            }
         }
         .PrevTab => {
             let tabs = visible_tabs(s)
@@ -1317,6 +1342,9 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
                     break
                 }
                 i += 1
+            }
+            if s.tab is .Mods {
+                request_loader_status(mut s)
             }
         }
         .PrimaryAction => {
@@ -1596,6 +1624,41 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
                     backend.clone(), [],
                 )
             }
+        }
+        .ToggleLoader { backend, enable } => {
+            if mods_gate(mut s, "loader_toggle") {
+                // `checked` lleva el destino (enable), `value` el
+                // backend; el host refresca el snapshot al volver.
+                s.host_effects.push(bluestar.gui.dialogs.Effect {
+                    kind: "loader_toggle",
+                    target: s.record.id.clone(),
+                    confirmed: true,
+                    ok: false,
+                    code: "host_required",
+                    message: backend.clone(),
+                    value: backend.clone(),
+                    path: s.record.install_path.clone(),
+                    checked: enable,
+                    selected: [],
+                })
+                record_effect(
+                    mut s,
+                    "loader_toggle",
+                    false,
+                    "host_required",
+                    "${backend}: ${t_or(s, "String_NotPortedYet", "not executed by the GUI yet; host step required")}",
+                )
+            }
+        }
+        .SetLoaderStatuses { items } => {
+            s.loader_statuses = items.clone()
+            record_effect(
+                mut s,
+                "loader_status",
+                true,
+                "scanned",
+                "${t_or(s, "String_ModLoader", "Mod loader")}: ${s.loader_statuses.len()}",
+            )
         }
         .VoteEmulator { option, positive } => {
             host_required_value(
@@ -2135,6 +2198,35 @@ priv fn dlcs_tab(mut v: ui.View<Msg>, s: State) {
     }
 }
 
+priv fn loader_status_for(s: State, backend: str) -> Option<LoaderStatus> {
+    for item in s.loader_statuses {
+        if item.backend == backend {
+            return .Some(item.clone())
+        }
+    }
+    .None
+}
+
+/// Pide al host el estado de loaders sin ensuciar el notice: el
+/// resultado vuelve como `SetLoaderStatuses`.
+priv fn request_loader_status(mut s: State) {
+    if !s.membership.is_active() {
+        return
+    }
+    s.host_effects.push(bluestar.gui.dialogs.Effect {
+        kind: "loader_status",
+        target: s.record.id.clone(),
+        confirmed: true,
+        ok: false,
+        code: "host_required",
+        message: s.record.name.clone(),
+        value: "",
+        path: s.record.install_path.clone(),
+        checked: false,
+        selected: [],
+    })
+}
+
 priv fn mods_tab(mut v: ui.View<Msg>, s: State) {
     v.col("tab-mods", ui.Box { gap: 10.0 }) { mut v =>
         v.scope(
@@ -2161,6 +2253,51 @@ priv fn mods_tab(mut v: ui.View<Msg>, s: State) {
             v.button("loader-uninstall-bepinex", "BepInEx ✕", .UninstallLoader("bepinex"))
             v.button("loader-install-ue4ss", "UE4SS", .InstallLoader("ue4ss"))
             v.button("loader-uninstall-ue4ss", "UE4SS ✕", .UninstallLoader("ue4ss"))
+        }
+        for backend in ["bepinex", "ue4ss"] {
+            let label = if backend == "ue4ss" { "UE4SS" } else { "BepInEx" }
+            let found = loader_status_for(s, backend)
+            v.row("loader-status-${backend}", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                let text = match found {
+                    .Some(item) => {
+                        if !item.installed {
+                            "${label}: ${t_or(s, "String_NotInstalled", "not installed")}"
+                        } else {
+                            let version = if item.version.len() > 0 {
+                                " ${item.version}"
+                            } else {
+                                ""
+                            }
+                            let state = if item.enabled {
+                                t_or(s, "String_Enabled", "enabled")
+                            } else {
+                                t_or(s, "String_Disabled", "disabled")
+                            }
+                            "${label}${version}: ${state}"
+                        }
+                    }
+                    .None => "${label}: ..."
+                }
+                v.text(
+                    "loader-status-text-${backend}",
+                    text,
+                    v.style(ui.Style {}),
+                )
+                if found is .Some(item) && item.installed {
+                    v.button(
+                        "loader-toggle-${backend}",
+                        if item.enabled {
+                            t_or(s, "String_Disable", "Disable")
+                        } else {
+                            t_or(s, "String_Enable", "Enable")
+                        },
+                        .ToggleLoader {
+                            backend: backend.clone(),
+                            enable: !item.enabled,
+                        },
+                    )
+                }
+            }
         }
         v.field(
             "mod-search",
@@ -2889,4 +3026,53 @@ test "detail surfaces export shortcuts and install plan integrate" {
     assert s.record.install_path.contains("/games/")
     assert s.record.status_code == 0
     assert s.install_plans[0].install_path == s.record.install_path
+}
+
+test "detail loader status snapshot renders and toggle emits host effect" {
+    let s = fixture_state("en", true)
+    // Entrar a Mods pide el estado al host (sin notice ruidoso).
+    let _ = on(mut s, .SwitchTab(.Mods))
+    assert s.tab is .Mods
+    assert s.host_effects.len() == 1
+    assert s.host_effects[0].kind == "loader_status"
+    assert s.host_effects[0].target == s.record.id
+    // Snapshot del host: BepInEx manifiesto deshabilitado, UE4SS no.
+    let scanned = on(mut s, .SetLoaderStatuses { items: [
+        LoaderStatus {
+            backend: "bepinex",
+            installed: true,
+            enabled: false,
+            version: "5.4.23.3",
+            source: "manifest",
+        },
+        LoaderStatus { backend: "ue4ss" },
+    ] })
+    assert scanned.ok && scanned.code == "scanned"
+    assert s.loader_statuses.len() == 2
+    let shell = ui.FakeShell {}
+    let w = opened(s, mut shell)
+    w.invalidate()
+    let _ = w.step_with(s, mut shell, ui.OutlineText {}, draw_entry)
+    assert w.a11y.speak(
+        ui.key("root").child("detail").child("detail-body").child("tab-scroll")
+            .child("tab-mods").child("loader-status-bepinex")
+            .child("loader-status-text-bepinex"),
+    ).contains("BepInEx 5.4.23.3")
+    // Toggle emite backend + destino en checked.
+    let toggle = on(mut s, .ToggleLoader {
+        backend: "bepinex", enable: true,
+    })
+    assert !toggle.ok && toggle.code == "host_required"
+    let sent = s.host_effects[s.host_effects.len() - 1].clone()
+    assert sent.kind == "loader_toggle" && sent.value == "bepinex"
+    assert sent.checked
+    // Sin BLU no se pide estado ni toggle.
+    let free = fixture_state("en", false)
+    let _ = on(mut free, .SwitchTab(.Mods))
+    assert free.host_effects.len() == 0
+    let refused = on(mut free, .ToggleLoader {
+        backend: "ue4ss", enable: false,
+    })
+    assert !refused.ok && refused.code == "blu_required"
+    assert free.host_effects.len() == 0
 }

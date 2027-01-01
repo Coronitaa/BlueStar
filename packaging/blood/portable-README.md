@@ -26,22 +26,20 @@ usuario salvo que vos lo pidas.
 ## Uso
 
 ```sh
-./@BIN@ version --json
-./@BIN@ doctor --json
-./@BIN@ --help
+./@BIN@            # abre la GUI (igual que doble clic)
+./@BIN@ --gui      # idem, explícito
+./@BIN@ cli version --json
+./@BIN@ cli doctor --json
+./@BIN@ cli        # REPL interactivo
 ```
 
 En Linux preferí `./run-bluestar.sh <comando>`: además de lo de abajo,
 expone las librerías empaquetadas en `lib/` (p. ej. `libwgpu_native.so`)
 que el binario necesita para arrancar.
 
-Para que las descargas usen el motor incluido, apuntá la variable de
-entorno al sidecar que viene en esta carpeta (en Linux, `run-bluestar.sh`
-ya lo hace por vos):
-
-```sh
-BLUESTAR_DEPOT_ENGINE="$PWD/@ENGINE@" ./@BIN@ <comando>
-```
+Las descargas resuelven el motor incluido (`@ENGINE@`) junto al
+binario principal automáticamente; no hace falta ninguna variable de
+entorno. `BLUESTAR_DEPOT_ENGINE` solo sirve para apuntar a otro motor.
 
 ## Verificación
 
@@ -54,6 +52,8 @@ sha256sum -c SHA256SUMS
 
 ## Estado
 
-Build de la migración Blood: la GUI wgpu, el instalador (Inno/MSIX en
-Windows) y la firma de código todavía no forman parte de este portable.
-Ver `docs/PACKAGING.md` en el repositorio.
+Build de la migración Blood: GUI y CLI en el mismo binario. La firma
+de código todavía no forma parte de este portable (SmartScreen puede
+avisar en Windows). Los datos viven en la carpeta de datos de usuario
+(`%APPDATA%\BlueStar` en Windows), no junto al ejecutable: el marker
+`.portable` todavía no mueve los datos. Ver `docs/PACKAGING.md`.

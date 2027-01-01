@@ -310,10 +310,6 @@ pub fn genre_name_for_tag(tag_id: i64) -> Option<str> {
     }
 }
 
-priv fn t(s: State, key: str) -> str {
-    s.strings.text(s.language, key)
-}
-
 priv fn t_or(s: State, key: str, fallback: str) -> str {
     s.strings.text_or(s.language, key, fallback)
 }

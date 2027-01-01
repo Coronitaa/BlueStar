@@ -355,19 +355,21 @@ pub fn run_supervised(spec: SupervisorSpec) -> SupervisorResult needs {
         spec.instance_root,
         known,
     )
+    // stdout/stderr to Null, never Capture: nothing drains those
+    // pipes, so a verbose game would block once the pipe fills.
     let command = std.sys.Command {
         program: spec.program.clone(),
         args: spec.args.clone(),
         cwd: spec.cwd.clone(),
         env: .Some(spec.env.clone()),
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Capture,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
         timeout_ns: 0,
     }
     let child = match (try std.sys.spawn_io(command, std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Pipe,
-        stdout: std.sys.Stream.Capture,
-        stderr: std.sys.Stream.Capture,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
         own_group: true,
         reset_sigpipe: false,
     })) {

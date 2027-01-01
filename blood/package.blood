@@ -3,7 +3,7 @@ Package {
     version: "1.9.1"
     src: "src"
     entry: "bluestar.main"
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [

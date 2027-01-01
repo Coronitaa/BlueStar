@@ -280,6 +280,7 @@ pub fn usage_lines() -> Vec<str> {
         "  refix update-outdated --yes [--dry-run]",
         "  refix profiles <ref> | refix profile-create --name <name>",
         "  refix profile-activate|profile-import <ref> <profileId> [--dry-run]",
+        "  refix profile-progress <ref> <profileId> [--spanish]",
         "",
         "Mods / workshop / engine / dlc:",
         "  mods list <ref> | mods install <ref> <file> [--dry-run] [--allow-low-confidence]",
@@ -296,6 +297,8 @@ pub fn usage_lines() -> Vec<str> {
         "  mods loader-releases <ref> --loader bepinex|ue4ss  (BLU)",
         "  mods loader-install <ref> --loader bepinex|ue4ss [--version <v>] [--dry-run]  (BLU)",
         "  mods loader-uninstall <ref> --loader bepinex|ue4ss --yes [--delete-mods]  (BLU)",
+        "  mods loader-status <ref> --loader bepinex|ue4ss  (BLU)",
+        "  mods loader-toggle <ref> --loader bepinex|ue4ss --on|--off [--dry-run]  (BLU)",
         "",
         "App / shortcuts / settings:",
         "  updates check                          BlueStar update check",
@@ -311,9 +314,10 @@ pub fn usage_lines() -> Vec<str> {
     ]
 }
 
-/// Every grouped command of the current CLI (52) plus the local
+/// Every grouped command of the current CLI plus the local
 /// surfaces Blood adds (`catalog show`, `catalog explore`,
-/// `settings get`).
+/// `settings get`, `mods loader-status`, `mods loader-toggle`):
+/// 75 known commands.
 /// Meta commands (help, version, doctor) are handled separately.
 pub fn known_commands() -> Vec<str> {
     [
@@ -328,12 +332,13 @@ pub fn known_commands() -> Vec<str> {
         "emulator options", "emulator deploy", "emulator uninstall",
         "refix show", "refix check-update", "refix releases", "refix update-outdated",
         "refix profiles", "refix profile-create", "refix profile-activate",
-        "refix profile-import",
+        "refix profile-import", "refix profile-progress",
         "dlc list", "dlc status", "dlc install", "dlc uninstall",
         "mods list", "mods install", "mods uninstall", "mods toggle",
         "mods search", "mods communities", "mods install-online",
         "mods manual", "mods loader-releases",
         "mods loader-install", "mods loader-uninstall",
+        "mods loader-status", "mods loader-toggle",
         "modpack list", "modpack create", "modpack apply",
         "modpack default", "modpack delete", "modpack import",
         "modpack export",
@@ -2168,7 +2173,7 @@ priv fn downloads_control_outcome(
         json,
         command,
         "{\"instance\":${instance_summary_json(instance)},\"job\":null}",
-        "${action} applied to ${instance.name}.",
+        "No active download job for ${instance.name} in this process; nothing to ${action}.",
     )
 }
 
@@ -6235,6 +6240,108 @@ priv fn mods_loader_uninstall_outcome(
     )
 }
 
+
+priv fn loader_status_json(
+    instance: bluestar.storage.GameInstanceRecord,
+    outcome: bluestar.services.host_mods.LoaderStatusOutcome,
+) -> str {
+    "{\"instance\":${instance_summary_json(instance)},\"backend\":${json_string(outcome.backend)},\"installed\":${outcome.installed},\"enabled\":${outcome.enabled},\"version\":${json_string(outcome.version)},\"source\":${json_string(outcome.source)},\"entrypoint\":${json_string(outcome.entrypoint)},\"entrypointPresent\":${outcome.entrypoint_present},\"targetDirectory\":${json_string(outcome.target_directory)}}"
+}
+
+/// `mods loader-status <ref> --loader bepinex|ue4ss` (BLU):
+/// installed/enabled state and installed version (BlueStar
+/// manifest, or a corroborated pre-existing install with unknown
+/// version declared empty).
+priv fn mods_loader_status_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "mods loader-status"
+    let options = parse_options(tail)
+    let backend = loader_backend(options)
+    if backend.len() == 0 {
+        return failure(
+            json, command, "missing_option",
+            "mods loader-status needs --loader bepinex|ue4ss.", "null",
+        )
+    }
+    let resolved = loader_resolve(json, command, context, options)
+    if resolved.record is .None {
+        return mods_resolved_failure(json, command, context, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let outcome = bluestar.services.host_mods.loader_status(
+        context.blu_membership, backend, instance.install_path,
+        context.separator,
+    )
+    if !outcome.ok {
+        return loader_failure(json, command, context, outcome.code, outcome.message)
+    }
+    success(
+        json, command, loader_status_json(instance, outcome),
+        outcome.message.clone(),
+    )
+}
+
+/// `mods loader-toggle <ref> --loader bepinex|ue4ss --on|--off
+/// [--dry-run]` (BLU): enable/disable without uninstalling by
+/// renaming the loader entrypoint proxy to/from
+/// `<entrypoint>.disabled`; mods and config stay untouched.
+priv fn mods_loader_toggle_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "mods loader-toggle"
+    let options = parse_options(tail)
+    let backend = loader_backend(options)
+    if backend.len() == 0 {
+        return failure(
+            json, command, "missing_option",
+            "mods loader-toggle needs --loader bepinex|ue4ss.", "null",
+        )
+    }
+    if has_flag(options, "on") == has_flag(options, "off") {
+        return failure(
+            json, command, "missing_option",
+            "mods loader-toggle needs exactly one of --on or --off.", "null",
+        )
+    }
+    let enable = has_flag(options, "on")
+    let resolved = loader_resolve(json, command, context, options)
+    if resolved.record is .None {
+        return mods_resolved_failure(json, command, context, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    if has_flag(options, "dry-run") {
+        let current = bluestar.services.host_mods.loader_status(
+            context.blu_membership, backend, instance.install_path,
+            context.separator,
+        )
+        if !current.ok {
+            return loader_failure(
+                json, command, context, current.code, current.message)
+        }
+        let data = "{\"dryRun\":true,\"wouldEnable\":${enable},\"status\":${loader_status_json(instance, current)}}"
+        return success(
+            json, command, data,
+            "Dry run: would ${if enable { "enable" } else { "disable" }} ${backend} for ${instance.name} (currently ${if current.installed { if current.enabled { "enabled" } else { "disabled" } } else { "not installed" }}).",
+        )
+    }
+    let outcome = bluestar.services.host_mods.set_loader_enabled(
+        context.blu_membership, backend, instance.install_path,
+        context.separator, enable,
+    )
+    if !outcome.ok {
+        return loader_failure(json, command, context, outcome.code, outcome.message)
+    }
+    success(
+        json, command, loader_status_json(instance, outcome),
+        outcome.message.clone(),
+    )
+}
+
 /// ReFix profile root for this context: sibling `ReFix` of the
 /// BlueStar app-data dir, exactly where .NET puts it. Empty when
 /// there is no app-data directory to derive it from.
@@ -6250,16 +6357,39 @@ priv fn refix_root_for_context(context: Context) -> str {
         os, app_data_or_none(context)) ?? ""
 }
 
+priv fn profile_sync_json(
+    sync: Option<bluestar.services.refix_suite.ProfileSync>,
+) -> str {
+    match sync {
+        .Some(entry) => "{\"lastHash\":${opt_json_string(entry.last_hash)},\"lastSync\":${opt_json_string(entry.last_sync)},\"lastRemoteHash\":${opt_json_string(entry.last_remote_hash)},\"lastRemoteTag\":${opt_json_string(entry.last_remote_tag)},\"hasSyncMetadata\":${entry.has_sync_metadata}}"
+        .None => "null"
+    }
+}
+
+priv fn sync_for_profile(
+    syncs: Vec<bluestar.services.refix_suite.ProfileSync>,
+    profile_id: str,
+) -> Option<bluestar.services.refix_suite.ProfileSync> {
+    for entry in syncs {
+        if std.text.ascii_lower_str(entry.profile_id)
+            == std.text.ascii_lower_str(profile_id) {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
 priv fn profile_json(
     profile: bluestar.services.refix_suite.Profile,
     active: bool,
+    sync: Option<bluestar.services.refix_suite.ProfileSync>,
 ) -> str {
     let steam = if profile.steam_id is .Some(id) && id.trim().len() > 0 {
         "\"(configured)\""
     } else {
         "null"
     }
-    "{\"id\":${json_string(profile.id)},\"name\":${json_string(profile.name)},\"active\":${active},\"steamId\":${steam},\"nativeSaves\":${profile.native_saves},\"importedFromSteam\":${profile.imported_from_steam},\"playtimeSeconds\":${profile.playtime_seconds},\"lastUsedUnix\":${profile.last_used_unix},\"assignedGames\":${json_string_array(profile.assigned_games)}}"
+    "{\"id\":${json_string(profile.id)},\"name\":${json_string(profile.name)},\"active\":${active},\"steamId\":${steam},\"nativeSaves\":${profile.native_saves},\"importedFromSteam\":${profile.imported_from_steam},\"playtimeSeconds\":${profile.playtime_seconds},\"lastUsedUnix\":${profile.last_used_unix},\"assignedGames\":${json_string_array(profile.assigned_games)},\"sync\":${profile_sync_json(sync)}}"
 }
 
 priv fn profile_error_outcome(
@@ -6305,17 +6435,22 @@ priv fn refix_profiles_outcome(
         .Ok(value) => value
         .Err(error) => return profile_error_outcome(json, command, error)
     }
+    let syncs = match (try bluestar.services.emulator_dlc.profiles_sync(
+        context.separator, root)) {
+        .Ok(value) => value
+        .Err(error) => return profile_error_outcome(json, command, error)
+    }
     let active_id = outcome.active_profile_id ?? ""
     let game_items: Vec<str> = []
     let lines: Vec<str> = []
     for profile in outcome.game_profiles {
         let active = profile.id == active_id
-        game_items.push(profile_json(profile, active))
+        game_items.push(profile_json(profile, active, sync_for_profile(syncs, profile.id)))
         lines.push("${profile.id}  ${profile.name}${if active { "  (active)" } else { "" }}")
     }
     let importable_items: Vec<str> = []
     for profile in outcome.importable_profiles {
-        importable_items.push(profile_json(profile, false))
+        importable_items.push(profile_json(profile, false, sync_for_profile(syncs, profile.id)))
     }
     let save_items: Vec<str> = []
     for entry in outcome.save_entries {
@@ -6388,7 +6523,7 @@ priv fn refix_profile_create_outcome(
         .Ok(value) => value
         .Err(error) => return profile_error_outcome(json, command, error)
     }
-    let data = "{\"created\":true,\"root\":${json_string(root)},\"profile\":${profile_json(profile, false)}}"
+    let data = "{\"created\":true,\"root\":${json_string(root)},\"profile\":${profile_json(profile, false, .None)}}"
     success(
         json, command, data,
         "Created ReFix profile '${profile.name}' (${profile.id}).",
@@ -6495,6 +6630,80 @@ priv fn refix_profile_import_outcome(
     success(
         json, command, data,
         "Profile '${profile_id}' imported for ${instance.name}.",
+    )
+}
+
+priv fn achievement_json(
+    item: bluestar.services.refix_suite.AchievementItem,
+) -> str {
+    let unlocked_at = match item.unlocked_at_unix {
+        .Some(ts) => "${ts}"
+        .None => "null"
+    }
+    "{\"internalName\":${json_string(item.internal_name)},\"name\":${json_string(item.name)},\"description\":${json_string(item.description)},\"hidden\":${item.hidden},\"unlocked\":${item.unlocked},\"unlockedAtUnix\":${unlocked_at},\"iconPath\":${opt_json_string(item.icon_path)},\"grayIconPath\":${opt_json_string(item.gray_icon_path)},\"globalPercentUnlocked\":${opt_json_string(item.global_percent_unlocked)},\"progressText\":${opt_json_string(item.progress_text)}}"
+}
+
+/// `refix profile-progress <ref> <profileId> [--spanish]`:
+/// achievement/progress summary of one profile for the instance
+/// (`GetProfileGameProgressAsync`), plus the profile's `sync.ini`
+/// metadata. Read-only; no Steam id is ever emitted.
+priv fn refix_profile_progress_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "refix profile-progress"
+    let options = parse_options(tail)
+    if options.positional.len() < 2 {
+        return failure(
+            json, command, "missing_argument",
+            "refix profile-progress needs <ref> and a profile id.", "null",
+        )
+    }
+    let profile_id = options.positional[options.positional.len() - 1].clone()
+    let resolved = resolve_ref_text(context, mods_ref_text(options))
+    if resolved.record is .None {
+        return resolved_failure(json, command, resolved)
+    }
+    let instance = resolved.record ?? bluestar.storage.empty_instance()
+    let root = refix_root_for_context(context)
+    if root.len() == 0 {
+        return failure(
+            json, command, "unavailable",
+            "No app data directory to derive the ReFix profile root from.",
+            "null",
+        )
+    }
+    let progress = match (try bluestar.services.emulator_dlc
+        .profile_progress_for_instance(
+            context.separator, root, instance, profile_id,
+            has_flag(options, "spanish"))) {
+        .Ok(value) => value
+        .Err(error) => return profile_error_outcome(json, command, error)
+    }
+    let syncs = match (try bluestar.services.emulator_dlc.profiles_sync(
+        context.separator, root)) {
+        .Ok(value) => value
+        .Err(error) => return profile_error_outcome(json, command, error)
+    }
+    let unlocked_items: Vec<str> = []
+    for item in progress.unlocked_achievements {
+        unlocked_items.push(achievement_json(item))
+    }
+    let locked_items: Vec<str> = []
+    for item in progress.locked_achievements {
+        locked_items.push(achievement_json(item))
+    }
+    let percent_x10 = if progress.total_count > 0 {
+        progress.unlocked_count * 1000 / progress.total_count
+    } else {
+        0
+    }
+    let percent = "${percent_x10 / 10}.${percent_x10 % 10}"
+    let data = "{\"instance\":${instance_summary_json(instance)},\"root\":${json_string(root)},\"profileId\":${json_string(progress.profile_id)},\"appId\":${progress.app_id},\"unlockedCount\":${progress.unlocked_count},\"totalCount\":${progress.total_count},\"completionPercent\":${percent},\"playtimeSeconds\":${progress.playtime_seconds},\"statCount\":${progress.stat_count},\"hasSchema\":${progress.has_schema},\"hasStatsFile\":${progress.has_stats_file},\"sync\":${profile_sync_json(sync_for_profile(syncs, profile_id))},\"unlockedAchievements\":[${std.text.join(unlocked_items, ",")}],\"lockedAchievements\":[${std.text.join(locked_items, ",")}] }"
+    success(
+        json, command, data,
+        "Profile '${progress.profile_id}' on ${instance.name}: ${progress.unlocked_count}/${progress.total_count} achievements (${percent}%), ${progress.playtime_seconds}s playtime.",
     )
 }
 
@@ -7171,10 +7380,13 @@ needs {
                     "mods loader-releases" => return mods_loader_releases_outcome(json, tail, context)
                     "mods loader-install" => return mods_loader_install_outcome(json, tail, context)
                     "mods loader-uninstall" => return mods_loader_uninstall_outcome(json, tail, context)
+                    "mods loader-status" => return mods_loader_status_outcome(json, tail, context)
+                    "mods loader-toggle" => return mods_loader_toggle_outcome(json, tail, context)
                     "refix profiles" => return refix_profiles_outcome(json, tail, context)
                     "refix profile-create" => return refix_profile_create_outcome(json, tail, context)
                     "refix profile-activate" => return refix_profile_activate_outcome(json, tail, context)
                     "refix profile-import" => return refix_profile_import_outcome(json, tail, context)
+                    "refix profile-progress" => return refix_profile_progress_outcome(json, tail, context)
                     "modpack list" => return modpack_list_outcome(json, tail, context)
                     "modpack create" => return modpack_create_outcome(json, tail, context)
                     "modpack apply" => return modpack_action_outcome(json, "apply", tail, context)
@@ -7294,11 +7506,12 @@ test "help lists every group" {
     assert human.exit_code == 0
     assert human.stdout.contains("instances list")
     assert human.stdout.contains("blu status | blu activate")
+    assert human.stdout.contains("refix profile-progress <ref> <profileId>")
     assert human.stdout.contains("Exit codes: 0 ok, 1 error, 2 usage/confirmation required, 3 not found/ambiguous.")
     let json = dispatch_test(["--help", "--json"], test_context())
     assert json.exit_code == 0
     assert json.stdout.starts_with("{\"ok\":true,\"command\":\"help\",\"data\":{\"usage\":[")
-    assert known_commands().len() == 72
+    assert known_commands().len() == 75
 }
 
 test "updates install requires confirmation, dry-run stays honest" {
@@ -8798,6 +9011,60 @@ test "loader and refix profile surfaces gate and round-trip" {
             active_blu_context(),
         )
         assert refused.exit_code == 2
+        // Loader status/toggle round-trip over a manifest install.
+        std.sys.Fs.write("/games/slice/winhttp.dll", b"doorstop")?
+        std.sys.Fs.write(
+            "/games/slice/bluestar-bepinex.json",
+            std.bytes.of_str(
+                "{\"version\":\"5.4.23.3\",\"files\":[\"winhttp.dll\"]}"),
+        )?
+        let gated_status = dispatch(
+            ["mods", "loader-status", "Slice Game", "--loader", "bepinex",
+             "--json"],
+            slice10_context(),
+        )
+        assert gated_status.exit_code == 1
+        assert gated_status.stderr.contains("\"code\":\"blu_required\"")
+        let status = dispatch(
+            ["mods", "loader-status", "Slice Game", "--loader", "bepinex",
+             "--json"],
+            active_blu_context(),
+        )
+        assert status.exit_code == 0
+        assert status.stdout.contains("\"installed\":true")
+        assert status.stdout.contains("\"enabled\":true")
+        assert status.stdout.contains("\"version\":\"5.4.23.3\"")
+        assert status.stdout.contains("\"source\":\"manifest\"")
+        let dry = dispatch(
+            ["mods", "loader-toggle", "Slice Game", "--loader", "bepinex",
+             "--off", "--dry-run", "--json"],
+            active_blu_context(),
+        )
+        assert dry.exit_code == 0 && dry.stdout.contains("\"dryRun\":true")
+        assert std.sys.Fs.exists("/games/slice/winhttp.dll")?
+        let off = dispatch(
+            ["mods", "loader-toggle", "Slice Game", "--loader", "bepinex",
+             "--off", "--json"],
+            active_blu_context(),
+        )
+        assert off.exit_code == 0
+        assert off.stdout.contains("\"enabled\":false")
+        assert !(std.sys.Fs.exists("/games/slice/winhttp.dll")?)
+        assert std.sys.Fs.exists("/games/slice/winhttp.dll.disabled")?
+        let on = dispatch(
+            ["mods", "loader-toggle", "Slice Game", "--loader", "bepinex",
+             "--on", "--json"],
+            active_blu_context(),
+        )
+        assert on.exit_code == 0 && on.stdout.contains("\"enabled\":true")
+        assert std.sys.Fs.exists("/games/slice/winhttp.dll")?
+        let no_switch = dispatch(
+            ["mods", "loader-toggle", "Slice Game", "--loader", "bepinex",
+             "--json"],
+            active_blu_context(),
+        )
+        assert no_switch.exit_code != 0
+        assert known_commands().len() == 75
         // ReFix profiles: create, list, activate preview.
         let created = dispatch(
             ["refix", "profile-create", "--name", "AI Profile", "--json"],

@@ -1,9 +1,10 @@
 # Puente webview nativo (vía N)
 
 Shim C11 en `blood/native/webview/` que reemplaza los paneles WebView2
-de la app .NET (Store/Workshop/Nexus/mod page) sin tocar Blood, la GUI
-ni el mapa: el coordinador declara las fuentes en `package.blood` y la
-capa Blood habla JSON por la ABI de `bs_webview.h`.
+de la app .NET (Store/Workshop/Nexus/mod page). Ya está declarado en
+`blood/package.blood` y cableado en la GUI (paneles desde Detail, con
+import de cookies Steam); la capa Blood habla JSON por la ABI de
+`bs_webview.h`. Lo no verificado es el runtime real Windows/Linux.
 
 | Archivo | Rol |
 |---|---|
@@ -29,7 +30,7 @@ ninguna macro, `bs_webview_stub.c` es una TU vacía: listarlo junto a
 una TU de plataforma real nunca duplica símbolos, pero la declaración
 correcta es la de arriba.
 
-## Qué debe declarar `package.blood` (coordinador)
+## Qué declara `package.blood` (ya aplicado; referencia)
 
 En el bloque `ffi:` existente, agregar los 8 símbolos a `symbols:`
 (`bs_webview_available`, `bs_webview_version`, `bs_webview_create`,

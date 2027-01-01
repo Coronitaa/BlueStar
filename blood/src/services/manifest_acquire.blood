@@ -27,6 +27,25 @@ pub struct AcquireConfig {
     pub now_ms: u64 = 0
 }
 
+/// Resuelve la clave DepotBox del config con la precedencia
+/// unificada AK-3 (personal en secure storage > entorno >
+/// bundled, `personal_keys.resolve_depotbox_key`): el mismo
+/// criterio que game fixes, para que pump y fixes no diverjan.
+/// El valor queda solo en memoria del config.
+pub fn AcquireConfig.with_resolved_depotbox_key(
+    config: AcquireConfig,
+    store: bluestar.services.secrets.SecretStore,
+    from_env: Option<str>,
+    bundled: Option<str>,
+) -> AcquireConfig
+needs { std.sys.Fs, std.sys.Process, bluestar.services.secrets.Dpapi } {
+    let resolved = config.clone()
+    resolved.depotbox_api_key =
+        bluestar.services.personal_keys.resolve_depotbox_key(
+            store, from_env, bundled)
+    move resolved
+}
+
 pub struct AcquiredManifest {
     pub path: str
     /// Provider id (`ProviderKind.id`) that supplied the bytes.
@@ -130,12 +149,16 @@ priv fn extract_manifest(
 ) -> Option<Vec<u8>> {
     let wanted = bluestar.downloads.manifests.canonical_file_name(
         depot_id, manifest_id)
+    // validate_paths off (Blood 0.0.29 defaults it on and rejects
+    // backslash separators): entry names are never used as paths
+    // here, only matched by leaf after separator normalization.
     let options = zip.Options {
         max_entries: 8192,
         max_archive_bytes: 512 * 1024 * 1024,
         max_entry_bytes: 64 * 1024 * 1024,
         max_inflated_bytes: 64 * 1024 * 1024,
         max_inflate_bytes: 64 * 1024 * 1024,
+        validate_paths: false,
     }
     let archive = match (try zip.Archive.from_bytes_with(
         archive_bytes.view_of(), options)) {
@@ -474,5 +497,36 @@ test "hubcap archive is the fallback and garbage is never cached" {
         assert got.provider == "hubcap"
         let cached_bytes = std.sys.Fs.read(got.path)?
         assert bluestar.downloads.manifests.validate_manifest_bytes(cached_bytes)
+    }
+}
+
+test "manifest acquire depotbox key resolution personal over env bundled" {
+    provide {
+        std.sys.MemFs, std.sys.Random.Fixed,
+        bluestar.downloads.depot_sidecar.NoProcess,
+        bluestar.services.secrets.NoDpapi,
+    } {
+        let store = bluestar.services.secrets.SecretStore {
+            dir: "/data/BlueStar/secure",
+            os: .Linux,
+            secret_tool: .None,
+            machine_id: .Some(std.bytes.of_str("linux|fixture-machine-id")),
+            allow_plain_file: false,
+        }
+        let base = AcquireConfig { cache_root: "/cache" }
+        let env_wins = base.clone().with_resolved_depotbox_key(
+            store, .Some("fixture-env-key"), .Some("fixture-bundled-key"))
+        assert env_wins.depotbox_api_key == .Some("fixture-env-key")
+        let _ = bluestar.services.personal_keys.save_depotbox_key(
+            store, "fixture-personal-key")?
+        let personal_wins = base.clone().with_resolved_depotbox_key(
+            store, .Some("fixture-env-key"), .Some("fixture-bundled-key"))
+        assert personal_wins.depotbox_api_key
+            == .Some("fixture-personal-key")
+        assert bluestar.services.personal_keys.delete_depotbox_key(store)?
+        let bundled_wins = base.with_resolved_depotbox_key(
+            store, .None, .Some("fixture-bundled-key"))
+        assert bundled_wins.depotbox_api_key
+            == .Some("fixture-bundled-key")
     }
 }

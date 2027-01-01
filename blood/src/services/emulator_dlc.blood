@@ -1912,6 +1912,48 @@ pub fn import_profile_for_instance(
     }
 }
 
+/// Sync metadata of every profile from `<root>/sync.ini`
+/// (section per profile id: `LastHash`, `LastSync`,
+/// `LastRemoteHash`, `LastRemoteTag`), as .NET
+/// `ReadProfilesInternal` attached to each profile. BlueStar only
+/// reads this file; ReFix writes it. Missing file: empty list.
+pub fn profiles_sync(
+    separator: str,
+    root: str,
+) -> Vec<bluestar.services.refix_suite.ProfileSync> needs { std.sys.Fs } fails { EmulatorDlcError } {
+    let result = try bluestar.services.refix_suite.read_profile_syncs(
+        separator, root,
+    )
+    match result {
+        .Ok(entries) => entries
+        .Err(error) => fail suite_error(error)
+    }
+}
+
+/// Achievement/progress summary of one profile for one instance
+/// (`GetProfileGameProgressAsync`): `Stats/<appid>/stats.ini`
+/// merged with the cached `Achievements/<appid>/` schema, Spanish
+/// schema first when `prefer_spanish`. Read-only: neither
+/// `stats.ini` nor `sync.ini` is written by BlueStar, and the
+/// profile save swap does not touch them (progress follows the
+/// profile on disk), exactly like .NET.
+pub fn profile_progress_for_instance(
+    separator: str,
+    root: str,
+    record: bluestar.storage.GameInstanceRecord,
+    profile_id: str,
+    prefer_spanish: bool,
+) -> bluestar.services.refix_suite.ProfileGameProgress needs { std.sys.Fs } fails { EmulatorDlcError } {
+    let result = try bluestar.services.refix_suite
+        .profile_game_progress(
+            separator, root, record.app_id, profile_id, prefer_spanish,
+        )
+    match result {
+        .Ok(progress) => progress
+        .Err(error) => fail suite_error(error)
+    }
+}
+
 /// Outcome of a save-only swap for one instance.
 pub struct InstanceSaveSwapOutcome {
     pub target_profile_id: str
@@ -2077,11 +2119,133 @@ pub fn swap_saves_for_instance(
     }
 }
 
+/// Lowercased, forward-slash path without a trailing separator,
+/// for containment checks only (never written back to disk).
+priv fn normalized_path(path: str) -> str {
+    let value = std.text.ascii_lower_str(
+        path.replace("\\", "/").trim(),
+    )
+    if value.ends_with("/") && value.len() > 1 {
+        return value[0..value.len() - 1].clone()
+    }
+    move value
+}
+
+priv fn path_inside_or_equal(root: str, path: str) -> bool {
+    let base = normalized_path(root)
+    let value = normalized_path(path)
+    base.len() > 0 && (value == base || value.starts_with("${base}/"))
+}
+
+/// Journal file name for one instance: the record id with every
+/// path-unsafe character folded to `-` (ids are GUIDs in
+/// practice), falling back to the app id when nothing usable
+/// remains, so two instances never share a recovery journal.
+priv fn suite_journal_file_name(
+    record: bluestar.storage.GameInstanceRecord,
+) -> str {
+    let safe = ""
+    for ch in record.id.chars() {
+        let scalar: u32 = ch
+        let ok = (scalar >= 97 && scalar <= 122)
+            || (scalar >= 65 && scalar <= 90)
+            || (scalar >= 48 && scalar <= 57)
+            || scalar == 46 || scalar == 95 || scalar == 45
+        if ok {
+            safe.push_char(ch)
+        } else {
+            safe.push("-")
+        }
+    }
+    if safe.trim().len() == 0 || safe == "." || safe == ".." {
+        return "instance-app-${record.app_id}.ini"
+    }
+    "instance-${safe}.ini"
+}
+
+/// Effective recovery-journal path for an instance run (AK
+/// glue): the caller's `journal_path` when supplied, else one
+/// derived under `<profile_root>/suite-journal/` — the confirmed
+/// ReFix root is this module's data dir, outside the game tree,
+/// so a crashed run can always be rolled back. `None` only
+/// when there is no safe base: no (or blank) `profile_root`, a
+/// blank install path, or a profile root inside the game tree
+/// itself; then the executor keeps its in-memory journal only,
+/// exactly as before this wiring.
+priv fn suite_journal_path_for(
+    separator: str,
+    record: bluestar.storage.GameInstanceRecord,
+    ctx: bluestar.services.refix_suite.SuiteExecutionContext,
+) -> Option<str> {
+    match ctx.journal_path {
+        .Some(path) => {
+            if path.trim().len() > 0 {
+                return .Some(path.clone())
+            }
+        }
+        .None => {}
+    }
+    let profile_root = match ctx.profile_root {
+        .Some(root) => root.clone()
+        .None => return .None
+    }
+    if profile_root.trim().len() == 0
+        || record.install_path.trim().len() == 0
+        || path_inside_or_equal(record.install_path, profile_root) {
+        return .None
+    }
+    .Some(under(
+        separator,
+        profile_root,
+        "suite-journal/${suite_journal_file_name(record)}",
+    ))
+}
+
+/// `refused` outcome for a failed pre-execution recovery: no
+/// step ran, nothing was mutated by this call.
+priv fn suite_recovery_refused(
+    plan: bluestar.services.refix_suite.SuitePlan,
+    error: str,
+) -> bluestar.services.refix_suite.SuiteExecutionOutcome {
+    let steps: Vec<bluestar.services.refix_suite.SuiteStepOutcome> = []
+    for step in plan.steps {
+        steps.push(bluestar.services.refix_suite.SuiteStepOutcome {
+            step_id: step.id.clone(),
+            kind: step.kind.id(),
+            status: "not_run",
+            detail: "journal recovery failed",
+        })
+    }
+    bluestar.services.refix_suite.SuiteExecutionOutcome {
+        operation: plan.operation.clone(),
+        product_id: plan.product_id.clone(),
+        dry_run: plan.dry_run,
+        status: "refused",
+        steps: steps,
+        journal: [],
+        pending_external: [],
+        warnings: [],
+        error: .Some(error.clone()),
+        rolled_back: false,
+    }
+}
+
 /// Executes a suite plan against one instance's install path
 /// through the transactional executor. The context's game root
 /// and separator are forced to the instance's, so a plan can
 /// never be applied to a different tree by mistake; external
 /// Windows steps stay declarative in the outcome.
+///
+/// Recovery wiring (AK glue): when the caller supplies no
+/// `journal_path`, one is derived under the profile root (see
+/// `suite_journal_path_for`; `None` only without a safe base).
+/// Before a non-dry-run execution, a pending recovery manifest
+/// at that journal is rolled back via
+/// `refix_suite.recover_suite_journal`; if recovery fails the
+/// plan is not executed at all and the outcome is `refused`
+/// with a `journal_recovery_failed:` error. A dry run never
+/// recovers (it must not mutate): it reports the pending
+/// manifest as a warning instead.
 pub fn execute_suite_plan_for_instance(
     separator: str,
     record: bluestar.storage.GameInstanceRecord,
@@ -2091,7 +2255,51 @@ pub fn execute_suite_plan_for_instance(
     let context = ctx.clone()
     context.separator = separator.clone()
     context.game_root = record.install_path.clone()
-    bluestar.services.refix_suite.execute_suite_plan(plan, context)
+    context.journal_path = suite_journal_path_for(
+        separator, record, context,
+    )
+    let recovered = false
+    let recovery_pending = false
+    match context.journal_path {
+        .Some(journal_path) => {
+            if exists("${journal_path}.recovery") {
+                if plan.dry_run {
+                    recovery_pending = true
+                } else {
+                    let recovery = bluestar.services.refix_suite
+                        .recover_suite_journal(
+                            separator,
+                            record.install_path.clone(),
+                            journal_path,
+                        )
+                    if recovery.status == "failed" {
+                        let detail = recovery.error
+                            ?? std.text.join(recovery.problems, "; ")
+                        return suite_recovery_refused(
+                            plan,
+                            "journal_recovery_failed: ${detail}; plan not executed",
+                        )
+                    }
+                    recovered = recovery.status == "recovered"
+                }
+            }
+        }
+        .None => {}
+    }
+    let outcome = bluestar.services.refix_suite.execute_suite_plan(
+        plan, context,
+    )
+    if recovered {
+        outcome.warnings.push(
+            "journal-recovered: previous crashed run rolled back before executing",
+        )
+    }
+    if recovery_pending {
+        outcome.warnings.push(
+            "journal-recovery-pending: dry-run did not recover the pending journal",
+        )
+    }
+    move outcome
 }
 
 // ── Tests ────────────────────────────────────────────────────────────
@@ -2944,5 +3152,209 @@ test "profile service per instance lists creates activates and swaps saves" {
         assert (try swap_saves_for_instance(
             "/", "/refix", record, "../evil",
         )).is_err()
+    }
+}
+
+test "profile progress and sync per instance are read only" {
+    provide { std.sys.MemFs } {
+        let record = bluestar.storage.empty_instance()
+        record.name = "Cool Game"
+        record.app_id = 480
+        let profile = create_profile(
+            "/", "/refix", "First", .None,
+            [1, 2, 3, 4, 5, 6, 7, 8], 1700000000,
+        )?
+        std.sys.Fs.make_dir_all(
+            "/refix/Profiles/${profile.id}/Stats/480")?
+        std.sys.Fs.write(
+            "/refix/Profiles/${profile.id}/Stats/480/stats.ini",
+            std.bytes.of_str("[Achievements]\nACH_WIN = 1700000000\n"),
+        )?
+        std.sys.Fs.write(
+            "/refix/sync.ini",
+            std.bytes.of_str(
+                "[${profile.id}]\r\nLastHash=abc\r\nLastSync=2026-12-01\r\n"),
+        )?
+        let progress = profile_progress_for_instance(
+            "/", "/refix", record.clone(), profile.id, false)?;
+        assert progress.unlocked_count == 1
+        assert progress.total_count == 1
+        assert progress.has_stats_file && !progress.has_schema
+        let syncs = profiles_sync("/", "/refix")?;
+        assert syncs.len() == 1
+        assert syncs[0].profile_id == profile.id
+        assert syncs[0].has_sync_metadata
+        assert profiles_sync("/", "/missing")?.len() == 0
+        assert (try profile_progress_for_instance(
+            "/", "/refix", record, "../evil", false)).is_err()
+    }
+}
+
+priv fn fixture_suite_record(
+) -> bluestar.storage.GameInstanceRecord {
+    let record = bluestar.storage.empty_instance()
+    record.id = "fixture-1"
+    record.name = "Fixture Game"
+    record.app_id = 999000
+    record.install_path = "/games/fixture"
+    move record
+}
+
+priv fn fixture_suite_write_plan(
+    dry_run: bool,
+) -> bluestar.services.refix_suite.SuitePlan {
+    bluestar.services.refix_suite.SuitePlan {
+        operation: "deploy",
+        product_id: "refix_valve",
+        suite_version: "2.7.3",
+        dry_run: dry_run,
+        steps: [
+            bluestar.services.refix_suite.PlanStep {
+                id: "steam-appid.write",
+                kind: .WriteText,
+                title: "appid",
+                preconditions: [],
+                effects: [
+                    bluestar.services.refix_suite.StepEffect {
+                        path: "steam_appid.txt",
+                        action: "create",
+                        sha256: .None,
+                    },
+                ],
+                severity: .Fatal,
+                capability: .Any,
+                compensation: "",
+                tool_name: .None,
+                tool_sha256: .None,
+                argv: [],
+            },
+        ],
+    }
+}
+
+priv fn fixture_suite_ctx(
+    profile_root: Option<str>,
+) -> bluestar.services.refix_suite.SuiteExecutionContext {
+    let ctx = bluestar.services.refix_suite.SuiteExecutionContext.basic(
+        "/", "/elsewhere",
+    )
+    ctx.profile_root = profile_root.clone()
+    ctx.text_writes = [
+        bluestar.services.refix_suite.SuiteTextWrite {
+            path: "steam_appid.txt",
+            content: "480\n",
+        },
+    ]
+    move ctx
+}
+
+test "suite journal derives under profile root outside game tree" {
+    provide { std.sys.MemFs } {
+        seed_game()?
+        let outcome = execute_suite_plan_for_instance(
+            "/",
+            fixture_suite_record(),
+            fixture_suite_write_plan(false),
+            fixture_suite_ctx(.Some("/refix")),
+        )
+        assert outcome.status == "applied"
+        assert read("/games/fixture/steam_appid.txt") == "480\n"
+        // Journal derivado junto al profile root, nunca en el juego.
+        let manifest = read(
+            "/refix/suite-journal/instance-fixture-1.ini.recovery",
+        )
+        assert manifest.contains("status = applied")
+        assert manifest.contains("game_root = /games/fixture")
+        assert !exists("/games/fixture/suite-journal")
+        // Sin base segura (sin profile root, o dentro del juego)
+        // no se deriva nada: journal en memoria, como antes.
+        let no_base = execute_suite_plan_for_instance(
+            "/",
+            fixture_suite_record(),
+            fixture_suite_write_plan(false),
+            fixture_suite_ctx(.None),
+        )
+        assert no_base.status == "applied"
+        let inside = execute_suite_plan_for_instance(
+            "/",
+            fixture_suite_record(),
+            fixture_suite_write_plan(false),
+            fixture_suite_ctx(.Some("/games/fixture/refix")),
+        )
+        assert inside.status == "applied"
+        assert !exists("/games/fixture/refix/suite-journal")
+    }
+}
+
+test "suite journal recovers pending manifest before executing" {
+    provide { std.sys.MemFs } {
+        seed_game()?
+        let first = execute_suite_plan_for_instance(
+            "/",
+            fixture_suite_record(),
+            fixture_suite_write_plan(false),
+            fixture_suite_ctx(.Some("/refix")),
+        )
+        assert first.status == "applied"
+        // Simula un crash: manifest `running` y el archivo a medio
+        // escribir (la corrida original lo había creado, existed=0).
+        let journal = "/refix/suite-journal/instance-fixture-1.ini"
+        let manifest = read("${journal}.recovery")
+        std.sys.write_text(
+            "${journal}.recovery",
+            manifest.replace("status = applied", "status = running"),
+        )?
+        std.sys.write_text("/games/fixture/steam_appid.txt", "999\n")?
+        // Dry-run: no recupera ni muta, solo avisa.
+        let dry = execute_suite_plan_for_instance(
+            "/",
+            fixture_suite_record(),
+            fixture_suite_write_plan(true),
+            fixture_suite_ctx(.Some("/refix")),
+        )
+        assert dry.status == "dry_run"
+        assert std.text.join(dry.warnings, "\n")
+            .contains("journal-recovery-pending")
+        assert read("/games/fixture/steam_appid.txt") == "999\n"
+        assert read("${journal}.recovery").contains("status = running")
+        // Corrida real: recupera primero (borra el creado a medias)
+        // y recién después ejecuta el plan.
+        let outcome = execute_suite_plan_for_instance(
+            "/",
+            fixture_suite_record(),
+            fixture_suite_write_plan(false),
+            fixture_suite_ctx(.Some("/refix")),
+        )
+        assert outcome.status == "applied"
+        assert std.text.join(outcome.warnings, "\n")
+            .contains("journal-recovered")
+        assert read("/games/fixture/steam_appid.txt") == "480\n"
+        assert read("${journal}.recovery").contains("status = applied")
+    }
+}
+
+test "suite journal recovery failure refuses without executing" {
+    provide { std.sys.MemFs } {
+        seed_game()?
+        // Manifest pendiente malformado en la ruta derivada: la
+        // recovery falla y el plan no se ejecuta.
+        std.sys.Fs.make_dir_all("/refix/suite-journal")?
+        std.sys.write_text(
+            "/refix/suite-journal/instance-fixture-1.ini.recovery",
+            "not a journal\n",
+        )?
+        let outcome = execute_suite_plan_for_instance(
+            "/",
+            fixture_suite_record(),
+            fixture_suite_write_plan(false),
+            fixture_suite_ctx(.Some("/refix")),
+        )
+        assert outcome.status == "refused"
+        assert (outcome.error ?? "").contains("journal_recovery_failed")
+        assert (outcome.error ?? "").contains("journal_unreadable")
+        assert outcome.steps.len() == 1
+        assert outcome.steps[0].status == "not_run"
+        assert !exists("/games/fixture/steam_appid.txt")
+        assert read("/games/fixture/steam_api64.dll") == "ORIGINAL64"
     }
 }

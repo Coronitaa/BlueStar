@@ -524,12 +524,16 @@ pub fn export_modpack_zip(
 // ── Modpack import ───────────────────────────────────────────────────
 
 priv fn import_zip_options() -> zip.Options {
+    // validate_paths off (Blood 0.0.29 defaults it on and rejects
+    // backslash separators): load_modpack_zip validates every name
+    // itself and refuses slip as unsafe_path before inflating.
     zip.Options {
         max_entries: MAX_MODPACK_ENTRIES,
         max_archive_bytes: MAX_MODPACK_ZIP_BYTES,
         max_entry_bytes: MAX_MODPACK_ENTRY_BYTES,
         max_inflated_bytes: MAX_MODPACK_INFLATED_BYTES,
         max_inflate_bytes: MAX_MODPACK_ENTRY_BYTES,
+        validate_paths: false,
     }
 }
 

@@ -3469,12 +3469,16 @@ priv fn collect_tree_files(
 }
 
 priv fn backup_zip_options() -> zip.Options {
+    // validate_paths off (Blood 0.0.29 defaults it on and rejects
+    // backslash separators): restore validates every name itself
+    // and refuses slip as unsafe_path before writing a byte.
     zip.Options {
         max_entries: 100000,
         max_archive_bytes: 64 * 1024 * 1024 * 1024,
         max_entry_bytes: 64 * 1024 * 1024 * 1024,
         max_inflated_bytes: 256 * 1024 * 1024 * 1024,
         max_inflate_bytes: 64 * 1024 * 1024 * 1024,
+        validate_paths: false,
     }
 }
 
@@ -4807,6 +4811,684 @@ pub fn import_profile_for_game(
     move exe_keys
 }
 
+// ── Profile progress, achievements and sync.ini ──────────────────────
+//
+// Contract confirmed against .NET `ReFixProfileSaveService`
+// (`GetProfileGameProgressAsync`, `ReadProfilesInternal`, `ReadIni`,
+// `WriteIni`) and `ReFixProfileModels`:
+//
+// - BlueStar .NET only *reads* `sync.ini` and `stats.ini`; it never
+//   writes either (every `WriteIni` call targets `profiles.ini`,
+//   `saves.ini` or `profile.ini`, UTF-16LE BOM). The writer is the
+//   ReFix suite itself (`ReFixSync.dll` ships in the deploy payload).
+//   Profile activation / save swap does not touch `sync.ini` or
+//   `Stats/` either, so there is nothing to integrate into the swap:
+//   progress is per-profile on disk and follows the profile.
+// - `sync.ini` lives at the ReFix root, UTF-8 (no BOM) per the
+//   service header, one section per profile id with keys `LastHash`,
+//   `LastSync`, `LastRemoteHash`, `LastRemoteTag` (section and key
+//   lookup case-insensitive, last value wins, `;`/`#` comments).
+//   `HasSyncMetadata` is `LastSync ?? LastHash` non-whitespace.
+// - Progress for one game: `Profiles/<id>/Stats/<appid>/stats.ini`
+//   (`[Achievements] name = unixSeconds`, `[AchievementProgress]
+//   name = text`, `[IntStats]`/`[FloatStats]` counted) merged with
+//   the cached schema `Achievements/<appid>/english.json` or
+//   `spanish.json` (preferred language first, then the other, then
+//   any top-level `*.json`; Steam shape `response.achievements[]`
+//   with `internal_name`, `localized_name`, `localized_desc`,
+//   `hidden`, `archived`, `icon`, `icon_gray`,
+//   `player_percent_unlocked`) and icons under
+//   `Achievements/<appid>/icons/`. Playtime comes from
+//   `profile.ini` `[Profile] PlaytimeSeconds`.
+
+priv struct IniEntry {
+    pub section: str
+    pub key: str
+    pub value: str
+}
+
+/// .NET `ReadIni` as data: trimmed lines, `;`/`#` comments skipped,
+/// `[section]` headers, `key = value` with the first `=` past
+/// position 0, section/key case-insensitive with last value winning
+/// (first-seen spelling and order kept, like the .NET dictionaries).
+priv fn parse_ini_entries(text: str) -> Vec<IniEntry> {
+    let entries: Vec<IniEntry> = []
+    let section = ""
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.len() == 0 || line.starts_with(";")
+            || line.starts_with("#") {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]")
+            && line.len() >= 2 {
+            section = line[1..line.len() - 1].trim().clone()
+            continue
+        }
+        let eq = line.find("=") ?? 0
+        if eq <= 0 {
+            continue
+        }
+        let key = line[0..eq].trim().clone()
+        let value = line[eq + 1..line.len()].trim().clone()
+        let replaced = false
+        for entry in mut entries {
+            if eq_ci(entry.section, section) && eq_ci(entry.key, key) {
+                entry.value = value.clone()
+                replaced = true
+            }
+        }
+        if !replaced {
+            entries.push(IniEntry {
+                section: section.clone(), key: key, value: value,
+            })
+        }
+    }
+    move entries
+}
+
+priv fn ini_entry_value(
+    entries: Vec<IniEntry>,
+    section: str,
+    key: str,
+) -> Option<str> {
+    for entry in entries {
+        if eq_ci(entry.section, section) && eq_ci(entry.key, key) {
+            return .Some(entry.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn ini_section_entries(
+    entries: Vec<IniEntry>,
+    section: str,
+) -> Vec<IniEntry> {
+    let out: Vec<IniEntry> = []
+    for entry in entries {
+        if eq_ci(entry.section, section) {
+            out.push(entry.clone())
+        }
+    }
+    move out
+}
+
+/// Sync metadata of one profile from `<root>/sync.ini`
+/// (`SyncLastHash`/`SyncLastTime`/`SyncLastRemoteHash`/
+/// `SyncLastRemoteTag` in .NET). Hashes and tags are opaque strings
+/// written by ReFix; BlueStar only displays them.
+pub struct ProfileSync {
+    pub profile_id: str
+    pub last_hash: Option<str>
+    pub last_sync: Option<str>
+    pub last_remote_hash: Option<str>
+    pub last_remote_tag: Option<str>
+    /// .NET `HasSyncMetadata`: `LastSync ?? LastHash` non-whitespace.
+    pub has_sync_metadata: bool
+}
+
+priv fn profile_sync_from(
+    profile_id: str,
+    entries: Vec<IniEntry>,
+) -> ProfileSync {
+    let last_hash = ini_entry_value(entries, profile_id, "LastHash")
+    let last_sync = ini_entry_value(entries, profile_id, "LastSync")
+    let marker = match last_sync {
+        .Some(value) => value.clone()
+        .None => last_hash.clone() ?? ""
+    }
+    ProfileSync {
+        profile_id: profile_id.clone(),
+        last_hash: last_hash,
+        last_sync: last_sync,
+        last_remote_hash: ini_entry_value(
+            entries, profile_id, "LastRemoteHash"),
+        last_remote_tag: ini_entry_value(
+            entries, profile_id, "LastRemoteTag"),
+        has_sync_metadata: marker.trim().len() > 0,
+    }
+}
+
+/// Parses `sync.ini` bytes (UTF-8 contract; UTF-16 BOM also reads,
+/// like the .NET `StreamReader` with BOM detection) into one entry
+/// per section, in first-seen section order. Sections that are not
+/// safe profile-id segments are skipped instead of interpolated
+/// into paths later.
+pub fn parse_sync_ini(bytes: Vec<u8>) -> Vec<ProfileSync> fails { SuiteError } {
+    let entries = parse_ini_entries(decode_ini_bytes(bytes)?)
+    let ids: Vec<str> = []
+    for entry in entries {
+        if entry.section.len() > 0 && is_safe_segment(entry.section)
+            && !contains_ci(ids, entry.section) {
+            ids.push(entry.section.clone())
+        }
+    }
+    let out: Vec<ProfileSync> = []
+    for id in ids {
+        out.push(profile_sync_from(id, entries))
+    }
+    move out
+}
+
+/// Renders `sync.ini` byte-faithful to the .NET `WriteIni` shape
+/// with the UTF-8-no-BOM encoding the service declares for this
+/// file: `[section]\r\nkey=value\r\n`, a blank `\r\n` line between
+/// sections, keys in .NET model order, absent keys omitted. .NET
+/// BlueStar never wrote this file (ReFix does); this exists so a
+/// future writer emits exactly the declared format instead of
+/// inventing one.
+pub fn render_sync_ini(entries: Vec<ProfileSync>) -> Vec<u8> {
+    let text = ""
+    let first = true
+    for entry in entries {
+        if !first {
+            text.push("\r\n")
+        }
+        first = false
+        text.push("[${entry.profile_id}]\r\n")
+        match entry.last_hash {
+            .Some(value) => text.push("LastHash=${value}\r\n")
+            .None => {}
+        }
+        match entry.last_sync {
+            .Some(value) => text.push("LastSync=${value}\r\n")
+            .None => {}
+        }
+        match entry.last_remote_hash {
+            .Some(value) => text.push("LastRemoteHash=${value}\r\n")
+            .None => {}
+        }
+        match entry.last_remote_tag {
+            .Some(value) => text.push("LastRemoteTag=${value}\r\n")
+            .None => {}
+        }
+    }
+    std.bytes.of_str(text)
+}
+
+/// Every profile's sync metadata from `<root>/sync.ini`; a missing
+/// file is an empty list, like .NET `ReadIni` on a missing path.
+pub fn read_profile_syncs(
+    separator: str,
+    root: str,
+) -> Vec<ProfileSync> needs { std.sys.Fs } fails { SuiteError } {
+    match read_bytes_opt(under(separator, root, "sync.ini")) {
+        .Some(bytes) => parse_sync_ini(bytes)?
+        .None => []
+    }
+}
+
+/// One profile's sync metadata, or `None` when `sync.ini` has no
+/// section for it.
+pub fn read_profile_sync(
+    separator: str,
+    root: str,
+    profile_id: str,
+) -> Option<ProfileSync> needs { std.sys.Fs } fails { SuiteError } {
+    validate_segment(profile_id, "profile id")?
+    for entry in read_profile_syncs(separator, root)? {
+        if eq_ci(entry.profile_id, profile_id) {
+            return .Some(entry.clone())
+        }
+    }
+    .None
+}
+
+/// One achievement (`ReFixAchievementItem`): schema metadata merged
+/// with the unlock state from `stats.ini`. `unlocked_at_unix` is
+/// only set when the stored timestamp is a plausible Unix time
+/// (> 1_000_000, the .NET rule); a small positive value still
+/// counts as unlocked with no date.
+pub struct AchievementItem {
+    pub internal_name: str
+    pub name: str
+    pub description: str
+    pub hidden: bool
+    pub unlocked: bool
+    pub unlocked_at_unix: Option<u64>
+    pub icon_path: Option<str>
+    pub gray_icon_path: Option<str>
+    /// `player_percent_unlocked` with `%` appended, as .NET renders.
+    pub global_percent_unlocked: Option<str>
+    pub progress_text: Option<str>
+}
+
+/// Per-game progress of one profile (`ReFixProfileGameProgress`).
+pub struct ProfileGameProgress {
+    pub profile_id: str
+    pub app_id: u64
+    pub unlocked_count: u64
+    pub total_count: u64
+    /// 0..100, clamped; 0 when there are no achievements.
+    pub completion_percent: f64
+    pub playtime_seconds: u64
+    /// `|[IntStats]| + |[FloatStats]|` in `stats.ini`.
+    pub stat_count: u64
+    pub has_schema: bool
+    pub has_stats_file: bool
+    /// Most recently unlocked first, then name (case-insensitive).
+    pub unlocked_achievements: Vec<AchievementItem>
+    /// Schema order.
+    pub locked_achievements: Vec<AchievementItem>
+}
+
+priv struct ProgressJsonPair {
+    pub key: str
+    pub value: ProgressJson
+}
+
+priv enum ProgressJson {
+    Null
+    Bool(bool)
+    Num(i64)
+    Str(str)
+    Arr(Vec<ProgressJson>)
+    Obj(Vec<ProgressJsonPair>)
+}
+
+priv fn parse_progress_json(text: str) -> ProgressJson {
+    let cursor = std.json.Cursor.new(std.bytes.of_str(text))
+    parse_progress_value(mut cursor)
+}
+
+priv fn parse_progress_value(mut cursor: std.json.Cursor) -> ProgressJson {
+    let kind = match (try cursor.kind()) {
+        .Ok(value) => value
+        .Err(_) => return .Null
+    }
+    match kind {
+        .Null => .Null
+        .Bool => match (try cursor.as_bool()) {
+            .Ok(flag) => .Bool(flag)
+            .Err(_) => .Null
+        }
+        .Number => match (try cursor.as_i64()) {
+            .Ok(n) => .Num(n)
+            .Err(_) => .Null
+        }
+        .Str => match (try cursor.as_str()) {
+            .Ok(text) => .Str(text)
+            .Err(_) => .Null
+        }
+        .Array => {
+            let items: Vec<ProgressJson> = []
+            loop {
+                let elem = match (try cursor.next_elem()) {
+                    .Ok(value) => value
+                    .Err(_) => break
+                }
+                if elem is .None {
+                    break
+                }
+                if elem is .Some(found) {
+                    let item = found
+                    items.push(parse_progress_value(mut item))
+                }
+            }
+            .Arr(items)
+        }
+        .Object => {
+            let fields: Vec<ProgressJsonPair> = []
+            loop {
+                let entry = match (try cursor.next_field()) {
+                    .Ok(value) => value
+                    .Err(_) => break
+                }
+                if entry is .None {
+                    break
+                }
+                if entry is .Some(pair) {
+                    let key = match (try pair.key_str()) {
+                        .Ok(value) => value
+                        .Err(_) => ""
+                    }
+                    let inner = pair.value
+                    fields.push(ProgressJsonPair {
+                        key: key,
+                        value: parse_progress_value(mut inner),
+                    })
+                }
+            }
+            .Obj(fields)
+        }
+    }
+}
+
+priv fn progress_child(value: ProgressJson, key: str) -> Option<ProgressJson> {
+    if value is .Obj(fields) {
+        for field in fields {
+            if field.key == key {
+                return .Some(field.value.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn progress_child_str(value: ProgressJson, key: str) -> Option<str> {
+    let found = progress_child(value, key)
+    if found is .Some(.Str(text)) {
+        return .Some(text.clone())
+    }
+    .None
+}
+
+priv fn progress_child_bool(value: ProgressJson, key: str) -> bool {
+    let found = progress_child(value, key)
+    if found is .Some(.Bool(flag)) {
+        return flag
+    }
+    false
+}
+
+priv fn compare_achievements(
+    a: AchievementItem,
+    b: AchievementItem,
+) -> Ordering {
+    let a_at = a.unlocked_at_unix ?? 0
+    let b_at = b.unlocked_at_unix ?? 0
+    if a_at > b_at {
+        return .Less
+    }
+    if a_at < b_at {
+        return .Greater
+    }
+    let x = lower(a.name)
+    let y = lower(b.name)
+    if x < y {
+        return .Less
+    }
+    if x > y {
+        return .Greater
+    }
+    .Equal
+}
+
+priv fn achievement_progress_text(
+    stats_entries: Vec<IniEntry>,
+    name: str,
+) -> Option<str> {
+    match ini_entry_value(stats_entries, "AchievementProgress", name) {
+        .Some(value) => {
+            if value.trim().len() > 0 {
+                .Some(value.trim().clone())
+            } else {
+                .None
+            }
+        }
+        .None => .None
+    }
+}
+
+priv fn achievement_icon(
+    separator: str,
+    icons_dir: str,
+    el: ProgressJson,
+    key: str,
+) -> Option<str> needs { std.sys.Fs } {
+    match progress_child_str(el, key) {
+        .Some(file) => {
+            if file.trim().len() > 0 && is_safe_segment(file.trim()) {
+                let full = join(separator, icons_dir, file.trim())
+                if path_exists(full) {
+                    return .Some(full)
+                }
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+/// Port of .NET `GetProfileGameProgressAsync`: merges
+/// `Profiles/<id>/Stats/<appid>/stats.ini` with the cached
+/// achievement schema under `Achievements/<appid>/`. An empty
+/// profile id yields the empty progress .NET returns; unlocked
+/// achievements missing from the schema are still listed (name =
+/// internal name). Divergences, all stricter or more robust than
+/// .NET: the profile id must be a safe segment, a numeric
+/// `player_percent_unlocked` is rendered instead of aborting the
+/// schema parse, the `*.json` fallback picks the first name in
+/// sorted order (not filesystem order), and icon names must be
+/// safe segments. A malformed schema degrades to stats-only, like
+/// the .NET catch around the JSON parse.
+pub fn profile_game_progress(
+    separator: str,
+    root: str,
+    app_id: u64,
+    profile_id: str,
+    prefer_spanish: bool,
+) -> ProfileGameProgress needs { std.sys.Fs } fails { SuiteError } {
+    if profile_id.trim().len() == 0 {
+        return ProfileGameProgress {
+            profile_id: "",
+            app_id: app_id,
+            unlocked_count: 0,
+            total_count: 0,
+            completion_percent: 0.0,
+            playtime_seconds: 0,
+            stat_count: 0,
+            has_schema: false,
+            has_stats_file: false,
+            unlocked_achievements: [],
+            locked_achievements: [],
+        }
+    }
+    validate_segment(profile_id, "profile id")?
+    let playtime = match read_ini_doc_opt(under(
+        separator, root, "Profiles/${profile_id}/profile.ini",
+    ))? {
+        .Some(doc) => match doc.get("Profile", "PlaytimeSeconds") {
+            .Some(value) => parse_u64_strict(value) ?? 0
+            .None => 0
+        }
+        .None => 0
+    }
+    let stats_path = under(
+        separator, root,
+        "Profiles/${profile_id}/Stats/${app_id}/stats.ini",
+    )
+    let stats_bytes = read_bytes_opt(stats_path)
+    let has_stats_file = stats_bytes is .Some(_)
+    let stats_entries = match stats_bytes {
+        .Some(bytes) => parse_ini_entries(decode_ini_bytes(bytes)?)
+        .None => []
+    }
+    // [Achievements] name = unix seconds (> 0 unlocks).
+    let unlocked_names: Vec<str> = []
+    let unlocked_ats: Vec<Option<u64>> = []
+    for entry in ini_section_entries(stats_entries, "Achievements") {
+        match parse_u64_strict(entry.value) {
+            .Some(ts) => {
+                if ts > 0 && entry.key.trim().len() > 0 {
+                    unlocked_names.push(entry.key.trim().clone())
+                    unlocked_ats.push(
+                        if ts > 1000000 { .Some(ts) } else { .None })
+                }
+            }
+            .None => {}
+        }
+    }
+    let stat_count = ini_section_entries(stats_entries, "IntStats").len()
+        + ini_section_entries(stats_entries, "FloatStats").len()
+    // Schema file: preferred language, then the other, then any
+    // top-level *.json (sorted, deterministic).
+    let ach_dir = under(separator, root, "Achievements/${app_id}")
+    let schema_path: Option<str> = .None
+    if app_id > 0 && is_dir(ach_dir) {
+        let candidates = if prefer_spanish {
+            ["spanish.json", "english.json"]
+        } else {
+            ["english.json", "spanish.json"]
+        }
+        for candidate in candidates {
+            if schema_path is .None {
+                let full = join(separator, ach_dir, candidate)
+                if path_exists(full) {
+                    schema_path = .Some(full)
+                }
+            }
+        }
+        if schema_path is .None {
+            let names: Vec<str> = []
+            match (try std.sys.Fs.list(ach_dir)) {
+                .Ok(listing) => {
+                    for entry in listing {
+                        if entry.kind is .File
+                            && lower(entry.name).ends_with(".json") {
+                            names.push(entry.name.clone())
+                        }
+                    }
+                }
+                .Err(_) => {}
+            }
+            names.sort()
+            if names.len() > 0 {
+                schema_path = .Some(join(separator, ach_dir, names[0]))
+            }
+        }
+    }
+    let icons_dir = join(separator, ach_dir, "icons")
+    let unlocked: Vec<AchievementItem> = []
+    let locked: Vec<AchievementItem> = []
+    let seen: Vec<str> = []
+    let has_schema = false
+    match schema_path {
+        .Some(path) => {
+            match read_bytes_opt(path) {
+                .Some(bytes) => {
+                    let text = match (try std.text.from_utf8(bytes)) {
+                        .Ok(value) => value
+                        .Err(_) => ""
+                    }
+                    let doc = parse_progress_json(text)
+                    let response = progress_child(doc, "response")
+                    let items = match response {
+                        .Some(resp) => match progress_child(
+                            resp, "achievements") {
+                            .Some(.Arr(list)) => list.clone()
+                            _ => []
+                        }
+                        .None => []
+                    }
+                    if items.len() > 0
+                        || (response is .Some(resp)
+                            && progress_child(resp, "achievements")
+                                is .Some(.Arr(_))) {
+                        has_schema = true
+                    }
+                    for el in items {
+                        if progress_child_bool(el, "archived") {
+                            continue
+                        }
+                        let internal = progress_child_str(
+                            el, "internal_name") ?? ""
+                        if internal.trim().len() == 0 {
+                            continue
+                        }
+                        seen.push(internal.clone())
+                        let localized = progress_child_str(
+                            el, "localized_name") ?? ""
+                        let name = if localized.trim().len() > 0 {
+                            localized.clone()
+                        } else {
+                            internal.clone()
+                        }
+                        let pct: Option<str> = match progress_child(
+                            el, "player_percent_unlocked") {
+                            .Some(.Str(value)) => {
+                                if value.trim().len() > 0 {
+                                    .Some("${value}%")
+                                } else {
+                                    .None
+                                }
+                            }
+                            .Some(.Num(value)) => .Some("${value}%")
+                            _ => .None
+                        }
+                        let at_index: Option<u64> = .None
+                        for i in 0..unlocked_names.len() {
+                            if eq_ci(unlocked_names[i], internal) {
+                                at_index = .Some(i)
+                            }
+                        }
+                        let item = AchievementItem {
+                            internal_name: internal.clone(),
+                            name: name,
+                            description: progress_child_str(
+                                el, "localized_desc") ?? "",
+                            hidden: progress_child_bool(el, "hidden"),
+                            unlocked: at_index is .Some(_),
+                            unlocked_at_unix: match at_index {
+                                .Some(i) => unlocked_ats[i]
+                                .None => .None
+                            },
+                            icon_path: achievement_icon(separator, icons_dir, el, "icon"),
+                            gray_icon_path: achievement_icon(separator, icons_dir, el, "icon_gray"),
+                            global_percent_unlocked: pct,
+                            progress_text: achievement_progress_text(stats_entries, internal),
+                        }
+                        if item.unlocked {
+                            unlocked.push(item)
+                        } else {
+                            locked.push(item)
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    // Unlocked in stats.ini but absent from the schema still list.
+    for i in 0..unlocked_names.len() {
+        let internal = unlocked_names[i].clone()
+        if contains_ci(seen, internal) {
+            continue
+        }
+        seen.push(internal.clone())
+        unlocked.push(AchievementItem {
+            internal_name: internal.clone(),
+            name: internal.clone(),
+            description: "",
+            hidden: false,
+            unlocked: true,
+            unlocked_at_unix: unlocked_ats[i],
+            icon_path: .None,
+            gray_icon_path: .None,
+            global_percent_unlocked: .None,
+            progress_text: achievement_progress_text(stats_entries, internal),
+        })
+    }
+    unlocked.sort_by(compare_achievements)
+    let total = unlocked.len() + locked.len()
+    let percent = if total > 0 {
+        let raw = unlocked.len().to_f64() / total.to_f64() * 100.0
+        if raw > 100.0 {
+            100.0
+        } else if raw < 0.0 {
+            0.0
+        } else {
+            raw
+        }
+    } else {
+        0.0
+    }
+    ProfileGameProgress {
+        profile_id: profile_id.clone(),
+        app_id: app_id,
+        unlocked_count: unlocked.len(),
+        total_count: total,
+        completion_percent: percent,
+        playtime_seconds: playtime,
+        stat_count: stat_count,
+        has_schema: has_schema,
+        has_stats_file: has_stats_file,
+        unlocked_achievements: unlocked,
+        locked_achievements: locked,
+    }
+}
+
 // ── Suite plan executor (filesystem steps, journal + rollback) ───────
 
 /// Text content for a `WriteText` effect (or an extra config file
@@ -4858,8 +5540,12 @@ pub struct SuiteRestoreSavesInput {
 /// `payload_root` + `manifest` resolve hash-pinned deploy effects;
 /// `profile_root` is the confirmed ReFix root (`refix_root_for`)
 /// for `RestoreSaves`; `journal_path`, when supplied, receives a
-/// rewritten-after-every-step journal file (outside the game tree
-/// is the caller's choice); `externally_completed_step_ids` lists
+/// rewritten-after-every-step journal file plus a persistent
+/// recovery journal (`<journal_path>.recovery` + previous-bytes
+/// blobs in `<journal_path>.blobs/`, both mode 0600) written
+/// *before* each mutation, so a crash mid-run can be rolled back
+/// with `recover_suite_journal`. It must live outside the game
+/// tree (refused otherwise); `externally_completed_step_ids` lists
 /// external steps a host runner already ran and verified with
 /// `check_external_exit` — the executor records them as
 /// *reported* complete, it does not re-verify or claim them.
@@ -4912,8 +5598,9 @@ pub struct SuiteStepOutcome {
 
 /// One journaled file mutation: what was there before (by hash)
 /// and what the executor left (by hash, `None` when removed).
-/// Previous bytes are held in memory for rollback during the run;
-/// the persisted journal file carries this same metadata.
+/// Previous bytes are held in memory for rollback during the run
+/// and, when a journal path is supplied, persisted as 0600 blobs
+/// next to the recovery journal before the mutation lands.
 pub struct SuiteJournalEntry {
     pub path: str
     pub existed_before: bool
@@ -4947,6 +5634,34 @@ pub struct SuiteExecutionOutcome {
 priv struct JournalFull {
     pub path: str
     pub previous: Option<Vec<u8>>
+    /// Hash of `previous`, pinned at record time so the audit
+    /// manifest keeps it after the blobs are deleted.
+    pub previous_sha256: Option<str>
+    /// Previous bytes already persisted as a recovery blob.
+    pub persisted: bool
+}
+
+/// Mutable executor journal state: file entries, directories the
+/// run created and save restores already swapped (or about to
+/// swap, persisted as intent before the swap).
+priv struct JournalState {
+    pub entries: Vec<JournalFull>
+    pub created_dirs: Vec<str>
+    pub restores: Vec<SuiteRestoreSavesInput>
+}
+
+/// Result of `recover_suite_journal`. `status` is `recovered`
+/// (tree rolled back to pre-run bytes), `nothing_to_recover`
+/// (no recovery journal), `already_finished` (journal status is
+/// applied/rolled_back/recovered; nothing touched) or `failed`
+/// (problems listed; the journal stays `running` so recovery
+/// can be retried after fixing the cause).
+pub struct SuiteRecoveryOutcome {
+    pub status: str
+    pub restored: Vec<str>
+    pub removed: Vec<str>
+    pub problems: Vec<str>
+    pub error: Option<str>
 }
 
 priv fn execution_outcome(
@@ -5045,11 +5760,510 @@ priv fn validate_plan_for_execution(plan: SuitePlan) fails { SuiteError } {
     }
 }
 
+// ── Persistent recovery journal (AK-3) ───────────────────────────────
+//
+// Layout next to the caller's `journal_path` (outside the game
+// tree, enforced in `execute_suite_plan`):
+// - `<journal_path>.recovery`: manifest, mode 0600, rewritten
+//   atomically before every mutation. Header (status, game
+//   root, separator, profile root), one tab-separated line per
+//   journaled file (index, existed, previous sha256, relative
+//   path), created dirs, and save-restore intents.
+// - `<journal_path>.blobs/<index>.bin`: previous bytes of each
+//   file that existed, mode 0600, written before the manifest
+//   line that references them and before the mutation itself.
+// Commit point: the manifest status flipping to `applied`
+// after the last step. A crash before that leaves status
+// `running`, and `recover_suite_journal` rolls the tree back
+// to the persisted previous bytes. On applied/rolled_back the
+// blobs are deleted (previous bytes are not kept around); the
+// manifest stays as an audit record with hashes only.
+
+priv fn recovery_manifest_path(journal_path: str) -> str {
+    "${journal_path}.recovery"
+}
+
+priv fn recovery_blob_path(
+    separator: str,
+    journal_path: str,
+    index: u64,
+) -> str {
+    "${journal_path}.blobs${separator}${index}.bin"
+}
+
+/// Atomic write with mode 0600 (same construction as the
+/// secrets file backend); false on any failure.
+priv fn write_private_bytes(path: str, bytes: Vec<u8>) -> bool
+needs { std.sys.Fs } {
+    let file = match (try std.sys.AtomicFile.create(path, 384u32)) {
+        .Ok(value) => value
+        .Err(_) => return false
+    }
+    match (try std.sys.AtomicFile.write_all(file, bytes.view_of())) {
+        .Ok(_) => {}
+        .Err(_) => {
+            std.sys.AtomicFile.abort(move file)
+            return false
+        }
+    }
+    match (try std.sys.AtomicFile.commit(move file)) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+priv fn journal_path_inside_game_tree(
+    game_root: str,
+    journal_path: str,
+) -> bool {
+    let root = lower(game_root.replace("\\", "/").trim())
+    let root = if root.ends_with("/") && root.len() > 1 {
+        root[0..root.len() - 1].clone()
+    } else {
+        root.clone()
+    }
+    let path = lower(journal_path.replace("\\", "/").trim())
+    path == root || path.starts_with("${root}/")
+}
+
+priv fn manifest_safe_field(value: str) -> bool {
+    !value.contains("\t") && !value.contains("\n")
+        && !value.contains("\r")
+}
+
+/// Persists blobs + recovery manifest for the current state.
+/// Called before the mutation the state describes; a failure
+/// aborts the step before anything is mutated (fail closed).
+/// No-op without a journal path (in-memory journal only).
+priv fn persist_recovery(
+    ctx: SuiteExecutionContext,
+    mut state: JournalState,
+    status: str,
+) needs { std.sys.Fs } fails { SuiteError } {
+    let journal_path = match ctx.journal_path {
+        .Some(path) => path.clone()
+        .None => return
+    }
+    if !manifest_safe_field(ctx.game_root)
+        || !manifest_safe_field(journal_path) {
+        fail fail_with(
+            "unsafe_path",
+            "journal/game paths with tabs or newlines cannot be journaled",
+        )
+    }
+    let parent = parent_of(journal_path.replace("\\", "/"))
+    if parent.len() > 0 {
+        make_dirs(parent)?
+    }
+    for i in 0..state.entries.len() {
+        let entry = state.entries[i].clone()
+        if !manifest_safe_field(entry.path) {
+            fail fail_with(
+                "unsafe_path",
+                "refusing to journal path with tabs or newlines: '${entry.path}'",
+            )
+        }
+        if entry.previous is .Some(bytes) && !entry.persisted {
+            make_dirs("${journal_path}.blobs")?
+            let blob = recovery_blob_path(
+                ctx.separator, journal_path, i)
+            if !write_private_bytes(blob, bytes) {
+                fail fail_with(
+                    "journal_persist_failed",
+                    "cannot persist previous bytes for '${entry.path}' before mutating it",
+                )
+            }
+            state.entries[i].persisted = true
+        }
+    }
+    let profile_root = ctx.profile_root ?? ""
+    let text = "BlueStar-ReFix-Journal v1\nstatus = ${status}\ngame_root = ${ctx.game_root}\nseparator = ${ctx.separator}\nprofile_root = ${profile_root}\n[files]\n"
+    for i in 0..state.entries.len() {
+        let entry = state.entries[i].clone()
+        let existed = if entry.previous is .Some(_) { "1" } else { "0" }
+        let sha = entry.previous_sha256 ?? "absent"
+        text.push("${i}\t${existed}\t${sha}\t${entry.path}\n")
+    }
+    text.push("[created_dirs]\n")
+    for dir in state.created_dirs {
+        if !manifest_safe_field(dir) {
+            fail fail_with(
+                "unsafe_path",
+                "refusing to journal directory with tabs or newlines",
+            )
+        }
+        text.push("${dir}\n")
+    }
+    text.push("[restores]\n")
+    for restore in state.restores {
+        let owner = restore.current_owner_id ?? ""
+        if !manifest_safe_field(restore.label)
+            || !manifest_safe_field(owner)
+            || !manifest_safe_field(restore.live_dir) {
+            fail fail_with(
+                "unsafe_path",
+                "refusing to journal save restore with tabs or newlines",
+            )
+        }
+        text.push("${restore.label}\t${owner}\t${restore.live_dir}\n")
+    }
+    if !write_private_bytes(
+        recovery_manifest_path(journal_path), std.bytes.of_str(text)) {
+        fail fail_with(
+            "journal_persist_failed",
+            "cannot persist the recovery journal before mutating the game tree",
+        )
+    }
+}
+
+/// Deletes persisted previous-bytes blobs (run committed or
+/// rolled back in memory). The manifest stays for audit.
+priv fn delete_recovery_blobs(
+    ctx: SuiteExecutionContext,
+    state: JournalState,
+) needs { std.sys.Fs } {
+    match ctx.journal_path {
+        .Some(journal_path) => {
+            for i in 0..state.entries.len() {
+                let _ = try std.sys.Fs.remove(recovery_blob_path(
+                    ctx.separator, journal_path, i))
+            }
+            let _ = try std.sys.Fs.remove("${journal_path}.blobs")
+        }
+        .None => {}
+    }
+}
+
+priv struct RecoveryEntry {
+    pub path: str
+    pub existed: bool
+    pub previous_sha256: Option<str>
+}
+
+priv struct RecoveryManifest {
+    pub status: str
+    pub game_root: str
+    pub profile_root: Option<str>
+    pub entries: Vec<RecoveryEntry>
+    pub created_dirs: Vec<str>
+    pub restores: Vec<SuiteRestoreSavesInput>
+}
+
+/// Strict parse of a recovery manifest; `None` on anything
+/// malformed (unknown magic, bad fields, non-canonical hash).
+priv fn parse_recovery_manifest(text: str) -> Option<RecoveryManifest> {
+    let lines = text.replace("\r", "").split("\n")
+    if lines.len() == 0 || lines[0].trim() != "BlueStar-ReFix-Journal v1" {
+        return .None
+    }
+    let manifest = RecoveryManifest {
+        status: "",
+        game_root: "",
+        profile_root: .None,
+        entries: [],
+        created_dirs: [],
+        restores: [],
+    }
+    let section = ""
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        if line.trim().len() == 0 {
+            continue
+        }
+        if line == "[files]" || line == "[created_dirs]"
+            || line == "[restores]" {
+            section = line.clone()
+            continue
+        }
+        if section.len() == 0 {
+            let eq = line.split(" = ")
+            if eq.len() < 2 {
+                return .None
+            }
+            let value = std.text.join(eq.slice(1, eq.len()), " = ")
+            match eq[0] {
+                "status" => manifest.status = value.clone()
+                "game_root" => manifest.game_root = value.clone()
+                "separator" => {}
+                "profile_root" => {
+                    if value.len() > 0 {
+                        manifest.profile_root = .Some(value.clone())
+                    }
+                }
+                _ => return .None
+            }
+            continue
+        }
+        if section == "[files]" {
+            let parts = line.split("\t")
+            if parts.len() != 4 {
+                return .None
+            }
+            if parse_u64_strict(parts[0]) is .None
+                || (parse_u64_strict(parts[0]) ?? 0)
+                    != manifest.entries.len() {
+                return .None
+            }
+            if parts[1] != "0" && parts[1] != "1" {
+                return .None
+            }
+            let existed = parts[1] == "1"
+            if existed && !is_sha256_hex(parts[2]) {
+                return .None
+            }
+            if !existed && parts[2] != "absent" {
+                return .None
+            }
+            manifest.entries.push(RecoveryEntry {
+                path: parts[3].clone(),
+                existed: existed,
+                previous_sha256: if existed {
+                    .Some(parts[2].clone())
+                } else {
+                    .None
+                },
+            })
+        } else if section == "[created_dirs]" {
+            manifest.created_dirs.push(line.clone())
+        } else {
+            let parts = line.split("\t")
+            if parts.len() != 3 {
+                return .None
+            }
+            manifest.restores.push(SuiteRestoreSavesInput {
+                label: parts[0].clone(),
+                live_dir: parts[2].clone(),
+                current_owner_id: if parts[1].len() > 0 {
+                    .Some(parts[1].clone())
+                } else {
+                    .None
+                },
+            })
+        }
+    }
+    if manifest.status.len() == 0 || manifest.game_root.len() == 0 {
+        return .None
+    }
+    .Some(manifest)
+}
+
+/// Reads the recovery manifest for a journal path, if present
+/// and well-formed.
+priv fn read_recovery_manifest(
+    journal_path: str,
+) -> Option<RecoveryManifest> needs { std.sys.Fs } {
+    let text: Option<str> = try {
+        std.sys.Fs.read_text(recovery_manifest_path(journal_path))?
+    }
+    match text {
+        .Some(value) => parse_recovery_manifest(value)
+        .None => .None
+    }
+}
+
+/// Rolls a crashed executor run back from its persistent
+/// recovery journal: swaps restored saves back, restores every
+/// journaled file's previous bytes (hash-verified against the
+/// manifest before writing), removes files the run created and
+/// directories it created (deepest first, only when empty).
+/// Refuses a manifest for a different game root, unsafe
+/// relative paths and corrupt/missing blobs; on any problem
+/// the manifest stays `running` so recovery can be retried.
+/// On success the manifest flips to `recovered` and the blobs
+/// are deleted. A finished journal (applied/rolled_back/
+/// recovered) is a no-op: recovery never undoes a committed run.
+pub fn recover_suite_journal(
+    separator: str,
+    game_root: str,
+    journal_path: str,
+) -> SuiteRecoveryOutcome needs { std.sys.Fs } {
+    let outcome = SuiteRecoveryOutcome {
+        status: "nothing_to_recover",
+        restored: [],
+        removed: [],
+        problems: [],
+        error: .None,
+    }
+    if journal_path_inside_game_tree(game_root, journal_path) {
+        outcome.status = "failed"
+        outcome.error = .Some(
+            "journal_inside_game_tree: recovery journal must live outside the game tree")
+        return outcome
+    }
+    if !path_exists(recovery_manifest_path(journal_path)) {
+        return outcome
+    }
+    let manifest = match read_recovery_manifest(journal_path) {
+        .Some(found) => found
+        .None => {
+            outcome.status = "failed"
+            outcome.error = .Some(
+                "journal_unreadable: recovery manifest is malformed; refusing to guess")
+            return outcome
+        }
+    }
+    if manifest.status != "running" && manifest.status != "rolling_back" {
+        outcome.status = "already_finished"
+        return outcome
+    }
+    if !eq_ci(
+        manifest.game_root.replace("\\", "/"),
+        game_root.replace("\\", "/")) {
+        outcome.status = "failed"
+        outcome.error = .Some(
+            "journal_game_root_mismatch: journal belongs to '${manifest.game_root}', not '${game_root}'")
+        return outcome
+    }
+    // Validate every path before touching anything.
+    for entry in manifest.entries {
+        let normalized = bluestar.services.emulator_dlc
+            .normalize_relative(entry.path)
+        if normalized is .None || (normalized ?? "") != entry.path {
+            outcome.problems.push(
+                "unsafe journaled path '${entry.path}'; refusing recovery")
+        }
+    }
+    for dir in manifest.created_dirs {
+        let normalized = bluestar.services.emulator_dlc
+            .normalize_relative(dir)
+        if normalized is .None || (normalized ?? "") != dir {
+            outcome.problems.push(
+                "unsafe journaled directory '${dir}'; refusing recovery")
+        }
+    }
+    if outcome.problems.len() > 0 {
+        outcome.status = "failed"
+        outcome.error = .Some(std.text.join(outcome.problems, "; "))
+        return outcome
+    }
+    // Save restores swap back first, mirroring rollback_journal.
+    let restore_at = manifest.restores.len()
+    loop {
+        if restore_at == 0 {
+            break
+        }
+        restore_at = restore_at - 1
+        let input = manifest.restores[restore_at].clone()
+        match manifest.profile_root {
+            .Some(root) => {
+                match input.current_owner_id {
+                    .Some(owner) => {
+                        match (try swap_profile_saves(
+                            separator, root, owner, .Some("_pc"),
+                            input.label, input.live_dir,
+                        )) {
+                            .Ok(_) => {}
+                            .Err(error) => outcome.problems.push(
+                                "restore-saves recovery for '${input.label}': ${error.code}: ${error.message}")
+                        }
+                    }
+                    .None => outcome.problems.push(
+                        "restore-saves recovery for '${input.label}' has no owner; refusing to discard live saves")
+                }
+            }
+            .None => outcome.problems.push(
+                "restore-saves recovery for '${input.label}' has no profile root in the journal")
+        }
+    }
+    let at = manifest.entries.len()
+    loop {
+        if at == 0 {
+            break
+        }
+        at = at - 1
+        let entry = manifest.entries[at].clone()
+        let absolute = under(separator, game_root, entry.path)
+        if entry.existed {
+            let blob = recovery_blob_path(
+                separator, journal_path, at)
+            match read_bytes_opt(blob) {
+                .Some(bytes) => {
+                    if sha256_hex(bytes)
+                        != (entry.previous_sha256 ?? "") {
+                        outcome.problems.push(
+                            "previous-bytes blob for '${entry.path}' fails its journal hash; not restoring corrupt bytes")
+                    } else {
+                        let parent = parent_of(entry.path)
+                        if parent.len() > 0 {
+                            match (try make_dirs(
+                                under(separator, game_root, parent))) {
+                                .Ok(_) => {}
+                                .Err(error) => outcome.problems.push(
+                                    "recovery mkdir '${parent}': ${error.message}")
+                            }
+                        }
+                        match (try write_bytes(absolute, bytes)) {
+                            .Ok(_) => outcome.restored.push(
+                                entry.path.clone())
+                            .Err(error) => outcome.problems.push(
+                                "recovery write '${entry.path}': ${error.message}")
+                        }
+                    }
+                }
+                .None => outcome.problems.push(
+                    "previous-bytes blob for '${entry.path}' is missing; cannot restore it")
+            }
+        } else if path_exists(absolute) && !is_dir(absolute) {
+            match (try std.sys.Fs.remove(absolute)) {
+                .Ok(_) => outcome.removed.push(entry.path.clone())
+                .Err(error) => outcome.problems.push(
+                    "recovery remove '${entry.path}': ${error}")
+            }
+        }
+    }
+    let dir_at = manifest.created_dirs.len()
+    loop {
+        if dir_at == 0 {
+            break
+        }
+        dir_at = dir_at - 1
+        let _ = try std.sys.Fs.remove(under(
+            separator, game_root, manifest.created_dirs[dir_at]))
+    }
+    if outcome.problems.len() > 0 {
+        outcome.status = "failed"
+        outcome.error = .Some(std.text.join(outcome.problems, "; "))
+        return outcome
+    }
+    // Mark recovered (audit record, hashes only) and drop blobs.
+    let ctx = SuiteExecutionContext.basic(separator, game_root)
+    ctx.journal_path = .Some(journal_path.clone())
+    ctx.profile_root = manifest.profile_root.clone()
+    let state = JournalState {
+        entries: [],
+        created_dirs: manifest.created_dirs.clone(),
+        restores: manifest.restores.clone(),
+    }
+    for entry in manifest.entries {
+        state.entries.push(JournalFull {
+            path: entry.path.clone(),
+            previous: if entry.existed {
+                .Some(std.bytes.of_str(""))
+            } else {
+                .None
+            },
+            previous_sha256: entry.previous_sha256.clone(),
+            persisted: true,
+        })
+    }
+    match (try persist_recovery(ctx, mut state, "recovered")) {
+        .Ok(_) => {}
+        .Err(error) => {
+            outcome.status = "failed"
+            outcome.error = .Some(
+                "recovered the tree but could not mark the journal recovered: ${error.message}")
+            return outcome
+        }
+    }
+    delete_recovery_blobs(ctx, state)
+    outcome.status = "recovered"
+    move outcome
+}
+
 priv fn journal_record(
     ctx: SuiteExecutionContext,
     relative: str,
-    mut journal: Vec<JournalFull>,
-    mut created_dirs: Vec<str>,
+    mut state: JournalState,
 ) -> str needs { std.sys.Fs } fails { SuiteError } {
     let normalized = match bluestar.services.emulator_dlc
         .normalize_relative(relative) {
@@ -5061,7 +6275,7 @@ priv fn journal_record(
             )
         }
     }
-    for entry in journal {
+    for entry in state.entries {
         if eq_ci(entry.path, normalized) {
             return normalized
         }
@@ -5083,15 +6297,25 @@ priv fn journal_record(
                 "${prefix}/${segment}"
             }
             if !path_exists(under(ctx.separator, ctx.game_root, prefix))
-                && !contains_ci(created_dirs, prefix) {
-                created_dirs.push(prefix.clone())
+                && !contains_ci(state.created_dirs, prefix) {
+                state.created_dirs.push(prefix.clone())
             }
         }
     }
-    journal.push(JournalFull {
+    let previous = read_bytes_opt(absolute)
+    state.entries.push(JournalFull {
         path: normalized.clone(),
-        previous: read_bytes_opt(absolute),
+        previous: previous.clone(),
+        previous_sha256: match previous {
+            .Some(bytes) => .Some(sha256_hex(bytes))
+            .None => .None
+        },
+        persisted: false,
     })
+    // AK-3: previous bytes hit disk (0600 blob + manifest)
+    // before the caller mutates the file; a persist failure
+    // aborts the step with the tree still untouched.
+    persist_recovery(ctx, mut state, "running")?
     move normalized
 }
 
@@ -5099,10 +6323,9 @@ priv fn journal_write(
     ctx: SuiteExecutionContext,
     relative: str,
     bytes: Vec<u8>,
-    mut journal: Vec<JournalFull>,
-    mut created_dirs: Vec<str>,
+    mut state: JournalState,
 ) needs { std.sys.Fs } fails { SuiteError } {
-    let normalized = journal_record(ctx, relative, mut journal, mut created_dirs)?
+    let normalized = journal_record(ctx, relative, mut state)?
     let parent = parent_of(normalized)
     if parent.len() > 0 {
         make_dirs(under(ctx.separator, ctx.game_root, parent))?
@@ -5113,10 +6336,9 @@ priv fn journal_write(
 priv fn journal_remove(
     ctx: SuiteExecutionContext,
     relative: str,
-    mut journal: Vec<JournalFull>,
-    mut created_dirs: Vec<str>,
+    mut state: JournalState,
 ) needs { std.sys.Fs } fails { SuiteError } {
-    let normalized = journal_record(ctx, relative, mut journal, mut created_dirs)?
+    let normalized = journal_record(ctx, relative, mut state)?
     let absolute = under(ctx.separator, ctx.game_root, normalized)
     if path_exists(absolute) {
         match (try std.sys.Fs.remove(absolute)) {
@@ -5136,18 +6358,16 @@ priv fn journal_remove(
 /// an empty list means the tree is back to its pre-run bytes.
 priv fn rollback_journal(
     ctx: SuiteExecutionContext,
-    journal: Vec<JournalFull>,
-    created_dirs: Vec<str>,
-    executed_restores: Vec<SuiteRestoreSavesInput>,
+    state: JournalState,
 ) -> Vec<str> needs { std.sys.Fs } {
     let problems: Vec<str> = []
-    let index = executed_restores.len()
+    let index = state.restores.len()
     loop {
         if index == 0 {
             break
         }
         index = index - 1
-        let input = executed_restores[index].clone()
+        let input = state.restores[index].clone()
         match ctx.profile_root {
             .Some(root) => {
                 match input.current_owner_id {
@@ -5171,13 +6391,13 @@ priv fn rollback_journal(
             .None => {}
         }
     }
-    let at = journal.len()
+    let at = state.entries.len()
     loop {
         if at == 0 {
             break
         }
         at = at - 1
-        let entry = journal[at].clone()
+        let entry = state.entries[at].clone()
         let absolute = under(ctx.separator, ctx.game_root, entry.path)
         match entry.previous {
             .Some(bytes) => {
@@ -5217,14 +6437,14 @@ priv fn rollback_journal(
             }
         }
     }
-    let dir_at = created_dirs.len()
+    let dir_at = state.created_dirs.len()
     loop {
         if dir_at == 0 {
             break
         }
         dir_at = dir_at - 1
         let absolute = under(
-            ctx.separator, ctx.game_root, created_dirs[dir_at],
+            ctx.separator, ctx.game_root, state.created_dirs[dir_at],
         )
         match (try std.sys.Fs.remove(absolute)) {
             .Ok(_) => {}
@@ -5236,10 +6456,10 @@ priv fn rollback_journal(
 
 priv fn journal_entries(
     ctx: SuiteExecutionContext,
-    journal: Vec<JournalFull>,
+    state: JournalState,
 ) -> Vec<SuiteJournalEntry> needs { std.sys.Fs } {
     let entries: Vec<SuiteJournalEntry> = []
-    for entry in journal {
+    for entry in state.entries {
         let absolute = under(ctx.separator, ctx.game_root, entry.path)
         let current = read_bytes_opt(absolute)
         entries.push(SuiteJournalEntry {
@@ -5282,7 +6502,7 @@ priv fn write_journal_file(
     plan: SuitePlan,
     status: str,
     steps: Vec<SuiteStepOutcome>,
-    journal: Vec<JournalFull>,
+    state: JournalState,
 ) needs { std.sys.Fs } fails { SuiteError } {
     match ctx.journal_path {
         .Some(path) => {
@@ -5293,7 +6513,7 @@ priv fn write_journal_file(
             write_bytes(
                 path,
                 std.bytes.of_str(render_journal_file(
-                    plan, status, steps, journal_entries(ctx, journal),
+                    plan, status, steps, journal_entries(ctx, state),
                 )),
             )?
         }
@@ -5409,9 +6629,7 @@ priv fn payload_bytes_for_leaf(
 priv fn execute_step(
     ctx: SuiteExecutionContext,
     step: PlanStep,
-    mut journal: Vec<JournalFull>,
-    mut created_dirs: Vec<str>,
-    mut executed_restores: Vec<SuiteRestoreSavesInput>,
+    mut state: JournalState,
 ) -> (str, str) needs { std.sys.Fs } fails { SuiteError } {
     match step.kind {
         .Snapshot => {
@@ -5493,7 +6711,7 @@ priv fn execute_step(
             }
             match read_bytes_opt(under(ctx.separator, ctx.game_root, from)) {
                 .Some(bytes) => {
-                    journal_write(ctx, to, bytes, mut journal, mut created_dirs)?
+                    journal_write(ctx, to, bytes, mut state)?
                     ("applied", "backed up '${from}' to '${to}'")
                 }
                 .None => {
@@ -5520,8 +6738,7 @@ priv fn execute_step(
                     .Some(hash) => {
                         let bytes = payload_bytes_for_hash(ctx, step, hash)?
                         journal_write(
-                            ctx, effect.path, bytes, mut journal,
-                            mut created_dirs,
+                            ctx, effect.path, bytes, mut state,
                         )?
                         deployed.push(effect.path.clone())
                     }
@@ -5532,7 +6749,7 @@ priv fn execute_step(
                                 journal_write(
                                     ctx, effect.path,
                                     std.bytes.of_str(content),
-                                    mut journal, mut created_dirs,
+                                    mut state,
                                 )?
                                 written = true
                             }
@@ -5545,7 +6762,7 @@ priv fn execute_step(
                                 .Some(bytes) => {
                                     journal_write(
                                         ctx, effect.path, bytes,
-                                        mut journal, mut created_dirs,
+                                        mut state,
                                     )?
                                     written = true
                                 }
@@ -5564,7 +6781,7 @@ priv fn execute_step(
                                 .Some(bytes) => {
                                     journal_write(
                                         ctx, effect.path, bytes,
-                                        mut journal, mut created_dirs,
+                                        mut state,
                                     )?
                                     written = true
                                 }
@@ -5585,8 +6802,7 @@ priv fn execute_step(
                                         .Some(bytes) => {
                                             journal_write(
                                                 ctx, effect.path, bytes,
-                                                mut journal,
-                                                mut created_dirs,
+                                                mut state,
                                             )?
                                             written = true
                                         }
@@ -5693,7 +6909,7 @@ priv fn execute_step(
                         }
                         journal_write(
                             ctx, "${target.path}/${pair.0}", bytes,
-                            mut journal, mut created_dirs,
+                            mut state,
                         )?
                     }
                     .None => {
@@ -5725,7 +6941,7 @@ priv fn execute_step(
                     .Some(content) => {
                         journal_write(
                             ctx, effect.path, std.bytes.of_str(content),
-                            mut journal, mut created_dirs,
+                            mut state,
                         )?
                         written.push(effect.path.clone())
                     }
@@ -5768,7 +6984,7 @@ priv fn execute_step(
                 }
                 journal_write(
                     ctx, effect.path, std.bytes.of_str(doc.render()),
-                    mut journal, mut created_dirs,
+                    mut state,
                 )?
                 patched.push(effect.path.clone())
             }
@@ -5842,7 +7058,7 @@ priv fn execute_step(
                     )
                 }
                 journal_write(
-                    ctx, effect.path, bytes, mut journal, mut created_dirs,
+                    ctx, effect.path, bytes, mut state,
                 )?
                 patched.push("${effect.path} x${occurrences}")
             }
@@ -5975,11 +7191,24 @@ priv fn execute_step(
                     )
                 }
             }
-            swap_profile_saves(
+            // AK-3: persist the restore intent before swapping,
+            // so a crash mid-swap is recoverable; a failed swap
+            // drops the intent again (nothing was swapped).
+            state.restores.push(restore.clone())
+            persist_recovery(ctx, mut state, "running")?
+            match (try swap_profile_saves(
                 ctx.separator, profile_root, "_pc", .Some(owner),
                 restore.label, restore.live_dir,
-            )?
-            executed_restores.push(restore.clone())
+            )) {
+                .Ok(_) => {}
+                .Err(error) => {
+                    state.restores = state.restores.slice(
+                        0, state.restores.len() - 1)
+                    let _ = try persist_recovery(
+                        ctx, mut state, "running")
+                    fail error
+                }
+            }
             (
                 "applied",
                 "native saves for '${wanted}' restored to '${restore.live_dir}'; previous live saves stashed under their owner",
@@ -6019,7 +7248,7 @@ priv fn execute_step(
                     .None => {}
                 }
                 journal_remove(
-                    ctx, effect.path, mut journal, mut created_dirs,
+                    ctx, effect.path, mut state,
                 )?
                 removed.push(effect.path.clone())
             }
@@ -6041,7 +7270,13 @@ priv fn execute_step(
 ///   a fatal step failure rolls the journal back in reverse
 ///   (including swapping restored saves back) and the outcome
 ///   says `rolled_back` with the structured error. Warning step
-///   failures are recorded and execution continues.
+///   failures are recorded and execution continues. With a
+///   `journal_path` the previous bytes are also persisted
+///   (0600 blobs + recovery manifest, outside the game tree)
+///   before each mutation: a crash leaves the manifest
+///   `running` for `recover_suite_journal`, a new run refuses
+///   to start over a pending recovery, and the commit point is
+///   the manifest flipping to `applied` after the last step.
 /// - `saves/`, `steam_settings/` and `BepInEx/` user data is
 ///   preserved: deletions there are refused in preflight, writes
 ///   into `saves/` are refused outside `RestoreSaves`, and the
@@ -6120,15 +7355,55 @@ pub fn execute_suite_plan(
         )
         return outcome
     }
-    let journal: Vec<JournalFull> = []
-    let created_dirs: Vec<str> = []
-    let executed_restores: Vec<SuiteRestoreSavesInput> = []
+    // AK-3 journal guards, before anything is mutated: the
+    // recovery journal must live outside the game tree, and a
+    // previous crashed run must be recovered first instead of
+    // silently overwriting its only rollback record.
+    if ctx.journal_path is .Some(journal_path) {
+        let journal_refusal: Option<str> = .None
+        if journal_path_inside_game_tree(ctx.game_root, journal_path) {
+            journal_refusal = .Some(
+                "journal_inside_game_tree: journal_path must live outside the game tree")
+        } else if path_exists(recovery_manifest_path(journal_path)) {
+            match read_recovery_manifest(journal_path) {
+                .Some(old) => {
+                    if old.status == "running"
+                        || old.status == "rolling_back" {
+                        journal_refusal = .Some(
+                            "journal_recovery_pending: a previous run crashed; call recover_suite_journal before executing again")
+                    }
+                }
+                .None => {
+                    journal_refusal = .Some(
+                        "journal_unreadable: existing recovery manifest is malformed; refusing to overwrite it")
+                }
+            }
+        }
+        if journal_refusal is .Some(message) {
+            let steps: Vec<SuiteStepOutcome> = []
+            for step in plan.steps {
+                steps.push(step_outcome(step, "not_run", "journal refused"))
+            }
+            let outcome = execution_outcome(plan, "refused", steps)
+            outcome.error = .Some(message)
+            return outcome
+        }
+        // Finished journal from an earlier run: drop its stale
+        // blobs so indices cannot alias across runs.
+        let _ = try std.sys.Fs.remove_tree("${journal_path}.blobs")
+    }
+    let state = JournalState {
+        entries: [],
+        created_dirs: [],
+        restores: [],
+    }
     let steps: Vec<SuiteStepOutcome> = []
     let pending: Vec<str> = []
     let warnings: Vec<str> = []
-    let journal_started = try write_journal_file(
-        ctx, plan, "started", steps, journal,
-    )
+    let journal_started = try {
+        write_journal_file(ctx, plan, "started", steps, state)?
+        persist_recovery(ctx, mut state, "running")?
+    }
     match journal_started {
         .Ok(_) => {}
         .Err(error) => {
@@ -6146,10 +7421,7 @@ pub fn execute_suite_plan(
             steps.push(step_outcome(step, "not_run", "rolled back"))
             continue
         }
-        let result = try execute_step(
-            ctx, step, mut journal, mut created_dirs,
-            mut executed_restores,
-        )
+        let result = try execute_step(ctx, step, mut state)
         match result {
             .Ok(pair) => {
                 if pair.0 == "pending_external" {
@@ -6178,7 +7450,7 @@ pub fn execute_suite_plan(
         let journal_written = try write_journal_file(
             ctx, plan,
             if failure is .Some(_) { "rolling_back" } else { "running" },
-            steps, journal,
+            steps, state,
         )
         match journal_written {
             .Ok(_) => {}
@@ -6194,11 +7466,9 @@ pub fn execute_suite_plan(
     }
     match failure {
         .Some(error) => {
-            let problems = rollback_journal(
-                ctx, journal, created_dirs, executed_restores,
-            )
+            let problems = rollback_journal(ctx, state)
             let outcome = execution_outcome(plan, "rolled_back", steps)
-            outcome.journal = journal_entries(ctx, journal)
+            outcome.journal = journal_entries(ctx, state)
             outcome.pending_external = pending
             outcome.warnings = warnings
             outcome.rolled_back = true
@@ -6210,10 +7480,25 @@ pub fn execute_suite_plan(
                 },
             )
             match (try write_journal_file(
-                ctx, plan, "rolled_back", steps, journal,
+                ctx, plan, "rolled_back", steps, state,
             )) {
                 .Ok(_) => {}
                 .Err(_) => {}
+            }
+            if problems.len() == 0 {
+                // Rollback landed: close the recovery journal
+                // and drop the previous-bytes blobs.
+                match (try persist_recovery(
+                    ctx, mut state, "rolled_back")) {
+                    .Ok(_) => delete_recovery_blobs(ctx, state)
+                    .Err(_) => {}
+                }
+            } else {
+                // Rollback incomplete: keep manifest + blobs
+                // `rolling_back` so recover_suite_journal can
+                // retry from the persisted previous bytes.
+                let _ = try persist_recovery(
+                    ctx, mut state, "rolling_back")
             }
             outcome
         }
@@ -6224,16 +7509,28 @@ pub fn execute_suite_plan(
                 "applied"
             }
             let outcome = execution_outcome(plan, status, steps)
-            outcome.journal = journal_entries(ctx, journal)
+            outcome.journal = journal_entries(ctx, state)
             outcome.pending_external = pending
             outcome.warnings = warnings
             match (try write_journal_file(
-                ctx, plan, status, steps, journal,
+                ctx, plan, status, steps, state,
             )) {
                 .Ok(_) => {}
                 .Err(journal_error) => {
                     outcome.warnings.push(
                         "journal final write failed: ${journal_error.message}",
+                    )
+                }
+            }
+            // Commit point (AK-3): flip the recovery manifest
+            // to `applied` and drop the blobs. If this write
+            // fails the manifest stays `running`: the next run
+            // refuses until recover_suite_journal rolls back.
+            match (try persist_recovery(ctx, mut state, "applied")) {
+                .Ok(_) => delete_recovery_blobs(ctx, state)
+                .Err(journal_error) => {
+                    outcome.warnings.push(
+                        "recovery journal commit failed: ${journal_error.message}; recovery is pending before the next run",
                     )
                 }
             }
@@ -7325,6 +8622,120 @@ test "create and activate profile swaps saves and writes utf16 inis" {
     }
 }
 
+test "sync ini parses dotnet keys and renders byte faithful" {
+    // UTF-8, no BOM, one section per profile id; comments, mixed
+    // case keys and last-value-wins like .NET ReadIni.
+    let text = "; written by ReFix\r\n[aaaa]\r\nLastHash=abc123\r\nlastsync=2026-12-01T10:00:00Z\r\nLastRemoteHash=def456\r\nLastRemoteTag=v3\r\n\r\n[bbbb]\r\nLastHash=only-hash\r\n\r\n[../evil]\r\nLastHash=nope\r\n"
+    let entries = parse_sync_ini(std.bytes.of_str(text))?
+    assert entries.len() == 2
+    assert entries[0].profile_id == "aaaa"
+    assert entries[0].last_hash == .Some("abc123")
+    assert entries[0].last_sync == .Some("2026-12-01T10:00:00Z")
+    assert entries[0].last_remote_hash == .Some("def456")
+    assert entries[0].last_remote_tag == .Some("v3")
+    assert entries[0].has_sync_metadata
+    assert entries[1].last_sync == .None
+    assert entries[1].has_sync_metadata
+    // Render is the .NET WriteIni shape in UTF-8 without BOM.
+    let rendered = render_sync_ini(entries)
+    assert rendered[0] == 91
+    assert std.text.from_utf8(rendered)?
+        == "[aaaa]\r\nLastHash=abc123\r\nLastSync=2026-12-01T10:00:00Z\r\nLastRemoteHash=def456\r\nLastRemoteTag=v3\r\n\r\n[bbbb]\r\nLastHash=only-hash\r\n"
+    assert parse_sync_ini(rendered)?.len() == 2
+    assert render_sync_ini([]).len() == 0
+    provide { std.sys.MemFs } {
+        assert read_profile_syncs("/", "/refix")?.len() == 0
+        write_fixture_text("/refix/sync.ini", text)?
+        let one = read_profile_sync("/", "/refix", "AAAA")?
+        assert one is .Some(found) && found.last_hash == .Some("abc123")
+        assert read_profile_sync("/", "/refix", "zzzz")? is .None
+        assert (try read_profile_sync("/", "/refix", "../evil")).is_err()
+    }
+}
+
+test "profile game progress merges stats ini and schema" {
+    provide { std.sys.MemFs } {
+        write_fixture(
+            "/refix/Profiles/aaaa/profile.ini",
+            encode_ini_text(
+                "[Profile]\nName = A\nSteamId = 76561198000000001\nPlaytimeSeconds = 7200\n",
+            ),
+        )?
+        // UTF-16LE stats.ini: 2 unlocked (one dated, one small
+        // timestamp), one locked-only progress, one stats-only
+        // unlock, zero/negative/garbage do not unlock.
+        write_fixture(
+            "/refix/Profiles/aaaa/Stats/480/stats.ini",
+            encode_ini_text(
+                "[Achievements]\nACH_WIN = 1700000000\nACH_OLD = 42\nACH_EXTRA = 1800000000\nACH_ZERO = 0\nACH_BAD = nope\n\n[AchievementProgress]\nACH_GRIND = 7/10\nACH_WIN = done\n\n[IntStats]\nkills = 10\ndeaths = 2\nkills = 11\n\n[FloatStats]\naccuracy = 0.5\n",
+            ),
+        )?
+        let schema = "{\"response\":{\"achievements\":["
+        schema.push("{\"internal_name\":\"ACH_WIN\",\"localized_name\":\"Winner\",\"localized_desc\":\"Win once\",\"hidden\":false,\"icon\":\"win.jpg\",\"icon_gray\":\"win_gray.jpg\",\"player_percent_unlocked\":\"55.5\"},")
+        schema.push("{\"internal_name\":\"ACH_GRIND\",\"localized_name\":\"Grinder\",\"localized_desc\":\"Grind\",\"hidden\":true,\"icon\":\"missing.jpg\"},")
+        schema.push("{\"internal_name\":\"ACH_OLD\",\"localized_name\":\"Old\",\"archived\":false},")
+        schema.push("{\"internal_name\":\"ACH_GONE\",\"localized_name\":\"Gone\",\"archived\":true},")
+        schema.push("{\"internal_name\":\"\",\"localized_name\":\"Nameless\"}]}}")
+        write_fixture_text("/refix/Achievements/480/english.json", schema)?
+        write_fixture_text(
+            "/refix/Achievements/480/spanish.json",
+            "{\"response\":{\"achievements\":[{\"internal_name\":\"ACH_WIN\",\"localized_name\":\"Ganador\"}]}}",
+        )?
+        write_fixture_text("/refix/Achievements/480/icons/win.jpg", "jpg")?
+        write_fixture_text(
+            "/refix/Achievements/480/icons/win_gray.jpg", "gray")?
+        let progress = profile_game_progress(
+            "/", "/refix", 480, "aaaa", false)?;
+        assert progress.profile_id == "aaaa"
+        assert progress.has_stats_file && progress.has_schema
+        assert progress.playtime_seconds == 7200
+        assert progress.stat_count == 3
+        assert progress.unlocked_count == 3
+        assert progress.total_count == 4
+        assert progress.completion_percent == 75.0
+        // Newest first; the small timestamp unlocks without a date.
+        assert progress.unlocked_achievements[0].internal_name
+            == "ACH_EXTRA"
+        assert progress.unlocked_achievements[0].name == "ACH_EXTRA"
+        assert progress.unlocked_achievements[1].internal_name
+            == "ACH_WIN"
+        assert progress.unlocked_achievements[1].unlocked_at_unix
+            == .Some(1700000000)
+        assert progress.unlocked_achievements[1].icon_path
+            == .Some("/refix/Achievements/480/icons/win.jpg")
+        assert progress.unlocked_achievements[1].global_percent_unlocked
+            == .Some("55.5%")
+        assert progress.unlocked_achievements[1].progress_text
+            == .Some("done")
+        assert progress.unlocked_achievements[2].internal_name
+            == "ACH_OLD"
+        assert progress.unlocked_achievements[2].unlocked_at_unix
+            == .None
+        assert progress.locked_achievements.len() == 1
+        assert progress.locked_achievements[0].internal_name
+            == "ACH_GRIND"
+        assert progress.locked_achievements[0].hidden
+        assert progress.locked_achievements[0].icon_path == .None
+        assert progress.locked_achievements[0].progress_text
+            == .Some("7/10")
+        // Spanish schema preferred on request.
+        let spanish = profile_game_progress(
+            "/", "/refix", 480, "aaaa", true)?;
+        assert spanish.unlocked_achievements[1].name == "Ganador"
+        // No stats/schema for another profile or app: empty, no error.
+        let empty = profile_game_progress(
+            "/", "/refix", 999, "bbbb", false)?;
+        assert !empty.has_stats_file && !empty.has_schema
+        assert empty.total_count == 0
+        assert empty.completion_percent == 0.0
+        // Empty id is the .NET empty progress; traversal is refused.
+        assert profile_game_progress("/", "/refix", 480, " ", false)?
+            .profile_id == ""
+        assert (try profile_game_progress(
+            "/", "/refix", 480, "../evil", false)).is_err()
+    }
+}
+
 priv fn executor_fixture_plan(dry_run: bool) -> SuitePlan {
     let proxy_hash = sha256_hex(std.bytes.of_str("proxy"))
     let snapshot = base_step("snapshot", .Snapshot, "snapshot")
@@ -7544,5 +8955,206 @@ test "executor uninstall plan restores saves and original, keeps user data" {
         assert std.sys.Fs.read_text("/game/saves/keep.sav")? == "keep"
         assert std.sys.Fs.read_text("/game/steam_settings/custom.txt")?
             == "keep"
+    }
+}
+
+test "recovery journal persists previous bytes 0600 and recovers after crash" {
+    provide { std.sys.MemFs } {
+        seed_executor_game()?
+        let ctx = executor_fixture_ctx()
+        // Simulate a run that mutates three files and then
+        // crashes: state is dropped with the manifest `running`,
+        // no in-memory rollback ever runs.
+        let state = JournalState {
+            entries: [],
+            created_dirs: [],
+            restores: [],
+        }
+        journal_write(
+            ctx, "steam_api64.dll", std.bytes.of_str("proxy"),
+            mut state)?
+        journal_write(
+            ctx, "newdir/added.txt", std.bytes.of_str("added"),
+            mut state)?
+        journal_remove(ctx, "ReFix.ini", mut state)?
+        assert std.sys.Fs.read_text("/game/steam_api64.dll")? == "proxy"
+        assert !std.sys.Fs.exists("/game/ReFix.ini")?
+        // Manifest + blobs live outside the game tree. MemFs
+        // does not track modes (0); the real-FS 0600 assert is
+        // in the Host test below.
+        let manifest_stat = std.sys.Fs.stat("/journal/run.ini.recovery")?
+        assert manifest_stat.mode & 511 == 384
+            || manifest_stat.mode == 0
+        let blob_stat = std.sys.Fs.stat("/journal/run.ini.blobs/0.bin")?
+        assert blob_stat.mode & 511 == 384 || blob_stat.mode == 0
+        assert std.sys.Fs.read_text("/journal/run.ini.blobs/0.bin")?
+            == "original"
+        assert std.sys.Fs.read_text("/journal/run.ini.recovery")?
+            .contains("status = running")
+        assert !std.sys.Fs.exists("/game/run.ini.recovery")?
+
+        let recovered = recover_suite_journal(
+            "/", "/game", "/journal/run.ini")
+        assert recovered.status == "recovered"
+        assert recovered.problems.len() == 0
+        assert recovered.restored.contains("steam_api64.dll")
+        assert recovered.restored.contains("ReFix.ini")
+        assert recovered.removed.contains("newdir/added.txt")
+        assert std.sys.Fs.read_text("/game/steam_api64.dll")?
+            == "original"
+        assert std.sys.Fs.read_text("/game/ReFix.ini")?
+            == "[Steam]\nCustomKey = keep\n"
+        assert !std.sys.Fs.exists("/game/newdir/added.txt")?
+        assert !std.sys.Fs.exists("/game/newdir")?
+        // User data untouched; blobs dropped, manifest audited.
+        assert std.sys.Fs.read_text("/game/saves/CoolGame/slot.sav")?
+            == "user-save"
+        assert !std.sys.Fs.exists("/journal/run.ini.blobs/0.bin")?
+        assert std.sys.Fs.read_text("/journal/run.ini.recovery")?
+            .contains("status = recovered")
+        // Idempotent: a finished journal is never re-rolled-back.
+        let again = recover_suite_journal("/", "/game", "/journal/run.ini")
+        assert again.status == "already_finished"
+        assert std.sys.Fs.read_text("/game/steam_api64.dll")?
+            == "original"
+    }
+}
+
+test "executor commits recovery journal and refuses pending recovery" {
+    provide { std.sys.MemFs } {
+        seed_executor_game()?
+        let outcome = execute_suite_plan(
+            executor_fixture_plan(false), executor_fixture_ctx())
+        assert outcome.status == "applied_with_pending"
+        // Commit point reached: manifest applied, blobs deleted,
+        // recovery is a no-op that does not undo the deploy.
+        assert std.sys.Fs.read_text("/journal/run.ini.recovery")?
+            .contains("status = applied")
+        assert !std.sys.Fs.exists("/journal/run.ini.blobs/0.bin")?
+        let noop = recover_suite_journal("/", "/game", "/journal/run.ini")
+        assert noop.status == "already_finished"
+        assert std.sys.Fs.read_text("/game/steam_api64.dll")? == "proxy"
+
+        // A crashed previous run (manifest running) refuses a
+        // new execution instead of overwriting its rollback.
+        let ctx = executor_fixture_ctx()
+        let state = JournalState {
+            entries: [],
+            created_dirs: [],
+            restores: [],
+        }
+        journal_write(
+            ctx, "steam_api64.dll", std.bytes.of_str("crashed-proxy"),
+            mut state)?
+        let refused = execute_suite_plan(
+            executor_fixture_plan(false), executor_fixture_ctx())
+        assert refused.status == "refused"
+        assert (refused.error ?? "").contains("journal_recovery_pending")
+        assert std.sys.Fs.read_text("/game/steam_api64.dll")?
+            == "crashed-proxy"
+        // After recovery the tree is back and execution proceeds.
+        let recovered = recover_suite_journal(
+            "/", "/game", "/journal/run.ini")
+        assert recovered.status == "recovered"
+        assert std.sys.Fs.read_text("/game/steam_api64.dll")? == "proxy"
+        let rerun = execute_suite_plan(
+            executor_fixture_plan(false), executor_fixture_ctx())
+        assert rerun.status == "applied_with_pending"
+
+        // Journal inside the game tree is refused before mutation.
+        let inside_ctx = executor_fixture_ctx()
+        inside_ctx.journal_path = .Some("/game/journal/run.ini")
+        let inside = execute_suite_plan(
+            executor_fixture_plan(false), inside_ctx)
+        assert inside.status == "refused"
+        assert (inside.error ?? "").contains("journal_inside_game_tree")
+        assert !std.sys.Fs.exists("/game/journal/run.ini.recovery")?
+    }
+}
+
+test "recovery refuses corrupt blob wrong root and malformed journal" {
+    provide { std.sys.MemFs } {
+        seed_executor_game()?
+        // Nothing journaled yet.
+        let none = recover_suite_journal("/", "/game", "/journal/run.ini")
+        assert none.status == "nothing_to_recover"
+
+        let ctx = executor_fixture_ctx()
+        let state = JournalState {
+            entries: [],
+            created_dirs: [],
+            restores: [],
+        }
+        journal_write(
+            ctx, "steam_api64.dll", std.bytes.of_str("proxy"),
+            mut state)?
+        // Wrong game root: refuse, touch nothing.
+        let wrong = recover_suite_journal(
+            "/", "/other-game", "/journal/run.ini")
+        assert wrong.status == "failed"
+        assert (wrong.error ?? "")
+            .contains("journal_game_root_mismatch")
+        assert std.sys.Fs.read_text("/game/steam_api64.dll")? == "proxy"
+        // Corrupt blob: hash check refuses to restore garbage,
+        // manifest stays running for a retry.
+        write_fixture_text("/journal/run.ini.blobs/0.bin", "tampered")?
+        let corrupt = recover_suite_journal(
+            "/", "/game", "/journal/run.ini")
+        assert corrupt.status == "failed"
+        assert corrupt.problems.len() == 1
+        assert std.sys.Fs.read_text("/game/steam_api64.dll")? == "proxy"
+        assert std.sys.Fs.read_text("/journal/run.ini.recovery")?
+            .contains("status = running")
+        // Fix the blob and the retry succeeds.
+        write_fixture_text("/journal/run.ini.blobs/0.bin", "original")?
+        let fixed = recover_suite_journal("/", "/game", "/journal/run.ini")
+        assert fixed.status == "recovered"
+        assert std.sys.Fs.read_text("/game/steam_api64.dll")?
+            == "original"
+
+        // Malformed manifest: refused, never guessed.
+        write_fixture_text("/journal/bad.ini.recovery", "not a journal\n")?
+        let bad = recover_suite_journal("/", "/game", "/journal/bad.ini")
+        assert bad.status == "failed"
+        assert (bad.error ?? "").contains("journal_unreadable")
+        // Journal inside the game tree: refused outright.
+        let inside = recover_suite_journal(
+            "/", "/game", "/game/journal/run.ini")
+        assert inside.status == "failed"
+        assert (inside.error ?? "").contains("journal_inside_game_tree")
+    }
+}
+
+test "recovery journal blobs land mode 0600 on a real filesystem" {
+    if !(bluestar.platform.current_os() is .Linux) {
+        return
+    }
+    provide { std.sys.Host } {
+        let dir = "/tmp/bluestar-refix-journal-test-${std.sys.Process.pid()}"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        std.sys.Fs.make_dir_all("${dir}/game")?
+        write_fixture_text("${dir}/game/steam_api64.dll", "original")?
+        let ctx = SuiteExecutionContext.basic("/", "${dir}/game")
+        ctx.journal_path = .Some("${dir}/journal/run.ini")
+        let state = JournalState {
+            entries: [],
+            created_dirs: [],
+            restores: [],
+        }
+        journal_write(
+            ctx, "steam_api64.dll", std.bytes.of_str("proxy"),
+            mut state)?
+        let manifest_stat = std.sys.Fs.stat(
+            "${dir}/journal/run.ini.recovery")?
+        assert manifest_stat.mode & 511 == 384
+        let blob_stat = std.sys.Fs.stat(
+            "${dir}/journal/run.ini.blobs/0.bin")?
+        assert blob_stat.mode & 511 == 384
+        let recovered = recover_suite_journal(
+            "/", "${dir}/game", "${dir}/journal/run.ini")
+        assert recovered.status == "recovered"
+        assert std.sys.Fs.read_text("${dir}/game/steam_api64.dll")?
+            == "original"
+        let _ = try std.sys.Fs.remove_tree(dir)
     }
 }
