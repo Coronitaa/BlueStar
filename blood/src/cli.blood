@@ -6500,7 +6500,7 @@ priv fn browser_install_outcome(
         }
         return failure(json, command, outcome.code, outcome.message, "null")
     }
-    let data = "{\"installed\":true,\"provider\":${json_string(outcome.provider)},\"installRef\":${json_string(outcome.install_ref)},\"modId\":${json_string(outcome.mod_id)},\"modName\":${json_string(outcome.mod_name)},\"confidence\":${json_string(outcome.confidence)},\"updated\":${outcome.updated},\"instance\":${instance_summary_json(instance)}}"
+    let data = "{\"installed\":true,\"provider\":${json_string(outcome.provider)},\"installRef\":${json_string(outcome.install_ref)},\"modId\":${json_string(outcome.mod_id)},\"modName\":${json_string(outcome.mod_name)},\"confidence\":${json_string(outcome.confidence)},\"updated\":${outcome.updated},\"dependenciesInstalled\":${outcome.dependencies_installed},\"instance\":${instance_summary_json(instance)}}"
     success(
         json, command, data,
         "${if outcome.updated { "Updated" } else { "Installed" }} ${outcome.mod_name} on ${instance.name}.",

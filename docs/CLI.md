@@ -152,7 +152,10 @@ responsible for misuse of this tool.
 Mods require BLU, same as the GUI. Local mod files install directly, and
 the unified browser surface is available too: search and install/update
 across Thunderstore, CurseForge, Nexus and Workshop, plus modpack
-management. Provider API keys resolve personal (secure storage) >
+management. Thunderstore installs resolve the package's pinned
+dependencies against the community catalog and install them first
+(already-installed pins are skipped; the JSON outcome reports
+`dependenciesInstalled`). Provider API keys resolve personal (secure storage) >
 environment (`BLUESTAR_CURSEFORGE_API_KEY`, `BLUESTAR_NEXUSMODS_API_KEY`,
 `BLUESTAR_STEAM_API_KEY`) > bundled; keys travel as headers only and are
 never printed. A Nexus `nxm://` link carries a token, so `mods manual`

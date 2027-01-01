@@ -252,12 +252,22 @@ toolchain Blood 0.0.29).
    spawn. Queda: perfiles ReFix sin superficie GUI (sección en
    tab Emulator no encajó en esta vía), contents sin metadata
    no preselecciona, y verificación en vivo con claves reales.
-7. **Descargas directas**: sin camino segmentado (single-stream a
-   cualquier tamaño) y extracción ZIP en memoria; cola activa solo
-   en memoria (paridad .NET, divergencia aceptable si Valen lo
-   confirma). RAR/7z depende de extractor del sistema.
-8. **Mods**: dependencias Thunderstore registradas, no instaladas;
-   Nexus manual `nxm` por stdin/env convive con el handler
+7. ~~**Descargas directas sin segmentado ni streaming**~~ cerrado
+   en vía AR, entrada 57: segmentado 4 conexiones/8 MiB con
+   offsets persistidos y fallback single-stream, SHA-256 por
+   chunks y extracción entrywise a staging en updates. Queda:
+   cola activa solo en memoria (paridad .NET), ZIP/tar.gz leen la
+   imagen del archivo en RAM (sin lector file-backed en `pkg/zip`),
+   mods/fixes despliegan whole-buffer, RAR/7z depende de
+   extractor del sistema, y el segmentado drena interleaved en
+   un hilo (no hilos OS; sin speedup prometido ni verificado en
+   red real).
+8. ~~**Dependencias Thunderstore no instaladas**~~ cerrado en vía
+   AR, entrada 57: resolución contra el catálogo de comunidad,
+   deps primero, pin ya instalado se saltea, ciclo/missing falla
+   antes de descargar. Queda: si una dep falla a mitad, las ya
+   instaladas quedan (reintento resume del ledger); Nexus manual
+   `nxm` por stdin/env convive con el handler
    `nxm://` del entry (vía AM). Loader toggle/versión, progreso/logros por
    perfil + `sync.ini` y clave DepotBox personal cerrados en vía
    AK (quedan: versión de loader preexistente desconocida por
@@ -1826,3 +1836,56 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     single-instance de protocolos, motor, GUI del kit `ui`),
     pendientes de CI activada por Valen y su prueba física con
     `docs/WINDOWS_TEST_CHECKLIST.md`.
+57. Vía AR segmentado + streaming + dependencias Thunderstore
+    (2027-01-01, sobre `22cc25f`): descargas directas con camino
+    segmentado paridad .NET (4 conexiones, umbral 8 MiB,
+    segmentos con el último absorbiendo el resto, `.part`
+    preasignado con `write_at` por segmento, meta v2 con
+    checksum y offsets persistidos cada 1 MiB y al
+    pausar/cancelar/fallar; la URL nunca se guarda, solo su
+    hash), validación 206 estricta (start/total exactos, end
+    dentro del segmento, Content-Length concordante, ETag sin
+    cambios), `If-Range` con ETag fuerte o Last-Modified, 200
+    en un segmento descarta el estado y re-corre single-stream
+    una sola vez, 416 purga, resume segmentado pide solo
+    sub-rangos faltantes y el prefijo legacy single-stream se
+    convierte a offsets sin re-bajar. Divergencias deliberadas:
+    `.part` sin meta ya no se reanuda (no atribuible a la URL),
+    meta corrupta descarta part+meta, y el drenado es
+    interleaved round-robin en un hilo con los 4 cuerpos
+    abiertos a la vez (no hilos OS; un segmento lento puede
+    frenar la ronda, sin speedup prometido). Streaming: SHA-256
+    de archivo por chunks de 64 KiB (`transport.file_sha256_hex`,
+    ya no carga el asset entero), extracción entrywise
+    `archive_extract.extract_archive_file_to_dir` (lista validada
+    completa antes de escribir, archivo por archivo, callback
+    progreso/cancel, destino removido ante fallo; tar indexado
+    por offset sin copiar payloads, ZIP entrada por entrada,
+    RAR/7z copia desde staging revalidado) usada por el staging
+    de updates con unwrap de wrapper por rename. Queda: imagen
+    ZIP/tar.gz en RAM (sin lector file-backed), mods/fixes
+    whole-buffer. Thunderstore: dependencias de todas las
+    versiones en el parser, resolución contra el catálogo de
+    comunidad ya fetcheado (post-order, dedupe con la versión
+    pinneada más alta ganando, ciclo/missing/inválida falla
+    antes de descargar nombrando la dependencia), instalación
+    deps-primero tras gate BLU con skip si ya está a la versión
+    pinneada, superficie GUI (`host_mods`, mensaje con conteo) y
+    CLI (`dependenciesInstalled` en el JSON, `docs/CLI.md`); si
+    una dep falla el root no se instala y las deps ya instaladas
+    quedan (reintento resume del ledger). Tests nuevos: 7
+    (segmentado puros + pausa/resume sub-rango + fallback 200,
+    SHA streaming >64 KiB, extracción a dir zip/tar/cancel/
+    destino no vacío, resolver diamante/ciclo/missing, install
+    con deps + skip). El stub HTTP no puede servir 4 rangos
+    distintos de la misma URL: el loop segmentado se verifica
+    con `max_segments=1` y threshold chico; 4 conexiones reales
+    quedan para red real. Evidencia con toolchain 0.0.29:
+    `blood check` ok, suite completa 739/739 (dos corridas
+    muertas por OOM con las vías hermanas en paralelo, verde con
+    la VM libre; tras el refactor de lint se re-corrieron los 5
+    tests de segmentado), `blood lint` exit 0 con 592 advices y
+    0 warnings, IR linux-arm64 y windows-x64 de 278 shards cada
+    uno. Brechas: verificación real Windows/arm64/red/claves,
+    cola activa solo en memoria, RAR/7z por extractor del
+    sistema.

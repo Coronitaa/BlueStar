@@ -43,11 +43,15 @@ pub struct ArchiveLimits {
     pub max_archive_bytes: u64 = 1073741824
 }
 
-/// One validated regular file, path normalized with `/`.
+/// One validated regular file, path normalized with `/`. In the
+/// entrywise-to-dir path `bytes` stays empty and `size` carries the
+/// inflated length; `offset` locates a tar payload inside its image.
 pub struct ExtractedEntry {
     pub path: str = ""
     pub bytes: Vec<u8> = []
     pub executable: bool = false
+    pub size: u64 = 0
+    pub offset: u64 = 0
 }
 
 /// Extraction outcome. `code`: `ok`, `unsupported_archive`,
@@ -212,12 +216,17 @@ priv fn validate_entries(
                 "Archive contains '${normalized}' twice.", format)
         }
         seen.insert_str_view(lower(normalized), true)
-        if raw.bytes.len() > limits.max_entry_bytes {
+        let entry_size = if raw.size > raw.bytes.len() {
+            raw.size
+        } else {
+            raw.bytes.len()
+        }
+        if entry_size > limits.max_entry_bytes {
             return outcome(false, "too_large",
-                "Archive entry '${normalized}' is ${raw.bytes.len()} bytes, over the ${limits.max_entry_bytes} limit.",
+                "Archive entry '${normalized}' is ${entry_size} bytes, over the ${limits.max_entry_bytes} limit.",
                 format)
         }
-        total += raw.bytes.len()
+        total += entry_size
         if total > limits.max_total_bytes {
             return outcome(false, "too_large",
                 "Archive inflates past the ${limits.max_total_bytes} byte limit.",
@@ -227,6 +236,8 @@ priv fn validate_entries(
             path: normalized,
             bytes: raw.bytes.clone(),
             executable: raw.executable,
+            size: entry_size,
+            offset: raw.offset,
         })
     }
     // A file that is also a directory prefix of another entry
@@ -448,6 +459,14 @@ pub fn parse_tar(
     bytes: Vec<u8>,
     limits: ArchiveLimits,
 ) -> ExtractOutcome {
+    parse_tar_mode(bytes, limits, true)
+}
+
+priv fn parse_tar_mode(
+    bytes: Vec<u8>,
+    limits: ArchiveLimits,
+    collect_bytes: bool,
+) -> ExtractOutcome {
     let entries: Vec<ExtractedEntry> = []
     let offset: u64 = 0
     let headers: u64 = 0
@@ -511,9 +530,13 @@ pub fn parse_tar(
                 "Tar entry '${full_name}' is over the size limit.", "tar")
         }
         let body: Vec<u8> = []
-        for i in 0..size {
-            body.push(bytes[data_offset + i])
+        if collect_bytes || typeflag == 120 || typeflag == 103
+            || typeflag == 76 || typeflag == 75 {
+            for i in 0..size {
+                body.push(bytes[data_offset + i])
+            }
         }
+        let entry_offset = data_offset
         offset = data_offset + padded
         if typeflag == 120 || typeflag == 103 {
             // PAX local (`x`) / global (`g`) header.
@@ -606,6 +629,8 @@ pub fn parse_tar(
             path: entry_path,
             bytes: body,
             executable: mode & 73 != 0,
+            size: entry_size,
+            offset: entry_offset,
         })
     }
     validate_entries(entries, limits, "tar")
@@ -692,6 +717,7 @@ priv fn collect_staging(
     relative: str,
     depth: u64,
     limits: ArchiveLimits,
+    collect_bytes: bool,
     mut entries: Vec<ExtractedEntry>,
     mut total: u64,
 ) -> Option<str> needs { std.sys.Fs } {
@@ -716,7 +742,7 @@ priv fn collect_staging(
         if entry.kind is .Dir {
             let problem = collect_staging(
                 separator, root, child, depth + 1, limits,
-                mut entries, mut total)
+                collect_bytes, mut entries, mut total)
             if problem is .Some(_) {
                 return problem
             }
@@ -741,15 +767,20 @@ priv fn collect_staging(
                 return .Some(
                     "Archive inflates past the total size limit.")
             }
-            let bytes = match (try std.sys.Fs.read(path)) {
-                .Ok(value) => value
-                .Err(error) => return .Some(
-                    "Cannot read extracted file: ${error}")
+            let bytes: Vec<u8> = []
+            if collect_bytes {
+                bytes = match (try std.sys.Fs.read(path)) {
+                    .Ok(value) => value
+                    .Err(error) => return .Some(
+                        "Cannot read extracted file: ${error}")
+                }
             }
             entries.push(ExtractedEntry {
                 path: child,
                 bytes: bytes,
                 executable: false,
+                size: stat.len,
+                offset: 0,
             })
         } else {
             return .Some(
@@ -775,6 +806,39 @@ pub fn extract_with_system_tool(
     override_program: Option<str>,
     limits: ArchiveLimits,
 ) -> ExtractOutcome needs { std.sys.Fs, std.sys.Process } {
+    let (staging, failure) = run_extractor_to_staging(
+        archive_path, format, separator, staging_root, windows,
+        override_program,
+    )
+    if staging is .None {
+        return failure
+    }
+    let staging_dir = staging ?? ""
+    let entries: Vec<ExtractedEntry> = []
+    let total: u64 = 0
+    let problem = collect_staging(
+        separator, staging_dir, "", 0, limits, true,
+        mut entries, mut total)
+    remove_tree_quiet(staging_dir)
+    if problem is .Some(message) {
+        return outcome(false, "unsafe_path", message, format)
+    }
+    validate_entries(entries, limits, format)
+}
+
+/// Runs the first system extractor that spawns into a private
+/// staging directory. On success the staging path is returned and
+/// the caller owns removing it; on failure the outcome explains
+/// and staging is already gone.
+priv fn run_extractor_to_staging(
+    archive_path: str,
+    format: str,
+    separator: str,
+    staging_root: str,
+    windows: bool,
+    override_program: Option<str>,
+) -> (Option<str>, ExtractOutcome)
+    needs { std.sys.Fs, std.sys.Process } {
     // PID alone collides when one process extracts two
     // archives under the same root; the path digest separates
     // them without leaking the path into the directory name.
@@ -783,11 +847,11 @@ pub fn extract_with_system_tool(
     let staging = join(
         separator, staging_root,
         "archive-staging-${std.sys.Process.pid()}-${digest[0..12]}")
-    remove_quiet(staging)
+    remove_tree_quiet(staging)
     match (try std.sys.Fs.make_dir_all(staging)) {
         .Ok(_) => {}
-        .Err(error) => return outcome(false, "io_error",
-            "Cannot create extraction staging: ${error}", format)
+        .Err(error) => return (.None, outcome(false, "io_error",
+            "Cannot create extraction staging: ${error}", format))
     }
     let tried: Vec<str> = []
     for spec in extractor_candidates(windows, override_program) {
@@ -808,29 +872,27 @@ pub fn extract_with_system_tool(
                     _ => -1
                 }
                 if code != 0 {
-                    remove_quiet(staging)
-                    return outcome(false, "unsupported_archive",
+                    remove_tree_quiet(staging)
+                    return (.None, outcome(false, "unsupported_archive",
                         "${spec.program} could not extract this ${format} archive (exit ${code}); it may be encrypted, solid, multi-volume or corrupt. Nothing was deployed.",
-                        format)
+                        format))
                 }
-                let entries: Vec<ExtractedEntry> = []
-                let total: u64 = 0
-                let problem = collect_staging(
-                    separator, staging, "", 0, limits,
-                    mut entries, mut total)
-                remove_quiet(staging)
-                if problem is .Some(message) {
-                    return outcome(false, "unsafe_path", message, format)
-                }
-                return validate_entries(entries, limits, format)
+                return (.Some(staging), outcome(true, "ok", "", format))
             }
             .Err(_) => {}
         }
     }
-    remove_quiet(staging)
-    outcome(false, "unsupported_archive",
+    remove_tree_quiet(staging)
+    (.None, outcome(false, "unsupported_archive",
         "No system extractor found for ${format} archives (tried ${std.text.join(tried, ", ")}); install 7-Zip or bsdtar, or set BLUESTAR_ARCHIVE_EXTRACTOR. Nothing was deployed.",
-        format)
+        format))
+}
+
+priv fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove_tree(path)) {
+        .Ok(_) => {}
+        .Err(_) => remove_quiet(path)
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -889,6 +951,294 @@ pub fn extract_archive_file(
         "rar" | "7z" => extract_with_system_tool(
             archive_path, format, separator, staging_root,
             windows, override_program, limits),
+        _ => outcome(false, "invalid_archive",
+            "Unrecognized archive format; expected ZIP, RAR, 7z or tar.",
+            format),
+    }
+}
+
+
+priv fn dest_path(separator: str, dest_dir: str, relative: str) -> str {
+    join(separator, dest_dir, relative.replace("/", separator))
+}
+
+priv fn write_dest_bytes(
+    separator: str,
+    dest_dir: str,
+    relative: str,
+    bytes: Vec<u8>,
+    offset: u64,
+    size: u64,
+) -> Option<str> needs { std.sys.Fs } {
+    let dest = dest_path(separator, dest_dir, relative)
+    let parent = dest_dir.clone()
+    let parts = relative.split("/")
+    for i in 0..parts.len() - 1 {
+        parent = join(separator, parent, parts[i].clone())
+    }
+    match (try std.sys.Fs.make_dir_all(parent)) {
+        .Ok(_) => {}
+        .Err(error) => return .Some(
+            "Cannot create '${parent}': ${error}")
+    }
+    let fd = match (try std.sys.Fs.open(dest, std.sys.OpenHow.Truncate)) {
+        .Ok(value) => value
+        .Err(error) => return .Some("Cannot write '${dest}': ${error}")
+    }
+    let written: u64 = 0
+    loop {
+        if written >= size {
+            break
+        }
+        let chunk = size - written
+        if chunk > 65536 {
+            chunk = 65536
+        }
+        match (try std.sys.Fs.write_all(
+            fd, bytes[offset + written..offset + written + chunk],
+        )) {
+            .Ok(_) => written += chunk
+            .Err(error) => {
+                std.sys.Fs.close_quiet(move fd)
+                return .Some("Cannot write '${dest}': ${error}")
+            }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    .None
+}
+
+/// Entrywise extraction into a fresh destination directory (vía
+/// AR): the whole entry list is validated (confinement, duplicates,
+/// caps) before the first byte is written, then files land one at
+/// a time and each entry's bytes are dropped before the next, so
+/// peak memory is the archive image plus the largest entry instead
+/// of every inflated file at once. ZIP still reads the archive
+/// image whole (`pkg/zip` has no file-backed reader) and tar.gz
+/// still inflates whole; RAR/7z copies file-by-file from the
+/// revalidated staging tree. `dest_dir` must not exist or be
+/// empty; on any failure it is removed whole. `on_entry` runs
+/// before each file with (path, done, total) and may cancel.
+/// Returned entries carry metadata only (`bytes` empty, `size`
+/// set). Mods/fixes deploy still uses the whole-buffer entry list.
+pub fn extract_archive_file_to_dir(
+    archive_path: str,
+    dest_dir: str,
+    separator: str,
+    staging_root: str,
+    windows: bool,
+    override_program: Option<str>,
+    limits: ArchiveLimits,
+    on_entry: (str, u64, u64) -> bool,
+) -> ExtractOutcome needs { std.sys.Fs, std.sys.Process } {
+    let stat = match (try std.sys.Fs.stat(archive_path)) {
+        .Ok(value) => value
+        .Err(error) => return outcome(false, "io_error",
+            "Cannot read archive: ${error}", "")
+    }
+    if !(stat.kind is .File) {
+        return outcome(false, "io_error",
+            "Archive path is not a file: ${archive_path}", "")
+    }
+    if stat.len > limits.max_archive_bytes {
+        return outcome(false, "too_large",
+            "Archive is ${stat.len} bytes, over the ${limits.max_archive_bytes} limit.",
+            "")
+    }
+    let existing = match (try std.sys.Fs.list(dest_dir)) {
+        .Ok(value) => value
+        .Err(_) => []
+    }
+    if existing.len() > 0 {
+        return outcome(false, "io_error",
+            "Extraction destination is not empty: ${dest_dir}", "")
+    }
+    match (try std.sys.Fs.make_dir_all(dest_dir)) {
+        .Ok(_) => {}
+        .Err(error) => return outcome(false, "io_error",
+            "Cannot create '${dest_dir}': ${error}", "")
+    }
+    let result = extract_to_dir_inner(
+        archive_path, dest_dir, separator, staging_root, windows,
+        override_program, limits, on_entry,
+    )
+    if !result.ok {
+        remove_tree_quiet(dest_dir)
+    }
+    move result
+}
+
+priv fn extract_to_dir_inner(
+    archive_path: str,
+    dest_dir: str,
+    separator: str,
+    staging_root: str,
+    windows: bool,
+    override_program: Option<str>,
+    limits: ArchiveLimits,
+    on_entry: (str, u64, u64) -> bool,
+) -> ExtractOutcome needs { std.sys.Fs, std.sys.Process } {
+    let bytes = match (try std.sys.Fs.read(archive_path)) {
+        .Ok(value) => value
+        .Err(error) => return outcome(false, "io_error",
+            "Cannot read archive: ${error}", "")
+    }
+    let format = detect_format(bytes)
+    match format {
+        "zip" => {
+            let options = zip.Options {
+                max_entries: limits.max_entries,
+                max_archive_bytes: limits.max_archive_bytes,
+                max_entry_bytes: limits.max_entry_bytes,
+                max_inflated_bytes: limits.max_total_bytes,
+                max_inflate_bytes: limits.max_entry_bytes,
+                validate_paths: false,
+            }
+            let archive = match (try zip.Archive.from_bytes_with(
+                bytes.view_of(), options,
+            )) {
+                .Ok(value) => value
+                .Err(error) => return outcome(false, "invalid_archive",
+                    "Not a valid zip archive: ${error}", "zip")
+            }
+            let listed = archive.entries()
+            let metadata: Vec<ExtractedEntry> = []
+            let indexes: Vec<u64> = []
+            for i in 0..listed.len() {
+                let entry = listed[i].clone()
+                if entry.path.ends_with("/")
+                    || entry.path.ends_with("\\") {
+                    continue
+                }
+                metadata.push(ExtractedEntry {
+                    path: entry.path.clone(),
+                    bytes: [],
+                    executable: false,
+                    size: entry.uncompressed_size,
+                    offset: 0,
+                })
+                indexes.push(i)
+            }
+            let validated = validate_entries(metadata, limits, "zip")
+            if !validated.ok {
+                return validated
+            }
+            for n in 0..validated.entries.len() {
+                let entry = validated.entries[n].clone()
+                if !on_entry(entry.path.clone(), n, validated.entries.len()) {
+                    return outcome(false, "cancelled",
+                        "Extraction cancelled.", "zip")
+                }
+                let data = match (try archive.bytes_at(
+                    indexes[n], options,
+                )) {
+                    .Ok(value) => value
+                    .Err(error) => return outcome(
+                        false, "invalid_archive",
+                        "Cannot extract '${entry.path}': ${error}", "zip")
+                }
+                let problem = write_dest_bytes(
+                    separator, dest_dir, entry.path, data, 0, data.len(),
+                )
+                if problem is .Some(message) {
+                    return outcome(false, "io_error", message, "zip")
+                }
+            }
+            move validated
+        }
+        "tar" | "tar_gz" => {
+            let image: Vec<u8> = []
+            if format == "tar_gz" {
+                let cap = limits.max_total_bytes + 67108864
+                image = match (try std.compress.gzip.decompress(
+                    bytes.view_of(), cap,
+                )) {
+                    .Ok(inflated) => inflated
+                    .Err(_) => return outcome(false, "invalid_archive",
+                        "Not a valid gzip archive.", "tar_gz")
+                }
+            } else {
+                image = move bytes
+            }
+            let parsed = parse_tar_mode(image, limits, false)
+            if !parsed.ok {
+                parsed.format = format.clone()
+                return parsed
+            }
+            for n in 0..parsed.entries.len() {
+                let entry = parsed.entries[n].clone()
+                if !on_entry(entry.path.clone(), n, parsed.entries.len()) {
+                    return outcome(false, "cancelled",
+                        "Extraction cancelled.", format)
+                }
+                let problem = write_dest_bytes(
+                    separator, dest_dir, entry.path, image,
+                    entry.offset, entry.size,
+                )
+                if problem is .Some(message) {
+                    return outcome(false, "io_error", message, format)
+                }
+            }
+            parsed.format = format.clone()
+            move parsed
+        }
+        "rar" | "7z" => {
+            let (staging, failure) = run_extractor_to_staging(
+                archive_path, format, separator, staging_root,
+                windows, override_program,
+            )
+            if staging is .None {
+                return failure
+            }
+            let staging_dir = staging ?? ""
+            let entries: Vec<ExtractedEntry> = []
+            let total: u64 = 0
+            let problem = collect_staging(
+                separator, staging_dir, "", 0, limits, false,
+                mut entries, mut total)
+            if problem is .Some(message) {
+                remove_tree_quiet(staging_dir)
+                return outcome(false, "unsafe_path", message, format)
+            }
+            let validated = validate_entries(entries, limits, format)
+            if !validated.ok {
+                remove_tree_quiet(staging_dir)
+                return validated
+            }
+            for n in 0..validated.entries.len() {
+                let entry = validated.entries[n].clone()
+                if !on_entry(entry.path.clone(), n, validated.entries.len()) {
+                    remove_tree_quiet(staging_dir)
+                    return outcome(false, "cancelled",
+                        "Extraction cancelled.", format)
+                }
+                let source = dest_path(separator, staging_dir, entry.path)
+                let dest = dest_path(separator, dest_dir, entry.path)
+                let parent = dest_dir.clone()
+                let parts = entry.path.split("/")
+                for i in 0..parts.len() - 1 {
+                    parent = join(separator, parent, parts[i].clone())
+                }
+                match (try std.sys.Fs.make_dir_all(parent)) {
+                    .Ok(_) => {}
+                    .Err(error) => {
+                        remove_tree_quiet(staging_dir)
+                        return outcome(false, "io_error",
+                            "Cannot create '${parent}': ${error}", format)
+                    }
+                }
+                match (try std.sys.Fs.copy_file(source, dest)) {
+                    .Ok(_) => {}
+                    .Err(error) => {
+                        remove_tree_quiet(staging_dir)
+                        return outcome(false, "io_error",
+                            "Cannot write '${dest}': ${error}", format)
+                    }
+                }
+            }
+            remove_tree_quiet(staging_dir)
+            move validated
+        }
         _ => outcome(false, "invalid_archive",
             "Unrecognized archive format; expected ZIP, RAR, 7z or tar.",
             format),
@@ -1189,4 +1539,53 @@ test "external extractor staging revalidated link refused" {
     assert !linked.ok && linked.code == "unsafe_path"
     remove_quiet(base)
   }
+}
+
+test "extract to dir entrywise zip tar cancel and nonempty dest" {
+    provide { std.sys.MemFs, bluestar.downloads.depot_sidecar.NoProcess } {
+        std.sys.Fs.make_dir_all("/cache")?
+        let archive = zip.Archive.new()
+        archive.put("a/fix.dll", b"zip-payload", .Stored)?
+        archive.put("readme.txt", b"hello", .Stored)?
+        std.sys.Fs.write("/cache/fix.zip", zip.Archive.to_bytes(archive))?
+        let zipped = extract_archive_file_to_dir(
+            "/cache/fix.zip", "/out-zip", "/", "/cache", false, .None,
+            ArchiveLimits {},
+            { path, done, total => path.len() > 0 && done < total })
+        assert zipped.ok && zipped.entries.len() == 2
+        assert zipped.entries[0].bytes.len() == 0
+        assert zipped.entries[0].size == 11
+        assert std.sys.Fs.read_text("/out-zip/a/fix.dll")? == "zip-payload"
+        assert std.sys.Fs.read_text("/out-zip/readme.txt")? == "hello"
+        // Non-empty destination refused, content untouched.
+        let refused = extract_archive_file_to_dir(
+            "/cache/fix.zip", "/out-zip", "/", "/cache", false, .None,
+            ArchiveLimits {},
+            { path, done, total => path.len() > 0 && done < total })
+        assert !refused.ok && refused.code == "io_error"
+        assert std.sys.Fs.read_text("/out-zip/readme.txt")? == "hello"
+        // Tar entrywise from offsets, executable bit preserved.
+        let image = tar_fixture([
+            tar_fixture_entry("bin/run.sh", text_bytes("#!/bin/sh\n"), 48, 755),
+            tar_fixture_entry("data.bin", text_bytes("tar-data"), 48, 644),
+        ])
+        std.sys.Fs.write("/cache/fix.tar", image)?
+        let tarred = extract_archive_file_to_dir(
+            "/cache/fix.tar", "/out-tar", "/", "/cache", false, .None,
+            ArchiveLimits {},
+            { path, done, total => path.len() > 0 && done < total })
+        assert tarred.ok && tarred.entries.len() == 2
+        assert tarred.entries[0].executable
+        assert std.sys.Fs.read_text("/out-tar/data.bin")? == "tar-data"
+        // Cancel removes the destination whole.
+        let cancelled = extract_archive_file_to_dir(
+            "/cache/fix.tar", "/out-cancel", "/", "/cache", false,
+            .None, ArchiveLimits {},
+            { path, done, total => done < 0 && path.len() > total })
+        assert !cancelled.ok && cancelled.code == "cancelled"
+        let listed: Option<Vec<std.sys.DirEntry>> = try {
+            std.sys.Fs.list("/out-cancel")?
+        }
+        assert listed is .None
+    }
 }

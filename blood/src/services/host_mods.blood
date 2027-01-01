@@ -2148,6 +2148,9 @@ pub struct BrowserInstallOutcome {
     pub mod_name: str = ""
     pub confidence: str = ""
     pub updated: bool = false
+    /// Thunderstore dependencies installed with the root package
+    /// (vía AR); zero for other providers.
+    pub dependencies_installed: u64 = 0
 }
 
 /// Resultado de cancelar una tarea de la Queue: `cancelled`,
@@ -3054,15 +3057,26 @@ priv fn install_thunderstore(
             )
         }
     }
-    match (try bluestar.services.mods_online.thunderstore_download_and_install(
-        context,
-        config.cache_root,
-        community,
-        package,
-        version,
-        config.allow_low_confidence,
-    )) {
-        .Ok(outcome) => install_success("thunderstore", request.install_ref, outcome)
+    match (try bluestar.services.mods_online
+        .thunderstore_download_and_install_with_dependencies(
+            context,
+            config.cache_root,
+            community,
+            packages,
+            package,
+            version,
+            config.allow_low_confidence,
+        )) {
+        .Ok(outcome) => {
+            let result = install_success(
+                "thunderstore", request.install_ref, outcome.root,
+            )
+            result.dependencies_installed = outcome.dependencies.len()
+            if outcome.dependencies.len() > 0 {
+                result.message = "${outcome.root.record.name} installed with ${outcome.dependencies.len()} dependencies."
+            }
+            move result
+        }
         .Err(error) => install_error("thunderstore", request.install_ref, error)
     }
 }
