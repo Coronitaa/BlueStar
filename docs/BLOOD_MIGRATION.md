@@ -102,7 +102,7 @@ consumidores, no de su código.
 | Steam cliente (registry, VDF, sesión, biblioteca) | `Steam/*` 2.637, sin SDK Steamworks enlazado | verificado (parsers vía B + shortcuts VDF vía A) | Vía B: `blood/src/launcher/steam_local.blood`: parser VDF, registry.vdf (Pid/ActiveUser/AutoLoginUser, claves sensibles descartadas), libraryfolders + appmanifest → biblioteca/is_installed. Vía A: `shortcuts.vdf` binario byte-idéntico con upsert multi-perfil preservando appid/LastPlayTime/tags (ver Shortcuts). Brechas: registry Windows real, sesión/token (nunca expuesto), doctor Steam sin cablear, .lnk COM/artwork download pendientes |
 | Prerequisitos/hardware/engine | `PrerequisiteService` 977, `EngineDetector` 1.179 | verificado (detección pura, vía B) | `blood/src/launcher/engine.blood` detección por marcas en el orden .NET + primary executable; `prerequisites.blood` modelo/detección por hechos + LinuxRequirements puro. CLI `engine detect` y `prerequisites check` (Linux) reales. Brechas: recolección real de hechos de SO/hardware (FFI), hechos de binario (PE arch, Unity FileVersion), glibc/userns reales, redistribuibles Windows e instalación (sin ejecutar instaladores) |
 | Update GitHub, notificaciones, fondo | `GitHubUpdateService` 609 y afines | verificado (check vía E + download/apply vía U) | Check: `blood/src/services/updates.blood` + CLI `updates check` campos/mensajes .NET exactos, latest→fallback lista, comparación System.Version, selección asset/digest; en vivo contra GitHub público 200 v1.9.1. Fallo de red = unavailable (divergencia: .NET decía up-to-date). Download/apply (`services/updates_apply.blood`, vía U): detección de canal real (unins000.exe/.portable/WindowsApps/$APPIMAGE/VERSION+SHA256SUMS), plan validado (digest SHA-256 obligatorio —.NET descargaba sin verificar si faltaba—, URL solo asset de release Coronitaa/BlueStar, flavor/arch por canal), descarga atómica acotada al tamaño exacto con re-hash antes de aplicar (mismatch borra el asset), `pending_update.json` compatible .NET + sha256/flavor/phase/backupDir, reconciliación al arrancar (backup se limpia cuando la versión nueva corre). Apply: portable ZIP a staging con validación de entradas (zip-slip/duplicados/reservados), unwrap de carpeta, exe+VERSION requeridos, SHA256SUMS si viene, swap archivo por archivo con journal de backup y rollback inverso ante fallo (archivos del usuario se conservan); AppImage rename con rollback; Setup Inno verificado y lanzado detached `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS` + log; tar.gz descarga+verifica y reporta `manual_required` (sin extractor tar en Blood); MSIX/packaged se inhibe (`packaged_store`). Cableado: banner GUI (Install now / After downloads al drenar descargas / Later) ejecuta en el executor con datos retenidos, CLI `updates install --yes [--dry-run]`, reactor estricto HTTPS sin IPs privadas para comandos updates. Brechas: sin resume (cancel entre fases), hash de verificación en memoria (asset portable ~459 MB), restart tras swap requiere cerrar/reabrir (`ui` sin quit programático; relaunch del Setup depende del instalador sin `skipifsilent`), Later sin snooze persistido, TTLs de caché, notificaciones/fondo, build+run Windows/arm64 del apply sin verificar |
-| Empaquetado (portable, Inno, MSIX, tar.gz/AppImage x64/arm64) | `build-release.ps1`, `installer.iss`, `packaging/linux/` | verificado Linux x64 (vía H) | `packaging/blood/package-linux.sh` tar.gz reproducible + AppImage opcional con binario Blood, sidecar Rust, librería FFI+header, wgpu empaquetado, checksums; artefacto real 15,3 MB verificado desde directorio limpio y hash reproducible. Windows portable `package-windows.ps1` y matriz CI en `docs/ci/package-blood.yml` sin activar. Brechas: Inno/MSIX/firma, libs sistema Linux asumidas, CI pendiente de Valen |
+| Empaquetado (portable, Inno, MSIX, tar.gz/AppImage x64/arm64) | `build-release.ps1`, `installer.iss`, `packaging/linux/` | verificado Linux x64 (vía H) | `packaging/blood/package-linux.sh` tar.gz reproducible + AppImage opcional con binario Blood, sidecar Rust, librería FFI+header, wgpu empaquetado, checksums; artefacto real 15,3 MB verificado desde directorio limpio y hash reproducible. Windows portable `package-windows.ps1` (asset `BlueStar-v<ver>-Portable-win-<arch>.zip`, nombre que el updater busca) y Setup Inno `packaging/blood/installer-blood.iss` mismo AppId .NET compilable con `-BuildSetup` desde stage compartido sin `.portable`, Evergreen y relaunch silencioso; CI `docs/ci/package-blood.yml` con Inno 6.7.3 pineado SHA-256 y smoke silent install, sin activar. Brechas: .iss sin compilar en Windows real, MSIX/firma, libs sistema Linux asumidas, CI pendiente de Valen |
 | Tests como oráculo | 1.162 métodos xUnit | en curso | Portar primero Core/Infrastructure sin WPF; cada slice Blood con tests propios |
 
 ## Bug install→ready: causa raíz
@@ -867,3 +867,28 @@ CLI de lectura exista), el gate solo inspecciona `src/port.blood`
     claves reales, DPAPI sin portar, campo de clave sin
     enmascarar; build+run arm64/Windows, runtime WebView2 real
     y paridad pixel siguen pendientes de CI y prueba física).
+
+31. Vía Y Setup Inno (2026-12-31, sobre 2872407):
+    `packaging/blood/installer-blood.iss` con el mismo AppId del
+    Inno .NET (update in-place, queda unins000.exe), [Files]
+    explícito desde el stage setup compartido (sin .portable ni
+    README, exe instalado como BlueStar.exe, licencias completas,
+    prerequisites Evergreen opcional que no aborta), [InstallDelete]
+    solo rutas .NET exactas sin wildcards que maten el sidecar,
+    registro nxm/bluestar idéntico, relaunch también en /VERYSILENT
+    (cierra la brecha que updates_apply nombraba) y SignTool
+    comentado hasta tener certificado. `package-windows.ps1
+    -BuildSetup` deja stage-win-<arch>-setup persistente, regenera
+    su SHA256SUMS interno, corre ISCC y suma el Setup al
+    SHA256SUMS combinado; el portable pasó a llamarse
+    BlueStar-v<ver>-Portable-win-<arch>.zip, el sufijo que el
+    updater busca (antes -blood-...-portable no matcheaba).
+    `docs/ci/package-blood.yml` instala Inno Setup 6.7.3 oficial
+    pineado por SHA-256 fail-closed, compila portable+Setup con
+    -StrictLicenses antes de ISCC y hace smoke de instalación/
+    desinstalación silenciosa verificando unins000.exe y ausencia
+    de .portable; sigue sin activar y el job Windows sigue
+    continue-on-error. Brechas: .iss/ISCC sin compilar en Windows
+    real, bootstrapper Evergreen no embebido por CI todavía
+    (-WebView2Bootstrapper manual), firma/MSIX pendientes, AppMutex
+    sin verificar, update in-place desde .NET v1.9.1 real sin probar.

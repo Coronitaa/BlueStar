@@ -1,10 +1,13 @@
 # Empaquetado Windows (Blood): Inno primario, MSIX solo Store
 
-Diseño de la vía T. **Documento de diseño, no implementación**: nada de lo
-de acá está activado, compilado ni publicado. No toca `installer.iss`,
-`build-release.ps1`, `src/BlueStar.Package/` ni `docs/ci/`; cuando Valen
-apruebe implementar, el script nuevo vive junto al stage Blood
-(`packaging/blood/`) y el .NET sigue intacto hasta el corte.
+Diseño de la vía T, implementado en la vía Y: existe
+`packaging/blood/installer-blood.iss` (mismo AppId, stage compartido,
+Evergreen, relaunch también en silencioso), `package-windows.ps1
+-BuildSetup` lo compila desde el stage setup persistente y
+`docs/ci/package-blood.yml` instala Inno Setup 6.7.3 pineado por
+SHA-256 y hace smoke de instalación silenciosa. Nada está activado ni
+publicado: la CI sigue en `docs/ci/` sin activar, el .iss no se compiló
+todavía en Windows real y el .NET sigue intacto hasta el corte.
 
 Complementa `docs/PACKAGING.md` (portable actual) y
 `docs/WEBVIEW2_BRIDGE.md` (loader, ACL, licencia BSD).
@@ -223,7 +226,7 @@ actualiza in-place. Invocar `bluestar.exe` sigue funcionando
 - PDBs, objetos, `vendor\` del SDK WebView2 (header es solo build;
   nunca commitear `WebView2.h`/`WebView2Loader.dll` al repo).
 
-## 4. Inno Setup (esqueleto, sin activar)
+## 4. Inno Setup (implementado en vía Y, sin activar ni compilar en Windows real)
 
 Script nuevo propuesto: `packaging/blood/installer-blood.iss`,
 compilado por el paso de packaging con defines

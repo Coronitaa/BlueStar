@@ -114,7 +114,7 @@ jobs:
           if-no-files-found: error
 
   windows-x64:
-    name: Portable win-x64 (experimental Blood)
+    name: Portable + Setup win-x64 (experimental Blood)
     runs-on: windows-latest
     timeout-minutes: 60
     # Windows es experimental en Blood 0.x (ver docs/ci/blood-migration.yml):
@@ -146,12 +146,29 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch head, verificado 2026-12-31
         with:
           toolchain: stable
-      - name: Package portable (zip)
+      - name: Install pinned Inno Setup
+        shell: pwsh
+        run: |
+          # Inno Setup 6.7.3 oficial (jrsoftware/issrc release inmutable),
+          # SHA-256 verificado 2026-12-31 contra dos fuentes; falla
+          # cerrado si cambia. No usar el Inno flotante del runner.
+          $innoVersion = "6.7.3"
+          $innoSha256 = "9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732"
+          Invoke-WebRequest "https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-$innoVersion.exe" -OutFile innosetup.exe
+          $actual = (Get-FileHash innosetup.exe -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $innoSha256) { throw "innosetup SHA-256 mismatch: $actual" }
+          $innoDir = Join-Path $env:RUNNER_TEMP "inno-setup"
+          $proc = Start-Process .\innosetup.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$innoDir" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Inno Setup install falló ($($proc.ExitCode))" }
+          "INNO_COMPILER=$innoDir\ISCC.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
+      - name: Package portable (zip) + Setup (Inno)
         shell: pwsh
         env:
           BLOOD_TOOLCHAIN: local
         run: |
-          pwsh packaging/blood/package-windows.ps1 -Arch x64 -EngineSrc engine\rust -StrictLicenses
+          # -StrictLicenses corre antes de ISCC dentro del mismo script:
+          # un artefacto notice-only no llega a compilar el Setup.
+          pwsh packaging/blood/package-windows.ps1 -Arch x64 -EngineSrc engine\rust -StrictLicenses -BuildSetup
       - name: Smoke test from clean dir
         shell: pwsh
         run: |
@@ -159,10 +176,25 @@ jobs:
           Expand-Archive $zip.FullName -DestinationPath $env:TEMP\smoke
           $dir = Get-ChildItem $env:TEMP\smoke -Directory | Select-Object -First 1
           & (Join-Path $dir.FullName "bluestar.exe") version --json
+      - name: Smoke test Setup (silent install/uninstall)
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem dist\blood\*-Setup-win-x64.exe | Select-Object -First 1
+          if (-not $setup) { throw "no se produjo el Setup Inno" }
+          $installDir = Join-Path $env:TEMP "bluestar-setup-smoke"
+          $proc = Start-Process $setup.FullName -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$installDir" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "Setup silencioso falló ($($proc.ExitCode))" }
+          if (-not (Test-Path (Join-Path $installDir "unins000.exe"))) { throw "falta unins000.exe (canal Setup del updater)" }
+          if (Test-Path (Join-Path $installDir ".portable")) { throw "el Setup no debe instalar .portable" }
+          & (Join-Path $installDir "BlueStar.exe") version --json
+          $unins = Start-Process (Join-Path $installDir "unins000.exe") -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+          if ($unins.ExitCode -ne 0) { throw "desinstalación silenciosa falló ($($unins.ExitCode))" }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bluestar-blood-win-x64
           path: |
             dist/blood/*.zip
+            dist/blood/*-Setup-*.exe
             dist/blood/*.sha256
+            dist/blood/SHA256SUMS
           if-no-files-found: error

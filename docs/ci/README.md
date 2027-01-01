@@ -11,7 +11,7 @@ copiarlos a `.github/workflows/`, y eso es decisión explícita de Valen
 | Archivo | Qué corre | ¿Publica algo? |
 |---|---|---|
 | `blood-migration.yml` | `blood check/test/lint/build` + smoke en Linux x64 y arm64; Windows x64 experimental (`continue-on-error`) | No. `contents: read` |
-| `package-blood.yml` | Empaqueta portables linux-x64, linux-arm64 (tar.gz + AppImage) y win-x64 experimental (zip), con el motor Rust pineado | No crea releases; sube artefactos del run. `contents: read`. **Ojo: al activarlo, cualquier push de tag `v*` dispara el empaquetado** |
+| `package-blood.yml` | Empaqueta portables linux-x64, linux-arm64 (tar.gz + AppImage) y win-x64 experimental (zip portable + Setup Inno, con smoke de instalación silenciosa), con el motor Rust e Inno Setup 6.7.3 pineados | No crea releases; sube artefactos del run. `contents: read`. **Ojo: al activarlo, cualquier push de tag `v*` dispara el empaquetado** |
 | `catalog-sync.yml` | Genera el snapshot del catálogo Steam con el generador Blood y lo sube a la release `catalog-latest` de `Coronitaa/BlueStar-Catalog` | **Sí, automático**: cron domingo 04:00 UTC, `contents: write` |
 | `community-stats-sync.yml` | Genera `community-stats.json` y lo sube a la misma release `catalog-latest` | **Sí, automático**: cron diario 06:00 UTC, `contents: write` |
 

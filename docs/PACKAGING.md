@@ -109,9 +109,11 @@ artefactos. Está **sin activar**: vive en `docs/ci/` y no toca
 
 ## Qué falta (brechas)
 
-- **Instalador Windows (Inno Setup) y MSIX**: el .NET los genera con
-  `installer.iss` y `src/BlueStar.Package/`; para Blood todavía no hay
-  equivalente. El portable zip es hoy la única vía Windows.
+- **Instalador Windows (Inno Setup) y MSIX**: Blood tiene
+  `packaging/blood/installer-blood.iss` (mismo AppId que el .NET) y
+  `package-windows.ps1 -BuildSetup` lo compila desde el stage
+  compartido; falta compilarlo/probarlo en Windows real y la CI sigue
+  sin activar. MSIX solo si hay Store (docs/PACKAGING_WINDOWS.md).
 - **Firma de código**: sin firmar en todas las plataformas (el .NET firma
   con certificado propio en `build-release.ps1`). SmartScreen/Gatekeeper
   van a avisar hasta que haya certificado y firma en CI.
