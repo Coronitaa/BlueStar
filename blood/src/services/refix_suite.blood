@@ -8636,6 +8636,37 @@ test "create and activate profile swaps saves and writes utf16 inis" {
     }
 }
 
+test "rename profile patches only name in utf16 profile ini" {
+    provide { std.sys.MemFs } {
+        let profile = create_profile(
+            "/", "/refix", "Before", .None,
+            [21, 22, 23, 24, 25, 26, 27, 28], 1700000000,
+        )?
+        rename_profile("/", "/refix", profile.id, "  After  ")?
+        let listed = read_profiles("/", "/refix")?
+        assert listed.len() == 1
+        assert listed[0].id == profile.id
+        assert listed[0].name == "After"
+        assert listed[0].steam_id == profile.steam_id
+        let bytes = std.sys.Fs.read(
+            "/refix/Profiles/${profile.id}/profile.ini",
+        )?
+        assert bytes[0] == 255 && bytes[1] == 254
+        assert read_ini_value(bytes, "Profile", "Name")?
+            == .Some("After")
+        assert read_ini_value(bytes, "Profile", "LastUsed")?
+            == .Some("1700000000")
+        // Empty name, missing profile and unsafe id all refuse.
+        assert (try rename_profile(
+            "/", "/refix", profile.id, "   ")).is_err()
+        assert (try rename_profile(
+            "/", "/refix", "deadbeef", "Nope")).is_err()
+        assert (try rename_profile(
+            "/", "/refix", "../evil", "Nope")).is_err()
+        assert read_profiles("/", "/refix")?[0].name == "After"
+    }
+}
+
 test "sync ini parses dotnet keys and renders byte faithful" {
     // UTF-8, no BOM, one section per profile id; comments, mixed
     // case keys and last-value-wins like .NET ReadIni.

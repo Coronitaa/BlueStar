@@ -1515,7 +1515,7 @@ priv fn desktop_shortcut_step(
 priv fn steam_shortcut_step(
     prepared: PreparedInstall,
     context: PostStepsContext,
-) -> PostStepResult needs { std.sys.Fs } {
+) -> PostStepResult needs { std.sys.Fs, http.Client } {
     if !prepared.plan.shortcut_steam {
         return step_skipped(.ShortcutSteam, "Steam shortcut not requested.")
     }
@@ -1566,6 +1566,39 @@ priv fn steam_shortcut_step(
         false,
     )
     let actions: Vec<str> = []
+    let message = result.message.clone()
+    if result.success {
+        // AU: install post-step deploys artwork through the
+        // same orchestration as CLI/GUI (custom, canonical
+        // cache, PICS/CDN). URLs are fixed HTTPS Steam hosts;
+        // the reactor policy is the caller's, never relaxed.
+        let artwork = bluestar.services.shortcuts
+            .deploy_shortcut_artwork(
+                context.steam_root,
+                target.shortcut_app_id,
+                prepared.record.app_id,
+                prepared.record.id,
+                context.app_data,
+                context.separator,
+                [
+                    (.Header, prepared.record.custom_grid_banner_path.clone()),
+                    (.Hero, prepared.record.custom_banner_path.clone()),
+                    (.Icon, icon_candidate.clone()),
+                ],
+                false,
+            )
+        for source in artwork.sources {
+            actions.push("artwork:${source}")
+        }
+        for skipped in artwork.skipped_slots {
+            actions.push("artwork-skipped:${skipped}")
+        }
+        if artwork.deployed_files.len() > 0 {
+            message = "${message} Artwork: ${artwork.deployed_files.len()} grid file(s) deployed."
+        } else {
+            message = "${message} Artwork: none available locally, in cache or from PICS/CDN."
+        }
+    }
     for profile in result.profiles {
         if profile.error is .Some(error) {
             actions.push("profile:${profile.profile_id}:failed:${error.code}")
@@ -1574,13 +1607,13 @@ priv fn steam_shortcut_step(
         }
     }
     if result.success && result.updated_profiles >= result.profiles.len() {
-        step_result(.ShortcutSteam, "done", "ok", result.message, actions)
+        step_result(.ShortcutSteam, "done", "ok", message, actions)
     } else if result.success {
         step_result(
             .ShortcutSteam,
             "partial",
             "partial",
-            result.message,
+            message,
             actions,
         )
     } else {

@@ -932,6 +932,21 @@ pub fn image_cache_path(
 }
 
 priv fn image_magic_ok(bytes: Vec<u8>) -> bool {
+    image_magic_ok_typed(bytes, false)
+}
+
+/// JPEG/PNG magic, plus ICO (`00 00 01 00`, the .NET
+/// `IsValidIco` header) when `allow_ico` -- the artwork icon slot
+/// (vía AU) is the only caller that may cache an `.ico`.
+priv fn image_magic_ok_typed(bytes: Vec<u8>, allow_ico: bool) -> bool {
+    if allow_ico
+        && bytes.len() >= 4
+        && bytes[0] == 0
+        && bytes[1] == 0
+        && bytes[2] == 1
+        && bytes[3] == 0 {
+        return true
+    }
     if bytes.len() >= 3
         && bytes[0] == 255
         && bytes[1] == 216
@@ -964,12 +979,26 @@ pub fn fetch_image_to_cache(
     separator: str,
     max_bytes: u64,
 ) -> Option<Vec<u8>> needs { std.sys.Fs, http.Client } {
+    fetch_image_to_cache_typed(url, path, separator, max_bytes, false)
+}
+
+/// `fetch_image_to_cache` with an explicit ICO allowance (vía AU
+/// artwork icon). Same HTTPS/cap/magic discipline; a non-2xx
+/// answer also removes whatever partial file the transport left,
+/// so a later candidate never reads a poisoned cache entry.
+pub fn fetch_image_to_cache_typed(
+    url: str,
+    path: str,
+    separator: str,
+    max_bytes: u64,
+    allow_ico: bool,
+) -> Option<Vec<u8>> needs { std.sys.Fs, http.Client } {
     if path.len() == 0 || !lower(url.trim()).starts_with("https://") {
         return .None
     }
     match (try std.sys.Fs.read(path)) {
         .Ok(bytes) => {
-            if image_magic_ok(bytes) {
+            if image_magic_ok_typed(bytes, allow_ico) {
                 return .Some(bytes)
             }
             remove_file_quiet(path)
@@ -995,11 +1024,12 @@ pub fn fetch_image_to_cache(
         .Err(_) => return .None
     }
     if downloaded.status < 200 || downloaded.status >= 300 {
+        remove_file_quiet(path)
         return .None
     }
     match (try std.sys.Fs.read(path)) {
         .Ok(bytes) => {
-            if image_magic_ok(bytes) {
+            if image_magic_ok_typed(bytes, allow_ico) {
                 .Some(bytes)
             } else {
                 remove_file_quiet(path)

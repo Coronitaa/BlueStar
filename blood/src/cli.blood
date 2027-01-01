@@ -286,6 +286,7 @@ pub fn usage_lines() -> Vec<str> {
         "  refix show <ref> | refix check-update | refix releases",
         "  refix update-outdated --yes [--dry-run]",
         "  refix profiles <ref> | refix profile-create --name <name>",
+        "  refix profile-rename <profileId> --name <name> [--dry-run]",
         "  refix profile-activate|profile-import <ref> <profileId> [--dry-run]",
         "  refix profile-progress <ref> <profileId> [--spanish]",
         "  refix suite-deploy <ref> --option <id> [--dry-run]",
@@ -346,7 +347,8 @@ pub fn known_commands() -> Vec<str> {
         "catalog events", "catalog tags", "catalog show", "catalog explore",
         "emulator options", "emulator deploy", "emulator uninstall",
         "refix show", "refix check-update", "refix releases", "refix update-outdated",
-        "refix profiles", "refix profile-create", "refix profile-activate",
+        "refix profiles", "refix profile-create", "refix profile-rename",
+        "refix profile-activate",
         "refix profile-import", "refix profile-progress",
         "refix suite-deploy", "refix suite-uninstall",
         "dlc list", "dlc status", "dlc install", "dlc uninstall",
@@ -4601,6 +4603,9 @@ priv fn shortcuts_add_outcome(
     let shortcut_app_id: u64 = 0
     let via_bluestar = false
     let artwork_files: u64 = 0
+    let artwork_sources: Vec<str> = []
+    let artwork_skipped: Vec<str> = []
+    let artwork_pics = false
     for destination in destinations {
         if destination is .Steam {
             let name = bluestar.services.shortcuts.clean_steam_name(instance.name)
@@ -4639,15 +4644,19 @@ priv fn shortcuts_add_outcome(
                         paths.push(profile.vdf_path.clone())
                     }
                 }
-                // AN2: deploy already-local artwork (custom
-                // grid/banner/icon) into each profile's grid
-                // folder. AQ: slots still missing download from
-                // the Steam CDN into the cache and deploy too;
-                // whatever Steam does not serve stays skipped.
+                // AU: one artwork orchestration for every
+                // shortcut path -- custom, canonical
+                // per-instance cache, legacy cache, then
+                // PICS/CDN download (5 hosts, _2x, icon hash).
+                let app_data = app_data_or_none(context) ?? ""
                 let artwork = bluestar.services.shortcuts
-                    .deploy_artwork_to_steam_grid(
+                    .deploy_shortcut_artwork(
                         context.steam_root,
                         shortcut_app_id,
+                        instance.app_id,
+                        instance.id,
+                        app_data,
+                        context.separator,
                         [
                             (.Header, instance.custom_grid_banner_path.clone()),
                             (.Hero, instance.custom_banner_path.clone()),
@@ -4656,49 +4665,16 @@ priv fn shortcuts_add_outcome(
                         false,
                     )
                 artwork_files = artwork.deployed_files.len()
+                artwork_sources = artwork.sources
+                artwork_skipped = artwork.skipped_slots
+                artwork_pics = artwork.pics_fetched
                 for path in artwork.deployed_files {
                     paths.push(path.clone())
                 }
-                if instance.app_id > 0 {
-                    let cache_dir = match app_data_or_none(context) {
-                        .Some(dir) => join_sep(context, dir, "cache")
-                        .None => ""
-                    }
-                    if cache_dir.len() > 0 {
-                        let downloaded = bluestar.services.shortcuts
-                            .download_artwork_to_cache(
-                                instance.app_id, cache_dir,
-                                context.separator)
-                        let cdn_slots: Vec<(bluestar.services.shortcuts.ArtworkSlot, Option<str>)> = []
-                        for entry in downloaded {
-                            let local_missing = match entry.0 {
-                                .Header => instance.custom_grid_banner_path is .None
-                                .Hero => instance.custom_banner_path is .None
-                                _ => true
-                            }
-                            if local_missing {
-                                cdn_slots.push(entry.clone())
-                            }
-                        }
-                        if cdn_slots.len() > 0 {
-                            let cdn = bluestar.services.shortcuts
-                                .deploy_artwork_to_steam_grid(
-                                    context.steam_root,
-                                    shortcut_app_id,
-                                    cdn_slots,
-                                    false,
-                                )
-                            artwork_files += cdn.deployed_files.len()
-                            for path in cdn.deployed_files {
-                                paths.push(path.clone())
-                            }
-                        }
-                    }
-                }
                 message = if artwork_files > 0 {
-                    "Steam shortcut added to ${result.updated_profiles} user profile(s) with ${artwork_files} artwork file(s) deployed to the Steam grid; restart Steam if the shortcut does not appear."
+                    "Steam shortcut added to ${result.updated_profiles} user profile(s) with ${artwork_files} artwork file(s) deployed to the Steam grid (${std.text.join(artwork_sources, ", ")}); restart Steam if the shortcut does not appear."
                 } else {
-                    "Steam shortcut added to ${result.updated_profiles} user profile(s) (no artwork available locally or from the Steam CDN; restart Steam if the shortcut does not appear)."
+                    "Steam shortcut added to ${result.updated_profiles} user profile(s) (no artwork available locally, in cache or from PICS/CDN; restart Steam if the shortcut does not appear)."
                 }
             } else {
                 let code = match result.error {
@@ -4742,7 +4718,7 @@ priv fn shortcuts_add_outcome(
     if failure_lines.len() > 0 {
         human = "${human}\n${std.text.join(failure_lines, "\n")}"
     }
-    let data = "{\"created\":true,\"instance\":${instance_summary_json(instance)},\"destinations\":${json_string_array(created)},\"paths\":${json_string_array(paths)},\"failures\":[${std.text.join(failures, ",")}],\"shortcutAppId\":${shortcut_app_id},\"viaBlueStar\":${via_bluestar},\"artworkPorted\":true,\"artworkFiles\":${artwork_files},\"message\":${json_string(message)}}"
+    let data = "{\"created\":true,\"instance\":${instance_summary_json(instance)},\"destinations\":${json_string_array(created)},\"paths\":${json_string_array(paths)},\"failures\":[${std.text.join(failures, ",")}],\"shortcutAppId\":${shortcut_app_id},\"viaBlueStar\":${via_bluestar},\"artworkPorted\":true,\"artworkFiles\":${artwork_files},\"artworkSources\":${json_string_array(artwork_sources)},\"artworkSkipped\":${json_string_array(artwork_skipped)},\"artworkPicsFetched\":${artwork_pics},\"message\":${json_string(message)}}"
     success(json, command, data, human)
 }
 
@@ -7235,6 +7211,52 @@ priv fn refix_profile_create_outcome(
     )
 }
 
+/// `refix profile-rename <profileId> --name <name> [--dry-run]`
+/// (vía AU, GUI parity): patches only `Name` in the profile's
+/// `profile.ini`; id, saves and pointers are untouched, so the
+/// active profile can be renamed safely.
+priv fn refix_profile_rename_outcome(
+    json: bool,
+    tail: Vec<str>,
+    context: Context,
+) -> Outcome needs { std.sys.Fs } {
+    let command = "refix profile-rename"
+    let options = parse_options(tail)
+    let name = (option_value(options, "name") ?? "").trim()
+    if options.positional.len() == 0 || name.len() == 0 {
+        return failure(
+            json, command, "missing_argument",
+            "refix profile-rename needs <profileId> --name <name>.", "null",
+        )
+    }
+    let profile_id = options.positional[0].clone()
+    let root = refix_root_for_context(context)
+    if root.len() == 0 {
+        return failure(
+            json, command, "unavailable",
+            "No app data directory to derive the ReFix profile root from.",
+            "null",
+        )
+    }
+    if has_flag(options, "dry-run") {
+        let data = "{\"dryRun\":true,\"renamed\":false,\"root\":${json_string(root)},\"profileId\":${json_string(profile_id)},\"name\":${json_string(name)}}"
+        return success(
+            json, command, data,
+            "Dry run: would rename ReFix profile ${profile_id} to '${name}'.",
+        )
+    }
+    match (try bluestar.services.emulator_dlc.rename_profile(
+        context.separator, root, profile_id, name)) {
+        .Ok(_) => {}
+        .Err(error) => return profile_error_outcome(json, command, error)
+    }
+    let data = "{\"renamed\":true,\"root\":${json_string(root)},\"profileId\":${json_string(profile_id)},\"name\":${json_string(name)}}"
+    success(
+        json, command, data,
+        "Renamed ReFix profile ${profile_id} to '${name}'.",
+    )
+}
+
 /// `refix profile-activate <ref> <profileId> [--dry-run]`:
 /// transactional save swap to the target profile.
 priv fn refix_profile_activate_outcome(
@@ -8622,6 +8644,7 @@ needs {
                     "mods loader-toggle" => return mods_loader_toggle_outcome(json, tail, context)
                     "refix profiles" => return refix_profiles_outcome(json, tail, context)
                     "refix profile-create" => return refix_profile_create_outcome(json, tail, context)
+                    "refix profile-rename" => return refix_profile_rename_outcome(json, tail, context)
                     "refix profile-activate" => return refix_profile_activate_outcome(json, tail, context)
                     "refix profile-import" => return refix_profile_import_outcome(json, tail, context)
                     "refix profile-progress" => return refix_profile_progress_outcome(json, tail, context)
@@ -8751,7 +8774,7 @@ test "help lists every group" {
     let json = dispatch_test(["--help", "--json"], test_context())
     assert json.exit_code == 0
     assert json.stdout.starts_with("{\"ok\":true,\"command\":\"help\",\"data\":{\"usage\":[")
-    assert known_commands().len() == 82
+    assert known_commands().len() == 83
 }
 
 test "updates install requires confirmation, dry-run stays honest" {
@@ -10307,7 +10330,7 @@ test "loader and refix profile surfaces gate and round-trip" {
             active_blu_context(),
         )
         assert no_switch.exit_code != 0
-        assert known_commands().len() == 82
+        assert known_commands().len() == 83
         // ReFix profiles: create, list, activate preview.
         let created = dispatch(
             ["refix", "profile-create", "--name", "AI Profile", "--json"],

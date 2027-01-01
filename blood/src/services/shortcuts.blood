@@ -1307,8 +1307,9 @@ pub fn add_steam_shortcut_to_user(
     add_steam_shortcut_to_vdf_path(steam_root, profile_id, vdf_path, spec, dry_run)
 }
 
-/// Multi-profile orchestration (`AddSteamShortcutsAsync`, minus artwork
-/// download/deploy, which is not ported yet): every digit profile under
+/// Multi-profile orchestration (`AddSteamShortcutsAsync` upsert half;
+/// artwork is `deploy_shortcut_artwork`, called by every shortcut
+/// path after a successful upsert): every digit profile under
 /// the injected root gets the same upsert, with the game exe as the
 /// fallback icon when none was supplied. `steam_root` is injected --
 /// discovery is `find_linux_steam_path` / `find_windows_steam_path` or
@@ -1381,7 +1382,7 @@ pub fn add_steam_shortcuts(
             success: true,
             updated_profiles: updated,
             profiles: outcomes,
-            message: "Steam shortcut & artwork added to ${updated} user profile(s).",
+            message: "Steam shortcut added to ${updated} user profile(s).",
             dry_run: dry_run,
             error: .None,
         }
@@ -1712,8 +1713,10 @@ pub fn deploy_artwork_to_steam_grid(
     move result
 }
 
-/// Steam CDN file name per artwork slot (vía AQ). Icon has no
-/// public CDN asset, so it stays local-only (honest empty).
+/// Steam CDN file name per artwork slot (the 1x canonical guess;
+/// `artwork_candidate_urls` carries the full ordered contract).
+/// Icon has no guessed store asset: its candidates come from the
+/// PICS `clienticon` hash plus the small-capsule fallback.
 pub fn artwork_cdn_file(slot: ArtworkSlot) -> str {
     match slot {
         .Capsule => "library_600x900.jpg"
@@ -1724,25 +1727,624 @@ pub fn artwork_cdn_file(slot: ArtworkSlot) -> str {
     }
 }
 
-/// Canonical Steam CDN URLs for one slot, newest host first with
-/// the legacy host as fallback. Empty for app 0 / icon slot.
-pub fn artwork_cdn_urls(app_id: u64, slot: ArtworkSlot) -> Vec<str> {
-    let file = artwork_cdn_file(slot)
-    if app_id == 0 || file.len() == 0 {
+/// The five Steam CDN bases in .NET order
+/// (`InstanceArtworkService` / `ShortcutHelper`): three
+/// `store_item_assets` hosts, then the two legacy `steam/apps`
+/// hosts. Empty for app 0.
+pub fn artwork_cdn_bases(app_id: u64) -> Vec<str> {
+    if app_id == 0 {
         return []
     }
     [
-        "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${app_id}/${file}",
-        "https://cdn.cloudflare.steamstatic.com/steam/apps/${app_id}/${file}",
+        "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${app_id}",
+        "https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${app_id}",
+        "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${app_id}",
+        "https://cdn.cloudflare.steamstatic.com/steam/apps/${app_id}",
+        "https://cdn.akamai.steamstatic.com/steam/apps/${app_id}",
     ]
 }
 
-/// Downloads the CDN artwork slots into `<cache>/artwork/` (vía
-/// AQ), reusing the bounded image cache fetch (HTTPS only,
-/// JPEG/PNG magic, size cap, reactor policy untouched). Returns
-/// one `(slot, local path)` per downloaded/cached slot; slots
-/// Steam does not serve are absent, never faked. The caller
-/// deploys the paths with `deploy_artwork_to_steam_grid`.
+/// Guessed file-name variants per slot in .NET order: `_2x`
+/// always before 1x inside each host. Header uses the
+/// `InstanceArtworkService` order (header first, main capsule
+/// last); `ShortcutHelper`'s direct-to-grid path inverted it --
+/// Blood keeps one contract, the cached-artwork one.
+pub fn artwork_slot_variants(slot: ArtworkSlot) -> Vec<str> {
+    match slot {
+        .Capsule => [
+            "library_600x900_2x.jpg",
+            "library_600x900.jpg",
+            "library_capsule_2x.jpg",
+            "library_capsule.jpg",
+        ]
+        .Hero => ["library_hero_2x.jpg", "library_hero.jpg"]
+        .Logo => ["logo_2x.png", "logo.png"]
+        .Header => ["header_2x.jpg", "header.jpg"]
+        .Icon => ["capsule_sm_120.jpg", "icon.jpg"]
+    }
+}
+
+/// Header's second guessed family, tried after the PICS
+/// `main_capsule` rel path (see `artwork_candidate_urls`).
+priv fn artwork_header_main_variants() -> Vec<str> {
+    [
+        "capsule_616x353_2x.jpg",
+        "capsule_616x353.jpg",
+        "main_capsule_2x.jpg",
+        "main_capsule.jpg",
+    ]
+}
+
+/// Artwork rel paths + icon hash from the PICS mirror
+/// (`api.steamcmd.net`), the same unauthenticated source .NET
+/// uses -- there is no SteamCMD binary in either implementation.
+/// Empty strings mean "PICS did not state it"; `fetched` is true
+/// only when the mirror answered 2xx with a parseable document,
+/// so callers can report PICS honestly instead of guessing.
+pub struct PicsArtwork {
+    pub capsule_rel: str = ""
+    pub hero_rel: str = ""
+    pub logo_rel: str = ""
+    pub header_rel: str = ""
+    pub main_capsule_rel: str = ""
+    pub clienticon: str = ""
+    pub fetched: bool = false
+}
+
+/// Owned JSON tree for the PICS document (the std cursor is
+/// sequential, which loses siblings when searching repeatedly;
+/// the document is capped at 4 MiB so a tree is cheap). Same
+/// tolerant shape as `ingest_http`'s parser: malformed reads
+/// absent, never throws.
+priv struct PicsPair {
+    pub key: str
+    pub value: PicsJson
+}
+
+priv enum PicsJson {
+    Null
+    Bool(bool)
+    Num(i64)
+    Str(str)
+    Arr(Vec<PicsJson>)
+    Obj(Vec<PicsPair>)
+}
+
+priv fn pics_parse_value(mut cursor: std.json.Cursor) -> PicsJson {
+    let kind = match (try cursor.kind()) {
+        .Ok(value) => value
+        .Err(_) => return .Null
+    }
+    match kind {
+        .Null => .Null
+        .Bool => match (try cursor.as_bool()) {
+            .Ok(flag) => .Bool(flag)
+            .Err(_) => .Null
+        }
+        .Number => match (try cursor.as_i64()) {
+            .Ok(n) => .Num(n)
+            .Err(_) => .Null
+        }
+        .Str => match (try cursor.as_str()) {
+            .Ok(text) => .Str(text)
+            .Err(_) => .Null
+        }
+        .Array => {
+            let items: Vec<PicsJson> = []
+            loop {
+                let elem = match (try cursor.next_elem()) {
+                    .Ok(value) => value
+                    .Err(_) => break
+                }
+                if elem is .None {
+                    break
+                }
+                if elem is .Some(found) {
+                    let item = found
+                    items.push(pics_parse_value(mut item))
+                }
+            }
+            .Arr(items)
+        }
+        .Object => {
+            let fields: Vec<PicsPair> = []
+            loop {
+                let entry = match (try cursor.next_field()) {
+                    .Ok(value) => value
+                    .Err(_) => break
+                }
+                if entry is .None {
+                    break
+                }
+                if entry is .Some(pair) {
+                    let key = match (try pair.key_str()) {
+                        .Ok(value) => value
+                        .Err(_) => ""
+                    }
+                    let inner = pair.value
+                    fields.push(PicsPair {
+                        key: key,
+                        value: pics_parse_value(mut inner),
+                    })
+                }
+            }
+            .Obj(fields)
+        }
+    }
+}
+
+priv fn pics_child(value: PicsJson, key: str) -> Option<PicsJson> {
+    if value is .Obj(fields) {
+        for field in fields {
+            if field.key == key {
+                return .Some(field.value.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn pics_string(value: PicsJson) -> str {
+    if value is .Str(text) {
+        return text.clone()
+    }
+    ""
+}
+
+/// `ExtractAssetRelPath`: a string node is itself; a language
+/// map resolves `english`, then `en`, then its first string
+/// value in enumeration order.
+priv fn pics_rel(node: PicsJson) -> str {
+    if node is .Str(_) {
+        return pics_string(node)
+    }
+    if node is .Obj(fields) {
+        for wanted in ["english", "en"] {
+            if pics_child(node, wanted) is .Some(value) {
+                let text = pics_string(value)
+                if text.len() > 0 {
+                    return text
+                }
+            }
+        }
+        for field in fields {
+            let text = pics_string(field.value)
+            if text.len() > 0 {
+                return text
+            }
+        }
+    }
+    ""
+}
+
+/// One `library_assets_full` asset node: `image2x` wins over
+/// `image` (.NET order); a bare string/language map is itself.
+priv fn pics_asset_rel(node: PicsJson) -> str {
+    if pics_child(node, "image2x") is .Some(value) {
+        let rel = pics_rel(value)
+        if rel.len() > 0 {
+            return rel
+        }
+    }
+    if pics_child(node, "image") is .Some(value) {
+        let rel = pics_rel(value)
+        if rel.len() > 0 {
+            return rel
+        }
+    }
+    pics_rel(node)
+}
+
+/// A PICS rel path is third-party input concatenated onto a CDN
+/// base: keep it a plain relative path (hashed subdirectories of
+/// newer games included) and drop anything that could escape
+/// the app folder or smuggle a scheme/authority.
+priv fn pics_rel_safe(rel: str) -> str {
+    let clean = rel.trim()
+    if clean.len() == 0
+        || clean.starts_with("/")
+        || clean.contains("://")
+        || clean.contains("\\")
+        || clean.contains(":") {
+        return ""
+    }
+    for segment in clean.split("/") {
+        if segment == ".." || segment == "." || segment.len() == 0 {
+            return ""
+        }
+        let i: u64 = 0
+        while i < segment.len() {
+            if segment.byte(i) < 32 {
+                return ""
+            }
+            i += 1
+        }
+    }
+    clean.clone()
+}
+
+/// The `clienticon`/`icon` hash is interpolated into a URL path:
+/// hex/alphanumeric only, anything else is not a hash.
+priv fn pics_icon_hash(hash: str) -> str {
+    let clean = hash.trim()
+    if clean.len() == 0 || clean.len() > 128 {
+        return ""
+    }
+    let i: u64 = 0
+    while i < clean.len() {
+        let byte = clean.byte(i)
+        let ok = (byte >= 48 && byte <= 57)
+            || (byte >= 65 && byte <= 90)
+            || (byte >= 97 && byte <= 122)
+        if !ok {
+            return ""
+        }
+        i += 1
+    }
+    clean.clone()
+}
+
+/// Parses one `api.steamcmd.net/v1/info/{appId}` document:
+/// `data -> "{appId}" -> common` (or `appinfo -> common`),
+/// `library_assets_full` rel paths with `image2x` first,
+/// `header_image`, `main_capsule` and `clienticon`/`icon`.
+/// Malformed or app-less documents yield `fetched: false` and
+/// empty rels -- never a partial guess. Unlike .NET, a
+/// string-shaped asset node does not abort the whole parse.
+pub fn parse_pics_artwork(json: str, app_id: u64) -> PicsArtwork {
+    let out = PicsArtwork {}
+    if app_id == 0 {
+        return move out
+    }
+    let cursor = std.json.Cursor.new(std.bytes.of_str(json))
+    let root = pics_parse_value(mut cursor)
+    let data = match pics_child(root, "data") {
+        .Some(value) => value
+        .None => return move out
+    }
+    let app = match pics_child(data, "${app_id}") {
+        .Some(value) => value
+        .None => return move out
+    }
+    let common = match pics_child(app, "common") {
+        .Some(value) => value
+        .None => {
+            let appinfo = match pics_child(app, "appinfo") {
+                .Some(value) => value
+                .None => return move out
+            }
+            match pics_child(appinfo, "common") {
+                .Some(value) => value
+                .None => return move out
+            }
+        }
+    }
+    out.fetched = true
+    if pics_child(common, "library_assets_full") is .Some(full) {
+        if pics_child(full, "library_capsule") is .Some(node) {
+            out.capsule_rel = pics_rel_safe(pics_asset_rel(node))
+        }
+        if pics_child(full, "library_hero") is .Some(node) {
+            out.hero_rel = pics_rel_safe(pics_asset_rel(node))
+        }
+        if pics_child(full, "library_logo") is .Some(node) {
+            out.logo_rel = pics_rel_safe(pics_asset_rel(node))
+        }
+        if pics_child(full, "main_capsule") is .Some(node) {
+            out.main_capsule_rel = pics_rel_safe(pics_asset_rel(node))
+        }
+    }
+    if out.main_capsule_rel.len() == 0 {
+        if pics_child(common, "main_capsule") is .Some(node) {
+            out.main_capsule_rel = pics_rel_safe(pics_asset_rel(node))
+        }
+    }
+    if pics_child(common, "header_image") is .Some(node) {
+        out.header_rel = pics_rel_safe(pics_rel(node))
+    }
+    if pics_child(common, "clienticon") is .Some(node) {
+        out.clienticon = pics_icon_hash(pics_string(node))
+    }
+    if out.clienticon.len() == 0 {
+        if pics_child(common, "icon") is .Some(node) {
+            out.clienticon = pics_icon_hash(pics_string(node))
+        }
+    }
+    move out
+}
+
+/// Fetches PICS artwork rels from the mirror .NET uses
+/// (`https://api.steamcmd.net/v1/info/{appId}`, no auth, 12 s,
+/// 4 MiB cap). Any failure is `fetched: false` with empty rels;
+/// the caller still tries the guessed CDN names, exactly like
+/// .NET's swallowed `catch`.
+pub fn fetch_pics_artwork(
+    app_id: u64,
+) -> PicsArtwork needs { http.Client } {
+    if app_id == 0 {
+        return PicsArtwork {}
+    }
+    let spec = bluestar.downloads.manifests.HttpRequestSpec {
+        method: "GET",
+        url: "https://api.steamcmd.net/v1/info/${app_id}",
+        headers: [
+            ("User-Agent", "BlueStar/1.9.1"),
+            ("Accept", "application/json"),
+        ],
+        body: .None,
+    }
+    let fetched = match (try bluestar.downloads.transport
+        .execute_spec_limited(spec, 4194304, 12000)) {
+        .Ok(result) => result
+        .Err(_) => return PicsArtwork {}
+    }
+    if fetched.status < 200 || fetched.status >= 300 {
+        return PicsArtwork {}
+    }
+    let text = match (try fetched.text()) {
+        .Ok(value) => value
+        .Err(_) => return PicsArtwork {}
+    }
+    parse_pics_artwork(text, app_id)
+}
+
+priv fn push_candidate(mut out: Vec<str>, url: str) {
+    if url.len() > 0 && !out.contains(url) {
+        out.push(url.clone())
+    }
+}
+
+/// Full ordered candidate URLs for one slot: the PICS rel path
+/// on all five bases first, then per host every guessed variant
+/// (`_2x` before 1x inside each host, .NET interleave). Header
+/// then tries the `main_capsule` rel and its guessed family.
+/// Icon tries the `clienticon` community URLs in .NET order,
+/// then the small-capsule fallback per base. Deduplicated,
+/// first success wins at download time.
+pub fn artwork_candidate_urls(
+    app_id: u64,
+    slot: ArtworkSlot,
+    pics: PicsArtwork,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if app_id == 0 {
+        return move out
+    }
+    let bases = artwork_cdn_bases(app_id)
+    if slot is .Icon {
+        if pics.clienticon.len() > 0 {
+            let hash = pics.clienticon.clone()
+            push_candidate(mut out, "https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/${app_id}/${hash}.ico")
+            push_candidate(mut out, "https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/${app_id}/${hash}.png")
+            push_candidate(mut out, "https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/${app_id}/${hash}.jpg")
+            push_candidate(mut out, "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/${app_id}/${hash}.ico")
+            push_candidate(mut out, "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/${app_id}/${hash}.png")
+            push_candidate(mut out, "https://steamcdn-a.akamaihd.net/steamcommunity/public/images/apps/${app_id}/${hash}.ico")
+            push_candidate(mut out, "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/${app_id}/${hash}.ico")
+        }
+        for base in bases {
+            for variant in artwork_slot_variants(.Icon) {
+                push_candidate(mut out, "${base}/${variant}")
+            }
+        }
+        return move out
+    }
+    let rel = match slot {
+        .Capsule => pics.capsule_rel.clone()
+        .Hero => pics.hero_rel.clone()
+        .Logo => pics.logo_rel.clone()
+        .Header => pics.header_rel.clone()
+        .Icon => ""
+    }
+    if rel.len() > 0 {
+        for base in bases {
+            push_candidate(mut out, "${base}/${rel}")
+        }
+    }
+    for base in bases {
+        for variant in artwork_slot_variants(slot) {
+            push_candidate(mut out, "${base}/${variant}")
+        }
+    }
+    if slot is .Header {
+        if pics.main_capsule_rel.len() > 0 {
+            for base in bases {
+                push_candidate(
+                    mut out, "${base}/${pics.main_capsule_rel}")
+            }
+        }
+        for base in bases {
+            for variant in artwork_header_main_variants() {
+                push_candidate(mut out, "${base}/${variant}")
+            }
+        }
+    }
+    move out
+}
+
+/// Guessed-name candidate URLs without PICS (kept for callers
+/// that only need the CDN contract): five bases, `_2x` first.
+/// Icon returns its small-capsule fallback family; the real
+/// icon needs the PICS hash (`artwork_candidate_urls`).
+pub fn artwork_cdn_urls(app_id: u64, slot: ArtworkSlot) -> Vec<str> {
+    artwork_candidate_urls(app_id, slot, PicsArtwork {})
+}
+
+/// Canonical per-instance artwork cache directory
+/// (`<app_data>/instances/<id>/artworks`, .NET
+/// `InstanceArtworkService` root). Empty when either part is
+/// blank or the id is not a single safe segment.
+pub fn instance_artworks_dir(
+    app_data: str,
+    instance_id: str,
+    separator: str,
+) -> str {
+    let id = instance_id.trim()
+    if app_data.trim().len() == 0
+        || id.len() == 0
+        || id.contains("/")
+        || id.contains("\\")
+        || id == ".."
+        || id == "." {
+        return ""
+    }
+    "${app_data}${separator}instances${separator}${id}${separator}artworks"
+}
+
+/// Canonical cache file stem per slot (`capsule`, `hero`,
+/// `logo`, `header`, `icon`); `instance_banner`/`instance_logo`
+/// are local-only companions filled from header/icon.
+pub fn artwork_cache_stem(slot: ArtworkSlot) -> str {
+    slot.id()
+}
+
+/// Extension read order per slot (.NET `GetArtworkFilePath`).
+priv fn artwork_cache_extensions(slot: ArtworkSlot) -> Vec<str> {
+    match slot {
+        .Icon => [".ico", ".png", ".jpg", ".jpeg", ".webp"]
+        .Logo => [".png", ".webp", ".jpg", ".jpeg"]
+        _ => [".jpg", ".png", ".jpeg", ".webp"]
+    }
+}
+
+/// The cached file for one slot in a canonical artworks dir, in
+/// .NET extension preference order. `None` when absent.
+pub fn cached_artwork_path(
+    artworks_dir: str,
+    slot: ArtworkSlot,
+    separator: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if artworks_dir.trim().len() == 0 {
+        return .None
+    }
+    for extension in artwork_cache_extensions(slot) {
+        let path = "${artworks_dir}${separator}${artwork_cache_stem(slot)}${extension}"
+        if fs_exists(path) {
+            return .Some(path)
+        }
+    }
+    .None
+}
+
+priv fn remove_slot_siblings(
+    artworks_dir: str,
+    stem: str,
+    separator: str,
+    keep: str,
+) needs { std.sys.Fs } {
+    for extension in [".jpg", ".jpeg", ".png", ".webp", ".ico", ".bmp"] {
+        let path = "${artworks_dir}${separator}${stem}${extension}"
+        if path != keep {
+            let _ = try std.sys.Fs.remove(path)
+        }
+    }
+}
+
+/// Extension by magic for a downloaded icon (.NET sniffing):
+/// ICO header, PNG signature, else JPEG.
+priv fn icon_extension_for(bytes: Vec<u8>) -> str {
+    if bytes.len() >= 4
+        && bytes[0] == 0
+        && bytes[1] == 0
+        && bytes[2] == 1
+        && bytes[3] == 0 {
+        return ".ico"
+    }
+    if bytes.len() >= 4
+        && bytes[0] == 137
+        && bytes[1] == 80
+        && bytes[2] == 78
+        && bytes[3] == 71 {
+        return ".png"
+    }
+    ".jpg"
+}
+
+/// Downloads one slot into a canonical artworks dir trying the
+/// candidate URLs in order (first 2xx with valid magic and
+/// >100 bytes wins, .NET floor). The stored extension is forced
+/// per slot (`.jpg` capsule/hero/header, `.png` logo) or sniffed
+/// for the icon; sibling extensions of the slot are removed so
+/// the cache never carries two generations. Returns the stored
+/// path and whether the winning URL was a PICS rel/community
+/// URL (`true`) or a guessed name (`false`).
+priv fn download_slot_to_artworks(
+    app_id: u64,
+    slot: ArtworkSlot,
+    pics: PicsArtwork,
+    artworks_dir: str,
+    separator: str,
+) -> Option<(str, bool)> needs { std.sys.Fs, http.Client } {
+    if artworks_dir.trim().len() == 0 {
+        return .None
+    }
+    let _ = try std.sys.Fs.make_dir_all(artworks_dir)
+    let stem = artwork_cache_stem(slot)
+    let candidates = artwork_candidate_urls(app_id, slot, pics)
+    for url in candidates {
+        let from_pics = (slot is .Icon && pics.clienticon.len() > 0
+            && url.contains("/${pics.clienticon}."))
+            || (pics.capsule_rel.len() > 0
+                && url.ends_with("/${pics.capsule_rel}"))
+            || (pics.hero_rel.len() > 0
+                && url.ends_with("/${pics.hero_rel}"))
+            || (pics.logo_rel.len() > 0
+                && url.ends_with("/${pics.logo_rel}"))
+            || (pics.header_rel.len() > 0
+                && url.ends_with("/${pics.header_rel}"))
+            || (pics.main_capsule_rel.len() > 0
+                && url.ends_with("/${pics.main_capsule_rel}"))
+        let staging = "${artworks_dir}${separator}${stem}.download"
+        let _ = try std.sys.Fs.remove(staging)
+        let bytes = bluestar.services.explore_online
+            .fetch_image_to_cache_typed(
+                url,
+                staging,
+                separator,
+                bluestar.services.explore_online.IMAGE_MAX_BYTES,
+                slot is .Icon,
+            )
+        if bytes is .Some(payload) {
+            if payload.len() <= 100 {
+                let _ = try std.sys.Fs.remove(staging)
+                continue
+            }
+            let extension = match slot {
+                .Logo => ".png"
+                .Icon => icon_extension_for(payload)
+                _ => ".jpg"
+            }
+            // A guessed `.jpg` name can still serve PNG bytes
+            // (hashed assets); keep the forced extension like
+            // .NET, but never store a logo/icon under a lying
+            // extension when the magic says otherwise.
+            let dest = "${artworks_dir}${separator}${stem}${extension}"
+            match (try std.sys.Fs.write(dest, payload)) {
+                .Ok(_) => {
+                    let _ = try std.sys.Fs.remove(staging)
+                    remove_slot_siblings(
+                        artworks_dir, stem, separator, dest)
+                    return .Some((dest, from_pics))
+                }
+                .Err(_) => {
+                    let _ = try std.sys.Fs.remove(staging)
+                    return .None
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Downloads the artwork slots into `<cache>/artwork/` (vía AQ
+/// legacy cache, kept for callers without an instance): PICS
+/// rels + five hosts + `_2x` variants now feed the same
+/// candidate contract, and the icon slot is included when PICS
+/// states a `clienticon` hash. Returns one `(slot, local path)`
+/// per downloaded/cached slot; slots Steam does not serve are
+/// absent, never faked. New code should prefer
+/// `deploy_shortcut_artwork`, which owns the canonical
+/// per-instance cache.
 pub fn download_artwork_to_cache(
     app_id: u64,
     cache_dir: str,
@@ -1754,28 +2356,241 @@ pub fn download_artwork_to_cache(
     if app_id == 0 || cache_dir.trim().len() == 0 {
         return move out
     }
-    for slot in [ArtworkSlot.Capsule, ArtworkSlot.Hero, ArtworkSlot.Logo, ArtworkSlot.Header] {
-        let file = artwork_cdn_file(slot)
-        let path = "${cache_dir}${separator}artwork${separator}${app_id}_${file}"
-        let found = false
-        for url in artwork_cdn_urls(app_id, slot) {
-            let bytes = bluestar.services.explore_online
-                .fetch_image_to_cache(
-                    url,
-                    path,
-                    separator,
-                    bluestar.services.explore_online.IMAGE_MAX_BYTES,
-                )
-            if bytes is .Some(_) {
-                found = true
-                break
-            }
+    let legacy_dir = "${cache_dir}${separator}artwork"
+    let pics = fetch_pics_artwork(app_id)
+    for slot in [
+        ArtworkSlot.Capsule, ArtworkSlot.Hero, ArtworkSlot.Logo,
+        ArtworkSlot.Header, ArtworkSlot.Icon,
+    ] {
+        if slot is .Icon && pics.clienticon.len() == 0 {
+            continue
         }
-        if found {
-            out.push((slot, .Some(path)))
+        if download_slot_to_artworks(
+            app_id, slot, pics, legacy_dir, separator) is .Some(found) {
+            // Legacy names were `<app_id>_<cdn file>`; keep the
+            // downloaded bytes reachable under that name too.
+            let file = artwork_cdn_file(slot)
+            if file.len() > 0 {
+                let legacy = "${legacy_dir}${separator}${app_id}_${file}"
+                if legacy != found.0 {
+                    match (try std.sys.Fs.read(found.0)) {
+                        .Ok(bytes) => {
+                            let _ = try std.sys.Fs.write(legacy, bytes)
+                        }
+                        .Err(_) => {}
+                    }
+                }
+                out.push((slot, .Some(legacy)))
+            } else {
+                out.push((slot, .Some(found.0)))
+            }
         }
     }
     move out
+}
+
+/// Outcome of the unified artwork deploy: grid files written,
+/// slots skipped (nothing local, cached or downloadable), one
+/// `slot:source` entry per resolved slot (`custom`, `cache`,
+/// `legacy-cache`, `pics`, `cdn`) and whether PICS answered.
+pub struct ArtworkOutcome {
+    pub deployed_files: Vec<str> = []
+    pub skipped_slots: Vec<str> = []
+    pub sources: Vec<str> = []
+    pub pics_fetched: bool = false
+    pub profiles: u64 = 0
+}
+
+/// The one artwork orchestration every shortcut path shares
+/// (CLI, GUI executor, install post-step): per slot, an
+/// existing custom file wins, then the canonical per-instance
+/// cache (`instances/<id>/artworks/`), then the vía AQ legacy
+/// cache (migrated into the canonical dir), then a PICS/CDN
+/// download into the canonical cache. A custom path that is set
+/// but missing no longer blocks the download. Resolved slots
+/// deploy to every Steam profile's grid; `instance_banner` /
+/// `instance_logo` companions are filled from header/icon only
+/// when absent. Dry-run reports custom/cache resolution and
+/// writes/downloads nothing. Without `app_data`/`instance_id`
+/// the download half is skipped honestly.
+pub fn deploy_shortcut_artwork(
+    steam_root: Option<str>,
+    shortcut_app_id32: u64,
+    app_id: u64,
+    instance_id: str,
+    app_data: str,
+    separator: str,
+    custom: Vec<(ArtworkSlot, Option<str>)>,
+    dry_run: bool,
+) -> ArtworkOutcome needs { std.sys.Fs, http.Client } {
+    let outcome = ArtworkOutcome {}
+    let artworks_dir = instance_artworks_dir(
+        app_data, instance_id, separator)
+    let pics = PicsArtwork {}
+    let pics_tried = false
+    let resolved: Vec<(ArtworkSlot, Option<str>)> = []
+    for slot in [
+        ArtworkSlot.Capsule, ArtworkSlot.Hero, ArtworkSlot.Logo,
+        ArtworkSlot.Header, ArtworkSlot.Icon,
+    ] {
+        let custom_path = ""
+        for entry in custom {
+            if entry.0 == slot {
+                if entry.1 is .Some(path) {
+                    custom_path = path.clone()
+                }
+            }
+        }
+        if custom_path.trim().len() > 0 && fs_exists(custom_path) {
+            resolved.push((slot, .Some(custom_path)))
+            outcome.sources.push("${slot.id()}:custom")
+            continue
+        }
+        if cached_artwork_path(artworks_dir, slot, separator)
+            is .Some(path) {
+            resolved.push((slot, .Some(path)))
+            outcome.sources.push("${slot.id()}:cache")
+            continue
+        }
+        let legacy = legacy_cached_artwork(
+            app_data, app_id, slot, separator)
+        if legacy is .Some(path) {
+            if !dry_run && artworks_dir.len() > 0 {
+                if copy_into_artworks(
+                    path, artworks_dir, slot, separator)
+                    is .Some(copied) {
+                    resolved.push((slot, .Some(copied)))
+                    outcome.sources.push("${slot.id()}:legacy-cache")
+                    continue
+                }
+            }
+            resolved.push((slot, .Some(path)))
+            outcome.sources.push("${slot.id()}:legacy-cache")
+            continue
+        }
+        if dry_run || app_id == 0 || artworks_dir.len() == 0 {
+            resolved.push((slot, .None))
+            continue
+        }
+        if !pics_tried {
+            pics = fetch_pics_artwork(app_id)
+            pics_tried = true
+            outcome.pics_fetched = pics.fetched
+        }
+        if download_slot_to_artworks(
+            app_id, slot, pics, artworks_dir, separator)
+            is .Some(found) {
+            resolved.push((slot, .Some(found.0)))
+            outcome.sources.push(
+                "${slot.id()}:${if found.1 { "pics" } else { "cdn" }}")
+        } else {
+            resolved.push((slot, .None))
+        }
+    }
+    if !dry_run && artworks_dir.len() > 0 {
+        fill_artwork_companions(resolved, artworks_dir, separator)
+    }
+    let deploy = deploy_artwork_to_steam_grid(
+        steam_root, shortcut_app_id32, resolved, dry_run)
+    outcome.deployed_files = deploy.deployed_files
+    outcome.skipped_slots = deploy.skipped_slots
+    outcome.profiles = deploy.profiles
+    move outcome
+}
+
+/// Vía AQ legacy cache lookup (`<app_data>/cache/artwork/`).
+priv fn legacy_cached_artwork(
+    app_data: str,
+    app_id: u64,
+    slot: ArtworkSlot,
+    separator: str,
+) -> Option<str> needs { std.sys.Fs } {
+    if app_data.trim().len() == 0 || app_id == 0 {
+        return .None
+    }
+    let dir = "${app_data}${separator}cache${separator}artwork"
+    let file = artwork_cdn_file(slot)
+    if file.len() > 0 {
+        let path = "${dir}${separator}${app_id}_${file}"
+        if fs_exists(path) {
+            return .Some(path)
+        }
+    }
+    // Slots downloaded by the upgraded legacy path land under
+    // their canonical stem in the same folder.
+    cached_artwork_path(dir, slot, separator)
+}
+
+priv fn copy_into_artworks(
+    source: str,
+    artworks_dir: str,
+    slot: ArtworkSlot,
+    separator: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let bytes = match (try std.sys.Fs.read(source)) {
+        .Ok(value) => value
+        .Err(_) => return .None
+    }
+    let _ = try std.sys.Fs.make_dir_all(artworks_dir)
+    let extension = match slot {
+        .Logo => ".png"
+        .Icon => icon_extension_for(bytes)
+        _ => ".jpg"
+    }
+    let dest = "${artworks_dir}${separator}${artwork_cache_stem(slot)}${extension}"
+    match (try std.sys.Fs.write(dest, bytes)) {
+        .Ok(_) => {
+            remove_slot_siblings(
+                artworks_dir, artwork_cache_stem(slot), separator, dest)
+            .Some(dest)
+        }
+        .Err(_) => .None
+    }
+}
+
+/// `instance_banner` from the resolved header and
+/// `instance_logo` from the resolved icon, only when absent
+/// (.NET companion fill; neither deploys to the grid).
+priv fn fill_artwork_companions(
+    resolved: Vec<(ArtworkSlot, Option<str>)>,
+    artworks_dir: str,
+    separator: str,
+) needs { std.sys.Fs } {
+    for entry in resolved {
+        let companion = match entry.0 {
+            .Header => "instance_banner"
+            .Icon => "instance_logo"
+            _ => ""
+        }
+        if companion.len() == 0 || entry.1 is .None {
+            continue
+        }
+        let exists = false
+        for extension in [".jpg", ".png", ".jpeg", ".webp", ".ico"] {
+            if fs_exists(
+                "${artworks_dir}${separator}${companion}${extension}") {
+                exists = true
+            }
+        }
+        if exists {
+            continue
+        }
+        if entry.1 is .Some(source) {
+            match (try std.sys.Fs.read(source)) {
+                .Ok(bytes) => {
+                    let extension = if entry.0 is .Icon {
+                        icon_extension_for(bytes)
+                    } else {
+                        ".jpg"
+                    }
+                    let _ = try std.sys.Fs.write(
+                        "${artworks_dir}${separator}${companion}${extension}",
+                        bytes)
+                }
+                .Err(_) => {}
+            }
+        }
+    }
 }
 
 /// `EnsureIcoPath` without the GUI image converter: an existing `.ico`
@@ -2526,7 +3341,7 @@ test "multi-profile upsert with dry-run, backup and idempotence" {
 
         let done = add_steam_shortcuts(.Some(root.clone()), spec, false)
         assert done.success
-        assert done.message == "Steam shortcut & artwork added to 2 user profile(s)."
+        assert done.message == "Steam shortcut added to 2 user profile(s)."
         for profile in ["123", "456"] {
             let path = "/steam/userdata/${profile}/config/shortcuts.vdf"
             let entries = parse_shortcuts_vdf(std.sys.Fs.read(path)?)?
@@ -2693,16 +3508,143 @@ test "game executable discovery and ranking" {
     }
 }
 
-test "artwork cdn urls per slot and icon stays local" {
+test "artwork candidates five hosts 2x first pics and icon" {
     let capsule = artwork_cdn_urls(730, .Capsule)
-    assert capsule.len() == 2
-    assert capsule[0] == "https://shared.cloudflare.steamstatic.com/store_item_assets/steam/apps/730/library_600x900.jpg"
-    assert capsule[1].contains("/steam/apps/730/library_600x900.jpg")
-    assert artwork_cdn_urls(730, .Hero)[0].ends_with("/library_hero.jpg")
-    assert artwork_cdn_urls(730, .Logo)[0].ends_with("/logo.png")
-    assert artwork_cdn_urls(730, .Header)[0].ends_with("/header.jpg")
-    assert artwork_cdn_urls(730, .Icon).len() == 0
+    // 5 bases x 4 variants, _2x before 1x inside each host.
+    assert capsule.len() == 20
+    assert capsule[0] == "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/730/library_600x900_2x.jpg"
+    assert capsule[1].ends_with("/library_600x900.jpg")
+    assert capsule[4].contains("shared.fastly")
+        && capsule[4].ends_with("/library_600x900_2x.jpg")
+    assert artwork_cdn_urls(730, .Hero).len() == 10
+    assert artwork_cdn_urls(730, .Logo)[0].ends_with("/logo_2x.png")
+    // Header: header family then main-capsule family, 5 hosts each.
+    let header = artwork_cdn_urls(730, .Header)
+    assert header.len() == 30
+    assert header[0].ends_with("/header_2x.jpg")
+    assert header[10].ends_with("/capsule_616x353_2x.jpg")
+    // Icon without PICS hash: small-capsule fallback per base.
+    assert artwork_cdn_urls(730, .Icon).len() == 10
     assert artwork_cdn_urls(0, .Header).len() == 0
+
+    let pics = parse_pics_artwork(
+        "{\"data\":{\"730\":{\"common\":{\"library_assets_full\":{\"library_capsule\":{\"image\":\"cap.jpg\",\"image2x\":{\"english\":\"hash/cap_2x.jpg\"}},\"library_hero\":\"hero.jpg\",\"library_logo\":{\"image\":{\"en\":\"logo.png\"}},\"main_capsule\":\"main.jpg\"},\"header_image\":\"hdr.jpg\",\"clienticon\":\"abc123\"}}}}",
+        730,
+    )
+    assert pics.fetched
+    assert pics.capsule_rel == "hash/cap_2x.jpg"
+    assert pics.hero_rel == "hero.jpg"
+    assert pics.logo_rel == "logo.png"
+    assert pics.main_capsule_rel == "main.jpg"
+    assert pics.header_rel == "hdr.jpg"
+    assert pics.clienticon == "abc123"
+    // PICS rel on all five bases before guessed variants.
+    let with_pics = artwork_candidate_urls(730, .Capsule, pics)
+    assert with_pics.len() == 25
+    assert with_pics[0].ends_with("/hash/cap_2x.jpg")
+    assert with_pics[5].ends_with("/library_600x900_2x.jpg")
+    let icon = artwork_candidate_urls(730, .Icon, pics)
+    assert icon[0] == "https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/apps/730/abc123.ico"
+    assert icon[6].contains("shared.cloudflare")
+    // Hostile rels/hashes are dropped, never concatenated.
+    let hostile = parse_pics_artwork(
+        "{\"data\":{\"730\":{\"common\":{\"header_image\":\"../evil.jpg\",\"clienticon\":\"a/b\"}}}}",
+        730,
+    )
+    assert hostile.fetched
+        && hostile.header_rel.len() == 0
+        && hostile.clienticon.len() == 0
+    assert !parse_pics_artwork("not json", 730).fetched
+    assert !parse_pics_artwork("{\"data\":{}}", 730).fetched
+}
+
+test "artwork orchestrator canonical cache pics download and companions" {
+    provide { http.Client.Stub(.empty()), std.sys.MemFs } {
+        let jpeg: Vec<u8> = [255, 216, 255, 224]
+        let i: u64 = 0
+        while i < 160 {
+            jpeg.push(7)
+            i += 1
+        }
+        let ico: Vec<u8> = [0, 0, 1, 0]
+        i = 0
+        while i < 160 {
+            ico.push(9)
+            i += 1
+        }
+        http.ClientStubCtrl.on_get(
+            "/v1/info/730",
+            200,
+            "{\"data\":{\"730\":{\"common\":{\"library_assets_full\":{\"library_capsule\":{\"image2x\":\"cap2.jpg\"}},\"clienticon\":\"abc123\"}}}}",
+        )
+        for path in [
+            "/store_item_assets/steam/apps/730/cap2.jpg",
+            "/store_item_assets/steam/apps/730/library_hero_2x.jpg",
+            "/store_item_assets/steam/apps/730/logo_2x.png",
+            "/store_item_assets/steam/apps/730/header_2x.jpg",
+        ] {
+            http.ClientStubCtrl.add_route(http.StubRoute.ok(
+                http.Method.Get,
+                http.StubMatch.Exact { path: path.clone() },
+                200,
+                http.ClientHeaders.new(),
+                jpeg.clone(),
+            ))
+        }
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            http.Method.Get,
+            http.StubMatch.Exact {
+                path: "/steamcommunity/public/images/apps/730/abc123.ico",
+            },
+            200,
+            http.ClientHeaders.new(),
+            ico.clone(),
+        ))
+        std.sys.Fs.make_dir_all("/steam/userdata/123/config")?
+        std.sys.Fs.make_dir_all("/custom")?
+        std.sys.Fs.write("/custom/banner.jpg", jpeg.clone())?
+        let outcome = deploy_shortcut_artwork(
+            .Some("/steam"),
+            3505842537,
+            730,
+            "inst-1",
+            "/data",
+            "/",
+            [
+                (.Hero, .Some("/custom/banner.jpg")),
+                (.Header, .Some("/custom/missing.jpg")),
+            ],
+            false,
+        )
+        assert outcome.pics_fetched
+        assert outcome.sources.contains("capsule:pics")
+        assert outcome.sources.contains("hero:custom")
+        assert outcome.sources.contains("logo:cdn")
+        assert outcome.sources.contains("header:cdn")
+        assert outcome.sources.contains("icon:pics")
+        assert outcome.skipped_slots.len() == 0
+        // Canonical cache + companions, grid deployed per slot.
+        assert fs_exists("/data/instances/inst-1/artworks/capsule.jpg")
+        assert fs_exists("/data/instances/inst-1/artworks/logo.png")
+        assert fs_exists("/data/instances/inst-1/artworks/header.jpg")
+        assert fs_exists("/data/instances/inst-1/artworks/icon.ico")
+        assert fs_exists("/data/instances/inst-1/artworks/instance_banner.jpg")
+        assert fs_exists("/data/instances/inst-1/artworks/instance_logo.ico")
+        assert outcome.deployed_files.len() > 0
+        assert fs_exists(
+            "/steam/userdata/123/config/grid/3505842537_icon.ico")
+        // Second run resolves from cache/custom, no PICS needed.
+        http.ClientStubCtrl.clear_routes()
+        let again = deploy_shortcut_artwork(
+            .Some("/steam"), 3505842537, 730, "inst-1", "/data", "/",
+            [( .Hero, .Some("/custom/banner.jpg"))],
+            false,
+        )
+        assert !again.pics_fetched
+        assert again.sources.contains("capsule:cache")
+        assert again.sources.contains("icon:cache")
+        assert again.skipped_slots.len() == 0
+    }
 }
 
 test "artwork deploy writes grid names per profile and skips missing" {

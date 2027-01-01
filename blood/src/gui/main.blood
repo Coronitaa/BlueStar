@@ -3336,7 +3336,7 @@ pub fn host_pump(box_id: u64) -> u64
                 result.has_profiles = true
                 result.ok = true
             }
-            "profile_create" | "profile_activate" | "profile_import" => {
+            "profile_create" | "profile_activate" | "profile_import" | "profile_rename" => {
                 // Vía AQ: crear/activar/importar perfil ReFix por
                 // el servicio (swap transaccional en activate);
                 // siempre refresca el snapshot al volver.
@@ -3386,6 +3386,28 @@ pub fn host_pump(box_id: u64) -> u64
                                 }
                                 .Err(error) => {
                                     result.notice = "Profile activation failed: ${error.message}"
+                                }
+                            }
+                        } else if effect.kind == "profile_rename" {
+                            // AU: value = new name, selected[0] =
+                            // profile id (names may contain any
+                            // separator, so no packed string).
+                            if effect.selected.len() == 0
+                                || effect.selected[0].trim().len() == 0 {
+                                result.notice = "Profile rename refused: no profile id."
+                            } else {
+                                match (try bluestar.services.emulator_dlc
+                                    .rename_profile(
+                                        separator, root_path,
+                                        effect.selected[0],
+                                        effect.value)) {
+                                    .Ok(_) => {
+                                        result.ok = true
+                                        result.notice = "Profile renamed to '${effect.value}'."
+                                    }
+                                    .Err(error) => {
+                                        result.notice = "Profile rename failed: ${error.message}"
+                                    }
                                 }
                             }
                         } else {
@@ -4667,7 +4689,7 @@ priv fn execute_surface_job(
             }
         }
         "create_shortcuts" => {
-            create_shortcuts_host(effect, record, separator, steam_root, env_snapshot)
+            create_shortcuts_host(effect, record, separator, steam_root, env_snapshot, app_data)
         }
         "restart_steam" => {
             let program = if steam_root.trim().len() > 0 {
@@ -4816,7 +4838,8 @@ priv fn create_shortcuts_host(
     separator: str,
     steam_root: str,
     env_snapshot: Vec<(str, str)>,
-) -> SurfaceResult needs { std.sys.Fs } {
+    app_data: str,
+) -> SurfaceResult needs { std.sys.Fs, http.Client } {
     let exe = effect.value.clone()
     let name = if effect.path.trim().len() > 0 {
         effect.path.clone()
@@ -4827,6 +4850,7 @@ priv fn create_shortcuts_host(
     let home = env_from(env_snapshot, "HOME") ?? ""
     let created: Vec<str> = []
     let failures: Vec<str> = []
+    let artwork_note = ""
     for destination in effect.destinations {
         match destination {
             "desktop" | "start_menu" => {
@@ -4897,6 +4921,33 @@ priv fn create_shortcuts_host(
                 )
                 if result.success {
                     created.push("steam")
+                    // AU: the GUI executor deploys artwork like
+                    // the CLI -- custom, canonical cache, then
+                    // PICS/CDN -- instead of shortcut-only.
+                    let artwork = bluestar.services.shortcuts
+                        .deploy_shortcut_artwork(
+                            if steam_root.trim().len() > 0 {
+                                .Some(steam_root.clone())
+                            } else {
+                                .None
+                            },
+                            target.shortcut_app_id,
+                            record.app_id,
+                            record.id,
+                            app_data,
+                            separator,
+                            [
+                                (.Header, record.custom_grid_banner_path.clone()),
+                                (.Hero, record.custom_banner_path.clone()),
+                                (.Icon, record.custom_icon_path.clone()),
+                            ],
+                            false,
+                        )
+                    artwork_note = if artwork.deployed_files.len() > 0 {
+                        " Artwork: ${artwork.deployed_files.len()} grid file(s) (${std.text.join(artwork.sources, ", ")})."
+                    } else {
+                        " Artwork: none available locally, in cache or from PICS/CDN."
+                    }
                 } else {
                     failures.push("steam: ${result.message}")
                 }
@@ -4907,12 +4958,12 @@ priv fn create_shortcuts_host(
     if created.len() > 0 && failures.len() == 0 {
         surface_result(
             "create_shortcuts", true, "ok",
-            "Shortcuts created: ${std.text.join(created, ", ")}.",
+            "Shortcuts created: ${std.text.join(created, ", ")}.${artwork_note}",
         )
     } else if created.len() > 0 {
         surface_result(
             "create_shortcuts", false, "partial",
-            "Created ${std.text.join(created, ", ")}; failed: ${std.text.join(failures, "; ")}.",
+            "Created ${std.text.join(created, ", ")}; failed: ${std.text.join(failures, "; ")}.${artwork_note}",
         )
     } else {
         surface_result(

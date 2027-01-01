@@ -176,6 +176,10 @@ pub enum Msg {
     CreateProfile
     ActivateProfile(str)
     ImportProfile(str)
+    StartRenameProfile(str)
+    RenameProfileNameChanged { value: str }
+    ConfirmRenameProfile
+    CancelRenameProfile
     RefreshProfiles
     UninstallEmulator
     RemoveFixLayer(str)
@@ -247,6 +251,10 @@ pub struct State {
     pub profiles: Vec<ProfileItem> = []
     pub profiles_loaded: bool = false
     pub profile_name_input: str = ""
+    /// Rename draft (vía AU): id being renamed ("" = none) and
+    /// its edited name, seeded from the snapshot row.
+    pub profile_rename_id: str = ""
+    pub profile_rename_input: str = ""
     pub logs: Vec<str> = []
     pub effects: Vec<Effect> = []
     pub notice: str = ""
@@ -1717,6 +1725,18 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
         .SetProfiles { items } => {
             s.profiles = items.clone()
             s.profiles_loaded = true
+            if s.profile_rename_id.len() > 0 {
+                let still_there = false
+                for item in s.profiles {
+                    if item.id == s.profile_rename_id {
+                        still_there = true
+                    }
+                }
+                if !still_there {
+                    s.profile_rename_id = ""
+                    s.profile_rename_input = ""
+                }
+            }
             record_effect(
                 mut s,
                 "profile_list",
@@ -1760,6 +1780,44 @@ pub fn on(mut s: State, move msg: Msg) -> Effect {
         }
         .ImportProfile(id) => {
             profile_host_effect(mut s, "profile_import", id.clone())
+        }
+        .StartRenameProfile(id) => {
+            // Metadata-only write: allowed for the active
+            // profile and while the game runs (create/import
+            // precedent); only the save swap is blocked live.
+            s.profile_rename_id = id.clone()
+            s.profile_rename_input = ""
+            for item in s.profiles {
+                if item.id == id {
+                    s.profile_rename_input = item.name.clone()
+                }
+            }
+        }
+        .RenameProfileNameChanged { value } => {
+            s.profile_rename_input = value.clone()
+        }
+        .ConfirmRenameProfile => {
+            let name = s.profile_rename_input.trim().clone()
+            if s.profile_rename_id.len() == 0 {
+                // Nothing being renamed; ignore.
+            } else if name.len() == 0 {
+                record_effect(
+                    mut s,
+                    "profile_rename",
+                    false,
+                    "profile_name_required",
+                    t_or(s, "String_ReFixRenameProfilePlaceholder", "Profile name..."),
+                )
+            } else {
+                profile_rename_host_effect(
+                    mut s, s.profile_rename_id.clone(), name)
+                s.profile_rename_id = ""
+                s.profile_rename_input = ""
+            }
+        }
+        .CancelRenameProfile => {
+            s.profile_rename_id = ""
+            s.profile_rename_input = ""
         }
         .RefreshProfiles => {
             request_profiles(mut s)
@@ -2465,6 +2523,35 @@ priv fn profile_host_effect(mut s: State, kind: str, value: str) {
     )
 }
 
+/// Efecto host de rename: `value` lleva el nombre nuevo y
+/// `selected[0]` el id (el nombre puede contener cualquier
+/// separador, por eso no se codifica en un solo string).
+priv fn profile_rename_host_effect(
+    mut s: State,
+    profile_id: str,
+    name: str,
+) {
+    s.host_effects.push(bluestar.gui.dialogs.Effect {
+        kind: "profile_rename",
+        target: s.record.id.clone(),
+        confirmed: true,
+        ok: false,
+        code: "host_required",
+        message: name.clone(),
+        value: name.clone(),
+        path: s.record.install_path.clone(),
+        checked: false,
+        selected: [profile_id.clone()],
+    })
+    record_effect(
+        mut s,
+        "profile_rename",
+        false,
+        "host_required",
+        "${name}: ${t_or(s, "String_NotPortedYet", "not executed by the GUI yet; host step required")}",
+    )
+}
+
 priv fn mods_tab(mut v: ui.View<Msg>, s: State) {
     v.col("tab-mods", ui.Box { gap: 10.0 }) { mut v =>
         v.scope(
@@ -2708,6 +2795,31 @@ priv fn profiles_section(mut v: ui.View<Msg>, s: State) {
                     }
                     v.text("profile-name-${item.id}", label, v.style(ui.Style {}))
                     v.space()
+                    if s.profile_rename_id == item.id {
+                        v.field(
+                            "profile-rename-name-${item.id}",
+                            t_or(s, "String_ReFixRenameProfilePlaceholder", "Profile name..."),
+                            s.profile_rename_input,
+                            ui.FieldSpec { w: .Fixed { pt: 220.0 } },
+                            |move value| .RenameProfileNameChanged { value: move value },
+                        )
+                        v.button(
+                            "profile-rename-save-${item.id}",
+                            t_or(s, "String_Save", "Save"),
+                            .ConfirmRenameProfile,
+                        )
+                        v.button(
+                            "profile-rename-cancel-${item.id}",
+                            t_or(s, "String_Cancel", "Cancel"),
+                            .CancelRenameProfile,
+                        )
+                    } else {
+                        v.button(
+                            "profile-rename-${item.id}",
+                            t_or(s, "String_ReFixRenameProfileBtn", "Rename"),
+                            .StartRenameProfile(item.id.clone()),
+                        )
+                    }
                     if item.importable {
                         v.button(
                             "profile-import-${item.id}",
@@ -3458,4 +3570,28 @@ test "detail profiles section snapshot and host effects" {
     let sent_create = s.host_effects[s.host_effects.len() - 1].clone()
     assert sent_create.kind == "profile_create" && sent_create.value == "Nuevo"
     assert s.profile_name_input == ""
+    // Rename (vía AU): draft sembrado con el nombre actual,
+    // también en el activo; cancelar no emite efecto.
+    let _ = on(mut s, .StartRenameProfile("p1"))
+    assert s.profile_rename_id == "p1"
+    assert s.profile_rename_input == "Main"
+    let before_cancel = s.host_effects.len()
+    let _ = on(mut s, .CancelRenameProfile)
+    assert s.profile_rename_id == "" && s.host_effects.len() == before_cancel
+    // Confirmar vacío rechaza sin efecto y conserva el draft.
+    let _ = on(mut s, .StartRenameProfile("p2"))
+    let _ = on(mut s, .RenameProfileNameChanged { value: "   " })
+    let refused_rename = on(mut s, .ConfirmRenameProfile)
+    assert !refused_rename.ok
+        && refused_rename.code == "profile_name_required"
+    assert s.host_effects.len() == before_cancel
+    assert s.profile_rename_id == "p2"
+    // Confirmar con nombre emite id en selected y nombre en value.
+    let _ = on(mut s, .RenameProfileNameChanged { value: "Alt | Uno" })
+    let _ = on(mut s, .ConfirmRenameProfile)
+    let sent_rename = s.host_effects[s.host_effects.len() - 1].clone()
+    assert sent_rename.kind == "profile_rename"
+    assert sent_rename.value == "Alt | Uno"
+    assert sent_rename.selected == ["p2"]
+    assert s.profile_rename_id == "" && s.profile_rename_input == ""
 }

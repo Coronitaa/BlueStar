@@ -142,10 +142,14 @@ Flags GUI de captura: `--fixture --detail --settings --explore
   `profile-progress` (progreso/logros + `sync.ini`, sin Steam
   ids); swap de saves transaccional, root en el hermano `ReFix\`
   de prueba. GUI: sección perfiles en tab Emulator (activo,
-  progreso, crear/activar/importar; activar con el juego abierto
-  se rechaza). Artwork CDN: `shortcuts add --steam` sin artwork
-  local baja capsule/hero/logo/header de Steam y los despliega
-  en el grid; icono sigue local.
+  progreso, crear/activar/importar/renombrar --también el activo--;
+  activar con el juego abierto se rechaza, renombrar no).
+  `cli refix profile-rename <id> --name X` refleja el mismo nombre.
+  Artwork completo: `shortcuts add --steam` sin artwork local baja
+  capsule/hero/logo/header/icono (PICS `clienticon`) con `_2x` y
+  los 5 hosts, guarda en `instances/<id>/artworks/` y despliega en
+  el grid; repetir no re-descarga (fuente `cache`). GUI: crear
+  shortcut Steam desde Detail despliega el mismo artwork.
 - [ ] Clave DepotBox personal: Settings → Advanced, guardar y
   reiniciar: precedencia personal > env > bundled en pump de
   manifests y game fixes, sin aparecer en `settings.json`/logs.
