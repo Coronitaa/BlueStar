@@ -32,9 +32,15 @@ static char *bs_dpapi_reserve(size_t needed) {
     if (needed <= bs_dpapi_out_cap) {
         return bs_dpapi_out;
     }
-    char *grown = (char *)realloc(bs_dpapi_out, needed);
+    /* Never realloc: it would copy the previous plaintext/hex and
+     * leave the old copy behind. Grow = malloc + wipe + free. */
+    char *grown = (char *)malloc(needed);
     if (!grown) {
         return NULL;
+    }
+    if (bs_dpapi_out) {
+        SecureZeroMemory(bs_dpapi_out, bs_dpapi_out_cap);
+        free(bs_dpapi_out);
     }
     bs_dpapi_out = grown;
     bs_dpapi_out_cap = needed;
